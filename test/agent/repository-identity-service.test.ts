@@ -18,6 +18,20 @@ describe('GitOriginRepositoryIdentityService', () => {
     });
   });
 
+  it('normalizes self-hosted GitLab ssh:// remotes with SSH ports and mixed-case paths', () => {
+    const identity = service.resolve({
+      originUrl: 'ssh://git@10.20.30.211:2224/Hermit/ai_purchase2.git',
+    });
+
+    expect(identity).toMatchObject({
+      kind: 'git-origin',
+      key: '10.20.30.211/org/sample-repo',
+      host: '10.20.30.211',
+      owner: 'hermit',
+      repo: 'ai_purchase2',
+    });
+  });
+
   it('falls back to a stable local identity when origin is missing', () => {
     const a = service.resolve({ cwd: '/tmp/project-a' });
     const b = service.resolve({ cwd: '/tmp/project-a' });
