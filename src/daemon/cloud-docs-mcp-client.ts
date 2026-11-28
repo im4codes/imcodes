@@ -153,18 +153,35 @@ async function invalidateCacheOnWriteOk<T extends object>(
   return res;
 }
 
+export function computeCloudSkillDocsAuthorityDigest(authorityOrToken: string): string {
+  return createHash('sha256').update(authorityOrToken, 'utf8').digest('hex').slice(0, 16);
+}
+
+export function readCloudSkillDocsCacheEpoch(serverId?: string): string {
+  const cleanServerId = serverId?.trim() ?? '';
+  return currentSkillDocsEpoch(cleanServerId);
+}
+
 export async function fetchCloudSkillDocsIndex(
   creds: CloudDocsHttpCredentials,
-  options: { forceRefresh?: boolean } = {},
+  options: { forceRefresh?: boolean; _epochRetried?: boolean } = {},
 ): Promise<CloudSkillDocIndexResponse | null> {
   const cleanServerUrl = creds.serverUrl.trim().replace(/\/+$/, '');
   const cleanServerId = creds.serverId.trim();
   const cleanToken = creds.token.trim();
   if (!cleanServerUrl || !cleanServerId || !cleanToken) return null;
 
+  const startedAt = Date.now();
+  const remainingCreds = (): CloudDocsHttpCredentials => {
+    if (typeof creds.timeoutMs !== 'number') return creds;
+    const elapsed = Date.now() - startedAt;
+    return { ...creds, timeoutMs: Math.max(50, creds.timeoutMs - elapsed) };
+  };
+
   const isDelegatedActor = Boolean(creds.sharedMachineAuthority?.trim());
   if (isDelegatedActor) {
     // Delegated shared-machine actors must never share owner or sibling cache/in-flight state.
+    const startEpoch = currentSkillDocsEpoch(cleanServerId);
     try {
       const res = await cloudDocsRequest<CloudSkillDocIndexResponse>(
         creds,
@@ -172,6 +189,12 @@ export async function fetchCloudSkillDocsIndex(
         `${CLOUD_DOCS_API_PATH}/skill-index`,
       );
       if (res.status !== 'ok' || !Array.isArray(res.docs) || !Array.isArray(res.foldedFolders)) {
+        return null;
+      }
+      if (currentSkillDocsEpoch(cleanServerId) !== startEpoch) {
+        if (!options._epochRetried && !creds.signal?.aborted) {
+          return fetchCloudSkillDocsIndex(remainingCreds(), { forceRefresh: true, _epochRetried: true });
+        }
         return null;
       }
       return {
@@ -185,7 +208,7 @@ export async function fetchCloudSkillDocsIndex(
     }
   }
 
-  const tokenDigest = createHash('sha256').update(cleanToken, 'utf8').digest('hex').slice(0, 16);
+  const tokenDigest = computeCloudSkillDocsAuthorityDigest(cleanToken);
   const cacheKey = `${cleanServerUrl}::${cleanServerId}::tok:${tokenDigest}`;
   const startEpoch = currentSkillDocsEpoch(cleanServerId);
   const inflightKey = `${cacheKey}::${startEpoch}`;
@@ -215,15 +238,19 @@ export async function fetchCloudSkillDocsIndex(
         totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
         truncated: Boolean(res.truncated),
       };
-      // Prevent pre-write stale in-flight GET responses from refilling the cache after invalidation.
+      // Prevent pre-write stale in-flight GET responses from refilling cache OR returning stale startup data.
       const endEpoch = currentSkillDocsEpoch(cleanServerId);
-      if (endEpoch === startEpoch) {
-        cloudSkillDocsCache.set(cacheKey, {
-          value,
-          expiresAt: Date.now() + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
-          epoch: startEpoch,
-        });
+      if (endEpoch !== startEpoch) {
+        if (!options._epochRetried && !creds.signal?.aborted) {
+          return fetchCloudSkillDocsIndex(remainingCreds(), { forceRefresh: true, _epochRetried: true });
+        }
+        return null;
       }
+      cloudSkillDocsCache.set(cacheKey, {
+        value,
+        expiresAt: Date.now() + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
+        epoch: startEpoch,
+      });
       return value;
     } catch {
       return null;

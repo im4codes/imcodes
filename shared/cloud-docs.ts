@@ -122,35 +122,65 @@ export function evaluateCloudDocFolderSkillChain<
   folderId: string | null | undefined,
   folderMap: ReadonlyMap<string, T>,
   isRootFolder: (folder: T) => boolean,
+  memo?: Map<string, CloudDocSkillFolderEval>,
 ): CloudDocSkillFolderEval {
   if (!folderId) return { excluded: false, indexed: false, folderPath: '' };
-  const names: string[] = [];
+  const cached = memo?.get(folderId);
+  if (cached) return cached;
+
+  const chain: T[] = [];
   let curId: string | null = folderId;
   const visited = new Set<string>();
-  let excluded = false;
-  let indexed = false;
+  let ancestorEval: CloudDocSkillFolderEval | null = null;
 
-  while (curId && !visited.has(curId) && visited.size < 64) {
+  while (curId && !visited.has(curId)) {
+    const memoHit = memo?.get(curId);
+    if (memoHit) {
+      ancestorEval = memoHit;
+      break;
+    }
     visited.add(curId);
     const folder = folderMap.get(curId);
     if (!folder) break;
-    names.unshift(folder.name);
+    chain.push(folder);
+    if (!folder.parentId || !folderMap.has(folder.parentId)) break;
+    curId = folder.parentId;
+  }
+
+  let excluded = ancestorEval?.excluded ?? false;
+  let indexed = ancestorEval?.indexed ?? false;
+  const names = ancestorEval?.folderPath ? [ancestorEval.folderPath] : [];
+
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const folder = chain[i]!;
+    names.push(folder.name);
     const mode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
     if (mode === 'exclude') {
       excluded = true;
+      indexed = false;
     } else if (!excluded) {
       if (mode === 'pin' || (mode === 'auto' && isRootFolder(folder) && isDefaultSkillFolderName(folder.name))) {
         indexed = true;
       }
     }
-    if (!folder.parentId || !folderMap.has(folder.parentId)) break;
-    curId = folder.parentId;
+    const rawPath = names.join('/');
+    const boundedPath = rawPath.length > 240 ? rawPath.slice(-240) : rawPath;
+    const stepEval: CloudDocSkillFolderEval = {
+      excluded,
+      indexed: !excluded && indexed,
+      folderPath: boundedPath,
+    };
+    memo?.set(folder.id, stepEval);
   }
 
+  if (memo) {
+    return memo.get(folderId) ?? { excluded, indexed: !excluded && indexed, folderPath: '' };
+  }
+  const fullPath = names.join('/');
   return {
     excluded,
     indexed: !excluded && indexed,
-    folderPath: names.join('/'),
+    folderPath: fullPath.length > 240 ? fullPath.slice(-240) : fullPath,
   };
 }
 
@@ -454,6 +484,13 @@ export interface CloudSkillDocIndexResponse {
   truncated: boolean;
 }
 
+export interface CloudSkillDocsBinding {
+  actorKind: 'owner' | 'participant';
+  /** Non-secret digest of the actor/token authority used to fetch this catalog. */
+  authorityDigest: string;
+  epoch?: string;
+}
+
 export interface CloudDocShareRecord {
   id: string;
   targetKind: CloudDocShareTargetKind;
@@ -485,6 +522,7 @@ export interface SharedCloudDocItem extends CloudDocItem {
   sharedVia: 'doc' | 'folder';
   sharedTeamName: string | null;
   folderName: string | null;
+  aiAncestorExcluded?: boolean;
 }
 
 export interface SharedCloudFolderItem extends CloudDocFolder {
@@ -493,6 +531,7 @@ export interface SharedCloudFolderItem extends CloudDocFolder {
   ownerName: string;
   ownerUsername: string | null;
   sharedTeamName: string | null;
+  aiAncestorExcluded?: boolean;
 }
 
 export type RecentDocumentAccessReason =

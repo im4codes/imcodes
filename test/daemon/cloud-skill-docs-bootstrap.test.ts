@@ -6,6 +6,7 @@ import {
   fetchCloudSkillDocsIndex,
   invalidateCloudSkillDocsIndexCache,
 } from '../../src/daemon/cloud-docs-mcp-client.js';
+import type { TransportContextBootstrap } from '../../src/agent/runtime-context-bootstrap.js';
 import {
   BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
   __clearOriginUrlCacheForTests,
@@ -13,7 +14,12 @@ import {
   resolveTransportContextBootstrap,
 } from '../../src/agent/runtime-context-bootstrap.js';
 import { buildProviderContextPayload } from '../../src/agent/transport-runtime-assembly.js';
-import type { TransportProvider } from '../../src/agent/transport-provider.js';
+import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
+import type { ProviderError, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, TransportProvider } from '../../src/agent/transport-provider.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import { resetContextStoreClientForTests } from '../../src/store/context-store-worker-client.js';
+import { resetAllSummarySyncHistories } from '../../src/context/summary-sync-history.js';
 import { configureSharedContextRuntime } from '../../src/context/shared-context-runtime.js';
 import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
 import { setMemoryInjectionEnabled } from '../../src/context/memory-injection-toggle.js';
@@ -74,8 +80,24 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
 
     server = http.createServer((req, res) => {
       const url = req.url ?? '/';
+      const smaHeader = typeof req.headers['x-imcodes-shared-machine-authority'] === 'string'
+        ? req.headers['x-imcodes-shared-machine-authority']
+        : '';
       requestLog.push(`${req.method ?? 'GET'} ${url}`);
       if (url === '/api/cloud-docs/skill-index') {
+        if (smaHeader === 'sma-bob-turn') {
+          res.writeHead(skillIndexStatus, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            docs: [{
+              id: 'cdoc_bob_1', name: 'bob-skill.md', folderId: 'fld_bob', folderPath: 'Skills',
+              summary: 'BOB_PARTICIPANT_ONLY', aiIndexMode: 'auto', shared: true, ownerName: 'Bob', updatedAt: 2000,
+            }],
+            foldedFolders: [],
+            totalMatched: 1,
+            truncated: false,
+          }));
+          return;
+        }
         res.writeHead(skillIndexStatus, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(skillIndexPayload));
         return;
@@ -144,12 +166,22 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     await fetchCloudSkillDocsIndex(ownerCreds);
     expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(6);
 
-    // Stale pre-write in-flight GET completing AFTER invalidation must NOT refill cache
+    // Stale pre-write in-flight GET completing AFTER invalidation must NOT refill cache OR return stale value
     let resolveStale!: (res: Response) => void;
-    const delayedFetch = vi.fn(() => new Promise<Response>((resolve) => {
-      resolveStale = resolve;
-    }));
-    const inflightGet = fetchCloudSkillDocsIndex({ ...ownerCreds, fetchImpl: delayedFetch as unknown as typeof fetch }, { forceRefresh: true });
+    let callCount = 0;
+    const delayedThenFreshFetch = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify(skillIndexPayload), { status: 200 }));
+    });
+    const inflightPromise = fetchCloudSkillDocsIndex(
+      { ...ownerCreds, fetchImpl: delayedThenFreshFetch as unknown as typeof fetch },
+      { forceRefresh: true },
+    );
     invalidateCloudSkillDocsIndexCache('srv-1');
     resolveStale(new Response(JSON.stringify({
       docs: [{ id: 'cdoc_stale', name: 'STALE.md', folderId: null, folderPath: null, summary: 'Old', aiIndexMode: 'auto', shared: false, updatedAt: 1 }],
@@ -157,12 +189,120 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       totalMatched: 1,
       truncated: false,
     }), { status: 200 }));
-    await inflightGet;
+    const retriedResult = await inflightPromise;
+    expect(retriedResult?.docs[0]?.id).toBe('cdoc_skill_1'); // Never returns cdoc_stale!
+    expect(delayedThenFreshFetch).toHaveBeenCalledTimes(2);
 
-    // Next owner read must hit fresh server rather than cached STALE.md
+    // Next owner read is served from the refilled fresh cache (no extra HTTP request needed)
     const fresh = await fetchCloudSkillDocsIndex(ownerCreds);
     expect(fresh?.docs[0]?.id).toBe('cdoc_skill_1');
-    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(7);
+    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(6);
+  });
+
+  it('prevents owner launch artifact from leaking to participant first turn under deferred and timeout bootstrap paths', async () => {
+    vi.stubEnv('IMCODES_TRANSPORT_CONTEXT_BUDGET_MS', '150');
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-rt.json'));
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-rt' });
+    setMemoryDaemonEnabled(false);
+
+    const makeRuntimeProvider = () => ({
+      id: 'test-transport',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn().mockResolvedValue(undefined),
+      cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('prov-1'),
+      endSession: vi.fn(),
+      onDelta: (_cb: (s: string, d: MessageDelta) => void) => () => undefined,
+      onComplete: (_cb: (s: string, m: AgentMessage) => void) => () => undefined,
+      onError: (_cb: (s: string, e: ProviderError) => void) => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: (_cb: (s: string, s2: ProviderStatusUpdate) => void) => () => undefined,
+      onUsage: (_cb: (s: string, u: ProviderUsageUpdate) => void) => () => undefined,
+      onToolCall: (_cb: (s: string, t: ToolCallEvent) => void) => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as TransportProvider);
+
+    const ns = { scope: 'personal' as const, projectId: 'github.com/acme/demo', userId: 'owner-1' };
+    const ownerBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempDir,
+      transportConfig: { sharedContextNamespace: ns },
+    });
+    expect(ownerBootstrap.startupMemory?.cloudSkillDocsBinding?.actorKind).toBe('owner');
+    expect(ownerBootstrap.startupMemory?.injectedText).toContain('Zero-downtime deploy steps');
+
+    // Case 1: Deferred launch bootstrap resolves with OWNER artifact right before participant Turn 1
+    resetTransportQueueStoreForTests();
+    resetContextStoreClientForTests();
+    resetAllSummarySyncHistories();
+    const prov1 = makeRuntimeProvider();
+    const rt1 = new TransportSessionRuntime(prov1, 'deck_owner_deferred_to_part');
+    rt1.setContextBootstrapResolver(async () => ownerBootstrap);
+    rt1.deferContextBootstrap(Promise.resolve(ownerBootstrap));
+    await rt1.initialize({ sessionKey: 'deck_owner_deferred_to_part' });
+    rt1.send('Hello from Bob', 'msg-bob-1', undefined, undefined, {
+      sharedActor: {
+        origin: 'shared-server',
+        effectiveActorRole: 'participant',
+        actorUserId: 'user-bob',
+        snapshot: { target: { kind: 'server', serverId: 'srv-1' } },
+      },
+      sharedMachineAuthority: 'sma-bob-turn',
+    });
+    await vi.waitFor(() => expect(prov1.send).toHaveBeenCalled(), { timeout: 5_000 });
+    const payload1 = (prov1.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { messagePreamble?: string };
+    expect(payload1.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(payload1.messagePreamble ?? '').toContain('BOB_PARTICIPANT_ONLY');
+    await rt1.kill();
+
+    // Case 2: Bootstrap times out on dispatch, leaving launch OWNER _startupMemory active during participant Turn 1
+    resetTransportQueueStoreForTests();
+    resetContextStoreClientForTests();
+    resetAllSummarySyncHistories();
+    const prov2 = makeRuntimeProvider();
+    const rt2 = new TransportSessionRuntime(prov2, 'deck_owner_timeout_to_part');
+    // Seed launch-time owner artifact, then hang dispatch-phase refresh past timeout
+    (rt2 as unknown as { applyContextBootstrap(b: TransportContextBootstrap): void }).applyContextBootstrap(ownerBootstrap);
+    rt2.setContextBootstrapResolver(() => new Promise<TransportContextBootstrap>(() => {}));
+    await rt2.initialize({ sessionKey: 'deck_owner_timeout_to_part' });
+    rt2.send('Hello from Bob timeout', 'msg-bob-2', undefined, undefined, {
+      sharedActor: {
+        origin: 'shared-server',
+        effectiveActorRole: 'participant',
+        actorUserId: 'user-bob',
+        snapshot: { target: { kind: 'server', serverId: 'srv-1' } },
+      },
+      sharedMachineAuthority: 'sma-bob-turn',
+    });
+    await vi.waitFor(() => expect(prov2.send).toHaveBeenCalled(), { timeout: 5_000 });
+    const payload2 = (prov2.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { messagePreamble?: string };
+    expect(payload2.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(payload2.messagePreamble ?? '').toContain('BOB_PARTICIPANT_ONLY');
+    await rt2.kill();
+
+    // Case 3: Direct assembly guard drops owner cloud docs under participantRestricted while retaining Managed Skills
+    const restrictedPayload = buildProviderContextPayload(prov1, {
+      userMessage: 'Hi',
+      namespace: ns,
+      participantRestricted: true,
+      startupMemory: {
+        ...ownerBootstrap.startupMemory!,
+        managedSkills: [{ id: 'skill:managed:safe', text: 'Safe managed skill' }],
+      },
+    });
+    expect(restrictedPayload.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(restrictedPayload.messagePreamble ?? '').toContain('Safe managed skill');
   });
 
   it('preserves structured catalogs under processed_remote without remote memory and never leaks filtered local memory containing skill headers', () => {

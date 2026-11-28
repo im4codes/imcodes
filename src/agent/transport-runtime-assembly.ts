@@ -8,6 +8,7 @@ import { getSharedContextCutoverFlags, type SharedContextCutoverFlags } from '..
 import type { ProviderError } from './transport-provider.js';
 import { incrementCounter } from '../util/metrics.js';
 import type { ActivityGeneration } from '../../shared/session-activity-types.js';
+import type { CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
 import type {
   CompiledAgentContextArtifact,
   ContextAuthorityDecision,
@@ -61,6 +62,8 @@ export interface TransportRuntimeAssemblyInput {
   turnCwd?: string;
   /** True when initiated/tainted by a shared participant lacking host authority. */
   participantRestricted?: boolean;
+  /** Canonical turn expectation for Cloud Skill Docs (`null` forbids injecting any cloud skill docs). */
+  expectedCloudSkillDocsBinding?: CloudSkillDocsBinding | null;
   description?: string;
   /** Resolved deterministic user/project/session Agent identity contract. */
   identityPrompt?: string;
@@ -297,7 +300,7 @@ export function buildProviderContextPayload(
   const { supportClass, authority } = resolveTransportDispatchAuthority(provider, input);
   const cronSafeStartupMemory = filterObsoleteCronControlMemory(input.startupMemory);
   const cronSafeMemoryRecall = filterObsoleteCronControlMemory(input.memoryRecall);
-  const sanitizedStartupMemory = filterStartupMemoryForAuthority(cronSafeStartupMemory, authority);
+  const sanitizedStartupMemory = filterStartupMemoryForAuthority(cronSafeStartupMemory, authority, input);
   const sanitizedRecall = {
     startupMemory: sanitizedStartupMemory,
     memoryRecall: cronSafeMemoryRecall,
@@ -425,27 +428,83 @@ function filterObsoleteCronControlMemory(
   };
 }
 
+function isCloudSkillDocsAuthorizedForTurn(
+  startupMemory: TransportMemoryRecallArtifact,
+  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedCloudSkillDocsBinding'>,
+): boolean {
+  if (!startupMemory.cloudSkillDocsIndex) return false;
+  if (input?.expectedCloudSkillDocsBinding === null) return false;
+  if (input?.expectedCloudSkillDocsBinding !== undefined) {
+    const actual = startupMemory.cloudSkillDocsBinding;
+    return Boolean(
+      actual
+      && actual.actorKind === input.expectedCloudSkillDocsBinding.actorKind
+      && actual.authorityDigest === input.expectedCloudSkillDocsBinding.authorityDigest,
+    );
+  }
+  if (input?.participantRestricted) {
+    return startupMemory.cloudSkillDocsBinding?.actorKind === 'participant';
+  }
+  return true;
+}
+
+export function stripUnauthorizedCloudSkillDocs(
+  startupMemory: TransportMemoryRecallArtifact,
+): TransportMemoryRecallArtifact | undefined {
+  if (!startupMemory.cloudSkillDocsIndex && !startupMemory.cloudSkillDocsBinding) {
+    return startupMemory;
+  }
+  const rest: TransportMemoryRecallArtifact = { ...startupMemory };
+  delete rest.cloudSkillDocsIndex;
+  delete rest.cloudSkillDocsBinding;
+  const managedText = rest.managedSkills?.length ? renderStartupManagedSkillsText(rest.managedSkills) : '';
+  const memText = rest.items.length > 0 && rest.startupBaseText === undefined
+    ? buildStartupProjectMemoryText(attachMemoryShortRefs(rest.items))
+    : '';
+  const baseText = rest.startupBaseText !== undefined
+    ? rest.startupBaseText
+    : [memText, managedText].filter(Boolean).join('\n\n');
+  const nextText = managedText && !baseText.includes(managedText)
+    ? [baseText, managedText].filter(Boolean).join('\n\n')
+    : baseText;
+  if (!nextText && rest.items.length === 0 && !(rest.managedSkills?.length)) {
+    return undefined;
+  }
+  return {
+    ...rest,
+    injectedText: nextText,
+  };
+}
+
 function filterStartupMemoryForAuthority(
   startupMemory: TransportMemoryRecallArtifact | undefined,
   authority: ContextAuthorityDecision,
+  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedCloudSkillDocsBinding'>,
 ): TransportMemoryRecallArtifact | undefined {
   if (!startupMemory) return undefined;
   if (authority.providerPolicyOutcome === 'unsupported' || authority.providerPolicyOutcome === 'degraded-blocked') {
     return undefined;
   }
-  const catalogSections = renderStartupCatalogSections(startupMemory);
+
+  const cloudDocsAllowed = isCloudSkillDocsAuthorizedForTurn(startupMemory, input);
+  const effectiveStartup = cloudDocsAllowed
+    ? startupMemory
+    : stripUnauthorizedCloudSkillDocs(startupMemory);
+  if (!effectiveStartup) return undefined;
+
+  const catalogSections = renderStartupCatalogSections(effectiveStartup);
 
   // Managed Skill / Cloud Skill Doc startup catalogs are capability catalogs, not memory
   // history, so keep them when memory authority is absent ('none', e.g. memory
   // daemon disabled) as long as the provider itself is policy-allowed.
-  if (startupMemory.managedSkillsOnly === true) {
-    return startupMemory;
+  if (effectiveStartup.managedSkillsOnly === true) {
+    return effectiveStartup;
   }
-  if (authority.authoritySource === 'processed_local') return startupMemory;
+  if (authority.authoritySource === 'processed_local') return effectiveStartup;
   if (authority.authoritySource !== 'processed_remote') {
     if (catalogSections.length > 0) {
       return {
-        ...startupMemory,
+        ...effectiveStartup,
         items: [],
         injectedText: catalogSections.join('\n\n'),
       };
@@ -453,25 +512,25 @@ function filterStartupMemoryForAuthority(
     return undefined;
   }
 
-  const remoteItems = startupMemory.items.filter((item) => (
+  const remoteItems = effectiveStartup.items.filter((item) => (
     item.sourceKind === 'remote_processed'
-    || (!item.sourceKind && startupMemory.sourceKind === 'remote_processed')
+    || (!item.sourceKind && effectiveStartup.sourceKind === 'remote_processed')
   ));
   if (remoteItems.length === 0) {
     if (catalogSections.length > 0) {
       return {
-        ...startupMemory,
+        ...effectiveStartup,
         authoritySource: 'processed_remote',
         sourceKind: 'remote_processed',
         items: [],
         injectedText: catalogSections.join('\n\n'),
       };
     }
-    return authority.namespace.scope === 'personal' ? startupMemory : undefined;
+    return authority.namespace.scope === 'personal' ? effectiveStartup : undefined;
   }
   const baseText = buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems));
   return {
-    ...startupMemory,
+    ...effectiveStartup,
     authoritySource: 'processed_remote',
     sourceKind: resolveRecallSourceKind(remoteItems),
     items: remoteItems,

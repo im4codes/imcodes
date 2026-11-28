@@ -65,6 +65,7 @@ import {
   SharedContextDispatchError,
   dispatchSharedContextSend,
   resolveTransportDispatchAuthority,
+  stripUnauthorizedCloudSkillDocs,
 } from './transport-runtime-assembly.js';
 import type {
   ContextFreshness,
@@ -109,7 +110,11 @@ import {
   recentSummaryFingerprintsFromItems,
   resolveSummarySyncSourceKind,
 } from '../context/summary-sync.js';
-import { buildRelatedPastWorkText, buildStartupProjectMemoryText } from '../../shared/memory-recall-format.js';
+import {
+  buildRelatedPastWorkText,
+  buildStartupCloudSkillDocsText,
+  buildStartupProjectMemoryText,
+} from '../../shared/memory-recall-format.js';
 import { isMemoryInjectionEnabled } from '../context/memory-injection-toggle.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
@@ -124,8 +129,16 @@ import {
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
-import { resolveRuntimeAuthoredContext } from '../context/shared-context-runtime.js';
-import { buildTransportStartupMemory, type TransportContextBootstrap } from './runtime-context-bootstrap.js';
+import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
+import {
+  BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
+  buildExpectedCloudSkillDocsBinding,
+  buildTransportStartupMemory,
+  fetchTurnScopedCloudSkillDocs,
+  type TransportContextBootstrap,
+} from './runtime-context-bootstrap.js';
+import { readCloudSkillDocsCacheEpoch } from '../daemon/cloud-docs-mcp-client.js';
+import type { CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
 import logger from '../util/logger.js';
 import { incrementCounter } from '../util/metrics.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
@@ -5389,7 +5402,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         && (!daemonMemoryEnabled || !(await isMemoryInjectionEnabled(this._contextNamespace).catch(() => true)));
       const canUseExistingSkillsOnlyStartup = isSkillsOnlyStartupArtifact(this._startupMemory)
         && !this._managedSkillsStartupDelivered;
-      const startupMemory = suppressMemoryContext ? null : startupInjectionDisabled
+      const rawStartupMemory = suppressMemoryContext ? null : startupInjectionDisabled
         ? (canUseExistingSkillsOnlyStartup
             ? this._startupMemory
             : !this._managedSkillsStartupDelivered && this._contextNamespace
@@ -5404,6 +5417,10 @@ export class TransportSessionRuntime implements SessionRuntime {
                   )
                 : (canUseExistingSkillsOnlyStartup ? this._startupMemory : null)
             ));
+      const {
+        startupMemory,
+        expectedCloudSkillDocsBinding,
+      } = await this.reconcileStartupCloudSkillDocsForTurn(rawStartupMemory, { suppressMemoryContext });
       const memoryRecallResult = this.incognito || isPrivateControlDispatch
         ? { artifact: null }
         : suppressTurnContext
@@ -5489,6 +5506,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           : messagePreamble,
         ...(pairTurnCwd && providerTakesTurnCwd ? { turnCwd: pairTurnCwd } : {}),
         ...(this.requiresSharedMachineAuthority() ? { participantRestricted: true } : {}),
+        ...(expectedCloudSkillDocsBinding !== undefined ? { expectedCloudSkillDocsBinding } : {}),
         // Session-level system prompt, identity, and IM.codes contracts are invariant
         // across slash controls (/compact, /clear, /usage) and command-mode dispatches.
         // Message-side providers keep slash-control prompts byte-clean by skipping
@@ -6587,8 +6605,93 @@ export class TransportSessionRuntime implements SessionRuntime {
       providerId: this.provider.id,
       serverId: this._serverId,
       trustedOwnerId: this._trustedOwnerId,
+      turnOrigin: this.getTurnOriginSummary(),
       ...(options?.managedSkillsOnly ? { managedSkillsOnly: true } : {}),
     });
+  }
+
+  private async reconcileStartupCloudSkillDocsForTurn(
+    startupMemory: TransportMemoryRecallArtifact | null,
+    options: { suppressMemoryContext: boolean },
+  ): Promise<{
+    startupMemory: TransportMemoryRecallArtifact | null;
+    expectedCloudSkillDocsBinding: CloudSkillDocsBinding | null | undefined;
+  }> {
+    const turnOrigin = this.getTurnOriginSummary();
+    const expectedBinding = buildExpectedCloudSkillDocsBinding(turnOrigin);
+    if (options.suppressMemoryContext) {
+      return { startupMemory: null, expectedCloudSkillDocsBinding: expectedBinding };
+    }
+
+    const currentServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const currentEpoch = currentServerId ? readCloudSkillDocsCacheEpoch(currentServerId) : undefined;
+    const existingBinding = startupMemory?.cloudSkillDocsBinding;
+    const bindingMatches = Boolean(
+      startupMemory?.cloudSkillDocsIndex
+      && expectedBinding
+      && existingBinding
+      && existingBinding.actorKind === expectedBinding.actorKind
+      && existingBinding.authorityDigest === expectedBinding.authorityDigest
+      && (currentEpoch === undefined || existingBinding.epoch === undefined || existingBinding.epoch === currentEpoch),
+    );
+
+    if (bindingMatches) {
+      return { startupMemory, expectedCloudSkillDocsBinding: expectedBinding };
+    }
+
+    let baseArtifact: TransportMemoryRecallArtifact | null = startupMemory;
+    if (startupMemory && (startupMemory.cloudSkillDocsIndex || startupMemory.cloudSkillDocsBinding)) {
+      baseArtifact = stripUnauthorizedCloudSkillDocs(startupMemory) ?? null;
+      // If cached _startupMemory carried a stale epoch, retire its stale cloud docs index so later turns do not reuse it.
+      if (this._startupMemory === startupMemory) {
+        this._startupMemory = baseArtifact;
+      }
+    }
+
+    if (expectedBinding === null || this._startupMemoryInjected) {
+      return { startupMemory: baseArtifact, expectedCloudSkillDocsBinding: expectedBinding };
+    }
+
+    const fresh = await fetchTurnScopedCloudSkillDocs({
+      sessionId: this._skillSessionId ?? this.sessionKey,
+      turnOrigin,
+      timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
+    });
+    const freshText = fresh.index ? buildStartupCloudSkillDocsText(fresh.index) : '';
+    if (!fresh.index || !freshText) {
+      return { startupMemory: baseArtifact, expectedCloudSkillDocsBinding: expectedBinding };
+    }
+
+    if (!baseArtifact) {
+      return {
+        startupMemory: {
+          reason: 'startup',
+          runtimeFamily: 'transport',
+          authoritySource: 'processed_local',
+          sourceKind: 'local_processed',
+          injectionSurface: 'message-preamble',
+          items: [],
+          startupBaseText: '',
+          injectedText: freshText,
+          managedSkillsOnly: true,
+          cloudSkillDocsIndex: fresh.index,
+          ...(fresh.binding ? { cloudSkillDocsBinding: fresh.binding } : {}),
+        },
+        expectedCloudSkillDocsBinding: expectedBinding,
+      };
+    }
+
+    const baseText = baseArtifact.startupBaseText ?? baseArtifact.injectedText;
+    return {
+      startupMemory: {
+        ...baseArtifact,
+        startupBaseText: baseText,
+        cloudSkillDocsIndex: fresh.index,
+        ...(fresh.binding ? { cloudSkillDocsBinding: fresh.binding } : {}),
+        injectedText: [baseText, freshText].filter(Boolean).join('\n\n'),
+      },
+      expectedCloudSkillDocsBinding: expectedBinding,
+    };
   }
 
   private applyContextBootstrap(

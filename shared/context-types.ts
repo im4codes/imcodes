@@ -1,4 +1,4 @@
-import type { CloudSkillDocIndexResponse } from './cloud-docs.js';
+import type { CloudSkillDocIndexResponse, CloudSkillDocsBinding } from './cloud-docs.js';
 import type { MemoryScoringWeights } from './memory-scoring.js';
 import type { ActivityGeneration } from './session-activity-types.js';
 import type {
@@ -134,6 +134,10 @@ export interface TransportMemoryRecallArtifact {
   managedSkills?: TransportManagedSkillEntry[];
   /** Structured Cloud Skill Docs index so authority filtering re-renders cleanly without scraping injectedText. */
   cloudSkillDocsIndex?: CloudSkillDocIndexResponse;
+  /** Non-secret authority binding for cloudSkillDocsIndex (verified against canonical turn authority before injection). */
+  cloudSkillDocsBinding?: CloudSkillDocsBinding;
+  /** Pre-rendered startup memory/skills text without cloudSkillDocsIndex, so stripping/recomputing never scrapes injectedText. */
+  startupBaseText?: string;
 }
 
 /**

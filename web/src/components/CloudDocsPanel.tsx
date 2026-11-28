@@ -3115,7 +3115,7 @@ export function CloudDocsPanel({
                   </div>
                 )}
                 {visibleSharedFolders.map((folder) => {
-                  const sharedFolderIndexed = evaluateCloudDocFolderSkillChain(
+                  const sharedFolderIndexed = !folder.aiAncestorExcluded && evaluateCloudDocFolderSkillChain(
                     folder.id,
                     sharedFolderMap,
                     (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
@@ -3164,13 +3164,19 @@ export function CloudDocsPanel({
                   );
                 })}
                 {visibleSharedDocs.map((doc) => {
-                  const sharedFolderEval = doc.folderId && sharedFolderMap.has(doc.folderId)
+                  const visibleFolderEval = doc.folderId && sharedFolderMap.has(doc.folderId)
                     ? evaluateCloudDocFolderSkillChain(
                         doc.folderId,
                         sharedFolderMap,
                         (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
                       )
                     : null;
+                  const ancestorExcluded = Boolean(doc.aiAncestorExcluded) || Boolean(visibleFolderEval?.excluded);
+                  const sharedFolderEval = visibleFolderEval
+                    ? { ...visibleFolderEval, excluded: ancestorExcluded, indexed: !ancestorExcluded && visibleFolderEval.indexed }
+                    : ancestorExcluded
+                      ? { excluded: true, indexed: false, folderPath: '' }
+                      : null;
                   const sharedDocIndexed = isCloudDocSkillDocIncluded(doc, sharedFolderEval);
                   return (
                   <div

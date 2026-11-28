@@ -1,5 +1,6 @@
 import type { ProcessedContextClass, ProcessedContextProjectionStatus } from './context-types.js';
 import {
+  CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS,
   CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
   CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
   type CloudSkillDocIndexFolderSummary,
@@ -212,44 +213,42 @@ export function packCloudSkillDocsIndex<T extends CloudSkillDocIndexItem>(params
   const softFoldReserve = totalMatched > 1 && hasAnyOverflowFolderCandidate
     ? Math.min(CLOUD_SKILL_DOCS_FOLDED_SOFT_RESERVE_CHARS, Math.max(0, Math.floor((maxChars - envelopeOverhead) * 0.3)))
     : 0;
-  const maxKeptWhenTruncated = totalMatched === 1 ? 1 : Math.min(totalMatched - 1, Math.max(1, maxItems - 1));
-  const docCharBudget = Math.max(0, maxChars - envelopeOverhead - softFoldReserve - (softFoldReserve > 0 ? 1 : 0));
+  const maxKeptWhenTruncated = totalMatched === 1
+    ? 1
+    : totalMatched > maxItems
+      ? Math.min(totalMatched - 1, CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS)
+      : Math.min(totalMatched - 1, Math.max(1, maxItems - 1));
+  const maxEnvelopeWithSoftReserve = maxChars - (softFoldReserve > 0 ? softFoldReserve + 1 : 0);
 
   const keptCandidates: T[] = [];
   const keptLines: string[] = [];
-  let docChars = 0;
 
   for (let i = 0; i < maxKeptWhenTruncated; i += 1) {
     const candidate = candidates[i]!;
     const line = formatCloudSkillDocLine(candidate);
-    const added = (keptLines.length > 0 ? 1 : 0) + line.length;
-    if (keptLines.length > 0 && docChars + added > docCharBudget) break;
-    if (keptLines.length === 0 && envelopeOverhead + line.length > maxChars) {
+    const nextEnvelopeLen = renderCloudSkillDocsEnvelope([...keptLines, line], '').length;
+    if (keptLines.length > 0 && nextEnvelopeLen > maxEnvelopeWithSoftReserve) break;
+    if (keptLines.length === 0 && nextEnvelopeLen > maxChars) {
       // Extreme single huge line: trim summary so the closing XML tag still fits cleanly.
       const minimalDoc: CloudSkillDocIndexItem = { ...stripCandidate(candidate), summary: '' };
       const minimalLine = formatCloudSkillDocLine(minimalDoc);
       keptCandidates.push({ ...candidate, summary: '' });
       keptLines.push(minimalLine);
-      docChars += minimalLine.length;
       break;
     }
     keptCandidates.push(candidate);
     keptLines.push(line);
-    docChars += added;
   }
 
   let overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));
   if (overflowFolders.length === 0 && keptCandidates.length < maxKeptWhenTruncated) {
-    // No folder hints needed; reclaim the soft fold reserve to fit extra docs up to full budget
-    const fullDocBudget = maxChars - envelopeOverhead;
+    // No folder hints needed; reclaim the soft fold reserve using exact envelope measurement
     for (let i = keptCandidates.length; i < maxKeptWhenTruncated; i += 1) {
       const candidate = candidates[i]!;
       const line = formatCloudSkillDocLine(candidate);
-      const added = (keptLines.length > 0 ? 1 : 0) + line.length;
-      if (docChars + added > fullDocBudget) break;
+      if (renderCloudSkillDocsEnvelope([...keptLines, line], '').length > maxChars) break;
       keptCandidates.push(candidate);
       keptLines.push(line);
-      docChars += added;
     }
     overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));
   }
@@ -258,6 +257,13 @@ export function packCloudSkillDocsIndex<T extends CloudSkillDocIndexItem>(params
   let fitted = fitFoldedFoldersForBudget(overflowFolders, totalMatched, remainingForFold);
   while (overflowFolders.length > 0 && fitted.keptFolders.length === 0 && keptCandidates.length > 1) {
     // Ensure at least one usable folder expansion hint survives if overflow folders exist
+    keptCandidates.pop();
+    keptLines.pop();
+    overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));
+    remainingForFold = maxChars - renderCloudSkillDocsEnvelope(keptLines, '').length - 1;
+    fitted = fitFoldedFoldersForBudget(overflowFolders, totalMatched, remainingForFold);
+  }
+  while (keptCandidates.length > 1 && renderCloudSkillDocsEnvelope(keptLines, fitted.foldedLine).length > maxChars) {
     keptCandidates.pop();
     keptLines.pop();
     overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));

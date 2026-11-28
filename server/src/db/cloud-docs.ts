@@ -1340,13 +1340,14 @@ async function listSharedCloudItemsInternal(
     const dRows = ownerDocsCache.get(ownerId) ?? [];
     const fById = new Map(fRows.map((f) => [f.id, f]));
 
+    const ownerFolderMap = ownerFolderMapsByOwner.get(ownerId) ?? new Map<string, CloudDocFolder>();
+    const ownerEvalMemo = new Map<string, ReturnType<typeof evaluateCloudDocFolderSkillChain>>();
+
     const resolveFolderGrantFromLoaded = (folderId: string) => {
       let curId: string | null = folderId;
       const visited = new Set<string>();
-      let depth = 0;
-      while (curId && !visited.has(curId) && depth < 64) {
+      while (curId && !visited.has(curId)) {
         visited.add(curId);
-        depth += 1;
         const shares = sharesByTargetKey.get(`folder:${curId}`) ?? [];
         const grant = pickGrantFromShares(shares, userId, userTeamMap);
         if (grant) return grant;
@@ -1358,6 +1359,9 @@ async function listSharedCloudItemsInternal(
     for (const f of fRows) {
       const grant = resolveFolderGrantFromLoaded(f.id);
       if (!grant) continue;
+      const ancestorExcluded = f.parent_id
+        ? evaluateCloudDocFolderSkillChain(f.parent_id, ownerFolderMap, (of) => of.parentId === null, ownerEvalMemo).excluded
+        : false;
       allAccessibleFolders.push({
         ...rowToCloudDocFolder(f),
         role: grant.role,
@@ -1365,6 +1369,7 @@ async function listSharedCloudItemsInternal(
         ownerName,
         ownerUsername,
         sharedTeamName: grant.sharedTeamName,
+        aiAncestorExcluded: ancestorExcluded,
       });
     }
 
@@ -1374,6 +1379,9 @@ async function listSharedCloudItemsInternal(
       const effectiveGrant = docGrant ?? folderGrant;
       if (!effectiveGrant) continue;
       const folderName = d.folder_id ? (fById.get(d.folder_id)?.name ?? null) : null;
+      const ancestorExcluded = d.folder_id
+        ? evaluateCloudDocFolderSkillChain(d.folder_id, ownerFolderMap, (of) => of.parentId === null, ownerEvalMemo).excluded
+        : false;
       allAccessibleDocs.push({
         ...rowToCloudDocItem(d),
         role: effectiveGrant.role,
@@ -1383,6 +1391,7 @@ async function listSharedCloudItemsInternal(
         sharedVia: docGrant ? 'doc' : 'folder',
         sharedTeamName: effectiveGrant.sharedTeamName,
         folderName,
+        aiAncestorExcluded: ancestorExcluded,
       });
     }
   }
@@ -1448,29 +1457,21 @@ export async function listCloudSkillDocsIndex(
 
   const ownFolderMap = new Map(ownFolders.map((f) => [f.id, f]));
   const ownFolderEvalCache = new Map<string, ReturnType<typeof evaluateCloudDocFolderSkillChain>>();
-  const getOwnFolderEval = (folderId: string) => {
-    let cached = ownFolderEvalCache.get(folderId);
-    if (!cached) {
-      cached = evaluateCloudDocFolderSkillChain(folderId, ownFolderMap, (f) => f.parentId === null);
-      ownFolderEvalCache.set(folderId, cached);
-    }
-    return cached;
-  };
+  const getOwnFolderEval = (folderId: string) => evaluateCloudDocFolderSkillChain(
+    folderId,
+    ownFolderMap,
+    (f) => f.parentId === null,
+    ownFolderEvalCache,
+  );
 
   const sharedFolderMap = new Map(shared.sharedFolders.map((f) => [f.id, f]));
   const sharedFolderEvalCache = new Map<string, ReturnType<typeof evaluateCloudDocFolderSkillChain>>();
-  const getSharedFolderEval = (folderId: string) => {
-    let cached = sharedFolderEvalCache.get(folderId);
-    if (!cached) {
-      cached = evaluateCloudDocFolderSkillChain(
-        folderId,
-        sharedFolderMap,
-        (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
-      );
-      sharedFolderEvalCache.set(folderId, cached);
-    }
-    return cached;
-  };
+  const getSharedFolderEval = (folderId: string) => evaluateCloudDocFolderSkillChain(
+    folderId,
+    sharedFolderMap,
+    (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
+    sharedFolderEvalCache,
+  );
 
   // Full owner folder-chain exclude check so unshared excluded ancestors block descendant pins / direct shares
   const ownerChainExcludedCache = new Map<string, boolean>();

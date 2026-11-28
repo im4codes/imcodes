@@ -19,6 +19,7 @@ import {
   type CloudDocShareRow,
 } from '../src/db/cloud-docs.js';
 import {
+  CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS,
   CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
   CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
   extractCloudDocAiSummary,
@@ -843,5 +844,137 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     mem.users.get('user-bob')!.sessions_valid_after = Date.now() + 10_000;
     const revokedRes = await app.request(downloadPath);
     expect(revokedRes.status).toBe(403);
+  });
+
+  it('caps >30 short docs to 20, handles 3000/3001 budget edge accurately, blocks 65-level excluded ancestors, and projects aiAncestorExcluded on shared items', async () => {
+    const now = Date.now();
+    // 1. 31 short root docs -> folded at CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS (20)
+    mem.folders.set('f_short_root', { id: 'f_short_root', user_id: 'owner-1', parent_id: null, name: 'skills', ai_index_mode: 'auto', created_at: now, updated_at: now });
+    for (let i = 0; i < 31; i += 1) {
+      mem.docs.set(`d_short_${i}`, {
+        id: `d_short_${i}`, user_id: 'owner-1', folder_id: 'f_short_root', name: `s${i}.md`, ext: '.md', mime_type: 'text/markdown',
+        size_bytes: 5, content_sha256: 'h', storage_key: `k/s${i}`, doc_version: 1, ai_index_mode: 'auto', ai_summary: '',
+        created_at: now + i, updated_at: now + i, last_opened_at: null,
+      });
+    }
+    const shortIdx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    expect(shortIdx.totalMatched).toBe(31);
+    expect(shortIdx.truncated).toBe(true);
+    expect(shortIdx.docs).toHaveLength(CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS);
+    const shortRendered = buildStartupCloudSkillDocsText(shortIdx);
+    expect(shortRendered.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+    for (const d of shortIdx.docs) {
+      expect(shortRendered).toContain(d.id);
+    }
+
+    // 2. Exact 3000/3001 boundary test: find exact 3000-char untruncated payload, then +1 char -> 3001 overflow
+    const edgeDocCount = 20;
+    const setupBoundaryDocs = (lastDocExtraChars: number, baseSummaryLen: number) => {
+      mem.folders.clear();
+      mem.docs.clear();
+      mem.folders.set('f_edge', { id: 'f_edge', user_id: 'owner-1', parent_id: null, name: 'skills', ai_index_mode: 'auto', created_at: now, updated_at: now });
+      for (let i = 0; i < edgeDocCount; i += 1) {
+        const len = i === edgeDocCount - 1 ? baseSummaryLen + lastDocExtraChars : baseSummaryLen;
+        mem.docs.set(`d_edge_${String(i).padStart(2, '0')}`, {
+          id: `d_edge_${String(i).padStart(2, '0')}`, user_id: 'owner-1', folder_id: 'f_edge', name: `SkillEdgeDoc-${i}.md`, ext: '.md', mime_type: 'text/markdown',
+          size_bytes: 5, content_sha256: 'h', storage_key: `k/e${i}`, doc_version: 1, ai_index_mode: 'auto',
+          ai_summary: 'X'.repeat(len),
+          created_at: now + i, updated_at: now + i, last_opened_at: null,
+        });
+      }
+    };
+
+    let baseLen = 20;
+    let foundOverflow = false;
+    for (let tryLen = 20; tryLen <= 120; tryLen += 1) {
+      setupBoundaryDocs(0, tryLen);
+      const probe = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+      if (probe.truncated) {
+        baseLen = tryLen - 1;
+        foundOverflow = true;
+        break;
+      }
+    }
+    expect(foundOverflow).toBe(true);
+    setupBoundaryDocs(0, baseLen);
+    const fitBaseIdx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    expect(fitBaseIdx.truncated).toBe(false);
+    expect(fitBaseIdx.docs).toHaveLength(edgeDocCount);
+    const fitBaseText = buildStartupCloudSkillDocsText(fitBaseIdx);
+    const exactDelta = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - fitBaseText.length;
+    expect(exactDelta).toBeGreaterThanOrEqual(0);
+    expect(exactDelta).toBeLessThan(edgeDocCount + 5);
+
+    // Exact 3000 chars: all 20 docs kept, not truncated
+    setupBoundaryDocs(exactDelta, baseLen);
+    const exact3000Idx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    const exact3000Text = buildStartupCloudSkillDocsText(exact3000Idx);
+    expect(exact3000Idx.truncated).toBe(false);
+    expect(exact3000Idx.docs).toHaveLength(edgeDocCount);
+    expect(exact3000Text.length).toBe(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+
+    // +1 char (3001 raw): must fold/truncate (with folded folder hint), startup renders all returned docs without silent drop <= 3000
+    setupBoundaryDocs(exactDelta + 1, baseLen);
+    const over3001Idx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    const over3001Text = buildStartupCloudSkillDocsText(over3001Idx);
+    expect(over3001Idx.truncated).toBe(true);
+    expect(over3001Idx.docs.length).toBeLessThan(edgeDocCount);
+    expect(over3001Idx.docs.length).toBeGreaterThan(0);
+    expect(over3001Text.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+    for (const d of over3001Idx.docs) {
+      expect(over3001Text).toContain(d.id);
+    }
+    for (const f of over3001Idx.foldedFolders) {
+      expect(over3001Text).toContain(f.id);
+    }
+
+    // 3. 65-level deep nested folder chain where root (65th ancestor) is excluded and leaf has pinned doc
+    mem.folders.clear();
+    mem.docs.clear();
+    mem.shares.clear();
+    let parentId: string | null = null;
+    for (let depth = 1; depth <= 65; depth += 1) {
+      const fid = `f_deep_${depth}`;
+      mem.folders.set(fid, {
+        id: fid,
+        user_id: 'owner-1',
+        parent_id: parentId,
+        name: depth === 1 ? 'RootExcl65' : `Lvl${depth}`,
+        ai_index_mode: depth === 1 ? 'exclude' : 'auto',
+        created_at: now,
+        updated_at: now,
+      });
+      parentId = fid;
+    }
+    mem.docs.set('d_deep_pin_65', {
+      id: 'd_deep_pin_65', user_id: 'owner-1', folder_id: 'f_deep_65', name: 'DeepPin.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 5, content_sha256: 'h', storage_key: 'k/deep', doc_version: 1, ai_index_mode: 'pin', ai_summary: 'Must be excluded at depth 65',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    const deepIdx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    expect(deepIdx.docs.map((d) => d.id)).not.toContain('d_deep_pin_65');
+    expect(deepIdx.totalMatched).toBe(0);
+
+    // 4. Shared projection: unshared private exclude ancestor projects aiAncestorExcluded=true onto shared sub-folder and direct-shared doc
+    mem.folders.set('f_priv_excl_parent', { id: 'f_priv_excl_parent', user_id: 'owner-1', parent_id: null, name: 'PrivExclRoot', ai_index_mode: 'exclude', created_at: now, updated_at: now });
+    mem.folders.set('f_shared_sub_under_excl', { id: 'f_shared_sub_under_excl', user_id: 'owner-1', parent_id: 'f_priv_excl_parent', name: 'Skills', ai_index_mode: 'pin', created_at: now, updated_at: now });
+    mem.docs.set('d_shared_direct_under_excl', {
+      id: 'd_shared_direct_under_excl', user_id: 'owner-1', folder_id: 'f_priv_excl_parent', name: 'SKILL.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 5, content_sha256: 'h', storage_key: 'k/sd', doc_version: 1, ai_index_mode: 'pin', ai_summary: 'Should project aiAncestorExcluded',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    mem.shares.set('sh_sub_excl', {
+      id: 'sh_sub_excl', target_kind: 'folder', target_id: 'f_shared_sub_under_excl', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    mem.shares.set('sh_doc_excl', {
+      id: 'sh_doc_excl', target_kind: 'doc', target_id: 'd_shared_direct_under_excl', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    const bobShared = await listSharedCloudItemsForUser(mem.db, 'user-bob', { allFolders: true });
+    expect(bobShared.sharedFolders.find((f) => f.id === 'f_shared_sub_under_excl')?.aiAncestorExcluded).toBe(true);
+    expect(bobShared.sharedDocs.find((d) => d.id === 'd_shared_direct_under_excl')?.aiAncestorExcluded).toBe(true);
   });
 });

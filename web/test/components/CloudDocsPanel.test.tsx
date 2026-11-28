@@ -2715,4 +2715,49 @@ describe('CloudDocsPanel', () => {
       expect(updateCloudDocApiMock).toHaveBeenCalledWith('doc-plain', { aiIndexMode: 'pin' });
     });
   });
+
+  it('hides AI Skill badges in Shared tab when owner private ancestor is excluded (aiAncestorExcluded=true)', async () => {
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [],
+      docs: [],
+      sharedFolders: [
+        {
+          id: 'sf-excl', userId: 'u-alice', parentId: 'priv-excl-parent', name: 'Skills', aiIndexMode: 'pin',
+          aiAncestorExcluded: true, createdAt: 1, updatedAt: 1, role: 'viewer', allowDownload: true,
+          ownerName: 'Alice', ownerUsername: 'alice', sharedTeamName: null,
+        },
+        {
+          id: 'sf-ok', userId: 'u-alice', parentId: 'priv-ok-parent', name: 'Skills', aiIndexMode: 'auto',
+          aiAncestorExcluded: false, createdAt: 1, updatedAt: 1, role: 'viewer', allowDownload: true,
+          ownerName: 'Alice', ownerUsername: 'alice', sharedTeamName: null,
+        },
+      ],
+      sharedDocs: [
+        {
+          id: 'sd-excl', userId: 'u-alice', folderId: 'priv-excl-parent', name: 'SKILL.md', ext: '.md',
+          mimeType: 'text/markdown', sizeBytes: 10, docVersion: 1, aiIndexMode: 'pin', aiSummary: 'Hidden',
+          aiAncestorExcluded: true, createdAt: 1, updatedAt: 1, lastOpenedAt: null,
+          role: 'viewer', allowDownload: true, ownerName: 'Alice', ownerUsername: 'alice',
+          sharedVia: 'doc', sharedTeamName: null, folderName: null,
+        },
+        {
+          id: 'sd-ok', userId: 'u-alice', folderId: null, name: 'SKILL.md', ext: '.md',
+          mimeType: 'text/markdown', sizeBytes: 10, docVersion: 1, aiIndexMode: 'auto', aiSummary: 'Visible',
+          aiAncestorExcluded: false, createdAt: 1, updatedAt: 1, lastOpenedAt: null,
+          role: 'viewer', allowDownload: true, ownerName: 'Alice', ownerUsername: 'alice',
+          sharedVia: 'doc', sharedTeamName: null, folderName: null,
+        },
+      ],
+    });
+
+    render(<CloudDocsPanel initialTab="shared" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('shared-cloud-folder-row-sf-excl')).toBeTruthy();
+      expect(screen.getByTestId('shared-cloud-folder-ai-badge-sf-ok')).toBeTruthy();
+      expect(screen.getByTestId('shared-cloud-doc-ai-badge-sd-ok')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('shared-cloud-folder-ai-badge-sf-excl')).toBeNull();
+    expect(screen.queryByTestId('shared-cloud-doc-ai-badge-sd-excl')).toBeNull();
+  });
 });
