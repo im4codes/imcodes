@@ -60,10 +60,12 @@ class FakeDaemonWs {
   }
 }
 
-async function waitFor<T>(fn: () => T | undefined | null, timeoutMs = 2000): Promise<T> {
+let addedEnterpriseCol = false;
+
+async function waitFor<T>(fn: () => T | Promise<T | undefined | null> | undefined | null, timeoutMs = 2000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const val = fn();
+    const val = await fn();
     if (val) return val;
     await new Promise((r) => setTimeout(r, 10));
   }
@@ -75,7 +77,14 @@ beforeAll(async () => {
   db2 = createDatabase(process.env.TEST_DATABASE_URL!);
   await runMigrations(db);
   // Simulate optional enterprise column so standalone migrations + enterprise checks both run in PG
-  await db.exec('ALTER TABLE users ADD COLUMN IF NOT EXISTS managed_enterprise_id TEXT');
+  const entCol = await db.queryOne<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'managed_enterprise_id'`,
+  );
+  if (!entCol) {
+    await db.exec('ALTER TABLE users ADD COLUMN IF NOT EXISTS managed_enterprise_id TEXT');
+    addedEnterpriseCol = true;
+  }
 
   await createUser(db, OWNER_ID);
   await createUser(db, PART_PERS_ID);
@@ -106,6 +115,12 @@ afterEach(() => {
 });
 
 afterAll(async () => {
+  await db.execute('DELETE FROM session_shares WHERE id = $1', ['share-outbox-part']).catch(() => {});
+  await db.execute('DELETE FROM servers WHERE id = $1', [SERVER_ID]).catch(() => {});
+  await db.execute('DELETE FROM users WHERE id = ANY($1::text[])', [[OWNER_ID, PART_PERS_ID, CREATOR_EE_ID]]).catch(() => {});
+  if (addedEnterpriseCol) {
+    await db.exec('ALTER TABLE users DROP COLUMN IF EXISTS managed_enterprise_id').catch(() => {});
+  }
   await db.close();
   await db2.close();
 });
@@ -164,7 +179,7 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       await db.execute(
         `INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind)
          VALUES ($1, $2, 'sending', $3, $4, $5, 'scheduled')`,
-        [`exec-pg-paused-${i}`, jid, JSON.stringify({ triggerKind: 'scheduled' }), now - 500_000 + i, now - 10_000, 'scheduled'],
+        [`exec-pg-paused-${i}`, jid, JSON.stringify({ triggerKind: 'scheduled' }), now - 500_000 + i, now - 10_000],
       );
     }
 
@@ -172,7 +187,7 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     await db.execute(
       `INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind)
        VALUES ($1, $2, 'sending', $3, $4, $5, 'manual')`,
-      ['exec-pg-manual-paused', 'job-pg-paused-0', JSON.stringify({ triggerKind: 'manual' }), now - 100_000, now - 1000, 'manual'],
+      ['exec-pg-manual-paused', 'job-pg-paused-0', JSON.stringify({ triggerKind: 'manual' }), now - 100_000, now - 1000],
     );
 
     // Add 56th active scheduled execution created LATER -> must dispatch in this single tick!
@@ -186,7 +201,7 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     await db.execute(
       `INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind)
        VALUES ($1, $2, 'sending', $3, $4, $5, 'scheduled')`,
-      ['exec-pg-active-56', activeJobId, JSON.stringify({ triggerKind: 'scheduled' }), now - 50_000, now - 1000, 'scheduled'],
+      ['exec-pg-active-56', activeJobId, JSON.stringify({ triggerKind: 'scheduled' }), now - 50_000, now - 1000],
     );
 
     const bridge = WsBridge.get(SERVER_ID);
@@ -297,7 +312,7 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     const fakeWs = new FakeDaemonWs();
     bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
     fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
-    await waitFor(() => fakeWs.sent.find((s) => s.includes('auth_ok')));
+    await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
     fakeWs.sent.length = 0;
 
     // 1. Throwing socket.send must revert sending -> pending_dispatch with same executionId & empty reconnect queue
@@ -334,8 +349,10 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       status: 'error',
       detail: 'result-for-A',
     }));
-    await waitFor(async () => undefined, 50).catch(() => {});
-    const rowA = await db.queryOne<{ status: string; detail: string }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execA.id]);
+    const rowA = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string; detail: string }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execA.id]);
+      return r?.status === 'error' ? r : null;
+    });
     const rowB = await db.queryOne<{ status: string; detail: string }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-b-pending']);
     expect(rowA).toEqual({ status: 'error', detail: 'result-for-A' });
     expect(rowB?.status).toBe('pending_dispatch');
@@ -349,7 +366,7 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       status: 'dispatched',
       detail: 'late-after-cancel',
     }));
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 80));
     const rowC = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-c-cancelled']);
     expect(rowC).toEqual({ status: 'cancelled', detail: null });
 
