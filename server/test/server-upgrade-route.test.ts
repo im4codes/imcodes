@@ -108,6 +108,7 @@ describe('server routes', () => {
   it('GET /api/server returns persisted daemonVersion', async () => {
     mockGetFullServersByUserId.mockResolvedValue([{
       id: 'srv-1',
+      user_id: 'user-1',
       name: 'Alpha',
       status: 'online',
       last_heartbeat_at: 123,
@@ -128,6 +129,8 @@ describe('server routes', () => {
         daemonVersion: '2026.5.2047-dev.2025',
         latestDaemonVersion: null,
         createdAt: 99,
+        isOwner: true,
+        blockMyPrivateDevices: false,
       }],
     });
   });
@@ -181,6 +184,7 @@ describe('server routes', () => {
     process.env.APP_VERSION = '2026.4.905-dev.877';
     mockGetFullServersByUserId.mockResolvedValue([{
       id: 'srv-1',
+      user_id: 'user-1',
       name: 'Alpha',
       daemon_version: '2026.4.904-dev.876',
     }]);
@@ -195,6 +199,8 @@ describe('server routes', () => {
         name: 'Alpha',
         daemonVersion: '2026.4.904-dev.876',
         latestDaemonVersion: '2026.4.905-dev.877',
+        isOwner: true,
+        blockMyPrivateDevices: false,
       }],
     });
   });
