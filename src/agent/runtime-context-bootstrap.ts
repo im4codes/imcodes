@@ -57,6 +57,9 @@ export interface TransportContextBootstrapInput {
   transportConfig?: Record<string, unknown> | null;
   /** When true, skip the expensive startup-memory build step entirely. */
   startupMemoryAlreadyInjected?: boolean;
+  /** Independent of `startupMemoryAlreadyInjected`: skip Cloud Skill Docs fetch/injection
+   *  once already delivered for this provider conversation. */
+  cloudSkillDocsAlreadyDelivered?: boolean;
   /**
    * Called as soon as the namespace is known — before any context-store call (freshness,
    * memory-injection toggle, startup memory). A launch that has to give up on the full
@@ -131,11 +134,12 @@ export async function resolveTransportContextBootstrap(
   input: TransportContextBootstrapInput,
 ): Promise<TransportContextBootstrap> {
   const projectDir = input.projectDir?.trim();
+  const cloudDocsDelivered = input.cloudSkillDocsAlreadyDelivered === true;
   const explicitNamespace = parseExplicitContextNamespace(input.transportConfig);
   if (explicitNamespace) {
     return await buildBootstrapResult(explicitNamespace, {
       diagnostics: ['namespace:explicit'],
-    }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+    }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered);
   }
 
   let originUrl: string | null | undefined;
@@ -162,7 +166,7 @@ export async function resolveTransportContextBootstrap(
             remoteProcessedFreshness: resolved.remoteProcessedFreshness,
             retryExhausted: resolved.retryExhausted,
             sharedPolicyOverride: resolved.sharedPolicyOverride,
-          }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+          }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered);
         }
         const personalNamespace: ContextNamespace = {
           scope: 'personal',
@@ -172,7 +176,7 @@ export async function resolveTransportContextBootstrap(
           diagnostics: ['namespace:server-personal-fallback', ...(resolved?.diagnostics ?? [])],
           remoteProcessedFreshness: resolved?.remoteProcessedFreshness,
           retryExhausted: resolved?.retryExhausted,
-        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered);
       } catch {
         const personalNamespace: ContextNamespace = {
           scope: 'personal',
@@ -180,7 +184,7 @@ export async function resolveTransportContextBootstrap(
         };
         return await buildBootstrapResult(personalNamespace, {
           diagnostics: ['namespace:server-resolution-failed', 'namespace:git-origin'],
-        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+        }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered);
       }
     }
   }
@@ -191,7 +195,7 @@ export async function resolveTransportContextBootstrap(
   };
   return await buildBootstrapResult(fallbackNamespace, {
     diagnostics: [`namespace:${canonical.kind}`],
-  }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved);
+  }, input.startupMemoryAlreadyInjected, projectDir, input.sessionId, input.providerId, input.serverId, input.trustedOwnerId, input.onNamespaceResolved, cloudDocsDelivered);
 }
 
 async function buildBootstrapResult(
@@ -204,6 +208,7 @@ async function buildBootstrapResult(
   serverId?: string,
   trustedOwnerId?: string,
   onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void,
+  cloudSkillDocsAlreadyDelivered = false,
 ): Promise<TransportContextBootstrap> {
   try {
     onNamespaceResolved?.({ namespace, ...extras, diagnostics: [...(extras.diagnostics ?? [])] });
@@ -220,12 +225,14 @@ async function buildBootstrapResult(
   const memoryInjectionEnabled = daemonMemoryEnabled
     ? await isMemoryInjectionEnabled(namespace).catch(() => true)
     : false;
+  const includeCloudSkillDocs = !cloudSkillDocsAlreadyDelivered;
   const startupMemory = (skipStartupMemory || !memoryInjectionEnabled)
     ? await buildTransportStartupMemory(namespace, {
         projectDir, sessionId, providerId, serverId, trustedOwnerId,
         managedSkillsOnly: true,
+        includeCloudSkillDocs,
       })
-    : await buildTransportStartupMemoryForBootstrap(namespace, projectDir, sessionId, providerId, serverId, trustedOwnerId);
+    : await buildTransportStartupMemoryForBootstrap(namespace, projectDir, sessionId, providerId, serverId, trustedOwnerId, includeCloudSkillDocs);
   let localProcessedFreshness: ContextFreshness | undefined;
   const diagnostics = [...(extras.diagnostics ?? [])];
   if (daemonMemoryEnabled) {
@@ -354,13 +361,16 @@ async function buildTransportStartupMemoryForBootstrap(
   providerId?: string,
   serverId?: string,
   trustedOwnerId?: string,
+  includeCloudSkillDocs = true,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
   const credentials = getSharedContextRuntimeCredentials();
   const [remoteItems, cloudSkillDocsResult] = await Promise.all([
     credentials
       ? fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS }).catch(() => [])
       : Promise.resolve([] as MemorySearchResultItem[]),
-    fetchTurnScopedCloudSkillDocs({ sessionId }),
+    includeCloudSkillDocs
+      ? fetchTurnScopedCloudSkillDocs({ sessionId })
+      : Promise.resolve({ index: null, binding: undefined }),
   ]);
   return buildTransportStartupMemory(namespace, {
     projectDir,
@@ -368,6 +378,7 @@ async function buildTransportStartupMemoryForBootstrap(
     providerId,
     serverId,
     trustedOwnerId,
+    includeCloudSkillDocs,
     remoteItems,
     cloudSkillDocsIndex: cloudSkillDocsResult.index,
     ...(cloudSkillDocsResult.binding ? { cloudSkillDocsBinding: cloudSkillDocsResult.binding } : {}),

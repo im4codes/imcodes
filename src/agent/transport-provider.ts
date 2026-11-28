@@ -403,6 +403,10 @@ export interface SessionConfig extends SessionIncognitoConfig {
    *  already received startup memory in a prior run). The runtime still emits
    *  the timeline status card so the UI knows it was deliberately skipped. */
   startupMemoryAlreadyInjected?: boolean;
+  /** Independent of `startupMemoryAlreadyInjected`: when true, Cloud Skill Docs
+   *  index has already been delivered in a prior run of this provider conversation
+   *  and must not be re-fetched or re-injected on restore/restart. */
+  cloudSkillDocsAlreadyDelivered?: boolean;
   /** One-shot cross-vendor context, delivered as message-side preamble. */
   pendingHandoff?: CrossVendorHandoffPack;
 }

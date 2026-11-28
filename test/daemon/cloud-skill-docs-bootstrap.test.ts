@@ -23,6 +23,8 @@ import { resetAllSummarySyncHistories } from '../../src/context/summary-sync-his
 import { configureSharedContextRuntime } from '../../src/context/shared-context-runtime.js';
 import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
 import { setMemoryInjectionEnabled } from '../../src/context/memory-injection-toggle.js';
+import { getSession, removeSession, upsertSession } from '../../src/store/session-store.js';
+import { EXECUTION_CLONE_IDENTITY_DENYLIST } from '../../src/daemon/execution-clone.js';
 import { runCloudDocsCli } from '../../src/cli/cloud-docs.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -447,6 +449,182 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     expect(p6.startupMemory).toBeUndefined();
 
     await rt.kill();
+  });
+
+  it('persists cloudSkillDocsStartupDelivered independently across cold restore, T+61s production resolver refresh, and legacy-sent shadow diagnostics', async () => {
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-prod-refresh.json'));
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-prod-once' });
+    setMemoryDaemonEnabled(false);
+
+    let onCompleteCb: ((s: string, m: AgentMessage) => void) | undefined;
+    const prov = {
+      id: 'test-transport',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn().mockImplementation(async () => {
+        queueMicrotask(() => {
+          onCompleteCb?.('prov-prod', {
+            id: `msg-${Math.random()}`,
+            role: 'assistant',
+            content: 'ok',
+            timestamp: Date.now(),
+          } as unknown as AgentMessage);
+        });
+      }),
+      cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('prov-prod'),
+      endSession: vi.fn(),
+      onDelta: (_cb: (s: string, d: MessageDelta) => void) => () => undefined,
+      onComplete: (cb: (s: string, m: AgentMessage) => void) => {
+        onCompleteCb = cb;
+        return () => undefined;
+      },
+      onError: (_cb: (s: string, e: ProviderError) => void) => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: (_cb: (s: string, s2: ProviderStatusUpdate) => void) => () => undefined,
+      onUsage: (_cb: (s: string, u: ProviderUsageUpdate) => void) => () => undefined,
+      onToolCall: (_cb: (s: string, t: ToolCallEvent) => void) => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as unknown as TransportProvider;
+
+    const ns = { scope: 'personal' as const, projectId: 'github.com/acme/demo', userId: 'owner-1' };
+    const sessionName = 'deck_cloud_docs_prod_persist';
+    removeSession(sessionName);
+    try {
+      expect(EXECUTION_CLONE_IDENTITY_DENYLIST).toContain('cloudSkillDocsStartupDelivered');
+      upsertSession({
+        name: sessionName,
+        projectName: 'demo',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const wireProdCallbacks = (rt: TransportSessionRuntime, fresh = false) => {
+        rt.onStartupMemoryInjected = () => {
+          const cur = getSession(sessionName);
+          if (cur && cur.startupMemoryInjected !== true) {
+            upsertSession({ ...cur, startupMemoryInjected: true, updatedAt: Date.now() });
+          }
+        };
+        rt.onCloudSkillDocsStartupDelivered = () => {
+          const cur = getSession(sessionName);
+          if (cur && cur.cloudSkillDocsStartupDelivered !== true) {
+            upsertSession({ ...cur, cloudSkillDocsStartupDelivered: true, updatedAt: Date.now() });
+          }
+        };
+        rt.setContextBootstrapResolver((refreshOpts) => {
+          const live = getSession(sessionName);
+          return resolveTransportContextBootstrap({
+            projectDir: tempDir,
+            sessionId: sessionName,
+            providerId: 'test-transport',
+            transportConfig: { sharedContextNamespace: ns },
+            startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true
+              || (!fresh && live?.startupMemoryInjected === true),
+            cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
+              || (!fresh && live?.cloudSkillDocsStartupDelivered === true),
+          });
+        });
+      };
+
+      // 1. legacy-sent (runtimeSend=0) MUST NOT mark cloudSkillDocsStartupDelivered=true
+      vi.stubEnv('IMCODES_SHARED_CONTEXT_RUNTIME_SEND', '0');
+      const rt1 = new TransportSessionRuntime(prov, sessionName);
+      wireProdCallbacks(rt1);
+      await rt1.initialize({ sessionKey: sessionName, cloudSkillDocsAlreadyDelivered: false });
+      rt1.send('Turn 1 legacy-sent', 'm-leg-1');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      expect(prov.send).toHaveBeenNthCalledWith(1, 'prov-prod', 'Turn 1 legacy-sent');
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBeUndefined();
+
+      // Re-enable runtimeSend=1 -> Turn 2 delivers cloud docs ONCE & persists cloudSkillDocsStartupDelivered=true
+      vi.stubEnv('IMCODES_SHARED_CONTEXT_RUNTIME_SEND', '1');
+      requestLog = [];
+      rt1.send('Turn 2 runtimeSend enabled', 'm-real-2');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const p2 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[1]![1] as { messagePreamble?: string };
+      expect(p2.messagePreamble ?? '').toContain('Zero-downtime deploy steps');
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
+      expect(getSession(sessionName)?.startupMemoryInjected).toBeUndefined();
+
+      // T+61s: expire cache completely, call Turn 3 via REAL resolveTransportContextBootstrap -> ZERO GETs & ZERO cloud docs
+      const baseNow = Date.now();
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow + 61_000);
+      __clearCloudSkillDocsIndexCacheForTests();
+      requestLog = [];
+      rt1.send('Turn 3 at T+61s', 'm-t61-3');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      nowSpy.mockRestore();
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      const p3 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { startupMemory?: unknown };
+      expect(p3.startupMemory).toBeUndefined();
+      await rt1.kill();
+
+      // 2. Cold restore of memory-off session that ALREADY delivered cloud docs (startupMemoryInjected=undefined, cloudSkillDocsStartupDelivered=true) -> ZERO GETs
+      __clearCloudSkillDocsIndexCacheForTests();
+      requestLog = [];
+      const rtMemOffRestore = new TransportSessionRuntime(prov, sessionName);
+      wireProdCallbacks(rtMemOffRestore);
+      await rtMemOffRestore.initialize({
+        sessionKey: sessionName,
+        startupMemoryAlreadyInjected: getSession(sessionName)?.startupMemoryInjected === true,
+        cloudSkillDocsAlreadyDelivered: getSession(sessionName)?.cloudSkillDocsStartupDelivered === true,
+      });
+      rtMemOffRestore.send('Turn after memory-off cold restore', 'm-restore-memoff');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      const p4 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[3]![1] as { startupMemory?: unknown };
+      expect(p4.startupMemory).toBeUndefined();
+      await rtMemOffRestore.kill();
+
+      // 3. Cold restore of older/404 record (startupMemoryInjected=true, cloudSkillDocsStartupDelivered=undefined) -> delivers cloud docs ONCE, keeps 0 follow-ups at T+61s
+      const curForLegacy = getSession(sessionName)!;
+      upsertSession({ ...curForLegacy, startupMemoryInjected: true, cloudSkillDocsStartupDelivered: undefined, updatedAt: Date.now() });
+      __clearCloudSkillDocsIndexCacheForTests();
+      requestLog = [];
+      const rtLegacyRestore = new TransportSessionRuntime(prov, sessionName);
+      wireProdCallbacks(rtLegacyRestore);
+      await rtLegacyRestore.initialize({
+        sessionKey: sessionName,
+        startupMemoryAlreadyInjected: getSession(sessionName)?.startupMemoryInjected === true,
+        cloudSkillDocsAlreadyDelivered: getSession(sessionName)?.cloudSkillDocsStartupDelivered === true,
+      });
+      rtLegacyRestore.send('Turn 1 on legacy session with cloudDocs=undefined', 'm-legacy-restore-1');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+      const p5 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[4]![1] as { messagePreamble?: string };
+      expect(p5.messagePreamble ?? '').toContain('Zero-downtime deploy steps');
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index').length).toBeGreaterThanOrEqual(1);
+
+      // Follow-up at T+61s after legacy restore -> ZERO GETs
+      __clearCloudSkillDocsIndexCacheForTests();
+      requestLog = [];
+      rtLegacyRestore.send('Turn 2 after legacy restore T+61s', 'm-legacy-restore-2');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      const p6 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[5]![1] as { startupMemory?: unknown };
+      expect(p6.startupMemory).toBeUndefined();
+      await rtLegacyRestore.kill();
+    } finally {
+      removeSession(sessionName);
+    }
   });
 
   it('preserves structured catalogs under processed_remote without remote memory and never leaks filtered local memory containing skill headers', () => {

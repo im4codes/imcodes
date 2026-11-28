@@ -2721,6 +2721,13 @@ function wireTransportCallbacks(
     upsertSession({ ...existing, startupMemoryInjected: true, updatedAt: Date.now() });
     logger.info({ sessionName }, 'Persisted startupMemoryInjected flag');
   };
+  runtime.onCloudSkillDocsStartupDelivered = () => {
+    const existing = getSession(sessionName);
+    if (!existing) return;
+    if (existing.cloudSkillDocsStartupDelivered === true) return;
+    upsertSession({ ...existing, cloudSkillDocsStartupDelivered: true, updatedAt: Date.now() });
+    logger.info({ sessionName }, 'Persisted cloudSkillDocsStartupDelivered flag');
+  };
 }
 
 function mergeSessionContextBootstrap(next: SessionRecord, info: SessionInfoUpdate): boolean {
@@ -3806,6 +3813,7 @@ export async function restoreTransportSessions(
             ? s.providerResumeId
             : undefined;
       const preserveStartupMemoryOnRestore = s.startupMemoryInjected === true;
+      const preserveCloudDocsOnRestore = !freshOnRestore && s.cloudSkillDocsStartupDelivered === true;
       if (freshQoderRestore) {
         logger.info({
           session: s.name,
@@ -3826,18 +3834,26 @@ export async function restoreTransportSessions(
       let hermesPresetConfig: HermesPresetConfig | undefined;
       const boundServerId = await loadBoundServerIdForManagedMcp();
       const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
-      const resolveRuntimeContextBootstrap = (onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void) => resolveTransportContextBootstrap({
-        projectDir: s.projectDir,
-        sessionId: s.name,
-        providerId: provider.id,
-        serverId: boundServerId,
-        trustedOwnerId: capabilityOwnerId,
-        transportConfig: getSession(s.name)?.transportConfig ?? s.transportConfig ?? {},
-        startupMemoryAlreadyInjected: preserveStartupMemoryOnRestore,
-        ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
-      });
+      const resolveRuntimeContextBootstrap = (
+        onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void,
+        refreshOpts?: { cloudSkillDocsAlreadyDelivered?: boolean; startupMemoryAlreadyInjected?: boolean },
+      ) => {
+        const liveSession = getSession(s.name);
+        return resolveTransportContextBootstrap({
+          projectDir: s.projectDir,
+          sessionId: s.name,
+          providerId: provider.id,
+          serverId: boundServerId,
+          trustedOwnerId: capabilityOwnerId,
+          transportConfig: liveSession?.transportConfig ?? s.transportConfig ?? {},
+          startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true || preserveStartupMemoryOnRestore,
+          cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
+            || (!freshOnRestore && (liveSession?.cloudSkillDocsStartupDelivered === true || preserveCloudDocsOnRestore)),
+          ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
+        });
+      };
       const { bootstrap: contextBootstrap, deferred: deferredContextBootstrap } = await resolveLaunchContextBootstrap(s.name, resolveRuntimeContextBootstrap);
-      runtime.setContextBootstrapResolver(() => resolveRuntimeContextBootstrap());
+      runtime.setContextBootstrapResolver((refreshOpts) => resolveRuntimeContextBootstrap(undefined, refreshOpts));
       if (deferredContextBootstrap) runtime.deferContextBootstrap(deferredContextBootstrap);
       if (isClaudeCodeSdkAgentType(s.providerId) && s.ccPreset) {
         const { resolvePresetEnv, getPresetTransportOverrides } = await import('../daemon/cc-presets.js');
@@ -4023,6 +4039,7 @@ export async function restoreTransportSessions(
         // yet delivered it (e.g. daemon crashed mid-first-turn). Otherwise the
         // conversation already has its history preamble and we must not repeat it.
         startupMemoryAlreadyInjected: preserveStartupMemoryOnRestore,
+        cloudSkillDocsAlreadyDelivered: preserveCloudDocsOnRestore,
       });
       if (rejectStaleRestoreInstance('after_runtime_initialize')) {
         await runtime.kill({ detachProviderSession: true }).catch((err) => {
@@ -4058,7 +4075,7 @@ export async function restoreTransportSessions(
         ...(s.providerId === AGY_SDK_PROVIDER_ID ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
         state: 'idle',
         updatedAt: Date.now(),
-        ...(freshOnRestore ? { summarySyncFingerprints: undefined } : {}),
+        ...(freshOnRestore ? { summarySyncFingerprints: undefined, cloudSkillDocsStartupDelivered: undefined } : {}),
         ...(freshQoderRestore
           ? { providerResumeId: undefined }
           : {}),
@@ -4529,22 +4546,31 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   // below, causing a TDZ `Cannot access before initialization` at launch —
   // see commit f13c511 which moved the read site without moving the decl.
   const preserveStartupMemoryInject = !opts.fresh && existing?.startupMemoryInjected === true;
+  const preserveCloudDocsDelivered = !opts.fresh && existing?.cloudSkillDocsStartupDelivered === true;
   const boundServerId = await loadBoundServerIdForManagedMcp();
   const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
-  const resolveRuntimeContextBootstrap = (onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void) => resolveTransportContextBootstrap({
-    projectDir,
-    sessionId: name,
-    providerId: provider.id,
-    serverId: boundServerId,
-    trustedOwnerId: capabilityOwnerId,
-    transportConfig: getSession(name)?.transportConfig ?? effectiveTransportConfig ?? {},
-    startupMemoryAlreadyInjected: preserveStartupMemoryInject,
-    ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
-  });
+  const resolveRuntimeContextBootstrap = (
+    onNamespaceResolved?: (stage: TransportContextNamespaceStage) => void,
+    refreshOpts?: { cloudSkillDocsAlreadyDelivered?: boolean; startupMemoryAlreadyInjected?: boolean },
+  ) => {
+    const liveSession = getSession(name);
+    return resolveTransportContextBootstrap({
+      projectDir,
+      sessionId: name,
+      providerId: provider.id,
+      serverId: boundServerId,
+      trustedOwnerId: capabilityOwnerId,
+      transportConfig: liveSession?.transportConfig ?? effectiveTransportConfig ?? {},
+      startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true || preserveStartupMemoryInject,
+      cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
+        || (!opts.fresh && (liveSession?.cloudSkillDocsStartupDelivered === true || preserveCloudDocsDelivered)),
+      ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
+    });
+  };
   const { bootstrap: contextBootstrap, deferred: deferredContextBootstrap } = opts.incognito
     ? { bootstrap: {}, deferred: undefined }
     : await resolveLaunchContextBootstrap(name, resolveRuntimeContextBootstrap);
-  if (!opts.incognito) runtime.setContextBootstrapResolver(() => resolveRuntimeContextBootstrap());
+  if (!opts.incognito) runtime.setContextBootstrapResolver((refreshOpts) => resolveRuntimeContextBootstrap(undefined, refreshOpts));
   if (deferredContextBootstrap) runtime.deferContextBootstrap(deferredContextBootstrap);
     if (agentType === 'qwen') {
       const qwenRuntime = await getQwenRuntimeConfig().catch(() => null);
@@ -4841,6 +4867,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       ? { pendingHandoff: existing.crossVendorHandoff.pending }
       : {}),
     startupMemoryAlreadyInjected: preserveStartupMemoryInject,
+    cloudSkillDocsAlreadyDelivered: preserveCloudDocsDelivered,
   });
   if (agentType === AGY_SDK_PROVIDER_ID && !ownsAgyLaunch(getSession(name))) {
     await runtime.kill({ detachProviderSession: true });
@@ -4935,6 +4962,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
         // don't re-inject startup memory into a conversation that already
         // received it. /clear wipes it because `opts.fresh === true`.
         ...(preserveStartupMemoryInject ? { startupMemoryInjected: true } : {}),
+        ...(preserveCloudDocsDelivered ? { cloudSkillDocsStartupDelivered: true } : {}),
         // Carry the dedup ring buffer over so previously-injected memories
         // are not re-injected into the same conversation after a rebuild.
         // recent-injection-history.ts owns writes; we just avoid clobbering.

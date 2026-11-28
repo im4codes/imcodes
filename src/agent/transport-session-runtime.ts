@@ -744,7 +744,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   /** Last full standing-contract preamble accepted by this provider conversation. */
   private _lastInjectedSupervisionContractSignature: string | null = null;
   private _supervisionContractInjectionAttempt: { previous: string | null } | null = null;
-  private _contextBootstrapResolver: (() => Promise<TransportContextBootstrap>) | undefined;
+  private _contextBootstrapResolver: ((options?: {
+    cloudSkillDocsAlreadyDelivered?: boolean;
+    startupMemoryAlreadyInjected?: boolean;
+  }) => Promise<TransportContextBootstrap>) | undefined;
   /** Bumped by every applied bootstrap; lets a late result recognise that something newer already landed. */
   private _contextBootstrapGeneration = 0;
   /**
@@ -914,6 +917,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    *  by the provider on the first dispatch. Session-manager persists the flag
    *  to SessionRecord so future restores skip injection. */
   private _onStartupMemoryInjected?: () => void;
+  private _onCloudSkillDocsStartupDelivered?: () => void;
 
   constructor(
     private readonly provider: TransportProvider,
@@ -1462,6 +1466,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   set onActiveAppend(cb: (messages: PendingTransportMessage[], snapshot: QueueSnapshot) => void) { this._onActiveAppend = cb; }
   /** Register a callback fired exactly once when startup memory reaches the provider. */
   set onStartupMemoryInjected(cb: () => void) { this._onStartupMemoryInjected = cb; }
+  /** Register a callback fired once when Cloud Skill Docs startup index is actually delivered. */
+  set onCloudSkillDocsStartupDelivered(cb: () => void) { this._onCloudSkillDocsStartupDelivered = cb; }
   /** Register a callback for provider session metadata updates. */
   set onSessionInfoChange(cb: (info: SessionInfoUpdate) => void) { this._onSessionInfoChange = cb; }
   /** Register a callback fired when the provider session binds (becomes ready
@@ -3131,7 +3137,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   setContextBootstrapResolver(
-    resolver: (() => Promise<TransportContextBootstrap>) | undefined,
+    resolver: ((options?: {
+      cloudSkillDocsAlreadyDelivered?: boolean;
+      startupMemoryAlreadyInjected?: boolean;
+    }) => Promise<TransportContextBootstrap>) | undefined,
   ): void {
     this._contextBootstrapResolver = resolver;
   }
@@ -3172,11 +3181,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     // leaves `_startupMemory` as null. This is the mechanism that prevents
     // re-injecting "related past work" into a session that already has it.
     const alreadyInjected = config.startupMemoryAlreadyInjected === true;
+    this._cloudSkillDocsStartupDelivered = config.cloudSkillDocsAlreadyDelivered === true;
     if (alreadyInjected) {
       this._startupMemoryInjected = true;
       this._startupMemoryTimelineEmitted = true;
       this._managedSkillsStartupDelivered = true;
-      this._cloudSkillDocsStartupDelivered = true;
       this._startupMemory = null;
     }
 
@@ -3248,7 +3257,6 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._startupMemoryTimelineEmitted = false;
       this._startupMemoryInjected = false;
       this._managedSkillsStartupDelivered = false;
-      this._cloudSkillDocsStartupDelivered = false;
     }
     // Provider session is now bound and the runtime is fully configured
     // (systemPrompt/description/identity/context all set above), so it can
@@ -5673,13 +5681,16 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
       this._preferenceContextInjectionAttempt = null;
       this._supervisionContractInjectionAttempt = null;
-      if (dispatchResult.payload?.startupMemory) {
+      if (dispatchResult.disposition === 'sent' && dispatchResult.payload?.startupMemory) {
         const acceptedStartup = dispatchResult.payload.startupMemory;
         if (hasManagedSkillsInStartupArtifact(acceptedStartup)) {
           this._managedSkillsStartupDelivered = true;
         }
         if (hasCloudSkillDocsInStartupArtifact(acceptedStartup)) {
           this._cloudSkillDocsStartupDelivered = true;
+          try { this._onCloudSkillDocsStartupDelivered?.(); } catch (err) {
+            logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupDelivered callback failed');
+          }
         }
         if (isSkillsOnlyStartupArtifact(acceptedStartup)) {
           // Delivering Managed Skills / Cloud Skill Docs while memory
@@ -6587,7 +6598,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     const timeoutMs = options?.timeoutMs ?? getTransportContextBudgetMs();
     let bootstrapPromise: Promise<TransportContextBootstrap>;
     try {
-      bootstrapPromise = this._deferredContextBootstrap ?? Promise.resolve(this._contextBootstrapResolver());
+      bootstrapPromise = this._deferredContextBootstrap ?? Promise.resolve(this._contextBootstrapResolver({
+        cloudSkillDocsAlreadyDelivered: this._cloudSkillDocsStartupDelivered,
+        startupMemoryAlreadyInjected: this._startupMemoryInjected,
+      }));
     } catch (err) {
       incrementCounter('transport.context.bootstrap_failed', { phase });
       logger.warn({ err, sessionKey: this.sessionKey, phase }, 'transport context bootstrap failed before dispatch; continuing with existing context');

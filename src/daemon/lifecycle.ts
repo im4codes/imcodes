@@ -1020,6 +1020,7 @@ export async function startup(): Promise<DaemonContext> {
         serverId: serverId || undefined,
         transportConfig: latest.transportConfig ?? {},
         startupMemoryAlreadyInjected: true,
+        cloudSkillDocsAlreadyDelivered: true,
       });
     },
     onError: (err, event) => {
