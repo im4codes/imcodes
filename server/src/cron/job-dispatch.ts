@@ -1,7 +1,7 @@
 /**
  * Cron handler: every minute — find due cron_jobs, dispatch via WsBridge.
  */
-import { activeUserExistsSql } from '../security/user-status.js';
+import { activeUserExistsSql, loadUserAccess } from '../security/user-status.js';
 import { Cron } from 'croner';
 import type { Env } from '../env.js';
 import type { DbCronJob } from '../db/queries.js';
@@ -24,6 +24,7 @@ import {
 } from '../share/shared-machine-authority.js';
 import type { Database } from '../db/client.js';
 import {
+  CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_EXACT_SEND_CAPABILITY_V1,
   CRON_MSG,
   CRON_STATUS,
@@ -42,7 +43,15 @@ import {
 } from '../../../shared/shared-machine-authority.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
 import type { SharedActorEnvelope } from '../../../shared/tab-sharing.js';
+import { isUserStatusActive } from '../../../shared/user-status.js';
+import {
+  autoPauseEnterpriseCronJobs,
+  checkEnterpriseCronBlocked,
+  pauseEnterpriseJobAndCancelExecutions,
+} from './enterprise-cron-gate.js';
 import logger from '../util/logger.js';
+
+const CRON_DISPATCH_LEASE_MS = 60_000;
 
 type PreparedCronAction =
   | { ok: true; action: CronAction }
@@ -533,6 +542,125 @@ async function issueCronDispatchAuthority(
   return token ? { [OWNER_MACHINE_AUTHORITY_FIELD]: token } : {};
 }
 
+function revokeCronDispatchAuthority(serverId: string, fields: CronDispatchAuthorityFields): void {
+  const ownerToken = fields[OWNER_MACHINE_AUTHORITY_FIELD];
+  if (typeof ownerToken === 'string' && ownerToken) {
+    revokeTurnAuthorityGrantByToken(serverId, ownerToken);
+  }
+  const sharedToken = fields[SHARED_MACHINE_AUTHORITY_FIELD];
+  if (typeof sharedToken === 'string' && sharedToken) {
+    revokeTurnAuthorityGrantByToken(serverId, sharedToken);
+  }
+}
+
+async function areJobPrincipalsActive(
+  db: Database,
+  job: DbCronJob,
+  prov: CronProvenanceRow | null,
+): Promise<boolean> {
+  if (typeof (db as { queryOne?: unknown })?.queryOne !== 'function') {
+    return true;
+  }
+  const owner = await loadUserAccess(db, job.user_id);
+  if (!owner || !isUserStatusActive(owner.status)) {
+    return false;
+  }
+  const creatorId = prov?.creator_user_id;
+  if (prov?.shared && creatorId && creatorId !== IMCODES_EXTERNAL_CLI_SENDER && creatorId !== job.user_id) {
+    const creator = await loadUserAccess(db, creatorId);
+    if (!creator || !isUserStatusActive(creator.status)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function claimExecutionForSend(
+  db: Database,
+  params: {
+    executionId: string;
+    job: DbCronJob;
+    prov: CronProvenanceRow | null;
+    leaseExpiresAt: number;
+    requireActiveJob: boolean;
+    now: number;
+  },
+): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean }> {
+  const { executionId, job, prov, leaseExpiresAt, requireActiveJob, now } = params;
+  const runClaim = async (tx: Database): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean }> => {
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      jobOwnerUserId: job.user_id,
+      creatorUserId: prov?.creator_user_id,
+      serverId: job.server_id,
+    });
+    if (enterpriseBlock.blocked) {
+      await pauseEnterpriseJobAndCancelExecutions(tx, job.id, now);
+      return { claimed: false, enterpriseDisabled: true };
+    }
+    const principalsActive = await areJobPrincipalsActive(tx, job, prov);
+    if (!principalsActive) {
+      await tx.execute(
+        'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
+        ['cancelled', 'user_inactive', executionId, 'pending_dispatch', 'dispatching'],
+      ).catch(() => {});
+      return { claimed: false };
+    }
+    const auth = await verifySharedCronCreatorStillAuthorized(tx, job, now, prov);
+    if (!auth.authorized) {
+      await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
+      await tx.execute(
+        'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
+        ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
+      ).catch(() => {});
+      return { claimed: false, shareRevoked: true };
+    }
+
+    const sharedCreatorId = (
+      prov?.shared
+      && prov.creator_user_id
+      && prov.creator_user_id !== IMCODES_EXTERNAL_CLI_SENDER
+      && prov.creator_user_id !== job.user_id
+    ) ? prov.creator_user_id : null;
+
+    const sqlParams: unknown[] = [
+      'sending',
+      executionId,
+      leaseExpiresAt,
+      job.id,
+      'pending_dispatch',
+      'dispatching',
+    ];
+    let creatorClause = '';
+    if (sharedCreatorId) {
+      sqlParams.push(sharedCreatorId);
+      creatorClause = ` AND ${activeUserExistsSql(`$${sqlParams.length}`)}`;
+    }
+    const activeJobClause = requireActiveJob ? ` AND j.status = '${CRON_STATUS.ACTIVE}'` : '';
+    const upd = await tx.execute(
+      `UPDATE cron_executions
+          SET status = $1,
+              claim_lease_expires_at = $3
+        WHERE id = $2
+          AND job_id = $4
+          AND status IN ($5, $6)
+          AND EXISTS (
+            SELECT 1
+              FROM cron_jobs j
+             WHERE j.id = cron_executions.job_id
+               AND ${activeUserExistsSql('j.user_id')}${activeJobClause}
+          )${creatorClause}`,
+      sqlParams,
+    );
+    return upd.changes === 1 ? { claimed: true } : { claimed: false };
+  };
+
+  const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
+  if (typeof txFn === 'function') {
+    return await txFn.call(db, runClaim) as { claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean };
+  }
+  return runClaim(db);
+}
+
 /** Immediately dispatch a single cron job (for manual "Run Now" trigger). */
 export async function dispatchJobNow(
   env: Env,
@@ -556,9 +684,22 @@ export async function dispatchJobNow(
   if (!provenance.ok) {
     throw provenance.error instanceof Error ? provenance.error : new Error('cron_provenance_read_failed');
   }
-  const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, Date.now(), provenance.row);
+  const now = Date.now();
+  const enterpriseBlock = await checkEnterpriseCronBlocked(env.DB, {
+    jobOwnerUserId: job.user_id,
+    creatorUserId: provenance.row?.creator_user_id,
+    serverId: job.server_id,
+  });
+  if (enterpriseBlock.blocked) {
+    await pauseEnterpriseJobAndCancelExecutions(env.DB, job.id, now);
+    throw new Error(CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR);
+  }
+  if (!await areJobPrincipalsActive(env.DB, job, provenance.row)) {
+    throw new Error('user_inactive');
+  }
+  const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, now, provenance.row);
   if (!auth.authorized) {
-    await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, Date.now(), job.id]).catch(() => {});
+    await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
     await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
     throw new Error('share_revoked');
   }
@@ -589,7 +730,33 @@ export async function dispatchJobNow(
     logger.warn({ jobId: job.id }, 'Cron manual trigger: target_role is NULL, defaulting to brain');
   }
   const executionId = randomHex(12);
+  const insertNow = Date.now();
+  await env.DB.execute(
+    'INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6)',
+    [
+      executionId,
+      job.id,
+      'pending_dispatch',
+      JSON.stringify({ triggerKind: 'manual', previousRunAt: job.last_run_at, nextRunAt: job.next_run_at }),
+      insertNow,
+      insertNow + CRON_DISPATCH_LEASE_MS,
+    ],
+  );
   const authorityFields = await issueCronDispatchAuthority(env, job, executionId, provenance.row, auth, bridge);
+  const claim = await claimExecutionForSend(env.DB, {
+    executionId,
+    job,
+    prov: provenance.row,
+    leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
+    requireActiveJob: false,
+    now: Date.now(),
+  });
+  if (!claim.claimed) {
+    revokeCronDispatchAuthority(job.server_id, authorityFields);
+    if (claim.enterpriseDisabled) throw new Error(CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR);
+    if (claim.shareRevoked) throw new Error('share_revoked');
+    throw new Error('cron_dispatch_aborted');
+  }
   const msg: CronDispatchMessage = {
     type: CRON_MSG.DISPATCH,
     jobId: job.id,
@@ -609,9 +776,21 @@ export async function dispatchJobNow(
     ...authorityFields,
     action,
   };
-  bridge.sendToDaemon(JSON.stringify(msg));
+  try {
+    bridge.sendToDaemon(JSON.stringify(msg));
+  } catch (err) {
+    revokeCronDispatchAuthority(job.server_id, authorityFields);
+    await env.DB.execute(
+      'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
+      ['pending_dispatch', executionId, 'sending'],
+    ).catch(() => {});
+    throw err;
+  }
 
-  await logExecution(env, executionId, job.id, 'manual_trigger');
+  await env.DB.execute(
+    'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+    ['dispatched', null, executionId, 'sending'],
+  );
   logger.info({ jobId: job.id, jobName: job.name }, 'Cron job manually triggered');
 }
 
@@ -656,6 +835,15 @@ async function claimDueJobs(
       const claimed: ClaimedCronJob[] = [];
       for (const job of jobs) {
         const snapshotProvenance = await readCronJobProvenance(tx, job.id);
+        const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+          jobOwnerUserId: job.user_id,
+          creatorUserId: snapshotProvenance.ok ? snapshotProvenance.row?.creator_user_id : undefined,
+          serverId: job.server_id,
+        });
+        if (enterpriseBlock.blocked) {
+          await pauseEnterpriseJobAndCancelExecutions(tx, job.id, now);
+          continue;
+        }
         const nextRun = calculateNextRun(job.cron_expr, now, job.timezone);
         const result = await tx.execute(
           'UPDATE cron_jobs SET last_run_at = $1, next_run_at = $2 WHERE id = $3 AND status = $4 AND next_run_at <= $1',
@@ -668,7 +856,7 @@ async function claimDueJobs(
         // recover the intent even if it dies before the WS send.
         await tx.execute(
           'INSERT INTO cron_executions (id, job_id, status, detail, created_at) VALUES ($1, $2, $3, $4, $5)',
-          [executionId, job.id, 'pending_dispatch', JSON.stringify({ previousRunAt: job.last_run_at, nextRunAt: nextRun }), now],
+          [executionId, job.id, 'pending_dispatch', JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.last_run_at, nextRunAt: nextRun }), now],
         );
         claimed.push({ ...job, last_run_at: now, next_run_at: nextRun, execution_id: executionId, snapshotProvenance });
       }
@@ -707,30 +895,74 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
   }).transaction!;
   const now = Date.now();
   return transaction.call<typeof env.DB, [(tx: typeof env.DB) => Promise<ClaimedCronJob[]>], Promise<ClaimedCronJob[]>>(env.DB, async (tx) => {
-    const rows = await tx.query<ClaimedCronJob & { execution_detail?: string | null }>(
+    const rows = await tx.query<ClaimedCronJob & {
+      execution_status?: string | null;
+      execution_detail?: string | null;
+      execution_claim_lease_expires_at?: number | string | null;
+    }>(
       `SELECT j.*,
               e.id AS execution_id,
-              e.detail AS execution_detail
+              e.status AS execution_status,
+              e.detail AS execution_detail,
+              e.claim_lease_expires_at AS execution_claim_lease_expires_at
          FROM cron_executions e
          JOIN cron_jobs j ON j.id = e.job_id
-        WHERE (e.status = 'pending_dispatch'
-           OR (e.status = 'dispatching' AND e.created_at <= $1))
+        WHERE (
+          e.status = 'pending_dispatch'
+          OR (
+            e.status IN ('dispatching', 'sending')
+            AND (
+              (e.claim_lease_expires_at IS NOT NULL AND e.claim_lease_expires_at <= $1)
+              OR (e.claim_lease_expires_at IS NULL AND e.created_at <= $2)
+            )
+          )
+        )
           AND ${activeUserExistsSql('j.user_id')}
         ORDER BY e.created_at ASC
         LIMIT 50
         FOR UPDATE OF e, j SKIP LOCKED`,
-      [now - 60_000],
+      [now, now - CRON_DISPATCH_LEASE_MS],
     );
     const claimed: ClaimedCronJob[] = [];
     for (const row of rows.filter((candidate) => typeof candidate.execution_id === 'string' && candidate.execution_id.length > 0)) {
-      const snapshotProvenance = await readCronJobProvenance(tx, row.id);
-      let detail: { previousRunAt?: number | null; nextRunAt?: number } = {};
+      let detail: { triggerKind?: string; manual?: boolean; previousRunAt?: number | null; nextRunAt?: number } = {};
       try {
         detail = row.execution_detail ? JSON.parse(row.execution_detail) as typeof detail : {};
       } catch { /* malformed outbox detail is handled as the current job */ }
+
+      const isManual = detail.triggerKind === 'manual' || detail.manual === true;
+      const leaseExpiry = row.execution_claim_lease_expires_at != null
+        ? Number(row.execution_claim_lease_expires_at)
+        : null;
+      if (isManual) {
+        if (row.execution_status === 'pending_dispatch' && leaseExpiry !== null && Number.isFinite(leaseExpiry) && leaseExpiry > now) {
+          continue;
+        }
+        await tx.execute(
+          'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5, $6)',
+          ['error', 'manual_dispatch_expired', row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
+        );
+        continue;
+      }
+
+      const snapshotProvenance = await readCronJobProvenance(tx, row.id);
+      const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+        jobOwnerUserId: row.user_id,
+        creatorUserId: snapshotProvenance.ok ? snapshotProvenance.row?.creator_user_id : undefined,
+        serverId: row.server_id,
+      });
+      if (enterpriseBlock.blocked) {
+        await pauseEnterpriseJobAndCancelExecutions(tx, row.id, now);
+        continue;
+      }
+
+      if (row.status !== CRON_STATUS.ACTIVE) {
+        continue;
+      }
+
       await tx.execute(
-        'UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status IN ($4, $5)',
-        ['dispatching', JSON.stringify({ ...detail, claimedAt: now }), row.execution_id, 'pending_dispatch', 'dispatching'],
+        'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = $3 WHERE id = $4 AND status IN ($5, $6, $7)',
+        ['dispatching', JSON.stringify({ ...detail, claimedAt: now }), now + CRON_DISPATCH_LEASE_MS, row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
       );
       claimed.push({
         ...row,
@@ -745,6 +977,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
 
 export async function jobDispatchCron(env: Env): Promise<void> {
   const now = Date.now();
+  await autoPauseEnterpriseCronJobs(env.DB, now);
   // Replay durable intents first.  They were claimed by a prior tick but may
   // not have reached the daemon before a server restart.
   const pendingJobs = await recoverPendingDispatches(env);
@@ -768,6 +1001,15 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         } else {
           await logExecution(env, randomHex(12), job.id, 'error', 'provenance_read_failed');
         }
+        continue;
+      }
+      const enterpriseBlock = await checkEnterpriseCronBlocked(env.DB, {
+        jobOwnerUserId: job.user_id,
+        creatorUserId: provenance.row?.creator_user_id,
+        serverId: job.server_id,
+      });
+      if (enterpriseBlock.blocked) {
+        await pauseEnterpriseJobAndCancelExecutions(env.DB, job.id, now);
         continue;
       }
       const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, now, provenance.row);
@@ -846,7 +1088,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
            )
            INSERT INTO cron_executions (id, job_id, status, detail, created_at)
            SELECT $4, id, $5, $6, $7 FROM claimed`,
-          [fallbackNextRun, job.id, now, fallbackExecutionId, 'pending_dispatch', JSON.stringify({ previousRunAt: job.previous_run_at ?? job.last_run_at, nextRunAt: fallbackNextRun }), now],
+          [fallbackNextRun, job.id, now, fallbackExecutionId, 'pending_dispatch', JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.previous_run_at ?? job.last_run_at, nextRunAt: fallbackNextRun }), now],
         );
         job.next_run_at = fallbackNextRun;
         job.execution_id = fallbackExecutionId;
@@ -859,6 +1101,18 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       const nextRun = job.next_run_at ?? calculateNextRun(job.cron_expr, now, job.timezone);
       const executionId = job.execution_id ?? randomHex(12);
       const authorityFields = await issueCronDispatchAuthority(env, job, executionId, provenance.row, auth, bridge);
+      const claim = await claimExecutionForSend(env.DB, {
+        executionId,
+        job,
+        prov: provenance.row,
+        leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
+        requireActiveJob: true,
+        now,
+      });
+      if (!claim.claimed) {
+        revokeCronDispatchAuthority(job.server_id, authorityFields);
+        continue;
+      }
       const msg: CronDispatchMessage = {
         type: CRON_MSG.DISPATCH,
         jobId: job.id,
@@ -880,7 +1134,16 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...authorityFields,
         action,
       };
-      bridge.sendToDaemon(JSON.stringify(msg));
+      try {
+        bridge.sendToDaemon(JSON.stringify(msg));
+      } catch (sendErr) {
+        revokeCronDispatchAuthority(job.server_id, authorityFields);
+        await env.DB.execute(
+          'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
+          ['pending_dispatch', executionId, 'sending'],
+        ).catch(() => {});
+        throw sendErr;
+      }
 
       // Transactional claims advanced the schedule before this send.  The
       // fallback advanced it immediately above; do not leave a post-send
@@ -892,9 +1155,10 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       }
 
       if (job.execution_id) {
-        await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
-          'dispatched', null, job.execution_id, 'dispatching',
-        ]);
+        await env.DB.execute(
+          'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+          ['dispatched', null, job.execution_id, 'sending'],
+        );
       } else {
         await logExecution(env, msg.executionId!, job.id, 'dispatched');
       }

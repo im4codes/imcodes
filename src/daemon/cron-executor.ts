@@ -8,6 +8,7 @@ import {
   buildCompactCronControlRef,
   buildCronRunTimelineProjection,
   CRON_CONTROL_PROTOCOL,
+  CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_MSG,
   isAllowedExternalCliRestrictedCronAction,
   normalizeCronCompletionPolicy,
@@ -183,8 +184,27 @@ async function loadCronSendDispatcher(): Promise<CronSendDispatcher> {
   return loaded.dispatchCronSend as CronSendDispatcher;
 }
 
+function isEnterpriseManagedCronDispatch(msg: CronDispatchMessage): boolean {
+  if (msg.enterpriseManaged === true) return true;
+  if (typeof msg.enterpriseId === 'string' && msg.enterpriseId.trim().length > 0) return true;
+  const sharedActorExtra = msg.sharedActor as { enterpriseManaged?: unknown; enterpriseId?: unknown } | undefined;
+  if (sharedActorExtra?.enterpriseManaged === true) return true;
+  return typeof sharedActorExtra?.enterpriseId === 'string' && sharedActorExtra.enterpriseId.trim().length > 0;
+}
+
 export async function executeCronJob(msg: CronDispatchMessage, serverLink: ServerLink): Promise<void> {
   const { jobId, executionId, jobName, projectName, targetRole, targetSessionName } = msg;
+  if (isEnterpriseManagedCronDispatch(msg)) {
+    logger.warn({ jobId, executionId, actionType: (msg.action as { type?: unknown })?.type }, 'Cron: enterprise local cron dispatch refused');
+    sendCommandResult(serverLink, {
+      type: CRON_MSG.COMMAND_RESULT,
+      jobId,
+      executionId,
+      status: 'error',
+      detail: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
+    });
+    return;
+  }
   const rawOwnerMachineAuthority = msg[OWNER_MACHINE_AUTHORITY_FIELD];
   const rawSharedMachineAuthority = msg[SHARED_MACHINE_AUTHORITY_FIELD];
   const sharedActor = msg.sharedActor && msg.sharedActor.effectiveActorRole === 'participant'

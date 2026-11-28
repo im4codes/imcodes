@@ -16,6 +16,7 @@ import {
   CRON_API_AUTH_ERRORS,
   CRON_COMPLETION_POLICY,
   CRON_CONTROL_CONTRACT,
+  CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   LEGACY_CRON_CONTROL_CONTRACT_V1,
   CRON_STATUS,
   isAllowedExternalCliRestrictedCronAction,
@@ -36,6 +37,7 @@ import { MEMORY_MCP_CAPS } from '../../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_SOURCE_FIELDS, stripMemoryMcpSourceProvenance } from '../../../shared/memory-mcp-provenance.js';
 import { P2P_MODE_KEYS } from '../../../shared/p2p-modes.js';
 import { dispatchJobNow, readCronJobAndProvenanceLocked, readCronJobProvenance, type CronProvenanceLookup } from '../cron/job-dispatch.js';
+import { checkEnterpriseCronBlocked, isUserEnterpriseManaged } from '../cron/enterprise-cron-gate.js';
 import { WsBridge } from '../ws/bridge.js';
 import { RESOURCE_TOPICS } from '../../../shared/resource-events.js';
 import { AUTHORIZATION_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
@@ -842,6 +844,9 @@ router.post('/', requireCronAuth(), async (c) => {
   const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
   const isDaemonReq = isDaemonCronRequest(c, routeServerId, authority.kind);
   const isAgentCaller = authority.isDaemon || isDaemonReq;
+  if (await isUserEnterpriseManaged(c.env.DB, authority.actorUserId)) {
+    return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
+  }
   const unboundAction = normalizeCronActionForPersistence(action, isDaemonReq);
   if (externalCliRestricted && !isAllowedExternalCliRestrictedCronAction(unboundAction)) {
     return c.json({ error: 'forbidden', reason: 'external_cli_cron_action_not_allowed' }, 403);
@@ -900,7 +905,15 @@ router.post('/', requireCronAuth(), async (c) => {
   // so older schedulers that do not understand IMCODES_EXTERNAL_CLI_SENDER fail closed
   // (`{ authorized: false }`) instead of elevating it to owner authority.
   const provenanceShared = true;
-  await runCronWriteTx(c.env.DB, async (tx) => {
+  const createTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<'ok' | 'enterprise_disabled'> => {
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      actorUserId: authority.actorUserId,
+      jobOwnerUserId: access.scope.ownerUserId,
+      serverId,
+    });
+    if (enterpriseBlock.blocked) {
+      return 'enterprise_disabled';
+    }
     await tx.execute(
       `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, target_session_name, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)`,
@@ -914,7 +927,11 @@ router.post('/', requireCronAuth(), async (c) => {
         [id, provenanceCreatorUserId, serverId, access.scope.projectName ?? projectName ?? null, provenanceShared, now],
       );
     }
+    return 'ok';
   });
+  if (createTxResult === 'enterprise_disabled') {
+    return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
+  }
 
   await logAudit({ userId: authority.actorUserId, action: 'cron.create', details: { id, name, cronExpr, projectName: access.scope.projectName ?? projectName } }, c.env.DB);
   // Notify open browser views (incl. crons created externally via MCP) to refetch.
@@ -967,6 +984,7 @@ router.put('/:id', requireCronAuth(), async (c) => {
     | { kind: 'not_found' }
     | { kind: 'conflict' }
     | { kind: 'forbidden'; reason: string }
+    | { kind: 'enterprise_disabled' }
     | { kind: 'force_required'; completionPolicy: string }
     | { kind: 'invalid_expr'; error: string; minIntervalMinutes?: number; message?: string }
     | { kind: 'short_interval_reason_required'; error: 'cron_short_interval_reason_required'; thresholdMinutes: number; message: string }
@@ -1000,6 +1018,13 @@ router.put('/:id', requireCronAuth(), async (c) => {
       db: tx,
     });
     if (!access.ok) return { kind: 'forbidden', reason: access.reason };
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      actorUserId: authority.actorUserId,
+      jobOwnerUserId: lockedJob.user_id,
+      creatorUserId: lockedProv?.creator_user_id,
+      serverId: lockedJob.server_id,
+    });
+    if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
 
     const updates = { ...parsed.data };
     if (access.scope.shared) updates.projectName = access.scope.projectName ?? undefined;
@@ -1155,6 +1180,7 @@ router.put('/:id', requireCronAuth(), async (c) => {
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'conflict') return c.json({ error: 'cron_concurrent_modification' }, 409);
   if (txResult.kind === 'forbidden') return c.json({ error: 'forbidden', reason: txResult.reason }, 403);
+  if (txResult.kind === 'enterprise_disabled') return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
   if (txResult.kind === 'force_required') {
     return c.json({
       error: 'cron_force_required',
@@ -1226,6 +1252,7 @@ router.patch('/:id/status', requireCronAuth(), async (c) => {
     | { kind: 'not_found' }
     | { kind: 'conflict' }
     | { kind: 'forbidden'; reason: string }
+    | { kind: 'enterprise_disabled' }
     | { kind: 'cannot_resume'; currentStatus: string };
 
   const txResult: StatusTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<StatusTxResult> => {
@@ -1234,17 +1261,24 @@ router.patch('/:id/status', requireCronAuth(), async (c) => {
       [jobId],
     );
     if (!lockedJob || isWrongPodStickyServer(lockedJob.server_id, routeServerId)) return { kind: 'not_found' };
-    if (externalCliRestricted) {
-      const lockedProv = await tx.queryOne<{ creator_user_id?: string; shared?: boolean }>(
-        'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE',
-        [jobId],
-      );
-      if (!isExternalCliOwnedProvenance(lockedProv)) {
-        return { kind: 'forbidden', reason: 'external_cli_cron_scope_denied' };
-      }
+    const lockedProv = await tx.queryOne<{ creator_user_id?: string; shared?: boolean }>(
+      'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE',
+      [jobId],
+    );
+    if (externalCliRestricted && !isExternalCliOwnedProvenance(lockedProv)) {
+      return { kind: 'forbidden', reason: 'external_cli_cron_scope_denied' };
     }
     const access = await resolveCronJobScope(c, { userId, job: lockedJob, mode: 'write', pinnedSessionName, db: tx });
     if (!access.ok) return { kind: 'forbidden', reason: access.reason };
+    if (newStatus === CRON_STATUS.ACTIVE) {
+      const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+        actorUserId: userId,
+        jobOwnerUserId: lockedJob.user_id,
+        creatorUserId: lockedProv?.creator_user_id,
+        serverId: lockedJob.server_id,
+      });
+      if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
+    }
     if (newStatus === CRON_STATUS.ACTIVE && lockedJob.status !== CRON_STATUS.PAUSED) {
       return { kind: 'cannot_resume', currentStatus: lockedJob.status };
     }
@@ -1259,6 +1293,7 @@ router.patch('/:id/status', requireCronAuth(), async (c) => {
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'conflict') return c.json({ error: 'cron_concurrent_modification' }, 409);
   if (txResult.kind === 'forbidden') return c.json({ error: 'forbidden', reason: txResult.reason }, 403);
+  if (txResult.kind === 'enterprise_disabled') return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
   if (txResult.kind === 'cannot_resume') return c.json({ error: 'cannot_resume', currentStatus: txResult.currentStatus }, 400);
 
   await logAudit({ userId, action: 'cron.status', details: { id: jobId, status: newStatus } }, c.env.DB);
@@ -1371,7 +1406,8 @@ router.post('/:id/trigger', requireCronAuth(), async (c) => {
     | { kind: 'ok'; job: DbCronJob; provenance: CronProvenanceLookup }
     | { kind: 'not_found' }
     | { kind: 'conflict' }
-    | { kind: 'forbidden'; reason: string };
+    | { kind: 'forbidden'; reason: string }
+    | { kind: 'enterprise_disabled' };
 
   const txResult: TriggerTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<TriggerTxResult> => {
     const locked = await readCronJobAndProvenanceLocked(tx, jobId);
@@ -1407,12 +1443,20 @@ router.post('/:id/trigger', requireCronAuth(), async (c) => {
     const effectiveProvenance: CronProvenanceLookup = isSharedTrigger
       ? { ok: true, row: { creator_user_id: authority.actorUserId, shared: true } }
       : locked.provenance;
+    const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
+      actorUserId: userId,
+      jobOwnerUserId: locked.job.user_id,
+      creatorUserId: effectiveProvenance.row?.creator_user_id ?? locked.provenance.row?.creator_user_id,
+      serverId: locked.job.server_id,
+    });
+    if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
     return { kind: 'ok', job: locked.job, provenance: effectiveProvenance };
   });
 
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
   if (txResult.kind === 'conflict') return c.json({ error: 'cron_concurrent_modification' }, 409);
   if (txResult.kind === 'forbidden') return c.json({ error: 'forbidden', reason: txResult.reason }, 403);
+  if (txResult.kind === 'enterprise_disabled') return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
 
   try {
     await dispatchJobNow(c.env, txResult.job, {
@@ -1421,6 +1465,9 @@ router.post('/:id/trigger', requireCronAuth(), async (c) => {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (msg === CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR) {
+      return c.json({ error: msg }, 403);
+    }
     return c.json({ error: msg }, 400);
   }
 

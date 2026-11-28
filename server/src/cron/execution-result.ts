@@ -6,7 +6,7 @@
  * AUTHENTICATED server, or a daemon of another user could overwrite a victim's execution rows. It also must not be able to set the
  * scheduler's own states -- `pending_dispatch` makes the dispatcher run the job's action again.
  */
-export const CRON_DISPATCHER_OWNED_STATUSES: ReadonlySet<string> = new Set(['pending_dispatch', 'dispatching']);
+export const CRON_DISPATCHER_OWNED_STATUSES: ReadonlySet<string> = new Set(['pending_dispatch', 'dispatching', 'sending']);
 
 export interface CronExecutionResultUpdate {
   sql: string;

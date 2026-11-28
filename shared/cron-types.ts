@@ -66,6 +66,9 @@ export function unwrapCronActionForRead(
 /** Static capability advertised by daemons supporting exact scoped cron send binding & self-delivery. */
 export const CRON_EXACT_SEND_CAPABILITY_V1 = 'cron_exact_send_v1';
 
+/** Fail-closed error code returned when managed enterprise accounts/shared daemons attempt local daemon cron operations in v1. */
+export const CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR = 'enterprise_cron_local_dispatch_disabled' as const;
+
 /**
  * Body `error` of a cron API 401 for a request that names a server (`X-Server-Id`) but carries no credential at all: a
  * daemon that predates the credential the cron API now requires. Daemons print the body's `error`, so the code is the
@@ -498,6 +501,9 @@ export interface CronDispatchMessage {
   [SHARED_MACHINE_AUTHORITY_FIELD]?: string;
   /** Server-resolved participant envelope paired with sharedMachineAuthority. */
   sharedActor?: SharedActorEnvelope;
+  /** Explicit enterprise marker used for defense-in-depth refusal on local daemons. */
+  enterpriseManaged?: boolean;
+  enterpriseId?: string;
   action: CronAction;
 }
 

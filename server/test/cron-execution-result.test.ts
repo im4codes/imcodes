@@ -20,7 +20,7 @@ describe('buildCronExecutionResultUpdate', () => {
   });
 
   it('never lets a daemon set the dispatcher\'s own states (pending_dispatch re-runs the job)', () => {
-    for (const status of ['pending_dispatch', 'dispatching']) {
+    for (const status of ['pending_dispatch', 'dispatching', 'sending']) {
       expect(buildCronExecutionResultUpdate({ authenticatedServerId: 'srv-A', jobId: 'j', executionId: 'e', status, detail: 'd' })).toBeNull();
     }
     expect(buildCronExecutionResultUpdate({ authenticatedServerId: 'srv-A', jobId: 'j', executionId: 'e', status: 'skipped_busy', detail: 'd' })).not.toBeNull();
