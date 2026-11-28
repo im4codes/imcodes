@@ -16,6 +16,7 @@ wrangler.toml
 # Build outputs
 web/dist/
 worker/dist/
+server/dist-contracts/
 mobile/ios/
 mobile/android/
 

@@ -48,7 +48,7 @@ RUN mkdir -p /app/updates \
  && cd web/dist && zip -r /app/updates/bundle.zip . \
  && cd /app \
  && SHA=$(sha256sum /app/updates/bundle.zip | cut -d' ' -f1) \
- && printf '{"version":%s,"sha256":"%s","url":"/api/updates/bundle.zip","buildTime":"%s"}\n' \
+ && printf '{"version":%s,"sha256":"%s","url":"/api/updates/bundle.zip","buildTime":"%s","edition":"public"}\n' \
       "${OTA_VERSION}" "${SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       > /app/updates/manifest.json
 

@@ -11,6 +11,7 @@
  */
 
 import { STREAMING_SPEECH_PLUGIN_NAME } from '@shared/voice-recognition.js';
+import { normalizeEnterpriseEdition, type EnterpriseEdition } from '@shared/enterprise-contract.js';
 import { isNative, getServerUrl } from './native';
 
 interface UpdateManifest {
@@ -18,17 +19,46 @@ interface UpdateManifest {
   sha256: string;
   url: string;       // relative path, e.g. "/api/updates/bundle.zip"
   buildTime?: string; // ISO 8601
+  edition?: EnterpriseEdition | string;
 }
 
 interface LocalAppBuildInfo {
   buildId?: string;
   buildTime?: string;
   builtAt?: string;
+  edition?: EnterpriseEdition | string;
 }
 
-const PREFS_OTA_VERSION_KEY = 'deck_ota_version';
+const PREFS_OTA_VERSION_KEY_PREFIX = 'deck_ota_version';
 const BUILTIN_BUILD_STORAGE_KEY = 'deck_builtin_build_info';
 const OTA_RESET_GUARD_PREFIX = 'deck_ota_reset_guard:';
+
+export function normalizeServerOrigin(serverUrl: string): string {
+  const trimmed = serverUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+export function resolveCompiledEnterpriseEdition(): EnterpriseEdition {
+  const fromGlobal = (globalThis as { __IMCODES_EDITION__?: unknown }).__IMCODES_EDITION__;
+  if (fromGlobal === 'enterprise' || fromGlobal === 'public') return fromGlobal;
+  return typeof __IMCODES_EDITION__ !== 'undefined' && __IMCODES_EDITION__ === 'enterprise'
+    ? 'enterprise'
+    : 'public';
+}
+
+export function resolveLocalEdition(info?: LocalAppBuildInfo | null): EnterpriseEdition {
+  const fromBuild = normalizeEnterpriseEdition(info?.edition);
+  return fromBuild ?? resolveCompiledEnterpriseEdition();
+}
+
+export function otaVersionStorageKey(serverUrl: string, edition: EnterpriseEdition): string {
+  return `${PREFS_OTA_VERSION_KEY_PREFIX}:${edition}:${normalizeServerOrigin(serverUrl)}`;
+}
 
 type OtaResetGuardState = 'none' | 'retry:1' | '1';
 
@@ -165,14 +195,18 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   const activeBuild = await fetchLocalBuildInfo();
   const activeMs = parseBuildTimeMs(activeBuild);
   const builtinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
+  const compiledEdition = resolveCompiledEnterpriseEdition();
+  const activeEdition = normalizeEnterpriseEdition(activeBuild?.edition);
   const cap = (globalThis as any).Capacitor;
   const missingSpeechBridge = typeof cap?.isPluginAvailable === 'function'
     && !cap.isPluginAvailable(STREAMING_SPEECH_PLUGIN_NAME)
     && !cap.isPluginAvailable('SpeechRecognition');
 
+  const editionMismatched = activeEdition !== null && activeEdition !== compiledEdition;
   const isIncompatible = rejectedBundleIds.has(activeId)
     || Number.isNaN(activeMs)
     || (!Number.isNaN(builtinMs) && activeMs <= builtinMs)
+    || editionMismatched
     || missingSpeechBridge;
 
   if (!isIncompatible) {
@@ -186,9 +220,10 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   const parsedVersion = rawVersion ? parseInt(rawVersion, 10) : 0;
   if (parsedVersion > 0) {
     try {
+      const serverUrl = await getServerUrl().catch(() => '');
       const { Preferences } = await import('@capacitor/preferences');
       await Preferences.set({
-        key: PREFS_OTA_VERSION_KEY,
+        key: otaVersionStorageKey(serverUrl || '', resolveLocalEdition(activeBuild)),
         value: String(parsedVersion),
       });
     } catch {
@@ -256,13 +291,16 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const serverUrl = await getServerUrl();
   if (!serverUrl) return;
 
+  const normalizedServerOrigin = normalizeServerOrigin(serverUrl);
+  if (!normalizedServerOrigin) return;
+
   const { CapacitorUpdater } = await import('@capgo/capacitor-updater');
   const { Preferences } = await import('@capacitor/preferences');
 
   // Fetch manifest
   let manifest: UpdateManifest;
   try {
-    const res = await fetch(`${serverUrl}/api/updates/manifest.json`, {
+    const res = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/updates/manifest.json`, {
       cache: 'no-cache',
     });
     if (!res.ok) return;
@@ -271,14 +309,31 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     return; // offline or server unreachable — silent
   }
 
-  // Compare against stored version
-  const { value: storedStr } = await Preferences.get({ key: PREFS_OTA_VERSION_KEY });
+  const compiledEdition = resolveCompiledEnterpriseEdition();
+  const hasExplicitRemoteEdition = typeof manifest.edition === 'string' && manifest.edition.trim().length > 0;
+  const remoteEdition: EnterpriseEdition | null = hasExplicitRemoteEdition
+    ? normalizeEnterpriseEdition(manifest.edition?.trim())
+    : 'public';
+  if (remoteEdition !== compiledEdition) {
+    console.warn(`[OTA] Skipping mismatched edition manifest (local=${compiledEdition}, remote=${String(manifest.edition ?? 'public')})`);
+    return;
+  }
+
+  // Compare against stored version scoped to (normalizedServerOrigin, edition)
+  const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, compiledEdition);
+  const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
   const storedVersion = storedStr ? parseInt(storedStr, 10) : 0;
   if (manifest.version <= storedVersion) return;
 
+  const localBuild = await fetchLocalBuildInfo();
+  const localEdition = resolveLocalEdition(localBuild);
+  if (remoteEdition !== localEdition) {
+    console.warn(`[OTA] Skipping mismatched edition manifest (local=${localEdition}, remote=${String(manifest.edition ?? 'public')})`);
+    return;
+  }
+
   // Compare against local bundled /app-build.json buildTime so an older server OTA
   // snapshot never overwrites a newer native build.
-  const localBuild = await fetchLocalBuildInfo();
   const localMs = parseBuildTimeMs(localBuild);
   if (isBuiltinActive && localBuild && !Number.isNaN(localMs)) {
     const storedBuiltinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
@@ -303,7 +358,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   // Build absolute download URL
   const bundleUrl = manifest.url.startsWith('http')
     ? manifest.url
-    : `${serverUrl}${manifest.url}`;
+    : `${serverUrl.replace(/\/+$/, '')}${manifest.url}`;
 
   // Download
   try {
@@ -314,7 +369,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
 
     // Record version so we don't re-download
     await Preferences.set({
-      key: PREFS_OTA_VERSION_KEY,
+      key: prefsVersionKey,
       value: String(manifest.version),
     });
 

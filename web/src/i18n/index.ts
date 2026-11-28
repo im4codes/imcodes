@@ -9,6 +9,7 @@ import ja from './locales/ja.json';
 import ko from './locales/ko.json';
 import { installTranslationCache } from './translation-cache.js';
 import { detectUiLanguage } from './detect-language.js';
+import { enterprisePlugin } from '@enterprise';
 
 const savedLang = (() => {
   try { return localStorage.getItem('imcodes_lang') ?? undefined; } catch { return undefined; }
@@ -31,6 +32,7 @@ i18n
     interpolation: { escapeValue: false },
   });
 
+enterprisePlugin.registerI18n?.(i18n);
 installTranslationCache(i18n);
 
 export function syncLanguageCookie(lng: string): void {

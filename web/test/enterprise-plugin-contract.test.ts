@@ -1,0 +1,274 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { h } from 'preact';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { enterprisePlugin } from '@enterprise';
+import {
+  resolveEnterpriseEdition,
+  resolveEnterpriseFsAllowDirs,
+  resolveEnterpriseWebEntry,
+} from '../enterprise-alias.js';
+
+const fetchAdminUsersMock = vi.fn();
+const approveUserMock = vi.fn();
+const disableUserMock = vi.fn();
+const deleteAdminUserMock = vi.fn();
+const fetchAdminSettingsMock = vi.fn();
+const updateAdminSettingsMock = vi.fn();
+
+const isNativeMock = vi.fn();
+const getServerUrlMock = vi.fn();
+const notifyAppReadyMock = vi.fn();
+const downloadMock = vi.fn();
+const setBundleMock = vi.fn();
+const currentBundleMock = vi.fn();
+const preferencesGetMock = vi.fn();
+const preferencesSetMock = vi.fn();
+const addListenerMock = vi.fn();
+
+const tMock = (key: string) => key;
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: tMock,
+  }),
+}));
+
+vi.mock('../src/api.js', () => ({
+  fetchAdminUsers: (...args: unknown[]) => fetchAdminUsersMock(...args),
+  approveUser: (...args: unknown[]) => approveUserMock(...args),
+  disableUser: (...args: unknown[]) => disableUserMock(...args),
+  deleteAdminUser: (...args: unknown[]) => deleteAdminUserMock(...args),
+  fetchAdminSettings: (...args: unknown[]) => fetchAdminSettingsMock(...args),
+  updateAdminSettings: (...args: unknown[]) => updateAdminSettingsMock(...args),
+}));
+
+vi.mock('../src/native.js', () => ({
+  isNative: (...args: unknown[]) => isNativeMock(...args),
+  getServerUrl: (...args: unknown[]) => getServerUrlMock(...args),
+}));
+
+vi.mock('@capgo/capacitor-updater', () => ({
+  CapacitorUpdater: {
+    notifyAppReady: (...args: unknown[]) => notifyAppReadyMock(...args),
+    download: (...args: unknown[]) => downloadMock(...args),
+    set: (...args: unknown[]) => setBundleMock(...args),
+    current: (...args: unknown[]) => currentBundleMock(...args),
+  },
+}), { virtual: true });
+
+vi.mock('@capacitor/app', () => ({
+  App: { addListener: (...args: unknown[]) => addListenerMock(...args) },
+}), { virtual: true });
+
+vi.mock('@capacitor/preferences', () => ({
+  Preferences: {
+    get: (...args: unknown[]) => preferencesGetMock(...args),
+    set: (...args: unknown[]) => preferencesSetMock(...args),
+  },
+}), { virtual: true });
+
+describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-enable', () => {
+  const cleanupDirs: string[] = [];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    isNativeMock.mockReturnValue(true);
+    notifyAppReadyMock.mockResolvedValue(undefined);
+    downloadMock.mockResolvedValue({ id: 'bundle-next' });
+    setBundleMock.mockResolvedValue(undefined);
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    preferencesGetMock.mockResolvedValue({ value: null });
+    preferencesSetMock.mockResolvedValue(undefined);
+    globalThis.localStorage?.clear?.();
+    globalThis.sessionStorage?.clear?.();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    delete (globalThis as Record<string, unknown>).__IMCODES_EDITION__;
+    while (cleanupDirs.length > 0) {
+      rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults @enterprise alias to noop and resolves custom IMCODES_ENTERPRISE_WEB_DIR cleanly', () => {
+    expect(enterprisePlugin.enabled).toBe(false);
+
+    const webRoot = process.cwd().endsWith('/web') ? process.cwd() : path.join(process.cwd(), 'web');
+    expect(resolveEnterpriseWebEntry(webRoot, {})).toBe(path.resolve(webRoot, 'src/enterprise/noop.ts'));
+    expect(resolveEnterpriseEdition({})).toBe('public');
+    expect(resolveEnterpriseEdition({ IMCODES_EDITION: 'enterprise' })).toBe('enterprise');
+    expect(resolveEnterpriseFsAllowDirs({})).toEqual(['..']);
+
+    const pluginDir = mkdtempSync(path.join(tmpdir(), 'imcodes-ee-web-'));
+    cleanupDirs.push(pluginDir);
+    expect(() => resolveEnterpriseWebEntry(webRoot, { IMCODES_ENTERPRISE_WEB_DIR: pluginDir })).toThrow(/must contain/);
+
+    const entryFile = path.join(pluginDir, 'index.ts');
+    writeFileSync(entryFile, 'export const enterprisePlugin = { enabled: true };\n');
+    expect(resolveEnterpriseWebEntry(webRoot, { IMCODES_ENTERPRISE_WEB_DIR: pluginDir })).toBe(entryFile);
+    expect(resolveEnterpriseFsAllowDirs({ IMCODES_ENTERPRISE_WEB_DIR: pluginDir })).toEqual(['..', pluginDir]);
+    expect(() =>
+      resolveEnterpriseWebEntry(webRoot, { IMCODES_ENTERPRISE_WEB_DIR: path.join(pluginDir, 'missing') }),
+    ).toThrow(/readable directory/);
+  });
+
+  it('scopes OTA storage per (normalizedServerOrigin, edition) and rejects mismatched editions', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    getServerUrlMock.mockResolvedValue('https://ALPHA.example.com:443/prefix/');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'b1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'sha7',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+        }),
+      };
+    }));
+
+    const { initUpdateManager, normalizeServerOrigin, otaVersionStorageKey } = await import('../src/update-manager.js');
+    expect(normalizeServerOrigin('https://ALPHA.example.com:443/prefix/')).toBe('https://alpha.example.com');
+    expect(otaVersionStorageKey('https://ALPHA.example.com:443/prefix/', 'public')).toBe(
+      'deck_ota_version:public:https://alpha.example.com',
+    );
+
+    // Legacy remote manifest omitting edition works when local edition is 'public'
+    await initUpdateManager();
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
+
+    // Switching to another server origin does NOT reuse version 7 from alpha
+    const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'b1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 3,
+          sha256: 'sha3',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(2));
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('3');
+
+    // Mismatched explicit edition ('enterprise' manifest vs local 'public') must refuse OTA install
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'b1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 99,
+          sha256: 'sha99',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-05T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+    await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('mismatched edition')));
+    expect(downloadMock).toHaveBeenCalledTimes(2);
+
+    // Local enterprise edition refuses legacy manifest omitting edition (which defaults to 'public')
+    vi.resetModules();
+    vi.stubGlobal('__IMCODES_EDITION__', 'enterprise');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 100,
+          sha256: 'sha100',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-06T00:00:00.000Z',
+        }),
+      };
+    }));
+    const { initUpdateManager: initEnterpriseOta } = await import('../src/update-manager.js');
+    await initEnterpriseOta();
+    await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('local=enterprise')));
+    expect(downloadMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows AdminPage Enable/Approve button for disabled users as well as pending users', async () => {
+    fetchAdminUsersMock.mockResolvedValue([
+      { id: 'u-pending', username: 'alice', displayName: 'Alice', isAdmin: false, status: 'pending', createdAt: 1700000000000 },
+      { id: 'u-disabled', username: 'bob', displayName: 'Bob', isAdmin: false, status: 'disabled', createdAt: 1700000000000 },
+      { id: 'u-active', username: 'carol', displayName: 'Carol', isAdmin: false, status: 'active', createdAt: 1700000000000 },
+    ]);
+    fetchAdminSettingsMock.mockResolvedValue({ registration_enabled: 'true', require_approval: 'true' });
+    approveUserMock.mockResolvedValue(undefined);
+
+    const { AdminPage } = await import('../src/pages/AdminPage.js');
+    render(h(AdminPage, { onBack: () => {} }));
+
+    await screen.findByText('alice');
+    // Both pending (alice) and disabled (bob) should have the Approve/Enable button; active (carol) should not.
+    const approveButtons = screen.getAllByText('admin.approve');
+    expect(approveButtons).toHaveLength(2);
+
+    fireEvent.click(approveButtons[1]);
+    await waitFor(() => expect(approveUserMock).toHaveBeenCalledWith('u-disabled'));
+    expect(screen.getAllByText('admin.approve')).toHaveLength(1);
+  });
+});

@@ -12,7 +12,8 @@
     "types": ["node"],
     "skipLibCheck": true,
     "paths": {
-      "@shared/*": ["../shared/*"]
+      "@shared/*": ["../shared/*"],
+      "@enterprise": ["./src/enterprise/noop.ts"]
     }
   },
   "include": ["src", "../shared"]

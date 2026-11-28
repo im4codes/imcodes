@@ -5,6 +5,11 @@ import { createHash } from 'node:crypto';
 import { remoteDesktopAppManifestPlugin } from './vite-plugin-remote-desktop-app';
 import { transformCssFontSizes } from './src/global-font-css';
 import { parseLocaleDefaultServers } from '../shared/locale-default-servers';
+import {
+  resolveEnterpriseEdition,
+  resolveEnterpriseFsAllowDirs,
+  resolveEnterpriseWebEntry,
+} from './enterprise-alias';
 
 function globalFontCssPlugin(): Plugin {
   const srcRoot = `${path.resolve(__dirname, 'src')}${path.sep}`;
@@ -31,10 +36,13 @@ const localeDefaultServers = parseLocaleDefaultServers(
   process.env.IMCODES_LOCALE_DEFAULT_SERVERS ?? process.env.VITE_LOCALE_DEFAULT_SERVERS,
   { onWarning: (msg) => console.warn(`[vite.config] ${msg}`) },
 );
+const enterpriseEdition = resolveEnterpriseEdition();
+const enterpriseWebEntry = resolveEnterpriseWebEntry(__dirname);
+const enterpriseFsAllowDirs = resolveEnterpriseFsAllowDirs();
 const buildTime = process.env.BUILD_TIME ?? new Date().toISOString();
 const webBuildId = process.env.WEB_BUILD_ID
   ?? createHash('sha256')
-    .update(`${process.env.npm_package_version ?? '0.0.0'}|${buildTime}|${pushVariant}|${pushRegion}`)
+    .update(`${process.env.npm_package_version ?? '0.0.0'}|${buildTime}|${pushVariant}|${pushRegion}|${enterpriseEdition}`)
     .digest('hex')
     .slice(0, 12);
 
@@ -46,6 +54,7 @@ export default defineConfig(({ mode }) => ({
     __PUSH_REGION__: JSON.stringify(pushRegion),
     __PUSH_FCM__: JSON.stringify(pushVariant === 'with-fcm'),
     __LOCALE_DEFAULT_SERVERS__: JSON.stringify(localeDefaultServers),
+    __IMCODES_EDITION__: JSON.stringify(enterpriseEdition),
   },
   plugins: [
     globalFontCssPlugin(),
@@ -64,6 +73,7 @@ export default defineConfig(({ mode }) => ({
             packageVersion: process.env.npm_package_version ?? null,
             pushRegion,
             pushVariant,
+            edition: enterpriseEdition,
           }, null, 2)}\n`,
         });
       },
@@ -72,10 +82,11 @@ export default defineConfig(({ mode }) => ({
   resolve: {
     alias: {
       '@shared': path.resolve(__dirname, '../shared'),
+      '@enterprise': enterpriseWebEntry,
     },
   },
   server: {
-    fs: { allow: ['..'] },
+    fs: { allow: enterpriseFsAllowDirs },
     port: 3000,
     proxy: {
       '/api': {

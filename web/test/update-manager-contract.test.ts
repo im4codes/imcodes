@@ -118,7 +118,7 @@ describe('update manager', () => {
       version: '2',
     });
     expect(preferencesSetMock).toHaveBeenCalledWith({
-      key: 'deck_ota_version',
+      key: 'deck_ota_version:public:https://deck.test',
       value: '2',
     });
     expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-2' });
@@ -288,7 +288,7 @@ describe('update manager', () => {
     expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
     expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'c84Qsje59L' });
     expect(preferencesSetMock).toHaveBeenCalledWith({
-      key: 'deck_ota_version',
+      key: 'deck_ota_version:public:https://deck.test',
       value: '6175',
     });
     // Must not mark the broken OTA bundle as appReady or download anything in the dying context

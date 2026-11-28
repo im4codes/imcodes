@@ -249,6 +249,8 @@ import { FloatingPanel } from './components/FloatingPanel.js';
 import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { AdminPage } from './pages/AdminPage.js';
+import { enterprisePlugin } from '@enterprise';
+import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
@@ -3914,6 +3916,7 @@ function InternalMainApp() {
   const [showCronManager, setShowCronManager] = useState(false);
   const [showCcPresetManager, setShowCcPresetManager] = useState(false);
   const [showAdminPage, setShowAdminPage] = useState(false);
+  const [showEnterpriseConsole, setShowEnterpriseConsole] = useState(false);
   const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
   const [showControlledNodes, setShowControlledNodes] = useState(Boolean(aideskManagementNodeId));
@@ -4039,10 +4042,13 @@ function InternalMainApp() {
 
   // Fetch current user info on auth
   const [isDocCollaborator, setIsDocCollaborator] = useState(false);
+  const [currentUserMe, setCurrentUserMe] = useState<ClientUserMeResponse | null>(null);
   useEffect(() => {
     if (!auth) {
       setIsAdmin(false);
       setIsDocCollaborator(false);
+      setCurrentUserMe(null);
+      setShowEnterpriseConsole(false);
       setUserDisplayName(null);
       setUsername(null);
       setUserHasPassword(false);
@@ -4051,11 +4057,20 @@ function InternalMainApp() {
     fetchMe().then((me) => {
       setIsAdmin(me.is_admin);
       setIsDocCollaborator(me.scope === 'doc_collaborator');
+      setCurrentUserMe(me as ClientUserMeResponse);
       setUserDisplayName(me.display_name);
       setUsername(me.username);
       setUserHasPassword(me.has_password);
     }).catch(() => {});
   }, [auth]);
+
+  const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
+  const canAccessEnterpriseConsole = Boolean(
+    enterprisePlugin.enabled
+    && EnterpriseConsoleComponent
+    && currentUserMe
+    && enterprisePlugin.canAccessPanel?.(currentUserMe),
+  );
 
   // ── Discussions ─────────────────────────────────────────────────────────────
   const [showDiscussionsPage, setShowDiscussionsPage] = useState(false);
@@ -10009,6 +10024,7 @@ function InternalMainApp() {
     || showSettingsPage
     || showUsageSummaryPage
     || showAdminPage
+    || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showMobileFileBrowser
     || settingsTarget !== null
     || cloneSessionTarget !== null
@@ -10029,6 +10045,7 @@ function InternalMainApp() {
     || showCronManager
     || showCcPresetManager
     || showAdminPage
+    || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showSharedContextManagement
     || showControlledNodes
     || showCloudDocs
@@ -10080,6 +10097,7 @@ function InternalMainApp() {
     || showCronManager
     || showCcPresetManager
     || showAdminPage
+    || (showEnterpriseConsole && canAccessEnterpriseConsole)
     || showSharedContextManagement
     || showControlledNodes
     || showCloudDocs
@@ -11832,6 +11850,17 @@ function InternalMainApp() {
               >
                 {trans('sharedContext.management.title')}
               </button>
+              {canAccessEnterpriseConsole && (
+                <button
+                  type="button"
+                  class="btn desktop-enterprise-console-btn"
+                  data-testid="desktop-enterprise-console-btn"
+                  style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
+                  onClick={() => setShowEnterpriseConsole(true)}
+                >
+                  {enterprisePlugin.panelLabel ?? 'Enterprise'}
+                </button>
+              )}
               {!selectedShareTarget && matchingWs && (
                 <button
                   type="button"
@@ -12869,6 +12898,15 @@ function InternalMainApp() {
                     title={trans('admin.title')}
                   >🛡</button>
                 )}
+                {canAccessEnterpriseConsole && (
+                  <button
+                    type="button"
+                    class="mobile-sidebar-hdr-btn"
+                    data-testid="mobile-enterprise-console-btn"
+                    onClick={() => { setShowEnterpriseConsole(true); closeSidebar(); }}
+                    title={enterprisePlugin.panelLabel ?? 'Enterprise'}
+                  >ENT</button>
+                )}
                 {selectedServerId && (
                   <button
                     class="mobile-sidebar-hdr-btn"
@@ -13520,6 +13558,19 @@ function InternalMainApp() {
           }}
         >
           <AdminPage onBack={() => setShowAdminPage(false)} />
+        </div>
+      )}
+
+      {showEnterpriseConsole && canAccessEnterpriseConsole && currentUserMe && EnterpriseConsoleComponent && (
+        <div
+          data-testid="enterprise-console-overlay"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
+            width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
+            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+          }}
+        >
+          <EnterpriseConsoleComponent onBack={() => setShowEnterpriseConsole(false)} me={currentUserMe} />
         </div>
       )}
 

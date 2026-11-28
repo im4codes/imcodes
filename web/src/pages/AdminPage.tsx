@@ -277,7 +277,7 @@ export function AdminPage({ onBack }: Props) {
                         </td>
                         <td style={{ padding: '10px 8px' }}>
                           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                            {user.status === 'pending' && (
+                            {(user.status === 'pending' || user.status === 'disabled') && (
                               <button style={btnSmall('#22c55e')} onClick={() => handleApprove(user)}>
                                 {t('admin.approve')}
                               </button>
