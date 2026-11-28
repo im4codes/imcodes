@@ -731,8 +731,8 @@ describe('Email Auth PostgreSQL Integration', () => {
       const legacyRes = await connectWs(legacyPreResetTicket);
       expect(legacyRes.status).toBe(401);
 
-      // 3. When EMAIL_AUTH_ENABLED=false, legacy password/change + account-watch MUST NOT evict existing sockets,
-      //    AND an already-minted unexpired share-ws-ticket MUST remain reconnectable across a real WS upgrade!
+      // 3. Even when EMAIL_AUTH_ENABLED=false, password/change + account-watch STILL evict stale browser sockets (preserving daemon)
+      //    and reject pre-change share-ws-ticket and member ws-ticket with 401 across WS upgrades!
       const disabledEnv = makeEnv({ EMAIL_AUTH_ENABLED: 'false' });
       const disabledApp = buildApp(disabledEnv);
       const disabledShareLogin = await (await disabledApp.request('/api/auth/password/login', {
@@ -772,9 +772,17 @@ describe('Email Auth PostgreSQL Integration', () => {
         body: JSON.stringify({ oldPassword: 'OwnerPass1!', newPassword: 'OwnerPass2!' }),
       }, disabledEnv);
       expect(legacyPwChange.status).toBe(200);
-      expect(ownerSocket.closed).toBeNull();
+      expect(ownerSocket.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
 
-      // Legacy password/change on sharee advances sessions_valid_after, revoking old HTTP JWT while preserving share WS reconnects when EMAIL_AUTH_ENABLED=false
+      // Re-attach an already-stale owner socket to verify closeConnectionsOfInactiveUsers evicts regardless of EMAIL_AUTH_ENABLED
+      const staleOwnerSocket = new FakeSocket();
+      bridge.handleBrowserConnection(staleOwnerSocket as never, ownerId, db, false, false, 0);
+      const disabledWatch = await closeConnectionsOfInactiveUsers(db, [bridge], { emailAuthEnabled: false });
+      expect(disabledWatch.browserSockets).toBeGreaterThanOrEqual(1);
+      expect(staleOwnerSocket.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+      expect(daemonWs.closed).toBeNull();
+
+      // Password/change on sharee advances sessions_valid_after, revoking old HTTP JWT and pre-change WS tickets even when EMAIL_AUTH_ENABLED=false
       const shareeLegacyPwChange = await disabledApp.request('/api/auth/password/change', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${disabledShareLogin.accessToken}` },
@@ -798,24 +806,26 @@ describe('Email Auth PostgreSQL Integration', () => {
           ws.once('unexpected-response', (_req, res) => resolve({ status: res.statusCode }));
         });
         const conn1 = await connectDisabledWs(preChangeDisabledShareTicket);
-        expect(conn1.ws?.readyState).toBe(WebSocket.OPEN);
-        conn1.ws?.close();
-        // Reconnect with the exact same unexpired share ticket after legacy password/change
-        const conn2 = await connectDisabledWs(preChangeDisabledShareTicket);
-        expect(conn2.ws?.readyState).toBe(WebSocket.OPEN);
-        conn2.ws?.close();
-        // Pre-change member ws-ticket is also accepted when EMAIL_AUTH_ENABLED=false
+        expect(conn1.status).toBe(401);
         const memberConn = await connectDisabledWs(preChangeOwnerWsTicket);
-        expect(memberConn.ws?.readyState).toBe(WebSocket.OPEN);
-        memberConn.ws?.close();
+        expect(memberConn.status).toBe(401);
       } finally {
         await new Promise<void>((resolve) => disabledHttpServer.close(() => resolve()));
       }
 
-      const disabledWatch = await closeConnectionsOfInactiveUsers(db, [bridge], { emailAuthEnabled: false });
-      expect(disabledWatch.browserSockets).toBe(0);
-      expect(ownerSocket.closed).toBeNull();
-      expect(daemonWs.closed).toBeNull();
+      // Connect a fresh share socket under post-change session epoch before testing password reset eviction
+      const preResetShareLogin = await (await app.request('/api/auth/password/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'sharee@example.com', password: 'SharePass2!' }),
+      }, env)).json() as { accessToken: string };
+      const preResetTicketRes = await app.request('/api/shares/ws-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${preResetShareLogin.accessToken}` },
+        body: JSON.stringify({ target: { kind: 'server', serverId } }),
+      }, env);
+      expect(preResetTicketRes.status).toBe(200);
+      const freshPreResetConn = await connectWs((await preResetTicketRes.json() as { ticket: string }).ticket);
+      expect(freshPreResetConn.ws).toBeDefined();
 
       // 4. Now password reset on sharee DOES evict sharee's pre-reset share socket, while preserving daemon,
       //    and rejects pre-reset share tickets while allowing newly minted post-reset share tickets to connect.
@@ -827,7 +837,7 @@ describe('Email Auth PostgreSQL Integration', () => {
       const resetCode = sentOtps[sentOtps.length - 1].otp!;
 
       const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
-        freshConn.ws!.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+        freshPreResetConn.ws!.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
       });
       const resetSharee = await app.request('/api/auth/password/reset', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },

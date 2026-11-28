@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { Env } from './env.js';
 import type { Database } from './db/client.js';
-import type { DbUser, DisabledUserSessionsEnded } from './db/queries.js';
+import type { DbUser } from './db/queries.js';
 import type { EnterpriseUserSummary } from '../../shared/enterprise-contract.js';
 
 export type EnterpriseTeamMutationAction =
@@ -60,7 +60,7 @@ export interface EnterpriseHostDeps {
   requireAuth: typeof import('./security/authorization.js').requireAuth;
   requireUserStatusChecks: {
     disableUserEndingSessions: typeof import('./db/queries.js').disableUserEndingSessions;
-    disableUserEndingSessionsTx?: (tx: Database, userId: string, now: number) => Promise<DisabledUserSessionsEnded>;
+    disableUserEndingSessionsTx: typeof import('./db/queries.js').disableUserEndingSessionsTx;
     closeConnectionsOfInactiveUsers: typeof import('./ws/account-watch.js').closeConnectionsOfInactiveUsers;
     evictStaleUserBrowserSockets: typeof import('./ws/account-watch.js').evictStaleUserBrowserSockets;
     nextSessionValidAfter: typeof import('./security/user-status.js').nextSessionValidAfter;
@@ -71,7 +71,7 @@ export interface EnterpriseHostDeps {
   logAudit: typeof import('./security/audit.js').logAudit;
   mutateAndRevalidateMachineGroupAccess: typeof import('./ws/machine-group-revalidation.js').mutateAndRevalidateMachineGroupAccess;
   pauseRevokedSharedCronJobs: typeof import('./security/server-share-boundary.js').pauseRevokedSharedCronJobs;
-  revokeAllGuestLinksForOwnerTx?: (tx: Database, userId: string, now: number) => Promise<unknown>;
+  revokeAllGuestLinksForOwnerTx: typeof import('./services/remote-desktop-guest-links.js').revokeAllGuestLinksForOwnerTx;
   revokeAccountEverywhere: (
     db: Database,
     userId: string,

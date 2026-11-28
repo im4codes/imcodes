@@ -706,7 +706,18 @@ async function applyMutationTx(tx: Database, ctx: {
     return { effectsEmitted: 1 };
   }
 
-  // Revoke.
+  // Revoke single link.
+  return { effectsEmitted: await revokeGuestLinkRowTx(tx, row, now, input.retainUntil) };
+}
+
+const DEFAULT_OWNER_REVOKE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+async function revokeGuestLinkRowTx(
+  tx: Database,
+  row: LinkRow,
+  now: number,
+  retainUntil: number,
+): Promise<number> {
   await tx.execute(
     `UPDATE remote_desktop_guest_links
         SET state = 'revoked', revoked_at = $2,
@@ -758,9 +769,46 @@ async function applyMutationTx(tx: Database, ctx: {
       },
     now,
     sloAnchorAt: now,
-    retainUntil: input.retainUntil,
+    retainUntil,
   });
-  return { effectsEmitted: 1 };
+  return 1;
+}
+
+/**
+ * Revoke every active guest link owned by `ownerUserId` inside the caller's transaction,
+ * honoring migration 073 CHECK constraints (`state = 'revoked' AND revoked_at IS NOT NULL`),
+ * closing active/admitting sessions for those links, and emitting durable TERMINAL outbox
+ * effects + PG NOTIFY (without touching anonymous node-password guest sessions or other owners).
+ */
+export async function revokeAllGuestLinksForOwnerTx(
+  tx: Database,
+  ownerUserId: string,
+  now = Date.now(),
+  retainUntil = now + DEFAULT_OWNER_REVOKE_RETENTION_MS,
+): Promise<{ linksRevoked: number; effectsEmitted: number }> {
+  const reg = await tx.queryOne<{ rel?: string | null }>(
+    "SELECT to_regclass('remote_desktop_guest_links') AS rel",
+  );
+  if (reg && 'rel' in reg && reg.rel === null) {
+    return { linksRevoked: 0, effectsEmitted: 0 };
+  }
+
+  const activeLinks = await tx.query<LinkRow>(
+    `SELECT ${LINK_COLUMNS} FROM remote_desktop_guest_links
+      WHERE owner_user_id = $1 AND state = 'active'
+      ORDER BY id ASC
+      FOR UPDATE`,
+    [ownerUserId],
+  );
+  if (activeLinks.length === 0) {
+    return { linksRevoked: 0, effectsEmitted: 0 };
+  }
+
+  let effectsEmitted = 0;
+  for (const row of activeLinks) {
+    effectsEmitted += await revokeGuestLinkRowTx(tx, row, now, retainUntil);
+  }
+  return { linksRevoked: activeLinks.length, effectsEmitted };
 }
 
 /** Bind one browser key under the link's single-use/reusable policy. */

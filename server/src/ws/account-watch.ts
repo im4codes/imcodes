@@ -7,8 +7,10 @@
  * ONE question for every user behind its live connections ("which of these may no longer act?") and closes theirs. Cost per tick: one
  * statement per pod, none when nobody is connected, whatever the number of connections.
  */
+import type pg from 'pg';
 import type { Database } from '../db/client.js';
-import { isEmailAuthEnabled, type EnvConfig } from '../env.js';
+import type { EnvConfig } from '../env.js';
+import { markEnterpriseDrainRequested } from '../enterprise-host.js';
 import { ACCOUNT_CONNECTION_WATCH_INTERVAL_MS, USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { findInactiveUsers, loadUserSessionValidAfters } from '../security/user-status.js';
 import logger from '../util/logger.js';
@@ -17,15 +19,49 @@ import { globalTaskHub } from '../services/global-task-hub.js';
 import { pushStreamHub, type PushStreamHub } from '../services/push-stream-hub.js';
 import { remoteVoiceHub } from '../services/remote-voice-hub.js';
 
+export const ACCOUNT_REVOCATION_CHANNEL = 'imcodes_account_revocation';
+export const ENTERPRISE_ACTIVATED_CHANNEL = 'imcodes_enterprise_activated';
+
+const LISTEN_RECONNECT_INITIAL_MS = 1_000;
+const LISTEN_RECONNECT_MAX_MS = 30_000;
+
 export interface AccountWatchResult {
   inactiveUsers: number;
   browserSockets: number;
   daemons: number;
 }
 
+export type AccountRevocationKind = 'disable' | 'delete' | 'session_reset';
+
+export interface RevokeAccountEverywhereOptions {
+  kind: AccountRevocationKind;
+  sessionsValidAfter?: number;
+  reason?: string;
+  notifyPg?: boolean;
+}
+
+function closeAllUserConnectionsLocally(
+  userId: string,
+  bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  reason: string = userStatusDenialCode(USER_STATUS.DISABLED),
+): AccountWatchResult {
+  if (!userId) return { inactiveUsers: 0, browserSockets: 0, daemons: 0 };
+  const inactive = new Set([userId]);
+  const result: AccountWatchResult = { inactiveUsers: 1, browserSockets: 0, daemons: 0 };
+  result.browserSockets += globalTaskHub.closeInactiveUserSockets(inactive);
+  result.browserSockets += pushStreamHub.closeInactiveUsers(inactive);
+  result.browserSockets += remoteVoiceHub.closeInactiveUserSockets(inactive);
+  for (const bridge of bridges) {
+    const closed = bridge.closeConnectionsOfUsers(inactive, reason);
+    result.browserSockets += closed.browserSockets;
+    if (closed.daemon) result.daemons += 1;
+  }
+  return result;
+}
+
 /**
- * Immediately close live browser sockets for a user whose session epoch advanced (e.g. password reset/change),
- * while preserving independent daemon connections. Other replicas learn on the next `closeConnectionsOfInactiveUsers` tick.
+ * Immediately close live browser sockets and SSE streams for a user whose session epoch advanced (e.g. password reset/change),
+ * while preserving independent daemon connections. Other replicas learn via PG NOTIFY and periodic `closeConnectionsOfInactiveUsers` sweeps.
  */
 export function evictStaleUserBrowserSockets(
   userId: string,
@@ -37,11 +73,44 @@ export function evictStaleUserBrowserSockets(
   const epochMap = new Map([[userId, sessionsValidAfter]]);
   let closed = 0;
   closed += globalTaskHub.closeBrowserSocketsForSessionReset(epochMap, reason);
+  closed += pushStreamHub.closeSubscriptionsForSessionReset(epochMap);
   closed += remoteVoiceHub.closeBrowserSocketsForSessionReset(epochMap, reason);
   for (const bridge of bridges) {
     closed += bridge.closeBrowserSocketsForSessionReset(epochMap, reason);
   }
   return closed;
+}
+
+/**
+ * Revoke live connections for `userId` on this replica immediately and emit a cross-replica PG NOTIFY
+ * (disable/delete closes browser, voice, task, SSE, and daemon connections; session_reset evicts browser & SSE sessions only).
+ */
+export async function revokeAccountEverywhere(
+  db: Database,
+  userId: string,
+  options: RevokeAccountEverywhereOptions,
+): Promise<void> {
+  if (!userId) return;
+  if (options.kind === 'disable' || options.kind === 'delete') {
+    closeAllUserConnectionsLocally(userId, undefined, options.reason ?? userStatusDenialCode(USER_STATUS.DISABLED));
+  } else if ((options.sessionsValidAfter ?? 0) > 0) {
+    evictStaleUserBrowserSockets(
+      userId,
+      options.sessionsValidAfter!,
+      undefined,
+      options.reason ?? 'session_revoked',
+    );
+  }
+
+  if (options.notifyPg === false) return;
+  const payload = JSON.stringify({
+    userId,
+    kind: options.kind,
+    sessionsValidAfter: options.sessionsValidAfter ?? 0,
+  });
+  await db.execute('SELECT pg_notify($1, $2)', [ACCOUNT_REVOCATION_CHANNEL, payload]).catch((err) => {
+    logger.warn({ err, userId, kind: options.kind }, 'failed to publish pg_notify account revocation');
+  });
 }
 
 /** Close live SSE push streams whose backing API key was revoked or grace-expired. */
@@ -73,11 +142,11 @@ export async function closeRevokedPushStreams(
   ));
 }
 
-/** Close the live connections of every connected user whose account is not active, revoked SSE push streams, and stale browser sockets when email auth is enabled. Idempotent; safe to call from the disable route. */
+/** Close the live connections of every connected user whose account is not active, revoked SSE push streams, and stale browser/SSE sockets whose session epoch advanced. Idempotent; safe to call from the disable route. */
 export async function closeConnectionsOfInactiveUsers(
   db: Database,
   bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
-  options?: { emailAuthEnabled?: boolean },
+  _options?: { emailAuthEnabled?: boolean },
 ): Promise<AccountWatchResult> {
   const all = [...bridges];
   const live = new Set<string>();
@@ -109,41 +178,151 @@ export async function closeConnectionsOfInactiveUsers(
     result.browserSockets += revokedPushClosed;
   }
 
-  const shouldEvictSessionReset = options?.emailAuthEnabled ?? isEmailAuthEnabled(process.env);
-  if (shouldEvictSessionReset) {
-    const activeLiveIds = liveIds.filter((id) => !inactive.has(id));
-    const sessionValidAfters = await loadUserSessionValidAfters(db, activeLiveIds);
-    if (sessionValidAfters.size > 0) {
-      let evicted = 0;
-      evicted += globalTaskHub.closeBrowserSocketsForSessionReset(sessionValidAfters);
-      evicted += remoteVoiceHub.closeBrowserSocketsForSessionReset(sessionValidAfters);
-      for (const bridge of all) {
-        evicted += bridge.closeBrowserSocketsForSessionReset(sessionValidAfters);
-      }
-      if (evicted > 0) {
-        result.browserSockets += evicted;
-        logger.warn({ evictedBrowserSockets: evicted }, 'closed stale browser connections after session epoch advance');
-      }
+  const activeLiveIds = liveIds.filter((id) => !inactive.has(id));
+  const sessionValidAfters = await loadUserSessionValidAfters(db, activeLiveIds);
+  if (sessionValidAfters.size > 0) {
+    let evicted = 0;
+    evicted += globalTaskHub.closeBrowserSocketsForSessionReset(sessionValidAfters);
+    evicted += pushStreamHub.closeSubscriptionsForSessionReset(sessionValidAfters);
+    evicted += remoteVoiceHub.closeBrowserSocketsForSessionReset(sessionValidAfters);
+    for (const bridge of all) {
+      evicted += bridge.closeBrowserSocketsForSessionReset(sessionValidAfters);
+    }
+    if (evicted > 0) {
+      result.browserSockets += evicted;
+      logger.warn({ evictedBrowserSockets: evicted }, 'closed stale browser connections after session epoch advance');
     }
   }
   return result;
 }
 
-/** Start the periodic check; returns the stop function. The timer never keeps the process alive. */
+function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
+  if (!payloadRaw) {
+    void closeConnectionsOfInactiveUsers(db).catch(() => {});
+    return;
+  }
+  try {
+    const parsed = JSON.parse(payloadRaw) as {
+      userId?: string;
+      kind?: string;
+      sessionsValidAfter?: number;
+    };
+    const userId = typeof parsed.userId === 'string' ? parsed.userId.trim() : '';
+    if (!userId) {
+      void closeConnectionsOfInactiveUsers(db).catch(() => {});
+      return;
+    }
+    if (parsed.kind === 'disable' || parsed.kind === 'delete') {
+      closeAllUserConnectionsLocally(userId);
+      return;
+    }
+    if (parsed.kind === 'session_reset' && typeof parsed.sessionsValidAfter === 'number' && parsed.sessionsValidAfter > 0) {
+      evictStaleUserBrowserSockets(userId, parsed.sessionsValidAfter);
+      return;
+    }
+    void closeConnectionsOfInactiveUsers(db).catch(() => {});
+  } catch {
+    void closeConnectionsOfInactiveUsers(db).catch(() => {});
+  }
+}
+
+/** Start the periodic check and PG LISTEN revocation/drain watcher; returns the stop function. Never keeps the process alive. */
 export function startAccountConnectionWatch(
   db: Database,
   intervalMs: number = ACCOUNT_CONNECTION_WATCH_INTERVAL_MS,
   env: Partial<EnvConfig> = process.env,
 ): () => void {
+  let stopped = false;
   let running = false;
-  const emailAuthEnabled = isEmailAuthEnabled(env);
-  const timer = setInterval(() => {
-    if (running) return;
+  let listenerGeneration = 0;
+  let listener: pg.Client | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempts = 0;
+
+  const runSweep = () => {
+    if (stopped || running) return;
     running = true;
-    closeConnectionsOfInactiveUsers(db, undefined, { emailAuthEnabled })
+    closeConnectionsOfInactiveUsers(db)
       .catch((err) => logger.warn({ err }, 'account connection watch failed (retried next tick)'))
       .finally(() => { running = false; });
-  }, intervalMs);
+  };
+
+  const timer = setInterval(runSweep, intervalMs);
   timer.unref?.();
-  return () => clearInterval(timer);
+
+  const connectionString = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
+  const startListener = async (): Promise<void> => {
+    if (stopped || !connectionString) return;
+    const gen = ++listenerGeneration;
+    const isCurrent = () => !stopped && listenerGeneration === gen;
+    let client: pg.Client | null = null;
+
+    const scheduleReconnect = () => {
+      if (!isCurrent() || (client && listener !== client)) return;
+      listener = null;
+      if (client) void client.end().catch(() => {});
+      if (reconnectTimer) return;
+      const delay = Math.min(LISTEN_RECONNECT_MAX_MS, LISTEN_RECONNECT_INITIAL_MS * Math.pow(2, reconnectAttempts));
+      reconnectAttempts = Math.min(reconnectAttempts + 1, 10);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void startListener();
+      }, delay);
+      reconnectTimer.unref?.();
+    };
+
+    try {
+      const { default: driver } = await import('pg');
+      if (!isCurrent()) return;
+      client = new driver.Client({ connectionString, application_name: 'imcodes-account-watch' });
+      listener = client;
+
+      client.on('notification', (msg) => {
+        if (!isCurrent() || listener !== client) return;
+        if (msg.channel === ACCOUNT_REVOCATION_CHANNEL) {
+          handleAccountNotifyPayload(db, msg.payload);
+        } else if (msg.channel === ENTERPRISE_ACTIVATED_CHANNEL) {
+          logger.warn({}, 'Received enterprise activation PG NOTIFY; requesting pod readiness drain');
+          markEnterpriseDrainRequested();
+        }
+      });
+      client.on('error', scheduleReconnect);
+      client.on('end', scheduleReconnect);
+
+      await client.connect();
+      if (!isCurrent() || listener !== client) {
+        await client.end().catch(() => {});
+        return;
+      }
+      await client.query(`LISTEN ${ACCOUNT_REVOCATION_CHANNEL}`);
+      await client.query(`LISTEN ${ENTERPRISE_ACTIVATED_CHANNEL}`);
+      if (!isCurrent() || listener !== client) return;
+      reconnectAttempts = 0;
+      void closeConnectionsOfInactiveUsers(db).catch((err) => {
+        logger.warn({ err }, 'account connection watch catch-up sweep failed');
+      });
+    } catch (err) {
+      logger.warn({ err }, 'Account watch PG LISTEN setup failed — retrying');
+      scheduleReconnect();
+    }
+  };
+
+  if (connectionString) {
+    void startListener();
+  }
+
+  return () => {
+    stopped = true;
+    ++listenerGeneration;
+    clearInterval(timer);
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const activeListener = listener;
+    listener = null;
+    if (activeListener) {
+      void activeListener.end().catch(() => {});
+    }
+  };
 }

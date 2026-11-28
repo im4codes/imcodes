@@ -7,6 +7,7 @@ import type { Env } from '../env.js';
 import { createUser, getSetting, getUserByPlatformId, updateUserStatus, upsertPlatformIdentity, withTransaction } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import logger from '../util/logger.js';
 
 export type PrimaryOAuthProvider = 'github' | 'google';
@@ -138,17 +139,19 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
       if (typeof payload.origin !== 'string' || payload.origin !== actualOrigin) {
         return c.json({ error: 'invalid_relay_origin' }, 401);
       }
+      const relayUserId = payload.sub;
       const relayNonce = `${OAUTH_RELAY_KEY_ID}:${payload.jti}`;
       targetOrigin = payload.origin;
       desktopCallback = typeof payload.desktopCallback === 'string'
         ? parseDesktopSetupCallbackUrl(payload.desktopCallback)?.href ?? null
         : null;
 
+      const relayPlugin = getLoadedEnterpriseServerPlugin();
       const relayResult = await withTransaction(c.env.DB, async (tx) => {
         // Acquire users row lock BEFORE touching auth_nonces so lock order matches disableUserEndingSessions.
         const lockedUser = await tx.queryOne<{ status: string; sessions_valid_after: string | number }>(
           'SELECT status, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-          [payload.sub],
+          [relayUserId],
         );
         const access = lockedUser
           ? { status: lockedUser.status, sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0 }
@@ -156,6 +159,9 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
         const relayDecision = evaluateUserAccess(access);
         if (!relayDecision.ok) {
           return { ok: false as const, status: 403 as const, error: relayDecision.code };
+        }
+        if (relayPlugin?.canUseExternalAuth && !(await relayPlugin.canUseExternalAuth(tx, relayUserId))) {
+          return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH };
         }
         const txNow = Date.now();
         const consumedNonce = await tx.queryOne<{ user_id: string }>(
@@ -245,6 +251,10 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
         });
       }
       userId = user.id;
+      const plugin = getLoadedEnterpriseServerPlugin();
+      if (plugin?.canUseExternalAuth && !(await plugin.canUseExternalAuth(c.env.DB, userId))) {
+        return c.json({ error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH }, 403);
+      }
 
       if (isCrossDomain && targetOrigin) {
         const jti = randomHex(16);

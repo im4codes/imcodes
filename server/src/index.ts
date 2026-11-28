@@ -2,7 +2,11 @@ import { startR2RelayCleanup } from './services/r2-relay.js';
 import { taskPairTitleAuthorityRoutes } from './routes/task-pair-title-authority.js';
 import { TASK_PAIR_TITLE_AUTHORITY_PATH } from '../../shared/task-pair-title-access.js';
 import { MachineGroupInvalidationRuntime } from './services/machine-group-invalidation.js';
-import { applyMachineGroupInvalidation, failClosedMachineGroupConnections } from './ws/machine-group-revalidation.js';
+import {
+  applyMachineGroupInvalidation,
+  failClosedMachineGroupConnections,
+  mutateAndRevalidateMachineGroupAccess,
+} from './ws/machine-group-revalidation.js';
 import { globalTaskHub } from './services/global-task-hub.js';
 import { daemonPodRebalancer } from './ws/daemon-pod-rebalance.js';
 import { pushStreamHub } from './services/push-stream-hub.js';
@@ -24,7 +28,12 @@ import {
  * Replaces the Cloudflare Workers deployment.
  */
 
-import { startAccountConnectionWatch } from './ws/account-watch.js';
+import {
+  closeConnectionsOfInactiveUsers,
+  evictStaleUserBrowserSockets,
+  revokeAccountEverywhere,
+  startAccountConnectionWatch,
+} from './ws/account-watch.js';
 import { serve } from '@hono/node-server';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { Hono, type Context } from 'hono';
@@ -43,9 +52,13 @@ import { gzip as gzipCallback } from 'node:zlib';
 const gzipAsync = promisify(gzipCallback);
 import { STATUS_CODES, type IncomingMessage } from 'node:http';
 
-import { isEmailAuthEnabled, loadEnv, type Env, type EnvConfig } from './env.js';
+import { loadEnv, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
-import { flushAllSessionTextTailCacheWrites } from './db/queries.js';
+import {
+  disableUserEndingSessions,
+  disableUserEndingSessionsTx,
+  flushAllSessionTextTailCacheWrites,
+} from './db/queries.js';
 import { runMigrations } from './db/migrate.js';
 import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
 import { randomHex, hashPassword } from './security/crypto.js';
@@ -148,8 +161,9 @@ import { rateLimiter } from './security/lockout.js';
 import { csrfMiddleware } from './security/csrf.js';
 import { cors } from 'hono/cors';
 import { verifyJwt } from './security/crypto.js';
-import { evaluateUserAccess, loadUserAccess } from './security/user-status.js';
+import { evaluateUserAccess, loadUserAccess, nextSessionValidAfter } from './security/user-status.js';
 import {
+  requireAuth,
   resolveAuth,
   resolveServerWebSocketAccess,
   isAllowedDocCollaboratorRoute,
@@ -176,6 +190,38 @@ import {
 } from './services/remote-desktop-unattended-password.js';
 import { createPostgresRemoteDesktopEndpointEligibility } from './services/remote-desktop-host-identity.js';
 import { isAccountSessionJwt } from './security/account-session-jwt.js';
+import { logAudit } from './security/audit.js';
+import { pauseRevokedSharedCronJobs } from './security/server-share-boundary.js';
+import { revokeAllGuestLinksForOwnerTx } from './services/remote-desktop-guest-links.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  checkEnterpriseSchemaAtStartup,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseDrainRequested,
+  loadEnterpriseServerPlugin,
+} from './enterprise-host.js';
+import type { EnterpriseHostDeps } from './enterprise-contract.js';
+
+export function buildEnterpriseHostDeps(): EnterpriseHostDeps {
+  return {
+    requireAuth,
+    requireUserStatusChecks: {
+      disableUserEndingSessions,
+      disableUserEndingSessionsTx,
+      closeConnectionsOfInactiveUsers,
+      evictStaleUserBrowserSockets,
+      nextSessionValidAfter,
+    },
+    assertEnterpriseSchemaGuardInTx,
+    hashPassword,
+    randomHex,
+    logAudit,
+    mutateAndRevalidateMachineGroupAccess,
+    pauseRevokedSharedCronJobs,
+    revokeAllGuestLinksForOwnerTx,
+    revokeAccountEverywhere,
+  };
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Docker: /app/dist/index.js → /app/web/dist
@@ -823,7 +869,19 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/admin', adminRoutes);
   app.route(GLOBAL_TASK_SNAPSHOT_PATH, globalTasksRoutes);
 
+  const enterprisePlugin = getLoadedEnterpriseServerPlugin();
+  if (enterprisePlugin) {
+    enterprisePlugin.registerRoutes(app as unknown as Hono<{ Bindings: Env; Variables: any }>, buildEnterpriseHostDeps());
+  }
+
   app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
+
+  app.get('/readyz', (c) => {
+    if (isEnterpriseDrainRequested()) {
+      return c.json({ ok: false, status: 'draining' }, 503);
+    }
+    return c.json({ ok: true, status: 'ready', ts: Date.now() });
+  });
 
   app.get('/api/app-build', async (c) => {
     const res = await serveStaticFromCache(c, staticCache, join(WEB_DIST, 'app-build.json'), {
@@ -990,6 +1048,11 @@ async function authenticateUserWsTicketUpgrade(
     const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
     if (!decision.ok || epochStale) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return null;
+    }
+    if (access?.passwordMustChange) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return null;
     }
@@ -1166,12 +1229,11 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           socket.destroy();
           return;
         }
-        const emailAuthEnabled = isEmailAuthEnabled(env);
-        let shareSessionEpoch = emailAuthEnabled ? (shareTicket.sva ?? 0) : 0;
+        let shareSessionEpoch = shareTicket.sva ?? 0;
         try {
           const shareUserAccess = await loadUserAccess(env.DB, shareTicket.sub);
           const shareUserDecision = evaluateUserAccess(shareUserAccess);
-          const epochStale = emailAuthEnabled && shareUserAccess !== null && shareUserAccess.sessionsValidAfter > 0 && (
+          const epochStale = shareUserAccess !== null && shareUserAccess.sessionsValidAfter > 0 && (
             typeof shareTicket.sva === 'number'
               ? shareUserAccess.sessionsValidAfter > shareTicket.sva
               : shareTicket.issuedAt < shareUserAccess.sessionsValidAfter
@@ -1181,7 +1243,12 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
             socket.destroy();
             return;
           }
-          shareSessionEpoch = emailAuthEnabled ? (shareUserAccess?.sessionsValidAfter ?? shareSessionEpoch) : 0;
+          if (shareUserAccess?.passwordMustChange) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          shareSessionEpoch = shareUserAccess?.sessionsValidAfter ?? shareSessionEpoch;
         } catch {
           socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
           socket.destroy();
@@ -1229,19 +1296,21 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
 
-      const emailAuthEnabled = isEmailAuthEnabled(env);
       let sessionsValidAfter = 0;
       try {
         const access = await loadUserAccess(env.DB, payload.sub as string);
         const decision = evaluateUserAccess(
           access,
-          emailAuthEnabled && typeof payload.iat === 'number' ? payload.iat : undefined,
+          typeof payload.iat === 'number' ? payload.iat : undefined,
         );
-        const epochStale = emailAuthEnabled && typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
+        const epochStale = typeof payload.sva === 'number' && access !== null && access.sessionsValidAfter > payload.sva;
         if (!decision.ok || epochStale) {
           socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
         }
-        sessionsValidAfter = emailAuthEnabled ? (access?.sessionsValidAfter ?? 0) : 0;
+        if (access?.passwordMustChange) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+        }
+        sessionsValidAfter = access?.sessionsValidAfter ?? 0;
       } catch {
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
       }
@@ -1318,8 +1387,9 @@ async function handlePreviewWsUpgrade(
     if (isAccountSessionJwt(payload) && (payload as Record<string, unknown>).scope !== 'doc_collaborator') {
       // A disabled user's cookie is no identity (security/user-status.ts): the upgrade proceeds as an anonymous visitor, which the
       // access resolver below then decides (a preview access token may still be valid on its own).
-      const decision = evaluateUserAccess(await loadUserAccess(env.DB, payload.sub), typeof payload.iat === 'number' ? payload.iat : undefined);
-      if (decision.ok) sessionUserId = payload.sub;
+      const userAccess = await loadUserAccess(env.DB, payload.sub);
+      const decision = evaluateUserAccess(userAccess, typeof payload.iat === 'number' ? payload.iat : undefined);
+      if (decision.ok && !userAccess?.passwordMustChange) sessionUserId = payload.sub;
     }
   }
 
@@ -1549,7 +1619,19 @@ async function main() {
     logger.warn({}, 'ALLOWED_ORIGINS not set — Origin check disabled (dev mode)');
   }
 
-  await runMigrations(db);
+  const enterprisePlugin = await loadEnterpriseServerPlugin();
+  const extraMigrationDirs = [
+    env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
+    enterprisePlugin?.migrationsDir,
+  ].filter((dir): dir is string => typeof dir === 'string' && dir.trim().length > 0);
+  const requireEnterpriseMigrations = Boolean(
+    enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
+  );
+  await runMigrations(db, {
+    ...(extraMigrationDirs.length > 0 ? { extraDirs: extraMigrationDirs } : {}),
+    ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
+  });
+  await checkEnterpriseSchemaAtStartup(db, enterprisePlugin);
   if (env.BOT_ENCRYPTION_KEY?.trim()) {
     const aliasMigration = await migratePlaintextAliasesToEncrypted(db, env.BOT_ENCRYPTION_KEY);
     if (aliasMigration.migrated > 0 || aliasMigration.skipped > 0) {

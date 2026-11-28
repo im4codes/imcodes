@@ -16,3 +16,5 @@ export const EXPECTED_USER_ID_HEADER = 'x-imcodes-expected-user-id';
 
 export const CACHE_CONTROL_HEADER = 'Cache-Control';
 export const CACHE_CONTROL_NO_STORE = 'no-store';
+export const CLIENT_CAPABILITIES_HEADER = 'X-IMCodes-Client-Capabilities';
+export const DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY = 'deferred_native_password_change_v1';

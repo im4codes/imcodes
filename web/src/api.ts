@@ -55,7 +55,13 @@ import {
  */
 
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
-import { CLIENT_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER } from '@shared/http-header-names.js';
+import {
+  CLIENT_CAPABILITIES_HEADER,
+  CLIENT_TIMEZONE_HEADER,
+  DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY,
+  EXPECTED_USER_ID_HEADER,
+} from '@shared/http-header-names.js';
+import type { PasswordChangeRequest, PasswordChangeResponse } from '@shared/enterprise-contract.js';
 import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import { CONTROLLED_NODE_MINT_ERRORS } from '@shared/controlled-node-artifacts.js';
@@ -2437,22 +2443,48 @@ export async function passwordRegister(
   });
 }
 
-export async function passwordLogin(username: string, password: string, native?: boolean): Promise<{ ok: boolean; passwordMustChange?: boolean; apiKey?: string; keyId?: string; userId?: string }> {
+export async function passwordLogin(
+  username: string,
+  password: string,
+  native?: boolean,
+): Promise<{ ok: boolean; passwordMustChange?: boolean; accessToken?: string; apiKey?: string; keyId?: string; userId?: string }> {
   return apiFetch('/api/auth/password/login', {
     method: 'POST',
+    headers: native ? { [CLIENT_CAPABILITIES_HEADER]: DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } : undefined,
     body: JSON.stringify({ username, password, ...(native ? { native: true } : {}) }),
   });
 }
 
-export async function passwordChange(oldPassword: string, newPassword: string, emailCode?: string): Promise<void> {
+export async function passwordChange(
+  oldPassword: string,
+  newPassword: string,
+  emailCode?: string,
+): Promise<void> {
+  const body: PasswordChangeRequest = {
+    ...(oldPassword ? { oldPassword } : {}),
+    newPassword,
+    ...(emailCode ? { emailCode } : {}),
+  };
   await apiFetch('/api/auth/password/change', {
     method: 'POST',
-    body: JSON.stringify({
-      ...(oldPassword ? { oldPassword } : {}),
-      newPassword,
-      ...(emailCode ? { emailCode } : {}),
-    }),
+    body: JSON.stringify(body),
   });
+}
+
+export async function passwordChangeNativeHandover(
+  oldPassword: string,
+  newPassword: string,
+  accessToken: string,
+): Promise<PasswordChangeResponse> {
+  const body: PasswordChangeRequest = {
+    ...(oldPassword ? { oldPassword } : {}),
+    newPassword,
+    native: true,
+  };
+  return withTemporaryApiKey(accessToken, () => apiFetch<PasswordChangeResponse>('/api/auth/password/change', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }));
 }
 
 export {

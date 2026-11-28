@@ -12,6 +12,7 @@ import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
 import { NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
 import { deleteTokenUsageFactsForServer } from './token-usage-queries.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
+import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
 import { nextSessionValidAfter } from '../security/user-status.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -293,6 +294,72 @@ export interface DisabledUserSessionsEnded {
   refreshTokensEnded: number;
   loginNoncesDeleted: number;
   nativeRemoteDesktopSessionsRevoked: number;
+  cronJobsPaused?: number;
+  cronExecutionsCancelled?: number;
+  guestLinksRevoked?: number;
+}
+
+export async function disableUserEndingSessionsTx(
+  tx: Database,
+  userId: string,
+  now: number,
+): Promise<DisabledUserSessionsEnded> {
+  const lockedUser = await tx.queryOne<{ sessions_valid_after: string | number }>(
+    'SELECT sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
+    [userId],
+  );
+  const prevValidAfter = Number(lockedUser?.sessions_valid_after ?? 0) || 0;
+  const nextValidAfter = nextSessionValidAfter(prevValidAfter, now);
+  await tx.execute(
+    'UPDATE users SET status = $1, sessions_valid_after = GREATEST(sessions_valid_after, $2) WHERE id = $3',
+    [USER_STATUS.DISABLED, nextValidAfter, userId],
+  );
+  const keys = await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
+  const refresh = await tx.execute('UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL', [now, userId]);
+  const nonces = await tx.execute('DELETE FROM auth_nonces WHERE user_id = $1', [userId]);
+  const native = await tx.execute('UPDATE remote_desktop_native_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
+
+  let cronJobsPaused = 0;
+  let cronExecutionsCancelled = 0;
+  const cronJobsReg = await tx.queryOne<{ rel?: string | null }>("SELECT to_regclass('cron_jobs') AS rel");
+  if (!cronJobsReg || !('rel' in cronJobsReg) || cronJobsReg.rel !== null) {
+    const cronExecReg = await tx.queryOne<{ rel?: string | null }>("SELECT to_regclass('cron_executions') AS rel");
+    if (!cronExecReg || !('rel' in cronExecReg) || cronExecReg.rel !== null) {
+      const cancelled = await tx.execute(
+        `UPDATE cron_executions
+            SET status = 'cancelled',
+                detail = COALESCE(detail, 'account_disabled')
+          WHERE status IN ('pending_dispatch', 'dispatching', 'sending')
+            AND job_id IN (SELECT id FROM cron_jobs WHERE user_id = $1)`,
+        [userId],
+      );
+      cronExecutionsCancelled = cancelled.changes;
+    }
+    const paused = await tx.execute(
+      `UPDATE cron_jobs
+          SET status = 'paused'
+        WHERE user_id = $1 AND status = 'active'`,
+      [userId],
+    );
+    cronJobsPaused = paused.changes;
+  }
+
+  const guestRevoked = await revokeAllGuestLinksForOwnerTx(tx, userId, now);
+
+  await tx.execute(
+    'SELECT pg_notify($1, $2)',
+    ['imcodes_account_revocation', JSON.stringify({ userId, kind: 'disable', sessionsValidAfter: nextValidAfter })],
+  );
+
+  return {
+    apiKeysRevoked: keys.changes,
+    refreshTokensEnded: refresh.changes,
+    loginNoncesDeleted: nonces.changes,
+    nativeRemoteDesktopSessionsRevoked: native.changes,
+    cronJobsPaused,
+    cronExecutionsCancelled,
+    guestLinksRevoked: guestRevoked.linksRevoked,
+  };
 }
 
 /**
@@ -300,40 +367,22 @@ export interface DisabledUserSessionsEnded {
  * account is off but its sessions are not.
  *  - `users.sessions_valid_after` is stamped: login tokens (stateless JWTs) minted before it are refused even after the account is
  *    enabled again;
- *  - API keys are revoked (revoked_at), refresh tokens used up, pending API-key login nonces deleted, native remote-desktop sessions revoked.
- * Enabling later restores the STATUS only; none of the above is resurrected. Live sockets are closed by the caller (they are per pod).
+ *  - API keys are revoked (revoked_at), refresh tokens used up, pending API-key login nonces deleted, native remote-desktop sessions revoked,
+ *    owned cron jobs paused / queued executions cancelled, and owned RD guest links revoked.
+ * Enabling later restores the STATUS only; none of the above is resurrected. Live sockets are closed by the caller & PG NOTIFY listener.
  */
 export async function disableUserEndingSessions(db: Database, userId: string, now: number): Promise<DisabledUserSessionsEnded> {
-  return db.transaction(async (tx) => {
-    const lockedUser = await tx.queryOne<{ sessions_valid_after: string | number }>(
-      'SELECT sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-      [userId],
-    );
-    const prevValidAfter = Number(lockedUser?.sessions_valid_after ?? 0) || 0;
-    const nextValidAfter = nextSessionValidAfter(prevValidAfter, now);
-    await tx.execute(
-      'UPDATE users SET status = $1, sessions_valid_after = GREATEST(sessions_valid_after, $2) WHERE id = $3',
-      [USER_STATUS.DISABLED, nextValidAfter, userId],
-    );
-    const keys = await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
-    const refresh = await tx.execute('UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL', [now, userId]);
-    const nonces = await tx.execute('DELETE FROM auth_nonces WHERE user_id = $1', [userId]);
-    const native = await tx.execute('UPDATE remote_desktop_native_sessions SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [now, userId]);
-    return {
-      apiKeysRevoked: keys.changes,
-      refreshTokensEnded: refresh.changes,
-      loginNoncesDeleted: nonces.changes,
-      nativeRemoteDesktopSessionsRevoked: native.changes,
-    };
-  });
+  return db.transaction((tx) => disableUserEndingSessionsTx(tx, userId, now));
 }
 
 export async function deleteUser(db: Database, userId: string): Promise<void> {
-  // Cascade: revoke all auth artifacts before deleting user
-  await db.execute('DELETE FROM refresh_tokens WHERE user_id = $1', [userId]);
-  await db.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [Date.now(), userId]);
-  await db.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
-  await db.execute('DELETE FROM users WHERE id = $1', [userId]);
+  await db.transaction(async (tx) => {
+    // Cascade: revoke all auth artifacts atomically before deleting user
+    await tx.execute('DELETE FROM refresh_tokens WHERE user_id = $1', [userId]);
+    await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [Date.now(), userId]);
+    await tx.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
+    await tx.execute('DELETE FROM users WHERE id = $1', [userId]);
+  });
 }
 
 export async function countActiveAdmins(db: Database): Promise<number> {

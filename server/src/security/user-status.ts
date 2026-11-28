@@ -30,6 +30,8 @@ export interface UserAccess {
   status: string;
   /** Login tokens issued before this instant (ms) were ended by an admin; 0 = none. */
   sessionsValidAfter: number;
+  /** True when the user must change their password before accessing general routes. */
+  passwordMustChange?: boolean;
 }
 
 export type UserAccessDecision =
@@ -37,11 +39,23 @@ export type UserAccessDecision =
   | { ok: false; code: AuthErrorCode };
 
 export async function loadUserAccess(db: Database, userId: string): Promise<UserAccess | null> {
-  const row = await db.queryOne<{ status: string; sessions_valid_after: string | number }>(
-    'SELECT status, sessions_valid_after FROM users WHERE id = $1',
+  const row = await db.queryOne<{ status: string; sessions_valid_after: string | number; password_must_change?: boolean | null }>(
+    'SELECT status, sessions_valid_after, password_must_change FROM users WHERE id = $1',
     [userId],
   );
-  return row ? { status: row.status, sessionsValidAfter: Number(row.sessions_valid_after ?? 0) || 0 } : null;
+  return row
+    ? {
+        status: row.status,
+        sessionsValidAfter: Number(row.sessions_valid_after ?? 0) || 0,
+        passwordMustChange: Boolean(row.password_must_change),
+      }
+    : null;
+}
+
+/** Check whether this user has an unfulfilled forced password change. */
+export async function isPasswordChangeRequired(db: Database, userId: string): Promise<boolean> {
+  const access = await loadUserAccess(db, userId);
+  return Boolean(access?.passwordMustChange);
 }
 
 /**

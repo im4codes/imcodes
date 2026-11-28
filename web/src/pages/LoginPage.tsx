@@ -10,6 +10,7 @@ import {
   passkeyRegisterComplete,
   passwordLogin,
   passwordChange,
+  passwordChangeNativeHandover,
   passwordRegister,
 } from '../api.js';
 import {
@@ -140,6 +141,7 @@ export function LoginPage({
   const [password, setPassword] = useState(initialRemembered.password);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [pendingNativeAccessToken, setPendingNativeAccessToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Only show this once the app confirms mount verification actually failed
@@ -416,7 +418,10 @@ export function LoginPage({
       // just succeeded — `password` is still the original (pre-change) value
       // when `passwordMustChange` is true; the change flow re-saves below.
       persistRememberedCredentials(rememberPassword, username.trim(), password);
-      if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
+      if (native && serverUrl && res.passwordMustChange && !res.apiKey && res.accessToken) {
+        setPendingNativeAccessToken(res.accessToken);
+        setMode('change_password');
+      } else if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
         const { configureApiKey } = await import('../api.js');
         const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
         await storeAuthKey(res.apiKey, serverUrl);
@@ -424,6 +429,7 @@ export function LoginPage({
         configureApiKey(res.apiKey);
         await storeAuthKeyId(res.keyId, serverUrl);
         if (!attempt.isCurrent()) return;
+        setPendingNativeAccessToken(null);
         if (res.passwordMustChange) {
           setMode('change_password');
         } else {
@@ -601,13 +607,30 @@ export function LoginPage({
     setLoading(true);
     setError(null);
     try {
-      await passwordChange(password, newPassword);
+      const native = isNative();
+      const res = native && pendingNativeAccessToken
+        ? await passwordChangeNativeHandover(password, newPassword, pendingNativeAccessToken)
+        : (await passwordChange(password, newPassword), null);
       if (!attempt.isCurrent()) return;
       // The persisted password is now stale — refresh storage with the new
       // value (or wipe it if the user has unticked remember in the meantime).
       persistRememberedCredentials(rememberPassword, username.trim(), newPassword);
-      if (isNative() && serverUrl) {
-        // API key was already stored during login — just proceed
+      if (native && serverUrl) {
+        if (res?.apiKey && res.keyId && res.userId) {
+          const { apiFetch, configureApiKey } = await import('../api.js');
+          const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+          await storeAuthKey(res.apiKey, serverUrl);
+          if (!attempt.isCurrent()) return;
+          configureApiKey(res.apiKey);
+          await storeAuthKeyId(res.keyId, serverUrl);
+          if (!attempt.isCurrent()) return;
+          setPendingNativeAccessToken(null);
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+          if (!attempt.isCurrent()) return;
+          onLoginSuccess?.(res.userId, serverUrl, me.r2RelayEnabled === true);
+          return;
+        }
+        // Fallback when key was already stored during login
         const { getAuthKey } = await import('../biometric-auth.js');
         const key = await getAuthKey(serverUrl);
         if (key) {

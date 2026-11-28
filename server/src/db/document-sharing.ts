@@ -1061,6 +1061,7 @@ export interface ResolveDocumentAccessInput {
   externalShareToken?: string | null;
   deviceToken?: string | null;
   filePath: string;
+  userSva?: number | null;
   now?: number;
 }
 
@@ -1159,6 +1160,17 @@ export async function resolveEffectiveDocumentAccess(
       }
       if (userId !== extRow.redeemed_by_user_id) {
         return denied('magic_invite_already_redeemed');
+      }
+      const redeemedActor = await db.queryOne<{ status: string | null; sessions_valid_after?: string | number | null }>(
+        'SELECT status, sessions_valid_after FROM users WHERE id = $1',
+        [extRow.redeemed_by_user_id],
+      );
+      if (!redeemedActor || !isUserStatusActive(redeemedActor.status)) {
+        return denied('user_inactive');
+      }
+      const sva = Number(redeemedActor.sessions_valid_after ?? 0) || 0;
+      if (sva > 0 && typeof input.userSva === 'number' && sva > input.userSva) {
+        return denied('session_revoked');
       }
     }
 

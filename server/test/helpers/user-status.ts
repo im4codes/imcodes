@@ -3,11 +3,11 @@
  * (security/user-status.ts). A fake database that answers credential lookups must also answer "is this user active?", or the
  * request is refused -- which is the fail-closed behaviour the fix exists for.
  */
-export const ACTIVE_USER_ROW = Object.freeze({ status: 'active', sessions_valid_after: 0 });
+export const ACTIVE_USER_ROW = Object.freeze({ status: 'active', sessions_valid_after: 0, password_must_change: false });
 
-/** True for the primary-key account lookup (`SELECT status, sessions_valid_after FROM users WHERE id = $1`). */
+/** True for the primary-key account lookup (`SELECT status, sessions_valid_after, password_must_change FROM users WHERE id = $1`). */
 export function isUserAccessQuery(sql: string): boolean {
-  return /select status, sessions_valid_after from users where id = \$1/i.test(sql.replace(/\s+/g, ' '));
+  return /select status, sessions_valid_after(?:,\s*password_must_change)? from users where id = \$1/i.test(sql.replace(/\s+/g, ' '));
 }
 
 /** True for the actor-and-server-owner check (`SELECT (SELECT u.status ...) AS actor_status, (SELECT ...) AS owner_status`). */

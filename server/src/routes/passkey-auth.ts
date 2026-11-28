@@ -12,6 +12,7 @@ import type { Env } from '../env.js';
 import { createUser, getUserById, getUserByUsername, withTransaction } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, hashPassword } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { DOC_RELAY_TICKET_ID_PREFIX, issueAuthNonce, logAuthAudit, scheduleAuthNonceCleanup } from './auth.js';
@@ -543,6 +544,10 @@ passkeyRoutes.post('/login/complete', async (c) => {
   // Reject disabled/pending users
   if (user.status !== 'active') {
     return c.json({ error: user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED }, 403);
+  }
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.canUseExternalAuth && !(await plugin.canUseExternalAuth(c.env.DB, user.id))) {
+    return c.json({ error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH }, 403);
   }
 
   const now = Date.now();

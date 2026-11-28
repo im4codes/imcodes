@@ -175,6 +175,10 @@ export interface EnvConfig {
   /** PostgreSQL per-statement timeout in ms (default: 15000). */
   DB_STATEMENT_TIMEOUT_MS?: string;
 
+  // Enterprise plugin (optional; closed-source / private extension package)
+  IMCODES_ENTERPRISE_SERVER_ENTRY?: string;
+  IMCODES_ENTERPRISE_MIGRATIONS_DIR?: string;
+
   // Runtime
   NODE_ENV?: string;
   ENVIRONMENT?: string;
@@ -279,6 +283,8 @@ export function loadEnv(): EnvConfig {
     DB_POOL_CONNECTION_TIMEOUT_MS: process.env.DB_POOL_CONNECTION_TIMEOUT_MS,
     DB_POOL_IDLE_TIMEOUT_MS: process.env.DB_POOL_IDLE_TIMEOUT_MS,
     DB_STATEMENT_TIMEOUT_MS: process.env.DB_STATEMENT_TIMEOUT_MS,
+    IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
+    IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,
   };

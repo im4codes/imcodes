@@ -8,6 +8,29 @@ import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { mutateAndRevalidateMachineGroupAccess } from '../ws/machine-group-revalidation.js';
 import { pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
+import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import type { EnterpriseMutationDispatchResult, EnterpriseTeamMutationContext } from '../enterprise-contract.js';
+
+class TeamRouteAbortError extends Error {
+  constructor(
+    public readonly status: 403 | 409 | 503,
+    public readonly code: string,
+  ) {
+    super(code);
+  }
+}
+
+async function runTeamPluginInTx(
+  tx: Database,
+  ctx: Omit<EnterpriseTeamMutationContext, 'teamId'> & { teamId?: string | null },
+): Promise<EnterpriseMutationDispatchResult> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  await assertEnterpriseSchemaGuardInTx(tx, plugin);
+  if (!plugin?.handleTeamMutation) {
+    return { outcome: 'passthrough' };
+  }
+  return plugin.handleTeamMutation(tx, { ...ctx, teamId: ctx.teamId ?? null });
+}
 
 /** A group name is a label, never a paragraph. */
 const GROUP_NAME_MAX_CHARS = 120;
@@ -83,30 +106,65 @@ teamRoutes.post('/:id/invite', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
   const teamId = c.req.param('id');
 
-  const member = await c.env.DB
-    .queryOne<{ role: string }>("SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')", [teamId, userId]);
-  if (!member) return c.json({ error: 'forbidden' }, 403);
-
   const body = await c.req.json<{ role?: string; email?: string }>().catch(() => ({} as { role?: string; email?: string }));
   const requestedRole = ['admin', 'member'].includes(body.role ?? '') ? body.role : 'member';
-  if (requestedRole === 'admin' && member.role !== 'owner') {
-    return c.json({ error: 'forbidden', reason: 'owner_required_for_admin_invite' }, 403);
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
+
+  let txResult:
+    | { kind: 'forbidden'; reason?: string }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok'; token: string; expiresAt: number };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        actorUserId: userId,
+        action: 'invite',
+        requestedRole,
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+      }
+      if (dispatch.outcome === 'deny') {
+        return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+      }
+
+      const member = await tx.queryOne<{ role: string }>(
+        "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
+        [teamId, userId],
+      );
+      if (!member) return { kind: 'forbidden' as const };
+      if (requestedRole === 'admin' && member.role !== 'owner') {
+        return { kind: 'forbidden' as const, reason: 'owner_required_for_admin_invite' };
+      }
+      const role = requestedRole!;
+      const inviteId = randomHex(16);
+      const token = randomHex(24); // 48-char invite token
+      const expiresAt = Date.now() + 7 * 24 * 3600 * 1000; // 7 days
+      const now = Date.now();
+      await tx.execute(
+        'INSERT INTO team_invites (id, team_id, email, token, role, invited_by, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+        [inviteId, teamId, body.email ?? null, token, role, userId, expiresAt, now],
+      );
+      return { kind: 'ok' as const, token, expiresAt };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
   }
-  const role = requestedRole;
 
-  const inviteId = randomHex(16);
-  const token = randomHex(24); // 48-char invite token
-  const expiresAt = Date.now() + 7 * 24 * 3600 * 1000; // 7 days
-  const now = Date.now();
+  if (txResult.kind === 'forbidden') {
+    return c.json(txResult.reason ? { error: 'forbidden', reason: txResult.reason } : { error: 'forbidden' }, 403);
+  }
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
 
-  await c.env.DB.execute(
-    'INSERT INTO team_invites (id, team_id, email, token, role, invited_by, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
-    [inviteId, teamId, body.email ?? null, token, role, userId, expiresAt, now],
-  );
-
-  await logAudit({ userId, action: 'team.invite_created', details: { teamId, role } }, c.env.DB);
-
-  return c.json({ token, expiresAt });
+  await logAudit({ userId, action: 'team.invite_created', details: { teamId, role: requestedRole } }, c.env.DB);
+  return c.json({ token: txResult.token, expiresAt: txResult.expiresAt });
 });
 
 // POST /api/team/join/:token — accept invite by token (no team ID needed — token identifies team)
@@ -114,24 +172,52 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
   const token = c.req.param('token');
   const now = Date.now();
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
-  const invite = await withTransaction(c.env.DB, async (tx) => {
-    const row = await tx.queryOne<{ id: string; team_id: string; role: string }>(
-      'UPDATE team_invites SET used_at = $1 WHERE token = $2 AND used_at IS NULL AND expires_at > $1 RETURNING id, team_id, role',
-      [now, token],
-    );
-    if (!row) return null;
+  let invite:
+    | { kind: 'invalid' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok'; team_id: string; role: string };
+  try {
+    invite = await withTransaction(c.env.DB, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId: null,
+        inviteToken: token,
+        actorUserId: userId,
+        action: 'join',
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+      }
+      if (dispatch.outcome === 'deny') {
+        return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+      }
+      const row = await tx.queryOne<{ id: string; team_id: string; role: string }>(
+        'UPDATE team_invites SET used_at = $1 WHERE token = $2 AND used_at IS NULL AND expires_at > $1 RETURNING id, team_id, role',
+        [now, token],
+      );
+      if (!row) return { kind: 'invalid' as const };
 
-    await tx.execute(
-      'INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
-      [row.team_id, userId, row.role, now],
-    );
-    return row;
-  });
-  if (!invite) return c.json({ error: 'invalid_or_expired_invite' }, 400);
+      await tx.execute(
+        'INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
+        [row.team_id, userId, row.role, now],
+      );
+      return { kind: 'ok' as const, team_id: row.team_id, role: row.role };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
+  }
+
+  if (invite.kind === 'invalid') return c.json({ error: 'invalid_or_expired_invite' }, 400);
+  if (invite.kind === 'deny') return c.json({ error: invite.error }, invite.status);
+  if (invite.kind === 'handled') return c.json(invite.body, invite.status as 200);
 
   await logAudit({ userId, action: 'team.joined', details: { teamId: invite.team_id, via: 'invite' } }, c.env.DB);
-
   return c.json({ ok: true, teamId: invite.team_id, role: invite.role });
 });
 
@@ -141,28 +227,57 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
   const teamId = c.req.param('id');
   const body = await c.req.json<{ token?: string }>().catch(() => ({} as { token?: string }));
   const now = Date.now();
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
-  if (body.token) {
-    const invite = await withTransaction(c.env.DB, async (tx) => {
+  if (!body.token) {
+    return c.json({ error: 'token required' }, 400);
+  }
+
+  let invite:
+    | { kind: 'invalid' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok'; role: string };
+  try {
+    invite = await withTransaction(c.env.DB, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        inviteToken: body.token,
+        actorUserId: userId,
+        action: 'join',
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+      }
+      if (dispatch.outcome === 'deny') {
+        return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+      }
       const row = await tx.queryOne<{ id: string; role: string }>(
         'UPDATE team_invites SET used_at = $1 WHERE token = $2 AND team_id = $3 AND used_at IS NULL AND expires_at > $1 RETURNING id, role',
         [now, body.token, teamId],
       );
-      if (!row) return null;
+      if (!row) return { kind: 'invalid' as const };
 
       await tx.execute(
         'INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
         [teamId, userId, row.role, now],
       );
-      return row;
+      return { kind: 'ok' as const, role: row.role };
     });
-    if (!invite) return c.json({ error: 'invalid_or_expired_invite' }, 400);
-
-    await logAudit({ userId, action: 'team.joined', details: { teamId, via: 'invite' } }, c.env.DB);
-    return c.json({ ok: true, role: invite.role });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
   }
 
-  return c.json({ error: 'token required' }, 400);
+  if (invite.kind === 'invalid') return c.json({ error: 'invalid_or_expired_invite' }, 400);
+  if (invite.kind === 'deny') return c.json({ error: invite.error }, invite.status);
+  if (invite.kind === 'handled') return c.json(invite.body, invite.status as 200);
+
+  await logAudit({ userId, action: 'team.joined', details: { teamId, via: 'invite' } }, c.env.DB);
+  return c.json({ ok: true, role: invite.role });
 });
 
 // PATCH /api/team/:id — rename a group (owner/admin)
@@ -173,18 +288,51 @@ teamRoutes.patch('/:id', requireAuth(), async (c) => {
   const name = body?.name?.trim();
   if (!name) return c.json({ error: 'group_name_required' }, 400);
   if (name.length > GROUP_NAME_MAX_CHARS) return c.json({ error: 'group_name_too_long' }, 400);
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
-  const manager = await c.env.DB.queryOne<{ role: string }>(
-    "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
-    [teamId, userId],
-  );
-  if (!manager) return c.json({ error: 'group_manage_denied' }, 403);
+  let txResult:
+    | { kind: 'denied' }
+    | { kind: 'not_found' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok' };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        actorUserId: userId,
+        action: 'rename',
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+      }
+      if (dispatch.outcome === 'deny') {
+        return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+      }
+      const manager = await tx.queryOne<{ role: string }>(
+        "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
+        [teamId, userId],
+      );
+      if (!manager) return { kind: 'denied' as const };
+      const renamed = await tx.queryOne<{ id: string }>(
+        'UPDATE teams SET name = $2 WHERE id = $1 RETURNING id',
+        [teamId, name],
+      );
+      if (!renamed) return { kind: 'not_found' as const };
+      return { kind: 'ok' as const };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
+  }
 
-  const renamed = await c.env.DB.queryOne<{ id: string }>(
-    'UPDATE teams SET name = $2 WHERE id = $1 RETURNING id',
-    [teamId, name],
-  );
-  if (!renamed) return c.json({ error: 'not_found' }, 404);
+  if (txResult.kind === 'denied') return c.json({ error: 'group_manage_denied' }, 403);
+  if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
 
   await logAudit({ userId, action: 'team.rename', details: { teamId, name } }, c.env.DB);
   return c.json({ ok: true, id: teamId, name });
@@ -201,28 +349,63 @@ teamRoutes.patch('/:id', requireAuth(), async (c) => {
 teamRoutes.delete('/:id', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
   const teamId = c.req.param('id');
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
-  // Owner only. An admin manages who is in a group; destroying the group is not
-  // the same act, and it cannot be undone by the person it was taken from.
-  const owner = await c.env.DB.queryOne<{ role: string }>(
-    "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role = 'owner'",
-    [teamId, userId],
-  );
-  if (!owner) return c.json({ error: 'group_owner_required' }, 403);
+  let txResult:
+    | { kind: 'owner_required' }
+    | { kind: 'has_machines'; machineCount: number }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok' };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        actorUserId: userId,
+        action: 'delete',
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+      }
+      if (dispatch.outcome === 'deny') {
+        return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+      }
+      // Owner only. An admin manages who is in a group; destroying the group is not
+      // the same act, and it cannot be undone by the person it was taken from.
+      const owner = await tx.queryOne<{ role: string }>(
+        "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role = 'owner'",
+        [teamId, userId],
+      );
+      if (!owner) return { kind: 'owner_required' as const };
 
-  const machines = await c.env.DB.query<{ server_id: string }>(
-    `SELECT mg.server_id FROM machine_groups mg
-       JOIN servers s ON s.id = mg.server_id AND s.revoked_at IS NULL
-      WHERE mg.team_id = $1`,
-    [teamId],
-  );
-  if (machines.length > 0) {
-    return c.json({ error: 'group_has_machines', machineCount: machines.length }, 409);
+      const machines = await tx.query<{ server_id: string }>(
+        `SELECT mg.server_id FROM machine_groups mg
+           JOIN servers s ON s.id = mg.server_id AND s.revoked_at IS NULL
+          WHERE mg.team_id = $1`,
+        [teamId],
+      );
+      if (machines.length > 0) {
+        return { kind: 'has_machines' as const, machineCount: machines.length };
+      }
+
+      // Members and invites carry ON DELETE CASCADE, so they go with it. Machines
+      // deliberately do not, which is what the check above exists to cover.
+      await tx.execute('DELETE FROM teams WHERE id = $1', [teamId]);
+      return { kind: 'ok' as const };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
   }
 
-  // Members and invites carry ON DELETE CASCADE, so they go with it. Machines
-  // deliberately do not, which is what the check above exists to cover.
-  await c.env.DB.execute('DELETE FROM teams WHERE id = $1', [teamId]);
+  if (txResult.kind === 'owner_required') return c.json({ error: 'group_owner_required' }, 403);
+  if (txResult.kind === 'has_machines') return c.json({ error: 'group_has_machines', machineCount: txResult.machineCount }, 409);
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
+
   await logAudit({ userId, action: 'team.delete', details: { teamId } }, c.env.DB);
   return c.json({ ok: true });
 });
@@ -240,48 +423,99 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
   const identifier = body?.user?.trim();
   if (!identifier) return c.json({ error: 'user_required' }, 400);
   const role = body?.role === 'admin' ? 'admin' : 'member';
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
-  // Only a manager of THIS team may add to it. Checked before the lookup so a
-  // non-manager cannot use this route to probe which usernames exist.
-  const manager = await c.env.DB.queryOne<{ role: string }>(
-    "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
-    [teamId, userId],
-  );
-  if (!manager) return c.json({ error: 'group_manage_denied' }, 403);
-  if (role === 'admin' && manager.role !== 'owner') {
-    return c.json({ error: 'forbidden', reason: 'owner_required_for_admin_role' }, 403);
+  let txResult:
+    | { kind: 'forbidden'; reason?: string }
+    | { kind: 'user_not_found' }
+    | { kind: 'self_add_denied' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok'; created: boolean; member: { user_id: string; username: string | null; display_name: string | null; role: string } };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      // Only a manager of THIS team may add to it. Checked before the lookup so a
+      // non-manager cannot use this route to probe which usernames exist.
+      const manager = await tx.queryOne<{ role: string }>(
+        "SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')",
+        [teamId, userId],
+      );
+      if (!manager) {
+        await runTeamPluginInTx(tx, { teamId, actorUserId: userId, action: 'add_member', requestedRole: role, clientIp });
+        return { kind: 'forbidden' as const };
+      }
+      if (role === 'admin' && manager.role !== 'owner') {
+        await runTeamPluginInTx(tx, { teamId, actorUserId: userId, action: 'add_member', requestedRole: role, clientIp });
+        return { kind: 'forbidden' as const, reason: 'owner_required_for_admin_role' };
+      }
+
+      const target = await resolveUserByIdentifier(tx, identifier);
+      if (!target) {
+        await runTeamPluginInTx(tx, { teamId, actorUserId: userId, action: 'add_member', requestedRole: role, clientIp });
+        return { kind: 'user_not_found' as const };
+      }
+      if (target.id === userId) {
+        await runTeamPluginInTx(tx, { teamId, actorUserId: userId, action: 'add_member', targetUserId: target.id, requestedRole: role, clientIp });
+        return { kind: 'self_add_denied' as const };
+      }
+
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        actorUserId: userId,
+        action: 'add_member',
+        targetUserId: target.id,
+        requestedRole: role,
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+      }
+      if (dispatch.outcome === 'deny') {
+        return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+      }
+
+      // Already a member: succeed without changing their role. Re-adding someone
+      // must never quietly demote an admin back to member.
+      const existing = await tx.queryOne<{ role: string }>(
+        'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
+        [teamId, target.id],
+      );
+      if (!existing) {
+        await tx.execute(
+          'INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)',
+          [teamId, target.id, role, Date.now()],
+        );
+      }
+      return {
+        kind: 'ok' as const,
+        created: !existing,
+        member: {
+          user_id: target.id,
+          username: target.username,
+          display_name: target.display_name,
+          role: existing?.role ?? role,
+        },
+      };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
   }
 
-  const target = await resolveUserByIdentifier(c.env.DB as Database, identifier);
-  // The specific cause travels as `error`, which is the field the client reads
-  // to choose a message. A bare 'not_found' arrives at the UI as "404" and the
-  // person is left guessing whether the group, the route or the name was wrong.
-  if (!target) return c.json({ error: 'user_not_found' }, 404);
-  if (target.id === userId) return c.json({ error: 'self_add_denied' }, 400);
-
-  // Already a member: succeed without changing their role. Re-adding someone
-  // must never quietly demote an admin back to member.
-  const existing = await c.env.DB.queryOne<{ role: string }>(
-    'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
-    [teamId, target.id],
-  );
-  if (!existing) {
-    await c.env.DB.execute(
-      'INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)',
-      [teamId, target.id, role, Date.now()],
-    );
-    await logAudit({ userId, action: 'team.member_add', details: { teamId, memberId: target.id, role } }, c.env.DB);
+  if (txResult.kind === 'forbidden') {
+    return c.json(txResult.reason ? { error: 'forbidden', reason: txResult.reason } : { error: 'group_manage_denied' }, 403);
   }
+  if (txResult.kind === 'user_not_found') return c.json({ error: 'user_not_found' }, 404);
+  if (txResult.kind === 'self_add_denied') return c.json({ error: 'self_add_denied' }, 400);
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
 
-  return c.json({
-    ok: true,
-    member: {
-      user_id: target.id,
-      username: target.username,
-      display_name: target.display_name,
-      role: existing?.role ?? role,
-    },
-  }, existing ? 200 : 201);
+  if (txResult.created) {
+    await logAudit({ userId, action: 'team.member_add', details: { teamId, memberId: txResult.member.user_id, role } }, c.env.DB);
+  }
+  return c.json({ ok: true, member: txResult.member }, txResult.created ? 201 : 200);
 });
 
 // PUT /api/team/:id/member/:memberId/role — change member role
@@ -290,6 +524,7 @@ teamRoutes.put('/:id/member/:memberId/role', requireAuth(), async (c) => {
   const teamId = c.req.param('id');
   const memberId = c.req.param('memberId');
   const body = await c.req.json<{ role: string }>().catch(() => null);
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
   const me = await c.env.DB
     .queryOne<{ role: string }>("SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')", [teamId, userId]);
@@ -310,10 +545,41 @@ teamRoutes.put('/:id/member/:memberId/role', requireAuth(), async (c) => {
     return c.json({ error: 'forbidden', reason: 'owner_required_to_manage_admin' }, 403);
   }
 
-  await mutateAndRevalidateMachineGroupAccess(c.env.DB, { teamId: teamId!, actorId: memberId! }, (tx) => tx.execute(
-    'UPDATE team_members SET role = $1 WHERE team_id = $2 AND user_id = $3',
-    [body!.role, teamId, memberId],
-  ));
+  let handledResponse: { status: number; body: Record<string, unknown> } | null = null;
+  try {
+    await mutateAndRevalidateMachineGroupAccess(c.env.DB, { teamId: teamId!, actorId: memberId! }, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        actorUserId: userId,
+        action: 'change_role',
+        targetUserId: memberId,
+        requestedRole: body!.role,
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        handledResponse = { status: dispatch.status, body: dispatch.body };
+        return;
+      }
+      if (dispatch.outcome === 'deny') {
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+      }
+      await tx.execute(
+        'UPDATE team_members SET role = $1 WHERE team_id = $2 AND user_id = $3',
+        [body!.role, teamId, memberId],
+      );
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    if (err instanceof TeamRouteAbortError) {
+      return c.json({ error: err.code }, err.status);
+    }
+    throw err;
+  }
+  if (handledResponse) {
+    return c.json((handledResponse as { status: number; body: Record<string, unknown> }).body, (handledResponse as { status: number; body: Record<string, unknown> }).status as 200);
+  }
   await logAudit({ userId, action: 'team.role_change', details: { teamId, memberId, role: body!.role } }, c.env.DB);
   return c.json({ ok: true });
 });
@@ -323,6 +589,7 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
   const teamId = c.req.param('id');
   const memberId = c.req.param('memberId');
+  const clientIp = c.get('clientIp' as never) as string ?? undefined;
 
   const me = await c.env.DB
     .queryOne<{ role: string }>("SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2 AND role IN ('owner', 'admin')", [teamId, userId]);
@@ -336,11 +603,41 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
     return c.json({ error: 'forbidden', reason: 'owner_required_to_manage_admin' }, 403);
   }
 
-  await mutateAndRevalidateMachineGroupAccess(c.env.DB, { teamId: teamId!, actorId: memberId! }, (tx) => tx.execute(
-    'DELETE FROM team_members WHERE team_id = $1 AND user_id = $2',
-    [teamId, memberId],
-  ));
+  let handledResponse: { status: number; body: Record<string, unknown> } | null = null;
+  try {
+    await mutateAndRevalidateMachineGroupAccess(c.env.DB, { teamId: teamId!, actorId: memberId! }, async (tx) => {
+      const dispatch = await runTeamPluginInTx(tx, {
+        teamId,
+        actorUserId: userId,
+        action: 'remove_member',
+        targetUserId: memberId,
+        clientIp,
+      });
+      if (dispatch.outcome === 'handled') {
+        handledResponse = { status: dispatch.status, body: dispatch.body };
+        return;
+      }
+      if (dispatch.outcome === 'deny') {
+        throw new TeamRouteAbortError(dispatch.status, dispatch.error);
+      }
+      await tx.execute(
+        'DELETE FROM team_members WHERE team_id = $1 AND user_id = $2',
+        [teamId, memberId],
+      );
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    if (err instanceof TeamRouteAbortError) {
+      return c.json({ error: err.code }, err.status);
+    }
+    throw err;
+  }
   await pauseRevokedSharedCronJobs(c.env.DB, { teamId, userId: memberId });
+  if (handledResponse) {
+    return c.json((handledResponse as { status: number; body: Record<string, unknown> }).body, (handledResponse as { status: number; body: Record<string, unknown> }).status as 200);
+  }
   await logAudit({ userId, action: 'team.member_removed', details: { teamId, memberId } }, c.env.DB);
   return c.json({ ok: true });
 });

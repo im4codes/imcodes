@@ -513,8 +513,8 @@ describe('GET /api/push/stream and pushStreamHub', () => {
         if (sql.includes('FROM api_keys') && sql.includes('key_hash')) {
           return params?.[0] === validKeyHash ? { id: 'real-key-id', user_id: 'real-u1', user_status: 'active' } : null;
         }
-        if (sql.includes('SELECT status, sessions_valid_after FROM users')) {
-          return { status: 'active', sessions_valid_after: 0 };
+        if (sql.includes('SELECT status, sessions_valid_after') && sql.includes('FROM users')) {
+          return { status: 'active', sessions_valid_after: 0, password_must_change: false };
         }
         if (sql.includes('FROM api_keys')) {
           return params?.[0] === 'real-key-id' ? { id: 'real-key-id' } : null;

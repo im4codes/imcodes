@@ -21,6 +21,9 @@ export const AUTH_ERROR_CODES = {
   EMAIL_CODE_RATE_LIMITED: 'email_code_rate_limited',
   EMAIL_NOT_VERIFIED: 'email_not_verified',
   EMAIL_ALREADY_VERIFIED: 'email_already_verified',
+  PASSWORD_CHANGE_REQUIRED: 'password_change_required',
+  CLIENT_UPGRADE_REQUIRED: 'client_upgrade_required',
+  ENTERPRISE_MANAGED_AUTH: 'enterprise_managed_auth',
 } as const;
 
 export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[keyof typeof AUTH_ERROR_CODES];

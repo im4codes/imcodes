@@ -64,7 +64,7 @@ async function checkPushStreamApiKeyState(
   db: Database,
   userId: string,
   keyId: string,
-): Promise<{ ok: true } | { ok: false; status: 401 | 403; error: string }> {
+): Promise<{ ok: true; sessionEpoch: number } | { ok: false; status: 401 | 403; error: string }> {
   const access = await loadUserAccess(db, userId);
   if (!access) {
     return { ok: false, status: 401, error: 'unauthorized' };
@@ -82,7 +82,7 @@ async function checkPushStreamApiKeyState(
   if (!row) {
     return { ok: false, status: 401, error: 'unauthorized' };
   }
-  return { ok: true };
+  return { ok: true, sessionEpoch: access.sessionsValidAfter };
 }
 
 // Auth required for register/unregister/preferences/stream; relay is protected by optional PUSH_RELAY_SECRET + rate limit
@@ -177,6 +177,7 @@ pushRoutes.get('/stream', async (c) => {
         send: sendChunk,
         close: cleanup,
         credential,
+        sessionEpoch: state.sessionEpoch,
       });
 
       signal.addEventListener('abort', onAbort, { once: true });

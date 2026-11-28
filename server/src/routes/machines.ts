@@ -38,6 +38,16 @@ import {
   REMOTE_DESKTOP_CAPABILITY,
 } from '../../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../../shared/controlled-node-worker-refresh.js';
+import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+
+class DeskBindingRouteAbortError extends Error {
+  constructor(
+    public readonly status: 403 | 409,
+    public readonly code: string,
+  ) {
+    super(code);
+  }
+}
 import { randomUUID } from 'node:crypto';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
@@ -503,10 +513,48 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
     );
     if (!membership) return c.json({ error: 'forbidden', reason: 'desk_membership_required' }, 403);
   }
-  await mutateAndRevalidateMachineGroupAccess(c.env.DB, { serverId }, (tx) => member
-    ? tx.execute(`INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)
+  const plugin = getLoadedEnterpriseServerPlugin();
+  try {
+    await mutateAndRevalidateMachineGroupAccess(c.env.DB, { serverId }, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      let teamEnterpriseId: string | null = null;
+      const colRow = await tx.queryOne<{ exists?: boolean }>(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'teams' AND column_name = 'enterprise_id') AS exists",
+      );
+      if (colRow?.exists) {
+        const teamRow = await tx.queryOne<{ enterprise_id?: string | null }>(
+          'SELECT enterprise_id FROM teams WHERE id = $1',
+          [teamId],
+        );
+        teamEnterpriseId = teamRow?.enterprise_id ?? null;
+      }
+      if (plugin?.applyMachineDeskBindingInTx) {
+        const decision = await plugin.applyMachineDeskBindingInTx(tx, {
+          teamId,
+          serverId,
+          actorUserId: userId,
+          machineOwnerUserId: userId,
+          teamEnterpriseId,
+          member,
+        });
+        if (!decision.allowed) {
+          throw new DeskBindingRouteAbortError(decision.status, decision.error);
+        }
+      }
+      return member
+        ? tx.execute(`INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)
        ON CONFLICT (server_id, team_id) DO NOTHING`, [serverId, teamId, Date.now()])
-    : tx.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [serverId, teamId]));
+        : tx.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [serverId, teamId]);
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    if (err instanceof DeskBindingRouteAbortError) {
+      return c.json({ error: err.code }, err.status);
+    }
+    throw err;
+  }
 
   const ip = (c.get('clientIp' as never) as string) ?? 'unknown';
   logAudit({

@@ -10,6 +10,7 @@ import { deleteCookie, getCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
+import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import {
   getDocumentShareById,
   isPathWithinSharedFolder,
@@ -687,6 +688,7 @@ export interface OnlyOfficeDocTokenClaims {
   allowDownload: boolean;
   shareId: string | null;
   userId?: string | null;
+  sva?: number;
   externalShareToken?: string | null;
   deviceToken?: string | null;
   sessionName?: string | null;
@@ -738,6 +740,7 @@ export function verifyOnlyOfficeDocToken(
     allowDownload: Boolean(payload.allowDownload),
     shareId: typeof payload.shareId === 'string' ? payload.shareId : null,
     userId: typeof payload.userId === 'string' ? payload.userId : null,
+    sva: typeof payload.sva === 'number' ? payload.sva : undefined,
     externalShareToken: typeof payload.externalShareToken === 'string' ? payload.externalShareToken : null,
     deviceToken: typeof payload.deviceToken === 'string' ? payload.deviceToken : null,
     sessionName: typeof payload.sessionName === 'string' ? payload.sessionName : null,
@@ -1341,6 +1344,7 @@ export async function resolveLiveOnlyOfficeAccess(
     deviceToken?: string | null;
     sessionName?: string | null;
     filePath: string;
+    userSva?: number | null;
   },
 ): Promise<EffectiveDocumentAccess> {
   const access = await resolveEffectiveDocumentAccess(db, {
@@ -1349,6 +1353,7 @@ export async function resolveLiveOnlyOfficeAccess(
     externalShareToken: params.externalShareToken ?? null,
     deviceToken: params.deviceToken ?? null,
     filePath: params.filePath,
+    userSva: params.userSva ?? null,
   });
 
   if (access.allowed) {
@@ -1558,14 +1563,16 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   let actorId = auth?.userId ?? (access.shareId ? `ext:${access.shareId}` : 'ext:guest');
   let actorName = access.participantLabel?.trim() || '';
 
+  let actorSva: number | undefined;
   if (auth?.userId) {
-    const userRow = await c.env.DB.queryOne<{ username: string | null; display_name: string | null }>(
-      'SELECT username, display_name FROM users WHERE id = $1',
+    const userRow = await c.env.DB.queryOne<{ username: string | null; display_name: string | null; sessions_valid_after?: string | number | null }>(
+      'SELECT username, display_name, sessions_valid_after FROM users WHERE id = $1',
       [auth.userId],
     );
     if (!actorName) {
       actorName = userRow?.display_name || userRow?.username || auth.userId;
     }
+    actorSva = Number(userRow?.sessions_valid_after ?? 0) || 0;
   }
   if (!actorName) {
     actorName = 'External Collaborator';
@@ -1591,6 +1598,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
       allowDownload: access.allowDownload,
       shareId: access.shareId ?? null,
       userId: auth?.userId ?? null,
+      ...(typeof actorSva === 'number' ? { sva: actorSva } : {}),
       externalShareToken: shareToken,
       deviceToken,
       sessionName,
@@ -1719,10 +1727,65 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   });
 });
 
+/**
+ * Best-effort eviction of active ONLYOFFICE coauthoring editors via Document Server CommandService `drop`.
+ */
+export async function evictOnlyOfficeDocumentSessions(
+  env: Pick<Env, 'ONLYOFFICE_ENABLED' | 'ONLYOFFICE_JWT_SECRET' | 'JWT_SIGNING_KEY' | 'ONLYOFFICE_INTERNAL_URL'>,
+  documentKey: string,
+  userIds: readonly string[],
+): Promise<boolean> {
+  if (env.ONLYOFFICE_ENABLED !== 'true' || !documentKey.trim() || userIds.length === 0) {
+    return false;
+  }
+  try {
+    const internalBase = (env.ONLYOFFICE_INTERNAL_URL || 'http://onlyoffice:80').replace(/\/$/, '');
+    const ooSecret = resolveOnlyOfficeJwtSecret(env);
+    const body = {
+      c: 'drop',
+      key: documentKey.trim(),
+      users: [...new Set(userIds)],
+    };
+    const token = signJwt(body, ooSecret, 300);
+    const res = await fetch(`${internalBase}/coauthoring/CommandService.ashx`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ...body, token }),
+      signal: AbortSignal.timeout(3_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function verifyLiveClaimsAccess(
   db: Database,
   claims: OnlyOfficeDocTokenClaims,
 ): Promise<{ allowed: boolean; role: DocumentShareRole | null; allowDownload: boolean; allowedRoot: string | null }> {
+  if (claims.userId) {
+    const userAccess = await loadUserAccess(db, claims.userId);
+    const decision = evaluateUserAccess(userAccess);
+    if (!decision.ok) {
+      return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+    if (
+      userAccess &&
+      userAccess.sessionsValidAfter > 0 &&
+      (typeof claims.sva === 'number'
+        ? userAccess.sessionsValidAfter > claims.sva
+        : typeof claims.iat === 'number' && claims.iat * 1000 < userAccess.sessionsValidAfter)
+    ) {
+      return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+    if (userAccess?.passwordMustChange) {
+      return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+  }
+
   if (claims.userId || claims.externalShareToken || claims.sessionName) {
     const live = await resolveLiveOnlyOfficeAccess(db, {
       serverId: claims.serverId,
@@ -1731,6 +1794,7 @@ async function verifyLiveClaimsAccess(
       deviceToken: claims.deviceToken ?? null,
       sessionName: claims.sessionName ?? null,
       filePath: claims.path,
+      userSva: claims.sva ?? null,
     });
     if (!live.allowed || !live.role) {
       return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
@@ -1747,6 +1811,22 @@ async function verifyLiveClaimsAccess(
     const share = await getDocumentShareById(db, claims.shareId, claims.serverId);
     if (!share || share.revokedAt !== null || (share.expiresAt !== null && share.expiresAt <= Date.now())) {
       return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+    }
+    if (share.shareMode === 'magic_invite' && share.redeemedByUserId) {
+      const redeemedAccess = await loadUserAccess(db, share.redeemedByUserId);
+      const decision = evaluateUserAccess(redeemedAccess);
+      if (!decision.ok) {
+        return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+      }
+      if (
+        redeemedAccess &&
+        redeemedAccess.sessionsValidAfter > 0 &&
+        (typeof claims.sva === 'number'
+          ? redeemedAccess.sessionsValidAfter > claims.sva
+          : typeof claims.iat === 'number' && claims.iat * 1000 < redeemedAccess.sessionsValidAfter)
+      ) {
+        return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
+      }
     }
     return {
       allowed: true,

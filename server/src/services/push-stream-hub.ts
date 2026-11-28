@@ -26,6 +26,7 @@ export interface PushStreamSubscription {
   send: (sseFrame: string) => boolean;
   close: () => void;
   credential?: PushStreamCredential;
+  sessionEpoch?: number;
 }
 
 function sanitizeSseId(id: string): string {
@@ -165,6 +166,15 @@ export class PushStreamHub {
     return this.closeMatchingSubscriptions(
       (uid, sub) => uid === userId && sub.credential?.kind === 'api_key',
     );
+  }
+
+  closeSubscriptionsForSessionReset(validAfterByUser: ReadonlyMap<string, number>): number {
+    if (validAfterByUser.size === 0) return 0;
+    return this.closeMatchingSubscriptions((userId, sub) => {
+      const validAfter = validAfterByUser.get(userId);
+      if (validAfter === undefined || validAfter <= 0) return false;
+      return (sub.sessionEpoch ?? 0) < validAfter;
+    });
   }
 
   closeInactiveUsers(inactiveUserIds: ReadonlySet<string>): number {

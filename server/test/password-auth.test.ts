@@ -278,10 +278,11 @@ describe('Password authentication', () => {
   });
 
   it('remembers the authenticated browser or app timezone for later agent cron creation', async () => {
+    await seedPasswordUser(db, 'tz-user', 'tzuser', 'Passw0rd1', false);
     const loginRes = await app.request('/api/auth/password/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: 'admin', password: 'imcodes' }),
+      body: JSON.stringify({ username: 'tzuser', password: 'Passw0rd1' }),
     });
     const { accessToken } = await loginRes.json() as { accessToken: string };
 

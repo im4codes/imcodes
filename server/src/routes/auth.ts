@@ -12,10 +12,11 @@ import {
   getSetting,
   updateUserStatus,
   withTransaction,
+  type DbUser,
 } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword, verifyPassword } from '../security/crypto.js';
 import { checkAuthLockout, rateLimiter, recordAuthFailure } from '../security/lockout.js';
-import { DOC_COLLABORATOR_SCOPE_REFUSAL, requireAuth, resolveAuthOutcome, resolveServerWebSocketAccess } from '../security/authorization.js';
+import { authFailureResponse, DOC_COLLABORATOR_SCOPE_REFUSAL, requireAuth, resolveAuthOutcome, resolveServerWebSocketAccess } from '../security/authorization.js';
 import {
   buildDesktopSetupCallbackRedirectUrl,
   DESKTOP_SETUP_CALLBACK_QUERY_PARAM,
@@ -23,7 +24,7 @@ import {
 } from '../../../shared/desktop-setup-auth.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, isUserActive, loadUserAccess, nextSessionValidAfter } from '../security/user-status.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
-import { evictStaleUserBrowserSockets } from '../ws/account-watch.js';
+import { revokeAccountEverywhere } from '../ws/account-watch.js';
 import { WsBridge } from '../ws/bridge.js';
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '../../../shared/cookie-names.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
@@ -43,7 +44,9 @@ import {
 import { deleteTokenUsageFactsForUser } from '../db/token-usage-queries.js';
 import { z } from 'zod';
 import logger from '../util/logger.js';
-import { CLIENT_TIMEZONE_HEADER } from '../../../shared/http-header-names.js';
+import { CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } from '../../../shared/http-header-names.js';
+import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import type { EnterpriseUserSummary, PasswordChangeResponse } from '../../../shared/enterprise-contract.js';
 import { rememberClientTimezone } from '../util/client-timezone.js';
 import { revokeBrowserAccountSession } from '../services/remote-desktop-account-auth.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
@@ -73,6 +76,9 @@ authRoutes.use('/*', async (c, next): Promise<Response | void> => {
     path.includes('/google');
   if (!isDocCollabAllowedAuthPath) {
     const resolution = await resolveAuthOutcome(c);
+    if (resolution.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
+      return authFailureResponse(c, resolution);
+    }
     if (resolution.auth?.scope === 'doc_collaborator') {
       return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
     }
@@ -109,7 +115,10 @@ async function resolveUserId(c: AnyAuthContext): Promise<string | null> {
   return resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
 }
 
-function toClientUser(user: Awaited<ReturnType<typeof getUserById>>) {
+function toClientUser(
+  user: Awaited<ReturnType<typeof getUserById>>,
+  enterprise: EnterpriseUserSummary | null = null,
+) {
   if (!user) return null;
   return {
     id: user.id,
@@ -120,6 +129,8 @@ function toClientUser(user: Awaited<ReturnType<typeof getUserById>>) {
     is_admin: user.is_admin,
     status: user.status,
     has_password: !!user.password_hash,
+    password_must_change: Boolean(user.password_must_change),
+    enterprise,
   };
 }
 
@@ -266,7 +277,11 @@ authRoutes.get('/user/me', async (c) => {
   await rememberClientTimezone(c.env.DB, userId, c.req.header(CLIENT_TIMEZONE_HEADER)).catch((err) => {
     logger.warn({ err, userId }, 'Failed to remember client timezone');
   });
-  const clientUser = toClientUser(user);
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const enterprise = plugin?.getUserEnterpriseInfo
+    ? await plugin.getUserEnterpriseInfo(c.env.DB, userId)
+    : null;
+  const clientUser = toClientUser(user, enterprise);
   const r2RelayEnabled = r2RelayConfig(c.env) !== null;
   return c.json(
     resolution.auth?.scope === 'doc_collaborator' && clientUser
@@ -615,12 +630,15 @@ authRoutes.post('/refresh', async (c) => {
   // Lock users row before updating refresh_tokens (same lock order as /password/change) so an
   // in-flight refresh cannot race past a concurrent password change or disable and still mint a new pair.
   const txResult = await withTransaction(c.env.DB, async (tx) => {
-    const lockedUser = await tx.queryOne<{ id: string; status: string; sessions_valid_after: string | number }>(
-      'SELECT id, status, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
+    const lockedUser = await tx.queryOne<{ id: string; status: string; sessions_valid_after: string | number; password_must_change?: boolean | null }>(
+      'SELECT id, status, sessions_valid_after, password_must_change FROM users WHERE id = $1 FOR UPDATE',
       [peek.user_id],
     );
     if (!lockedUser || lockedUser.status !== 'active') {
       return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.ACCOUNT_DISABLED };
+    }
+    if (lockedUser.password_must_change) {
+      return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED };
     }
 
     const userLockout = await checkAuthLockout(tx, `user:${lockedUser.id}`);
@@ -704,6 +722,11 @@ authRoutes.delete('/user/me', async (c) => {
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'not_found' }, 404);
 
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (plugin?.canUserSelfDelete && !(await plugin.canUserSelfDelete(c.env.DB, userId))) {
+    return c.json({ error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH }, 403);
+  }
+
   const db = c.env.DB;
 
   // 1. Passkey credentials
@@ -763,6 +786,8 @@ authRoutes.delete('/user/me', async (c) => {
   await db.execute('DELETE FROM audit_log WHERE user_id = $1', [userId]);
   // 18. Delete user
   await db.execute('DELETE FROM users WHERE id = $1', [userId]);
+
+  await revokeAccountEverywhere(db, userId, { kind: 'delete' });
 
   // Clear session cookies
   deleteCookie(c, COOKIE_SESSION, { path: '/' });
@@ -1060,9 +1085,13 @@ authRoutes.post('/password/register', async (c) => {
   const effectiveDisplayName = displayName?.trim() || normalizedUsername;
 
   if (emailAuthEnabled && normalizedEmail && normalizedEmailCode) {
-    let regTx: { ok: true } | { ok: false; status: 400 | 409; error: string };
+    let regTx: { ok: true } | { ok: false; status: 400 | 409 | 503; error: string };
+    const plugin = getLoadedEnterpriseServerPlugin();
     try {
       regTx = await withTransaction(c.env.DB, async (tx) => {
+        if (plugin) {
+          await assertEnterpriseSchemaGuardInTx(tx, plugin);
+        }
         const txExistingUsername = await getUserByUsername(tx, normalizedUsername);
         if (txExistingUsername) {
           return { ok: false as const, status: 409 as const, error: AUTH_ERROR_CODES.USERNAME_TAKEN };
@@ -1093,6 +1122,9 @@ authRoutes.post('/password/register', async (c) => {
         return { ok: true as const };
       });
     } catch (err) {
+      if (err instanceof EnterpriseSchemaGuardError) {
+        return c.json({ error: err.code }, 503);
+      }
       const conflict = mapPgUniqueConstraintError(err);
       if (conflict) {
         return c.json({ error: conflict }, 409);
@@ -1105,8 +1137,12 @@ authRoutes.post('/password/register', async (c) => {
     }
   } else {
     // Legacy flow when EMAIL_AUTH_ENABLED is off
+    const plugin = getLoadedEnterpriseServerPlugin();
     try {
       await withTransaction(c.env.DB, async (tx) => {
+        if (plugin) {
+          await assertEnterpriseSchemaGuardInTx(tx, plugin);
+        }
         await tx.execute('INSERT INTO users (id, created_at) VALUES ($1, $2)', [userId, now]);
         await tx.execute(
           'UPDATE users SET username = $1, password_hash = $2, display_name = $3 WHERE id = $4',
@@ -1117,6 +1153,9 @@ authRoutes.post('/password/register', async (c) => {
         }
       });
     } catch (err) {
+      if (err instanceof EnterpriseSchemaGuardError) {
+        return c.json({ error: err.code }, 503);
+      }
       const conflict = mapPgUniqueConstraintError(err);
       if (conflict) {
         return c.json({ error: conflict }, 409);
@@ -1197,9 +1236,28 @@ authRoutes.post('/password/login', async (c) => {
     return c.json({ error: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS, retryAfterMs: usernameLockout.lockedUntil ? usernameLockout.lockedUntil - Date.now() : 0 }, 429);
   }
 
-  const user = isEmailAuthEnabled(c.env) && normalizedUsername.includes('@')
-    ? await getUserByVerifiedEmail(c.env.DB, normalizedUsername)
-    : await getUserByUsername(c.env.DB, normalizedUsername);
+  const plugin = getLoadedEnterpriseServerPlugin();
+  let user: DbUser | null = null;
+  if (normalizedUsername.includes('@')) {
+    if (isEmailAuthEnabled(c.env)) {
+      user = await getUserByVerifiedEmail(c.env.DB, normalizedUsername);
+    }
+    if (!user) {
+      try {
+        user = await withTransaction(c.env.DB, async (tx) => {
+          await assertEnterpriseSchemaGuardInTx(tx, plugin);
+          return plugin?.resolveLoginUser ? await plugin.resolveLoginUser(tx, normalizedUsername) : null;
+        });
+      } catch (err) {
+        if (err instanceof EnterpriseSchemaGuardError) {
+          return c.json({ error: err.code }, 503);
+        }
+        throw err;
+      }
+    }
+  } else {
+    user = await getUserByUsername(c.env.DB, normalizedUsername);
+  }
   if (!user || !user.password_hash) {
     // Unified failure: record against the attempted username even when it does
     // not exist. This cannot affect another account.
@@ -1225,6 +1283,12 @@ authRoutes.post('/password/login', async (c) => {
     return c.json({ error: user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED }, 403);
   }
 
+  const capabilitiesHeader = c.req.header(CLIENT_CAPABILITIES_HEADER) ?? '';
+  const hasDeferredNativeCapability = capabilitiesHeader
+    .split(',')
+    .map((part) => part.trim())
+    .includes(DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY);
+
   // Lock users row before issuing tokens and confirm the password hash is still the one verified above.
   const refreshRaw = randomHex(32);
   const refreshHash = sha256Hex(refreshRaw);
@@ -1233,56 +1297,76 @@ authRoutes.post('/password/login', async (c) => {
   const rawKey = native ? `deck_${randomHex(32)}` : undefined;
   const keyId = native ? randomHex(16) : undefined;
 
-  const loginTx = await withTransaction(c.env.DB, async (tx) => {
-    const lockedUser = await tx.queryOne<{
-      id: string;
-      password_hash: string | null;
-      status: string;
-      password_must_change: boolean | null;
-      sessions_valid_after: string | number;
-    }>(
-      'SELECT id, password_hash, status, password_must_change, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-      [user.id],
-    );
-    if (!lockedUser || lockedUser.password_hash !== user.password_hash) {
-      return { ok: false as const, status: 401 as const, error: AUTH_ERROR_CODES.INVALID_CREDENTIALS };
-    }
-    if (lockedUser.status !== 'active') {
-      return {
-        ok: false as const,
-        status: 403 as const,
-        error: lockedUser.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED,
-      };
-    }
-    const txLockout = await checkAuthLockout(tx, `user:${user.id}`);
-    if (txLockout.locked) {
-      return {
-        ok: false as const,
-        status: 429 as const,
-        error: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS,
-        retryAfterMs: txLockout.lockedUntil ? txLockout.lockedUntil - Date.now() : 0,
-      };
-    }
-
-    const txNow = Date.now();
-    const iat = alignedSessionIssuedAt(Number(lockedUser.sessions_valid_after ?? 0) || 0, txNow);
-    const accessToken = signJwt(
-      { sub: user.id, type: ACCOUNT_SESSION_JWT_TYPE, iat },
-      c.env.JWT_SIGNING_KEY,
-      4 * 3600,
-    );
-    await tx.execute(
-      'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-      [refreshId, user.id, refreshHash, familyId, txNow + 30 * 24 * 3600 * 1000, txNow],
-    );
-    if (native && rawKey && keyId) {
-      await tx.execute(
-        'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
-        [keyId, user.id, sha256Hex(rawKey), 'native-password-login', txNow],
+  let loginTx:
+    | { ok: true; accessToken: string; passwordMustChange: boolean; deferredNative: boolean }
+    | { ok: false; status: 401 | 403 | 426 | 429; error: string; retryAfterMs?: number };
+  try {
+    loginTx = await withTransaction(c.env.DB, async (tx) => {
+      if (plugin || normalizedUsername.includes('@')) {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      }
+      const lockedUser = await tx.queryOne<{
+        id: string;
+        password_hash: string | null;
+        status: string;
+        password_must_change: boolean | null;
+        sessions_valid_after: string | number;
+      }>(
+        'SELECT id, password_hash, status, password_must_change, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
+        [user.id],
       );
+      if (!lockedUser || lockedUser.password_hash !== user.password_hash) {
+        return { ok: false as const, status: 401 as const, error: AUTH_ERROR_CODES.INVALID_CREDENTIALS };
+      }
+      if (lockedUser.status !== 'active') {
+        return {
+          ok: false as const,
+          status: 403 as const,
+          error: lockedUser.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED,
+        };
+      }
+      const passwordMustChange = !!lockedUser.password_must_change;
+      if (native && passwordMustChange && !hasDeferredNativeCapability) {
+        return { ok: false as const, status: 426 as const, error: AUTH_ERROR_CODES.CLIENT_UPGRADE_REQUIRED };
+      }
+      const txLockout = await checkAuthLockout(tx, `user:${user.id}`);
+      if (txLockout.locked) {
+        return {
+          ok: false as const,
+          status: 429 as const,
+          error: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS,
+          retryAfterMs: txLockout.lockedUntil ? txLockout.lockedUntil - Date.now() : 0,
+        };
+      }
+
+      const txNow = Date.now();
+      const iat = alignedSessionIssuedAt(Number(lockedUser.sessions_valid_after ?? 0) || 0, txNow);
+      const deferredNative = Boolean(native && passwordMustChange);
+      const accessToken = signJwt(
+        { sub: user.id, type: ACCOUNT_SESSION_JWT_TYPE, iat },
+        c.env.JWT_SIGNING_KEY,
+        deferredNative ? 15 * 60 : 4 * 3600,
+      );
+      if (!deferredNative) {
+        await tx.execute(
+          'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+          [refreshId, user.id, refreshHash, familyId, txNow + 30 * 24 * 3600 * 1000, txNow],
+        );
+      }
+      if (native && !passwordMustChange && rawKey && keyId) {
+        await tx.execute(
+          'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
+          [keyId, user.id, sha256Hex(rawKey), 'native-password-login', txNow],
+        );
+      }
+      return { ok: true as const, accessToken, passwordMustChange, deferredNative };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
     }
-    return { ok: true as const, accessToken, passwordMustChange: !!lockedUser.password_must_change };
-  });
+    throw err;
+  }
 
   if (!loginTx.ok) {
     if (loginTx.status === 429) {
@@ -1291,17 +1375,19 @@ authRoutes.post('/password/login', async (c) => {
     return c.json({ error: loginTx.error }, loginTx.status);
   }
 
-  const { accessToken, passwordMustChange } = loginTx;
+  const { accessToken, passwordMustChange, deferredNative } = loginTx;
   const isSecure = c.env.NODE_ENV === 'production';
-  setCookie(c, COOKIE_SESSION, accessToken, {
-    httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600,
-  });
-  setCookie(c, 'rcc_refresh', refreshRaw, {
-    httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
-  });
-  setCookie(c, COOKIE_CSRF, randomHex(32), {
-    httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
-  });
+  if (!deferredNative) {
+    setCookie(c, COOKIE_SESSION, accessToken, {
+      httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600,
+    });
+    setCookie(c, 'rcc_refresh', refreshRaw, {
+      httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
+    });
+    setCookie(c, COOKIE_CSRF, randomHex(32), {
+      httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
+    });
+  }
 
   await logAuthAudit(c, { userId: user.id, action: 'auth.password_login', ip }, c.env.DB);
 
@@ -1309,8 +1395,8 @@ authRoutes.post('/password/login', async (c) => {
     ok: true,
     passwordMustChange,
     accessToken,
-    refreshToken: refreshRaw,
-    ...(native ? { apiKey: rawKey, keyId, userId: user.id } : {}),
+    ...(deferredNative ? {} : { refreshToken: refreshRaw }),
+    ...(native && !passwordMustChange ? { apiKey: rawKey, keyId, userId: user.id } : native ? { userId: user.id } : {}),
   });
 });
 
@@ -1374,6 +1460,7 @@ authRoutes.post('/password/reset', async (c) => {
     }, 429);
   }
 
+  const plugin = getLoadedEnterpriseServerPlugin();
   const newHash = await hashPassword(parsed.data.newPassword);
   const resetTx = await withTransaction(c.env.DB, async (tx) => {
     const lockedUser = await tx.queryOne<{ id: string; status: string; sessions_valid_after: string | number }>(
@@ -1389,6 +1476,9 @@ authRoutes.post('/password/reset', async (c) => {
         status: 403 as const,
         error: lockedUser.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED,
       };
+    }
+    if (plugin?.canUseExternalAuth && !(await plugin.canUseExternalAuth(tx, lockedUser.id))) {
+      return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH };
     }
 
     const consumed = await consumeEmailVerificationCode(tx, c.env.JWT_SIGNING_KEY, {
@@ -1424,7 +1514,10 @@ authRoutes.post('/password/reset', async (c) => {
     return c.json({ error: resetTx.error }, resetTx.status);
   }
 
-  evictStaleUserBrowserSockets(resetTx.userId, resetTx.newValidAfter);
+  await revokeAccountEverywhere(c.env.DB, resetTx.userId, {
+    kind: 'session_reset',
+    sessionsValidAfter: resetTx.newValidAfter,
+  });
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAuthAudit(c, { userId: resetTx.userId, action: 'auth.password_reset', ip }, c.env.DB);
   return c.json({ ok: true });
@@ -1435,6 +1528,7 @@ const passwordChangeSchema = z.object({
   oldPassword: z.string().min(1).optional(),
   newPassword: z.string().min(8),
   emailCode: z.string().optional(),
+  native: z.boolean().optional(),
 });
 
 authRoutes.post('/password/change', async (c) => {
@@ -1453,7 +1547,7 @@ authRoutes.post('/password/change', async (c) => {
   const parsed = passwordChangeSchema.safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
 
-  const { oldPassword, newPassword, emailCode } = parsed.data;
+  const { oldPassword, newPassword, emailCode, native } = parsed.data;
 
   // Validate password complexity
   const complexity = validatePasswordComplexity(newPassword);
@@ -1543,6 +1637,17 @@ authRoutes.post('/password/change', async (c) => {
       [txNow, userId],
     );
 
+    let nativeKey: { apiKey: string; keyId: string } | null = null;
+    if (native) {
+      const apiKey = `deck_${randomHex(32)}`;
+      const keyId = randomHex(16);
+      await tx.execute(
+        'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [keyId, userId, sha256Hex(apiKey), 'native-password-change', txNow],
+      );
+      nativeKey = { apiKey, keyId };
+    }
+
     if (hadSessionCookie && c.env.JWT_SIGNING_KEY) {
       const nextIat = alignedSessionIssuedAt(newValidAfter, txNow);
       const accessToken = signJwt({ sub: userId, type: ACCOUNT_SESSION_JWT_TYPE, iat: nextIat }, c.env.JWT_SIGNING_KEY, 4 * 3600);
@@ -1551,9 +1656,9 @@ authRoutes.post('/password/change', async (c) => {
         'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
         [randomHex(16), userId, sha256Hex(refreshRaw), randomHex(16), txNow + 30 * 24 * 3600 * 1000, txNow],
       );
-      return { ok: true as const, accessToken, refreshRaw, newValidAfter };
+      return { ok: true as const, accessToken, refreshRaw, newValidAfter, nativeKey };
     }
-    return { ok: true as const, accessToken: null, refreshRaw: null, newValidAfter };
+    return { ok: true as const, accessToken: null, refreshRaw: null, newValidAfter, nativeKey };
   });
 
   if (!changeTx.ok) {
@@ -1563,9 +1668,10 @@ authRoutes.post('/password/change', async (c) => {
     return c.json({ error: changeTx.error }, changeTx.status);
   }
 
-  if (emailAuthEnabled) {
-    evictStaleUserBrowserSockets(userId, changeTx.newValidAfter);
-  }
+  await revokeAccountEverywhere(c.env.DB, userId, {
+    kind: 'session_reset',
+    sessionsValidAfter: changeTx.newValidAfter,
+  });
 
   if (changeTx.accessToken && changeTx.refreshRaw) {
     const isSecure = c.env.NODE_ENV === 'production';
@@ -1584,7 +1690,11 @@ authRoutes.post('/password/change', async (c) => {
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAuthAudit(c, { userId, action: 'auth.password_change', ip }, c.env.DB);
 
-  return c.json({ ok: true });
+  const responseBody: PasswordChangeResponse = {
+    ok: true,
+    ...(changeTx.nativeKey ? { apiKey: changeTx.nativeKey.apiKey, keyId: changeTx.nativeKey.keyId, userId } : {}),
+  };
+  return c.json(responseBody);
 });
 
 // POST /api/auth/logout — clear session cookies + invalidate refresh tokens

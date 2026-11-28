@@ -5,12 +5,23 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Env } from '../env.js';
-import { getUserById, listAllUsers, updateUserStatus, disableUserEndingSessions, deleteUser, countActiveAdmins, getAllSettings, setSetting } from '../db/queries.js';
+import {
+  getUserById,
+  listAllUsers,
+  updateUserStatus,
+  disableUserEndingSessionsTx,
+  deleteUser,
+  countActiveAdmins,
+  getAllSettings,
+  setSetting,
+  withTransaction,
+} from '../db/queries.js';
 import { logAudit } from '../security/audit.js';
 import { requireAuth } from '../security/authorization.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
-import { closeConnectionsOfInactiveUsers } from '../ws/account-watch.js';
+import { closeConnectionsOfInactiveUsers, revokeAccountEverywhere } from '../ws/account-watch.js';
 import { EmailServiceError, getEmailConfigStatus, sendEmail } from '../services/email.js';
+import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
@@ -45,14 +56,51 @@ adminRoutes.get('/users', async (c) => {
 
 adminRoutes.post('/users/:id/approve', async (c) => {
   const targetId = c.req.param('id');
-  const target = await getUserById(c.env.DB, targetId);
-  if (!target) return c.json({ error: 'not_found' }, 404);
-
-  // Approving / enabling restores the STATUS and nothing else: the API keys and sessions a disable ended stay ended
-  // (users.sessions_valid_after, revoked keys), so the user signs in again.
-  await updateUserStatus(c.env.DB, targetId, USER_STATUS.ACTIVE);
+  const adminUserId = c.get('adminUserId' as never) as string;
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
-  await logAudit({ userId: c.get('adminUserId' as never) as string, action: 'admin.approve_user', ip, details: { targetId, previousStatus: target.status } }, c.env.DB);
+  const plugin = getLoadedEnterpriseServerPlugin();
+
+  let txResult:
+    | { kind: 'not_found' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok'; previousStatus: string };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      const target = await getUserById(tx, targetId);
+      if (!target) return { kind: 'not_found' as const };
+      if (plugin?.handleAdminUserAction) {
+        const dispatch = await plugin.handleAdminUserAction(tx, {
+          targetUserId: targetId,
+          actorAdminUserId: adminUserId,
+          action: 'approve_or_enable',
+          clientIp: ip,
+        });
+        if (dispatch.outcome === 'handled') {
+          return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+        }
+        if (dispatch.outcome === 'deny') {
+          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+        }
+      }
+      // Approving / enabling restores the STATUS and nothing else: the API keys and sessions a disable ended stay ended
+      // (users.sessions_valid_after, revoked keys), so the user signs in again.
+      await updateUserStatus(tx, targetId, USER_STATUS.ACTIVE);
+      return { kind: 'ok' as const, previousStatus: target.status };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
+  }
+
+  if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') return c.json(txResult.body, txResult.status as 200);
+
+  await logAudit({ userId: adminUserId, action: 'admin.approve_user', ip, details: { targetId, previousStatus: txResult.previousStatus } }, c.env.DB);
   return c.json({ ok: true });
 });
 
@@ -60,29 +108,67 @@ adminRoutes.post('/users/:id/disable', async (c) => {
   const targetId = c.req.param('id');
   const adminUserId = c.get('adminUserId' as never) as string;
   if (targetId === adminUserId) return c.json({ error: 'cannot_modify_self' }, 403);
+  const ip = c.get('clientIp' as never) as string ?? 'unknown';
+  const plugin = getLoadedEnterpriseServerPlugin();
 
-  const target = await getUserById(c.env.DB, targetId);
-  if (!target) return c.json({ error: 'not_found' }, 404);
-
-  // Default admin cannot be disabled
-  if (target.username === 'admin') return c.json({ error: 'cannot_disable_admin' }, 403);
-
-  // Cannot disable the last active admin
-  if (target.is_admin && target.status === 'active') {
-    const adminCount = await countActiveAdmins(c.env.DB);
-    if (adminCount <= 1) return c.json({ error: 'last_admin' }, 403);
+  let txResult:
+    | { kind: 'not_found' }
+    | { kind: 'cannot_disable_admin' }
+    | { kind: 'last_admin' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok'; previousStatus: string; ended: Awaited<ReturnType<typeof disableUserEndingSessionsTx>> };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      const target = await getUserById(tx, targetId);
+      if (!target) return { kind: 'not_found' as const };
+      if (target.username === 'admin') return { kind: 'cannot_disable_admin' as const };
+      if (target.is_admin && target.status === 'active') {
+        const adminCount = await countActiveAdmins(tx);
+        if (adminCount <= 1) return { kind: 'last_admin' as const };
+      }
+      if (plugin?.handleAdminUserAction) {
+        const dispatch = await plugin.handleAdminUserAction(tx, {
+          targetUserId: targetId,
+          actorAdminUserId: adminUserId,
+          action: 'disable',
+          clientIp: ip,
+        });
+        if (dispatch.outcome === 'handled') {
+          return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+        }
+        if (dispatch.outcome === 'deny') {
+          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+        }
+      }
+      const ended = await disableUserEndingSessionsTx(tx, targetId, Date.now());
+      return { kind: 'ok' as const, previousStatus: target.status, ended };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
   }
 
-  const ended = await disableUserEndingSessions(c.env.DB, targetId, Date.now());
-  // This replica's live sockets (browser terminals, share participants, the user's daemons) close now; every other replica closes its own
-  // within ACCOUNT_CONNECTION_WATCH_INTERVAL_MS (ws/account-watch.ts).
+  if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
+  if (txResult.kind === 'cannot_disable_admin') return c.json({ error: 'cannot_disable_admin' }, 403);
+  if (txResult.kind === 'last_admin') return c.json({ error: 'last_admin' }, 403);
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') {
+    await revokeAccountEverywhere(c.env.DB, targetId, { kind: 'disable', notifyPg: false }).catch(() => undefined);
+    return c.json(txResult.body, txResult.status as 200);
+  }
+
+  // This replica's live sockets (browser terminals, share participants, the user's daemons) close now;
+  // other replicas were notified via PG NOTIFY and catch up on reconnect/interval sweeps.
   const closed = await closeConnectionsOfInactiveUsers(c.env.DB).catch(() => ({ inactiveUsers: 0, browserSockets: 0, daemons: 0 }));
-  const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAudit({
-    userId: c.get('adminUserId' as never) as string,
+    userId: adminUserId,
     action: 'admin.disable_user',
     ip,
-    details: { targetId, previousStatus: target.status, ...ended, browserSocketsClosed: closed.browserSockets, daemonsClosed: closed.daemons },
+    details: { targetId, previousStatus: txResult.previousStatus, ...txResult.ended, browserSocketsClosed: closed.browserSockets, daemonsClosed: closed.daemons },
   }, c.env.DB);
   return c.json({ ok: true });
 });
@@ -91,23 +177,62 @@ adminRoutes.delete('/users/:id', async (c) => {
   const targetId = c.req.param('id');
   const adminUserId = c.get('adminUserId' as never) as string;
   if (targetId === adminUserId) return c.json({ error: 'cannot_modify_self' }, 403);
+  const ip = c.get('clientIp' as never) as string ?? 'unknown';
+  const plugin = getLoadedEnterpriseServerPlugin();
 
-  const target = await getUserById(c.env.DB, targetId);
-  if (!target) return c.json({ error: 'not_found' }, 404);
-
-  // admin user cannot be deleted
-  if (target.username === 'admin') return c.json({ error: 'cannot_delete_admin' }, 403);
-
-  // Cannot delete the last active admin
-  if (target.is_admin && target.status === 'active') {
-    const adminCount = await countActiveAdmins(c.env.DB);
-    if (adminCount <= 1) return c.json({ error: 'last_admin' }, 403);
+  let txResult:
+    | { kind: 'not_found' }
+    | { kind: 'cannot_delete_admin' }
+    | { kind: 'last_admin' }
+    | { kind: 'handled'; status: number; body: Record<string, unknown> }
+    | { kind: 'deny'; status: 403 | 409 | 503; error: string }
+    | { kind: 'ok' };
+  try {
+    txResult = await withTransaction(c.env.DB, async (tx) => {
+      await assertEnterpriseSchemaGuardInTx(tx, plugin);
+      const target = await getUserById(tx, targetId);
+      if (!target) return { kind: 'not_found' as const };
+      if (target.username === 'admin') return { kind: 'cannot_delete_admin' as const };
+      if (target.is_admin && target.status === 'active') {
+        const adminCount = await countActiveAdmins(tx);
+        if (adminCount <= 1) return { kind: 'last_admin' as const };
+      }
+      if (plugin?.handleAdminUserAction) {
+        const dispatch = await plugin.handleAdminUserAction(tx, {
+          targetUserId: targetId,
+          actorAdminUserId: adminUserId,
+          action: 'delete',
+          clientIp: ip,
+        });
+        if (dispatch.outcome === 'handled') {
+          return { kind: 'handled' as const, status: dispatch.status, body: dispatch.body };
+        }
+        if (dispatch.outcome === 'deny') {
+          return { kind: 'deny' as const, status: dispatch.status, error: dispatch.error };
+        }
+      }
+      await deleteUser(tx, targetId);
+      return { kind: 'ok' as const };
+    });
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      return c.json({ error: err.code }, 503);
+    }
+    throw err;
   }
 
-  await deleteUser(c.env.DB, targetId);
+  if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
+  if (txResult.kind === 'cannot_delete_admin') return c.json({ error: 'cannot_delete_admin' }, 403);
+  if (txResult.kind === 'last_admin') return c.json({ error: 'last_admin' }, 403);
+  if (txResult.kind === 'deny') return c.json({ error: txResult.error }, txResult.status);
+  if (txResult.kind === 'handled') {
+    await revokeAccountEverywhere(c.env.DB, targetId, { kind: 'delete' }).catch(() => undefined);
+    return c.json(txResult.body, txResult.status as 200);
+  }
+
+  await revokeAccountEverywhere(c.env.DB, targetId, { kind: 'delete' }).catch(() => undefined);
   await closeConnectionsOfInactiveUsers(c.env.DB).catch(() => undefined);
-  const ip = c.get('clientIp' as never) as string ?? 'unknown';
-  await logAudit({ userId: c.get('adminUserId' as never) as string, action: 'admin.delete_user', ip, details: { targetId } }, c.env.DB);
+  await logAudit({ userId: adminUserId, action: 'admin.delete_user', ip, details: { targetId } }, c.env.DB);
   return c.json({ ok: true });
 });
 

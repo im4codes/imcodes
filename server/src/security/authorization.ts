@@ -22,7 +22,7 @@ import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
 import { isAccountSessionJwt } from './account-session-jwt.js';
 import { evaluateUserAccess, loadUserAccess } from './user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
-import type { AuthErrorCode } from '../../../shared/auth-error-codes.js';
+import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
 import { enforceDaemonTokenRoute } from './daemon-token-policy.js';
 
 export type Role = 'owner' | 'admin' | 'member' | 'unauthenticated';
@@ -47,8 +47,8 @@ export interface AuthContext {
  * "disabled" would confirm to a stranger that the credential was once real.
  */
 export type AuthResolution =
-  | { auth: AuthContext; denied?: undefined }
-  | { auth: null; denied?: AuthErrorCode };
+  | { auth: AuthContext; denied?: undefined; passwordMustChangeAuth?: undefined }
+  | { auth: null; denied?: AuthErrorCode; passwordMustChangeAuth?: AuthContext };
 
 /** The response a middleware sends for a refused resolution. */
 export function authFailureResponse(c: Pick<Context, 'json'>, resolution: AuthResolution): Response {
@@ -66,6 +66,19 @@ export function authFailureResponse(c: Pick<Context, 'json'>, resolution: AuthRe
  * and a disabled user keeps none of them. The check is a join in the credential's own lookup where there is one, and a primary-key read
  * for a stateless JWT -- never a per-pod cache, so a disable is honoured by every replica on its next request.
  */
+export function isAllowedPasswordMustChangeRoute(method: string, rawPath: string): boolean {
+  const upperMethod = method.toUpperCase();
+  if (upperMethod === 'OPTIONS') return true;
+  const path = rawPath.startsWith('/api') ? rawPath : `/api${rawPath.startsWith('/') ? '' : '/'}${rawPath}`;
+  if (upperMethod === 'GET' && (path === '/api/auth/me' || path === '/api/auth/user/me' || path === '/api/me' || path === '/api/user/me')) {
+    return true;
+  }
+  if (upperMethod === 'POST' && (path === '/api/auth/logout' || path === '/api/auth/password/change' || path === '/api/logout' || path === '/api/password/change')) {
+    return true;
+  }
+  return false;
+}
+
 export function isAllowedDocCollaboratorRoute(method: string, rawPath: string): boolean {
   if (method.toUpperCase() === 'OPTIONS') return true;
   const path = rawPath.startsWith('/api') ? rawPath : `/api${rawPath.startsWith('/') ? '' : '/'}${rawPath}`;
@@ -176,7 +189,8 @@ async function resolveLoginTokenUser(
   reqPath?: string,
   reqMethod = 'GET',
 ): Promise<AuthResolution> {
-  const decision = evaluateUserAccess(await loadUserAccess(db, payload.sub), typeof payload.iat === 'number' ? payload.iat : undefined);
+  const access = await loadUserAccess(db, payload.sub);
+  const decision = evaluateUserAccess(access, typeof payload.iat === 'number' ? payload.iat : undefined);
   if (!decision.ok) return { auth: null, denied: decision.code };
   const scope = payload.scope === 'doc_collaborator' ? 'doc_collaborator' : undefined;
   if (scope === 'doc_collaborator' && reqPath && !isAllowedDocCollaboratorRoute(reqMethod, reqPath)) {
@@ -184,14 +198,18 @@ async function resolveLoginTokenUser(
       res: Response.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, { status: 403 }),
     });
   }
-  return {
-    auth: {
-      userId: payload.sub,
-      role: (payload.role as Role) ?? 'member',
-      ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
-      ...(scope ? { scope } : {}),
-    },
+  const auth: AuthContext = {
+    userId: payload.sub,
+    role: (payload.role as Role) ?? 'member',
+    ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
+    ...(scope ? { scope } : {}),
   };
+  if (access?.passwordMustChange) {
+    if (!reqPath || !isAllowedPasswordMustChangeRoute(reqMethod, reqPath)) {
+      return { auth: null, denied: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED, passwordMustChangeAuth: auth };
+    }
+  }
+  return { auth };
 }
 
 /**
@@ -247,16 +265,27 @@ export async function resolveBearerOutcome(
   if (token.startsWith('deck_')) {
     const keyHash = sha256Hex(token);
     const now = Date.now();
-    const row = await c.env.DB.queryOne<{ id: string; user_id: string; user_status: string | null }>(
-      `SELECT id, user_id, (SELECT u.status FROM users u WHERE u.id = api_keys.user_id) AS user_status FROM api_keys
-       WHERE key_hash = $1
-         AND revoked_at IS NULL
-         AND (grace_expires_at IS NULL OR grace_expires_at > $2)`,
+    const row = await c.env.DB.queryOne<{
+      id: string; user_id: string; user_status: string | null; password_must_change?: boolean | null;
+    }>(
+      `SELECT id, user_id,
+              (SELECT u.status FROM users u WHERE u.id = api_keys.user_id) AS user_status,
+              (SELECT u.password_must_change FROM users u WHERE u.id = api_keys.user_id) AS password_must_change
+         FROM api_keys
+        WHERE key_hash = $1
+          AND revoked_at IS NULL
+          AND (grace_expires_at IS NULL OR grace_expires_at > $2)`,
       [keyHash, now],
     );
     if (!row) return { auth: null };
     if (!isUserStatusActive(row.user_status)) return { auth: null, denied: userStatusDenialCode(row.user_status ?? USER_STATUS.DISABLED) };
-    return { auth: { userId: row.user_id, role: 'member', keyId: row.id } }; // API keys default to member
+    const auth: AuthContext = { userId: row.user_id, role: 'member', keyId: row.id }; // API keys default to member
+    if (row.password_must_change) {
+      if (!isAllowedPasswordMustChangeRoute(c.req.method, c.req.path)) {
+        return { auth: null, denied: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED, passwordMustChangeAuth: auth };
+      }
+    }
+    return { auth };
   }
 
   // Try JWT (access token) — verify HMAC-SHA256 signature
@@ -337,12 +366,16 @@ export interface RequireAuthOptions {
    * ordinary server/session/team/account endpoints.
    */
   allowDocCollaborator?: boolean;
+  /**
+   * Allow a user with `password_must_change = true` to access this route even when not on the global auth allowlist.
+   */
+  allowPasswordMustChange?: boolean;
 }
 
 export function requireAuth(options: RequireAuthOptions = {}) {
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
     const resolution = await resolveAuthOutcome(c);
-    const auth = resolution.auth;
+    const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
     if (!auth) return authFailureResponse(c, resolution);
     if (options.refuseDaemonCredential && auth.serverId) {
       return c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403);
@@ -379,7 +412,7 @@ export function requireRole(minRole: Role, options: RequireAuthOptions = {}) {
 
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
     const resolution = await resolveAuthOutcome(c);
-    const auth = resolution.auth;
+    const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
     if (!auth) return authFailureResponse(c, resolution);
     if (options.refuseDaemonCredential && auth.serverId) {
       return c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403);
@@ -435,7 +468,7 @@ export function requireTeamRole(
 ) {
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
     const resolution = await resolveAuthOutcome(c);
-    const auth = resolution.auth;
+    const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
     if (!auth) return authFailureResponse(c, resolution);
     if (options.refuseDaemonCredential && auth.serverId) {
       return c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403);
