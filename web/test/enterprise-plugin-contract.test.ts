@@ -755,6 +755,53 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
 
     expect(resetBundleMock).not.toHaveBeenCalled();
     expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
+
+    // 11. Legacy client upgrade without stored provenance (active A v7 has NO bundle_meta) -> switch to B (legacy manifest omitting edition, v6):
+    //     reconcile must NOT write '7' into B's deck_ota_version key, and B's v6 (> builtin May 1) MUST download & activate cleanly!
+    vi.resetModules();
+    storedByKey.clear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'native-may1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+    };
+    currentBundleMock.mockResolvedValue({
+      bundle: { id: 'legacy-unprovenanced-alpha-v7', version: '7' },
+      native: '1.2',
+    });
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-beta-v6' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'alpha-v7',
+            buildTime: '2026-05-03T00:00:00.000Z',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 6,
+          sha256: 'beta-6',
+          url: '/api/updates/beta6.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+        }),
+      };
+    }));
+    const { initUpdateManager: initUnprovenanced } = await import('../src/update-manager.js');
+    await initUnprovenanced();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('6'));
+    expect(downloadMock).toHaveBeenCalledWith({
+      url: 'https://beta.example.com/api/updates/beta6.zip',
+      version: '6',
+    });
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-v6' });
   });
 
   it('shows AdminPage Enable/Approve button for disabled users as well as pending users', async () => {

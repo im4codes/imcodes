@@ -482,12 +482,17 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     return false;
   }
 
-  // Active OTA bundle is compatible AND matches current (origin, edition):
-  // confirm it as installed in Preferences now that the new WebView booted onto it.
+  // Active OTA bundle is compatible AND has verified matching provenance (origin, edition):
+  // ONLY then confirm it as installed in Preferences (never attribute an unprovenanced bundle to currentOrigin).
   setResetGuardState(activeId, 'none');
-  const rawVersion = typeof current?.bundle?.version === 'string' ? current.bundle.version.trim() : '';
-  const confirmedVersion = bundleMeta?.version ?? parseVersionNumber(rawVersion);
-  if (currentOrigin && confirmedVersion > 0) {
+  const confirmedVersion = bundleMeta?.version ?? 0;
+  if (
+    bundleMeta
+    && currentOrigin
+    && bundleMeta.origin === currentOrigin
+    && bundleMeta.edition === compiledEdition
+    && confirmedVersion > 0
+  ) {
     try {
       await Preferences.set({
         key: otaVersionStorageKey(currentOrigin, compiledEdition),
@@ -677,24 +682,11 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     return;
   }
 
-  // Compare against stored installed version scoped to (normalizedServerOrigin, edition)
+  // Read stored installed version scoped to (normalizedServerOrigin, edition),
+  // but apply it as a download-suppression gate only when builtin or a provenance-matching bundle is active.
   const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, compiledEdition);
   const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
   const storedVersion = parseVersionNumber(storedStr);
-
-  if (manifest.version <= storedVersion) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
-    return;
-  }
-
-  const { value: rejectedStr } = await Preferences.get({
-    key: otaRejectedVersionStorageKey(normalizedServerOrigin, compiledEdition),
-  });
-  const rejectedVersion = parseRejectedOtaVersion(rejectedStr);
-  if (manifest.version <= rejectedVersion) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
-    return;
-  }
 
   const activeId = await readCurrentBundleId(CapacitorUpdater);
   if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
@@ -705,13 +697,28 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     isBuiltinActive = activeId === 'builtin';
   }
   const activeMeta = !isCurrentlyBuiltin ? await readBundleProvenance(activeId, Preferences) : null;
-  const activeBelongsToOtherOrigin = Boolean(
-    !isCurrentlyBuiltin
-    && (
-      (activeMeta !== null && (activeMeta.origin !== normalizedServerOrigin || activeMeta.edition !== compiledEdition))
-      || activeMeta === null
-    ),
+  if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+    return;
+  }
+  const activeMatchesCurrentServer = Boolean(
+    isCurrentlyBuiltin
+    || (activeMeta !== null && activeMeta.origin === normalizedServerOrigin && activeMeta.edition === compiledEdition),
   );
+  const activeBelongsToOtherOrigin = !activeMatchesCurrentServer;
+
+  if (activeMatchesCurrentServer && manifest.version <= storedVersion) {
+    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation, activeId);
+    return;
+  }
+
+  const { value: rejectedStr } = await Preferences.get({
+    key: otaRejectedVersionStorageKey(normalizedServerOrigin, compiledEdition),
+  });
+  const rejectedVersion = parseRejectedOtaVersion(rejectedStr);
+  if (manifest.version <= rejectedVersion) {
+    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation, activeId);
+    return;
+  }
 
   let baselineMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
   if (!activeBelongsToOtherOrigin) {
