@@ -579,6 +579,182 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     expect(setBundleMock).not.toHaveBeenCalled();
     expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
     expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
+
+    // 9. Reload-semantics test where set() AND reset() NEVER resolve (simulating WebView reload):
+    //    Boot 1 (A, builtin -> downloads v7, calls set -> hangs on reload)
+    //    Boot 2 (A, active bundle-A7 -> reconcile confirms v7 installed)
+    //    Boot 3 (B, 404 -> clears A's installed version BEFORE calling reset -> hangs on reload)
+    //    Boot 4 (back to A on builtin -> A still serves v7 -> re-downloads & re-activates v7!)
+    vi.resetModules();
+    storedByKey.clear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'native-may1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+
+    // Boot 1: A on builtin, set() never resolves
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-a-reload-7' });
+    setBundleMock.mockImplementationOnce(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'alpha-7',
+          url: '/api/updates/alpha7.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: boot1 } = await import('../src/update-manager.js');
+    await boot1();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-reload-7' }));
+    // Because set() never resolved, installed version was NOT marked yet before reload; provenance IS stored!
+    expect(storedByKey.get('deck_ota_bundle_meta:bundle-a-reload-7')).toContain('https://alpha.example.com');
+
+    // Boot 2: New WebView boots on bundle-a-reload-7 on A -> reconcile confirms v7 installed
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-a-reload-7', version: '7' }, native: '1.2' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'alpha-7',
+            buildTime: '2026-05-03T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'alpha-7',
+          url: '/api/updates/alpha7.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: boot2 } = await import('../src/update-manager.js');
+    await boot2();
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+
+    // Boot 3 (switch to B on resume where B returns 404, reset() NEVER resolves!)
+    const resumeBoot2 = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    resetBundleMock.mockImplementationOnce(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) })));
+    resumeBoot2({ isActive: true });
+    await waitFor(() => expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false }));
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('');
+
+    // Boot 4: New WebView reloads onto builtin, user returns to A -> v7 re-downloads & calls set()!
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-a-reload-7-again' });
+    setBundleMock.mockImplementationOnce(() => new Promise(() => {}));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'alpha-7',
+          url: '/api/updates/alpha7.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: boot4 } = await import('../src/update-manager.js');
+    await boot4();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-reload-7-again' }));
+    expect(downloadMock).toHaveBeenCalledTimes(2);
+
+    // 10. Stale rollback race: B gets 404, enters delayed current(), user switches back to A while current() is awaiting:
+    //     B's stale check MUST NOT reset A's active bundle!
+    vi.resetModules();
+    storedByKey.clear();
+    resetBundleMock.mockClear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-a-active',
+      JSON.stringify({ origin: 'https://alpha.example.com', edition: 'public', version: 7 }),
+    );
+    let resolveDelayedCurrent!: (val: { bundle: { id: string; version: string } }) => void;
+    currentBundleMock.mockImplementation(async () => ({ bundle: { id: 'bundle-a-active', version: '7' } }));
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        version: 7,
+        sha256: 'alpha-7',
+        url: '/api/updates/alpha7.zip',
+        buildTime: '2026-05-03T00:00:00.000Z',
+        edition: 'public',
+      }),
+    })));
+    const { initUpdateManager: initStaleRace } = await import('../src/update-manager.js');
+    await initStaleRace();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const resumeStaleRace = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    currentBundleMock.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveDelayedCurrent = resolve;
+      }),
+    );
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) })));
+    resumeStaleRace({ isActive: true });
+    await waitFor(() => expect(typeof resolveDelayedCurrent).toBe('function'));
+
+    // User switches BACK to A while B's rollback check is awaiting CapacitorUpdater.current()!
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    resolveDelayedCurrent({ bundle: { id: 'bundle-a-active', version: '7' } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
   });
 
   it('shows AdminPage Enable/Approve button for disabled users as well as pending users', async () => {
