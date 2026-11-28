@@ -67,7 +67,7 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
     'expires_at', 'completion_policy', 'created_at', 'updated_at',
   ]],
   ['cron_executions', [
-    'id', 'job_id', 'status', 'detail', 'created_at', 'claim_lease_expires_at',
+    'id', 'job_id', 'status', 'detail', 'created_at', 'claim_lease_expires_at', 'trigger_kind',
   ]],
   ['sessions', [
     'id', 'server_id', 'name', 'project_name', 'role', 'agent_type',

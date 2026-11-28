@@ -7,15 +7,17 @@ import { describe, expect, it } from 'vitest';
 import { buildCronExecutionResultUpdate } from '../src/cron/execution-result.js';
 
 describe('buildCronExecutionResultUpdate', () => {
-  it('binds every statement to the jobs of the authenticated server', () => {
+  it('binds every statement to the jobs of the authenticated server and protects outbox/cancelled states', () => {
     const withExecution = buildCronExecutionResultUpdate({ authenticatedServerId: 'srv-A', jobId: 'job-1', executionId: 'exec-1', status: 'error', detail: 'd' })!;
     expect(withExecution.sql).toContain('job_id IN (SELECT id FROM cron_jobs WHERE server_id = $3)');
+    expect(withExecution.sql).toContain("status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')");
     expect(withExecution.params).toContain('srv-A');
     expect(withExecution.params).toEqual(['d', 'error', 'srv-A', 'exec-1', 'job-1']);
 
     const latest = buildCronExecutionResultUpdate({ authenticatedServerId: 'srv-A', jobId: 'job-1', detail: 'd' })!;
     expect(latest.sql).toContain('cron_jobs WHERE server_id = $2');
     expect(latest.sql).toContain('job_id = $3');
+    expect(latest.sql).toContain("status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', 'error')");
     expect(latest.params).toEqual(['d', 'srv-A', 'job-1']);
   });
 

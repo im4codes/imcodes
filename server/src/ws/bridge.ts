@@ -14546,6 +14546,34 @@ export class WsBridge {
     }
   }
 
+  /**
+   * Immediate non-queueing cron dispatch helper.
+   * Unlike generic `sendToDaemon`, refuses disconnected sockets, generation
+   * mismatches, and underlying socket write failures without enqueueing into
+   * the reconnect queue, so the PG outbox can roll back to `pending_dispatch`.
+   */
+  sendCronDispatchNow(message: string, expectedGeneration?: number): boolean {
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      try {
+        const res = this.sendToDaemon(message) as unknown;
+        return res !== false;
+      } catch {
+        return false;
+      }
+    }
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+      return true;
+    } catch (err) {
+      logger.warn({ serverId: this.serverId, err }, 'Failed to send immediate cron dispatch to daemon');
+      return false;
+    }
+  }
+
   private adaptOutgoingDaemonMessage(message: string): string {
     const parsed = this.parseJsonObject(message);
     if (!parsed || parsed.type !== SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY) {

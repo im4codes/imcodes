@@ -54,13 +54,15 @@ import logger from '../util/logger.js';
 const CRON_DISPATCH_LEASE_MS = 60_000;
 
 type PreparedCronAction =
-  | { ok: true; action: CronAction }
+  | { ok: true; action: CronAction; migratedFromAction?: string }
   | { ok: false; reason: string };
 
 type ClaimedCronJob = DbCronJob & {
   previous_run_at?: number | null;
   /** Stable outbox id; present for transactional claims and recovery. */
   execution_id?: string;
+  /** Exact JSON detail stored on the outbox row prior to send settlement. */
+  execution_outbox_detail?: string | null;
   /** Provenance read inside the same DB snapshot/transaction as the job row. */
   snapshotProvenance?: CronProvenanceLookup;
 };
@@ -104,6 +106,7 @@ async function prepareCronAction(
   );
   if (!registered.ok) return registered;
   if (registered.migrated) {
+    const previousAction = job.action;
     const nextAction = JSON.stringify(
       isExternalCliProv ? wrapExternalCliRestrictedCronAction(registered.action) : registered.action,
     );
@@ -113,6 +116,7 @@ async function prepareCronAction(
     );
     if (result.changes !== 1) return { ok: false, reason: 'cron_control_migration_conflict' };
     job.action = nextAction;
+    return { ok: true, action: registered.action, migratedFromAction: previousAction };
   }
   return { ok: true, action: registered.action };
 }
@@ -125,6 +129,8 @@ export type CronProvenanceLookup =
 export type DispatchJobNowOptions = {
   verifiedProvenance?: CronProvenanceLookup;
   skipReload?: boolean;
+  /** Authorized triggering participant for shared manual runs without overwriting persistent provenance. */
+  triggerActorUserId?: string;
 };
 
 type CronJobWithJoinedProvenance = DbCronJob & {
@@ -553,10 +559,33 @@ function revokeCronDispatchAuthority(serverId: string, fields: CronDispatchAutho
   }
 }
 
+function sendCronDispatchFrame(
+  bridge: ReturnType<typeof WsBridge.get>,
+  payload: string,
+  expectedGen?: number,
+): { sent: true } | { sent: false; error: unknown } {
+  const sendImmediate = (bridge as { sendCronDispatchNow?: (msg: string, expectedGeneration?: number) => boolean }).sendCronDispatchNow;
+  if (typeof sendImmediate === 'function') {
+    try {
+      const ok = sendImmediate.call(bridge, payload, expectedGen);
+      return ok ? { sent: true } : { sent: false, error: new Error('daemon_send_failed') };
+    } catch (err) {
+      return { sent: false, error: err };
+    }
+  }
+  try {
+    bridge.sendToDaemon(payload);
+    return { sent: true };
+  } catch (err) {
+    return { sent: false, error: err };
+  }
+}
+
 async function areJobPrincipalsActive(
   db: Database,
   job: DbCronJob,
-  prov: CronProvenanceRow | null,
+  persistentProv: CronProvenanceRow | null,
+  actingUserId?: string | null,
 ): Promise<boolean> {
   if (typeof (db as { queryOne?: unknown })?.queryOne !== 'function') {
     return true;
@@ -565,14 +594,40 @@ async function areJobPrincipalsActive(
   if (!owner || !isUserStatusActive(owner.status)) {
     return false;
   }
-  const creatorId = prov?.creator_user_id;
-  if (prov?.shared && creatorId && creatorId !== IMCODES_EXTERNAL_CLI_SENDER && creatorId !== job.user_id) {
+  const creatorId = persistentProv?.creator_user_id;
+  if (persistentProv?.shared && creatorId && creatorId !== IMCODES_EXTERNAL_CLI_SENDER && creatorId !== job.user_id) {
     const creator = await loadUserAccess(db, creatorId);
     if (!creator || !isUserStatusActive(creator.status)) {
       return false;
     }
   }
+  if (actingUserId && actingUserId !== IMCODES_EXTERNAL_CLI_SENDER && actingUserId !== job.user_id && actingUserId !== creatorId) {
+    const actor = await loadUserAccess(db, actingUserId);
+    if (!actor || !isUserStatusActive(actor.status)) {
+      return false;
+    }
+  }
   return true;
+}
+
+async function lockSharedAuthorizationRowsForClaim(
+  tx: Database,
+  serverId: string,
+  userIds: string[],
+): Promise<void> {
+  if (userIds.length === 0 || typeof (tx as { query?: unknown })?.query !== 'function') return;
+  await tx.query(
+    'SELECT id FROM server_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
+    [serverId, userIds],
+  );
+  await tx.query(
+    'SELECT id FROM session_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
+    [serverId, userIds],
+  );
+  await tx.query(
+    'SELECT id FROM sub_session_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
+    [serverId, userIds],
+  );
 }
 
 async function claimExecutionForSend(
@@ -580,24 +635,81 @@ async function claimExecutionForSend(
   params: {
     executionId: string;
     job: DbCronJob;
-    prov: CronProvenanceRow | null;
+    persistentProv: CronProvenanceRow | null;
+    triggerActorUserId?: string;
+    acceptedMigratedFromAction?: string;
     leaseExpiresAt: number;
     requireActiveJob: boolean;
     now: number;
   },
 ): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean }> {
-  const { executionId, job, prov, leaseExpiresAt, requireActiveJob, now } = params;
+  const { executionId, job, persistentProv, triggerActorUserId, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob, now } = params;
+  const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
+  const inTransaction = typeof txFn === 'function';
   const runClaim = async (tx: Database): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean }> => {
+    let freshJob = job;
+    let freshProv = persistentProv;
+    const hasQueryOne = typeof (tx as { queryOne?: unknown })?.queryOne === 'function';
+    if (inTransaction && hasQueryOne) {
+      const locked = await readCronJobAndProvenanceLocked(tx, job.id);
+      if (!locked.job || !locked.provenance.ok) {
+        await tx.execute(
+          'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
+          ['cancelled', 'job_not_found', executionId, 'pending_dispatch', 'dispatching'],
+        ).catch(() => {});
+        return { claimed: false };
+      }
+      freshJob = locked.job;
+      freshProv = locked.provenance.row;
+
+      const actionMatches = freshJob.action === job.action
+        || (acceptedMigratedFromAction !== undefined && freshJob.action === acceptedMigratedFromAction);
+      // Abort if job action, routing target, or persistent provenance drifted since authority/payload preparation.
+      if (
+        !actionMatches
+        || freshJob.target_role !== job.target_role
+        || (freshJob.target_session_name ?? null) !== (job.target_session_name ?? null)
+        || (freshJob.project_name ?? null) !== (job.project_name ?? null)
+        || (freshProv?.creator_user_id ?? null) !== (persistentProv?.creator_user_id ?? null)
+        || Boolean(freshProv?.shared) !== Boolean(persistentProv?.shared)
+      ) {
+        return { claimed: false };
+      }
+      if (requireActiveJob && freshJob.status !== CRON_STATUS.ACTIVE) {
+        return { claimed: false };
+      }
+
+      const lockUsers = [...new Set([
+        freshJob.user_id,
+        freshProv?.creator_user_id,
+        triggerActorUserId,
+      ].filter((id): id is string => typeof id === 'string' && id.length > 0 && id !== IMCODES_EXTERNAL_CLI_SENDER))];
+      if (lockUsers.length > 0 && typeof (tx as { query?: unknown })?.query === 'function') {
+        await tx.query('SELECT id FROM users WHERE id = ANY($1::text[]) FOR SHARE', [lockUsers]);
+      }
+
+      const sharedUsersToLock = [...new Set([
+        ...(freshProv?.shared && freshProv.creator_user_id && freshProv.creator_user_id !== IMCODES_EXTERNAL_CLI_SENDER && freshProv.creator_user_id !== freshJob.user_id
+          ? [freshProv.creator_user_id]
+          : []),
+        ...(triggerActorUserId && triggerActorUserId !== IMCODES_EXTERNAL_CLI_SENDER && triggerActorUserId !== freshJob.user_id
+          ? [triggerActorUserId]
+          : []),
+      ])];
+      await lockSharedAuthorizationRowsForClaim(tx, freshJob.server_id, sharedUsersToLock);
+    }
+
     const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
-      jobOwnerUserId: job.user_id,
-      creatorUserId: prov?.creator_user_id,
-      serverId: job.server_id,
+      actorUserId: triggerActorUserId,
+      jobOwnerUserId: freshJob.user_id,
+      creatorUserId: freshProv?.creator_user_id,
+      serverId: freshJob.server_id,
     });
     if (enterpriseBlock.blocked) {
-      await pauseEnterpriseJobAndCancelExecutions(tx, job.id, now);
+      await pauseEnterpriseJobAndCancelExecutions(tx, freshJob.id, now);
       return { claimed: false, enterpriseDisabled: true };
     }
-    const principalsActive = await areJobPrincipalsActive(tx, job, prov);
+    const principalsActive = await areJobPrincipalsActive(tx, freshJob, freshProv, triggerActorUserId);
     if (!principalsActive) {
       await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
@@ -605,35 +717,57 @@ async function claimExecutionForSend(
       ).catch(() => {});
       return { claimed: false };
     }
-    const auth = await verifySharedCronCreatorStillAuthorized(tx, job, now, prov);
+
+    const effectiveProv: CronProvenanceRow | null = (
+      triggerActorUserId
+      && freshProv?.creator_user_id !== IMCODES_EXTERNAL_CLI_SENDER
+      && triggerActorUserId !== freshJob.user_id
+    )
+      ? { creator_user_id: triggerActorUserId, shared: true }
+      : freshProv;
+
+    const auth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, now, effectiveProv);
     if (!auth.authorized) {
-      await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
+      await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, freshJob.id]).catch(() => {});
       await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
         ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
       ).catch(() => {});
       return { claimed: false, shareRevoked: true };
     }
+    if (freshProv?.shared && freshProv.creator_user_id && freshProv.creator_user_id !== effectiveProv?.creator_user_id) {
+      const persistentAuth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, now, freshProv);
+      if (!persistentAuth.authorized) {
+        await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, freshJob.id]).catch(() => {});
+        await tx.execute(
+          'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
+          ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
+        ).catch(() => {});
+        return { claimed: false, shareRevoked: true };
+      }
+    }
 
-    const sharedCreatorId = (
-      prov?.shared
-      && prov.creator_user_id
-      && prov.creator_user_id !== IMCODES_EXTERNAL_CLI_SENDER
-      && prov.creator_user_id !== job.user_id
-    ) ? prov.creator_user_id : null;
+    const extraActiveUsers = [...new Set([
+      ...(freshProv?.shared && freshProv.creator_user_id && freshProv.creator_user_id !== IMCODES_EXTERNAL_CLI_SENDER && freshProv.creator_user_id !== freshJob.user_id
+        ? [freshProv.creator_user_id]
+        : []),
+      ...(triggerActorUserId && triggerActorUserId !== IMCODES_EXTERNAL_CLI_SENDER && triggerActorUserId !== freshJob.user_id
+        ? [triggerActorUserId]
+        : []),
+    ])];
 
     const sqlParams: unknown[] = [
       'sending',
       executionId,
       leaseExpiresAt,
-      job.id,
+      freshJob.id,
       'pending_dispatch',
       'dispatching',
     ];
     let creatorClause = '';
-    if (sharedCreatorId) {
-      sqlParams.push(sharedCreatorId);
-      creatorClause = ` AND ${activeUserExistsSql(`$${sqlParams.length}`)}`;
+    for (const uid of extraActiveUsers) {
+      sqlParams.push(uid);
+      creatorClause += ` AND ${activeUserExistsSql(`$${sqlParams.length}`)}`;
     }
     const activeJobClause = requireActiveJob ? ` AND j.status = '${CRON_STATUS.ACTIVE}'` : '';
     const upd = await tx.execute(
@@ -654,9 +788,8 @@ async function claimExecutionForSend(
     return upd.changes === 1 ? { claimed: true } : { claimed: false };
   };
 
-  const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
-  if (typeof txFn === 'function') {
-    return await txFn.call(db, runClaim) as { claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean };
+  if (inTransaction) {
+    return await txFn!.call(db, runClaim) as { claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean };
   }
   return runClaim(db);
 }
@@ -685,7 +818,9 @@ export async function dispatchJobNow(
     throw provenance.error instanceof Error ? provenance.error : new Error('cron_provenance_read_failed');
   }
   const now = Date.now();
+  const triggerActorUserId = opts?.triggerActorUserId;
   const enterpriseBlock = await checkEnterpriseCronBlocked(env.DB, {
+    actorUserId: triggerActorUserId,
     jobOwnerUserId: job.user_id,
     creatorUserId: provenance.row?.creator_user_id,
     serverId: job.server_id,
@@ -694,16 +829,23 @@ export async function dispatchJobNow(
     await pauseEnterpriseJobAndCancelExecutions(env.DB, job.id, now);
     throw new Error(CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR);
   }
-  if (!await areJobPrincipalsActive(env.DB, job, provenance.row)) {
+  if (!await areJobPrincipalsActive(env.DB, job, provenance.row, triggerActorUserId)) {
     throw new Error('user_inactive');
   }
-  const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, now, provenance.row);
+  const effectiveAuthProv: CronProvenanceRow | null = (
+    triggerActorUserId
+    && provenance.row?.creator_user_id !== IMCODES_EXTERNAL_CLI_SENDER
+    && triggerActorUserId !== job.user_id
+  )
+    ? { creator_user_id: triggerActorUserId, shared: true }
+    : provenance.row;
+  const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, now, effectiveAuthProv);
   if (!auth.authorized) {
     await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
     await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
     throw new Error('share_revoked');
   }
-  const prepared = await prepareCronAction(env, job, provenance.row);
+  const prepared = await prepareCronAction(env, job, effectiveAuthProv);
   if (!prepared.ok) {
     await logExecution(env, randomHex(12), job.id, 'error', prepared.reason);
     throw new Error(prepared.reason);
@@ -717,6 +859,9 @@ export async function dispatchJobNow(
     await logExecution(env, randomHex(12), job.id, 'skipped_offline');
     throw new Error('daemon_offline');
   }
+  const expectedGen = typeof (bridge as { daemonConnectionGeneration?: unknown }).daemonConnectionGeneration === 'function'
+    ? (bridge as { daemonConnectionGeneration: () => number }).daemonConnectionGeneration()
+    : undefined;
   if (auth.exactTargetSessionName && action.type === 'send') {
     const supportsExact = typeof (bridge as { hasDaemonCapability?: unknown }).hasDaemonCapability === 'function'
       && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_EXACT_SEND_CAPABILITY_V1);
@@ -731,22 +876,26 @@ export async function dispatchJobNow(
   }
   const executionId = randomHex(12);
   const insertNow = Date.now();
+  const outboxDetail = JSON.stringify({ triggerKind: 'manual', previousRunAt: job.last_run_at, nextRunAt: job.next_run_at });
   await env.DB.execute(
-    'INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6)',
+    'INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind) VALUES ($1, $2, $3, $4, $5, $6, $7)',
     [
       executionId,
       job.id,
       'pending_dispatch',
-      JSON.stringify({ triggerKind: 'manual', previousRunAt: job.last_run_at, nextRunAt: job.next_run_at }),
+      outboxDetail,
       insertNow,
       insertNow + CRON_DISPATCH_LEASE_MS,
+      'manual',
     ],
   );
-  const authorityFields = await issueCronDispatchAuthority(env, job, executionId, provenance.row, auth, bridge);
+  const authorityFields = await issueCronDispatchAuthority(env, job, executionId, effectiveAuthProv, auth, bridge);
   const claim = await claimExecutionForSend(env.DB, {
     executionId,
     job,
-    prov: provenance.row,
+    persistentProv: provenance.row,
+    ...(triggerActorUserId ? { triggerActorUserId } : {}),
+    ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
     leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
     requireActiveJob: false,
     now: Date.now(),
@@ -776,20 +925,19 @@ export async function dispatchJobNow(
     ...authorityFields,
     action,
   };
-  try {
-    bridge.sendToDaemon(JSON.stringify(msg));
-  } catch (err) {
+  const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
+  if (!sendResult.sent) {
     revokeCronDispatchAuthority(job.server_id, authorityFields);
     await env.DB.execute(
       'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
       ['pending_dispatch', executionId, 'sending'],
     ).catch(() => {});
-    throw err;
+    throw (sendResult.error instanceof Error ? sendResult.error : new Error('daemon_send_failed'));
   }
 
   await env.DB.execute(
-    'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
-    ['dispatched', null, executionId, 'sending'],
+    'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+    ['dispatched', outboxDetail, executionId, 'sending'],
   );
   logger.info({ jobId: job.id, jobName: job.name }, 'Cron job manually triggered');
 }
@@ -851,14 +999,22 @@ async function claimDueJobs(
         );
         if (result.changes !== 1) continue;
         const executionId = randomHex(12);
+        const outboxDetail = JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.last_run_at, nextRunAt: nextRun });
         // cron_executions doubles as a small durable outbox.  The schedule
         // claim and its dispatch intent commit together, so a restart can
         // recover the intent even if it dies before the WS send.
         await tx.execute(
-          'INSERT INTO cron_executions (id, job_id, status, detail, created_at) VALUES ($1, $2, $3, $4, $5)',
-          [executionId, job.id, 'pending_dispatch', JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.last_run_at, nextRunAt: nextRun }), now],
+          'INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind) VALUES ($1, $2, $3, $4, $5, NULL, $6)',
+          [executionId, job.id, 'pending_dispatch', outboxDetail, now, 'scheduled'],
         );
-        claimed.push({ ...job, last_run_at: now, next_run_at: nextRun, execution_id: executionId, snapshotProvenance });
+        claimed.push({
+          ...job,
+          last_run_at: now,
+          next_run_at: nextRun,
+          execution_id: executionId,
+          execution_outbox_detail: outboxDetail,
+          snapshotProvenance,
+        });
       }
       return claimed;
     }) as ClaimedCronJob[];
@@ -898,30 +1054,59 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     const rows = await tx.query<ClaimedCronJob & {
       execution_status?: string | null;
       execution_detail?: string | null;
+      execution_trigger_kind?: string | null;
       execution_claim_lease_expires_at?: number | string | null;
     }>(
       `SELECT j.*,
               e.id AS execution_id,
               e.status AS execution_status,
               e.detail AS execution_detail,
+              e.trigger_kind AS execution_trigger_kind,
               e.claim_lease_expires_at AS execution_claim_lease_expires_at
          FROM cron_executions e
          JOIN cron_jobs j ON j.id = e.job_id
         WHERE (
-          e.status = 'pending_dispatch'
-          OR (
-            e.status IN ('dispatching', 'sending')
+          (
+            (
+              e.trigger_kind = 'scheduled'
+              OR (
+                e.trigger_kind IS NULL
+                AND (e.detail IS NULL OR (e.detail NOT LIKE '%"triggerKind":"manual"%' AND e.detail NOT LIKE '%"manual":true%'))
+              )
+            )
+            AND j.status = $3
+            AND ${activeUserExistsSql('j.user_id')}
+            AND (
+              e.status = 'pending_dispatch'
+              OR (
+                e.status IN ('dispatching', 'sending')
+                AND (
+                  (e.claim_lease_expires_at IS NOT NULL AND e.claim_lease_expires_at <= $1)
+                  OR (e.claim_lease_expires_at IS NULL AND e.created_at <= $2)
+                )
+              )
+            )
+          )
+          OR
+          (
+            (
+              e.trigger_kind = 'manual'
+              OR (
+                e.trigger_kind IS NULL
+                AND (e.detail LIKE '%"triggerKind":"manual"%' OR e.detail LIKE '%"manual":true%')
+              )
+            )
+            AND e.status IN ('pending_dispatch', 'dispatching', 'sending')
             AND (
               (e.claim_lease_expires_at IS NOT NULL AND e.claim_lease_expires_at <= $1)
               OR (e.claim_lease_expires_at IS NULL AND e.created_at <= $2)
             )
           )
         )
-          AND ${activeUserExistsSql('j.user_id')}
         ORDER BY e.created_at ASC
         LIMIT 50
         FOR UPDATE OF e, j SKIP LOCKED`,
-      [now, now - CRON_DISPATCH_LEASE_MS],
+      [now, now - CRON_DISPATCH_LEASE_MS, CRON_STATUS.ACTIVE],
     );
     const claimed: ClaimedCronJob[] = [];
     for (const row of rows.filter((candidate) => typeof candidate.execution_id === 'string' && candidate.execution_id.length > 0)) {
@@ -930,14 +1115,9 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         detail = row.execution_detail ? JSON.parse(row.execution_detail) as typeof detail : {};
       } catch { /* malformed outbox detail is handled as the current job */ }
 
-      const isManual = detail.triggerKind === 'manual' || detail.manual === true;
-      const leaseExpiry = row.execution_claim_lease_expires_at != null
-        ? Number(row.execution_claim_lease_expires_at)
-        : null;
+      const isManual = row.execution_trigger_kind === 'manual'
+        || (row.execution_trigger_kind == null && (detail.triggerKind === 'manual' || detail.manual === true));
       if (isManual) {
-        if (row.execution_status === 'pending_dispatch' && leaseExpiry !== null && Number.isFinite(leaseExpiry) && leaseExpiry > now) {
-          continue;
-        }
         await tx.execute(
           'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5, $6)',
           ['error', 'manual_dispatch_expired', row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
@@ -960,12 +1140,14 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         continue;
       }
 
+      const recoveredDetail = JSON.stringify({ ...detail, claimedAt: now });
       await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = $3 WHERE id = $4 AND status IN ($5, $6, $7)',
-        ['dispatching', JSON.stringify({ ...detail, claimedAt: now }), now + CRON_DISPATCH_LEASE_MS, row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
+        ['dispatching', recoveredDetail, now + CRON_DISPATCH_LEASE_MS, row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
       );
       claimed.push({
         ...row,
+        execution_outbox_detail: recoveredDetail,
         ...(detail.previousRunAt !== undefined ? { previous_run_at: detail.previousRunAt } : {}),
         ...(detail.nextRunAt !== undefined ? { next_run_at: detail.nextRunAt } : {}),
         snapshotProvenance,
@@ -1076,6 +1258,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       if (!(env.DB as typeof env.DB & { transaction?: unknown }).transaction) {
         const fallbackNextRun = calculateNextRun(job.cron_expr, now, job.timezone);
         const fallbackExecutionId = randomHex(12);
+        const fallbackOutboxDetail = JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.previous_run_at ?? job.last_run_at, nextRunAt: fallbackNextRun });
         // Compatibility databases without Database.transaction still get one
         // PostgreSQL statement for schedule advancement + outbox insertion;
         // there is no update→insert crash gap. Production always takes the
@@ -1086,12 +1269,13 @@ export async function jobDispatchCron(env: Env): Promise<void> {
               WHERE id = $2 AND last_run_at = $3
               RETURNING id
            )
-           INSERT INTO cron_executions (id, job_id, status, detail, created_at)
-           SELECT $4, id, $5, $6, $7 FROM claimed`,
-          [fallbackNextRun, job.id, now, fallbackExecutionId, 'pending_dispatch', JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.previous_run_at ?? job.last_run_at, nextRunAt: fallbackNextRun }), now],
+           INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind)
+           SELECT $4, id, $5, $6, $7, NULL, $8 FROM claimed`,
+          [fallbackNextRun, job.id, now, fallbackExecutionId, 'pending_dispatch', fallbackOutboxDetail, now, 'scheduled'],
         );
         job.next_run_at = fallbackNextRun;
         job.execution_id = fallbackExecutionId;
+        job.execution_outbox_detail = fallbackOutboxDetail;
       }
       if (!job.target_role) {
         logger.warn({ jobId: job.id }, 'Cron: target_role is NULL, defaulting to brain');
@@ -1100,11 +1284,15 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       // the claim, so the payload always describes the durable occurrence.
       const nextRun = job.next_run_at ?? calculateNextRun(job.cron_expr, now, job.timezone);
       const executionId = job.execution_id ?? randomHex(12);
+      const expectedGen = typeof (bridge as { daemonConnectionGeneration?: unknown }).daemonConnectionGeneration === 'function'
+        ? (bridge as { daemonConnectionGeneration: () => number }).daemonConnectionGeneration()
+        : undefined;
       const authorityFields = await issueCronDispatchAuthority(env, job, executionId, provenance.row, auth, bridge);
       const claim = await claimExecutionForSend(env.DB, {
         executionId,
         job,
-        prov: provenance.row,
+        persistentProv: provenance.row,
+        ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
         leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
         requireActiveJob: true,
         now,
@@ -1134,33 +1322,30 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...authorityFields,
         action,
       };
-      try {
-        bridge.sendToDaemon(JSON.stringify(msg));
-      } catch (sendErr) {
+      const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
+      if (!sendResult.sent) {
         revokeCronDispatchAuthority(job.server_id, authorityFields);
         await env.DB.execute(
           'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
           ['pending_dispatch', executionId, 'sending'],
         ).catch(() => {});
-        throw sendErr;
+        logger.warn({ jobId: job.id, executionId, err: sendResult.error }, 'Cron dispatch WS send rejected; reverted to pending_dispatch');
+        continue;
       }
 
-      // Transactional claims advanced the schedule before this send.  The
-      // fallback advanced it immediately above; do not leave a post-send
-      // write window in which a restart can redispatch the same occurrence.
+      // Settle sending -> dispatched (preserving any faster receipt detail) BEFORE expiry & audit writes.
+      if (job.execution_id) {
+        await env.DB.execute(
+          'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+          ['dispatched', job.execution_outbox_detail ?? null, job.execution_id, 'sending'],
+        );
+      } else {
+        await logExecution(env, msg.executionId!, job.id, 'dispatched');
+      }
 
       // Auto-expire if next run is past expiration
       if (job.expires_at && nextRun > job.expires_at) {
         await env.DB.execute('UPDATE cron_jobs SET status = $1 WHERE id = $2', [CRON_STATUS.EXPIRED, job.id]);
-      }
-
-      if (job.execution_id) {
-        await env.DB.execute(
-          'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
-          ['dispatched', null, job.execution_id, 'sending'],
-        );
-      } else {
-        await logExecution(env, msg.executionId!, job.id, 'dispatched');
       }
 
       await logAudit(

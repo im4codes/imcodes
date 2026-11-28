@@ -14,6 +14,8 @@ export interface CronExecutionResultUpdate {
 }
 
 const OWN_JOB = 'job_id IN (SELECT id FROM cron_jobs WHERE server_id = $SERVER)';
+const TARGETABLE_WITH_ID_PREDICATE = "status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')";
+const LEGACY_SENT_STATUS_PREDICATE = "status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', 'error')";
 
 /** Update of the execution a daemon reports on, or null when nothing may be written. */
 export function buildCronExecutionResultUpdate(input: {
@@ -34,15 +36,15 @@ export function buildCronExecutionResultUpdate(input: {
     const execution = next(input.executionId);
     const job = next(input.jobId);
     return {
-      sql: `UPDATE cron_executions SET detail = $1${setStatus} WHERE id = ${execution} AND job_id = ${job} AND ${own}`,
+      sql: `UPDATE cron_executions SET detail = $1${setStatus} WHERE id = ${execution} AND job_id = ${job} AND ${own} AND ${TARGETABLE_WITH_ID_PREDICATE}`,
       params,
     };
   }
   const job = next(input.jobId);
   return {
     sql: `UPDATE cron_executions SET detail = $1${setStatus} WHERE id = (
-             SELECT id FROM cron_executions WHERE job_id = ${job} AND ${own} ORDER BY created_at DESC LIMIT 1
-           )`,
+             SELECT id FROM cron_executions WHERE job_id = ${job} AND ${own} AND ${LEGACY_SENT_STATUS_PREDICATE} ORDER BY created_at DESC LIMIT 1
+           ) AND ${LEGACY_SENT_STATUS_PREDICATE}`,
     params,
   };
 }

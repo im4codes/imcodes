@@ -8619,7 +8619,7 @@ describe('WsBridge', () => {
       await flushAsync();
 
       expect(execSpy).toHaveBeenCalledWith(
-        'UPDATE cron_executions SET detail = $1, status = $2 WHERE id = $4 AND job_id = $5 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $3)',
+        "UPDATE cron_executions SET detail = $1, status = $2 WHERE id = $4 AND job_id = $5 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $3) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')",
         ['busy', 'skipped_busy', serverId, 'exec-1', 'job-1'],
       );
     });
@@ -8649,9 +8649,49 @@ describe('WsBridge', () => {
       await flushAsync();
 
       expect(execSpy).toHaveBeenCalledWith(
-        'UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2)',
+        "UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')",
         ['主人开始今日任务执行并检查结果完成。', serverId, 'exec-stream', 'job-stream'],
       );
+    });
+
+    it('sendCronDispatchNow refuses throwing socket, closed socket, and generation mismatch without queuing into WsBridge reconnect queue', async () => {
+      const db = {
+        queryOne: async () => ({ token_hash: 'valid-hash', owner_status: 'active' }),
+        query: async () => [],
+        execute: async () => ({ changes: 1 }),
+        exec: async () => {},
+        close: () => {},
+      } as unknown as import('../src/db/client.js').Database;
+
+      const bridge = WsBridge.get(serverId);
+      const daemonWs = new MockWs();
+      bridge.handleDaemonConnection(daemonWs as never, db, {} as never);
+      daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+      await flushAsync();
+      daemonWs.sent.length = 0;
+
+      const gen = bridge.daemonConnectionGeneration();
+
+      // 1. Wrong generation rejected without sending or queuing
+      expect(bridge.sendCronDispatchNow(JSON.stringify({ type: 'cron.dispatch', jobId: 'j1', executionId: 'e1' }), gen + 99)).toBe(false);
+      expect(daemonWs.sent).toHaveLength(0);
+
+      // 2. Throwing socket.send rejected without queuing
+      const origSend = daemonWs.send.bind(daemonWs);
+      daemonWs.send = () => { throw new Error('EPIPE'); };
+      expect(bridge.sendCronDispatchNow(JSON.stringify({ type: 'cron.dispatch', jobId: 'j1', executionId: 'e1' }), gen)).toBe(false);
+      daemonWs.send = origSend;
+
+      // 3. Disconnected socket rejected without queuing
+      daemonWs.readyState = 3; // CLOSED
+      expect(bridge.sendCronDispatchNow(JSON.stringify({ type: 'cron.dispatch', jobId: 'j1', executionId: 'e2' }))).toBe(false);
+
+      // Reconnect fresh healthy socket -> verify ZERO stale queued cron.dispatch frames replayed!
+      const freshWs = new MockWs();
+      bridge.handleDaemonConnection(freshWs as never, db, {} as never);
+      freshWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+      await flushAsync();
+      expect(freshWs.sentStrings.filter((s) => s.includes('cron.dispatch'))).toHaveLength(0);
     });
   });
 

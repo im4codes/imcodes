@@ -69,6 +69,7 @@ interface SimExec {
   detail: string | null;
   created_at: number;
   claim_lease_expires_at: number | null;
+  trigger_kind?: string | null;
 }
 
 interface SimProv {
@@ -177,32 +178,36 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
       if (s.includes('from cron_executions e join cron_jobs j')) {
         const nowParam = Number(params[0]);
         const fallbackCutoff = Number(params[1]);
+        const activeJobStatus = String(params[2] ?? 'active');
         const matched: Array<Record<string, unknown>> = [];
         for (const e of executions.values()) {
           const j = jobs.get(e.job_id);
           if (!j) continue;
-          const owner = users.get(j.user_id);
-          if (!owner || owner.status !== 'active') continue;
-          const eligible =
-            e.status === 'pending_dispatch'
-            || (
-              (e.status === 'dispatching' || e.status === 'sending')
-              && (
-                (e.claim_lease_expires_at !== null && e.claim_lease_expires_at <= nowParam)
-                || (e.claim_lease_expires_at === null && e.created_at <= fallbackCutoff)
-              )
-            );
-          if (!eligible) continue;
+          const isManual = e.trigger_kind === 'manual'
+            || (e.trigger_kind == null && (e.detail?.includes('"triggerKind":"manual"') || e.detail?.includes('"manual":true')));
+          const leaseExpired =
+            (e.claim_lease_expires_at !== null && e.claim_lease_expires_at <= nowParam)
+            || (e.claim_lease_expires_at === null && e.created_at <= fallbackCutoff);
+          if (isManual) {
+            if (!(['pending_dispatch', 'dispatching', 'sending'].includes(e.status) && leaseExpired)) continue;
+          } else {
+            const owner = users.get(j.user_id);
+            if (!owner || owner.status !== 'active' || j.status !== activeJobStatus) continue;
+            if (!(e.status === 'pending_dispatch' || ((e.status === 'dispatching' || e.status === 'sending') && leaseExpired))) {
+              continue;
+            }
+          }
           matched.push({
             ...j,
             execution_id: e.id,
             execution_status: e.status,
             execution_detail: e.detail,
+            execution_trigger_kind: e.trigger_kind ?? null,
             execution_claim_lease_expires_at: e.claim_lease_expires_at,
           });
         }
         matched.sort((a, b) => Number(a.created_at) - Number(b.created_at));
-        return matched as T[];
+        return matched.slice(0, 50) as T[];
       }
 
       if (s.includes('from server_shares')) {
@@ -292,6 +297,7 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
           detail: (params[3] as string | null) ?? null,
           created_at: Number(params[4]),
           claim_lease_expires_at: params[5] != null ? Number(params[5]) : null,
+          trigger_kind: params[6] != null ? String(params[6]) : null,
         });
         return { changes: 1 };
       }
@@ -381,7 +387,17 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
         return { changes: 1 };
       }
 
-      // post-send sending -> dispatched
+      // post-send sending -> dispatched (preserving receipt detail if changed during sending)
+      if (s.startsWith('update cron_executions set status = $1, detail = case when detail is not distinct from $2')) {
+        const e = executions.get(String(params[2]));
+        if (!e || e.status !== String(params[3])) return { changes: 0 };
+        e.status = String(params[0]);
+        if ((e.detail ?? null) === (params[1] ?? null)) {
+          e.detail = null;
+        }
+        e.claim_lease_expires_at = null;
+        return { changes: 1 };
+      }
       if (s.startsWith('update cron_executions set status = $1, detail = $2, claim_lease_expires_at = null where id = $3 and status = $4')) {
         const e = executions.get(String(params[2]));
         if (!e || e.status !== String(params[3])) return { changes: 0 };
@@ -504,6 +520,32 @@ describe('cron PG outbox hardening & v1 enterprise fail-closed gate', () => {
     const [exec] = [...sim.executions.values()];
     expect(exec?.status).toBe('dispatched');
     expect(exec?.claim_lease_expires_at).toBeNull();
+  });
+
+  it('dispatchJobNow preserves fast receipt detail written during sending on settle', async () => {
+    const { dispatchJobNow } = await import('../src/cron/job-dispatch.js');
+    const sim = makeOutboxSimDb({ hasEnterpriseColumn: false });
+    const now = Date.now();
+    sim.users.set('u-personal', { id: 'u-personal', status: 'active', managed_enterprise_id: null });
+    sim.servers.set('srv-1', { id: 'srv-1', user_id: 'u-personal' });
+    sim.jobs.set('job-fast', {
+      id: 'job-fast', server_id: 'srv-1', user_id: 'u-personal', name: 'FastReceipt',
+      cron_expr: '0 9 * * *', project_name: 'proj', target_role: 'brain', target_session_name: null,
+      action: JSON.stringify({ type: 'command', command: '/fast' }),
+      timezone: null, status: 'active', last_run_at: null, next_run_at: now + 60_000, expires_at: null,
+      completion_policy: 'recurring', created_at: now, updated_at: now,
+    });
+
+    mockSendToDaemon.mockImplementationOnce(() => {
+      const [exec] = [...sim.executions.values()];
+      // Fast receipt without status arrives right after send, updating detail while status is still 'sending'
+      exec!.detail = 'p2p:fast-discussion-id';
+    });
+
+    await dispatchJobNow({ DB: sim.db, JWT_SIGNING_KEY: JWT_KEY } as Env, sim.jobs.get('job-fast')! as never);
+    const [exec] = [...sim.executions.values()];
+    expect(exec?.status).toBe('dispatched');
+    expect(exec?.detail).toBe('p2p:fast-discussion-id');
   });
 
   it('dispatchJobNow aborts at 0 CAS rows without calling sendToDaemon if user disabled before CAS', async () => {
@@ -661,6 +703,45 @@ describe('cron PG outbox hardening & v1 enterprise fail-closed gate', () => {
     expect(mockSendToDaemon).not.toHaveBeenCalled();
   });
 
+  it('recoverPendingDispatches does not starve behind 55 earlier paused rows', async () => {
+    const { jobDispatchCron } = await import('../src/cron/job-dispatch.js');
+    const sim = makeOutboxSimDb({ hasEnterpriseColumn: false });
+    const now = Date.now();
+    sim.users.set('u-1', { id: 'u-1', status: 'active', managed_enterprise_id: null });
+    sim.servers.set('srv-1', { id: 'srv-1', user_id: 'u-1' });
+    for (let i = 0; i < 55; i++) {
+      const jid = `j-paused-${i}`;
+      sim.jobs.set(jid, {
+        id: jid, server_id: 'srv-1', user_id: 'u-1', name: jid,
+        cron_expr: '0 9 * * *', project_name: 'proj', target_role: 'brain', target_session_name: null,
+        action: JSON.stringify({ type: 'command', command: '/paused' }),
+        timezone: null, status: 'paused', last_run_at: null, next_run_at: now + 3_600_000, expires_at: null,
+        completion_policy: 'recurring', created_at: now - 500_000 + i, updated_at: now - 500_000 + i,
+      });
+      sim.executions.set(`e-paused-${i}`, {
+        id: `e-paused-${i}`, job_id: jid, status: 'sending',
+        detail: JSON.stringify({ triggerKind: 'scheduled' }), created_at: now - 500_000 + i,
+        claim_lease_expires_at: now - 10_000, trigger_kind: 'scheduled',
+      });
+    }
+    sim.jobs.set('j-active-56', {
+      id: 'j-active-56', server_id: 'srv-1', user_id: 'u-1', name: 'active-56',
+      cron_expr: '0 9 * * *', project_name: 'proj', target_role: 'brain', target_session_name: null,
+      action: JSON.stringify({ type: 'command', command: '/ok56' }),
+      timezone: null, status: 'active', last_run_at: null, next_run_at: now + 3_600_000, expires_at: null,
+      completion_policy: 'recurring', created_at: now, updated_at: now,
+    });
+    sim.executions.set('e-active-56', {
+      id: 'e-active-56', job_id: 'j-active-56', status: 'sending',
+      detail: JSON.stringify({ triggerKind: 'scheduled' }), created_at: now - 10_000,
+      claim_lease_expires_at: now - 1, trigger_kind: 'scheduled',
+    });
+
+    await jobDispatchCron({ DB: sim.db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(mockSendToDaemon.mock.calls[0]![0] as string).executionId).toBe('e-active-56');
+  });
+
   it('enterprise gate refuses create/edit/enable/trigger across all 3 actions and auto-pauses historical jobs while standalone public DB executes zero enterprise queries', async () => {
     const { cronApiRoutes } = await import('../src/routes/cron-api.js');
     const { dispatchJobNow, jobDispatchCron } = await import('../src/cron/job-dispatch.js');
@@ -798,6 +879,29 @@ describe('cron PG outbox hardening & v1 enterprise fail-closed gate', () => {
     expect(eeSim.jobs.get('hist-ee-job')?.status).toBe('paused');
     expect(eeSim.executions.get('hist-ee-exec-2')?.status).toBe('cancelled');
     expect(mockSendToDaemon).not.toHaveBeenCalled();
+
+    // Non-enterprise shared member triggering historical job whose persistent creator is managed enterprise -> 403!
+    eeSim.jobs.set('hist-ee-creator-job', {
+      id: 'hist-ee-creator-job', server_id: 'srv-ee', user_id: 'u-personal-member', name: 'HistEECreator',
+      cron_expr: '0 * * * *', project_name: 'proj', target_role: 'brain', target_session_name: null,
+      action: JSON.stringify({ type: 'command', command: '/legacy' }),
+      timezone: null, status: 'paused', last_run_at: null, next_run_at: now + 60_000, expires_at: null,
+      completion_policy: 'recurring', created_at: now - 10_000, updated_at: now - 10_000,
+    });
+    eeSim.provenance.set('hist-ee-creator-job', {
+      job_id: 'hist-ee-creator-job', creator_user_id: 'u-ee-emp', server_id: 'srv-ee', project_name: 'proj', shared: true,
+    });
+    // Temporarily own srv-ee by personal member so shared participant triggers owner's job cleanly -> persistent creator MUST still block!
+    eeSim.servers.get('srv-ee')!.user_id = 'u-personal-member';
+    const trigPersistentEe = await eeApp.request('/api/cron/hist-ee-creator-job/trigger', {
+      method: 'POST',
+      headers: persHeaders,
+    });
+    expect(trigPersistentEe.status).toBe(403);
+    expect(await trigPersistentEe.json()).toEqual({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR });
+    eeSim.servers.get('srv-ee')!.user_id = 'u-ee-owner';
+    eeSim.jobs.delete('hist-ee-creator-job');
+    eeSim.provenance.delete('hist-ee-creator-job');
 
     // Historical enterprise cron deletion remains allowed for cleanup
     const delRes = await eeApp.request('/api/cron/hist-ee-job', {

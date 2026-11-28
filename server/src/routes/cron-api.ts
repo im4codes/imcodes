@@ -860,6 +860,14 @@ router.post('/', requireCronAuth(), async (c) => {
     pinnedSessionName,
   });
   if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
+  const targetEnterpriseBlock = await checkEnterpriseCronBlocked(c.env.DB, {
+    actorUserId: authority.actorUserId,
+    jobOwnerUserId: access.scope.ownerUserId,
+    serverId,
+  });
+  if (targetEnterpriseBlock.blocked) {
+    return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
+  }
   if (!await cronScopeCoversPayload(c, serverId, access.scope, { targetRole, targetSessionName, action }, pinnedSessionName)) {
     return c.json({ error: 'forbidden', reason: 'share-direct-surface-denied' }, 403);
   }
@@ -1403,7 +1411,7 @@ router.post('/:id/trigger', requireCronAuth(), async (c) => {
   const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
 
   type TriggerTxResult =
-    | { kind: 'ok'; job: DbCronJob; provenance: CronProvenanceLookup }
+    | { kind: 'ok'; job: DbCronJob; provenance: CronProvenanceLookup; triggerActorUserId?: string }
     | { kind: 'not_found' }
     | { kind: 'conflict' }
     | { kind: 'forbidden'; reason: string }
@@ -1440,17 +1448,19 @@ router.post('/:id/trigger', requireCronAuth(), async (c) => {
       || authority.kind === 'participant_daemon'
       || authority.actorUserId !== locked.job.user_id
     );
-    const effectiveProvenance: CronProvenanceLookup = isSharedTrigger
-      ? { ok: true, row: { creator_user_id: authority.actorUserId, shared: true } }
-      : locked.provenance;
     const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
       actorUserId: userId,
       jobOwnerUserId: locked.job.user_id,
-      creatorUserId: effectiveProvenance.row?.creator_user_id ?? locked.provenance.row?.creator_user_id,
+      creatorUserId: locked.provenance.row?.creator_user_id,
       serverId: locked.job.server_id,
     });
     if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
-    return { kind: 'ok', job: locked.job, provenance: effectiveProvenance };
+    return {
+      kind: 'ok',
+      job: locked.job,
+      provenance: locked.provenance,
+      ...(isSharedTrigger ? { triggerActorUserId: authority.actorUserId } : {}),
+    };
   });
 
   if (txResult.kind === 'not_found') return c.json({ error: 'not_found' }, 404);
@@ -1462,6 +1472,7 @@ router.post('/:id/trigger', requireCronAuth(), async (c) => {
     await dispatchJobNow(c.env, txResult.job, {
       skipReload: true,
       verifiedProvenance: txResult.provenance,
+      ...(txResult.triggerActorUserId ? { triggerActorUserId: txResult.triggerActorUserId } : {}),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
