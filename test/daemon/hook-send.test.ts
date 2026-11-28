@@ -581,7 +581,7 @@ describe('Hook server /send endpoint', () => {
 
       expect(res.status).toBe(200);
       expect(refreshSessionWatcherMock).toHaveBeenCalledWith('deck_proj_brain');
-      expect(timelineEmitMock).toHaveBeenCalledWith('deck_proj_brain', 'session.state', { state: 'idle' }, { source: 'hook' });
+      expect(timelineEmitMock).toHaveBeenCalledWith('deck_proj_brain', 'session.state', { state: 'idle' }, { source: 'hook', activityEpoch: null });
     });
   });
 
