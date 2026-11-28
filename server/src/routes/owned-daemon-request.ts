@@ -5,7 +5,8 @@
  */
 import type { Context } from 'hono';
 import type { Env } from '../env.js';
-import { resolveServerRole } from '../security/authorization.js';
+import { resolveServerMembershipRole } from '../security/authorization.js';
+import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
 import { WsBridge } from '../ws/bridge.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { MACHINE_CONFIG_REQUEST_ERROR } from '../../../shared/machine-config-request.js';
@@ -21,8 +22,19 @@ export async function ownedDaemonServerId(c: AppContext): Promise<{ serverId: st
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.query('serverId')?.trim();
   if (!serverId) return { response: c.json({ error: 'server_id_required' }, 400) };
-  if (await resolveServerRole(c.env.DB, serverId, userId) !== 'owner') {
-    return { response: c.json({ error: 'forbidden' }, 403) };
+  const membership = await resolveServerMembershipRole(c.env.DB, serverId, userId);
+  if (membership !== 'owner') {
+    // Only whole-server participants get parity for host MCP/Skills management; keep
+    // resolveServerRole strict so team `'member'` + whole-server participant cannot widen
+    // unrelated WS operations such as session_group_clone.
+    const coverage = await resolveEffectiveShareCoverage(c.env.DB, {
+      userId,
+      target: { kind: 'server', serverId },
+      now: Date.now(),
+    });
+    if (coverage?.effectiveRole !== 'participant') {
+      return { response: c.json({ error: 'forbidden' }, 403) };
+    }
   }
   const row = await c.env.DB.queryOne<{ node_role: string | null }>(
     'SELECT node_role FROM servers WHERE id = $1 AND revoked_at IS NULL',
