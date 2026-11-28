@@ -21,6 +21,7 @@ import {
   isEnterpriseDrainRequested,
   loadEnterpriseServerPlugin,
   markEnterpriseDrainRequested,
+  readAppliedEeMigrationState,
   readMaxAppliedEeMigration,
   resetEnterpriseDrainForTests,
 } from '../src/enterprise-host.js';
@@ -92,6 +93,8 @@ describe('enterprise migration helpers & host loader', () => {
 
     expect(parseEnterpriseMigrationNumber('ee_001_enterprise_core.sql')).toBe(1);
     expect(parseEnterpriseMigrationNumber('ee_012_audit.sql')).toBe(12);
+    expect(parseEnterpriseMigrationNumber('ee_000_test.sql')).toBeNull();
+    expect(isEnterpriseMigrationFile('ee_000_test.sql')).toBe(true);
     expect(parseEnterpriseMigrationNumber('001_init.sql')).toBeNull();
   });
 
@@ -126,6 +129,23 @@ describe('enterprise migration helpers & host loader', () => {
     await expect(
       runMigrations(db, { extraDirs: [emptyDir], requireEnterpriseMigrations: true }),
     ).rejects.toThrow(/No ee_NNN_\*\.sql migrations/);
+
+    // Counterexample: a non-empty enterprise dir must NOT mask another empty enterprise dir
+    const nonEmptyDir = createTempDir('imcodes-ee-nonempty-');
+    cleanupDirs.push(nonEmptyDir);
+    writeFileSync(join(nonEmptyDir, 'ee_001_ok.sql'), '-- EE_001');
+    await expect(
+      runMigrations(db, { extraDirs: [emptyDir, nonEmptyDir], requireEnterpriseMigrations: true }),
+    ).rejects.toThrow(emptyDir);
+    await expect(
+      runMigrations(db, { extraDirs: [], requireEnterpriseMigrations: true }),
+    ).rejects.toThrow(/No ee_NNN_\*\.sql/);
+
+    // Counterexample: ee_000_* must never execute as a valid enterprise migration
+    const zeroDir = createTempDir('imcodes-ee-zero-');
+    cleanupDirs.push(zeroDir);
+    writeFileSync(join(zeroDir, 'ee_000_reserved.sql'), '-- ZERO');
+    await expect(runMigrations(db, { extraDirs: [zeroDir] })).rejects.toThrow(/ee_000_\*/);
 
     const dirA = createTempDir('imcodes-ee-dup-a-');
     const dirB = createTempDir('imcodes-ee-dup-b-');
@@ -221,7 +241,8 @@ describe('enterprise migration helpers & host loader', () => {
     __setLoadedEnterpriseServerPluginForTests(plugin);
     expect(await assertEnterpriseSchemaGuardInTx(tx)).toBe(2);
     expect(callOrder[0]).toBe(MIGRATIONS_ADVISORY_SHARED_LOCK_SQL);
-    expect(callOrder[1]).toContain('FROM _migrations');
+    expect(callOrder[1]).toContain("to_regclass('_migrations')");
+    expect(callOrder[2]).toContain('FROM _migrations');
 
     const startupDb = {
       async transaction<T>(fn: (dbTx: Database) => Promise<T>): Promise<T> {
@@ -229,6 +250,85 @@ describe('enterprise migration helpers & host loader', () => {
       },
     } as unknown as Database;
     expect(await checkEnterpriseSchemaAtStartup(startupDb, plugin)).toBe(2);
+
+    // Counterexample: missing `_migrations` inside PostgreSQL transaction must NOT abort the txn (no 25P02)
+    let pgTxAborted = false;
+    const pgSqlLog: string[] = [];
+    const pgMissingTableTx = {
+      async queryOne<T = Record<string, unknown>>(sql: string): Promise<T | null> {
+        pgSqlLog.push(sql);
+        if (pgTxAborted) {
+          const err = new Error('current transaction is aborted, commands ignored until end of transaction block') as Error & { code?: string };
+          err.code = '25P02';
+          throw err;
+        }
+        if (sql.includes("to_regclass('_migrations')")) {
+          return { rel: null } as unknown as T;
+        }
+        if (sql.includes('FROM _migrations')) {
+          pgTxAborted = true;
+          const err = new Error('relation "_migrations" does not exist') as Error & { code?: string };
+          err.code = '42P01';
+          throw err;
+        }
+        if (sql === 'SELECT 1 AS ok') {
+          return { ok: 1 } as unknown as T;
+        }
+        return null;
+      },
+    } as unknown as Database;
+
+    __setLoadedEnterpriseServerPluginForTests(null);
+    expect(await assertEnterpriseSchemaGuardInTx(pgMissingTableTx, null)).toBe(0);
+    expect(pgTxAborted).toBe(false);
+    expect(pgSqlLog[0]).toBe(MIGRATIONS_ADVISORY_SHARED_LOCK_SQL);
+    expect(pgSqlLog[1]).toContain("to_regclass('_migrations')");
+    expect(await pgMissingTableTx.queryOne<{ ok: number }>('SELECT 1 AS ok')).toEqual({ ok: 1 });
+
+    // Counterexample: ee_000_* or invalid ee_* rows in _migrations fail closed (cannot masquerade as 0)
+    const zeroEeTx = {
+      async queryOne<T = Record<string, unknown>>(sql: string): Promise<T | null> {
+        if (sql.includes("to_regclass('_migrations')")) {
+          return { rel: '_migrations' } as unknown as T;
+        }
+        if (sql.includes('FROM _migrations')) {
+          return { ee_count: 1, min_ee: 0, max_ee: 0 } as unknown as T;
+        }
+        return null;
+      },
+    } as unknown as Database;
+    expect(await readAppliedEeMigrationState(zeroEeTx)).toEqual({
+      hasAnyEeRows: true,
+      hasInvalidOrZeroEeRow: true,
+      maxEe: 0,
+    });
+    await expect(assertEnterpriseSchemaGuardInTx(zeroEeTx, null)).rejects.toMatchObject({
+      status: 503,
+      code: ENTERPRISE_SCHEMA_GUARD_ERRORS.PLUGIN_REQUIRED,
+    });
+    const minZeroPlugin: EnterpriseServerPlugin = {
+      name: 'ee-zero-compat',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+      registerRoutes: vi.fn(),
+    };
+    await expect(assertEnterpriseSchemaGuardInTx(zeroEeTx, minZeroPlugin)).rejects.toMatchObject({
+      status: 503,
+      code: ENTERPRISE_SCHEMA_GUARD_ERRORS.SCHEMA_MISMATCH,
+    });
+
+    // Empty `_migrations` (truly no ee_* rows) with no plugin still passes cleanly
+    const emptyEeTx = {
+      async queryOne<T = Record<string, unknown>>(sql: string): Promise<T | null> {
+        if (sql.includes("to_regclass('_migrations')")) {
+          return { rel: '_migrations' } as unknown as T;
+        }
+        if (sql.includes('FROM _migrations')) {
+          return { ee_count: 0, min_ee: null, max_ee: 0 } as unknown as T;
+        }
+        return null;
+      },
+    } as unknown as Database;
+    expect(await assertEnterpriseSchemaGuardInTx(emptyEeTx, null)).toBe(0);
   });
 
   it('tracks readiness drain state explicitly', () => {

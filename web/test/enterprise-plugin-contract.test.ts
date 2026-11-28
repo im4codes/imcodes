@@ -27,6 +27,8 @@ const notifyAppReadyMock = vi.fn();
 const downloadMock = vi.fn();
 const setBundleMock = vi.fn();
 const currentBundleMock = vi.fn();
+const resetBundleMock = vi.fn();
+const deleteBundleMock = vi.fn();
 const preferencesGetMock = vi.fn();
 const preferencesSetMock = vi.fn();
 const addListenerMock = vi.fn();
@@ -58,6 +60,8 @@ vi.mock('@capgo/capacitor-updater', () => ({
     download: (...args: unknown[]) => downloadMock(...args),
     set: (...args: unknown[]) => setBundleMock(...args),
     current: (...args: unknown[]) => currentBundleMock(...args),
+    reset: (...args: unknown[]) => resetBundleMock(...args),
+    delete: (...args: unknown[]) => deleteBundleMock(...args),
   },
 }), { virtual: true });
 
@@ -83,16 +87,20 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     downloadMock.mockResolvedValue({ id: 'bundle-next' });
     setBundleMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    resetBundleMock.mockResolvedValue(undefined);
+    deleteBundleMock.mockResolvedValue(undefined);
     preferencesGetMock.mockResolvedValue({ value: null });
     preferencesSetMock.mockResolvedValue(undefined);
     globalThis.localStorage?.clear?.();
     globalThis.sessionStorage?.clear?.();
+    delete (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__;
   });
 
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
     delete (globalThis as Record<string, unknown>).__IMCODES_EDITION__;
+    delete (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__;
     while (cleanupDirs.length > 0) {
       rmSync(cleanupDirs.pop()!, { recursive: true, force: true });
     }
@@ -248,6 +256,202 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     await initEnterpriseOta();
     await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('local=enterprise')));
     expect(downloadMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('isolates active OTA /app-build.json provenance, rejected versions, and mid-download server switches across alpha -> beta', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    // 1. Native builtin is May 1; alpha installs May 3 OTA bundle
+    (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'native-may1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-may3' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 10,
+          sha256: 'alpha-10',
+          url: '/api/updates/alpha.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
+    expect(storedByKey.get('deck_ota_bundle_meta:bundle-alpha-may3')).toContain('https://alpha.example.com');
+
+    // 2. Simulate running inside active alpha May 3 bundle (/app-build.json reflects May 3)
+    const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
+    currentBundleMock.mockResolvedValue({
+      bundle: { id: 'bundle-alpha-may3', version: '10' },
+      native: '1.2',
+    });
+
+    // Same-origin anti-downgrade: staying on alpha must STILL reject an older May 2 manifest from alpha
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'alpha-may3',
+            buildTime: '2026-05-03T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 11,
+          sha256: 'alpha-downgrade',
+          url: '/api/updates/alpha-old.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+
+    // 3. Switch to beta (May 2, public, empty version cache): alpha's May 3 /app-build.json must NOT block beta!
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-beta-may2' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'alpha-may3',
+            buildTime: '2026-05-03T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 4,
+          sha256: 'beta-4',
+          url: '/api/updates/beta.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(2));
+    expect(downloadMock).toHaveBeenLastCalledWith({
+      url: 'https://beta.example.com/api/updates/beta.zip',
+      version: '4',
+    });
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('4');
+
+    // 4. Cold start with stale incompatible alpha bundle while beta is selected must poison ONLY alpha, never beta
+    vi.resetModules();
+    storedByKey.delete('deck_ota_version:public:https://beta.example.com');
+    storedByKey.set(
+      'deck_ota_bundle_meta:stale-alpha',
+      JSON.stringify({ origin: 'https://alpha.example.com', edition: 'public', version: 6175 }),
+    );
+    (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'native-may10',
+      buildTime: '2026-05-10T00:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({
+      bundle: { id: 'stale-alpha', version: '6175' },
+      native: '1.2',
+    });
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        buildId: 'stale-alpha',
+        buildTime: '2026-05-03T00:00:00.000Z',
+        edition: 'public',
+      }),
+    })));
+    const { initUpdateManager: initStaleAlphaOnBeta } = await import('../src/update-manager.js');
+    await initStaleAlphaOnBeta();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('6175');
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
+
+    // 5. Legacy unknown-origin incompatible bundle safely resets without polluting beta's version cache
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    currentBundleMock.mockResolvedValue({
+      bundle: { id: 'legacy-unknown-bundle', version: '900' },
+      native: '1.2',
+    });
+    const { initUpdateManager: initLegacyUnknown } = await import('../src/update-manager.js');
+    await initLegacyUnknown();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
+
+    // 6. Server switches mid-download (alpha -> beta before download resolves): abort install and clean up bundle
+    vi.resetModules();
+    storedByKey.clear();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockImplementationOnce(async () => {
+      getServerUrlMock.mockResolvedValue('https://beta.example.com');
+      return { id: 'orphaned-alpha-bundle' };
+    });
+    setBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may10',
+            buildTime: '2026-05-10T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 20,
+          sha256: 'alpha-20',
+          url: '/api/updates/alpha20.zip',
+          buildTime: '2026-05-11T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initMidSwitch } = await import('../src/update-manager.js');
+    await initMidSwitch();
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'orphaned-alpha-bundle' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
   });
 
   it('shows AdminPage Enable/Approve button for disabled users as well as pending users', async () => {

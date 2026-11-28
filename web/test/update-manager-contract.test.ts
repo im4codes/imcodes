@@ -266,6 +266,14 @@ describe('update manager', () => {
       bundle: { id: 'c84Qsje59L', version: '6175', status: 'success' },
       native: '1.2',
     });
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => {
+      if (key === 'deck_ota_bundle_meta:c84Qsje59L') {
+        return {
+          value: JSON.stringify({ origin: 'https://deck.test', edition: 'public', version: 6175 }),
+        };
+      }
+      return { value: '1' };
+    });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === '/app-build.json') {
@@ -301,6 +309,14 @@ describe('update manager', () => {
     currentBundleMock.mockResolvedValueOnce({
       bundle: { id: 'c84Qsje59L', version: '6175', status: 'success' },
       native: '1.2',
+    });
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => {
+      if (key === 'deck_ota_bundle_meta:c84Qsje59L') {
+        return {
+          value: JSON.stringify({ origin: 'https://deck.test', edition: 'public', version: 6175 }),
+        };
+      }
+      return { value: '1' };
     });
     const { initUpdateManager: initAgainSameSession } = await import('../src/update-manager.js');
     await initAgainSameSession();

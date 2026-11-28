@@ -50,7 +50,7 @@ export function parseEnterpriseMigrationNumber(file: string): number | null {
   const match = /^ee_(\d{3})_[A-Za-z0-9][A-Za-z0-9_.-]*\.sql$/.exec(file);
   if (!match) return null;
   const num = Number.parseInt(match[1], 10);
-  return Number.isFinite(num) ? num : null;
+  return Number.isFinite(num) && num >= 1 ? num : null;
 }
 
 function sortEnterpriseMigrations(entries: Array<{ file: string; dir: string }>): Array<{ file: string; dir: string }> {
@@ -86,21 +86,33 @@ export async function runMigrations(db: Database, options?: RunMigrationsOptions
     }
 
     const entries = await readdir(dir);
+    const dirEntries: Array<{ file: string; dir: string }> = [];
     for (const file of entries) {
       if (!isEnterpriseMigrationFile(file)) continue;
+      if (parseEnterpriseMigrationNumber(file) === null) {
+        throw new Error(
+          `[migrate] Invalid enterprise migration number "${file}" in "${dir}": ee_000_* is reserved; enterprise migrations must start at ee_001`,
+        );
+      }
       if (seenFiles.has(file)) {
         throw new Error(
           `[migrate] Duplicate migration filename "${file}" found in "${dir}" and "${seenFiles.get(file)}"`,
         );
       }
       seenFiles.set(file, dir);
-      enterpriseEntries.push({ file, dir });
+      dirEntries.push({ file, dir });
     }
+    if (options?.requireEnterpriseMigrations && dirEntries.length === 0) {
+      throw new Error(
+        `[migrate] No ee_NNN_*.sql migrations found in configured enterprise migrations dir: "${dir}"`,
+      );
+    }
+    enterpriseEntries.push(...dirEntries);
   }
 
-  if (options?.requireEnterpriseMigrations && enterpriseEntries.length === 0) {
+  if (options?.requireEnterpriseMigrations && extraDirs.length === 0) {
     throw new Error(
-      `[migrate] No ee_NNN_*.sql migrations found in configured enterprise migrations dirs: ${extraDirs.join(', ') || '(none)'}`,
+      '[migrate] No ee_NNN_*.sql migrations directories configured when requireEnterpriseMigrations=true',
     );
   }
 

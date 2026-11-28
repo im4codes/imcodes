@@ -103,6 +103,12 @@ export async function loadEnterpriseServerPlugin(entryPath?: string): Promise<En
   return plugin;
 }
 
+export interface AppliedEeMigrationState {
+  hasAnyEeRows: boolean;
+  hasInvalidOrZeroEeRow: boolean;
+  maxEe: number;
+}
+
 function isMissingMigrationsTableError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = (err as { code?: unknown }).code;
@@ -111,35 +117,90 @@ function isMissingMigrationsTableError(err: unknown): boolean {
   return typeof message === 'string' && /_migrations.*does not exist|no such table.*_migrations/i.test(message);
 }
 
-export async function readMaxAppliedEeMigration(dbOrTx: Database): Promise<number> {
+export async function readAppliedEeMigrationState(dbOrTx: Database): Promise<AppliedEeMigrationState> {
   try {
-    const row = await dbOrTx.queryOne<{ max_ee: string | number | null }>(
-      "SELECT COALESCE(MAX(CAST(substring(name FROM 4 FOR 3) AS INT)), 0) AS max_ee FROM _migrations WHERE name LIKE 'ee\\_%' ESCAPE '\\'",
+    const reg = await dbOrTx.queryOne<{ rel?: string | null }>(
+      "SELECT to_regclass('_migrations') AS rel",
     );
-    const parsed = Number(row?.max_ee ?? 0);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    if (reg && 'rel' in reg && reg.rel === null) {
+      return { hasAnyEeRows: false, hasInvalidOrZeroEeRow: false, maxEe: 0 };
+    }
+
+    const row = await dbOrTx.queryOne<{
+      ee_count?: string | number | null;
+      min_ee?: string | number | null;
+      max_ee?: string | number | null;
+    }>(
+      "SELECT COUNT(*)::int AS ee_count, MIN(CASE WHEN name ~ '^ee_[0-9]{3}_' THEN CAST(substring(name FROM 4 FOR 3) AS INT) ELSE 0 END) AS min_ee, COALESCE(MAX(CASE WHEN name ~ '^ee_[0-9]{3}_' THEN CAST(substring(name FROM 4 FOR 3) AS INT) ELSE 0 END), 0) AS max_ee FROM _migrations WHERE name LIKE 'ee\\_%' ESCAPE '\\'",
+    );
+    if (!row) {
+      return { hasAnyEeRows: false, hasInvalidOrZeroEeRow: false, maxEe: 0 };
+    }
+
+    const maxRaw = Number(row.max_ee ?? 0);
+    const maxEe = Number.isFinite(maxRaw) && maxRaw >= 0 ? maxRaw : 0;
+    if (row.ee_count === undefined && row.min_ee === undefined) {
+      return {
+        hasAnyEeRows: maxEe > 0,
+        hasInvalidOrZeroEeRow: false,
+        maxEe,
+      };
+    }
+
+    const eeCount = Number(row.ee_count ?? 0);
+    const hasAnyEeRows = Number.isFinite(eeCount) && eeCount > 0;
+    const minEe = row.min_ee !== null && row.min_ee !== undefined ? Number(row.min_ee) : null;
+    const hasInvalidOrZeroEeRow = hasAnyEeRows && (minEe === null || !Number.isFinite(minEe) || minEe <= 0);
+    return { hasAnyEeRows, hasInvalidOrZeroEeRow, maxEe };
   } catch (err) {
-    if (isMissingMigrationsTableError(err)) return 0;
+    if (isMissingMigrationsTableError(err)) {
+      return { hasAnyEeRows: false, hasInvalidOrZeroEeRow: false, maxEe: 0 };
+    }
     throw err;
   }
 }
 
-export function assertEnterpriseSchemaCompat(maxEe: number, plugin: EnterpriseServerPlugin | null): void {
+export async function readMaxAppliedEeMigration(dbOrTx: Database): Promise<number> {
+  const state = await readAppliedEeMigrationState(dbOrTx);
+  return state.maxEe;
+}
+
+export function assertEnterpriseSchemaCompat(
+  maxEeOrState: number | AppliedEeMigrationState,
+  plugin: EnterpriseServerPlugin | null,
+): void {
+  const state: AppliedEeMigrationState = typeof maxEeOrState === 'number'
+    ? { hasAnyEeRows: maxEeOrState > 0, hasInvalidOrZeroEeRow: false, maxEe: maxEeOrState }
+    : maxEeOrState;
+
   if (plugin === null) {
-    if (maxEe > 0) {
+    if (state.hasInvalidOrZeroEeRow) {
       throw new EnterpriseSchemaGuardError(
         ENTERPRISE_SCHEMA_GUARD_ERRORS.PLUGIN_REQUIRED,
-        `Enterprise schema ee_${String(maxEe).padStart(3, '0')} is present in database, but no enterprise plugin is loaded.`,
+        'Enterprise schema entry (invalid or zero-numbered ee_* migration) is present in database, but no enterprise plugin is loaded.',
+      );
+    }
+    if (state.maxEe > 0) {
+      throw new EnterpriseSchemaGuardError(
+        ENTERPRISE_SCHEMA_GUARD_ERRORS.PLUGIN_REQUIRED,
+        `Enterprise schema ee_${String(state.maxEe).padStart(3, '0')} is present in database, but no enterprise plugin is loaded.`,
       );
     }
     return;
   }
 
-  const { minRequiredEeMigration, maxSupportedEeMigration } = plugin.schemaCompat;
-  if (maxEe < minRequiredEeMigration || maxEe > maxSupportedEeMigration) {
+  if (state.hasInvalidOrZeroEeRow) {
     throw new EnterpriseSchemaGuardError(
       ENTERPRISE_SCHEMA_GUARD_ERRORS.SCHEMA_MISMATCH,
-      `Enterprise schema version ${maxEe} is outside plugin "${plugin.name}" supported range [${minRequiredEeMigration}, ${maxSupportedEeMigration}].`,
+      `Enterprise schema contains an invalid or zero-numbered ee_* entry which is unsupported by plugin "${plugin.name}".`,
+    );
+  }
+
+  const { minRequiredEeMigration, maxSupportedEeMigration } = plugin.schemaCompat;
+  if (state.maxEe < minRequiredEeMigration || state.maxEe > maxSupportedEeMigration) {
+    throw new EnterpriseSchemaGuardError(
+      ENTERPRISE_SCHEMA_GUARD_ERRORS.SCHEMA_MISMATCH,
+      `Enterprise schema version ${state.maxEe} is outside plugin "${plugin.name}" supported range [${minRequiredEeMigration}, ${maxSupportedEeMigration}].`,
     );
   }
 }
@@ -154,9 +215,9 @@ export async function assertEnterpriseSchemaGuardInTx(
   plugin: EnterpriseServerPlugin | null = loadedEnterprisePlugin,
 ): Promise<number> {
   await tx.queryOne(MIGRATIONS_ADVISORY_SHARED_LOCK_SQL);
-  const maxEe = await readMaxAppliedEeMigration(tx);
-  assertEnterpriseSchemaCompat(maxEe, plugin);
-  return maxEe;
+  const state = await readAppliedEeMigrationState(tx);
+  assertEnterpriseSchemaCompat(state, plugin);
+  return state.maxEe;
 }
 
 export async function checkEnterpriseSchemaAtStartup(
@@ -166,7 +227,7 @@ export async function checkEnterpriseSchemaAtStartup(
   if (typeof db.transaction === 'function') {
     return db.transaction((tx) => assertEnterpriseSchemaGuardInTx(tx, plugin));
   }
-  const maxEe = await readMaxAppliedEeMigration(db);
-  assertEnterpriseSchemaCompat(maxEe, plugin);
-  return maxEe;
+  const state = await readAppliedEeMigrationState(db);
+  assertEnterpriseSchemaCompat(state, plugin);
+  return state.maxEe;
 }

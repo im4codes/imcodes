@@ -30,8 +30,76 @@ interface LocalAppBuildInfo {
 }
 
 const PREFS_OTA_VERSION_KEY_PREFIX = 'deck_ota_version';
+const BUNDLE_META_KEY_PREFIX = 'deck_ota_bundle_meta:';
 const BUILTIN_BUILD_STORAGE_KEY = 'deck_builtin_build_info';
 const OTA_RESET_GUARD_PREFIX = 'deck_ota_reset_guard:';
+
+interface OtaBundleProvenance {
+  origin: string;
+  edition: EnterpriseEdition;
+  version?: number;
+  buildTime?: string;
+}
+
+const bundleMetaMemoryCache = new Map<string, OtaBundleProvenance>();
+
+export function otaBundleMetaStorageKey(bundleId: string): string {
+  return `${BUNDLE_META_KEY_PREFIX}${bundleId}`;
+}
+
+function parseBundleProvenance(raw: string | null | undefined): OtaBundleProvenance | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<OtaBundleProvenance>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const origin = typeof parsed.origin === 'string' ? normalizeServerOrigin(parsed.origin) : '';
+    const edition = normalizeEnterpriseEdition(parsed.edition);
+    if (!origin || !edition) return null;
+    return {
+      origin,
+      edition,
+      ...(typeof parsed.version === 'number' && Number.isFinite(parsed.version) ? { version: parsed.version } : {}),
+      ...(typeof parsed.buildTime === 'string' ? { buildTime: parsed.buildTime } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readBundleProvenance(
+  bundleId: string,
+  Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+): Promise<OtaBundleProvenance | null> {
+  if (!bundleId || bundleId === 'builtin') return null;
+  try {
+    const { value } = await Preferences.get({ key: otaBundleMetaStorageKey(bundleId) });
+    const parsed = parseBundleProvenance(value);
+    if (parsed) {
+      bundleMetaMemoryCache.set(bundleId, parsed);
+      return parsed;
+    }
+  } catch {
+    // Fall back to in-memory provenance for this session
+  }
+  return bundleMetaMemoryCache.get(bundleId) ?? null;
+}
+
+async function writeBundleProvenance(
+  bundleId: string,
+  provenance: OtaBundleProvenance,
+  Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
+): Promise<void> {
+  if (!bundleId || bundleId === 'builtin') return;
+  bundleMetaMemoryCache.set(bundleId, provenance);
+  try {
+    await Preferences.set({
+      key: otaBundleMetaStorageKey(bundleId),
+      value: JSON.stringify(provenance),
+    });
+  } catch {
+    // Best-effort provenance persistence
+  }
+}
 
 export function normalizeServerOrigin(serverUrl: string): string {
   const trimmed = serverUrl.trim();
@@ -174,6 +242,54 @@ async function fetchLocalBuildInfo(): Promise<LocalAppBuildInfo | null> {
   }
 }
 
+async function resetBundleToBuiltin(
+  CapacitorUpdater: any,
+  activeId: string,
+  options: {
+    deleteBundle?: boolean;
+    poison?: { origin: string; edition: EnterpriseEdition; version: number } | null;
+  } = {},
+): Promise<void> {
+  if (options.poison && options.poison.version > 0) {
+    try {
+      const { Preferences } = await import('@capacitor/preferences');
+      await Preferences.set({
+        key: otaVersionStorageKey(options.poison.origin, options.poison.edition),
+        value: String(options.poison.version),
+      });
+    } catch {
+      // Best-effort version poison so the rejected bundle is not re-downloaded from its origin
+    }
+  }
+
+  const guardState = getResetGuardState(activeId);
+  if (guardState === '1') {
+    // Already exhausted reset attempts for this bundle in this session.
+    return;
+  }
+
+  // Allow at most one bounded retry if the initial reset() call rejected;
+  // if reset() resolves, immediately lock the guard at '1' to prevent reload loops.
+  const isRetryAttempt = guardState === 'retry:1';
+  setResetGuardState(activeId, '1');
+
+  try {
+    await CapacitorUpdater.reset?.({ toLastSuccessful: false });
+  } catch (err) {
+    console.warn('[OTA] Failed to reset incompatible bundle:', err);
+    if (!isRetryAttempt) {
+      setResetGuardState(activeId, 'retry:1');
+    }
+  }
+  if (options.deleteBundle) {
+    try {
+      await CapacitorUpdater.delete?.({ id: activeId });
+    } catch {
+      // Active bundle may only be deletable after reload onto builtin
+    }
+  }
+}
+
 async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean> {
   if (typeof CapacitorUpdater?.current !== 'function') return true;
   let current: { bundle?: { id?: string; version?: string }; native?: string } | null = null;
@@ -192,11 +308,15 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   }
   isBuiltinActive = false;
 
+  const { Preferences } = await import('@capacitor/preferences');
+  const bundleMeta = await readBundleProvenance(activeId, Preferences);
   const activeBuild = await fetchLocalBuildInfo();
   const activeMs = parseBuildTimeMs(activeBuild);
   const builtinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
   const compiledEdition = resolveCompiledEnterpriseEdition();
-  const activeEdition = normalizeEnterpriseEdition(activeBuild?.edition);
+  const activeEdition = normalizeEnterpriseEdition(activeBuild?.edition) ?? bundleMeta?.edition ?? null;
+  const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  const originMismatched = Boolean(bundleMeta?.origin && currentOrigin && bundleMeta.origin !== currentOrigin);
   const cap = (globalThis as any).Capacitor;
   const missingSpeechBridge = typeof cap?.isPluginAvailable === 'function'
     && !cap.isPluginAvailable(STREAMING_SPEECH_PLUGIN_NAME)
@@ -209,53 +329,31 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     || editionMismatched
     || missingSpeechBridge;
 
-  if (!isIncompatible) {
+  if (!isIncompatible && !originMismatched) {
     setResetGuardState(activeId, 'none');
     return true;
   }
 
-  rejectedBundleIds.add(activeId);
-
-  const rawVersion = typeof current?.bundle?.version === 'string' ? current.bundle.version.trim() : '';
-  const parsedVersion = rawVersion ? parseInt(rawVersion, 10) : 0;
-  if (parsedVersion > 0) {
-    try {
-      const serverUrl = await getServerUrl().catch(() => '');
-      const { Preferences } = await import('@capacitor/preferences');
-      await Preferences.set({
-        key: otaVersionStorageKey(serverUrl || '', resolveLocalEdition(activeBuild)),
-        value: String(parsedVersion),
-      });
-    } catch {
-      // Best-effort version poison so the rejected bundle is not re-downloaded
-    }
-  }
-
-  const guardState = getResetGuardState(activeId);
-  if (guardState === '1') {
-    // Already exhausted reset attempts for this incompatible bundle in this session.
-    // Stay blocked (never call notifyAppReady on an incompatible bundle) without looping reset().
+  if (isIncompatible) {
+    rejectedBundleIds.add(activeId);
+    const rawVersion = typeof current?.bundle?.version === 'string' ? current.bundle.version.trim() : '';
+    const parsedVersion = bundleMeta?.version ?? (rawVersion ? parseInt(rawVersion, 10) : 0);
+    await resetBundleToBuiltin(CapacitorUpdater, activeId, {
+      deleteBundle: true,
+      poison: bundleMeta?.origin && parsedVersion > 0
+        ? {
+            origin: bundleMeta.origin,
+            edition: bundleMeta.edition ?? resolveLocalEdition(activeBuild),
+            version: parsedVersion,
+          }
+        : null,
+    });
     return false;
   }
 
-  // Allow at most one bounded retry if the initial reset() call rejected;
-  // if reset() resolves, immediately lock the guard at '1' to prevent reload loops.
-  const isRetryAttempt = guardState === 'retry:1';
-  setResetGuardState(activeId, '1');
-
-  try {
-    await CapacitorUpdater.reset?.({ toLastSuccessful: false });
-  } catch (err) {
-    console.warn('[OTA] Failed to reset incompatible bundle:', err);
-    if (!isRetryAttempt) {
-      setResetGuardState(activeId, 'retry:1');
-    }
-  }
-  try {
-    await CapacitorUpdater.delete?.({ id: activeId });
-  } catch {
-    // Active bundle may only be deletable after reload onto builtin
-  }
+  // Active OTA bundle belongs to a different server origin than the currently selected server:
+  // safely reset back to builtin without poisoning either origin's version cache.
+  await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
   return false;
 }
 
@@ -323,36 +421,81 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, compiledEdition);
   const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
   const storedVersion = storedStr ? parseInt(storedStr, 10) : 0;
-  if (manifest.version <= storedVersion) return;
 
-  const localBuild = await fetchLocalBuildInfo();
-  const localEdition = resolveLocalEdition(localBuild);
-  if (remoteEdition !== localEdition) {
-    console.warn(`[OTA] Skipping mismatched edition manifest (local=${localEdition}, remote=${String(manifest.edition ?? 'public')})`);
+  let activeId = '';
+  if (typeof CapacitorUpdater?.current === 'function') {
+    try {
+      const current = await CapacitorUpdater.current();
+      activeId = typeof current?.bundle?.id === 'string' ? current.bundle.id.trim() : '';
+    } catch {
+      activeId = '';
+    }
+  }
+  const isCurrentlyBuiltin = !activeId || activeId === 'builtin';
+  if (activeId) {
+    isBuiltinActive = activeId === 'builtin';
+  }
+  const activeMeta = !isCurrentlyBuiltin ? await readBundleProvenance(activeId, Preferences) : null;
+  const activeBelongsToOtherOrigin = Boolean(
+    !isCurrentlyBuiltin
+    && (
+      (activeMeta !== null && (activeMeta.origin !== normalizedServerOrigin || activeMeta.edition !== compiledEdition))
+      || activeMeta === null
+    ),
+  );
+  const activeExplicitlyMismatchesServer = Boolean(
+    !isCurrentlyBuiltin
+    && activeMeta !== null
+    && (activeMeta.origin !== normalizedServerOrigin || activeMeta.edition !== compiledEdition),
+  );
+
+  if (manifest.version <= storedVersion) {
+    if (activeExplicitlyMismatchesServer) {
+      await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
+    }
     return;
   }
 
-  // Compare against local bundled /app-build.json buildTime so an older server OTA
-  // snapshot never overwrites a newer native build.
-  const localMs = parseBuildTimeMs(localBuild);
-  if (isBuiltinActive && localBuild && !Number.isNaN(localMs)) {
-    const storedBuiltinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
-    if (Number.isNaN(storedBuiltinMs) || localMs > storedBuiltinMs) {
-      writeStoredBuiltinBuildInfo(localBuild);
+  let baselineMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
+  if (!activeBelongsToOtherOrigin) {
+    const localBuild = await fetchLocalBuildInfo();
+    const localEdition = resolveLocalEdition(localBuild);
+    if (remoteEdition !== localEdition) {
+      console.warn(`[OTA] Skipping mismatched edition manifest (local=${localEdition}, remote=${String(manifest.edition ?? 'public')})`);
+      return;
     }
+
+    // Compare against local bundled /app-build.json buildTime so an older server OTA
+    // snapshot never overwrites a newer native build or same-server active OTA bundle.
+    const localMs = parseBuildTimeMs(localBuild);
+    if (isBuiltinActive && localBuild && !Number.isNaN(localMs)) {
+      const storedBuiltinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
+      if (Number.isNaN(storedBuiltinMs) || localMs > storedBuiltinMs) {
+        writeStoredBuiltinBuildInfo(localBuild);
+      }
+    }
+    const builtinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
+    baselineMs = !Number.isNaN(localMs) && !Number.isNaN(builtinMs)
+      ? Math.max(localMs, builtinMs)
+      : (!Number.isNaN(localMs) ? localMs : builtinMs);
   }
-  const builtinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
-  const baselineMs = !Number.isNaN(localMs) && !Number.isNaN(builtinMs)
-    ? Math.max(localMs, builtinMs)
-    : (!Number.isNaN(localMs) ? localMs : builtinMs);
 
   if (!Number.isNaN(baselineMs)) {
     const remoteMs = typeof manifest.buildTime === 'string' && manifest.buildTime.trim()
       ? Date.parse(manifest.buildTime.trim())
       : Number.NaN;
     if (Number.isNaN(remoteMs) || remoteMs <= baselineMs) {
+      if (activeExplicitlyMismatchesServer) {
+        await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
+      }
       return;
     }
+  }
+
+  // Verify selected server hasn't changed while fetching manifest/build info
+  const originBeforeDownload = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  if (originBeforeDownload !== normalizedServerOrigin) {
+    return;
   }
 
   // Build absolute download URL
@@ -366,6 +509,28 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       url: bundleUrl,
       version: String(manifest.version),
     });
+
+    // Re-check selected server before committing version metadata or activating bundle
+    const originAfterDownload = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+    if (originAfterDownload !== normalizedServerOrigin) {
+      try {
+        await CapacitorUpdater.delete?.({ id: bundle.id });
+      } catch {
+        // Best-effort cleanup if user switched servers mid-download
+      }
+      return;
+    }
+
+    await writeBundleProvenance(
+      bundle.id,
+      {
+        origin: normalizedServerOrigin,
+        edition: remoteEdition,
+        version: manifest.version,
+        buildTime: manifest.buildTime,
+      },
+      Preferences,
+    );
 
     // Record version so we don't re-download
     await Preferences.set({
