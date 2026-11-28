@@ -585,13 +585,16 @@ export async function resolveServerRole(
   now?: number,
 ): Promise<ServerRole> {
   const membership = await resolveServerMembershipRole(db, serverId, userId);
-  if (membership !== 'none') return membership;
+  if (membership === 'owner') return 'owner';
+  // Check whole-server participant share even when the user also belongs to a machine
+  // group on this server (otherwise plain team `'member'` role masks whole-server parity).
   const coverage = await resolveEffectiveShareCoverage(db, {
     userId,
     target: { kind: 'server', serverId },
     now: now ?? Date.now(),
   });
-  return coverage?.effectiveRole === 'participant' ? 'owner' : 'none';
+  if (coverage?.effectiveRole === 'participant') return 'owner';
+  return membership;
 }
 
 /**
