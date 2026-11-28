@@ -30,6 +30,8 @@ interface LocalAppBuildInfo {
 }
 
 const PREFS_OTA_VERSION_KEY_PREFIX = 'deck_ota_version';
+const PREFS_OTA_REJECTED_KEY_PREFIX = 'deck_ota_rejected_version';
+const OTA_ACTIVE_OWNER_KEY = 'deck_ota_active_owner';
 const BUNDLE_META_KEY_PREFIX = 'deck_ota_bundle_meta:';
 const BUILTIN_BUILD_STORAGE_KEY = 'deck_builtin_build_info';
 const OTA_RESET_GUARD_PREFIX = 'deck_ota_reset_guard:';
@@ -41,10 +43,120 @@ interface OtaBundleProvenance {
   buildTime?: string;
 }
 
+interface ActiveOtaOwner {
+  origin: string;
+  edition: EnterpriseEdition;
+  version: number;
+  bundleId: string;
+}
+
 const bundleMetaMemoryCache = new Map<string, OtaBundleProvenance>();
+let activeOtaOwnerMemory: ActiveOtaOwner | null | undefined = undefined;
+let updateCheckGeneration = 0;
 
 export function otaBundleMetaStorageKey(bundleId: string): string {
   return `${BUNDLE_META_KEY_PREFIX}${bundleId}`;
+}
+
+export function otaRejectedVersionStorageKey(serverUrl: string, edition: EnterpriseEdition): string {
+  return `${PREFS_OTA_REJECTED_KEY_PREFIX}:${edition}:${normalizeServerOrigin(serverUrl)}`;
+}
+
+function parseVersionNumber(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function parseRejectedOtaVersion(raw: string | null | undefined): number {
+  if (!raw || typeof raw !== 'string') return 0;
+  try {
+    const parsed = JSON.parse(raw) as { rejectedVersion?: unknown };
+    if (parsed && typeof parsed === 'object' && typeof parsed.rejectedVersion === 'number' && Number.isFinite(parsed.rejectedVersion) && parsed.rejectedVersion > 0) {
+      return parsed.rejectedVersion;
+    }
+  } catch {
+    // Ignore non-JSON values from legacy or stubbed defaults
+  }
+  return 0;
+}
+
+function parseActiveOtaOwner(raw: string | null | undefined): ActiveOtaOwner | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<ActiveOtaOwner>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const origin = typeof parsed.origin === 'string' ? normalizeServerOrigin(parsed.origin) : '';
+    const edition = normalizeEnterpriseEdition(parsed.edition);
+    const bundleId = typeof parsed.bundleId === 'string' ? parsed.bundleId.trim() : '';
+    const version = typeof parsed.version === 'number' && Number.isFinite(parsed.version) ? parsed.version : 0;
+    if (!origin || !edition || !bundleId) return null;
+    return { origin, edition, version, bundleId };
+  } catch {
+    return null;
+  }
+}
+
+async function readActiveOtaOwner(
+  Preferences: { get: (opts: { key: string }) => Promise<{ value: string | null }> },
+): Promise<ActiveOtaOwner | null> {
+  try {
+    const { value } = await Preferences.get({ key: OTA_ACTIVE_OWNER_KEY });
+    if (value === '') {
+      activeOtaOwnerMemory = null;
+      return null;
+    }
+    const parsed = parseActiveOtaOwner(value);
+    if (parsed) {
+      activeOtaOwnerMemory = parsed;
+      return parsed;
+    }
+  } catch {
+    // Fall back to in-memory active owner
+  }
+  return activeOtaOwnerMemory ?? null;
+}
+
+async function writeActiveOtaOwner(
+  owner: ActiveOtaOwner,
+  Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
+): Promise<void> {
+  activeOtaOwnerMemory = owner;
+  try {
+    await Preferences.set({
+      key: OTA_ACTIVE_OWNER_KEY,
+      value: JSON.stringify(owner),
+    });
+  } catch {
+    // Best-effort persistence
+  }
+}
+
+async function clearActiveOtaOwner(
+  Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
+): Promise<void> {
+  activeOtaOwnerMemory = null;
+  try {
+    await Preferences.set({ key: OTA_ACTIVE_OWNER_KEY, value: '' });
+  } catch {
+    // Best-effort clear
+  }
+}
+
+async function clearInstalledOtaVersion(
+  origin: string,
+  edition: EnterpriseEdition,
+  Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
+): Promise<void> {
+  if (!origin) return;
+  try {
+    await Preferences.set({
+      key: otaVersionStorageKey(origin, edition),
+      value: '',
+    });
+  } catch {
+    // Best-effort clear
+  }
 }
 
 function parseBundleProvenance(raw: string | null | undefined): OtaBundleProvenance | null {
@@ -254,6 +366,10 @@ async function resetBundleToBuiltin(
     try {
       const { Preferences } = await import('@capacitor/preferences');
       await Preferences.set({
+        key: otaRejectedVersionStorageKey(options.poison.origin, options.poison.edition),
+        value: JSON.stringify({ rejectedVersion: options.poison.version }),
+      });
+      await Preferences.set({
         key: otaVersionStorageKey(options.poison.origin, options.poison.edition),
         value: String(options.poison.version),
       });
@@ -348,12 +464,24 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
           }
         : null,
     });
+    const activeOwner = await readActiveOtaOwner(Preferences);
+    if (activeOwner && activeOwner.bundleId === activeId) {
+      await clearActiveOtaOwner(Preferences);
+    }
     return false;
   }
 
   // Active OTA bundle belongs to a different server origin than the currently selected server:
-  // safely reset back to builtin without poisoning either origin's version cache.
+  // safely reset back to builtin and clear its non-rejected installed-version cache so returning
+  // to that origin later can re-download or re-apply cleanly without poisoning either origin.
   await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
+  if (bundleMeta?.origin) {
+    await clearInstalledOtaVersion(bundleMeta.origin, bundleMeta.edition, Preferences);
+  }
+  const activeOwner = await readActiveOtaOwner(Preferences);
+  if (activeOwner && activeOwner.bundleId === activeId) {
+    await clearActiveOtaOwner(Preferences);
+  }
   return false;
 }
 
@@ -385,7 +513,61 @@ export async function initUpdateManager(): Promise<void> {
   return initInFlight;
 }
 
+async function isCurrentSelectionAndGeneration(
+  expectedOrigin: string,
+  expectedGeneration: number,
+): Promise<boolean> {
+  if (expectedGeneration !== updateCheckGeneration) return false;
+  const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
+  return currentOrigin === expectedOrigin;
+}
+
+async function readCurrentBundleId(CapacitorUpdater: any): Promise<string> {
+  if (typeof CapacitorUpdater?.current !== 'function') return '';
+  try {
+    const current = await CapacitorUpdater.current();
+    return typeof current?.bundle?.id === 'string' ? current.bundle.id.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+async function rollbackMismatchedOtaOnServerSwitch(
+  CapacitorUpdater: any,
+  Preferences: {
+    get: (opts: { key: string }) => Promise<{ value: string | null }>;
+    set: (opts: { key: string; value: string }) => Promise<void>;
+  },
+  targetOrigin: string,
+  targetEdition: EnterpriseEdition,
+  knownActiveId?: string,
+): Promise<void> {
+  const activeId = knownActiveId !== undefined ? knownActiveId : await readCurrentBundleId(CapacitorUpdater);
+  const isCurrentlyBuiltin = !activeId || activeId === 'builtin';
+  if (!isCurrentlyBuiltin) {
+    const activeMeta = await readBundleProvenance(activeId, Preferences);
+    if (activeMeta && (activeMeta.origin !== targetOrigin || activeMeta.edition !== targetEdition)) {
+      await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
+      await clearInstalledOtaVersion(activeMeta.origin, activeMeta.edition, Preferences);
+      const activeOwner = await readActiveOtaOwner(Preferences);
+      if (activeOwner && (activeOwner.origin !== targetOrigin || activeOwner.edition !== targetEdition)) {
+        await clearInstalledOtaVersion(activeOwner.origin, activeOwner.edition, Preferences);
+        await clearActiveOtaOwner(Preferences);
+      }
+      return;
+    }
+  }
+
+  const activeOwner = await readActiveOtaOwner(Preferences);
+  if (activeOwner && (activeOwner.origin !== targetOrigin || activeOwner.edition !== targetEdition)) {
+    await resetBundleToBuiltin(CapacitorUpdater, activeOwner.bundleId, { deleteBundle: false, poison: null });
+    await clearInstalledOtaVersion(activeOwner.origin, activeOwner.edition, Preferences);
+    await clearActiveOtaOwner(Preferences);
+  }
+}
+
 async function checkForUpdate(applyNow: boolean): Promise<void> {
+  const generation = ++updateCheckGeneration;
   const serverUrl = await getServerUrl();
   if (!serverUrl) return;
 
@@ -394,6 +576,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
 
   const { CapacitorUpdater } = await import('@capgo/capacitor-updater');
   const { Preferences } = await import('@capacitor/preferences');
+  const compiledEdition = resolveCompiledEnterpriseEdition();
 
   // Fetch manifest
   let manifest: UpdateManifest;
@@ -401,36 +584,56 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     const res = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/updates/manifest.json`, {
       cache: 'no-cache',
     });
-    if (!res.ok) return;
+    if (!res.ok) {
+      if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+        await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition);
+      }
+      return;
+    }
     manifest = await res.json() as UpdateManifest;
   } catch {
+    if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition);
+    }
     return; // offline or server unreachable — silent
   }
 
-  const compiledEdition = resolveCompiledEnterpriseEdition();
   const hasExplicitRemoteEdition = typeof manifest.edition === 'string' && manifest.edition.trim().length > 0;
   const remoteEdition: EnterpriseEdition | null = hasExplicitRemoteEdition
     ? normalizeEnterpriseEdition(manifest.edition?.trim())
     : 'public';
   if (remoteEdition !== compiledEdition) {
     console.warn(`[OTA] Skipping mismatched edition manifest (local=${compiledEdition}, remote=${String(manifest.edition ?? 'public')})`);
+    if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition);
+    }
     return;
   }
 
-  // Compare against stored version scoped to (normalizedServerOrigin, edition)
+  // Compare against stored installed version scoped to (normalizedServerOrigin, edition)
   const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, compiledEdition);
   const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
-  const storedVersion = storedStr ? parseInt(storedStr, 10) : 0;
+  const storedVersion = parseVersionNumber(storedStr);
 
-  let activeId = '';
-  if (typeof CapacitorUpdater?.current === 'function') {
-    try {
-      const current = await CapacitorUpdater.current();
-      activeId = typeof current?.bundle?.id === 'string' ? current.bundle.id.trim() : '';
-    } catch {
-      activeId = '';
+  if (manifest.version <= storedVersion) {
+    if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition);
     }
+    return;
   }
+
+  const { value: rejectedStr } = await Preferences.get({
+    key: otaRejectedVersionStorageKey(normalizedServerOrigin, compiledEdition),
+  });
+  const rejectedVersion = parseRejectedOtaVersion(rejectedStr);
+  if (manifest.version <= rejectedVersion) {
+    if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition);
+    }
+    return;
+  }
+
+  const activeId = await readCurrentBundleId(CapacitorUpdater);
   const isCurrentlyBuiltin = !activeId || activeId === 'builtin';
   if (activeId) {
     isBuiltinActive = activeId === 'builtin';
@@ -443,18 +646,6 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       || activeMeta === null
     ),
   );
-  const activeExplicitlyMismatchesServer = Boolean(
-    !isCurrentlyBuiltin
-    && activeMeta !== null
-    && (activeMeta.origin !== normalizedServerOrigin || activeMeta.edition !== compiledEdition),
-  );
-
-  if (manifest.version <= storedVersion) {
-    if (activeExplicitlyMismatchesServer) {
-      await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
-    }
-    return;
-  }
 
   let baselineMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
   if (!activeBelongsToOtherOrigin) {
@@ -462,6 +653,9 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     const localEdition = resolveLocalEdition(localBuild);
     if (remoteEdition !== localEdition) {
       console.warn(`[OTA] Skipping mismatched edition manifest (local=${localEdition}, remote=${String(manifest.edition ?? 'public')})`);
+      if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+        await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, activeId);
+      }
       return;
     }
 
@@ -485,16 +679,15 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       ? Date.parse(manifest.buildTime.trim())
       : Number.NaN;
     if (Number.isNaN(remoteMs) || remoteMs <= baselineMs) {
-      if (activeExplicitlyMismatchesServer) {
-        await resetBundleToBuiltin(CapacitorUpdater, activeId, { deleteBundle: false, poison: null });
+      if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+        await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, activeId);
       }
       return;
     }
   }
 
   // Verify selected server hasn't changed while fetching manifest/build info
-  const originBeforeDownload = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-  if (originBeforeDownload !== normalizedServerOrigin) {
+  if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
     return;
   }
 
@@ -510,9 +703,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       version: String(manifest.version),
     });
 
-    // Re-check selected server before committing version metadata or activating bundle
-    const originAfterDownload = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-    if (originAfterDownload !== normalizedServerOrigin) {
+    if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
       try {
         await CapacitorUpdater.delete?.({ id: bundle.id });
       } catch {
@@ -532,19 +723,46 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       Preferences,
     );
 
-    // Record version so we don't re-download
+    // Read any prior differing owner before the final check so there are zero awaits between
+    // the final origin/generation check and CapacitorUpdater.set().
+    const priorOwner = await readActiveOtaOwner(Preferences);
+
+    // Final origin + generation check immediately before activating with CapacitorUpdater.set()
+    if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+      bundleMetaMemoryCache.delete(bundle.id);
+      try {
+        await CapacitorUpdater.delete?.({ id: bundle.id });
+      } catch {
+        // Best-effort cleanup if user switched servers during provenance write
+      }
+      return;
+    }
+
+    await CapacitorUpdater.set({ id: bundle.id });
+    setResetGuardState(bundle.id, 'none');
+
+    if (priorOwner && (priorOwner.origin !== normalizedServerOrigin || priorOwner.edition !== remoteEdition)) {
+      await clearInstalledOtaVersion(priorOwner.origin, priorOwner.edition, Preferences);
+    }
+
+    // Record version and active owner ONLY after CapacitorUpdater.set() activated this bundle
     await Preferences.set({
       key: prefsVersionKey,
       value: String(manifest.version),
     });
+    await writeActiveOtaOwner(
+      {
+        origin: normalizedServerOrigin,
+        edition: remoteEdition,
+        version: manifest.version,
+        bundleId: bundle.id,
+      },
+      Preferences,
+    );
 
     if (applyNow) {
-      // Cold start: apply immediately (triggers WebView reload)
-      await CapacitorUpdater.set({ id: bundle.id });
       console.log(`[OTA] v${manifest.version} applied`);
     } else {
-      // Resume: just set as next — applies on next cold start
-      await CapacitorUpdater.set({ id: bundle.id });
       console.log(`[OTA] v${manifest.version} downloaded, will apply on next launch`);
     }
   } catch (err) {

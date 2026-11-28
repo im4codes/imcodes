@@ -168,8 +168,8 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
 
     // Legacy remote manifest omitting edition works when local edition is 'public'
     await initUpdateManager();
-    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
-    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7'));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
 
     // Switching to another server origin does NOT reuse version 7 from alpha
     const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
@@ -197,8 +197,8 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resume({ isActive: true });
-    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(2));
-    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('3');
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('3'));
+    expect(downloadMock).toHaveBeenCalledTimes(2);
 
     // Mismatched explicit edition ('enterprise' manifest vs local 'public') must refuse OTA install
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -363,12 +363,12 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resume({ isActive: true });
-    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('4'));
+    expect(downloadMock).toHaveBeenCalledTimes(2);
     expect(downloadMock).toHaveBeenLastCalledWith({
       url: 'https://beta.example.com/api/updates/beta.zip',
       version: '4',
     });
-    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('4');
 
     // 4. Cold start with stale incompatible alpha bundle while beta is selected must poison ONLY alpha, never beta
     vi.resetModules();
@@ -449,6 +449,133 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     const { initUpdateManager: initMidSwitch } = await import('../src/update-manager.js');
     await initMidSwitch();
     await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'orphaned-alpha-bundle' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
+
+    // 7. A (v7 active) -> B (404) resets back to builtin, then B -> A (still v7) re-downloads/activates v7!
+    vi.resetModules();
+    storedByKey.clear();
+    resetBundleMock.mockClear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    (globalThis as Record<string, unknown>).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'native-may1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-v7' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'alpha-7',
+          url: '/api/updates/alpha7.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initRoundTrip } = await import('../src/update-manager.js');
+    await initRoundTrip();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7'));
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v7' });
+
+    // Switch to B while active bundle is bundle-alpha-v7; B returns 404 -> must reset off A back to builtin
+    const resumeRoundTrip = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-alpha-v7', version: '7' }, native: '1.2' });
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) })));
+    resumeRoundTrip({ isActive: true });
+    await waitFor(() => expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false }));
+
+    // Switch back to A on builtin while A still serves v7 -> must re-download/activate v7 (not skip!)
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-v7-reapplied' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'alpha-7',
+          url: '/api/updates/alpha7.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resumeRoundTrip({ isActive: true });
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v7-reapplied' }));
+    expect(downloadMock).toHaveBeenCalledTimes(2);
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
+
+    // 8. Server switches A -> B while Preferences.set('deck_ota_bundle_meta:...') is in flight:
+    //    must NOT call CapacitorUpdater.set or record A's version, and must clean up bundle-next!
+    vi.resetModules();
+    storedByKey.clear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-next' });
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (key === 'deck_ota_bundle_meta:bundle-next') {
+        // Yield and switch selected server while provenance save is awaiting
+        await Promise.resolve();
+        getServerUrlMock.mockResolvedValue('https://beta.example.com');
+      }
+      storedByKey.set(key, value);
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'native-may1',
+            buildTime: '2026-05-01T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 30,
+          sha256: 'alpha-30',
+          url: '/api/updates/alpha30.zip',
+          buildTime: '2026-05-05T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initProvenanceRace } = await import('../src/update-manager.js');
+    await initProvenanceRace();
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-next' }));
     expect(setBundleMock).not.toHaveBeenCalled();
     expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
     expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBeUndefined();
