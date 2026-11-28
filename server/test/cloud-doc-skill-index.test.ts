@@ -10,6 +10,7 @@ import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { LocalCloudDocStorage, buildCloudDocStorageKey } from '../src/storage/cloud-doc-storage.js';
+import { resolveOnlyOfficeJwtSecret } from '../src/routes/onlyoffice.js';
 import {
   listCloudSkillDocsIndex,
   listSharedCloudItemsForUser,
@@ -173,11 +174,18 @@ function createSkillIndexTestDb() {
         return ([...shares.values()].find((r) => r.revoked_at === null && r.target_kind === kind && r.target_id === id && r.share_mode === 'user' && r.target_user_id === uid) ?? null) as unknown as T | null;
       }
       if (s.startsWith('INSERT INTO cloud_docs')) {
-        const [id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at] =
-          params as [string, string, string | null, string, string, string, number, string, string, number, number, number, number | null];
+        const [
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        ] = params as [
+          string, string, string | null, string, string, string, number, string,
+          string, number, 'auto' | 'pin' | 'exclude', string, 'auto' | 'manual',
+          number, number, number | null,
+        ];
         const row: CloudDocRow = {
           id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-          storage_key, doc_version, ai_index_mode: 'auto', ai_summary: '',
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
           created_at, updated_at, last_opened_at,
         };
         docs.set(id, row);
@@ -193,18 +201,47 @@ function createSkillIndexTestDb() {
         row.content_sha256 = content_sha256;
         row.doc_version = doc_version;
         row.updated_at = updated_at;
+        const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
+        if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto') {
+          row.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
+        }
         return { ...row } as unknown as T;
       }
-      if (s.startsWith('UPDATE cloud_docs SET name = $1')) {
-        const [name, ext, mime_type, folder_id, updated_at, id, userId, expectedVersion] =
-          params as [string, string, string, string | null, number, string, string, number];
+      if (s.startsWith('UPDATE cloud_docs SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const verMatch = /\bdoc_version = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
         const row = docs.get(id);
-        if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) return null;
-        row.name = name;
-        row.ext = ext;
-        row.mime_type = mime_type;
-        row.folder_id = folder_id;
-        row.updated_at = updated_at;
+        if (!row || row.user_id !== userId) return null;
+        if (verMatch && Number(row.doc_version) !== (params[Number(verMatch[1]) - 1] as number)) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
+        return { ...row } as unknown as T;
+      }
+      if (s.startsWith('UPDATE cloud_doc_folders SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
+        const row = folders.get(id);
+        if (!row || row.user_id !== userId) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
         return { ...row } as unknown as T;
       }
       return null;
@@ -216,31 +253,6 @@ function createSkillIndexTestDb() {
       if (s.startsWith('INSERT INTO cloud_doc_folders')) {
         const [id, user_id, parent_id, name, created_at, updated_at] = params as [string, string, string | null, string, number, number];
         folders.set(id, { id, user_id, parent_id, name, ai_index_mode: 'auto', created_at, updated_at });
-        return { changes: 1 };
-      }
-      if (s.startsWith('UPDATE cloud_doc_folders SET ai_index_mode = $1')) {
-        const [ai_index_mode, updated_at, id, userId] = params as ['auto' | 'pin' | 'exclude', number, string, string];
-        const row = folders.get(id);
-        if (!row || row.user_id !== userId) return { changes: 0 };
-        row.ai_index_mode = ai_index_mode;
-        row.updated_at = updated_at;
-        return { changes: 1 };
-      }
-      if (s.startsWith('UPDATE cloud_doc_folders')) {
-        const [name, parent_id, updated_at, id, userId] = params as [string, string | null, number, string, string];
-        const row = folders.get(id);
-        if (!row || row.user_id !== userId) return { changes: 0 };
-        row.name = name;
-        row.parent_id = parent_id;
-        row.updated_at = updated_at;
-        return { changes: 1 };
-      }
-      if (s.startsWith('UPDATE cloud_docs SET ai_index_mode = $1')) {
-        const [ai_index_mode, ai_summary, id, userId] = params as ['auto' | 'pin' | 'exclude', string, string, string];
-        const row = docs.get(id);
-        if (!row || row.user_id !== userId) return { changes: 0 };
-        row.ai_index_mode = ai_index_mode;
-        row.ai_summary = ai_summary;
         return { changes: 1 };
       }
       if (s.startsWith('INSERT INTO cloud_doc_shares')) {
@@ -277,12 +289,17 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
       BOT_ENCRYPTION_KEY: 'bot-key',
       SERVER_URL: 'http://localhost:19138',
       IMCODES_CLOUD_DOCS_DIR: tmpDir,
+      ONLYOFFICE_ENABLED: 'true',
+      ONLYOFFICE_PUBLIC_URL: 'http://localhost:19138/onlyoffice',
+      ONLYOFFICE_INTERNAL_URL: 'http://onlyoffice:80',
+      ONLYOFFICE_JWT_SECRET: JWT_KEY,
       NODE_ENV: 'test',
     };
     app = buildApp(env, { cloudDocStorage: storage });
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -507,7 +524,8 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     const idx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
     expect(idx.totalMatched).toBe(36);
     expect(idx.truncated).toBe(true);
-    expect(idx.docs.length).toBeLessThanOrEqual(20);
+    expect(idx.docs.length).toBeGreaterThan(0);
+    expect(idx.docs.length).toBeLessThan(36);
     expect(idx.docs[0]?.id).toBe('cdoc_fold_0'); // Pinned item comes first
     expect(idx.foldedFolders.length).toBeGreaterThan(0);
 
@@ -519,6 +537,257 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(promptText.match(/<\/cloud-skill-docs>/g)).toHaveLength(1);
     expect(promptText).not.toContain('<system>');
     expect(promptText).toContain('[CloudDoc: Evil /cloud-skill-docs Guide.md | id=cdoc_fold_0]');
+  });
+
+  it('supports YAML block scalars (|/>), same-text manual summaries, clearing to empty, ONLYOFFICE draft+final save, and concurrent metadata writes', async () => {
+    expect(extractCloudDocAiSummary(`---\ndescription: |\n  Multi-line literal\n  summary text\n---\nBody`, '.md')).toBe('Multi-line literal summary text');
+    expect(extractCloudDocAiSummary(`---\ndescription: >-\n  Folded summary\n  second line\n---\nBody`, '.md')).toBe('Folded summary second line');
+
+    const createRes = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'md',
+        name: 'SKILL.md',
+        content: '---\ndescription: Same exact summary\n---\nBody v1',
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { doc: { id: string; aiSummary?: string; aiSummarySource?: string } };
+    expect(created.doc.aiSummary).toBe('Same exact summary');
+    expect(created.doc.aiSummarySource).toBe('auto');
+
+    // Clear content on auto-source doc -> refreshes aiSummary to empty ''
+    const clearRes = await app.request(`/api/cloud-docs/${created.doc.id}/content`, {
+      method: 'PUT',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '', mode: 'replace' }),
+    });
+    expect(clearRes.status).toBe(200);
+    expect(((await clearRes.json()) as { doc: { aiSummary?: string } }).doc.aiSummary).toBe('');
+
+    // Re-seed auto text, then manually PATCH the EXACT SAME text -> aiSummarySource becomes 'manual'
+    await app.request(`/api/cloud-docs/${created.doc.id}/content`, {
+      method: 'PUT',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '---\ndescription: Same exact summary\n---\nBody v3', mode: 'replace' }),
+    });
+    const manualPatchRes = await app.request(`/api/cloud-docs/${created.doc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiSummary: 'Same exact summary', aiIndexMode: 'pin' }),
+    });
+    expect(manualPatchRes.status).toBe(200);
+    expect(((await manualPatchRes.json()) as { doc: { aiSummarySource?: string } }).doc.aiSummarySource).toBe('manual');
+
+    // Concurrent/subsequent name PATCH without aiIndexMode does NOT reset aiIndexMode or aiSummary
+    const renameRes = await app.request(`/api/cloud-docs/${created.doc.id}`, {
+      method: 'PATCH',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'skill-renamed.md' }),
+    });
+    expect(renameRes.status).toBe(200);
+    const renamed = ((await renameRes.json()) as { doc: { aiIndexMode?: string; aiSummary?: string; aiSummarySource?: string } }).doc;
+    expect(renamed.aiIndexMode).toBe('pin');
+    expect(renamed.aiSummary).toBe('Same exact summary');
+    expect(renamed.aiSummarySource).toBe('manual');
+
+    // Subsequent content edit must NOT overwrite the identical-text manual summary
+    const editAfterManual = await app.request(`/api/cloud-docs/${created.doc.id}/content`, {
+      method: 'PUT',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '---\ndescription: Brand new auto description\n---\nChanged', mode: 'replace' }),
+    });
+    expect(editAfterManual.status).toBe(200);
+    const afterManualDoc = ((await editAfterManual.json()) as { doc: { aiSummary?: string; aiIndexMode?: string } }).doc;
+    expect(afterManualDoc.aiSummary).toBe('Same exact summary');
+    expect(afterManualDoc.aiIndexMode).toBe('pin');
+
+    // Verify ONLYOFFICE status=6 intermediate draft + status=2 final save refreshes auto summary cleanly
+    const ooCreate = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'md', name: 'skill-oo.md', content: 'Initial auto OO line' }),
+    });
+    const ooDoc = ((await ooCreate.json()) as { doc: { id: string; docVersion: number } }).doc;
+    const cfgRes = await app.request(`/api/cloud-docs/${ooDoc.id}/onlyoffice/config`, { headers: bearer('owner-1') });
+    const cfg = (await cfgRes.json()) as { config: { document: { key: string }; editorConfig: { callbackUrl: string } } };
+    const docKey = cfg.config.document.key;
+    const callbackPath = new URL(cfg.config.editorConfig.callbackUrl).pathname;
+    const ooSecret = resolveOnlyOfficeJwtSecret({ ONLYOFFICE_JWT_SECRET: JWT_KEY, JWT_SIGNING_KEY: JWT_KEY });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url: string | URL | Request) => {
+      const content = String(url).includes('draft') ? 'Draft intermediate line' : 'Final OO saved summary';
+      return new Response(Buffer.from(content, 'utf8'), { status: 200 });
+    });
+    const cb6Jwt = signJwt({ status: 6, url: 'http://onlyoffice:80/cache/draft.md', key: docKey }, ooSecret, 300);
+    const cb6 = await app.request(callbackPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: cb6Jwt }),
+    });
+    expect(cb6.status).toBe(200);
+    const cb2Jwt = signJwt({ status: 2, url: 'http://onlyoffice:80/cache/final.md', key: docKey }, ooSecret, 300);
+    const cb2 = await app.request(callbackPath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: cb2Jwt }),
+    });
+    expect(cb2.status).toBe(200);
+    expect(mem.docs.get(ooDoc.id)?.ai_summary).toBe('Final OO saved summary');
+  });
+
+  it('blocks excluded ancestors even under descendant pin or unshared private exclude parents, and preserves budget accurately under <=30 huge docs & 100 folders', async () => {
+    const now = Date.now();
+    // Alice private excluded root -> child auto folder + pin doc + direct share of SKILL.md & sub-folder to Bob
+    mem.folders.set('f_priv_excl', { id: 'f_priv_excl', user_id: 'owner-1', parent_id: null, name: 'PrivateExcl', ai_index_mode: 'exclude', created_at: now, updated_at: now });
+    mem.folders.set('f_child_under_excl', { id: 'f_child_under_excl', user_id: 'owner-1', parent_id: 'f_priv_excl', name: 'skills', ai_index_mode: 'pin', created_at: now, updated_at: now });
+    mem.docs.set('d_own_pin_in_excl', {
+      id: 'd_own_pin_in_excl', user_id: 'owner-1', folder_id: 'f_priv_excl', name: 'OwnPinInExcl.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 10, content_sha256: 'h', storage_key: 'k/1', doc_version: 1, ai_index_mode: 'pin', ai_summary: 'Must be blocked',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    mem.docs.set('d_direct_shared_in_excl', {
+      id: 'd_direct_shared_in_excl', user_id: 'owner-1', folder_id: 'f_priv_excl', name: 'SKILL.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 10, content_sha256: 'h', storage_key: 'k/2', doc_version: 1, ai_index_mode: 'pin', ai_summary: 'Must be blocked for Bob too',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    mem.docs.set('d_sub_shared_in_excl', {
+      id: 'd_sub_shared_in_excl', user_id: 'owner-1', folder_id: 'f_child_under_excl', name: 'sub.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 10, content_sha256: 'h', storage_key: 'k/3', doc_version: 1, ai_index_mode: 'auto', ai_summary: 'Blocked sub-root',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    // Non-excluded private folder -> directly shared SKILL.md (allowed) & shared sub-root "Skills" (auto-matched, path hides private parent)
+    mem.folders.set('f_priv_ok', { id: 'f_priv_ok', user_id: 'owner-1', parent_id: null, name: 'SecretParentName', ai_index_mode: 'auto', created_at: now, updated_at: now });
+    mem.folders.set('f_shared_ok_subroot', { id: 'f_shared_ok_subroot', user_id: 'owner-1', parent_id: 'f_priv_ok', name: 'Skills', ai_index_mode: 'auto', created_at: now, updated_at: now });
+    mem.docs.set('d_direct_shared_ok_skill', {
+      id: 'd_direct_shared_ok_skill', user_id: 'owner-1', folder_id: 'f_priv_ok', name: 'SKILL.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 10, content_sha256: 'h', storage_key: 'k/4', doc_version: 1, ai_index_mode: 'auto', ai_summary: 'Allowed direct SKILL.md',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    mem.docs.set('d_subroot_ok', {
+      id: 'd_subroot_ok', user_id: 'owner-1', folder_id: 'f_shared_ok_subroot', name: 'deploy.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 10, content_sha256: 'h', storage_key: 'k/5', doc_version: 1, ai_index_mode: 'auto', ai_summary: 'Visible shared root',
+      created_at: now, updated_at: now, last_opened_at: null,
+    });
+    mem.shares.set('sh_1', {
+      id: 'sh_1', target_kind: 'doc', target_id: 'd_direct_shared_in_excl', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    mem.shares.set('sh_2', {
+      id: 'sh_2', target_kind: 'folder', target_id: 'f_child_under_excl', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    mem.shares.set('sh_3', {
+      id: 'sh_3', target_kind: 'doc', target_id: 'd_direct_shared_ok_skill', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    mem.shares.set('sh_4', {
+      id: 'sh_4', target_kind: 'folder', target_id: 'f_shared_ok_subroot', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+
+    const aliceIdx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    expect(aliceIdx.docs.map((d) => d.id)).not.toContain('d_own_pin_in_excl');
+    expect(aliceIdx.docs.map((d) => d.id)).not.toContain('d_sub_shared_in_excl');
+
+    const bobIdx = await listCloudSkillDocsIndex(mem.db, 'user-bob');
+    expect(bobIdx.docs.map((d) => d.id).sort()).toEqual(['d_direct_shared_ok_skill', 'd_subroot_ok']);
+    expect(bobIdx.docs.find((d) => d.id === 'd_direct_shared_ok_skill')?.folderPath).toBeNull();
+    expect(bobIdx.docs.find((d) => d.id === 'd_subroot_ok')?.folderPath).toBe('Skills');
+
+    // <=30 docs that exceed 3000 chars: API MUST return truncated:true with foldedFolders matching rendered output
+    mem.folders.clear();
+    mem.docs.clear();
+    mem.shares.clear();
+    mem.folders.set('f_root_big', { id: 'f_root_big', user_id: 'owner-1', parent_id: null, name: 'skills', ai_index_mode: 'auto', created_at: now, updated_at: now });
+    for (let i = 0; i < 30; i += 1) {
+      const fid = `f_sub_${i}`;
+      mem.folders.set(fid, { id: fid, user_id: 'owner-1', parent_id: 'f_root_big', name: `FolderVeryDescriptiveName-${i}`, ai_index_mode: 'auto', created_at: now, updated_at: now });
+      mem.docs.set(`d_big_${i}`, {
+        id: `d_big_${i}`, user_id: 'owner-1', folder_id: fid, name: `LongOperationalSkillGuide-${i}.md`, ext: '.md', mime_type: 'text/markdown',
+        size_bytes: 100, content_sha256: 'h', storage_key: `k/${i}`, doc_version: 1, ai_index_mode: 'auto',
+        ai_summary: 'Detailed troubleshooting steps covering pods, readiness checks, metrics, and safe rollout checkpoints '.slice(0, 100),
+        created_at: now + i, updated_at: now + i, last_opened_at: null,
+      });
+    }
+    const bigIdx = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    expect(bigIdx.totalMatched).toBe(30);
+    expect(bigIdx.truncated).toBe(true);
+    expect(bigIdx.docs.length).toBeGreaterThan(5);
+    expect(bigIdx.docs.length).toBeLessThan(30);
+    expect(bigIdx.foldedFolders.length).toBeGreaterThan(0);
+    const bigRendered = buildStartupCloudSkillDocsText(bigIdx);
+    expect(bigRendered.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+    for (const d of bigIdx.docs) {
+      expect(bigRendered).toContain(d.id);
+    }
+    for (const f of bigIdx.foldedFolders) {
+      expect(bigRendered).toContain(f.id);
+    }
+
+    // Standalone renderer with 100 foldedFolders preserves meaningful docs + bounded folder hints
+    const manyFoldedRendered = buildStartupCloudSkillDocsText({
+      docs: bigIdx.docs,
+      foldedFolders: Array.from({ length: 100 }, (_, i) => ({
+        id: `fld_extra_${i}`, name: `OverflowSkillFolder-${i}`, docCount: 3, shared: false, ownerName: null,
+      })),
+      totalMatched: 300,
+      truncated: true,
+    });
+    expect(manyFoldedRendered.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+    expect(manyFoldedRendered).toContain('More skill folders (300 matched;');
+    expect(manyFoldedRendered).toContain('fld_extra_0');
+    expect(manyFoldedRendered).toContain(bigIdx.docs[0]!.id);
+    expect(manyFoldedRendered.endsWith('\n</cloud-skill-docs>')).toBe(true);
+  });
+
+  it('validates download-ticket sva equality vs second-rounded iat under frozen clock', async () => {
+    vi.useFakeTimers();
+    const revokeMs = 1_700_000_000_200;
+    vi.setSystemTime(revokeMs - 50);
+
+    const storageKey = buildCloudDocStorageKey('owner-1', 'cdoc_clk_1', 1);
+    mem.docs.set('cdoc_clk_1', {
+      id: 'cdoc_clk_1', user_id: 'owner-1', folder_id: null, name: 'Guide.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 5, content_sha256: 'h', storage_key: storageKey, doc_version: 1, ai_index_mode: 'auto', ai_summary: '',
+      created_at: revokeMs, updated_at: revokeMs, last_opened_at: null,
+    });
+    await storage.write(storageKey, Buffer.from('hello', 'utf8'));
+
+    // Mint old ticket before session revocation
+    const oldMint = await app.request('/api/cloud-docs/cdoc_clk_1/download-ticket', {
+      method: 'POST',
+      headers: bearer('owner-1'),
+    });
+    expect(oldMint.status).toBe(200);
+    const { downloadPath: oldPath } = (await oldMint.json()) as { downloadPath: string };
+
+    // Revoke sessions mid-second (1_700_000_000_200 ms) and simulate same-second re-login at .500 ms
+    vi.setSystemTime(revokeMs + 300);
+    mem.users.get('owner-1')!.sessions_valid_after = revokeMs;
+
+    // Same-second old ticket must be rejected (403)
+    expect((await app.request(oldPath)).status).toBe(403);
+
+    // Same-second NEW ticket after re-login must succeed (200) despite Math.floor(now/1000)*1000 < sva
+    const reAuthBearer = {
+      Authorization: `Bearer ${signJwt({ sub: 'owner-1', role: 'member', iat: Math.ceil(revokeMs / 1000) }, JWT_KEY, 3600)}`,
+    };
+    const newMint = await app.request('/api/cloud-docs/cdoc_clk_1/download-ticket', {
+      method: 'POST',
+      headers: reAuthBearer,
+    });
+    expect(newMint.status).toBe(200);
+    const { downloadPath: newPath } = (await newMint.json()) as { downloadPath: string };
+    expect((await app.request(newPath)).status).toBe(200);
+
+    // Disabling user blocks ticket immediately
+    mem.users.get('owner-1')!.status = 'disabled';
+    expect((await app.request(newPath)).status).toBe(403);
   });
 
   it('supports shared ?folderId filtering, batched owner/folder queries (no N+1), and sva download-ticket revocation', async () => {

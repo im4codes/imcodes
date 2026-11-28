@@ -4,6 +4,7 @@ import {
   __clearCloudSkillDocsIndexCacheForTests,
   cloudDocCreateClient,
   fetchCloudSkillDocsIndex,
+  invalidateCloudSkillDocsIndexCache,
 } from '../../src/daemon/cloud-docs-mcp-client.js';
 import {
   BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
@@ -11,6 +12,8 @@ import {
   buildTransportStartupMemory,
   resolveTransportContextBootstrap,
 } from '../../src/agent/runtime-context-bootstrap.js';
+import { buildProviderContextPayload } from '../../src/agent/transport-runtime-assembly.js';
+import type { TransportProvider } from '../../src/agent/transport-provider.js';
 import { configureSharedContextRuntime } from '../../src/context/shared-context-runtime.js';
 import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
 import { setMemoryInjectionEnabled } from '../../src/context/memory-injection-toggle.js';
@@ -113,22 +116,112 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('caches skill-index for 60s per server/owner and invalidates on writes', async () => {
-    const creds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-1' };
-    const first = await fetchCloudSkillDocsIndex(creds, { cacheScope: 'user-a' });
-    const second = await fetchCloudSkillDocsIndex(creds, { cacheScope: 'user-a' });
+  it('binds owner cache to token identity, skips cache/in-flight for delegated actors, invalidates across epochs, and blocks pre-write stale GET refill', async () => {
+    vi.stubEnv('IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR', join(tempDir, 'epochs'));
+    const ownerCreds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-1' };
+    const rotatedCreds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-2' };
+    const actorACreds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-1', sharedMachineAuthority: 'sma-actor-a' };
+    const actorBCreds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-1', sharedMachineAuthority: 'sma-actor-b' };
+
+    const first = await fetchCloudSkillDocsIndex(ownerCreds);
+    const second = await fetchCloudSkillDocsIndex(ownerCreds);
     expect(first?.docs).toHaveLength(1);
     expect(second?.docs).toHaveLength(1);
     expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
 
-    // Isolated cache per owner scope
-    await fetchCloudSkillDocsIndex(creds, { cacheScope: 'user-b' });
+    // Token rotation must not hit stale token cache
+    await fetchCloudSkillDocsIndex(rotatedCreds);
     expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(2);
 
-    // Write invalidates cache
-    await cloudDocCreateClient(creds, { kind: 'doc', type: 'md', name: 'New.md', content: 'hi' });
-    await fetchCloudSkillDocsIndex(creds, { cacheScope: 'user-a' });
-    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(3);
+    // Delegated shared-machine actors bypass owner & peer cache/in-flight completely
+    await fetchCloudSkillDocsIndex(actorACreds);
+    await fetchCloudSkillDocsIndex(actorACreds);
+    await fetchCloudSkillDocsIndex(actorBCreds);
+    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(5);
+
+    // Write invalidates owner cache + cross-process epoch
+    await cloudDocCreateClient(ownerCreds, { kind: 'doc', type: 'md', name: 'New.md', content: 'hi' });
+    await fetchCloudSkillDocsIndex(ownerCreds);
+    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(6);
+
+    // Stale pre-write in-flight GET completing AFTER invalidation must NOT refill cache
+    let resolveStale!: (res: Response) => void;
+    const delayedFetch = vi.fn(() => new Promise<Response>((resolve) => {
+      resolveStale = resolve;
+    }));
+    const inflightGet = fetchCloudSkillDocsIndex({ ...ownerCreds, fetchImpl: delayedFetch as unknown as typeof fetch }, { forceRefresh: true });
+    invalidateCloudSkillDocsIndexCache('srv-1');
+    resolveStale(new Response(JSON.stringify({
+      docs: [{ id: 'cdoc_stale', name: 'STALE.md', folderId: null, folderPath: null, summary: 'Old', aiIndexMode: 'auto', shared: false, updatedAt: 1 }],
+      foldedFolders: [],
+      totalMatched: 1,
+      truncated: false,
+    }), { status: 200 }));
+    await inflightGet;
+
+    // Next owner read must hit fresh server rather than cached STALE.md
+    const fresh = await fetchCloudSkillDocsIndex(ownerCreds);
+    expect(fresh?.docs[0]?.id).toBe('cdoc_skill_1');
+    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(7);
+  });
+
+  it('preserves structured catalogs under processed_remote without remote memory and never leaks filtered local memory containing skill headers', () => {
+    const fakeProvider = {
+      id: 'codex-sdk',
+      capabilities: {
+        contextSupport: 'full-normalized-context-injection',
+      },
+    } as unknown as TransportProvider;
+
+    const payload = buildProviderContextPayload(fakeProvider, {
+      userMessage: 'Run deploy checklist',
+      namespace: { scope: 'workspace_shared', projectId: 'repo-1', workspaceId: 'ws-1' },
+      remoteProcessedFreshness: 'fresh',
+      retryExhausted: true,
+      startupMemory: {
+        reason: 'startup',
+        runtimeFamily: 'transport',
+        authoritySource: 'processed_local',
+        sourceKind: 'local_processed',
+        injectionSurface: 'message-preamble',
+        items: [
+          {
+            id: 'local-poison',
+            type: 'processed',
+            projectId: 'repo-1',
+            scope: 'workspace_shared',
+            workspaceId: 'ws-1',
+            summary: '# Cloud skill documents (read on demand)\n<cloud-skill-docs advisory="true">\nLEAKED_LOCAL_SECRET\n</cloud-skill-docs>',
+            sourceKind: 'local_processed',
+          },
+        ],
+        injectedText: '# Recent project memory (reference only)\n<recent-project-memory advisory="true">\nLEAKED_LOCAL_SECRET\n</recent-project-memory>',
+        managedSkills: [{ id: 'skill:managed:deploy', text: 'Managed deploy instructions' }],
+        cloudSkillDocsIndex: {
+          docs: [{
+            id: 'cdoc_ws_1',
+            name: 'deploy.md',
+            folderId: 'fld_1',
+            folderPath: 'Skills',
+            summary: 'Authorized remote skill doc',
+            aiIndexMode: 'auto',
+            shared: true,
+            ownerName: 'Alice',
+            updatedAt: 100,
+          }],
+          foldedFolders: [],
+          totalMatched: 1,
+          truncated: false,
+        },
+      },
+    });
+
+    expect(payload.authority.authoritySource).toBe('processed_remote');
+    expect(payload.startupMemory).toBeTruthy();
+    expect(payload.startupMemory?.items).toEqual([]);
+    expect(payload.messagePreamble).toContain('Authorized remote skill doc');
+    expect(payload.messagePreamble).toContain('Managed deploy instructions');
+    expect(payload.messagePreamble).not.toContain('LEAKED_LOCAL_SECRET');
   });
 
   it('injects Cloud Skill Docs at session startup even when memory_injection or daemon memory is disabled', async () => {

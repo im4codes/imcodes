@@ -1,3 +1,4 @@
+import type { CloudSkillDocIndexResponse } from './cloud-docs.js';
 import type { MemoryScoringWeights } from './memory-scoring.js';
 import type { ActivityGeneration } from './session-activity-types.js';
 import type {
@@ -113,6 +114,11 @@ export type MemoryRecallInjectionSurface =
   | 'system-text'
   | 'message-preamble';
 
+export interface TransportManagedSkillEntry {
+  id: string;
+  text: string;
+}
+
 export interface TransportMemoryRecallArtifact {
   reason: 'message' | 'startup';
   injectedText: string;
@@ -124,6 +130,10 @@ export interface TransportMemoryRecallArtifact {
   sourceKind?: MemoryRecallSourceKind;
   /** True when the artifact only carries Managed Skills (no historical memory items). */
   managedSkillsOnly?: boolean;
+  /** Structured Managed Skills entries so authority filtering re-renders from data rather than scraping injectedText. */
+  managedSkills?: TransportManagedSkillEntry[];
+  /** Structured Cloud Skill Docs index so authority filtering re-renders cleanly without scraping injectedText. */
+  cloudSkillDocsIndex?: CloudSkillDocIndexResponse;
 }
 
 /**

@@ -12,11 +12,13 @@ import {
   commitCloudDocContent,
   createCloudDocFolder,
   deleteCloudDocFolderTree,
+  getCloudDocById,
   insertCloudDoc,
   listRecentDocumentsRaw,
   listSharedCloudItemsForUser,
   resolveCloudDocAccess,
   revokeCloudDocShare,
+  updateCloudDocMetadata,
   upsertCloudDocShare,
 } from '../src/db/cloud-docs.js';
 
@@ -242,5 +244,92 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
 
     const memberVisible = await listRecentDocumentsRaw(db, 'cd-member', 10);
     expect(memberVisible.map((r) => r.id)).toEqual(['rdoc_member_pdf']);
+  });
+
+  it('migration 122 recovery, single-statement atomic metadata/CAS updates, and ai_summary_source preservation in PostgreSQL', async () => {
+    const folder = await createCloudDocFolder(db, { userId: 'cd-owner', name: 'PgSkillFolder' });
+    const autoDoc = await insertCloudDoc(db, {
+      id: 'cd-pg-ai-1',
+      userId: 'cd-owner',
+      folderId: folder.id,
+      name: 'SKILL.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 32,
+      contentSha256: 'sha1',
+      storageKey: 'cd-owner/cd-pg-ai-1/v1',
+      aiSummary: 'Auto v1',
+      aiSummarySource: 'auto',
+    });
+    expect(autoDoc.ai_index_mode).toBe('auto');
+    expect(autoDoc.ai_summary).toBe('Auto v1');
+    expect(autoDoc.ai_summary_source).toBe('auto');
+
+    // Partial-DDL rollback & retry on populated rows preserves existing data
+    await db.exec(`
+      DROP INDEX IF EXISTS idx_cloud_docs_user_ai_pin;
+      ALTER TABLE cloud_docs DROP COLUMN IF EXISTS ai_summary_source;
+    `);
+    await db.execute("DELETE FROM _migrations WHERE name = '122_cloud_doc_ai_skill_index.sql'");
+    await runMigrations(db);
+    const recovered = await getCloudDocById(db, 'cd-pg-ai-1', 'cd-owner');
+    expect(recovered?.ai_summary).toBe('Auto v1');
+    expect(recovered?.ai_summary_source).toBe('auto');
+
+    // Concurrent metadata updates touching disjoint fields (rename vs aiIndexMode) do NOT overwrite each other
+    const [renamed, moded] = await Promise.all([
+      updateCloudDocMetadata(db, { userId: 'cd-owner', docId: 'cd-pg-ai-1', name: 'skill-updated.md', expectedVersion: 1 }),
+      updateCloudDocMetadata(db, { userId: 'cd-owner', docId: 'cd-pg-ai-1', aiIndexMode: 'pin', expectedVersion: 1 }),
+    ]);
+    expect(renamed).toBeTruthy();
+    expect(moded).toBeTruthy();
+    const afterConcurrentMeta = await getCloudDocById(db, 'cd-pg-ai-1', 'cd-owner');
+    expect(afterConcurrentMeta?.name).toBe('skill-updated.md');
+    expect(afterConcurrentMeta?.ai_index_mode).toBe('pin');
+
+    // Auto-source clears to '' cleanly on empty content commit
+    const clearedCommit = await commitCloudDocContent(db, {
+      docId: 'cd-pg-ai-1',
+      userId: 'cd-owner',
+      expectedVersion: 1,
+      bumpVersion: true,
+      newStorageKey: 'cd-owner/cd-pg-ai-1/v2',
+      sizeBytes: 0,
+      contentSha256: 'emptysha',
+      autoAiSummary: '',
+    });
+    expect(clearedCommit.status).toBe('committed');
+    if (clearedCommit.status === 'committed') {
+      expect(clearedCommit.doc.ai_summary).toBe('');
+      expect(clearedCommit.doc.ai_summary_source).toBe('auto');
+      expect(clearedCommit.doc.ai_index_mode).toBe('pin');
+    }
+
+    // Manual summary (even with same text) survives subsequent auto content commits
+    const manualPatched = await updateCloudDocMetadata(db, {
+      userId: 'cd-owner',
+      docId: 'cd-pg-ai-1',
+      aiSummary: 'Pinned operator note',
+      expectedVersion: 2,
+    });
+    expect(manualPatched?.ai_summary_source).toBe('manual');
+
+    const postManualCommit = await commitCloudDocContent(db, {
+      docId: 'cd-pg-ai-1',
+      userId: 'cd-owner',
+      expectedVersion: 2,
+      bumpVersion: true,
+      newStorageKey: 'cd-owner/cd-pg-ai-1/v3',
+      sizeBytes: 50,
+      contentSha256: 'v3sha',
+      autoAiSummary: 'Different auto summary',
+    });
+    expect(postManualCommit.status).toBe('committed');
+    if (postManualCommit.status === 'committed') {
+      expect(postManualCommit.doc.ai_summary).toBe('Pinned operator note');
+      expect(postManualCommit.doc.ai_summary_source).toBe('manual');
+    }
+
+    await deleteCloudDocFolderTree(db, 'cd-owner', folder.id);
   });
 });

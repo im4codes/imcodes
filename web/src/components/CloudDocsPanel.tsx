@@ -39,8 +39,9 @@ import {
   type SharedCloudFolderItem,
   getCloudDocExt,
   getCloudDocMeta,
-  isDefaultSkillDocName,
-  isDefaultSkillFolderName,
+  evaluateCloudDocFolderSkillChain,
+  isCloudDocSkillDocAutoMatched,
+  isCloudDocSkillDocIncluded,
   isMarkdownFilePath,
   isSupportedCloudDocFilename,
   normalizeCloudDocAiIndexMode,
@@ -441,33 +442,6 @@ function formatTime(ts: number | null | undefined): string {
   } catch {
     return '';
   }
-}
-
-function evaluateFolderAiIndex<T extends { id: string; parentId: string | null; name: string; aiIndexMode?: CloudDocAiIndexMode }>(
-  folderId: string | null | undefined,
-  folderMap: ReadonlyMap<string, T>,
-  isRootFolder: (folder: T) => boolean,
-): { excluded: boolean; indexed: boolean } {
-  let curId = folderId ?? null;
-  const visited = new Set<string>();
-  let excluded = false;
-  let indexed = false;
-  while (curId && !visited.has(curId) && visited.size < 64) {
-    visited.add(curId);
-    const folder = folderMap.get(curId);
-    if (!folder) break;
-    const mode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
-    if (mode === 'exclude') {
-      excluded = true;
-    } else if (!excluded) {
-      if (mode === 'pin' || (mode === 'auto' && isRootFolder(folder) && isDefaultSkillFolderName(folder.name))) {
-        indexed = true;
-      }
-    }
-    if (!folder.parentId || !folderMap.has(folder.parentId)) break;
-    curId = folder.parentId;
-  }
-  return { excluded, indexed: !excluded && indexed };
 }
 
 function resolveNextAiIndexMode(mode: CloudDocAiIndexMode, autoMatched: boolean): CloudDocAiIndexMode {
@@ -1305,7 +1279,7 @@ export function CloudDocsPanel({
 
   const getFolderAutoIndexed = useCallback(
     (folder: CloudDocFolder): boolean => (
-      evaluateFolderAiIndex(folder.id, folderMap, (f) => !f.parentId).indexed
+      evaluateCloudDocFolderSkillChain(folder.id, folderMap, (f) => !f.parentId).indexed
       && normalizeCloudDocAiIndexMode(folder.aiIndexMode) === 'auto'
     ),
     [folderMap],
@@ -1313,8 +1287,8 @@ export function CloudDocsPanel({
 
   const getDocAutoIndexed = useCallback(
     (doc: CloudDocItem): boolean => {
-      const folderEval = evaluateFolderAiIndex(doc.folderId, folderMap, (f) => !f.parentId);
-      return !folderEval.excluded && (folderEval.indexed || isDefaultSkillDocName(doc.name));
+      const folderEval = evaluateCloudDocFolderSkillChain(doc.folderId, folderMap, (f) => !f.parentId);
+      return isCloudDocSkillDocAutoMatched(doc, folderEval);
     },
     [folderMap],
   );
@@ -3141,7 +3115,7 @@ export function CloudDocsPanel({
                   </div>
                 )}
                 {visibleSharedFolders.map((folder) => {
-                  const sharedFolderIndexed = evaluateFolderAiIndex(
+                  const sharedFolderIndexed = evaluateCloudDocFolderSkillChain(
                     folder.id,
                     sharedFolderMap,
                     (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
@@ -3190,17 +3164,14 @@ export function CloudDocsPanel({
                   );
                 })}
                 {visibleSharedDocs.map((doc) => {
-                  const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
                   const sharedFolderEval = doc.folderId && sharedFolderMap.has(doc.folderId)
-                    ? evaluateFolderAiIndex(
+                    ? evaluateCloudDocFolderSkillChain(
                         doc.folderId,
                         sharedFolderMap,
                         (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
                       )
-                    : { excluded: false, indexed: false };
-                  const sharedDocIndexed =
-                    docMode === 'pin'
-                    || (docMode === 'auto' && !sharedFolderEval.excluded && (sharedFolderEval.indexed || isDefaultSkillDocName(doc.name)));
+                    : null;
+                  const sharedDocIndexed = isCloudDocSkillDocIncluded(doc, sharedFolderEval);
                   return (
                   <div
                     key={doc.id}
@@ -3294,7 +3265,7 @@ export function CloudDocsPanel({
             {visibleFolders.map((folder) => {
               const isMenuOpen = openMenu?.kind === 'folder' && openMenu.id === folder.id;
               const folderMode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
-              const folderEval = evaluateFolderAiIndex(folder.id, folderMap, (f) => !f.parentId);
+              const folderEval = evaluateCloudDocFolderSkillChain(folder.id, folderMap, (f) => !f.parentId);
               return (
                 <div
                   key={folder.id}
@@ -3396,9 +3367,9 @@ export function CloudDocsPanel({
             {visibleDocs.map((doc) => {
               const isMenuOpen = openMenu?.kind === 'doc' && openMenu.id === doc.id;
               const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
-              const folderEval = evaluateFolderAiIndex(doc.folderId, folderMap, (f) => !f.parentId);
-              const docAutoIndexed = !folderEval.excluded && (folderEval.indexed || isDefaultSkillDocName(doc.name));
-              const docIndexed = docMode === 'pin' || (docMode === 'auto' && docAutoIndexed);
+              const folderEval = evaluateCloudDocFolderSkillChain(doc.folderId, folderMap, (f) => !f.parentId);
+              const docAutoIndexed = isCloudDocSkillDocAutoMatched(doc, folderEval);
+              const docIndexed = isCloudDocSkillDocIncluded(doc, folderEval);
               return (
                 <div
                   key={doc.id}

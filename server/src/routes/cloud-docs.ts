@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env } from '../env.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
-import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
@@ -181,7 +181,7 @@ export interface CloudDocDownloadTicketClaims {
 }
 
 export function signCloudDocDownloadTicket(
-  claims: Omit<CloudDocDownloadTicketClaims, 'type' | 'jti' | 'iat' | 'exp'>,
+  claims: Omit<CloudDocDownloadTicketClaims, 'type' | 'jti' | 'exp'>,
   signingKey: string,
   ttlSeconds = CLOUD_DOC_DOWNLOAD_TICKET_TTL_SECONDS,
 ): string {
@@ -395,30 +395,6 @@ async function deriveAutoAiSummaryFromBytes(ext: string, bytes: Buffer): Promise
   }
 }
 
-async function resolveUpdatedAutoAiSummary(
-  storage: CloudDocStorage,
-  current: CloudDocRow,
-  nextExt: string,
-  nextBytes: Buffer,
-): Promise<string | undefined> {
-  const nextAuto = await deriveAutoAiSummaryFromBytes(nextExt, nextBytes);
-  const existingSummary = typeof current.ai_summary === 'string' ? current.ai_summary.trim() : '';
-  if (!existingSummary) {
-    return nextAuto || undefined;
-  }
-  if (!nextAuto) return undefined;
-  try {
-    const oldBytes = await storage.read(current.storage_key);
-    const oldAuto = await deriveAutoAiSummaryFromBytes(current.ext, oldBytes);
-    if (oldAuto && existingSummary === oldAuto) {
-      return nextAuto;
-    }
-  } catch {
-    // Old blob missing/unreadable; preserve existing non-empty summary
-  }
-  return undefined;
-}
-
 async function persistNewCloudDoc(
   c: RouteContext,
   storage: CloudDocStorage,
@@ -454,7 +430,8 @@ async function persistNewCloudDoc(
       sizeBytes: writeResult.sizeBytes,
       contentSha256: writeResult.sha256,
       storageKey,
-      ...(aiSummary ? { aiSummary } : {}),
+      aiSummary,
+      aiSummarySource: 'auto',
     });
     return { row, bytesWritten: writeResult.sizeBytes };
   } catch (err) {
@@ -481,12 +458,7 @@ async function commitUpdatedCloudDocBytes(
 ): Promise<{ doc: CloudDocRow; bytesWritten: number } | Response> {
   const nextVersion = params.currentVersion + 1;
   const newStorageKey = buildCloudDocStorageKey(params.current.user_id, params.current.id, nextVersion);
-  const aiSummary = await resolveUpdatedAutoAiSummary(
-    storage,
-    params.current,
-    params.ext ?? params.current.ext,
-    params.nextBytes,
-  );
+  const autoAiSummary = await deriveAutoAiSummaryFromBytes(params.ext ?? params.current.ext, params.nextBytes);
   let writeResult: { sizeBytes: number; sha256: string };
   try {
     writeResult = await storage.write(newStorageKey, params.nextBytes);
@@ -508,7 +480,7 @@ async function commitUpdatedCloudDocBytes(
       mimeType: params.mimeType,
       folderId: params.folderId,
       hasFolderId: params.hasFolderId,
-      ...(aiSummary !== undefined ? { aiSummary } : {}),
+      autoAiSummary,
     });
     if (committed.status === 'conflict') {
       await storage.delete(newStorageKey).catch(() => {});
@@ -1440,8 +1412,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         current.id,
         isFinalSave ? currentVersion + 1 : currentVersion,
       );
-      const aiSummary = isFinalSave
-        ? await resolveUpdatedAutoAiSummary(storage, current, current.ext, bytes)
+      const autoAiSummary = isFinalSave
+        ? await deriveAutoAiSummaryFromBytes(current.ext, bytes)
         : undefined;
 
       let writeResult: { sizeBytes: number; sha256: string };
@@ -1460,7 +1432,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
           newStorageKey,
           sizeBytes: writeResult.sizeBytes,
           contentSha256: writeResult.sha256,
-          ...(aiSummary !== undefined ? { aiSummary } : {}),
+          ...(autoAiSummary !== undefined ? { autoAiSummary } : {}),
         });
         if (committed.status === 'conflict') {
           if (newStorageKey !== current.storage_key) {
@@ -1701,6 +1673,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         userId: auth.userId,
         inline,
         sva: userAccess.sessionsValidAfter,
+        iat: alignedSessionIssuedAt(userAccess.sessionsValidAfter),
       },
       c.env.JWT_SIGNING_KEY,
     );
@@ -1721,11 +1694,17 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     }
 
     const userAccess = await loadUserAccess(c.env.DB, claims.userId);
-    const userDecision = evaluateUserAccess(userAccess, claims.iat);
+    const hasSvaClaim = typeof claims.sva === 'number' && Number.isFinite(claims.sva);
+    const userDecision = hasSvaClaim
+      ? evaluateUserAccess(userAccess)
+      : evaluateUserAccess(
+          userAccess,
+          typeof claims.iat === 'number' && Number.isFinite(claims.iat) ? claims.iat : -1,
+        );
     if (!userDecision.ok) {
       return c.json({ error: userDecision.code }, 403);
     }
-    if (claims.sva !== undefined && userAccess && userAccess.sessionsValidAfter > claims.sva) {
+    if (hasSvaClaim && (!userAccess || claims.sva !== userAccess.sessionsValidAfter)) {
       return c.json({ error: userStatusDenialCode(USER_STATUS.DISABLED) }, 403);
     }
 

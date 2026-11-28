@@ -2656,13 +2656,15 @@ describe('CloudDocsPanel', () => {
   it('renders AI Skill badges for auto-matched/pinned items and toggles AI index mode on folders and docs', async () => {
     expect(readFileSync(stylesPath, 'utf8')).toContain('.cloud-docs-badge.is-ai');
     const skillFolder = makeFolder({ id: 'fld-skills', name: 'Skills', aiIndexMode: 'auto' });
+    const excludedFolder = makeFolder({ id: 'fld-excl', name: 'Archive', aiIndexMode: 'exclude' });
     const normalFolder = makeFolder({ id: 'fld-plain', name: 'Finance', aiIndexMode: 'auto' });
     const pinnedDoc = makeDoc({ id: 'doc-pin', name: 'Playbook.docx', aiIndexMode: 'pin', aiSummary: 'Runbook' });
+    const pinnedUnderExcluded = makeDoc({ id: 'doc-pin-excl', folderId: 'fld-excl', name: 'BlockedPin.md', aiIndexMode: 'pin' });
     const normalDoc = makeDoc({ id: 'doc-plain', name: 'Budget.xlsx', aiIndexMode: 'auto' });
 
     listCloudDocsApiMock.mockResolvedValue({
-      folders: [skillFolder, normalFolder],
-      docs: [pinnedDoc, normalDoc],
+      folders: [skillFolder, excludedFolder, normalFolder],
+      docs: [pinnedDoc, pinnedUnderExcluded, normalDoc],
       sharedFolders: [],
       sharedDocs: [],
     });
@@ -2681,6 +2683,14 @@ describe('CloudDocsPanel', () => {
     });
     expect(screen.queryByTestId('cloud-folder-ai-badge-fld-plain')).toBeNull();
     expect(screen.queryByTestId('cloud-doc-ai-badge-doc-plain')).toBeNull();
+
+    // Descendant pin inside an excluded ancestor must NOT show AI Skill badge
+    fireEvent.click(screen.getByText('Archive'));
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-doc-row-doc-pin-excl')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('cloud-doc-ai-badge-doc-pin-excl')).toBeNull();
+    fireEvent.click(screen.getByText('Root'));
 
     // Pin normal folder via overflow menu
     fireEvent.click(screen.getByTestId('cloud-folder-more-fld-plain'));

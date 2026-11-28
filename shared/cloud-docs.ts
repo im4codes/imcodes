@@ -76,6 +76,8 @@ export type CloudDocEditMode = (typeof CLOUD_DOC_EDIT_MODES)[number];
 
 export const CLOUD_DOC_AI_INDEX_MODES = ['auto', 'pin', 'exclude'] as const;
 export type CloudDocAiIndexMode = (typeof CLOUD_DOC_AI_INDEX_MODES)[number];
+export const CLOUD_DOC_AI_SUMMARY_SOURCES = ['auto', 'manual'] as const;
+export type CloudDocAiSummarySource = (typeof CLOUD_DOC_AI_SUMMARY_SOURCES)[number];
 export const CLOUD_DOC_AI_SUMMARY_MAX_CHARS = 120;
 export const CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS = 100;
 export const CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS = 30;
@@ -102,6 +104,70 @@ export function isCloudDocAiIndexMode(value: unknown): value is CloudDocAiIndexM
 
 export function normalizeCloudDocAiIndexMode(value: unknown): CloudDocAiIndexMode {
   return isCloudDocAiIndexMode(value) ? value : 'auto';
+}
+
+export function normalizeCloudDocAiSummarySource(value: unknown): CloudDocAiSummarySource {
+  return value === 'manual' ? 'manual' : 'auto';
+}
+
+export interface CloudDocSkillFolderEval {
+  excluded: boolean;
+  indexed: boolean;
+  folderPath: string;
+}
+
+export function evaluateCloudDocFolderSkillChain<
+  T extends { id: string; parentId: string | null; name: string; aiIndexMode?: CloudDocAiIndexMode },
+>(
+  folderId: string | null | undefined,
+  folderMap: ReadonlyMap<string, T>,
+  isRootFolder: (folder: T) => boolean,
+): CloudDocSkillFolderEval {
+  if (!folderId) return { excluded: false, indexed: false, folderPath: '' };
+  const names: string[] = [];
+  let curId: string | null = folderId;
+  const visited = new Set<string>();
+  let excluded = false;
+  let indexed = false;
+
+  while (curId && !visited.has(curId) && visited.size < 64) {
+    visited.add(curId);
+    const folder = folderMap.get(curId);
+    if (!folder) break;
+    names.unshift(folder.name);
+    const mode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+    if (mode === 'exclude') {
+      excluded = true;
+    } else if (!excluded) {
+      if (mode === 'pin' || (mode === 'auto' && isRootFolder(folder) && isDefaultSkillFolderName(folder.name))) {
+        indexed = true;
+      }
+    }
+    if (!folder.parentId || !folderMap.has(folder.parentId)) break;
+    curId = folder.parentId;
+  }
+
+  return {
+    excluded,
+    indexed: !excluded && indexed,
+    folderPath: names.join('/'),
+  };
+}
+
+export function isCloudDocSkillDocAutoMatched(
+  doc: { name: string },
+  folderEval: Pick<CloudDocSkillFolderEval, 'excluded' | 'indexed'> | null,
+): boolean {
+  return !folderEval?.excluded && (Boolean(folderEval?.indexed) || isDefaultSkillDocName(doc.name));
+}
+
+export function isCloudDocSkillDocIncluded(
+  doc: { name: string; aiIndexMode?: CloudDocAiIndexMode },
+  folderEval: Pick<CloudDocSkillFolderEval, 'excluded' | 'indexed'> | null,
+): boolean {
+  const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+  if (docMode === 'exclude' || folderEval?.excluded) return false;
+  return docMode === 'pin' || isCloudDocSkillDocAutoMatched(doc, folderEval);
 }
 
 export function isDefaultSkillFolderName(name: string): boolean {
@@ -141,19 +207,35 @@ function parseFrontmatterDescription(content: string): { description: string | n
   if (!fmMatch) return { description: null, body: content };
   const fmBlock = fmMatch[1] ?? '';
   const body = content.slice(fmMatch[0].length);
-  const descMatch = /(?:^|\r?\n)description\s*:\s*([^\r\n]+)/i.exec(fmBlock);
-  if (!descMatch?.[1]) return { description: null, body };
-  const raw = descMatch[1].trim();
-  // Ignore YAML block scalar markers with empty inline text
-  if (raw === '|' || raw === '>' || raw === '|-' || raw === '>-') {
-    return { description: null, body };
+  const fmLines = fmBlock.split(/\r?\n/);
+  for (let i = 0; i < fmLines.length; i += 1) {
+    const line = fmLines[i] ?? '';
+    const keyMatch = /^description\s*:\s*(.*)$/i.exec(line);
+    if (!keyMatch) continue;
+    const raw = (keyMatch[1] ?? '').trim();
+    if (!raw) return { description: null, body };
+    if (/^(?:[|>][+-]?\d*|[|>]\d*[+-]?)(?:\s+#.*)?$/.test(raw)) {
+      const blockLines: string[] = [];
+      for (let j = i + 1; j < fmLines.length; j += 1) {
+        const sub = fmLines[j] ?? '';
+        if (!sub.trim()) {
+          blockLines.push('');
+          continue;
+        }
+        if (!/^[ \t]+/.test(sub)) break;
+        blockLines.push(sub.trim());
+      }
+      const joined = blockLines.filter(Boolean).join(' ').trim();
+      return { description: joined || null, body };
+    }
+    const unquoted =
+      (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
+      || (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
+        ? raw.slice(1, -1)
+        : raw;
+    return { description: unquoted.trim() || null, body };
   }
-  const unquoted =
-    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
-    || (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
-      ? raw.slice(1, -1)
-      : raw;
-  return { description: unquoted.trim() || null, body };
+  return { description: null, body };
 }
 
 export function extractCloudDocAiSummary(content: string, ext: string): string {
@@ -339,6 +421,7 @@ export interface CloudDocItem {
   docVersion: number;
   aiIndexMode?: CloudDocAiIndexMode;
   aiSummary?: string;
+  aiSummarySource?: CloudDocAiSummarySource;
   createdAt: number;
   updatedAt: number;
   lastOpenedAt: number | null;

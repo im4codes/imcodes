@@ -1,6 +1,9 @@
 import type { ProcessedContextClass, ProcessedContextProjectionStatus } from './context-types.js';
 import {
   CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
+  CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
+  type CloudSkillDocIndexFolderSummary,
+  type CloudSkillDocIndexItem,
   type CloudSkillDocIndexResponse,
   formatCloudDocCitation,
   sanitizeCloudDocAiSummary,
@@ -72,6 +75,26 @@ export function buildStartupProjectMemoryText(items: ReadonlyArray<Pick<RelatedP
   return `${STARTUP_PROJECT_MEMORY_HEADER}\n<recent-project-memory advisory="true">\n${lines.join('\n')}\n</recent-project-memory>`;
 }
 
+export function renderStartupManagedSkillsText(
+  entries: ReadonlyArray<{ id: string; text: string }>,
+): string {
+  if (entries.length === 0) return '';
+  return [
+    STARTUP_SKILL_INDEX_HEADER,
+    '<startup-skills-index advisory="true">',
+    'Managed entries are bounded metadata only. When a user invokes one, call capability_status with the exact capabilityId and activate:true. If the named Skill is absent from this budgeted catalog, call capability_list with a narrow query first; legacy entries remain read-on-demand hints.',
+    ...entries.map((entry) => [
+      `- [skill] ${formatRelatedPastWorkSummary(entry.id, 120)}`,
+      entry.text,
+    ].join('\n')),
+    '</startup-skills-index>',
+  ].join('\n');
+}
+
+const CLOUD_SKILL_DOCS_FOOTER =
+  'Read skill bodies on demand via cloud_docs(["read", "<docId>"]). Other docs can be searched via cloud_docs(["list", "--search", "<query>"]).';
+const CLOUD_SKILL_DOCS_FOLDED_SOFT_RESERVE_CHARS = 360;
+
 function sanitizePromptPathLabel(raw: string, maxChars = 80): string {
   return raw
     .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
@@ -81,61 +104,218 @@ function sanitizePromptPathLabel(raw: string, maxChars = 80): string {
     .slice(0, maxChars);
 }
 
+export function formatCloudSkillDocLine(doc: CloudSkillDocIndexItem): string {
+  const safeTitle = sanitizeCloudDocAiSummary(doc.name, 200) || doc.name;
+  const citation = formatCloudDocCitation(safeTitle, doc.id);
+  const folderLabel = doc.folderPath ? sanitizePromptPathLabel(doc.folderPath, 60) : '';
+  const scopeTag = folderLabel
+    ? ` [${folderLabel}${doc.shared ? ' (shared)' : ''}]`
+    : doc.shared
+      ? ' [(shared)]'
+      : '';
+  const summary = sanitizeCloudDocAiSummary(doc.summary);
+  return `- ${citation}${scopeTag}${summary ? `: ${summary}` : ''}`;
+}
+
+function renderCloudSkillDocsEnvelope(docLines: readonly string[], foldedLine: string): string {
+  return [
+    STARTUP_CLOUD_SKILL_DOCS_HEADER,
+    '<cloud-skill-docs advisory="true">',
+    ...docLines,
+    ...(foldedLine ? [foldedLine] : []),
+    CLOUD_SKILL_DOCS_FOOTER,
+    '</cloud-skill-docs>',
+  ].join('\n');
+}
+
+function fitFoldedFoldersForBudget(
+  folders: readonly CloudSkillDocIndexFolderSummary[],
+  totalMatched: number,
+  maxHintChars: number,
+): { keptFolders: CloudSkillDocIndexFolderSummary[]; foldedLine: string } {
+  if (folders.length === 0 || maxHintChars <= 0) {
+    return { keptFolders: [], foldedLine: '' };
+  }
+  const prefix = `More skill folders (${totalMatched} matched; expand via cloud_docs(["list", "--folder", "<folderId>"])): `;
+  const keptHints: string[] = [];
+  const keptFolders: CloudSkillDocIndexFolderSummary[] = [];
+
+  for (let i = 0; i < folders.length; i += 1) {
+    const folder = folders[i]!;
+    const hint = `${sanitizePromptPathLabel(folder.name, 48) || folder.id} (id=${folder.id}, ${folder.docCount}${folder.shared ? ', shared' : ''})`;
+    const omitted = folders.length - (i + 1);
+    const suffix = omitted > 0 ? `; +${omitted} more` : '';
+    const candidate = `${prefix}${[...keptHints, hint].join('; ')}${suffix}`;
+    if (candidate.length <= maxHintChars) {
+      keptHints.push(hint);
+      keptFolders.push(folder);
+      continue;
+    }
+    break;
+  }
+
+  if (keptHints.length === 0) {
+    // Minimal bounded folder hint fallback if budget is too tight for prefix + full hint
+    const first = folders[0]!;
+    const shortHint = `${sanitizePromptPathLabel(first.name, 24) || first.id} (id=${first.id}, ${first.docCount})`;
+    const omitted = folders.length - 1;
+    const suffix = omitted > 0 ? `; +${omitted} more` : '';
+    const minimal = `${prefix}${shortHint}${suffix}`;
+    if (minimal.length <= maxHintChars) {
+      return { keptFolders: [first], foldedLine: minimal };
+    }
+    return { keptFolders: [], foldedLine: '' };
+  }
+
+  const omitted = folders.length - keptFolders.length;
+  const suffix = omitted > 0 ? `; +${omitted} more` : '';
+  return {
+    keptFolders,
+    foldedLine: `${prefix}${keptHints.join('; ')}${suffix}`,
+  };
+}
+
+export function packCloudSkillDocsIndex<T extends CloudSkillDocIndexItem>(params: {
+  candidates: readonly T[];
+  buildOverflowFolders: (overflow: readonly T[]) => CloudSkillDocIndexFolderSummary[];
+  stripCandidate?: (candidate: T) => CloudSkillDocIndexItem;
+  maxItems?: number;
+  maxChars?: number;
+}): CloudSkillDocIndexResponse {
+  const {
+    candidates,
+    buildOverflowFolders,
+    stripCandidate = (c) => c,
+    maxItems = CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
+    maxChars = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
+  } = params;
+  const totalMatched = candidates.length;
+  if (totalMatched === 0) {
+    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
+  }
+
+  if (totalMatched <= maxItems) {
+    const allLines = candidates.map(formatCloudSkillDocLine);
+    if (renderCloudSkillDocsEnvelope(allLines, '').length <= maxChars) {
+      return {
+        docs: candidates.map(stripCandidate),
+        foldedFolders: [],
+        totalMatched,
+        truncated: false,
+      };
+    }
+  }
+
+  // Reserve wrapper/footer overhead plus soft room for bounded folded-folder hints when overflow can have folders
+  const envelopeOverhead = renderCloudSkillDocsEnvelope([], '').length;
+  const hasAnyOverflowFolderCandidate = candidates.slice(1).some((c) => Boolean(c.folderId));
+  const softFoldReserve = totalMatched > 1 && hasAnyOverflowFolderCandidate
+    ? Math.min(CLOUD_SKILL_DOCS_FOLDED_SOFT_RESERVE_CHARS, Math.max(0, Math.floor((maxChars - envelopeOverhead) * 0.3)))
+    : 0;
+  const maxKeptWhenTruncated = totalMatched === 1 ? 1 : Math.min(totalMatched - 1, Math.max(1, maxItems - 1));
+  const docCharBudget = Math.max(0, maxChars - envelopeOverhead - softFoldReserve - (softFoldReserve > 0 ? 1 : 0));
+
+  const keptCandidates: T[] = [];
+  const keptLines: string[] = [];
+  let docChars = 0;
+
+  for (let i = 0; i < maxKeptWhenTruncated; i += 1) {
+    const candidate = candidates[i]!;
+    const line = formatCloudSkillDocLine(candidate);
+    const added = (keptLines.length > 0 ? 1 : 0) + line.length;
+    if (keptLines.length > 0 && docChars + added > docCharBudget) break;
+    if (keptLines.length === 0 && envelopeOverhead + line.length > maxChars) {
+      // Extreme single huge line: trim summary so the closing XML tag still fits cleanly.
+      const minimalDoc: CloudSkillDocIndexItem = { ...stripCandidate(candidate), summary: '' };
+      const minimalLine = formatCloudSkillDocLine(minimalDoc);
+      keptCandidates.push({ ...candidate, summary: '' });
+      keptLines.push(minimalLine);
+      docChars += minimalLine.length;
+      break;
+    }
+    keptCandidates.push(candidate);
+    keptLines.push(line);
+    docChars += added;
+  }
+
+  let overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));
+  if (overflowFolders.length === 0 && keptCandidates.length < maxKeptWhenTruncated) {
+    // No folder hints needed; reclaim the soft fold reserve to fit extra docs up to full budget
+    const fullDocBudget = maxChars - envelopeOverhead;
+    for (let i = keptCandidates.length; i < maxKeptWhenTruncated; i += 1) {
+      const candidate = candidates[i]!;
+      const line = formatCloudSkillDocLine(candidate);
+      const added = (keptLines.length > 0 ? 1 : 0) + line.length;
+      if (docChars + added > fullDocBudget) break;
+      keptCandidates.push(candidate);
+      keptLines.push(line);
+      docChars += added;
+    }
+    overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));
+  }
+
+  let remainingForFold = maxChars - renderCloudSkillDocsEnvelope(keptLines, '').length - 1;
+  let fitted = fitFoldedFoldersForBudget(overflowFolders, totalMatched, remainingForFold);
+  while (overflowFolders.length > 0 && fitted.keptFolders.length === 0 && keptCandidates.length > 1) {
+    // Ensure at least one usable folder expansion hint survives if overflow folders exist
+    keptCandidates.pop();
+    keptLines.pop();
+    overflowFolders = buildOverflowFolders(candidates.slice(keptCandidates.length));
+    remainingForFold = maxChars - renderCloudSkillDocsEnvelope(keptLines, '').length - 1;
+    fitted = fitFoldedFoldersForBudget(overflowFolders, totalMatched, remainingForFold);
+  }
+
+  return {
+    docs: keptCandidates.map(stripCandidate),
+    foldedFolders: fitted.keptFolders,
+    totalMatched,
+    truncated: keptCandidates.length < totalMatched,
+  };
+}
+
 export function buildStartupCloudSkillDocsText(index: CloudSkillDocIndexResponse): string {
   if (!index || (index.docs.length === 0 && index.foldedFolders.length === 0)) return '';
 
-  const footer =
-    'Read skill bodies on demand via cloud_docs(["read", "<docId>"]). Other docs can be searched via cloud_docs(["list", "--search", "<query>"]).';
-  const foldedLine =
-    index.truncated && index.foldedFolders.length > 0
-      ? `More skill folders (${index.totalMatched} matched; expand via cloud_docs(["list", "--folder", "<folderId>"])): ${index.foldedFolders
-          .map((f) => `${sanitizePromptPathLabel(f.name, 48)} (id=${f.id}, ${f.docCount}${f.shared ? ', shared' : ''})`)
-          .join('; ')}`
-      : '';
+  const envelopeOverhead = renderCloudSkillDocsEnvelope([], '').length;
+  const maxBodyBudget = Math.max(0, CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - envelopeOverhead);
 
-  const docLines = index.docs.map((doc) => {
-    const safeTitle = sanitizeCloudDocAiSummary(doc.name, 200) || doc.name;
-    const citation = formatCloudDocCitation(safeTitle, doc.id);
-    const folderLabel = doc.folderPath ? sanitizePromptPathLabel(doc.folderPath, 60) : '';
-    const scopeTag = folderLabel
-      ? ` [${folderLabel}${doc.shared ? ' (shared)' : ''}]`
-      : doc.shared
-        ? ' [(shared)]'
-        : '';
-    const summary = sanitizeCloudDocAiSummary(doc.summary);
-    return `- ${citation}${scopeTag}${summary ? `: ${summary}` : ''}`;
-  });
-
-  const assemble = (lines: string[]): string => {
-    const parts = [
-      STARTUP_CLOUD_SKILL_DOCS_HEADER,
-      '<cloud-skill-docs advisory="true">',
-      ...lines,
-      ...(foldedLine ? [foldedLine] : []),
-      footer,
-      '</cloud-skill-docs>',
-    ];
-    return parts.join('\n');
-  };
+  let foldedLine = '';
+  if (index.foldedFolders.length > 0 && (index.truncated || index.docs.length === 0)) {
+    const foldBudget = index.docs.length > 0
+      ? Math.min(480, Math.floor(maxBodyBudget * 0.35))
+      : maxBodyBudget;
+    foldedLine = fitFoldedFoldersForBudget(
+      index.foldedFolders,
+      index.totalMatched || index.docs.length,
+      foldBudget,
+    ).foldedLine;
+  }
 
   const kept: string[] = [];
-  for (const line of docLines) {
-    const candidate = assemble([...kept, line]);
-    if (candidate.length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) break;
+  for (const doc of index.docs) {
+    const line = formatCloudSkillDocLine(doc);
+    const candidate = renderCloudSkillDocsEnvelope([...kept, line], foldedLine);
+    if (candidate.length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+      if (kept.length === 0) {
+        const strippedLine = formatCloudSkillDocLine({ ...doc, summary: '' });
+        if (renderCloudSkillDocsEnvelope([strippedLine], foldedLine).length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+          kept.push(strippedLine);
+        }
+      }
+      break;
+    }
     kept.push(line);
   }
-  const rendered = assemble(kept);
+
+  const rendered = renderCloudSkillDocsEnvelope(kept, foldedLine);
   if (rendered.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) return rendered;
-  // Tight budget fallback: drop folded hint line so closing XML tag is never truncated.
-  const withoutFolded = [
-    STARTUP_CLOUD_SKILL_DOCS_HEADER,
-    '<cloud-skill-docs advisory="true">',
-    ...kept,
-    footer,
-    '</cloud-skill-docs>',
-  ].join('\n');
-  if (withoutFolded.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) return withoutFolded;
-  const maxBodyLen = Math.max(0, CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - `${STARTUP_CLOUD_SKILL_DOCS_HEADER}\n<cloud-skill-docs advisory="true">\n\n</cloud-skill-docs>`.length);
-  const body = [...kept, footer].join('\n').slice(0, maxBodyLen);
-  return `${STARTUP_CLOUD_SKILL_DOCS_HEADER}\n<cloud-skill-docs advisory="true">\n${body}\n</cloud-skill-docs>`;
+  // Last-resort clamp keeping envelope intact if even 1 doc + folded line exceeded budget
+  const clampedFolded = fitFoldedFoldersForBudget(
+    index.foldedFolders,
+    index.totalMatched || index.docs.length,
+    Math.max(0, maxBodyBudget - (kept[0]?.length ?? 0) - 1),
+  ).foldedLine;
+  const fallback = renderCloudSkillDocsEnvelope(kept, clampedFolded);
+  if (fallback.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) return fallback;
+  return renderCloudSkillDocsEnvelope(kept, '');
 }

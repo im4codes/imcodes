@@ -397,9 +397,20 @@ function createInMemoryCloudDocsDb() {
           err.code = '23505';
           throw err;
         }
-        const [id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at] =
-          params as [string, string, string | null, string, string, string, number, string, string, number, number, number, number | null];
-        const row: CloudDocRow = { id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256, storage_key, doc_version, created_at, updated_at, last_opened_at };
+        const [
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        ] = params as [
+          string, string, string | null, string, string, string, number, string,
+          string, number, 'auto' | 'pin' | 'exclude', string, 'auto' | 'manual',
+          number, number, number | null,
+        ];
+        const row: CloudDocRow = {
+          id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source,
+          created_at, updated_at, last_opened_at,
+        };
         docs.set(id, row);
         if (mode === 'ambiguous') {
           throw new Error('simulated_post_commit_connection_drop');
@@ -424,26 +435,7 @@ function createInMemoryCloudDocsDb() {
           id,
           userId,
           expectedVersion,
-          nextName,
-          nextExt,
-          nextMimeType,
-          hasFolderId,
-          nextFolderId,
-        ] = params as [
-          string,
-          number,
-          string,
-          number,
-          number,
-          string,
-          string,
-          number,
-          string | null | undefined,
-          string | null | undefined,
-          string | null | undefined,
-          boolean | undefined,
-          string | null | undefined,
-        ];
+        ] = params as [string, number, string, number, number, string, string, number];
         const row = docs.get(id);
         if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) {
           return null;
@@ -453,26 +445,60 @@ function createInMemoryCloudDocsDb() {
         row.content_sha256 = content_sha256;
         row.doc_version = doc_version;
         row.updated_at = updated_at;
-        if (typeof nextName === 'string') row.name = nextName;
-        if (typeof nextExt === 'string') row.ext = nextExt;
-        if (typeof nextMimeType === 'string') row.mime_type = nextMimeType;
-        if (hasFolderId === true) row.folder_id = nextFolderId ?? null;
+        const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
+        const nameMatch = /\bname = \$(\d+)/.exec(setPart);
+        if (nameMatch) row.name = params[Number(nameMatch[1]) - 1] as string;
+        const extMatch = /\bext = \$(\d+)/.exec(setPart);
+        if (extMatch) row.ext = params[Number(extMatch[1]) - 1] as string;
+        const mimeMatch = /\bmime_type = \$(\d+)/.exec(setPart);
+        if (mimeMatch) row.mime_type = params[Number(mimeMatch[1]) - 1] as string;
+        const folderMatch = /\bfolder_id = \$(\d+)/.exec(setPart);
+        if (folderMatch) row.folder_id = params[Number(folderMatch[1]) - 1] as string | null;
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
+        if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto') {
+          row.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
+        }
         if (mode === 'ambiguous') {
           throw new Error('simulated_post_commit_returning_failure');
         }
         return { ...row } as unknown as T;
       }
 
-      if (s.startsWith('UPDATE cloud_docs SET name = $1')) {
-        const [name, ext, mime_type, folder_id, updated_at, id, userId, expectedVersion] =
-          params as [string, string, string, string | null, number, string, string, number];
+      if (s.startsWith('UPDATE cloud_docs SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const verMatch = /\bdoc_version = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
         const row = docs.get(id);
-        if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) return null;
-        row.name = name;
-        row.ext = ext;
-        row.mime_type = mime_type;
-        row.folder_id = folder_id;
-        row.updated_at = updated_at;
+        if (!row || row.user_id !== userId) return null;
+        if (verMatch && Number(row.doc_version) !== (params[Number(verMatch[1]) - 1] as number)) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
+        return { ...row } as unknown as T;
+      }
+
+      if (s.startsWith('UPDATE cloud_doc_folders SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
+        const id = params[Number(idMatch![1]) - 1] as string;
+        const userId = params[Number(userMatch![1]) - 1] as string;
+        const row = folders.get(id);
+        if (!row || row.user_id !== userId) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          const col = m[1]!;
+          const val = params[Number(m[2]) - 1];
+          (row as unknown as Record<string, unknown>)[col] = val;
+        }
         return { ...row } as unknown as T;
       }
 

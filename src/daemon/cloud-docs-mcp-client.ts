@@ -1,4 +1,8 @@
-import { basename } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
+import { isRealImcodesPath, isUnderTestRunner, assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
 import {
   CLOUD_DOCS_API_PATH,
   CLOUD_DOCS_CONVERT_SUBPATH,
@@ -40,25 +44,102 @@ const HEAVY_TRANSFER_TIMEOUT_MS = 60_000;
 const LONG_RUNNING_TIMEOUT_HEADROOM_MS = 15_000;
 export const CLOUD_SKILL_DOCS_CACHE_TTL_MS = 60_000;
 
-const cloudSkillDocsCache = new Map<string, { value: CloudSkillDocIndexResponse; expiresAt: number }>();
+interface CachedSkillDocsEntry {
+  value: CloudSkillDocIndexResponse;
+  expiresAt: number;
+  epoch: string;
+}
+
+const cloudSkillDocsCache = new Map<string, CachedSkillDocsEntry>();
 const cloudSkillDocsInflight = new Map<string, Promise<CloudSkillDocIndexResponse | null>>();
+let inProcessGlobalEpoch = 0;
+const inProcessServerEpochs = new Map<string, number>();
+
+function resolveCacheEpochDir(): string | null {
+  const override = process.env.IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR?.trim();
+  if (override) {
+    assertNotRealImcodesPathInTests(override, 'cloud-skill-docs cache epoch dir');
+    return override;
+  }
+  const candidate = join(resolveImcodesHome(), 'cloud-skill-docs-epochs');
+  if (isUnderTestRunner() && isRealImcodesPath(candidate)) {
+    return null;
+  }
+  return candidate;
+}
+
+function epochFilePath(dir: string, key: string): string {
+  const digest = createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 24);
+  return join(dir, `${digest}.epoch`);
+}
+
+function readExternalEpochFile(dir: string, key: string): string {
+  try {
+    return readFileSync(epochFilePath(dir, key), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeExternalEpochFile(dir: string, key: string, token: string): void {
+  try {
+    mkdirSync(dir, { recursive: true });
+    const target = epochFilePath(dir, key);
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, token, 'utf8');
+    try {
+      renameSync(tmp, target);
+    } catch {
+      rmSync(tmp, { force: true });
+      writeFileSync(target, token, 'utf8');
+    }
+  } catch {
+    // Best-effort cross-process invalidation marker; in-process epoch still advances.
+  }
+}
+
+function currentSkillDocsEpoch(serverId: string): string {
+  const srv = inProcessServerEpochs.get(serverId) ?? 0;
+  const dir = resolveCacheEpochDir();
+  if (!dir) {
+    return `${inProcessGlobalEpoch}:${srv}::`;
+  }
+  const extGlobal = readExternalEpochFile(dir, '__global__');
+  const extServer = readExternalEpochFile(dir, serverId);
+  return `${inProcessGlobalEpoch}:${srv}:${extGlobal}:${extServer}`;
+}
 
 export function invalidateCloudSkillDocsIndexCache(serverId?: string): void {
-  if (!serverId) {
+  const cleanServerId = serverId?.trim();
+  if (!cleanServerId) {
+    inProcessGlobalEpoch += 1;
     cloudSkillDocsCache.clear();
-    return;
-  }
-  const marker = `::${serverId}::`;
-  for (const key of cloudSkillDocsCache.keys()) {
-    if (key.includes(marker)) {
-      cloudSkillDocsCache.delete(key);
+    cloudSkillDocsInflight.clear();
+  } else {
+    inProcessServerEpochs.set(cleanServerId, (inProcessServerEpochs.get(cleanServerId) ?? 0) + 1);
+    const marker = `::${cleanServerId}::`;
+    for (const key of cloudSkillDocsCache.keys()) {
+      if (key.includes(marker)) {
+        cloudSkillDocsCache.delete(key);
+      }
     }
+    for (const key of cloudSkillDocsInflight.keys()) {
+      if (key.includes(marker)) {
+        cloudSkillDocsInflight.delete(key);
+      }
+    }
+  }
+  const dir = resolveCacheEpochDir();
+  if (dir) {
+    writeExternalEpochFile(dir, cleanServerId || '__global__', `${Date.now()}-${randomUUID()}`);
   }
 }
 
 export function __clearCloudSkillDocsIndexCacheForTests(): void {
   cloudSkillDocsCache.clear();
   cloudSkillDocsInflight.clear();
+  inProcessGlobalEpoch = 0;
+  inProcessServerEpochs.clear();
 }
 
 async function invalidateCacheOnWriteOk<T extends object>(
@@ -74,22 +155,47 @@ async function invalidateCacheOnWriteOk<T extends object>(
 
 export async function fetchCloudSkillDocsIndex(
   creds: CloudDocsHttpCredentials,
-  options: { cacheScope?: string; forceRefresh?: boolean } = {},
+  options: { forceRefresh?: boolean } = {},
 ): Promise<CloudSkillDocIndexResponse | null> {
   const cleanServerUrl = creds.serverUrl.trim().replace(/\/+$/, '');
   const cleanServerId = creds.serverId.trim();
   const cleanToken = creds.token.trim();
   if (!cleanServerUrl || !cleanServerId || !cleanToken) return null;
 
-  const actorScope = options.cacheScope ?? (creds.sharedMachineAuthority ? `sma:${creds.sharedMachineAuthority}` : 'owner');
-  const cacheKey = `${cleanServerUrl}::${cleanServerId}::${actorScope}`;
+  const isDelegatedActor = Boolean(creds.sharedMachineAuthority?.trim());
+  if (isDelegatedActor) {
+    // Delegated shared-machine actors must never share owner or sibling cache/in-flight state.
+    try {
+      const res = await cloudDocsRequest<CloudSkillDocIndexResponse>(
+        creds,
+        'GET',
+        `${CLOUD_DOCS_API_PATH}/skill-index`,
+      );
+      if (res.status !== 'ok' || !Array.isArray(res.docs) || !Array.isArray(res.foldedFolders)) {
+        return null;
+      }
+      return {
+        docs: res.docs,
+        foldedFolders: res.foldedFolders,
+        totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
+        truncated: Boolean(res.truncated),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const tokenDigest = createHash('sha256').update(cleanToken, 'utf8').digest('hex').slice(0, 16);
+  const cacheKey = `${cleanServerUrl}::${cleanServerId}::tok:${tokenDigest}`;
+  const startEpoch = currentSkillDocsEpoch(cleanServerId);
+  const inflightKey = `${cacheKey}::${startEpoch}`;
 
   if (!options.forceRefresh) {
     const cached = cloudSkillDocsCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (cached && cached.expiresAt > Date.now() && cached.epoch === startEpoch) {
       return cached.value;
     }
-    const inflight = cloudSkillDocsInflight.get(cacheKey);
+    const inflight = cloudSkillDocsInflight.get(inflightKey);
     if (inflight) return inflight;
   }
 
@@ -109,19 +215,26 @@ export async function fetchCloudSkillDocsIndex(
         totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
         truncated: Boolean(res.truncated),
       };
-      cloudSkillDocsCache.set(cacheKey, {
-        value,
-        expiresAt: Date.now() + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
-      });
+      // Prevent pre-write stale in-flight GET responses from refilling the cache after invalidation.
+      const endEpoch = currentSkillDocsEpoch(cleanServerId);
+      if (endEpoch === startEpoch) {
+        cloudSkillDocsCache.set(cacheKey, {
+          value,
+          expiresAt: Date.now() + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
+          epoch: startEpoch,
+        });
+      }
       return value;
     } catch {
       return null;
     }
   })().finally(() => {
-    cloudSkillDocsInflight.delete(cacheKey);
+    if (cloudSkillDocsInflight.get(inflightKey) === lookup) {
+      cloudSkillDocsInflight.delete(inflightKey);
+    }
   });
 
-  cloudSkillDocsInflight.set(cacheKey, lookup);
+  cloudSkillDocsInflight.set(inflightKey, lookup);
   return lookup;
 }
 

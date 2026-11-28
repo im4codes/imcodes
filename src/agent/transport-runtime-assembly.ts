@@ -22,10 +22,10 @@ import type {
   TransportMemoryRecallItem,
 } from '../../shared/context-types.js';
 import {
-  STARTUP_CLOUD_SKILL_DOCS_HEADER,
-  STARTUP_SKILL_INDEX_HEADER,
   buildRelatedPastWorkText,
+  buildStartupCloudSkillDocsText,
   buildStartupProjectMemoryText,
+  renderStartupManagedSkillsText,
 } from '../../shared/memory-recall-format.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import {
@@ -378,6 +378,21 @@ export function buildProviderContextPayload(
  * whose rendered text mentions the wrapper but whose items do not is
  * incoherent, so fail closed instead of forwarding unbound text.
  */
+function renderStartupCatalogSections(
+  artifact: Pick<TransportMemoryRecallArtifact, 'managedSkills' | 'cloudSkillDocsIndex'>,
+): string[] {
+  const sections: string[] = [];
+  if (artifact.managedSkills && artifact.managedSkills.length > 0) {
+    const rendered = renderStartupManagedSkillsText(artifact.managedSkills);
+    if (rendered) sections.push(rendered);
+  }
+  if (artifact.cloudSkillDocsIndex) {
+    const rendered = buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex);
+    if (rendered) sections.push(rendered);
+  }
+  return sections;
+}
+
 function filterObsoleteCronControlMemory(
   artifact: TransportMemoryRecallArtifact | undefined,
 ): TransportMemoryRecallArtifact | undefined {
@@ -388,13 +403,24 @@ function filterObsoleteCronControlMemory(
   const removedItem = retainedItems.length !== artifact.items.length;
   const renderedMentionsMarker = mentionsMarker(artifact.injectedText);
   if (!removedItem && !renderedMentionsMarker) return artifact;
-  if (!removedItem || retainedItems.length === 0) return undefined;
+  const catalogSections = artifact.reason === 'startup' ? renderStartupCatalogSections(artifact) : [];
+  if (!removedItem || retainedItems.length === 0) {
+    if (catalogSections.length > 0 && artifact.reason === 'startup') {
+      return {
+        ...artifact,
+        items: [],
+        injectedText: catalogSections.join('\n\n'),
+      };
+    }
+    return undefined;
+  }
+  const baseText = artifact.reason === 'startup'
+    ? buildStartupProjectMemoryText(attachMemoryShortRefs(retainedItems))
+    : buildRelatedPastWorkText(attachMemoryShortRefs(retainedItems));
   return {
     ...artifact,
     items: retainedItems,
-    injectedText: artifact.reason === 'startup'
-      ? buildStartupProjectMemoryText(attachMemoryShortRefs(retainedItems))
-      : buildRelatedPastWorkText(attachMemoryShortRefs(retainedItems)),
+    injectedText: [baseText, ...catalogSections].filter(Boolean).join('\n\n'),
     sourceKind: resolveRecallSourceKind(retainedItems),
   };
 }
@@ -404,33 +430,44 @@ function filterStartupMemoryForAuthority(
   authority: ContextAuthorityDecision,
 ): TransportMemoryRecallArtifact | undefined {
   if (!startupMemory) return undefined;
-  // Managed Skill startup metadata is a capability catalog, not memory
-  // history, so keep it when memory authority is absent ('none', e.g. memory
+  if (authority.providerPolicyOutcome === 'unsupported' || authority.providerPolicyOutcome === 'degraded-blocked') {
+    return undefined;
+  }
+  const catalogSections = renderStartupCatalogSections(startupMemory);
+
+  // Managed Skill / Cloud Skill Doc startup catalogs are capability catalogs, not memory
+  // history, so keep them when memory authority is absent ('none', e.g. memory
   // daemon disabled) as long as the provider itself is policy-allowed.
   if (startupMemory.managedSkillsOnly === true) {
-    return authority.providerPolicyOutcome === 'unsupported' || authority.providerPolicyOutcome === 'degraded-blocked'
-      ? undefined
-      : startupMemory;
+    return startupMemory;
   }
   if (authority.authoritySource === 'processed_local') return startupMemory;
-  if (authority.authoritySource !== 'processed_remote') return undefined;
+  if (authority.authoritySource !== 'processed_remote') {
+    if (catalogSections.length > 0) {
+      return {
+        ...startupMemory,
+        items: [],
+        injectedText: catalogSections.join('\n\n'),
+      };
+    }
+    return undefined;
+  }
+
   const remoteItems = startupMemory.items.filter((item) => (
     item.sourceKind === 'remote_processed'
     || (!item.sourceKind && startupMemory.sourceKind === 'remote_processed')
   ));
   if (remoteItems.length === 0) {
+    if (catalogSections.length > 0) {
+      return {
+        ...startupMemory,
+        authoritySource: 'processed_remote',
+        sourceKind: 'remote_processed',
+        items: [],
+        injectedText: catalogSections.join('\n\n'),
+      };
+    }
     return authority.namespace.scope === 'personal' ? startupMemory : undefined;
-  }
-  const skillSections: string[] = [];
-  for (const [header, closeTag] of [
-    [STARTUP_SKILL_INDEX_HEADER, '</startup-skills-index>'],
-    [STARTUP_CLOUD_SKILL_DOCS_HEADER, '</cloud-skill-docs>'],
-  ] as const) {
-    const startIdx = startupMemory.injectedText.indexOf(header);
-    if (startIdx < 0) continue;
-    const endIdx = startupMemory.injectedText.indexOf(closeTag, startIdx);
-    if (endIdx < 0) continue;
-    skillSections.push(startupMemory.injectedText.slice(startIdx, endIdx + closeTag.length));
   }
   const baseText = buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems));
   return {
@@ -438,7 +475,7 @@ function filterStartupMemoryForAuthority(
     authoritySource: 'processed_remote',
     sourceKind: resolveRecallSourceKind(remoteItems),
     items: remoteItems,
-    injectedText: [baseText, ...skillSections].filter(Boolean).join('\n\n'),
+    injectedText: [baseText, ...catalogSections].filter(Boolean).join('\n\n'),
   };
 }
 

@@ -111,8 +111,14 @@ function createDocBuilderTestDb() {
         return (shares.get(params[0] as string) ?? null) as unknown as T | null;
       }
       if (s.startsWith('INSERT INTO cloud_docs')) {
-        const [id, userId, folderId, name, ext, mimeType, sizeBytes, sha, storageKey, createdAt, updatedAt] = params as [
-          string, string, string | null, string, string, string, number, string, string, number, number,
+        const [
+          id, userId, folderId, name, ext, mimeType, sizeBytes, sha,
+          storageKey, docVersion, aiIndexMode, aiSummary, aiSummarySource,
+          createdAt, updatedAt, lastOpenedAt,
+        ] = params as [
+          string, string, string | null, string, string, string, number, string,
+          string, number, 'auto' | 'pin' | 'exclude', string, 'auto' | 'manual',
+          number, number, number | null,
         ];
         const row: CloudDocRow = {
           id,
@@ -124,16 +130,18 @@ function createDocBuilderTestDb() {
           size_bytes: sizeBytes,
           content_sha256: sha,
           storage_key: storageKey,
-          doc_version: 1,
+          doc_version: docVersion,
+          ai_index_mode: aiIndexMode,
+          ai_summary: aiSummary,
+          ai_summary_source: aiSummarySource,
           created_at: createdAt,
           updated_at: updatedAt,
-          last_opened_at: null,
+          last_opened_at: lastOpenedAt,
         };
         docs.set(id, row);
         return row as unknown as T;
       }
-      if (s.startsWith('UPDATE cloud_docs SET')) {
-        const hasMeta = s.includes('name = COALESCE');
+      if (s.startsWith('UPDATE cloud_docs SET storage_key = $1')) {
         const id = params[5] as string;
         const userId = params[6] as string;
         const expectedVersion = params[7] as number;
@@ -147,11 +155,18 @@ function createDocBuilderTestDb() {
         nextRow.content_sha256 = params[2] as string;
         nextRow.doc_version = params[3] as number;
         nextRow.updated_at = params[4] as number;
-        if (hasMeta) {
-          if (params[8] !== null) nextRow.name = params[8] as string;
-          if (params[9] !== null) nextRow.ext = params[9] as string;
-          if (params[10] !== null) nextRow.mime_type = params[10] as string;
-          if (params[11] === true) nextRow.folder_id = params[12] as string | null;
+        const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
+        const nameMatch = /\bname = \$(\d+)/.exec(setPart);
+        if (nameMatch) nextRow.name = params[Number(nameMatch[1]) - 1] as string;
+        const extMatch = /\bext = \$(\d+)/.exec(setPart);
+        if (extMatch) nextRow.ext = params[Number(extMatch[1]) - 1] as string;
+        const mimeMatch = /\bmime_type = \$(\d+)/.exec(setPart);
+        if (mimeMatch) nextRow.mime_type = params[Number(mimeMatch[1]) - 1] as string;
+        const folderMatch = /\bfolder_id = \$(\d+)/.exec(setPart);
+        if (folderMatch) nextRow.folder_id = params[Number(folderMatch[1]) - 1] as string | null;
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
+        if (autoSummaryMatch && (nextRow.ai_summary_source ?? 'auto') === 'auto') {
+          nextRow.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
         }
         docs.set(id, nextRow);
         return nextRow as unknown as T;
