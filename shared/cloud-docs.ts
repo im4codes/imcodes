@@ -74,6 +74,131 @@ export type CloudDocConvertTargetType = (typeof CLOUD_DOC_CONVERT_TARGET_TYPES)[
 export const CLOUD_DOC_EDIT_MODES = ['replace', 'append'] as const;
 export type CloudDocEditMode = (typeof CLOUD_DOC_EDIT_MODES)[number];
 
+export const CLOUD_DOC_AI_INDEX_MODES = ['auto', 'pin', 'exclude'] as const;
+export type CloudDocAiIndexMode = (typeof CLOUD_DOC_AI_INDEX_MODES)[number];
+export const CLOUD_DOC_AI_SUMMARY_MAX_CHARS = 120;
+export const CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS = 100;
+export const CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS = 30;
+export const CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS = 20;
+export const CLOUD_SKILL_DOCS_INDEX_MAX_CHARS = 3_000;
+
+export const DEFAULT_SKILL_FOLDER_NAMES: ReadonlySet<string> = new Set([
+  'skills',
+  'skill',
+  '.skills',
+  'agent-skills',
+  '技能',
+  '技能库',
+  'ai技能',
+  'スキル',
+  '스킬',
+  'habilidades',
+  'навыки',
+]);
+
+export function isCloudDocAiIndexMode(value: unknown): value is CloudDocAiIndexMode {
+  return typeof value === 'string' && (CLOUD_DOC_AI_INDEX_MODES as readonly string[]).includes(value);
+}
+
+export function normalizeCloudDocAiIndexMode(value: unknown): CloudDocAiIndexMode {
+  return isCloudDocAiIndexMode(value) ? value : 'auto';
+}
+
+export function isDefaultSkillFolderName(name: string): boolean {
+  const normalized = String(name ?? '').normalize('NFC').trim().toLocaleLowerCase('en-US');
+  return normalized.length > 0 && DEFAULT_SKILL_FOLDER_NAMES.has(normalized);
+}
+
+export function isDefaultSkillDocName(name: string): boolean {
+  const normalized = String(name ?? '').normalize('NFC').trim().toLocaleLowerCase('en-US');
+  if (!normalized) return false;
+  const ext = getCloudDocExt(normalized);
+  if (ext !== '.md' && ext !== '.txt') return false;
+  return (
+    normalized === 'skill.md'
+    || normalized.startsWith('[skill]')
+    || normalized.startsWith('skill-')
+    || normalized.startsWith('skill_')
+  );
+}
+
+export function sanitizeCloudDocAiSummary(
+  raw: string | undefined | null,
+  maxChars = CLOUD_DOC_AI_SUMMARY_MAX_CHARS,
+): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\t\x00-\x1f\x7f]/g, ' ')
+    .replace(/[<>]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  return maxChars > 3 ? `${cleaned.slice(0, maxChars - 3).trimEnd()}...` : cleaned.slice(0, maxChars);
+}
+
+function parseFrontmatterDescription(content: string): { description: string | null; body: string } {
+  const fmMatch = /^\s*---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content);
+  if (!fmMatch) return { description: null, body: content };
+  const fmBlock = fmMatch[1] ?? '';
+  const body = content.slice(fmMatch[0].length);
+  const descMatch = /(?:^|\r?\n)description\s*:\s*([^\r\n]+)/i.exec(fmBlock);
+  if (!descMatch?.[1]) return { description: null, body };
+  const raw = descMatch[1].trim();
+  // Ignore YAML block scalar markers with empty inline text
+  if (raw === '|' || raw === '>' || raw === '|-' || raw === '>-') {
+    return { description: null, body };
+  }
+  const unquoted =
+    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)
+    || (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
+      ? raw.slice(1, -1)
+      : raw;
+  return { description: unquoted.trim() || null, body };
+}
+
+export function extractCloudDocAiSummary(content: string, ext: string): string {
+  if (!content || !content.trim()) return '';
+  const normExt = (ext.startsWith('.') ? ext : `.${ext}`).toLowerCase();
+  const isTextLike = normExt === '.md' || normExt === '.txt';
+  let body = content;
+
+  if (isTextLike) {
+    const parsed = parseFrontmatterDescription(content);
+    if (parsed.description) {
+      return sanitizeCloudDocAiSummary(parsed.description, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+    }
+    body = parsed.body;
+  }
+
+  const lines = body.split(/\r?\n/).map((line) => line.trim());
+  const nonHeadingParagraph: string[] = [];
+  let fallbackHeading = '';
+  for (const rawLine of lines) {
+    if (!rawLine) {
+      if (nonHeadingParagraph.length > 0) break;
+      continue;
+    }
+    if (/^[-*_]{3,}$/.test(rawLine) || /^```/.test(rawLine)) {
+      if (nonHeadingParagraph.length > 0) break;
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(rawLine)) {
+      if (!fallbackHeading) {
+        fallbackHeading = rawLine.replace(/^#{1,6}\s+/, '').trim();
+      }
+      if (nonHeadingParagraph.length > 0) break;
+      continue;
+    }
+    const cleanLine = rawLine.replace(/^(?:>\s*|[-*+]\s+|\d+\.\s+)/, '').trim();
+    if (!cleanLine) continue;
+    nonHeadingParagraph.push(cleanLine);
+    if (nonHeadingParagraph.join(' ').length >= CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS) break;
+  }
+
+  const candidate = nonHeadingParagraph.join(' ') || fallbackHeading;
+  return sanitizeCloudDocAiSummary(candidate, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+}
+
 export const CLOUD_DOC_READABLE_TEXT_EXTS = ['.md', '.txt', '.csv', '.json', '.log'] as const;
 export const CLOUD_DOC_EDITABLE_EXTS = ['.docx', '.xlsx', '.pptx', '.md', '.txt', '.csv', '.json', '.log'] as const;
 
@@ -198,6 +323,7 @@ export interface CloudDocFolder {
   userId: string;
   parentId: string | null;
   name: string;
+  aiIndexMode?: CloudDocAiIndexMode;
   createdAt: number;
   updatedAt: number;
 }
@@ -211,9 +337,38 @@ export interface CloudDocItem {
   mimeType: string;
   sizeBytes: number;
   docVersion: number;
+  aiIndexMode?: CloudDocAiIndexMode;
+  aiSummary?: string;
   createdAt: number;
   updatedAt: number;
   lastOpenedAt: number | null;
+}
+
+export interface CloudSkillDocIndexItem {
+  id: string;
+  name: string;
+  folderId: string | null;
+  folderPath: string | null;
+  summary: string;
+  aiIndexMode: CloudDocAiIndexMode;
+  shared: boolean;
+  ownerName?: string | null;
+  updatedAt: number;
+}
+
+export interface CloudSkillDocIndexFolderSummary {
+  id: string;
+  name: string;
+  docCount: number;
+  shared: boolean;
+  ownerName?: string | null;
+}
+
+export interface CloudSkillDocIndexResponse {
+  docs: CloudSkillDocIndexItem[];
+  foldedFolders: CloudSkillDocIndexFolderSummary[];
+  totalMatched: number;
+  truncated: boolean;
 }
 
 export interface CloudDocShareRecord {

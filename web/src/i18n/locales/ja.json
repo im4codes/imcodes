@@ -5936,6 +5936,15 @@
       "reattach_remote_desktop": "{{name}} を添付",
       "reattach_remote_desktop_hint": "リモートデスクトップ「{{name}}」を引用コンテキストとして再添付",
       "resize_height": "AI チャットの高さを調整"
+    },
+    "ai_index": {
+      "badge": "AIスキル",
+      "excluded_badge": "AI除外",
+      "pin": "AI スキル索引に固定",
+      "unpin": "AI スキル索引の固定を解除",
+      "exclude": "AI スキル索引から除外",
+      "allow": "AI スキル索引に含める",
+      "summary_placeholder": "AI 用サマリー（任意）"
     }
   },
   "mobile_gesture": {

@@ -5936,6 +5936,15 @@
       "reattach_remote_desktop": "Adjuntar {{name}}",
       "reattach_remote_desktop_hint": "Volver a adjuntar \"{{name}}\" como contexto citado",
       "resize_height": "Ajustar altura del chat de IA"
+    },
+    "ai_index": {
+      "badge": "Skill IA",
+      "excluded_badge": "Excluido IA",
+      "pin": "Fijar en índice de IA",
+      "unpin": "Quitar fijación del índice de IA",
+      "exclude": "Excluir del índice de IA",
+      "allow": "Incluir en el índice de IA",
+      "summary_placeholder": "Resumen para IA (opcional)"
     }
   },
   "mobile_gesture": {

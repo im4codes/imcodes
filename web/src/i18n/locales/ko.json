@@ -5936,6 +5936,15 @@
       "reattach_remote_desktop": "{{name}} 연결",
       "reattach_remote_desktop_hint": "원격 데스크톱 \"{{name}}\"을 인용 컨텍스트로 다시 연결",
       "resize_height": "AI 채팅 높이 조절"
+    },
+    "ai_index": {
+      "badge": "AI 스킬",
+      "excluded_badge": "AI 제외",
+      "pin": "AI 스킬 색인에 고정",
+      "unpin": "AI 스킬 색인 고정 해제",
+      "exclude": "AI 스킬 색인에서 제외",
+      "allow": "AI 스킬 색인에 포함",
+      "summary_placeholder": "AI 요약 (선택 사항)"
     }
   },
   "mobile_gesture": {

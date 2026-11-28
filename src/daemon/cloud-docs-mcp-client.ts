@@ -24,6 +24,7 @@ import {
   type CloudDocShareRole,
   type CloudDocShareTargetKind,
   type CloudDocTeamOption,
+  type CloudSkillDocIndexResponse,
   type RecentDocumentItem,
   type SharedCloudDocItem,
   type SharedCloudFolderItem,
@@ -37,6 +38,92 @@ import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-
 const DEFAULT_TIMEOUT_MS = 15_000;
 const HEAVY_TRANSFER_TIMEOUT_MS = 60_000;
 const LONG_RUNNING_TIMEOUT_HEADROOM_MS = 15_000;
+export const CLOUD_SKILL_DOCS_CACHE_TTL_MS = 60_000;
+
+const cloudSkillDocsCache = new Map<string, { value: CloudSkillDocIndexResponse; expiresAt: number }>();
+const cloudSkillDocsInflight = new Map<string, Promise<CloudSkillDocIndexResponse | null>>();
+
+export function invalidateCloudSkillDocsIndexCache(serverId?: string): void {
+  if (!serverId) {
+    cloudSkillDocsCache.clear();
+    return;
+  }
+  const marker = `::${serverId}::`;
+  for (const key of cloudSkillDocsCache.keys()) {
+    if (key.includes(marker)) {
+      cloudSkillDocsCache.delete(key);
+    }
+  }
+}
+
+export function __clearCloudSkillDocsIndexCacheForTests(): void {
+  cloudSkillDocsCache.clear();
+  cloudSkillDocsInflight.clear();
+}
+
+async function invalidateCacheOnWriteOk<T extends object>(
+  serverId: string,
+  promise: Promise<CloudDocsClientResult<T>>,
+): Promise<CloudDocsClientResult<T>> {
+  const res = await promise;
+  if (res.status === 'ok') {
+    invalidateCloudSkillDocsIndexCache(serverId);
+  }
+  return res;
+}
+
+export async function fetchCloudSkillDocsIndex(
+  creds: CloudDocsHttpCredentials,
+  options: { cacheScope?: string; forceRefresh?: boolean } = {},
+): Promise<CloudSkillDocIndexResponse | null> {
+  const cleanServerUrl = creds.serverUrl.trim().replace(/\/+$/, '');
+  const cleanServerId = creds.serverId.trim();
+  const cleanToken = creds.token.trim();
+  if (!cleanServerUrl || !cleanServerId || !cleanToken) return null;
+
+  const actorScope = options.cacheScope ?? (creds.sharedMachineAuthority ? `sma:${creds.sharedMachineAuthority}` : 'owner');
+  const cacheKey = `${cleanServerUrl}::${cleanServerId}::${actorScope}`;
+
+  if (!options.forceRefresh) {
+    const cached = cloudSkillDocsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+    const inflight = cloudSkillDocsInflight.get(cacheKey);
+    if (inflight) return inflight;
+  }
+
+  const lookup = (async (): Promise<CloudSkillDocIndexResponse | null> => {
+    try {
+      const res = await cloudDocsRequest<CloudSkillDocIndexResponse>(
+        creds,
+        'GET',
+        `${CLOUD_DOCS_API_PATH}/skill-index`,
+      );
+      if (res.status !== 'ok' || !Array.isArray(res.docs) || !Array.isArray(res.foldedFolders)) {
+        return null;
+      }
+      const value: CloudSkillDocIndexResponse = {
+        docs: res.docs,
+        foldedFolders: res.foldedFolders,
+        totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
+        truncated: Boolean(res.truncated),
+      };
+      cloudSkillDocsCache.set(cacheKey, {
+        value,
+        expiresAt: Date.now() + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
+      });
+      return value;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    cloudSkillDocsInflight.delete(cacheKey);
+  });
+
+  cloudSkillDocsInflight.set(cacheKey, lookup);
+  return lookup;
+}
 
 export interface CloudDocsHttpCredentials {
   serverUrl: string;
@@ -252,13 +339,13 @@ export async function cloudDocCreateClient(
   },
 ): Promise<CloudDocsClientResult<{ doc?: CloudDocItem; folder?: CloudDocFolder }>> {
   if (input.kind === 'folder') {
-    return cloudDocsRequest<{ folder: CloudDocFolder }>(creds, 'POST', `${CLOUD_DOCS_API_PATH}/folders`, {
+    return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<{ folder: CloudDocFolder }>(creds, 'POST', `${CLOUD_DOCS_API_PATH}/folders`, {
       name: input.name ?? '',
       ...(input.folderId !== undefined ? { parentId: input.folderId } : {}),
-    });
+    }));
   }
   const usesBuilder = input.engine === 'docbuilder' || input.docbuilderScript !== undefined;
-  return cloudDocsRequest<{ doc: CloudDocItem }>(
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<{ doc: CloudDocItem }>(
     creds,
     'POST',
     `${CLOUD_DOCS_API_PATH}/blank`,
@@ -273,7 +360,7 @@ export async function cloudDocCreateClient(
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
     },
     usesBuilder ? longRunningClientTimeoutMs(input.timeoutMs) : undefined,
-  );
+  ));
 }
 
 export async function cloudDocEditClient(
@@ -347,6 +434,7 @@ export async function cloudDocEditClient(
     };
   }
 
+  invalidateCloudSkillDocsIndexCache(creds.serverId);
   return {
     status: 'ok',
     doc: latestDoc,
@@ -359,13 +447,13 @@ export async function cloudDocDocBuilderCreateClient(
   creds: CloudDocsHttpCredentials,
   input: CloudDocDocBuilderCreateRequest,
 ): Promise<CloudDocsClientResult<CloudDocDocBuilderCreateResponse>> {
-  return cloudDocsRequest<CloudDocDocBuilderCreateResponse>(
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<CloudDocDocBuilderCreateResponse>(
     creds,
     'POST',
     `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_DOCBUILDER_SUBPATH}`,
     input,
     longRunningClientTimeoutMs(input.timeoutMs),
-  );
+  ));
 }
 
 export async function cloudDocDocBuilderEditClient(
@@ -373,13 +461,13 @@ export async function cloudDocDocBuilderEditClient(
   input: { docId: string } & CloudDocDocBuilderEditRequest,
 ): Promise<CloudDocsClientResult<CloudDocDocBuilderEditResponse>> {
   const { docId, ...body } = input;
-  return cloudDocsRequest<CloudDocDocBuilderEditResponse>(
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<CloudDocDocBuilderEditResponse>(
     creds,
     'POST',
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_DOCBUILDER_SUBPATH}`,
     body,
     longRunningClientTimeoutMs(body.timeoutMs),
-  );
+  ));
 }
 
 export async function cloudDocConvertClient(
@@ -387,13 +475,13 @@ export async function cloudDocConvertClient(
   input: { docId: string } & CloudDocConvertRequest,
 ): Promise<CloudDocsClientResult<CloudDocConvertResponse>> {
   const { docId, ...body } = input;
-  return cloudDocsRequest<CloudDocConvertResponse>(
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<CloudDocConvertResponse>(
     creds,
     'POST',
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_CONVERT_SUBPATH}`,
     body,
     longRunningClientTimeoutMs(body.timeoutMs, CLOUD_DOC_CONVERT_DEFAULT_TIMEOUT_MS),
-  );
+  ));
 }
 
 export async function cloudDocUploadFileClient(
@@ -413,12 +501,12 @@ export async function cloudDocUploadFileClient(
   if (input.name !== undefined) form.append('name', input.name);
   if (input.folderId !== undefined && input.folderId !== null) form.append('folderId', input.folderId);
 
-  return executeCloudDocsFetch<{ doc: CloudDocItem }>(
+  return invalidateCacheOnWriteOk(creds.serverId, executeCloudDocsFetch<{ doc: CloudDocItem }>(
     creds,
     'POST',
     `${CLOUD_DOCS_API_PATH}/files`,
     { formData: form, timeoutMs: HEAVY_TRANSFER_TIMEOUT_MS },
-  );
+  ));
 }
 
 export async function cloudDocReplaceFileClient(
@@ -447,12 +535,12 @@ export async function cloudDocReplaceFileClient(
     form.append('expectedVersion', String(input.expectedVersion));
   }
 
-  return executeCloudDocsFetch<CloudDocFileUpdateResponse>(
+  return invalidateCacheOnWriteOk(creds.serverId, executeCloudDocsFetch<CloudDocFileUpdateResponse>(
     creds,
     'PUT',
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(input.docId)}${CLOUD_DOCS_FILE_SUBPATH}`,
     { formData: form, timeoutMs: HEAVY_TRANSFER_TIMEOUT_MS },
-  );
+  ));
 }
 
 export async function cloudDocDownloadFileClient(
@@ -474,7 +562,7 @@ export async function cloudDocDeleteClient(
   const path = input.targetKind === 'folder'
     ? `${CLOUD_DOCS_API_PATH}/folders/${encodeURIComponent(input.id)}`
     : `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(input.id)}`;
-  return cloudDocsRequest<{ ok: true; deletedFolderIds?: string[] }>(creds, 'DELETE', path);
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<{ ok: true; deletedFolderIds?: string[] }>(creds, 'DELETE', path));
 }
 
 export async function cloudDocShareClient(
@@ -517,11 +605,11 @@ export async function cloudDocShareClient(
     if (!shareId) {
       return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'shareId is required for revoke' };
     }
-    return cloudDocsRequest<{ ok: true }>(
+    return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<{ ok: true }>(
       creds,
       'DELETE',
       `${CLOUD_DOCS_API_PATH}/shares/${encodeURIComponent(shareId)}`,
-    );
+    ));
   }
   const targetId = input.targetId?.trim() ?? '';
   if (!targetId || !input.shareMode || !input.role) {
@@ -531,7 +619,7 @@ export async function cloudDocShareClient(
       message: 'targetId, shareMode, and role are required for grant',
     };
   }
-  return cloudDocsRequest<{ share: CloudDocShareRecord }>(creds, 'POST', `${CLOUD_DOCS_API_PATH}/shares`, {
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<{ share: CloudDocShareRecord }>(creds, 'POST', `${CLOUD_DOCS_API_PATH}/shares`, {
     targetKind: input.targetKind ?? 'doc',
     targetId,
     shareMode: input.shareMode,
@@ -540,5 +628,5 @@ export async function cloudDocShareClient(
     ...(input.targetUsername !== undefined ? { targetUsername: input.targetUsername } : {}),
     role: input.role,
     ...(input.allowDownload !== undefined ? { allowDownload: input.allowDownload } : {}),
-  });
+  }));
 }

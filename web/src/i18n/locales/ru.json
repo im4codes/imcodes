@@ -5936,6 +5936,15 @@
       "reattach_remote_desktop": "Прикрепить {{name}}",
       "reattach_remote_desktop_hint": "Повторно прикрепить «{{name}}» как контекст цитаты",
       "resize_height": "Изменить высоту AI-чата"
+    },
+    "ai_index": {
+      "badge": "Навык ИИ",
+      "excluded_badge": "Искл. ИИ",
+      "pin": "Закрепить в индексе ИИ",
+      "unpin": "Открепить из индекса ИИ",
+      "exclude": "Исключить из индекса ИИ",
+      "allow": "Включить в индекс ИИ",
+      "summary_placeholder": "Сводка для ИИ (необязательно)"
     }
   },
   "mobile_gesture": {

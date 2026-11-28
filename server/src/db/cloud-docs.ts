@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from './client.js';
 import type {
+  CloudDocAiIndexMode,
   CloudDocFolder,
   CloudDocItem,
   CloudDocShareMode,
@@ -8,6 +9,9 @@ import type {
   CloudDocShareRole,
   CloudDocShareTargetKind,
   CloudDocTeamOption,
+  CloudSkillDocIndexFolderSummary,
+  CloudSkillDocIndexItem,
+  CloudSkillDocIndexResponse,
   RecentDocumentItem,
   RecentDocumentSourceKind,
   SharedCloudDocItem,
@@ -16,16 +20,25 @@ import type {
 import {
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOCS_RECENT_MAX_LIMIT,
+  CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS,
+  CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
+  CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
   buildRecentDocumentSourceKey,
+  isDefaultSkillDocName,
+  isDefaultSkillFolderName,
   isMarkdownFilePath,
+  normalizeCloudDocAiIndexMode,
   normalizeRecentFilePath,
+  sanitizeCloudDocAiSummary,
 } from '../../../shared/cloud-docs.js';
+import { buildStartupCloudSkillDocsText } from '../../../shared/memory-recall-format.js';
 
 export interface CloudDocFolderRow {
   id: string;
   user_id: string;
   parent_id: string | null;
   name: string;
+  ai_index_mode?: CloudDocAiIndexMode;
   created_at: number | string;
   updated_at: number | string;
 }
@@ -41,6 +54,8 @@ export interface CloudDocRow {
   content_sha256: string;
   storage_key: string;
   doc_version: number | string;
+  ai_index_mode?: CloudDocAiIndexMode;
+  ai_summary?: string;
   created_at: number | string;
   updated_at: number | string;
   last_opened_at: number | string | null;
@@ -90,6 +105,7 @@ export function rowToCloudDocFolder(row: CloudDocFolderRow): CloudDocFolder {
     userId: row.user_id,
     parentId: row.parent_id,
     name: row.name,
+    aiIndexMode: normalizeCloudDocAiIndexMode(row.ai_index_mode),
     createdAt: toNum(row.created_at),
     updatedAt: toNum(row.updated_at),
   };
@@ -105,6 +121,8 @@ export function rowToCloudDocItem(row: CloudDocRow): CloudDocItem {
     mimeType: row.mime_type,
     sizeBytes: toNum(row.size_bytes),
     docVersion: parseCloudDocVersion(row.doc_version) ?? 1,
+    aiIndexMode: normalizeCloudDocAiIndexMode(row.ai_index_mode),
+    aiSummary: typeof row.ai_summary === 'string' ? row.ai_summary : '',
     createdAt: toNum(row.created_at),
     updatedAt: toNum(row.updated_at),
     lastOpenedAt: row.last_opened_at !== null && row.last_opened_at !== undefined
@@ -144,7 +162,7 @@ async function runInTx<T>(db: Database, fn: (tx: Database) => Promise<T>): Promi
 
 export async function listCloudDocFolders(db: Database, userId: string): Promise<CloudDocFolder[]> {
   const rows = await db.query<CloudDocFolderRow>(
-    `SELECT id, user_id, parent_id, name, created_at, updated_at
+    `SELECT id, user_id, parent_id, name, ai_index_mode, created_at, updated_at
      FROM cloud_doc_folders
      WHERE user_id = $1
      ORDER BY name ASC`,
@@ -159,7 +177,7 @@ export async function getCloudDocFolderById(
   folderId: string,
 ): Promise<CloudDocFolderRow | null> {
   return db.queryOne<CloudDocFolderRow>(
-    `SELECT id, user_id, parent_id, name, created_at, updated_at
+    `SELECT id, user_id, parent_id, name, ai_index_mode, created_at, updated_at
      FROM cloud_doc_folders
      WHERE id = $1 AND user_id = $2`,
     [folderId, userId],
@@ -171,7 +189,7 @@ export async function getCloudDocFolderByIdAnyOwner(
   folderId: string,
 ): Promise<CloudDocFolderRow | null> {
   return db.queryOne<CloudDocFolderRow>(
-    `SELECT id, user_id, parent_id, name, created_at, updated_at
+    `SELECT id, user_id, parent_id, name, ai_index_mode, created_at, updated_at
      FROM cloud_doc_folders
      WHERE id = $1`,
     [folderId],
@@ -180,21 +198,31 @@ export async function getCloudDocFolderByIdAnyOwner(
 
 export async function createCloudDocFolder(
   db: Database,
-  params: { userId: string; name: string; parentId?: string | null },
+  params: { userId: string; name: string; parentId?: string | null; aiIndexMode?: CloudDocAiIndexMode },
 ): Promise<CloudDocFolder> {
   const id = `cdf_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const now = Date.now();
   const parentId = params.parentId ?? null;
+  const aiIndexMode = normalizeCloudDocAiIndexMode(params.aiIndexMode);
   await db.execute(
     `INSERT INTO cloud_doc_folders (id, user_id, parent_id, name, created_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, $6)`,
     [id, params.userId, parentId, params.name, now, now],
   );
+  if (aiIndexMode !== 'auto') {
+    await db.execute(
+      `UPDATE cloud_doc_folders
+       SET ai_index_mode = $1, updated_at = $2
+       WHERE id = $3 AND user_id = $4`,
+      [aiIndexMode, now, id, params.userId],
+    );
+  }
   return {
     id,
     userId: params.userId,
     parentId,
     name: params.name,
+    aiIndexMode,
     createdAt: now,
     updatedAt: now,
   };
@@ -202,13 +230,23 @@ export async function createCloudDocFolder(
 
 export async function updateCloudDocFolder(
   db: Database,
-  params: { userId: string; folderId: string; name?: string; parentId?: string | null; hasParentId?: boolean },
+  params: {
+    userId: string;
+    folderId: string;
+    name?: string;
+    parentId?: string | null;
+    hasParentId?: boolean;
+    aiIndexMode?: CloudDocAiIndexMode;
+  },
 ): Promise<CloudDocFolder | null> {
   const existing = await getCloudDocFolderById(db, params.userId, params.folderId);
   if (!existing) return null;
 
   const nextName = params.name ?? existing.name;
   const nextParentId = params.hasParentId ? (params.parentId ?? null) : existing.parent_id;
+  const nextAiIndexMode = params.aiIndexMode !== undefined
+    ? normalizeCloudDocAiIndexMode(params.aiIndexMode)
+    : normalizeCloudDocAiIndexMode(existing.ai_index_mode);
   const now = Date.now();
 
   await db.execute(
@@ -217,12 +255,21 @@ export async function updateCloudDocFolder(
      WHERE id = $4 AND user_id = $5`,
     [nextName, nextParentId, now, params.folderId, params.userId],
   );
+  if (params.aiIndexMode !== undefined) {
+    await db.execute(
+      `UPDATE cloud_doc_folders
+       SET ai_index_mode = $1, updated_at = $2
+       WHERE id = $3 AND user_id = $4`,
+      [nextAiIndexMode, now, params.folderId, params.userId],
+    );
+  }
 
   return {
     id: existing.id,
     userId: existing.user_id,
     parentId: nextParentId,
     name: nextName,
+    aiIndexMode: nextAiIndexMode,
     createdAt: toNum(existing.created_at),
     updatedAt: now,
   };
@@ -305,7 +352,7 @@ export async function listCloudDocs(
 ): Promise<CloudDocItem[]> {
   const rows = await db.query<CloudDocRow>(
     `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-            storage_key, doc_version, created_at, updated_at, last_opened_at
+            storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at
      FROM cloud_docs
      WHERE user_id = $1
      ORDER BY updated_at DESC, created_at DESC`,
@@ -333,7 +380,7 @@ export async function getCloudDocById(
   if (userId) {
     return db.queryOne<CloudDocRow>(
       `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-              storage_key, doc_version, created_at, updated_at, last_opened_at
+              storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at
        FROM cloud_docs
        WHERE id = $1 AND user_id = $2`,
       [docId, userId],
@@ -341,7 +388,7 @@ export async function getCloudDocById(
   }
   return db.queryOne<CloudDocRow>(
     `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-            storage_key, doc_version, created_at, updated_at, last_opened_at
+            storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at
      FROM cloud_docs
      WHERE id = $1`,
     [docId],
@@ -384,16 +431,20 @@ export async function insertCloudDoc(
     sizeBytes: number;
     contentSha256: string;
     storageKey: string;
+    aiIndexMode?: CloudDocAiIndexMode;
+    aiSummary?: string;
   },
 ): Promise<CloudDocRow> {
   const now = Date.now();
+  const aiIndexMode = normalizeCloudDocAiIndexMode(params.aiIndexMode);
+  const aiSummary = sanitizeCloudDocAiSummary(params.aiSummary);
   const row = await db.queryOne<CloudDocRow>(
     `INSERT INTO cloud_docs (
        id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
        storage_key, doc_version, created_at, updated_at, last_opened_at
      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-       storage_key, doc_version, created_at, updated_at, last_opened_at`,
+       storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at`,
     [
       params.id,
       params.userId,
@@ -413,6 +464,16 @@ export async function insertCloudDoc(
   if (!row) {
     throw new Error('cloud_doc_insert_missing_returning_row');
   }
+  if (aiIndexMode !== 'auto' || aiSummary.length > 0) {
+    await db.execute(
+      `UPDATE cloud_docs
+       SET ai_index_mode = $1, ai_summary = $2
+       WHERE id = $3 AND user_id = $4`,
+      [aiIndexMode, aiSummary, params.id, params.userId],
+    );
+    row.ai_index_mode = aiIndexMode;
+    row.ai_summary = aiSummary;
+  }
   return row;
 }
 
@@ -427,6 +488,8 @@ export async function updateCloudDocMetadata(
     folderId?: string | null;
     hasFolderId?: boolean;
     expectedVersion?: number;
+    aiIndexMode?: CloudDocAiIndexMode;
+    aiSummary?: string;
   },
 ): Promise<CloudDocRow | null> {
   const existing = await getCloudDocById(db, params.docId, params.userId);
@@ -441,6 +504,13 @@ export async function updateCloudDocMetadata(
   const nextExt = params.ext ?? existing.ext;
   const nextMime = params.mimeType ?? existing.mime_type;
   const nextFolderId = params.hasFolderId ? (params.folderId ?? null) : existing.folder_id;
+  const nextAiIndexMode = params.aiIndexMode !== undefined
+    ? normalizeCloudDocAiIndexMode(params.aiIndexMode)
+    : normalizeCloudDocAiIndexMode(existing.ai_index_mode);
+  const nextAiSummary = params.aiSummary !== undefined
+    ? sanitizeCloudDocAiSummary(params.aiSummary)
+    : (typeof existing.ai_summary === 'string' ? existing.ai_summary : '');
+  const hasAiFieldChange = params.aiIndexMode !== undefined || params.aiSummary !== undefined;
   const now = Date.now();
 
   if (params.expectedVersion !== undefined) {
@@ -449,10 +519,21 @@ export async function updateCloudDocMetadata(
        SET name = $1, ext = $2, mime_type = $3, folder_id = $4, updated_at = $5
        WHERE id = $6 AND user_id = $7 AND doc_version = $8
        RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-         storage_key, doc_version, created_at, updated_at, last_opened_at`,
+         storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at`,
       [nextName, nextExt, nextMime, nextFolderId, now, params.docId, params.userId, params.expectedVersion],
     );
-    return row ?? null;
+    if (!row) return null;
+    if (hasAiFieldChange) {
+      await db.execute(
+        `UPDATE cloud_docs
+         SET ai_index_mode = $1, ai_summary = $2
+         WHERE id = $3 AND user_id = $4`,
+        [nextAiIndexMode, nextAiSummary, params.docId, params.userId],
+      );
+      row.ai_index_mode = nextAiIndexMode;
+      row.ai_summary = nextAiSummary;
+    }
+    return row;
   }
 
   await db.execute(
@@ -461,6 +542,14 @@ export async function updateCloudDocMetadata(
      WHERE id = $6 AND user_id = $7`,
     [nextName, nextExt, nextMime, nextFolderId, now, params.docId, params.userId],
   );
+  if (hasAiFieldChange) {
+    await db.execute(
+      `UPDATE cloud_docs
+       SET ai_index_mode = $1, ai_summary = $2
+       WHERE id = $3 AND user_id = $4`,
+      [nextAiIndexMode, nextAiSummary, params.docId, params.userId],
+    );
+  }
 
   return {
     ...existing,
@@ -468,6 +557,8 @@ export async function updateCloudDocMetadata(
     ext: nextExt,
     mime_type: nextMime,
     folder_id: nextFolderId,
+    ai_index_mode: nextAiIndexMode,
+    ai_summary: nextAiSummary,
     updated_at: now,
   };
 }
@@ -491,6 +582,7 @@ export async function commitCloudDocContent(
     mimeType?: string;
     folderId?: string | null;
     hasFolderId?: boolean;
+    aiSummary?: string;
   },
 ): Promise<CommitCloudDocResult> {
   const nextVersion = params.bumpVersion ? params.expectedVersion + 1 : params.expectedVersion;
@@ -506,7 +598,7 @@ export async function commitCloudDocContent(
            folder_id = CASE WHEN $12::boolean THEN $13 ELSE folder_id END
        WHERE id = $6 AND user_id = $7 AND doc_version = $8
        RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-         storage_key, doc_version, created_at, updated_at, last_opened_at`,
+         storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at`,
       [
         params.newStorageKey,
         params.sizeBytes,
@@ -528,7 +620,7 @@ export async function commitCloudDocContent(
        SET storage_key = $1, size_bytes = $2, content_sha256 = $3, doc_version = $4, updated_at = $5
        WHERE id = $6 AND user_id = $7 AND doc_version = $8
        RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-         storage_key, doc_version, created_at, updated_at, last_opened_at`,
+         storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at`,
       [
         params.newStorageKey,
         params.sizeBytes,
@@ -541,6 +633,16 @@ export async function commitCloudDocContent(
       ],
     );
   if (!row) return { status: 'conflict' };
+  if (params.aiSummary !== undefined) {
+    const cleanSummary = sanitizeCloudDocAiSummary(params.aiSummary);
+    await db.execute(
+      `UPDATE cloud_docs
+       SET ai_index_mode = $1, ai_summary = $2
+       WHERE id = $3 AND user_id = $4`,
+      [normalizeCloudDocAiIndexMode(row.ai_index_mode), cleanSummary, params.docId, params.userId],
+    );
+    row.ai_summary = cleanSummary;
+  }
   return { status: 'committed', doc: row };
 }
 
@@ -1135,7 +1237,7 @@ export async function resolveCloudDocFolderAccess(
 export async function listSharedCloudItemsForUser(
   db: Database,
   userId: string,
-  options?: { search?: string },
+  options?: { folderId?: string | null; allFolders?: boolean; search?: string },
 ): Promise<{ sharedFolders: SharedCloudFolderItem[]; sharedDocs: SharedCloudDocItem[] }> {
   const actingUser = await db.queryOne<UserStatusRow>(
     'SELECT id, status, username, display_name FROM users WHERE id = $1',
@@ -1146,27 +1248,27 @@ export async function listSharedCloudItemsForUser(
   }
 
   const userTeamMap = await getUserTeamMap(db, userId);
-  const directUserShares = await db.query<CloudDocShareRow>(
-    `SELECT id, target_kind, target_id, share_mode, target_team_id, target_user_id,
-            role, allow_download, created_by, created_at, updated_at, revoked_at
-     FROM cloud_doc_shares
-     WHERE revoked_at IS NULL AND share_mode = 'user' AND target_user_id = $1`,
-    [userId],
-  );
-
-  const teamShareLists = await Promise.all(
-    [...userTeamMap.keys()].map((teamId) =>
-      db.query<CloudDocShareRow>(
-        `SELECT id, target_kind, target_id, share_mode, target_team_id, target_user_id,
-                role, allow_download, created_by, created_at, updated_at, revoked_at
-         FROM cloud_doc_shares
-         WHERE revoked_at IS NULL AND share_mode = 'team' AND target_team_id = $1`,
-        [teamId],
-      ),
+  const teamIds = [...userTeamMap.keys()];
+  const [directUserShares, teamShares] = await Promise.all([
+    db.query<CloudDocShareRow>(
+      `SELECT id, target_kind, target_id, share_mode, target_team_id, target_user_id,
+              role, allow_download, created_by, created_at, updated_at, revoked_at
+       FROM cloud_doc_shares
+       WHERE revoked_at IS NULL AND share_mode = 'user' AND target_user_id = $1`,
+      [userId],
     ),
-  );
+    teamIds.length > 0
+      ? db.query<CloudDocShareRow>(
+          `SELECT id, target_kind, target_id, share_mode, target_team_id, target_user_id,
+                  role, allow_download, created_by, created_at, updated_at, revoked_at
+           FROM cloud_doc_shares
+           WHERE revoked_at IS NULL AND share_mode = 'team' AND target_team_id = ANY($1::text[])`,
+          [teamIds],
+        )
+      : Promise.resolve([] as CloudDocShareRow[]),
+  ]);
 
-  const relevantShares = [...directUserShares, ...teamShareLists.flat()];
+  const relevantShares = [...directUserShares, ...teamShares];
   if (relevantShares.length === 0) {
     return { sharedFolders: [], sharedDocs: [] };
   }
@@ -1183,70 +1285,80 @@ export async function listSharedCloudItemsForUser(
     if (s.target_kind === 'doc') directDocIds.add(s.target_id);
   }
 
-  const ownerCache = new Map<string, UserStatusRow | null>();
-  const getActiveOwner = async (ownerId: string): Promise<UserStatusRow | null> => {
-    if (ownerId === userId) return null; // Never return user's own items in Shared With Me
-    if (!ownerCache.has(ownerId)) {
-      const row = await db.queryOne<UserStatusRow>(
-        'SELECT id, status, username, display_name FROM users WHERE id = $1',
-        [ownerId],
-      );
-      ownerCache.set(ownerId, row && row.status === 'active' ? row : null);
-    }
-    return ownerCache.get(ownerId) ?? null;
-  };
+  // Batch owner discovery across all directly shared folders and docs (no N+1 lookups)
+  const [directFolderOwnerRows, directDocOwnerRows] = await Promise.all([
+    directFolderIds.size > 0
+      ? db.query<{ user_id: string }>(
+          `SELECT DISTINCT user_id FROM cloud_doc_folders WHERE id = ANY($1::text[])`,
+          [[...directFolderIds]],
+        )
+      : Promise.resolve([] as Array<{ user_id: string }>),
+    directDocIds.size > 0
+      ? db.query<{ user_id: string }>(
+          `SELECT DISTINCT user_id FROM cloud_docs WHERE id = ANY($1::text[])`,
+          [[...directDocIds]],
+        )
+      : Promise.resolve([] as Array<{ user_id: string }>),
+  ]);
 
-  // Discover all relevant owners from directly shared folders and docs
+  const candidateOwnerIds = [...new Set([
+    ...directFolderOwnerRows.map((r) => r.user_id),
+    ...directDocOwnerRows.map((r) => r.user_id),
+  ])].filter((ownerId) => ownerId !== userId); // Never return user's own items in Shared With Me
+
+  if (candidateOwnerIds.length === 0) {
+    return { sharedFolders: [], sharedDocs: [] };
+  }
+
+  const ownerRows = await db.query<UserStatusRow>(
+    `SELECT id, status, username, display_name FROM users WHERE id = ANY($1::text[])`,
+    [candidateOwnerIds],
+  );
+  const activeOwnerMap = new Map<string, UserStatusRow>();
+  for (const owner of ownerRows) {
+    if (owner.status === 'active') activeOwnerMap.set(owner.id, owner);
+  }
+  const activeOwnerIds = [...activeOwnerMap.keys()];
+  if (activeOwnerIds.length === 0) {
+    return { sharedFolders: [], sharedDocs: [] };
+  }
+
+  const [allOwnerFolders, allOwnerDocs] = await Promise.all([
+    db.query<CloudDocFolderRow>(
+      `SELECT id, user_id, parent_id, name, ai_index_mode, created_at, updated_at
+       FROM cloud_doc_folders
+       WHERE user_id = ANY($1::text[])
+       ORDER BY name ASC`,
+      [activeOwnerIds],
+    ),
+    db.query<CloudDocRow>(
+      `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+              storage_key, doc_version, ai_index_mode, ai_summary, created_at, updated_at, last_opened_at
+       FROM cloud_docs
+       WHERE user_id = ANY($1::text[])
+       ORDER BY updated_at DESC, created_at DESC`,
+      [activeOwnerIds],
+    ),
+  ]);
+
   const ownerFoldersCache = new Map<string, CloudDocFolderRow[]>();
+  for (const f of allOwnerFolders) {
+    const list = ownerFoldersCache.get(f.user_id) ?? [];
+    list.push(f);
+    ownerFoldersCache.set(f.user_id, list);
+  }
   const ownerDocsCache = new Map<string, CloudDocRow[]>();
-  const ensureOwnerLoaded = async (ownerId: string) => {
-    if (!ownerFoldersCache.has(ownerId)) {
-      const [fRows, dRows] = await Promise.all([
-        db.query<CloudDocFolderRow>(
-          `SELECT id, user_id, parent_id, name, created_at, updated_at
-           FROM cloud_doc_folders
-           WHERE user_id = $1
-           ORDER BY name ASC`,
-          [ownerId],
-        ),
-        db.query<CloudDocRow>(
-          `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-                  storage_key, doc_version, created_at, updated_at, last_opened_at
-           FROM cloud_docs
-           WHERE user_id = $1
-           ORDER BY updated_at DESC, created_at DESC`,
-          [ownerId],
-        ),
-      ]);
-      ownerFoldersCache.set(ownerId, fRows);
-      ownerDocsCache.set(ownerId, dRows);
-    }
-  };
-
-  const discoveredOwners = new Set<string>();
-  for (const folderId of directFolderIds) {
-    const f = await getCloudDocFolderByIdAnyOwner(db, folderId);
-    if (f && (await getActiveOwner(f.user_id))) {
-      discoveredOwners.add(f.user_id);
-    }
-  }
-  for (const docId of directDocIds) {
-    const d = await getCloudDocById(db, docId);
-    if (d && (await getActiveOwner(d.user_id))) {
-      discoveredOwners.add(d.user_id);
-    }
+  for (const d of allOwnerDocs) {
+    const list = ownerDocsCache.get(d.user_id) ?? [];
+    list.push(d);
+    ownerDocsCache.set(d.user_id, list);
   }
 
-  for (const ownerId of discoveredOwners) {
-    await ensureOwnerLoaded(ownerId);
-  }
+  const allAccessibleFolders: SharedCloudFolderItem[] = [];
+  const allAccessibleDocs: SharedCloudDocItem[] = [];
 
-  const sharedFolders: SharedCloudFolderItem[] = [];
-  const sharedDocs: SharedCloudDocItem[] = [];
-  const search = options?.search?.trim().toLowerCase() ?? '';
-
-  for (const ownerId of discoveredOwners) {
-    const owner = await getActiveOwner(ownerId);
+  for (const ownerId of activeOwnerIds) {
+    const owner = activeOwnerMap.get(ownerId);
     if (!owner) continue;
     const ownerName = formatCloudDocOwnerName(owner);
     const ownerUsername = owner.username ?? null;
@@ -1272,8 +1384,7 @@ export async function listSharedCloudItemsForUser(
     for (const f of fRows) {
       const grant = resolveFolderGrantFromLoaded(f.id);
       if (!grant) continue;
-      if (search && !f.name.toLowerCase().includes(search)) continue;
-      sharedFolders.push({
+      allAccessibleFolders.push({
         ...rowToCloudDocFolder(f),
         role: grant.role,
         allowDownload: grant.allowDownload,
@@ -1284,15 +1395,12 @@ export async function listSharedCloudItemsForUser(
     }
 
     for (const d of dRows) {
-      // Load full active shares on doc in case doc has an explicit override row even for user/team
-      // (Note: all user/team shares matching `userId` are already in `sharesByTargetKey`)
       const docGrant = pickGrantFromShares(sharesByTargetKey.get(`doc:${d.id}`) ?? [], userId, userTeamMap);
       const folderGrant = d.folder_id ? resolveFolderGrantFromLoaded(d.folder_id) : null;
       const effectiveGrant = docGrant ?? folderGrant;
       if (!effectiveGrant) continue;
-      if (search && !d.name.toLowerCase().includes(search)) continue;
       const folderName = d.folder_id ? (fById.get(d.folder_id)?.name ?? null) : null;
-      sharedDocs.push({
+      allAccessibleDocs.push({
         ...rowToCloudDocItem(d),
         role: effectiveGrant.role,
         allowDownload: effectiveGrant.allowDownload,
@@ -1305,5 +1413,248 @@ export async function listSharedCloudItemsForUser(
     }
   }
 
+  const accessibleFolderIds = new Set(allAccessibleFolders.map((f) => f.id));
+  const search = options?.search?.trim().toLowerCase() ?? '';
+  const filterByFolder = !options?.allFolders && options?.folderId !== undefined;
+  const targetFolderId = options?.folderId ?? null;
+
+  const sharedFolders = allAccessibleFolders.filter((f) => {
+    if (filterByFolder) {
+      if (targetFolderId === null) {
+        if (f.parentId && accessibleFolderIds.has(f.parentId)) return false;
+      } else if (f.parentId !== targetFolderId) {
+        return false;
+      }
+    }
+    if (search && !f.name.toLowerCase().includes(search)) return false;
+    return true;
+  });
+
+  const sharedDocs = allAccessibleDocs.filter((d) => {
+    if (filterByFolder) {
+      if (targetFolderId === null) {
+        if (d.folderId && accessibleFolderIds.has(d.folderId)) return false;
+      } else if (d.folderId !== targetFolderId) {
+        return false;
+      }
+    }
+    if (search && !d.name.toLowerCase().includes(search)) return false;
+    return true;
+  });
+
   return { sharedFolders, sharedDocs };
+}
+
+interface SkillFolderEvaluation {
+  excluded: boolean;
+  indexed: boolean;
+  folderPath: string;
+}
+
+function evaluateFolderChain<T extends { id: string; parentId: string | null; name: string; aiIndexMode?: CloudDocAiIndexMode }>(
+  folderId: string,
+  folderMap: ReadonlyMap<string, T>,
+  isRootFolder: (folder: T) => boolean,
+): SkillFolderEvaluation {
+  const names: string[] = [];
+  let curId: string | null = folderId;
+  const visited = new Set<string>();
+  let excluded = false;
+  let indexed = false;
+
+  while (curId && !visited.has(curId) && visited.size < 64) {
+    visited.add(curId);
+    const folder = folderMap.get(curId);
+    if (!folder) break;
+    names.unshift(folder.name);
+    const mode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+    if (mode === 'exclude') {
+      excluded = true;
+    } else if (!excluded) {
+      if (mode === 'pin' || (mode === 'auto' && isRootFolder(folder) && isDefaultSkillFolderName(folder.name))) {
+        indexed = true;
+      }
+    }
+    if (!folder.parentId || !folderMap.has(folder.parentId)) break;
+    curId = folder.parentId;
+  }
+
+  return {
+    excluded,
+    indexed: !excluded && indexed,
+    folderPath: names.join('/'),
+  };
+}
+
+export async function listCloudSkillDocsIndex(
+  db: Database,
+  userId: string,
+): Promise<CloudSkillDocIndexResponse> {
+  const actingUser = await db.queryOne<UserStatusRow>(
+    'SELECT id, status, username, display_name FROM users WHERE id = $1',
+    [userId],
+  );
+  if (!actingUser || actingUser.status !== 'active') {
+    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
+  }
+
+  const [ownFolders, ownDocs, shared] = await Promise.all([
+    listCloudDocFolders(db, userId),
+    listCloudDocs(db, userId, { allFolders: true }),
+    listSharedCloudItemsForUser(db, userId, { allFolders: true }),
+  ]);
+
+  const ownFolderMap = new Map(ownFolders.map((f) => [f.id, f]));
+  const ownFolderEvalCache = new Map<string, SkillFolderEvaluation>();
+  const getOwnFolderEval = (folderId: string): SkillFolderEvaluation => {
+    let cached = ownFolderEvalCache.get(folderId);
+    if (!cached) {
+      cached = evaluateFolderChain(folderId, ownFolderMap, (f) => f.parentId === null);
+      ownFolderEvalCache.set(folderId, cached);
+    }
+    return cached;
+  };
+
+  const sharedFolderMap = new Map(shared.sharedFolders.map((f) => [f.id, f]));
+  const sharedFolderEvalCache = new Map<string, SkillFolderEvaluation>();
+  const getSharedFolderEval = (folderId: string): SkillFolderEvaluation => {
+    let cached = sharedFolderEvalCache.get(folderId);
+    if (!cached) {
+      cached = evaluateFolderChain(
+        folderId,
+        sharedFolderMap,
+        (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
+      );
+      sharedFolderEvalCache.set(folderId, cached);
+    }
+    return cached;
+  };
+
+  type MatchedSkillCandidate = CloudSkillDocIndexItem & { folderName: string | null };
+  const seenDocIds = new Set<string>();
+  const matched: MatchedSkillCandidate[] = [];
+
+  for (const doc of ownDocs) {
+    if (seenDocIds.has(doc.id)) continue;
+    const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+    if (docMode === 'exclude') continue;
+    const folderEval = doc.folderId ? getOwnFolderEval(doc.folderId) : null;
+    const included =
+      docMode === 'pin'
+      || (!folderEval?.excluded && ((folderEval?.indexed ?? false) || isDefaultSkillDocName(doc.name)));
+    if (!included) continue;
+    seenDocIds.add(doc.id);
+    const folder = doc.folderId ? ownFolderMap.get(doc.folderId) : undefined;
+    matched.push({
+      id: doc.id,
+      name: doc.name,
+      folderId: doc.folderId,
+      folderPath: folderEval?.folderPath || null,
+      folderName: folder?.name ?? null,
+      summary: sanitizeCloudDocAiSummary(doc.aiSummary ?? ''),
+      aiIndexMode: docMode,
+      shared: false,
+      ownerName: null,
+      updatedAt: doc.updatedAt,
+    });
+  }
+
+  for (const doc of shared.sharedDocs) {
+    if (seenDocIds.has(doc.id)) continue;
+    const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+    if (docMode === 'exclude') continue;
+    const folderEval = doc.folderId && sharedFolderMap.has(doc.folderId)
+      ? getSharedFolderEval(doc.folderId)
+      : null;
+    const included =
+      docMode === 'pin'
+      || (!folderEval?.excluded && ((folderEval?.indexed ?? false) || isDefaultSkillDocName(doc.name)));
+    if (!included) continue;
+    seenDocIds.add(doc.id);
+    const folder = doc.folderId ? sharedFolderMap.get(doc.folderId) : undefined;
+    matched.push({
+      id: doc.id,
+      name: doc.name,
+      folderId: doc.folderId,
+      folderPath: folderEval?.folderPath || doc.folderName || null,
+      folderName: folder?.name ?? doc.folderName ?? null,
+      summary: sanitizeCloudDocAiSummary(doc.aiSummary ?? ''),
+      aiIndexMode: docMode,
+      shared: true,
+      ownerName: doc.ownerName,
+      updatedAt: doc.updatedAt,
+    });
+  }
+
+  matched.sort((a, b) => (
+    (a.aiIndexMode === 'pin' ? 0 : 1) - (b.aiIndexMode === 'pin' ? 0 : 1)
+    || (b.updatedAt - a.updatedAt)
+    || a.name.localeCompare(b.name)
+  ));
+
+  const totalMatched = matched.length;
+  if (totalMatched === 0) {
+    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
+  }
+
+  const stripCandidate = ({ folderName: _fn, ...rest }: MatchedSkillCandidate): CloudSkillDocIndexItem => rest;
+  const buildFoldedFromOverflow = (overflow: readonly MatchedSkillCandidate[]): CloudSkillDocIndexFolderSummary[] => {
+    const byFolder = new Map<string, CloudSkillDocIndexFolderSummary>();
+    for (const doc of overflow) {
+      if (!doc.folderId) continue;
+      const existing = byFolder.get(doc.folderId);
+      if (existing) {
+        existing.docCount += 1;
+      } else {
+        byFolder.set(doc.folderId, {
+          id: doc.folderId,
+          name: doc.folderName ?? doc.folderPath ?? doc.folderId,
+          docCount: 1,
+          shared: doc.shared,
+          ownerName: doc.ownerName ?? null,
+        });
+      }
+    }
+    return [...byFolder.values()].sort((a, b) => (b.docCount - a.docCount) || a.name.localeCompare(b.name));
+  };
+
+  if (totalMatched <= CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS) {
+    const fullDocs = matched.map(stripCandidate);
+    const fullCandidate: CloudSkillDocIndexResponse = {
+      docs: fullDocs,
+      foldedFolders: [],
+      totalMatched,
+      truncated: false,
+    };
+    if (buildStartupCloudSkillDocsText(fullCandidate).length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+      return fullCandidate;
+    }
+  }
+
+  let keepCount = Math.min(CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS, totalMatched);
+  if (totalMatched <= CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS && keepCount === totalMatched) {
+    keepCount = Math.max(1, totalMatched - 1);
+  }
+  while (keepCount > 1) {
+    const kept = matched.slice(0, keepCount).map(stripCandidate);
+    const foldedFolders = buildFoldedFromOverflow(matched.slice(keepCount));
+    const rendered = buildStartupCloudSkillDocsText({
+      docs: kept,
+      foldedFolders,
+      totalMatched,
+      truncated: true,
+    });
+    if (rendered.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+      return { docs: kept, foldedFolders, totalMatched, truncated: true };
+    }
+    keepCount -= 1;
+  }
+
+  const minKept = matched.slice(0, 1).map(stripCandidate);
+  return {
+    docs: minKept,
+    foldedFolders: buildFoldedFromOverflow(matched.slice(1)),
+    totalMatched,
+    truncated: totalMatched > 1,
+  };
 }

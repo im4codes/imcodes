@@ -124,6 +124,43 @@ function createInMemoryCloudDocsDb() {
           .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id === teamId) as unknown as T[];
       }
 
+      if (s.includes("FROM cloud_doc_shares WHERE revoked_at IS NULL AND share_mode = 'team' AND target_team_id = ANY($1::text[])")) {
+        const teamIds = new Set((params[0] as string[]) ?? []);
+        return [...shares.values()]
+          .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id && teamIds.has(r.target_team_id)) as unknown as T[];
+      }
+
+      if (s === 'SELECT DISTINCT user_id FROM cloud_doc_folders WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const ownerIds = [...new Set([...folders.values()].filter((f) => ids.has(f.id)).map((f) => f.user_id))];
+        return ownerIds.map((user_id) => ({ user_id })) as unknown as T[];
+      }
+
+      if (s === 'SELECT DISTINCT user_id FROM cloud_docs WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        const ownerIds = [...new Set([...docs.values()].filter((d) => ids.has(d.id)).map((d) => d.user_id))];
+        return ownerIds.map((user_id) => ({ user_id })) as unknown as T[];
+      }
+
+      if (s.includes('FROM users WHERE id = ANY($1::text[])')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...users.values()].filter((u) => ids.has(u.id)) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_doc_folders WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...folders.values()]
+          .filter((f) => userIds.has(f.user_id))
+          .sort((a, b) => a.name.localeCompare(b.name)) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_docs WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...docs.values()]
+          .filter((d) => userIds.has(d.user_id))
+          .sort((a, b) => Number(b.updated_at) - Number(a.updated_at)) as unknown as T[];
+      }
+
       if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
         const userId = params[0] as string;
         return [...folders.values()]
@@ -456,6 +493,15 @@ function createInMemoryCloudDocsDb() {
         return { changes: 1 };
       }
 
+      if (s.startsWith('UPDATE cloud_doc_folders SET ai_index_mode = $1')) {
+        const [ai_index_mode, updated_at, id, userId] = params as ['auto' | 'pin' | 'exclude', number, string, string];
+        const row = folders.get(id);
+        if (!row || row.user_id !== userId) return { changes: 0 };
+        row.ai_index_mode = ai_index_mode;
+        row.updated_at = updated_at;
+        return { changes: 1 };
+      }
+
       if (s.startsWith('UPDATE cloud_doc_folders')) {
         const [name, parent_id, updated_at, id, userId] = params as [string, string | null, number, string, string];
         const row = folders.get(id);
@@ -514,6 +560,15 @@ function createInMemoryCloudDocsDb() {
         row.mime_type = mime_type;
         row.folder_id = folder_id;
         row.updated_at = updated_at;
+        return { changes: 1 };
+      }
+
+      if (s.startsWith('UPDATE cloud_docs SET ai_index_mode = $1')) {
+        const [ai_index_mode, ai_summary, id, userId] = params as ['auto' | 'pin' | 'exclude', string, string, string];
+        const row = docs.get(id);
+        if (!row || row.user_id !== userId) return { changes: 0 };
+        row.ai_index_mode = ai_index_mode;
+        row.ai_summary = ai_summary;
         return { changes: 1 };
       }
 

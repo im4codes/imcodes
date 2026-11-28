@@ -5936,6 +5936,15 @@
       "reattach_remote_desktop": "關聯 {{name}}",
       "reattach_remote_desktop_hint": "重新關聯遠桌「{{name}}」作為引用上下文",
       "resize_height": "拖曳調整 AI 對話高度"
+    },
+    "ai_index": {
+      "badge": "AI 技能",
+      "excluded_badge": "AI 已排除",
+      "pin": "設為 AI 技能索引",
+      "unpin": "取消 AI 技能索引",
+      "exclude": "從 AI 技能索引排除",
+      "allow": "恢復 AI 技能索引",
+      "summary_placeholder": "AI 觸發摘要（可選）"
     }
   },
   "mobile_gesture": {

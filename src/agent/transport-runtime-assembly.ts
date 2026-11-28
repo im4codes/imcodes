@@ -21,7 +21,12 @@ import type {
   TransportMemoryRecallArtifact,
   TransportMemoryRecallItem,
 } from '../../shared/context-types.js';
-import { buildRelatedPastWorkText, buildStartupProjectMemoryText } from '../../shared/memory-recall-format.js';
+import {
+  STARTUP_CLOUD_SKILL_DOCS_HEADER,
+  STARTUP_SKILL_INDEX_HEADER,
+  buildRelatedPastWorkText,
+  buildStartupProjectMemoryText,
+} from '../../shared/memory-recall-format.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import {
   buildFilePathReportingPrompt,
@@ -416,12 +421,24 @@ function filterStartupMemoryForAuthority(
   if (remoteItems.length === 0) {
     return authority.namespace.scope === 'personal' ? startupMemory : undefined;
   }
+  const skillSections: string[] = [];
+  for (const [header, closeTag] of [
+    [STARTUP_SKILL_INDEX_HEADER, '</startup-skills-index>'],
+    [STARTUP_CLOUD_SKILL_DOCS_HEADER, '</cloud-skill-docs>'],
+  ] as const) {
+    const startIdx = startupMemory.injectedText.indexOf(header);
+    if (startIdx < 0) continue;
+    const endIdx = startupMemory.injectedText.indexOf(closeTag, startIdx);
+    if (endIdx < 0) continue;
+    skillSections.push(startupMemory.injectedText.slice(startIdx, endIdx + closeTag.length));
+  }
+  const baseText = buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems));
   return {
     ...startupMemory,
     authoritySource: 'processed_remote',
     sourceKind: resolveRecallSourceKind(remoteItems),
     items: remoteItems,
-    injectedText: buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems)),
+    injectedText: [baseText, ...skillSections].filter(Boolean).join('\n\n'),
   };
 }
 

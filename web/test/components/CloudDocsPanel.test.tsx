@@ -2652,4 +2652,57 @@ describe('CloudDocsPanel', () => {
       expect(screen.queryByTestId('recent-doc-row-rec-team-shared')).toBeNull();
     });
   });
+
+  it('renders AI Skill badges for auto-matched/pinned items and toggles AI index mode on folders and docs', async () => {
+    expect(readFileSync(stylesPath, 'utf8')).toContain('.cloud-docs-badge.is-ai');
+    const skillFolder = makeFolder({ id: 'fld-skills', name: 'Skills', aiIndexMode: 'auto' });
+    const normalFolder = makeFolder({ id: 'fld-plain', name: 'Finance', aiIndexMode: 'auto' });
+    const pinnedDoc = makeDoc({ id: 'doc-pin', name: 'Playbook.docx', aiIndexMode: 'pin', aiSummary: 'Runbook' });
+    const normalDoc = makeDoc({ id: 'doc-plain', name: 'Budget.xlsx', aiIndexMode: 'auto' });
+
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [skillFolder, normalFolder],
+      docs: [pinnedDoc, normalDoc],
+      sharedFolders: [],
+      sharedDocs: [],
+    });
+    updateCloudDocFolderApiMock.mockResolvedValue({
+      folder: { ...normalFolder, aiIndexMode: 'pin' },
+    });
+    updateCloudDocApiMock.mockResolvedValue({
+      doc: { ...normalDoc, aiIndexMode: 'pin' },
+    });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-folder-ai-badge-fld-skills')).toBeTruthy();
+      expect(screen.getByTestId('cloud-doc-ai-badge-doc-pin')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('cloud-folder-ai-badge-fld-plain')).toBeNull();
+    expect(screen.queryByTestId('cloud-doc-ai-badge-doc-plain')).toBeNull();
+
+    // Pin normal folder via overflow menu
+    fireEvent.click(screen.getByTestId('cloud-folder-more-fld-plain'));
+    fireEvent.click(screen.getByTestId('ai-index-cloud-folder-fld-plain'));
+    await waitFor(() => {
+      expect(updateCloudDocFolderApiMock).toHaveBeenCalledWith('fld-plain', { aiIndexMode: 'pin' });
+      expect(listCloudDocsApiMock).toHaveBeenCalledTimes(2);
+    });
+
+    // Exclude auto-matched "Skills" folder via overflow menu
+    fireEvent.click(await screen.findByTestId('cloud-folder-more-fld-skills'));
+    fireEvent.click(screen.getByTestId('ai-index-cloud-folder-fld-skills'));
+    await waitFor(() => {
+      expect(updateCloudDocFolderApiMock).toHaveBeenCalledWith('fld-skills', { aiIndexMode: 'exclude' });
+      expect(listCloudDocsApiMock).toHaveBeenCalledTimes(3);
+    });
+
+    // Pin normal doc via overflow menu
+    fireEvent.click(await screen.findByTestId('cloud-doc-more-doc-plain'));
+    fireEvent.click(screen.getByTestId('ai-index-cloud-doc-doc-plain'));
+    await waitFor(() => {
+      expect(updateCloudDocApiMock).toHaveBeenCalledWith('doc-plain', { aiIndexMode: 'pin' });
+    });
+  });
 });

@@ -23854,6 +23854,11 @@ button.quick-agent-delegation-preset.active {
   color: #94a3b8;
 }
 
+.cloud-docs-badge.is-ai {
+  background: rgba(20, 184, 166, 0.16);
+  color: #5eead4;
+}
+
 .cloud-docs-team-chip {
   display: inline-flex;
   align-items: center;

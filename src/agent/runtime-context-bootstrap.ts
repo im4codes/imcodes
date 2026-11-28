@@ -26,9 +26,14 @@ import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import {
   STARTUP_PROJECT_MEMORY_HEADER,
   STARTUP_SKILL_INDEX_HEADER,
+  buildStartupCloudSkillDocsText,
   buildStartupProjectMemoryText,
   formatRelatedPastWorkSummary,
 } from '../../shared/memory-recall-format.js';
+import type { CloudSkillDocIndexResponse } from '../../shared/cloud-docs.js';
+import { fetchCloudSkillDocsIndex } from '../daemon/cloud-docs-mcp-client.js';
+import { readProcessSharedMachineAuthority } from '../daemon/shared-machine-authority-context.js';
+import { getSession } from '../store/session-store.js';
 import { isMemoryScope } from '../../shared/memory-scope.js';
 import { registerMemoryShortRef } from '../context/memory-short-ref.js';
 import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
@@ -240,6 +245,44 @@ async function buildBootstrapResult(
   };
 }
 
+async function fetchOptionalCloudSkillDocsIndex(options: {
+  sessionId?: string;
+  trustedOwnerId?: string;
+}): Promise<CloudSkillDocIndexResponse | null> {
+  const credentials = getSharedContextRuntimeCredentials();
+  if (!credentials?.workerUrl || !credentials.serverId || !credentials.token) return null;
+
+  let sharedMachineAuthority: string | undefined;
+  if (options.sessionId) {
+    try {
+      const session = getSession(options.sessionId);
+      if (session?.sessionInstanceId && session?.runtimeEpoch) {
+        const sma = readProcessSharedMachineAuthority(options.sessionId, {
+          sessionInstanceId: session.sessionInstanceId,
+          runtimeEpoch: session.runtimeEpoch,
+        });
+        if (sma.required && !sma.authority) return null;
+        if (sma.authority) sharedMachineAuthority = sma.authority;
+      }
+    } catch {
+      // Session store unavailable in isolated unit tests; continue with daemon credential.
+    }
+  }
+
+  return fetchCloudSkillDocsIndex(
+    {
+      serverUrl: credentials.workerUrl,
+      serverId: credentials.serverId,
+      token: credentials.token,
+      ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
+      timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
+    },
+    {
+      cacheScope: options.trustedOwnerId ?? (sharedMachineAuthority ? `sma:${sharedMachineAuthority}` : 'owner'),
+    },
+  ).catch(() => null);
+}
+
 async function buildTransportStartupMemoryForBootstrap(
   namespace: ContextNamespace,
   projectDir?: string,
@@ -249,9 +292,12 @@ async function buildTransportStartupMemoryForBootstrap(
   trustedOwnerId?: string,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
   const credentials = getSharedContextRuntimeCredentials();
-  const remoteItems = credentials
-    ? await fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS }).catch(() => [])
-    : [];
+  const [remoteItems, cloudSkillDocsIndex] = await Promise.all([
+    credentials
+      ? fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS }).catch(() => [])
+      : Promise.resolve([] as MemorySearchResultItem[]),
+    fetchOptionalCloudSkillDocsIndex({ sessionId, trustedOwnerId }),
+  ]);
   return buildTransportStartupMemory(namespace, {
     projectDir,
     sessionId,
@@ -259,6 +305,7 @@ async function buildTransportStartupMemoryForBootstrap(
     serverId,
     trustedOwnerId,
     remoteItems,
+    cloudSkillDocsIndex,
   });
 }
 
@@ -276,6 +323,7 @@ export async function buildTransportStartupMemory(
     /** Cold restore: refresh only current managed Skill metadata/policy. */
     managedSkillsOnly?: boolean;
     remoteItems?: readonly MemorySearchResultItem[];
+    cloudSkillDocsIndex?: CloudSkillDocIndexResponse | null;
   } = STARTUP_MEMORY_TOTAL_LIMIT,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
   try {
@@ -308,12 +356,20 @@ export async function buildTransportStartupMemory(
     // Startup memory selection runs in the context-store worker (bounded L3
     // RPC), off the daemon main thread; falls back to the in-process selection
     // when the worker is not warm so startup never blocks the post-ack dispatch.
-    const processedItems = managedSkillsOnly
-      ? []
-      : await selectStartupMemoryForBootstrap(namespace, selectionOptions).catch(() => remoteItems);
-    const observationItems = managedSkillsOnly
-      ? []
-      : await selectStartupObservationItems(namespace).catch(() => []);
+    const [processedItems, observationItems, cloudSkillDocsIndex] = await Promise.all([
+      managedSkillsOnly
+        ? Promise.resolve([] as MemorySearchResultItem[])
+        : selectStartupMemoryForBootstrap(namespace, selectionOptions).catch(() => remoteItems),
+      managedSkillsOnly
+        ? Promise.resolve([] as MemorySearchResultItem[])
+        : selectStartupObservationItems(namespace).catch(() => []),
+      options.cloudSkillDocsIndex !== undefined
+        ? Promise.resolve(options.cloudSkillDocsIndex)
+        : fetchOptionalCloudSkillDocsIndex({
+            sessionId: options.sessionId,
+            trustedOwnerId: options.trustedOwnerId,
+          }),
+    ]);
     const memoryById = new Map([...processedItems, ...observationItems].map((item) => [item.id, item]));
     const processedById = new Map(processedItems.map((item) => [item.id, item]));
     const skillCandidates = collectSkillStartupCandidates({
@@ -342,8 +398,25 @@ export async function buildTransportStartupMemory(
       if (memory) return toTransportMemoryRecallItem(memory, 'local_processed');
       return startupCandidateToTransportMemoryRecallItem(candidate, namespace);
     });
-    if (items.length === 0 || selectedCandidates.length === 0) return undefined;
+    const cloudSkillDocsText = cloudSkillDocsIndex
+      ? buildStartupCloudSkillDocsText(cloudSkillDocsIndex)
+      : '';
+    if (cloudSkillDocsText && items.length === 0) {
+      items.push({
+        id: 'skill:cloud-docs:index',
+        type: 'processed',
+        projectId: namespace.projectId ?? namespace.userId ?? namespace.enterpriseId ?? 'cloud-docs',
+        scope: namespace.scope,
+        ...(namespace.enterpriseId ? { enterpriseId: namespace.enterpriseId } : {}),
+        ...(namespace.workspaceId ? { workspaceId: namespace.workspaceId } : {}),
+        ...(namespace.userId ? { userId: namespace.userId } : {}),
+        summary: `Cloud skill documents (${cloudSkillDocsIndex?.docs.length ?? 0})`,
+      });
+    }
+    if (items.length === 0 || (selectedCandidates.length === 0 && !cloudSkillDocsText)) return undefined;
     const sourceKind = resolveStartupMemorySourceKind(items);
+    const renderedBase = renderStartupMemoryText(selectedCandidates, memoryById);
+    const injectedText = [renderedBase, cloudSkillDocsText].filter(Boolean).join('\n\n');
     return {
       reason: 'startup',
       runtimeFamily: 'transport',
@@ -351,7 +424,7 @@ export async function buildTransportStartupMemory(
       sourceKind,
       injectionSurface: 'message-preamble',
       items,
-      injectedText: renderStartupMemoryText(selectedCandidates, memoryById),
+      injectedText,
       ...(managedSkillsOnly ? { managedSkillsOnly: true } : {}),
     };
   } catch {

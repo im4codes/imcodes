@@ -516,7 +516,7 @@ export async function runCloudDocsCli(
     configureCmd(program.command('list').description('List own and shared Cloud Docs, folders, and recent documents')),
   );
   listCmd
-    .option('--folder <folderId>', 'Filter owned documents by parent folderId')
+    .option('--folder <folderId>', 'Filter own and shared items by parent folderId')
     .option('--folder-id <folderId>', 'Alias for --folder')
     .option('--search <query>', 'Case-insensitive filename or folder search filter')
     .option('--recent', 'Also include recent documents')
@@ -527,7 +527,7 @@ export async function runCloudDocsCli(
       const ctx = await acquireCreds(cmd);
       if (!ctx) return;
       const res = await cloudDocListClient(ctx.creds, {
-        ...(folderPair.value ? { folderId: folderPair.value } : {}),
+        ...(folderPair.value !== undefined ? { folderId: folderPair.value } : {}),
         ...(opts.search ? { search: opts.search } : {}),
         ...(opts.recent ? { includeRecent: true } : {}),
       });

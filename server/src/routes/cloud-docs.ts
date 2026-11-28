@@ -4,6 +4,8 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Env } from '../env.js';
 import { authFailureResponse, resolveAuthOutcome } from '../security/authorization.js';
+import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import { USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -56,6 +58,7 @@ import {
   listCloudDocFolders,
   listCloudDocSharesForTarget,
   listCloudDocs,
+  listCloudSkillDocsIndex,
   listRecentDocumentsRaw,
   listSharedCloudItemsForUser,
   listUserTeamsForCloudDocs,
@@ -82,11 +85,14 @@ import {
   CLOUD_DOC_DOCBUILDER_MAX_TIMEOUT_MS,
   CLOUD_DOC_EDIT_MODES,
   CLOUD_DOC_ERROR_CODES,
+  type CloudDocAiIndexMode,
   type CloudDocEditMode,
   type RecentDocumentAccessReason,
   type RecentDocumentItem,
+  extractCloudDocAiSummary,
   getCloudDocExt,
   getCloudDocMeta,
+  isCloudDocAiIndexMode,
   isConvertTargetType,
   isCreateCloudDocType,
   isDocBuilderOutputType,
@@ -95,6 +101,7 @@ import {
   normalizeCloudDocFolderName,
   normalizeCloudDocName,
   normalizeRecentFilePath,
+  sanitizeCloudDocAiSummary,
 } from '../../../shared/cloud-docs.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
@@ -167,6 +174,7 @@ export interface CloudDocDownloadTicketClaims {
   cloudDocId: string;
   userId: string;
   inline: boolean;
+  sva?: number;
   jti: string;
   iat?: number;
   exp?: number;
@@ -207,6 +215,7 @@ export function verifyCloudDocDownloadTicket(
     cloudDocId: payload.cloudDocId,
     userId: payload.userId,
     inline: payload.inline,
+    ...(typeof payload.sva === 'number' ? { sva: payload.sva } : {}),
     jti: payload.jti,
     iat: typeof payload.iat === 'number' ? payload.iat : undefined,
     exp: typeof payload.exp === 'number' ? payload.exp : undefined,
@@ -376,6 +385,40 @@ async function parseBoundedMultipartForm(c: RouteContext): Promise<FormData | Re
   }
 }
 
+async function deriveAutoAiSummaryFromBytes(ext: string, bytes: Buffer): Promise<string> {
+  if (!bytes || bytes.length === 0) return '';
+  try {
+    const extracted = await extractCloudDocContent(ext, bytes, 8_192);
+    return extractCloudDocAiSummary(extracted.content, ext);
+  } catch {
+    return '';
+  }
+}
+
+async function resolveUpdatedAutoAiSummary(
+  storage: CloudDocStorage,
+  current: CloudDocRow,
+  nextExt: string,
+  nextBytes: Buffer,
+): Promise<string | undefined> {
+  const nextAuto = await deriveAutoAiSummaryFromBytes(nextExt, nextBytes);
+  const existingSummary = typeof current.ai_summary === 'string' ? current.ai_summary.trim() : '';
+  if (!existingSummary) {
+    return nextAuto || undefined;
+  }
+  if (!nextAuto) return undefined;
+  try {
+    const oldBytes = await storage.read(current.storage_key);
+    const oldAuto = await deriveAutoAiSummaryFromBytes(current.ext, oldBytes);
+    if (oldAuto && existingSummary === oldAuto) {
+      return nextAuto;
+    }
+  } catch {
+    // Old blob missing/unreadable; preserve existing non-empty summary
+  }
+  return undefined;
+}
+
 async function persistNewCloudDoc(
   c: RouteContext,
   storage: CloudDocStorage,
@@ -398,6 +441,8 @@ async function persistNewCloudDoc(
     return c.json({ error: 'cloud_doc_storage_error' }, 500);
   }
 
+  const aiSummary = await deriveAutoAiSummaryFromBytes(params.ext, params.bytes);
+
   try {
     const row = await insertCloudDoc(c.env.DB, {
       id: docId,
@@ -409,6 +454,7 @@ async function persistNewCloudDoc(
       sizeBytes: writeResult.sizeBytes,
       contentSha256: writeResult.sha256,
       storageKey,
+      ...(aiSummary ? { aiSummary } : {}),
     });
     return { row, bytesWritten: writeResult.sizeBytes };
   } catch (err) {
@@ -435,6 +481,12 @@ async function commitUpdatedCloudDocBytes(
 ): Promise<{ doc: CloudDocRow; bytesWritten: number } | Response> {
   const nextVersion = params.currentVersion + 1;
   const newStorageKey = buildCloudDocStorageKey(params.current.user_id, params.current.id, nextVersion);
+  const aiSummary = await resolveUpdatedAutoAiSummary(
+    storage,
+    params.current,
+    params.ext ?? params.current.ext,
+    params.nextBytes,
+  );
   let writeResult: { sizeBytes: number; sha256: string };
   try {
     writeResult = await storage.write(newStorageKey, params.nextBytes);
@@ -456,6 +508,7 @@ async function commitUpdatedCloudDocBytes(
       mimeType: params.mimeType,
       folderId: params.folderId,
       hasFolderId: params.hasFolderId,
+      ...(aiSummary !== undefined ? { aiSummary } : {}),
     });
     if (committed.status === 'conflict') {
       await storage.delete(newStorageKey).catch(() => {});
@@ -547,7 +600,11 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         allFolders,
         search,
       }),
-      listSharedCloudItemsForUser(c.env.DB, auth.userId, { search }),
+      listSharedCloudItemsForUser(c.env.DB, auth.userId, {
+        folderId,
+        allFolders,
+        search,
+      }),
     ]);
 
     return c.json({
@@ -556,6 +613,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       sharedFolders: shared.sharedFolders,
       sharedDocs: shared.sharedDocs,
     });
+  });
+
+  // ── Cloud Docs: Bounded AI Skill Index for session startup ──────────────────
+  routes.get('/cloud-docs/skill-index', async (c): Promise<Response> => {
+    const auth = await requireRegularUser(c);
+    if (auth instanceof Response) return auth;
+    const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
+    return c.json(index);
   });
 
   // ── Cloud Docs: Global controlled-node groups (teams) available for sharing ─
@@ -776,11 +841,19 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       return c.json({ error: 'forbidden' }, 403);
     }
 
-    let body: { name?: string; parentId?: string | null };
+    let body: { name?: string; parentId?: string | null; aiIndexMode?: unknown };
     try {
-      body = (await c.req.json()) as { name?: string; parentId?: string | null };
+      body = (await c.req.json()) as { name?: string; parentId?: string | null; aiIndexMode?: unknown };
     } catch {
       return c.json({ error: 'invalid_json' }, 400);
+    }
+
+    let nextAiIndexMode: CloudDocAiIndexMode | undefined;
+    if (body.aiIndexMode !== undefined) {
+      if (!isCloudDocAiIndexMode(body.aiIndexMode)) {
+        return c.json({ error: 'invalid_ai_index_mode' }, 400);
+      }
+      nextAiIndexMode = body.aiIndexMode;
     }
 
     let nextName: string | undefined;
@@ -817,6 +890,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       name: nextName,
       parentId: nextParentId,
       hasParentId,
+      ...(nextAiIndexMode !== undefined ? { aiIndexMode: nextAiIndexMode } : {}),
     });
     if (!updated) return c.json({ error: 'folder_not_found' }, 404);
     return c.json({ folder: updated });
@@ -1366,6 +1440,9 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         current.id,
         isFinalSave ? currentVersion + 1 : currentVersion,
       );
+      const aiSummary = isFinalSave
+        ? await resolveUpdatedAutoAiSummary(storage, current, current.ext, bytes)
+        : undefined;
 
       let writeResult: { sizeBytes: number; sha256: string };
       try {
@@ -1383,6 +1460,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
           newStorageKey,
           sizeBytes: writeResult.sizeBytes,
           contentSha256: writeResult.sha256,
+          ...(aiSummary !== undefined ? { aiSummary } : {}),
         });
         if (committed.status === 'conflict') {
           if (newStorageKey !== current.storage_key) {
@@ -1592,6 +1670,12 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
 
+    const userAccess = await loadUserAccess(c.env.DB, auth.userId);
+    const userDecision = evaluateUserAccess(userAccess);
+    if (!userDecision.ok || !userAccess) {
+      return c.json({ error: userDecision.ok ? 'account_disabled' : userDecision.code }, 403);
+    }
+
     const docId = c.req.param('id');
     const access = await resolveCloudDocAccess(c.env.DB, docId, auth.userId);
     if (!access.allowed) return c.json({ error: 'not_found' }, 404);
@@ -1616,6 +1700,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         cloudDocId: docId,
         userId: auth.userId,
         inline,
+        sva: userAccess.sessionsValidAfter,
       },
       c.env.JWT_SIGNING_KEY,
     );
@@ -1633,6 +1718,15 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     const claims = verifyCloudDocDownloadTicket(ticket, c.env.JWT_SIGNING_KEY);
     if (!claims) {
       return c.json({ error: 'invalid_download_ticket' }, 401);
+    }
+
+    const userAccess = await loadUserAccess(c.env.DB, claims.userId);
+    const userDecision = evaluateUserAccess(userAccess, claims.iat);
+    if (!userDecision.ok) {
+      return c.json({ error: userDecision.code }, 403);
+    }
+    if (claims.sva !== undefined && userAccess && userAccess.sessionsValidAfter > claims.sva) {
+      return c.json({ error: userStatusDenialCode(USER_STATUS.DISABLED) }, 403);
     }
 
     const access = await resolveCloudDocAccess(c.env.DB, claims.cloudDocId, claims.userId);
@@ -2379,16 +2473,16 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     });
   });
 
-  // ── Cloud Docs: Rename / Move ───────────────────────────────────────────────
+  // ── Cloud Docs: Rename / Move / AI Index Metadata ───────────────────────────
   routes.patch('/cloud-docs/:id', async (c): Promise<Response> => {
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
 
     const docId = c.req.param('id');
 
-    let body: { name?: unknown; folderId?: unknown; expectedVersion?: unknown };
+    let body: { name?: unknown; folderId?: unknown; expectedVersion?: unknown; aiIndexMode?: unknown; aiSummary?: unknown };
     try {
-      body = (await c.req.json()) as { name?: unknown; folderId?: unknown; expectedVersion?: unknown };
+      body = (await c.req.json()) as { name?: unknown; folderId?: unknown; expectedVersion?: unknown; aiIndexMode?: unknown; aiSummary?: unknown };
     } catch {
       return c.json({ error: 'invalid_json' }, 400);
     }
@@ -2398,6 +2492,20 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     }
     if (body.name !== undefined && typeof body.name !== 'string') {
       return c.json({ error: 'invalid_name' }, 400);
+    }
+    let nextAiIndexMode: CloudDocAiIndexMode | undefined;
+    if (body.aiIndexMode !== undefined) {
+      if (!isCloudDocAiIndexMode(body.aiIndexMode)) {
+        return c.json({ error: 'invalid_ai_index_mode' }, 400);
+      }
+      nextAiIndexMode = body.aiIndexMode;
+    }
+    let nextAiSummary: string | undefined;
+    if (body.aiSummary !== undefined) {
+      if (typeof body.aiSummary !== 'string') {
+        return c.json({ error: 'invalid_ai_summary' }, 400);
+      }
+      nextAiSummary = sanitizeCloudDocAiSummary(body.aiSummary);
     }
     const hasFolderId = Object.prototype.hasOwnProperty.call(body, 'folderId') && body.folderId !== undefined;
     if (hasFolderId && body.folderId !== null && typeof body.folderId !== 'string') {
@@ -2460,6 +2568,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         mimeType: nextMime,
         folderId: nextFolderId,
         hasFolderId,
+        ...(nextAiIndexMode !== undefined ? { aiIndexMode: nextAiIndexMode } : {}),
+        ...(nextAiSummary !== undefined ? { aiSummary: nextAiSummary } : {}),
       });
       if (!updated) return c.json({ error: 'version_conflict', currentVersion }, 409);
 

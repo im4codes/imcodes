@@ -115,6 +115,31 @@ function createInMemoryMcpCloudDocsDb() {
         return [...shares.values()]
           .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id === teamId) as unknown as T[];
       }
+      if (s.includes("FROM cloud_doc_shares WHERE revoked_at IS NULL AND share_mode = 'team' AND target_team_id = ANY($1::text[])")) {
+        const teamIds = new Set((params[0] as string[]) ?? []);
+        return [...shares.values()]
+          .filter((r) => r.revoked_at === null && r.share_mode === 'team' && r.target_team_id && teamIds.has(r.target_team_id)) as unknown as T[];
+      }
+      if (s === 'SELECT DISTINCT user_id FROM cloud_doc_folders WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...new Set([...folders.values()].filter((f) => ids.has(f.id)).map((f) => f.user_id))].map((user_id) => ({ user_id })) as unknown as T[];
+      }
+      if (s === 'SELECT DISTINCT user_id FROM cloud_docs WHERE id = ANY($1::text[])') {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...new Set([...docs.values()].filter((d) => ids.has(d.id)).map((d) => d.user_id))].map((user_id) => ({ user_id })) as unknown as T[];
+      }
+      if (s.includes('FROM users WHERE id = ANY($1::text[])')) {
+        const ids = new Set((params[0] as string[]) ?? []);
+        return [...users.values()].filter((u) => ids.has(u.id)) as unknown as T[];
+      }
+      if (s.includes('FROM cloud_doc_folders WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...folders.values()].filter((f) => userIds.has(f.user_id)) as unknown as T[];
+      }
+      if (s.includes('FROM cloud_docs WHERE user_id = ANY($1::text[])')) {
+        const userIds = new Set((params[0] as string[]) ?? []);
+        return [...docs.values()].filter((d) => userIds.has(d.user_id)) as unknown as T[];
+      }
       if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
         const userId = params[0] as string;
         return [...folders.values()].filter((f) => f.user_id === userId) as unknown as T[];

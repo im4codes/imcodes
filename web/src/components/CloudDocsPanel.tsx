@@ -22,8 +22,10 @@ import {
 } from '../api.js';
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
+  CLOUD_DOC_AI_SUMMARY_MAX_CHARS,
   CLOUD_DOC_BLANK_TYPES,
   CLOUD_DOC_SUPPORTED_EXTENSIONS,
+  type CloudDocAiIndexMode,
   type CloudDocBlankType,
   type CloudDocFolder,
   type CloudDocItem,
@@ -37,8 +39,11 @@ import {
   type SharedCloudFolderItem,
   getCloudDocExt,
   getCloudDocMeta,
+  isDefaultSkillDocName,
+  isDefaultSkillFolderName,
   isMarkdownFilePath,
   isSupportedCloudDocFilename,
+  normalizeCloudDocAiIndexMode,
   normalizeCloudDocName,
 } from '@shared/cloud-docs.js';
 import { dismissHtmlSplashForDirectEntry } from '../html-splash.js';
@@ -438,6 +443,38 @@ function formatTime(ts: number | null | undefined): string {
   }
 }
 
+function evaluateFolderAiIndex<T extends { id: string; parentId: string | null; name: string; aiIndexMode?: CloudDocAiIndexMode }>(
+  folderId: string | null | undefined,
+  folderMap: ReadonlyMap<string, T>,
+  isRootFolder: (folder: T) => boolean,
+): { excluded: boolean; indexed: boolean } {
+  let curId = folderId ?? null;
+  const visited = new Set<string>();
+  let excluded = false;
+  let indexed = false;
+  while (curId && !visited.has(curId) && visited.size < 64) {
+    visited.add(curId);
+    const folder = folderMap.get(curId);
+    if (!folder) break;
+    const mode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+    if (mode === 'exclude') {
+      excluded = true;
+    } else if (!excluded) {
+      if (mode === 'pin' || (mode === 'auto' && isRootFolder(folder) && isDefaultSkillFolderName(folder.name))) {
+        indexed = true;
+      }
+    }
+    if (!folder.parentId || !folderMap.has(folder.parentId)) break;
+    curId = folder.parentId;
+  }
+  return { excluded, indexed: !excluded && indexed };
+}
+
+function resolveNextAiIndexMode(mode: CloudDocAiIndexMode, autoMatched: boolean): CloudDocAiIndexMode {
+  if (mode === 'pin' || mode === 'exclude') return 'auto';
+  return autoMatched ? 'exclude' : 'pin';
+}
+
 export function CloudDocsPanel({
   onClose,
   initialTab = 'recent',
@@ -610,7 +647,7 @@ export function CloudDocsPanel({
   const [newFolderName, setNewFolderName] = useState('');
   const [renamingTarget, setRenamingTarget] = useState<
     | { kind: 'folder'; id: string; value: string }
-    | { kind: 'doc'; id: string; value: string }
+    | { kind: 'doc'; id: string; value: string; aiSummary: string; initialAiSummary: string }
     | null
   >(null);
   const [movingDocId, setMovingDocId] = useState<string | null>(null);
@@ -1240,15 +1277,92 @@ export function CloudDocsPanel({
       if (renamingTarget.kind === 'folder') {
         await updateCloudDocFolderApi(renamingTarget.id, { name: trimmed });
       } else {
-        const res = await updateCloudDocApi(renamingTarget.id, { name: trimmed });
+        const aiSummaryChanged = renamingTarget.aiSummary !== renamingTarget.initialAiSummary;
+        const res = await updateCloudDocApi(renamingTarget.id, {
+          name: trimmed,
+          ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
+        });
         if (mountedRef.current) {
           applyDocsProjection((prev) =>
-            prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? { ...d, name: trimmed }) : d)),
+            prev.map((d) => (d.id === renamingTarget.id ? (res?.doc ?? {
+              ...d,
+              name: trimmed,
+              ...(aiSummaryChanged ? { aiSummary: renamingTarget.aiSummary } : {}),
+            }) : d)),
           );
         }
       }
       if (!mountedRef.current) return;
       setRenamingTarget(null);
+      await refreshData();
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const getFolderAutoIndexed = useCallback(
+    (folder: CloudDocFolder): boolean => (
+      evaluateFolderAiIndex(folder.id, folderMap, (f) => !f.parentId).indexed
+      && normalizeCloudDocAiIndexMode(folder.aiIndexMode) === 'auto'
+    ),
+    [folderMap],
+  );
+
+  const getDocAutoIndexed = useCallback(
+    (doc: CloudDocItem): boolean => {
+      const folderEval = evaluateFolderAiIndex(doc.folderId, folderMap, (f) => !f.parentId);
+      return !folderEval.excluded && (folderEval.indexed || isDefaultSkillDocName(doc.name));
+    },
+    [folderMap],
+  );
+
+  const getAiIndexToggleLabel = useCallback(
+    (mode: CloudDocAiIndexMode, autoMatched: boolean): string => {
+      if (mode === 'pin') return t('cloud_docs.ai_index.unpin', 'Unpin from AI Skill Index');
+      if (mode === 'exclude') return t('cloud_docs.ai_index.allow', 'Include in AI Skill Index');
+      return autoMatched
+        ? t('cloud_docs.ai_index.exclude', 'Exclude from AI Skill Index')
+        : t('cloud_docs.ai_index.pin', 'Pin to AI Skill Index');
+    },
+    [t],
+  );
+
+  const handleToggleFolderAiIndex = async (folder: CloudDocFolder) => {
+    if (busy) return;
+    const currentMode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+    const nextMode = resolveNextAiIndexMode(currentMode, getFolderAutoIndexed(folder));
+    setBusy(true);
+    setError(null);
+    setOpenMenu(null);
+    try {
+      const res = await updateCloudDocFolderApi(folder.id, { aiIndexMode: nextMode });
+      if (!mountedRef.current) return;
+      setFolders((prev) => prev.map((f) => (f.id === folder.id ? (res?.folder ?? { ...f, aiIndexMode: nextMode }) : f)));
+      await refreshData();
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const handleToggleDocAiIndex = async (doc: CloudDocItem) => {
+    if (busy) return;
+    const currentMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+    const nextMode = resolveNextAiIndexMode(currentMode, getDocAutoIndexed(doc));
+    setBusy(true);
+    setError(null);
+    setOpenMenu(null);
+    try {
+      const res = await updateCloudDocApi(doc.id, { aiIndexMode: nextMode });
+      if (!mountedRef.current) return;
+      applyDocsProjection((prev) =>
+        prev.map((d) => (d.id === doc.id ? (res?.doc ?? { ...d, aiIndexMode: nextMode }) : d)),
+      );
       await refreshData();
     } catch (err: unknown) {
       if (!mountedRef.current) return;
@@ -1840,10 +1954,26 @@ export function CloudDocsPanel({
           class="cloud-docs-popover-item"
           data-testid="cloud-docs-ctx-rename"
           disabled={busy}
-          onClick={() => runAction(() => setRenamingTarget({ kind: 'doc', id: doc.id, value: doc.name }))}
+          onClick={() => runAction(() => setRenamingTarget({
+            kind: 'doc',
+            id: doc.id,
+            value: doc.name,
+            aiSummary: doc.aiSummary ?? '',
+            initialAiSummary: doc.aiSummary ?? '',
+          }))}
         >
           <PencilIcon />
           <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-ai-index"
+          disabled={busy}
+          onClick={() => runAction(() => { void handleToggleDocAiIndex(doc); })}
+        >
+          <span>{getAiIndexToggleLabel(normalizeCloudDocAiIndexMode(doc.aiIndexMode), getDocAutoIndexed(doc))}</span>
         </button>
         <button
           type="button"
@@ -1907,6 +2037,16 @@ export function CloudDocsPanel({
         >
           <PencilIcon />
           <span>{t('cloud_docs.actions.rename', 'Rename')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-ai-index"
+          disabled={busy}
+          onClick={() => runAction(() => { void handleToggleFolderAiIndex(folder); })}
+        >
+          <span>{getAiIndexToggleLabel(normalizeCloudDocAiIndexMode(folder.aiIndexMode), getFolderAutoIndexed(folder))}</span>
         </button>
         <div class="cloud-docs-context-divider" role="separator" />
         <button
@@ -2770,6 +2910,20 @@ export function CloudDocsPanel({
               setRenamingTarget((prev) => (prev ? { ...prev, value: val } : null));
             }}
           />
+          {renamingTarget.kind === 'doc' && (
+            <input
+              type="text"
+              class="cloud-docs-input"
+              data-testid="cloud-docs-ai-summary-input"
+              maxLength={CLOUD_DOC_AI_SUMMARY_MAX_CHARS}
+              placeholder={t('cloud_docs.ai_index.summary_placeholder', 'AI summary (optional)')}
+              value={renamingTarget.aiSummary}
+              onInput={(e) => {
+                const val = (e.currentTarget as HTMLInputElement).value;
+                setRenamingTarget((prev) => (prev && prev.kind === 'doc' ? { ...prev, aiSummary: val } : prev));
+              }}
+            />
+          )}
           <button type="submit" class="cloud-docs-btn is-primary" data-testid="cloud-docs-rename-submit" disabled={busy || !renamingTarget.value.trim()}>
             {t('common.save', 'Save')}
           </button>
@@ -2986,7 +3140,13 @@ export function CloudDocsPanel({
                     <span>{t('cloud_docs.columns.actions', 'Actions')}</span>
                   </div>
                 )}
-                {visibleSharedFolders.map((folder) => (
+                {visibleSharedFolders.map((folder) => {
+                  const sharedFolderIndexed = evaluateFolderAiIndex(
+                    folder.id,
+                    sharedFolderMap,
+                    (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
+                  ).indexed;
+                  return (
                   <div
                     key={folder.id}
                     class={`cloud-docs-row${viewMode === 'grid' ? ' is-card' : ''}`}
@@ -3009,6 +3169,11 @@ export function CloudDocsPanel({
                           ? t('cloud_docs.share.role_editor', 'Editor')
                           : t('cloud_docs.share.role_viewer', 'Viewer')}
                       </span>
+                      {sharedFolderIndexed && (
+                        <span class="cloud-docs-badge is-ai" data-testid={`shared-cloud-folder-ai-badge-${folder.id}`}>
+                          {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                        </span>
+                      )}
                       <span>{folder.ownerName}</span>
                       {folder.sharedTeamName && (
                         <span class="cloud-docs-team-chip">
@@ -3022,8 +3187,21 @@ export function CloudDocsPanel({
                     </div>
                     <div class="cloud-docs-row-actions" />
                   </div>
-                ))}
-                {visibleSharedDocs.map((doc) => (
+                  );
+                })}
+                {visibleSharedDocs.map((doc) => {
+                  const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+                  const sharedFolderEval = doc.folderId && sharedFolderMap.has(doc.folderId)
+                    ? evaluateFolderAiIndex(
+                        doc.folderId,
+                        sharedFolderMap,
+                        (f) => !f.parentId || !sharedFolderMap.has(f.parentId),
+                      )
+                    : { excluded: false, indexed: false };
+                  const sharedDocIndexed =
+                    docMode === 'pin'
+                    || (docMode === 'auto' && !sharedFolderEval.excluded && (sharedFolderEval.indexed || isDefaultSkillDocName(doc.name)));
+                  return (
                   <div
                     key={doc.id}
                     class={`cloud-docs-row${viewMode === 'grid' ? ' is-card' : ''}`}
@@ -3046,6 +3224,11 @@ export function CloudDocsPanel({
                           ? t('cloud_docs.share.role_editor', 'Editor')
                           : t('cloud_docs.share.role_viewer', 'Viewer')}
                       </span>
+                      {sharedDocIndexed && (
+                        <span class="cloud-docs-badge is-ai" data-testid={`shared-cloud-doc-ai-badge-${doc.id}`}>
+                          {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                        </span>
+                      )}
                       <span>{doc.ownerName}</span>
                       {doc.sharedTeamName && (
                         <span class="cloud-docs-team-chip">
@@ -3088,7 +3271,8 @@ export function CloudDocsPanel({
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>
@@ -3109,6 +3293,8 @@ export function CloudDocsPanel({
             )}
             {visibleFolders.map((folder) => {
               const isMenuOpen = openMenu?.kind === 'folder' && openMenu.id === folder.id;
+              const folderMode = normalizeCloudDocAiIndexMode(folder.aiIndexMode);
+              const folderEval = evaluateFolderAiIndex(folder.id, folderMap, (f) => !f.parentId);
               return (
                 <div
                   key={folder.id}
@@ -3127,6 +3313,16 @@ export function CloudDocsPanel({
                     </div>
                   </button>
                   <div class="cloud-docs-row-col is-details">
+                    {folderEval.indexed && (
+                      <span class="cloud-docs-badge is-ai" data-testid={`cloud-folder-ai-badge-${folder.id}`}>
+                        {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                      </span>
+                    )}
+                    {folderMode === 'exclude' && (
+                      <span class="cloud-docs-badge is-muted" data-testid={`cloud-folder-ai-excluded-badge-${folder.id}`}>
+                        {t('cloud_docs.ai_index.excluded_badge', 'AI Excluded')}
+                      </span>
+                    )}
                     <span class="cloud-docs-time">{formatTime(folder.updatedAt) || t('cloud_docs.folder_label', 'Folder')}</span>
                   </div>
                   <div class="cloud-docs-row-col is-metric">
@@ -3162,6 +3358,14 @@ export function CloudDocsPanel({
                           <button
                             type="button"
                             class="cloud-docs-popover-item"
+                            data-testid={`ai-index-cloud-folder-${folder.id}`}
+                            onClick={() => void handleToggleFolderAiIndex(folder)}
+                          >
+                            {getAiIndexToggleLabel(folderMode, getFolderAutoIndexed(folder))}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
                             data-testid={`rename-cloud-folder-${folder.id}`}
                             onClick={() => {
                               setOpenMenu(null);
@@ -3191,6 +3395,10 @@ export function CloudDocsPanel({
 
             {visibleDocs.map((doc) => {
               const isMenuOpen = openMenu?.kind === 'doc' && openMenu.id === doc.id;
+              const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
+              const folderEval = evaluateFolderAiIndex(doc.folderId, folderMap, (f) => !f.parentId);
+              const docAutoIndexed = !folderEval.excluded && (folderEval.indexed || isDefaultSkillDocName(doc.name));
+              const docIndexed = docMode === 'pin' || (docMode === 'auto' && docAutoIndexed);
               return (
                 <div
                   key={doc.id}
@@ -3209,6 +3417,16 @@ export function CloudDocsPanel({
                     </div>
                   </button>
                   <div class="cloud-docs-row-col is-details">
+                    {docIndexed && (
+                      <span class="cloud-docs-badge is-ai" data-testid={`cloud-doc-ai-badge-${doc.id}`}>
+                        {t('cloud_docs.ai_index.badge', 'AI Skill')}
+                      </span>
+                    )}
+                    {docMode === 'exclude' && (
+                      <span class="cloud-docs-badge is-muted" data-testid={`cloud-doc-ai-excluded-badge-${doc.id}`}>
+                        {t('cloud_docs.ai_index.excluded_badge', 'AI Excluded')}
+                      </span>
+                    )}
                     <span class="cloud-docs-time">{formatTime(doc.updatedAt)}</span>
                   </div>
                   <div class="cloud-docs-row-col is-metric">
@@ -3270,10 +3488,24 @@ export function CloudDocsPanel({
                           <button
                             type="button"
                             class="cloud-docs-popover-item"
+                            data-testid={`ai-index-cloud-doc-${doc.id}`}
+                            onClick={() => void handleToggleDocAiIndex(doc)}
+                          >
+                            {getAiIndexToggleLabel(docMode, docAutoIndexed)}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
                             data-testid={`rename-cloud-doc-${doc.id}`}
                             onClick={() => {
                               setOpenMenu(null);
-                              setRenamingTarget({ kind: 'doc', id: doc.id, value: doc.name });
+                              setRenamingTarget({
+                                kind: 'doc',
+                                id: doc.id,
+                                value: doc.name,
+                                aiSummary: doc.aiSummary ?? '',
+                                initialAiSummary: doc.aiSummary ?? '',
+                              });
                             }}
                           >
                             {t('cloud_docs.actions.rename', 'Rename')}

@@ -122,6 +122,7 @@ import {
   type RemoteVoiceServerAsrServicesResponse,
 } from '@shared/remote-voice.js';
 import type {
+  CloudDocAiIndexMode,
   CloudDocBlankType,
   CloudDocFolder,
   CloudDocItem,
@@ -4373,7 +4374,7 @@ export async function createCloudDocFolderApi(body: {
 
 export async function updateCloudDocFolderApi(
   folderId: string,
-  body: { name?: string; parentId?: string | null },
+  body: { name?: string; parentId?: string | null; aiIndexMode?: CloudDocAiIndexMode },
 ): Promise<{ folder: CloudDocFolder }> {
   return apiFetch<{ folder: CloudDocFolder }>(
     `/api/cloud-docs/folders/${encodeURIComponent(folderId)}`,
@@ -4416,7 +4417,7 @@ export async function uploadCloudDocApi(
 
 export async function updateCloudDocApi(
   docId: string,
-  body: { name?: string; folderId?: string | null },
+  body: { name?: string; folderId?: string | null; aiIndexMode?: CloudDocAiIndexMode; aiSummary?: string },
 ): Promise<{ doc: CloudDocItem }> {
   return apiFetch<{ doc: CloudDocItem }>(
     `/api/cloud-docs/${encodeURIComponent(docId)}`,

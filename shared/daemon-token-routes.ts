@@ -101,6 +101,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${server}/${USAGE_INGEST_ROUTE_SUFFIX}`),
   full('POST', '/api/outbound'),
   full('GET', CLOUD_DOCS_API_PATH),
+  full('GET', `${CLOUD_DOCS_API_PATH}/skill-index`),
   full('GET', `${CLOUD_DOCS_API_PATH}/teams`),
   full('GET', `${CLOUD_DOCS_API_PATH}/shares/:targetKind/:id`),
   full('POST', `${CLOUD_DOCS_API_PATH}/shares`),

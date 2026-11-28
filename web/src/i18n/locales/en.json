@@ -5936,6 +5936,15 @@
       "reattach_remote_desktop": "Attach {{name}}",
       "reattach_remote_desktop_hint": "Re-attach \"{{name}}\" as quote context",
       "resize_height": "Resize AI chat height"
+    },
+    "ai_index": {
+      "badge": "AI Skill",
+      "excluded_badge": "AI Excluded",
+      "pin": "Pin to AI Skill Index",
+      "unpin": "Unpin from AI Skill Index",
+      "exclude": "Exclude from AI Skill Index",
+      "allow": "Include in AI Skill Index",
+      "summary_placeholder": "AI summary (optional)"
     }
   },
   "mobile_gesture": {
