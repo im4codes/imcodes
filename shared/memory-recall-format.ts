@@ -282,29 +282,14 @@ export function packCloudSkillDocsIndex<T extends CloudSkillDocIndexItem>(params
 export function buildStartupCloudSkillDocsText(index: CloudSkillDocIndexResponse): string {
   if (!index || (index.docs.length === 0 && index.foldedFolders.length === 0)) return '';
 
-  const envelopeOverhead = renderCloudSkillDocsEnvelope([], '').length;
-  const maxBodyBudget = Math.max(0, CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - envelopeOverhead);
-
-  let foldedLine = '';
-  if (index.foldedFolders.length > 0 && (index.truncated || index.docs.length === 0)) {
-    const foldBudget = index.docs.length > 0
-      ? Math.min(480, Math.floor(maxBodyBudget * 0.35))
-      : maxBodyBudget;
-    foldedLine = fitFoldedFoldersForBudget(
-      index.foldedFolders,
-      index.totalMatched || index.docs.length,
-      foldBudget,
-    ).foldedLine;
-  }
-
   const kept: string[] = [];
   for (const doc of index.docs) {
     const line = formatCloudSkillDocLine(doc);
-    const candidate = renderCloudSkillDocsEnvelope([...kept, line], foldedLine);
+    const candidate = renderCloudSkillDocsEnvelope([...kept, line], '');
     if (candidate.length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
       if (kept.length === 0) {
         const strippedLine = formatCloudSkillDocLine({ ...doc, summary: '' });
-        if (renderCloudSkillDocsEnvelope([strippedLine], foldedLine).length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+        if (renderCloudSkillDocsEnvelope([strippedLine], '').length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
           kept.push(strippedLine);
         }
       }
@@ -313,15 +298,26 @@ export function buildStartupCloudSkillDocsText(index: CloudSkillDocIndexResponse
     kept.push(line);
   }
 
+  let foldedLine = '';
+  const hasFoldable = index.foldedFolders.length > 0 && (index.truncated || kept.length === 0);
+  if (hasFoldable) {
+    const totalMatched = index.totalMatched || index.docs.length;
+    let remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '').length - 1;
+    let fitted = fitFoldedFoldersForBudget(index.foldedFolders, totalMatched, remainingForFold);
+    while (fitted.keptFolders.length === 0 && kept.length > 1) {
+      kept.pop();
+      remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '').length - 1;
+      fitted = fitFoldedFoldersForBudget(index.foldedFolders, totalMatched, remainingForFold);
+    }
+    while (kept.length > 1 && renderCloudSkillDocsEnvelope(kept, fitted.foldedLine).length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+      kept.pop();
+      remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '').length - 1;
+      fitted = fitFoldedFoldersForBudget(index.foldedFolders, totalMatched, remainingForFold);
+    }
+    foldedLine = fitted.foldedLine;
+  }
+
   const rendered = renderCloudSkillDocsEnvelope(kept, foldedLine);
   if (rendered.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) return rendered;
-  // Last-resort clamp keeping envelope intact if even 1 doc + folded line exceeded budget
-  const clampedFolded = fitFoldedFoldersForBudget(
-    index.foldedFolders,
-    index.totalMatched || index.docs.length,
-    Math.max(0, maxBodyBudget - (kept[0]?.length ?? 0) - 1),
-  ).foldedLine;
-  const fallback = renderCloudSkillDocsEnvelope(kept, clampedFolded);
-  if (fallback.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) return fallback;
   return renderCloudSkillDocsEnvelope(kept, '');
 }

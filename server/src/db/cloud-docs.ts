@@ -32,6 +32,9 @@ import {
 } from '../../../shared/cloud-docs.js';
 import { packCloudSkillDocsIndex } from '../../../shared/memory-recall-format.js';
 
+/** Maximum ancestor folder hops walked when resolving folder-inherited share ACLs. */
+const CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH = 64;
+
 export interface CloudDocFolderRow {
   id: string;
   user_id: string;
@@ -1100,13 +1103,11 @@ export async function resolveCloudDocAccess(
     };
   }
 
-  // 2. Walk ancestor folders (nearest folder wins)
+  // 2. Walk ancestor folders (nearest folder wins, bounded by shared ACL depth cap)
   let curFolderId = doc.folder_id;
   const visited = new Set<string>();
-  let depth = 0;
-  while (curFolderId && !visited.has(curFolderId) && depth < 64) {
+  while (curFolderId && !visited.has(curFolderId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
     visited.add(curFolderId);
-    depth += 1;
     const folder = await getCloudDocFolderById(db, doc.user_id, curFolderId);
     if (!folder) break;
     const folderShares = await getActiveSharesByTarget(db, 'folder', folder.id);
@@ -1170,10 +1171,8 @@ export async function resolveCloudDocFolderAccess(
 
   let curId: string | null = targetFolder.id;
   const visited = new Set<string>();
-  let depth = 0;
-  while (curId && !visited.has(curId) && depth < 64) {
+  while (curId && !visited.has(curId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
     visited.add(curId);
-    depth += 1;
     const folder: CloudDocFolderRow | null = curId === targetFolder.id
       ? targetFolder
       : await getCloudDocFolderById(db, targetFolder.user_id, curId);
@@ -1346,7 +1345,7 @@ async function listSharedCloudItemsInternal(
     const resolveFolderGrantFromLoaded = (folderId: string) => {
       let curId: string | null = folderId;
       const visited = new Set<string>();
-      while (curId && !visited.has(curId)) {
+      while (curId && !visited.has(curId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
         visited.add(curId);
         const shares = sharesByTargetKey.get(`folder:${curId}`) ?? [];
         const grant = pickGrantFromShares(shares, userId, userTeamMap);

@@ -305,6 +305,150 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     expect(restrictedPayload.messagePreamble ?? '').toContain('Safe managed skill');
   });
 
+  it('delivers cloud skill docs once when memory is off, skips normal follow-ups, preserves 404 retry, resets on initialize, and keeps regular memory re-enable intact', async () => {
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-once.json'));
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-once' });
+    setMemoryDaemonEnabled(false);
+
+    let onCompleteCb: ((s: string, m: AgentMessage) => void) | undefined;
+    const prov = {
+      id: 'test-transport',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn().mockImplementation(async () => {
+        queueMicrotask(() => {
+          onCompleteCb?.('prov-once', {
+            id: `msg-${Math.random()}`,
+            role: 'assistant',
+            content: 'ok',
+            timestamp: Date.now(),
+          } as unknown as AgentMessage);
+        });
+      }),
+      cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('prov-once'),
+      endSession: vi.fn(),
+      onDelta: (_cb: (s: string, d: MessageDelta) => void) => () => undefined,
+      onComplete: (cb: (s: string, m: AgentMessage) => void) => {
+        onCompleteCb = cb;
+        return () => undefined;
+      },
+      onError: (_cb: (s: string, e: ProviderError) => void) => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: (_cb: (s: string, s2: ProviderStatusUpdate) => void) => () => undefined,
+      onUsage: (_cb: (s: string, u: ProviderUsageUpdate) => void) => () => undefined,
+      onToolCall: (_cb: (s: string, t: ToolCallEvent) => void) => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as unknown as TransportProvider;
+
+    const ns = { scope: 'personal' as const, projectId: 'github.com/acme/demo', userId: 'owner-1' };
+    const regularMemoryArtifact = {
+      reason: 'startup' as const,
+      runtimeFamily: 'transport' as const,
+      authoritySource: 'processed_local' as const,
+      sourceKind: 'local_processed' as const,
+      injectionSurface: 'message-preamble' as const,
+      items: [{
+        id: 'proj-hist-1',
+        type: 'processed' as const,
+        projectId: 'github.com/acme/demo',
+        scope: 'personal',
+        projectionClass: 'durable_memory_candidate' as const,
+        summary: 'Regular durable historical memory entry',
+      }],
+      injectedText: 'Regular durable historical memory entry',
+      startupBaseText: 'Regular durable historical memory entry',
+    };
+
+    const rt = new TransportSessionRuntime(prov, 'deck_cloud_docs_once_test');
+    const onInjected = vi.fn();
+    rt.onStartupMemoryInjected = onInjected;
+    let injectRegularHistory = false;
+    rt.setContextBootstrapResolver(async () => ({
+      namespace: ns,
+      diagnostics: ['namespace:explicit'],
+      localProcessedFreshness: 'fresh',
+      ...(injectRegularHistory ? { startupMemory: regularMemoryArtifact } : {}),
+    }));
+
+    // Part A: Memory OFF + initial 404 keeps retry opportunity for Turn 2
+    skillIndexStatus = 404;
+    await rt.initialize({ sessionKey: 'deck_cloud_docs_once_test' });
+    rt.send('Turn 1 during 404', 'm-1');
+    await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    const p1 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { messagePreamble?: string; startupMemory?: unknown };
+    expect(p1.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(p1.startupMemory).toBeUndefined();
+
+    // Cloud docs recovers before Turn 2 (memory STILL OFF) -> delivers ONCE on Turn 2
+    skillIndexStatus = 200;
+    requestLog = [];
+    rt.send('Turn 2 after 200 recovery', 'm-2');
+    await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    const p2 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[1]![1] as {
+      messagePreamble?: string;
+      startupMemory?: { managedSkillsOnly?: boolean; cloudSkillDocsIndex?: { docs: Array<{ id: string }> } };
+    };
+    expect(p2.messagePreamble ?? '').toContain('Zero-downtime deploy steps');
+    expect(p2.startupMemory?.managedSkillsOnly).toBe(true);
+    expect(p2.startupMemory?.cloudSkillDocsIndex?.docs[0]?.id).toBe('cdoc_skill_1');
+    expect(onInjected).not.toHaveBeenCalled();
+
+    // Turn 3 (normal follow-up with memory STILL OFF) -> ZERO cloud doc fetches & ZERO startupMemory
+    const fetchCountAfterTurn2 = requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index').length;
+    rt.send('Turn 3 normal follow-up memory off', 'm-3');
+    await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+    const p3 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { messagePreamble?: string; startupMemory?: unknown };
+    expect(p3.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(p3.startupMemory).toBeUndefined();
+    expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(fetchCountAfterTurn2);
+    expect(onInjected).not.toHaveBeenCalled();
+
+    // Part B: Re-enable memory -> Turn 4 delivers regular historical memory ONCE without repeating cloud docs
+    setMemoryDaemonEnabled(true);
+    injectRegularHistory = true;
+    rt.send('Turn 4 memory re-enabled', 'm-4');
+    await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+    const p4 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[3]![1] as {
+      messagePreamble?: string;
+      startupMemory?: { cloudSkillDocsIndex?: unknown };
+    };
+    expect(p4.messagePreamble ?? '').toContain('Regular durable historical memory entry');
+    expect(p4.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(p4.startupMemory?.cloudSkillDocsIndex).toBeUndefined();
+    expect(onInjected).toHaveBeenCalledTimes(1);
+
+    // Part C: Fresh/reset initialize resets _cloudSkillDocsStartupDelivered so cloud skill docs inject once again
+    setMemoryDaemonEnabled(false);
+    injectRegularHistory = false;
+    __clearCloudSkillDocsIndexCacheForTests();
+    await rt.initialize({ sessionKey: 'deck_cloud_docs_once_test', startupMemoryAlreadyInjected: false });
+    rt.send('Turn 5 after reset', 'm-5');
+    await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+    const p5 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[4]![1] as { messagePreamble?: string };
+    expect(p5.messagePreamble ?? '').toContain('Zero-downtime deploy steps');
+
+    // Follow-up after reset skips again
+    rt.send('Turn 6 follow-up after reset', 'm-6');
+    await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+    const p6 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[5]![1] as { messagePreamble?: string; startupMemory?: unknown };
+    expect(p6.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+    expect(p6.startupMemory).toBeUndefined();
+
+    await rt.kill();
+  });
+
   it('preserves structured catalogs under processed_remote without remote memory and never leaks filtered local memory containing skill headers', () => {
     const fakeProvider = {
       id: 'codex-sdk',

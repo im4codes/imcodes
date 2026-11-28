@@ -387,6 +387,8 @@ export async function buildTransportStartupMemory(
     skillsFeatureEnabled?: boolean;
     /** Cold restore: refresh only current managed Skill metadata/policy. */
     managedSkillsOnly?: boolean;
+    includeManagedSkills?: boolean;
+    includeCloudSkillDocs?: boolean;
     remoteItems?: readonly MemorySearchResultItem[];
     cloudSkillDocsIndex?: CloudSkillDocIndexResponse | null;
     cloudSkillDocsBinding?: CloudSkillDocsBinding;
@@ -430,7 +432,9 @@ export async function buildTransportStartupMemory(
       managedSkillsOnly
         ? Promise.resolve([] as MemorySearchResultItem[])
         : selectStartupObservationItems(namespace).catch(() => []),
-      options.cloudSkillDocsIndex !== undefined
+      options.includeCloudSkillDocs === false
+        ? Promise.resolve({ index: null, binding: undefined })
+        : options.cloudSkillDocsIndex !== undefined
         ? Promise.resolve({
             index: options.cloudSkillDocsIndex,
             binding: options.cloudSkillDocsBinding,
@@ -444,7 +448,9 @@ export async function buildTransportStartupMemory(
     const cloudSkillDocsBinding = cloudSkillDocsResult.binding;
     const memoryById = new Map([...processedItems, ...observationItems].map((item) => [item.id, item]));
     const processedById = new Map(processedItems.map((item) => [item.id, item]));
-    const skillCandidates = collectSkillStartupCandidates({
+    const skillCandidates = options.includeManagedSkills === false
+      ? []
+      : collectSkillStartupCandidates({
       namespace,
       projectDir: options.projectDir,
       homeDir: options.homeDir,

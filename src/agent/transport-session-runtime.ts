@@ -631,6 +631,17 @@ function brainContractVariantKey(automaticSupervision: boolean, taskPairEngine: 
   return `${automaticSupervision ? 'automatic' : 'manual'}:${taskPairEngine}`;
 }
 
+function hasManagedSkillsInStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
+  if (!artifact) return false;
+  return (artifact.managedSkills?.length ?? 0) > 0
+    || artifact.items.some((item) => item.id.startsWith('skill:'));
+}
+
+function hasCloudSkillDocsInStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
+  if (!artifact?.cloudSkillDocsIndex) return false;
+  return Boolean(buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex));
+}
+
 function isSkillsOnlyStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
   if (!artifact) return false;
   if (artifact.managedSkillsOnly === true) return true;
@@ -720,6 +731,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _startupMemoryTimelineEmitted = false;
   private _startupMemoryInjected = false;
   private _managedSkillsStartupDelivered = false;
+  private _cloudSkillDocsStartupDelivered = false;
   private _pendingHandoff: CrossVendorHandoffPack | null = null;
   private _pendingHandoffReady: Promise<CrossVendorHandoffPack | undefined> | undefined;
   private _pendingHandoffWaitMs: number = CROSS_VENDOR_HANDOFF_DEFAULTS.providerWaitMs;
@@ -3164,6 +3176,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._startupMemoryInjected = true;
       this._startupMemoryTimelineEmitted = true;
       this._managedSkillsStartupDelivered = true;
+      this._cloudSkillDocsStartupDelivered = true;
       this._startupMemory = null;
     }
 
@@ -3235,6 +3248,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._startupMemoryTimelineEmitted = false;
       this._startupMemoryInjected = false;
       this._managedSkillsStartupDelivered = false;
+      this._cloudSkillDocsStartupDelivered = false;
     }
     // Provider session is now bound and the runtime is fully configured
     // (systemPrompt/description/identity/context all set above), so it can
@@ -5660,18 +5674,24 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._preferenceContextInjectionAttempt = null;
       this._supervisionContractInjectionAttempt = null;
       if (dispatchResult.payload?.startupMemory) {
-        if (isSkillsOnlyStartupArtifact(dispatchResult.payload.startupMemory)) {
-          // Delivering Managed Skills while memory injection/daemon is disabled
-          // must not consume the one-shot startup-memory flag so enabling memory
-          // later still injects regular startup memory once.
+        const acceptedStartup = dispatchResult.payload.startupMemory;
+        if (hasManagedSkillsInStartupArtifact(acceptedStartup)) {
           this._managedSkillsStartupDelivered = true;
+        }
+        if (hasCloudSkillDocsInStartupArtifact(acceptedStartup)) {
+          this._cloudSkillDocsStartupDelivered = true;
+        }
+        if (isSkillsOnlyStartupArtifact(acceptedStartup)) {
+          // Delivering Managed Skills / Cloud Skill Docs while memory
+          // injection/daemon is disabled must not consume the one-shot
+          // regular startup-memory flag so enabling memory later still injects
+          // regular startup memory once.
           this._startupMemory = null;
         } else if (!this._startupMemoryInjected) {
           this._startupMemoryInjected = true;
-          this._managedSkillsStartupDelivered = true;
           recordSyncedSummaryFingerprints(
             this.sessionKey,
-            recentSummaryFingerprintsFromItems(dispatchResult.payload.startupMemory.items),
+            recentSummaryFingerprintsFromItems(acceptedStartup.items),
           );
           // Emit the "Historical context · injected" timeline card at the
           // same commit boundary as the persisted flag. Doing this here
@@ -5679,7 +5699,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           // first-message never leaks an unbacked card — the card appears
           // exactly once, for the turn that actually carried the preamble.
           this.emitStartupMemoryContext(
-            dispatchResult.payload.startupMemory,
+            acceptedStartup,
             extractPreferenceContextTimelineItems(dispatchResult.payload.messagePreamble),
           );
           this._startupMemory = null;
@@ -6606,6 +6626,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       serverId: this._serverId,
       trustedOwnerId: this._trustedOwnerId,
       turnOrigin: this.getTurnOriginSummary(),
+      includeManagedSkills: !this._managedSkillsStartupDelivered,
+      includeCloudSkillDocs: !this._cloudSkillDocsStartupDelivered,
       ...(options?.managedSkillsOnly ? { managedSkillsOnly: true } : {}),
     });
   }
@@ -6626,7 +6648,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     const currentServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
     const currentEpoch = currentServerId ? readCloudSkillDocsCacheEpoch(currentServerId) : undefined;
     const existingBinding = startupMemory?.cloudSkillDocsBinding;
-    const bindingMatches = Boolean(
+    const bindingMatches = !this._cloudSkillDocsStartupDelivered && Boolean(
       startupMemory?.cloudSkillDocsIndex
       && expectedBinding
       && existingBinding
@@ -6642,14 +6664,17 @@ export class TransportSessionRuntime implements SessionRuntime {
     let baseArtifact: TransportMemoryRecallArtifact | null = startupMemory;
     if (startupMemory && (startupMemory.cloudSkillDocsIndex || startupMemory.cloudSkillDocsBinding)) {
       baseArtifact = stripUnauthorizedCloudSkillDocs(startupMemory) ?? null;
-      // If cached _startupMemory carried a stale epoch, retire its stale cloud docs index so later turns do not reuse it.
+      // If cached _startupMemory carried a stale epoch or already-delivered cloud docs, retire it so later turns do not reuse it.
       if (this._startupMemory === startupMemory) {
         this._startupMemory = baseArtifact;
       }
     }
 
-    if (expectedBinding === null || this._startupMemoryInjected) {
-      return { startupMemory: baseArtifact, expectedCloudSkillDocsBinding: expectedBinding };
+    if (expectedBinding === null || this._cloudSkillDocsStartupDelivered) {
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: this._cloudSkillDocsStartupDelivered ? null : expectedBinding,
+      };
     }
 
     const fresh = await fetchTurnScopedCloudSkillDocs({
@@ -6712,9 +6737,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._contextAuthoredContextLanguage = bootstrap.authoredContextLanguage;
     this._contextAuthoredContextFilePath = bootstrap.authoredContextFilePath;
     if (!this._startupMemoryInjected) {
-      this._startupMemory = (this._managedSkillsStartupDelivered && isSkillsOnlyStartupArtifact(bootstrap.startupMemory))
-        ? null
-        : (bootstrap.startupMemory ?? null);
+      let nextStartup = bootstrap.startupMemory ?? null;
+      if (nextStartup && this._cloudSkillDocsStartupDelivered) {
+        nextStartup = stripUnauthorizedCloudSkillDocs(nextStartup) ?? null;
+      }
+      if (nextStartup && this._managedSkillsStartupDelivered && isSkillsOnlyStartupArtifact(nextStartup)) {
+        const hasUndeliveredCloudDocs = !this._cloudSkillDocsStartupDelivered && hasCloudSkillDocsInStartupArtifact(nextStartup);
+        nextStartup = hasUndeliveredCloudDocs ? nextStartup : null;
+      }
+      this._startupMemory = nextStartup;
     }
     this._onSessionInfoChange?.({
       contextNamespace: this._contextNamespace,

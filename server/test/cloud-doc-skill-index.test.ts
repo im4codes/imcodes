@@ -14,6 +14,8 @@ import { resolveOnlyOfficeJwtSecret } from '../src/routes/onlyoffice.js';
 import {
   listCloudSkillDocsIndex,
   listSharedCloudItemsForUser,
+  resolveCloudDocAccess,
+  resolveCloudDocFolderAccess,
   type CloudDocFolderRow,
   type CloudDocRow,
   type CloudDocShareRow,
@@ -976,5 +978,123 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     const bobShared = await listSharedCloudItemsForUser(mem.db, 'user-bob', { allFolders: true });
     expect(bobShared.sharedFolders.find((f) => f.id === 'f_shared_sub_under_excl')?.aiAncestorExcluded).toBe(true);
     expect(bobShared.sharedDocs.find((d) => d.id === 'd_shared_direct_under_excl')?.aiAncestorExcluded).toBe(true);
+  });
+
+  it('aligns API & startup foldedFolders without secondary 480-char cut (120 folders) and aligns 64/65-level share ACL across list/index/read', async () => {
+    const now = Date.now();
+
+    // 1. 120 short docs across 120 skill folders -> API & startup keep exact same foldedFolders without 480-char secondary truncation
+    mem.folders.clear();
+    mem.docs.clear();
+    mem.shares.clear();
+    mem.folders.set('f_120_root', {
+      id: 'f_120_root', user_id: 'owner-1', parent_id: null, name: 'skills', ai_index_mode: 'auto', created_at: now, updated_at: now,
+    });
+    for (let i = 0; i < 120; i += 1) {
+      const fid = `f_m_${String(i).padStart(3, '0')}`;
+      mem.folders.set(fid, {
+        id: fid, user_id: 'owner-1', parent_id: 'f_120_root', name: `f${i}`, ai_index_mode: 'auto', created_at: now, updated_at: now,
+      });
+      mem.docs.set(`d_m_${String(i).padStart(3, '0')}`, {
+        id: `d_m_${String(i).padStart(3, '0')}`, user_id: 'owner-1', folder_id: fid, name: `s${i}.md`, ext: '.md', mime_type: 'text/markdown',
+        size_bytes: 5, content_sha256: 'h', storage_key: `k/m${i}`, doc_version: 1, ai_index_mode: 'auto',
+        ai_summary: 'S', created_at: now + i, updated_at: now + i, last_opened_at: null,
+      });
+    }
+    const idx120 = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    const rendered120 = buildStartupCloudSkillDocsText(idx120);
+    expect(idx120.docs).toHaveLength(CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS);
+    expect(idx120.foldedFolders.length).toBeGreaterThan(20);
+    expect(rendered120.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+    for (const d of idx120.docs) {
+      expect(rendered120).toContain(d.id);
+    }
+    for (const f of idx120.foldedFolders) {
+      expect(rendered120).toContain(f.id);
+    }
+
+    // Tight unpacked payload guard: even if caller passes 29 long docs leaving almost no room, at least 1 folded folder hint survives <= 3000
+    const tightRendered = buildStartupCloudSkillDocsText({
+      docs: idx120.docs.slice(0, 20).map((d, i) => ({
+        ...d,
+        summary: `Tight-${i}-${'Y'.repeat(110)}`,
+      })),
+      foldedFolders: idx120.foldedFolders.slice(0, 3),
+      totalMatched: 50,
+      truncated: true,
+    });
+    expect(tightRendered.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_CHARS);
+    expect(tightRendered).toContain(idx120.foldedFolders[0]!.id);
+
+    // 2. Depth 64 vs 65 shared folder ACL parity across listSharedCloudItemsForUser, listCloudSkillDocsIndex, resolveCloudDocFolderAccess, resolveCloudDocAccess
+    mem.folders.clear();
+    mem.docs.clear();
+    mem.shares.clear();
+    let parentId: string | null = null;
+    for (let level = 1; level <= 65; level += 1) {
+      const fid = `f_acl_${level}`;
+      mem.folders.set(fid, {
+        id: fid,
+        user_id: 'owner-1',
+        parent_id: parentId,
+        name: level === 1 ? 'skills' : `AclL${level}`,
+        ai_index_mode: level === 65 ? 'pin' : 'auto',
+        created_at: now,
+        updated_at: now,
+      });
+      parentId = fid;
+    }
+    mem.docs.set('d_acl_leaf', {
+      id: 'd_acl_leaf', user_id: 'owner-1', folder_id: 'f_acl_65', name: 'LeafSkill.md', ext: '.md', mime_type: 'text/markdown',
+      size_bytes: 5, content_sha256: 'h', storage_key: 'k/acl-leaf', doc_version: 1, ai_index_mode: 'pin',
+      ai_summary: 'ACL depth parity doc', created_at: now, updated_at: now, last_opened_at: null,
+    });
+
+    // 2a. Share at f_acl_1 ONLY (depth 65 from f_acl_65 & d_acl_leaf): MUST be denied consistently across list/index/folder/doc ACL
+    mem.shares.set('s_acl_65', {
+      id: 's_acl_65', target_kind: 'folder', target_id: 'f_acl_1', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    const sharedAt65 = await listSharedCloudItemsForUser(mem.db, 'user-bob', { allFolders: true });
+    const indexAt65 = await listCloudSkillDocsIndex(mem.db, 'user-bob');
+    const folderAccessAt65 = await resolveCloudDocFolderAccess(mem.db, 'f_acl_65', 'user-bob');
+    const docAccessAt65 = await resolveCloudDocAccess(mem.db, 'd_acl_leaf', 'user-bob');
+    expect(sharedAt65.sharedDocs.map((d) => d.id)).not.toContain('d_acl_leaf');
+    expect(sharedAt65.sharedFolders.map((f) => f.id)).not.toContain('f_acl_65');
+    expect(indexAt65.docs.map((d) => d.id)).not.toContain('d_acl_leaf');
+    expect(folderAccessAt65.allowed).toBe(false);
+    expect(docAccessAt65.allowed).toBe(false);
+
+    // 2b. Share at f_acl_2 (depth 64 from f_acl_65 & d_acl_leaf): MUST be allowed consistently across list/index/folder/doc ACL
+    mem.shares.clear();
+    mem.shares.set('s_acl_64', {
+      id: 's_acl_64', target_kind: 'folder', target_id: 'f_acl_2', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    const sharedAt64 = await listSharedCloudItemsForUser(mem.db, 'user-bob', { allFolders: true });
+    const indexAt64 = await listCloudSkillDocsIndex(mem.db, 'user-bob');
+    const folderAccessAt64 = await resolveCloudDocFolderAccess(mem.db, 'f_acl_65', 'user-bob');
+    const docAccessAt64 = await resolveCloudDocAccess(mem.db, 'd_acl_leaf', 'user-bob');
+    expect(sharedAt64.sharedDocs.map((d) => d.id)).toContain('d_acl_leaf');
+    expect(sharedAt64.sharedFolders.map((f) => f.id)).toContain('f_acl_65');
+    expect(indexAt64.docs.map((d) => d.id)).toContain('d_acl_leaf');
+    expect(folderAccessAt64.allowed).toBe(true);
+    expect(docAccessAt64.allowed).toBe(true);
+
+    // 2c. Direct grant at depth 65 (doc or leaf folder share inside a 65-level tree): MUST still be accessible
+    mem.shares.clear();
+    mem.shares.set('s_acl_direct_doc', {
+      id: 's_acl_direct_doc', target_kind: 'doc', target_id: 'd_acl_leaf', share_mode: 'user',
+      target_team_id: null, target_user_id: 'user-bob', role: 'viewer', allow_download: true,
+      created_by: 'owner-1', created_at: now, updated_at: now, revoked_at: null,
+    });
+    const sharedDirect = await listSharedCloudItemsForUser(mem.db, 'user-bob', { allFolders: true });
+    const indexDirect = await listCloudSkillDocsIndex(mem.db, 'user-bob');
+    const docAccessDirect = await resolveCloudDocAccess(mem.db, 'd_acl_leaf', 'user-bob');
+    expect(sharedDirect.sharedDocs.map((d) => d.id)).toContain('d_acl_leaf');
+    expect(indexDirect.docs.map((d) => d.id)).toContain('d_acl_leaf');
+    expect(docAccessDirect.allowed).toBe(true);
   });
 });
