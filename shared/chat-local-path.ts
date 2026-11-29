@@ -10,8 +10,71 @@ export interface ChatFileReferenceMatch {
 const TRAILING_REFERENCE_PUNCTUATION_RE = /[.,;!?，。；！？、'"“”‘’]+$/u;
 const SOURCE_LINE_SUFFIX_RE = /:\d+(?::\d+)?$/;
 
+/** Unambiguous web TLDs excluded from file-extension collisions (`md`, `py`, `rs`, `sh`, `ts`, `js`, etc.). */
+export const CHAT_WEB_TLDS = [
+  'com', 'net', 'org', 'gov', 'edu', 'mil', 'int',
+  'cn', 'uk', 'jp', 'hk', 'tw', 'eu', 'de', 'fr', 'ru', 'kr', 'sg', 'au', 'ca', 'br', 'nl', 'se', 'ch',
+  'info', 'biz', 'xyz', 'top', 'site', 'online', 'store', 'cloud', 'work', 'tech', 'app', 'dev',
+  'me', 'co', 'tv', 'gg', 'to', 'im', 'pro', 'vip', 'club', 'live', 'ink', 'asia', 'icu', 'fun',
+  'host', 'space', 'website', 'press', 'news', 'media', 'agency', 'digital', 'network', 'systems',
+  'solutions', 'services', 'center', 'world', 'today', 'zone', 'link', 'click', 'page', 'run',
+  'chat', 'bot', 'codes', 'tools', 'team', 'studio', 'design', 'shop', 'bank', 'finance', 'io', 'ai',
+] as const;
+
+const CHAT_WEB_TLD_SET = new Set<string>(CHAT_WEB_TLDS);
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+/** Known file extensions allowed for slash-less bare filename auto-detection in chat. */
+export const KNOWN_BARE_FILE_EXTENSIONS = new Set<string>([
+  // Docs / office / text
+  'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'tsv', 'txt', 'md', 'markdown',
+  'rtf', 'odt', 'ods', 'odp', 'epub', 'pages', 'numbers', 'key',
+  // Images / video / audio
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'apng', 'avif', 'heic', 'tif', 'tiff', 'psd',
+  'mp4', 'mov', 'mkv', 'avi', 'webm', 'mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'm4v',
+  // Archives / installers
+  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'dmg', 'pkg', 'deb', 'rpm', 'apk', 'ipa',
+  'exe', 'msi', 'whl', 'jar', 'war', 'iso',
+  // Source / config / data
+  'ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs', 'json', 'jsonc', 'jsonl', 'yaml', 'yml',
+  'toml', 'xml', 'html', 'htm', 'css', 'scss', 'sass', 'less', 'sql', 'py', 'rb', 'go', 'rs',
+  'java', 'kt', 'kts', 'swift', 'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'cs', 'php', 'sh', 'bash',
+  'zsh', 'fish', 'ps1', 'bat', 'cmd', 'lua', 'vue', 'svelte', 'astro', 'proto', 'graphql', 'gql',
+  'tf', 'hcl', 'lock', 'diff', 'patch', 'ini', 'cfg', 'conf', 'properties', 'pem', 'crt', 'cer',
+  'csr', 'p12', 'pfx', 'wasm', 'bin', 'dat', 'db', 'sqlite', 'sqlite3', 'parquet', 'ipynb', 'tex',
+  'bib', 'srt', 'vtt', 'ics', 'vcf', 'har', 'pcap', 'pcapng', 'eml', 'msg', 'log', 'env',
+]);
+
+const BARE_CODE_FALSE_POSITIVES = new Set(['console.log', 'process.env', 'os.env']);
+
+/** True when `value` is a bare DNS web domain (optional `:port` and `/path...`), not a local path or IP/version. */
+export function isBareWebDomain(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /[\s\\]/.test(trimmed)) return false;
+  if (/^(?:\/|\.\.?\/|~\/|[a-z]:[/\\]|https?:\/\/|file:\/\/|mailto:)/i.test(trimmed) || trimmed.startsWith('.')) {
+    return false;
+  }
+  const pathBoundary = trimmed.search(/[/?#]/);
+  const authority = pathBoundary < 0 ? trimmed : trimmed.slice(0, pathBoundary);
+  if (!authority || authority.includes('@')) return false;
+  const portMatch = /^([^:]+):(\d{1,5})$/.exec(authority);
+  let host = authority;
+  if (portMatch) {
+    const port = Number(portMatch[2]);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
+    host = portMatch[1];
+  } else if (authority.includes(':')) {
+    return false;
+  }
+  const labels = host.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every((label) => DNS_LABEL_RE.test(label))) return false;
+  const tld = labels[labels.length - 1].toLowerCase();
+  return CHAT_WEB_TLD_SET.has(tld);
+}
+
 export function isLikelyDomainPath(value: string): boolean {
-  return /^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/|$)/i.test(value);
+  return isBareWebDomain(value);
 }
 
 function stripUnmatchedClosingWrappers(value: string): string {
@@ -73,7 +136,7 @@ export function normalizeChatFileReference(input: string): string | null {
   // Protocol-relative URLs and UNC shares must never become automatic local
   // file actions: the latter could otherwise trigger a zero-click SMB read.
   if (/^(?:\/\/|\\\\)/.test(value)) return null;
-  if (isLikelyDomainPath(value) && /[/\\]/.test(value)) return null;
+  if (isBareWebDomain(value)) return null;
   if (/^https?:\/\//i.test(value) || /^mailto:/i.test(value)) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value) && !/^[a-z]:[/\\]/i.test(value)) return null;
   return value;
@@ -133,9 +196,31 @@ export function canonicalizeChatFilePath(input: string): string | null {
 
 export function chatPathHasFileExtension(path: string): boolean {
   const normalized = normalizeChatFileReference(path);
-  if (!normalized) return false;
+  if (!normalized || isBareWebDomain(normalized)) return false;
   const basename = normalized.split(/[/\\]/).pop() ?? '';
-  return /\.([\p{L}\p{N}]{1,10})$/u.test(basename);
+  const match = /\.([a-z0-9]{1,10})$/i.exec(basename);
+  return !!match && /[a-z]/i.test(match[1]);
+}
+
+/** Strict check for slash-less bare filenames (known extension, no spaces/domains/code globals). */
+export function isKnownBareFilename(value: string): boolean {
+  const normalized = normalizeChatFileReference(value);
+  if (!normalized || /[/\\]/.test(normalized) || /\s/.test(normalized)) return false;
+  if (isBareWebDomain(normalized)) return false;
+  if (BARE_CODE_FALSE_POSITIVES.has(normalized.toLowerCase())) return false;
+  const match = /\.([a-z0-9]{1,10})$/i.exec(normalized);
+  if (!match || !/[a-z]/i.test(match[1])) return false;
+  const stem = normalized.slice(0, normalized.length - match[0].length);
+  if (!stem) return false;
+  return KNOWN_BARE_FILE_EXTENSIONS.has(match[1].toLowerCase());
+}
+
+/** True when a chat reference points to an explicit path with extension or a known bare filename. */
+export function isValidChatFileReference(value: string): boolean {
+  const normalized = normalizeChatFileReference(value);
+  if (!normalized || isBareWebDomain(normalized)) return false;
+  if (!/[/\\]/.test(normalized)) return isKnownBareFilename(normalized);
+  return chatPathHasFileExtension(normalized);
 }
 
 export function isLocalChatPath(path: string): boolean {
@@ -434,10 +519,9 @@ export function extractMarkdownLocalFileDestinations(source: string): string[] {
 }
 
 const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』]|\\.(?:\\s|$))';
-const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)[^\`\\r\\n<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
+const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)[^\`\\r\\n<>"|：、，。；！？]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
 const RELATIVE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])(?:[\\w\\p{L}.$~()（）-]+[/\\\\])+[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
 const BARE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\w\\p{L}.$~-])[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
-const COMMON_WEB_TLD_RE = /\.(?:com|net|org|io|ai|app|dev|cn|co|me|info|biz|xyz|top|site)$/i;
 
 export function findChatFileReferencesInText(text: string): ChatFileReferenceMatch[] {
   if (!text || !text.includes('.')) return [];
@@ -452,8 +536,14 @@ export function findChatFileReferencesInText(text: string): ChatFileReferenceMat
       const end = start + raw.length;
       if (occupied.some(([left, right]) => start < right && end > left)) continue;
       const path = normalizeChatFileReference(raw);
-      if (!path || !chatPathHasFileExtension(path)) continue;
-      if (regexp === BARE_FILE_REFERENCE_RE && COMMON_WEB_TLD_RE.test(path)) continue;
+      if (!path) continue;
+      if (regexp === BARE_FILE_REFERENCE_RE ? !isKnownBareFilename(path) : !chatPathHasFileExtension(path)) {
+        continue;
+      }
+      if (/\s/.test(path)) {
+        const lastToken = path.split(/\s+/).pop() ?? '';
+        if (isBareWebDomain(lastToken)) continue;
+      }
       matches.push({ raw, path, start, end });
       occupied.push([start, end]);
     }

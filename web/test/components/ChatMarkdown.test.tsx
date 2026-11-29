@@ -877,4 +877,109 @@ describe('streaming render mode', () => {
     expect(onRemoteDesktopClick).toHaveBeenNthCalledWith(2, 'srv_win_01');
     expect(onPathClick).not.toHaveBeenCalled();
   });
+
+  it('renders reported domains as direct https links in plain text and codespans without download buttons', () => {
+    const domains = [
+      'speed.cloudflare.com',
+      'speedtest.tele2.net',
+      'proof.ovh.net',
+      'api.ipify.org',
+      'ip-api.com',
+      'whois.pconline.com.cn',
+      'slardar-Cd.feishu.cn',
+      'store.steampowered.com',
+      'uplb.115.com',
+      'gateway.icloud.com',
+      'p3-pc-sign.douyinpic.com',
+      'weibo.com',
+      'p1.img.cctvpic.com',
+      'pcauto.com.cn',
+    ];
+    const plainText = [
+      '测速与公网探测：speed.cloudflare.com、speedtest.tele2.net、proof.ovh.net、api.ipify.org、ip-api.com、whois.pconline.com.cn',
+      '/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com、uplb.115.com、gateway.icloud.com、p3-pc-sign.douyinpic.com、weibo.com、p1.img.cctvpic.com、pcauto.com.cn',
+    ].join('\n\n');
+
+    const plainRendered = render(
+      <ChatMarkdown text={plainText} onPathClick={() => {}} onDownload={() => {}} onUrlClick={() => {}} />,
+    );
+    expect(plainRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(plainRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    const plainLinks = Array.from(plainRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(plainLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual(
+      domains.map((d) => ({ text: d, href: `https://${d}` })),
+    );
+
+    const backtickText = domains.map((d) => `\`${d}\``).join('、') + ' `/opt/mimic/`';
+    const backtickRendered = render(
+      <ChatMarkdown text={backtickText} onPathClick={() => {}} onDownload={() => {}} onUrlClick={() => {}} />,
+    );
+    expect(backtickRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(backtickRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    const backtickLinks = Array.from(backtickRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(backtickLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual(
+      domains.map((d) => ({ text: d, href: `https://${d}` })),
+    );
+  });
+
+  it('produces zero download buttons or web domain links for versions, IPs, emails, directories, and code expressions', () => {
+    const nonEmailMarkdown = [
+      '| 项目 | 版本 | 内核 |',
+      '| --- | --- | --- |',
+      '| 系统 / 内核 | CentOS 7.9 / 3.10.0-1160 | CentOS 7.9 定制 / 5.4.199-200（支持 BBR + 高吞吐 NFQUEUE） |',
+      '',
+      '目录 `/opt/mimic/` `/var/log/` 版本 v1.2.3 `v1.2.3` Node 24.16 IP 192.168.1.1 127.0.0.1:8080',
+      '代码 console.log `console.log` process.env `process.env` foo.bar `foo.bar`',
+    ].join('\n');
+
+    const nonEmail = render(
+      <ChatMarkdown text={nonEmailMarkdown} onPathClick={() => {}} onDownload={() => {}} onUrlClick={() => {}} />,
+    );
+    expect(nonEmail.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(nonEmail.container.querySelectorAll('.chat-external-link')).toHaveLength(0);
+    expect(nonEmail.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+
+    const emailRendered = render(
+      <ChatMarkdown
+        text={'邮箱 user@example.com root@198.51.100.95 `user@example.com` `root@198.51.100.95`'}
+        onPathClick={() => {}}
+        onDownload={() => {}}
+        onUrlClick={() => {}}
+      />,
+    );
+    expect(emailRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    expect(emailRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    const nonMailtoLinks = Array.from(emailRendered.container.querySelectorAll('.chat-external-link'))
+      .filter((a) => !(a.getAttribute('href') ?? '').startsWith('mailto:'));
+    expect(nonMailtoLinks).toHaveLength(0);
+  });
+
+  it('preserves file links and download buttons for real file references without web-link hijacking', () => {
+    const onDownload = vi.fn();
+    const text = [
+      '/home/big/Desktop/拼团经济模型v1.0.docx',
+      '查看 ./README.md、report.pdf、foo-bar.ts、src/app.tsx:42:7、结果.pdf、[报告](dist/报告.pdf)、`./dist/report.pdf`、run.sh、main.rs、script.py',
+    ].join('\n\n');
+
+    const { container } = render(
+      <ChatMarkdown text={text} onPathClick={() => {}} onDownload={onDownload} onUrlClick={() => {}} />,
+    );
+    expect(container.querySelectorAll('.chat-external-link')).toHaveLength(0);
+    const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
+    expect(dlButtons).toHaveLength(11);
+    for (const btn of dlButtons) fireEvent.click(btn);
+    expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
+      '/home/big/Desktop/拼团经济模型v1.0.docx',
+      './README.md',
+      'report.pdf',
+      'foo-bar.ts',
+      'src/app.tsx',
+      '结果.pdf',
+      'dist/报告.pdf',
+      './dist/report.pdf',
+      'run.sh',
+      'main.rs',
+      'script.py',
+    ]);
+  });
 });

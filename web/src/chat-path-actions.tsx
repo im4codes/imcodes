@@ -407,7 +407,7 @@ export function splitTextWithCloudDocsAndUrls(
           parts.push(
             <ChatLoopbackLink
               key={`u${urlBase}`}
-              href={urlChunk.value}
+              href={urlChunk.href ?? urlChunk.value}
               onOpenLocalWebPreview={options.onOpenLocalWebPreview}
               onUrlClick={options.onUrlClick}
             >

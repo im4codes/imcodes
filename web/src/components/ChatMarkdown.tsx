@@ -13,13 +13,14 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Marked, Tokenizer, type Token, type Tokens } from 'marked';
 import { useTranslation } from 'react-i18next';
 import {
-  chatPathHasFileExtension,
   findChatFileReferencesInText,
+  isBareWebDomain,
+  isValidChatFileReference,
   markdownLocalPath,
   normalizeChatFileReference,
   normalizeLocalMarkdownDestinations,
 } from '@shared/chat-local-path.js';
-import { splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
+import { isHttpUrl, splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
@@ -290,7 +291,7 @@ function renderToken(
       // Detect complete file references inside backtick code spans — agents
       // commonly use this old output format, including source `path:line`.
       const codePath = normalizeChatFileReference(t.text);
-      if (codePath && chatPathHasFileExtension(codePath)) {
+      if (codePath && isValidChatFileReference(codePath)) {
         if (!inLink && ctx.trailingCloudDocId) {
           return renderCloudDocAction({
             key,
@@ -367,6 +368,9 @@ function renderToken(
         });
       }
       const sanitizedHref = trimDetectedUrl(t.href);
+      const resolvedHref = !isHttpUrl(sanitizedHref) && isBareWebDomain(sanitizedHref)
+        ? `https://${sanitizedHref}`
+        : sanitizedHref;
       const inlineText = typeof (t as { text?: unknown }).text === 'string' ? String((t as { text?: unknown }).text) : '';
       const isAutoLinkLike = !inlineText || inlineText === t.href;
       const trailingText = isAutoLinkLike && inlineText.startsWith(sanitizedHref)
@@ -375,7 +379,7 @@ function renderToken(
       const linkText = isAutoLinkLike ? sanitizedHref : renderInlineTokens(t.tokens, ctx, true);
       const link = (
         <ChatLoopbackLink
-          href={sanitizedHref}
+          href={resolvedHref}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -388,7 +392,7 @@ function renderToken(
       return (
         <ChatLoopbackLink
           key={key}
-          href={sanitizedHref}
+          href={resolvedHref}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
           onUrlClick={ctx.onUrlClick}
         >
@@ -498,17 +502,18 @@ function splitPathsAndUrlsInternal(
 ): h.JSX.Element[] {
   const hasCloudDocText = text.includes('cdoc_') || text.includes('[CloudDoc:');
   const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX);
-  if (
-    !ctx.onPathClick
-    && !ctx.onUrlClick
-    && !ctx.onImagePreview
-    && !ctx.onOpenLocalWebPreview
-    && !ctx.onCloudDocClick
-    && !ctx.onRemoteDesktopClick
-    && !ctx.trailingCloudDocId
-    && !hasCloudDocText
-    && !hasRemoteDesktopText
-  ) {
+  const hasAnyHandler = Boolean(
+    ctx.onPathClick
+    || ctx.onUrlClick
+    || ctx.onImagePreview
+    || ctx.onOpenLocalWebPreview
+    || ctx.onCloudDocClick
+    || ctx.onRemoteDesktopClick
+    || ctx.trailingCloudDocId
+    || hasCloudDocText
+    || hasRemoteDesktopText,
+  );
+  if (!hasAnyHandler && (!text.includes('.') || !splitTextByHttpUrls(text).some((chunk) => chunk.type === 'url'))) {
     return [<span>{text}</span>];
   }
 
