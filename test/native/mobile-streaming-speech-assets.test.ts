@@ -4473,16 +4473,31 @@ print("MAC_SEGMENTED_DECODE:PASS")
   expect(pipelineHpp).toContain('final_max_new_tokens{384}');
   const clangPp = process.env.CXX || (existsSync('/usr/bin/clang++') ? '/usr/bin/clang++' : undefined);
   if (clangPp) {
-    const coreCpps = [
-      'mel_features.cpp',
-      'qwen3_tokenizer.cpp',
-      'text_guards.cpp',
-      'qwen3_onnx_engine.cpp',
-      'ort_ep_dml.cpp',
-      'streaming_pipeline.cpp',
-    ].map((f) => join(onnxCoreDir, f));
+    const coreBasenames = [
+      'mel_features',
+      'qwen3_tokenizer',
+      'text_guards',
+      'qwen3_onnx_engine',
+      'ort_ep_dml',
+      'streaming_pipeline',
+    ];
+    const coreCpps = coreBasenames.map((f) => join(onnxCoreDir, `${f}.cpp`));
+    const coreObjs = coreBasenames.map((f) => join(root, `${f}.o`));
 
+    const darwinCompileFlags = process.platform === 'darwin' ? ['-DIMCODES_USE_COREFOUNDATION=1'] : [];
     const darwinFlags = process.platform === 'darwin' ? ['-DIMCODES_USE_COREFOUNDATION=1', '-framework', 'CoreFoundation'] : [];
+
+    await runNativeOrThrow(clangPp, [
+      '-std=c++20',
+      '-Wall',
+      '-Wextra',
+      ...darwinCompileFlags,
+      `-I${commonIncDir}`,
+      `-I${onnxCoreDir}`,
+      '-c',
+      ...coreCpps,
+    ], { cwd: root, timeout: 180000 });
+
     const onnxTestBin = join(root, 'qwen3-onnx-tests');
     await runNativeOrThrow(clangPp, [
       '-std=c++20',
@@ -4491,10 +4506,10 @@ print("MAC_SEGMENTED_DECODE:PASS")
       ...darwinFlags,
       `-I${onnxCoreDir}`,
       join(onnxCoreDir, 'tests', 'qwen3_onnx_tests.cpp'),
-      ...coreCpps,
+      ...coreObjs,
       '-o',
       onnxTestBin,
-    ], { timeout: 60000 });
+    ], { timeout: 180000 });
     expect((await runNativeOrThrow(onnxTestBin, [], { timeout: 60000 })).trim()).toContain('passed');
 
     const cppBin = join(root, 'win-segmented-pipeline-full');
@@ -4506,13 +4521,13 @@ print("MAC_SEGMENTED_DECODE:PASS")
       `-I${commonIncDir}`,
       `-I${onnxCoreDir}`,
       winTestPath,
-      ...coreCpps,
+      ...coreObjs,
       '-o',
       cppBin,
-    ], { timeout: 60000 });
+    ], { timeout: 180000 });
     expect((await runNativeOrThrow(cppBin, [], { timeout: 60000 })).trim()).toBe('win speech pipeline tests passed');
   }
-}, 180_000);
+}, 300_000);
 
 it.runIf(process.platform === 'darwin' && existsSync('/usr/bin/swift'))(
   'excludes ios-models from SwiftPM Bundle.module even when model.safetensors is present on disk',
