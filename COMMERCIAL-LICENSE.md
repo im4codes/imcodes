@@ -50,3 +50,6 @@ Under BSL 1.1, **non-production use, copying, modification, and compliant redist
 Contact **support@im.codes** with your organization name, estimated active seats, total headcount across entity & affiliates, and deployment model (internal production vs. hosted/multi-tenant SaaS/white-label).
 
 请发送邮件至 **support@im.codes**，注明企业/组织（含关联公司）名称、预计生产使用席位数、组织总人数及部署方式（内部生产部署 / 商业托管或 SaaS / 白标服务）。
+
+Copyright © 2026 IM.codes.
+

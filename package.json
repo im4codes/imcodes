@@ -18,6 +18,7 @@
     "dist/",
     "config/",
     "bin/",
+    "LICENSE",
     "COMMERCIAL-LICENSE.md",
     "THIRD_PARTY_NOTICES.md"
   ],

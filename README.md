@@ -500,5 +500,6 @@ IM.codes is an independent source-available project and is not affiliated with, 
 - **Small-Team Internal Production Use:** Covered free under the Additional Use Grant only when **both** active users/seats **<= 5** **and** total organization headcount **<= 50**, aggregated across the legal entity, all affiliates, and all deployed instances.
 - **Outside the Additional Use Grant (Commercial License):** Prior to the Change Date, production use above either threshold (e.g. `6/50` or `5/51` across entity/affiliates/instances), or production use for hosted/managed/multi-tenant SaaS or commercial white-label services/resale (even by a single person), is excluded from the Additional Use Grant and requires a commercial license via `support@im.codes`.
 - **Change Date:** Converts to [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) 4 years after each version's public release (`2030-11-26` for this release).
+- **Prior Releases:** Versions of IM.codes released prior to the adoption of Business Source License 1.1 remain licensed under the MIT License for those specific prior commits.
 
 © 2026 [IM.codes](https://im.codes)
