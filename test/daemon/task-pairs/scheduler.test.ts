@@ -7,6 +7,7 @@ import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/
 import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { mainCheckoutGuard } from '../../../src/daemon/task-pairs/main-checkout-guard.js';
 import { TaskPairAutomation, isTaskPairBrainReminderDue, isTaskPairBrainReminderGapSatisfied, resolveTaskPairBrainReminderInterval } from '../../../src/daemon/task-pairs/scheduler.js';
+import { isTaskPairMissingExplanation } from '../../../src/daemon/task-pairs/decision-context.js';
 import { queuedPairWakeAllowed } from '../../../src/daemon/task-pairs/wake-authority.js';
 import { TASK_PAIR_WAKE_BINDING_TAG } from '../../../shared/task-pair-suspension.js';
 import { isSessionWorking } from '../../../src/daemon/session-working.js';
@@ -546,6 +547,40 @@ describe('task-pair heartbeat, replacement and queue', () => {
       await automation.tick();
       await flush();
       expect(restarts).toBe(1);
+
+      // P0-1 (round=0 initial working pair): normal DISPATCH creates round=0; a round=1 request without flags must suppress recovery until resolved.
+      marker(BRAIN, '<!-- IMCODES_TASK CANCEL DEC-AB -->');
+      marker(BRAIN, '<!-- IMCODES_TASK CANCEL DEC-DELIV2 -->');
+      await flush();
+      marker(BRAIN, `<!-- IMCODES_TASK DISPATCH DEC-R0 executor=${EXEC} auditor=${AUD} -->`);
+      await flush();
+      expect(pair('DEC-R0').round).toBe(0);
+      const r0Req = store.recordDecision({
+        id: 'req-r0-1', project: PROJECT, taskId: 'DEC-R0', round: 1, deliveryRound: 1,
+        kind: 'request', author: EXEC, question: 'Clarify initial setup?', conclusion: 'Need clarity', summary: 'Q r0', at: now,
+      });
+      upsertSession(session(EXEC, 'w1', { state: 'idle', updatedAt: now }));
+      expect(isTaskPairMissingExplanation({
+        ...getTaskPairStore().getPair(PROJECT, 'DEC-R0')!,
+        state: { ...pair('DEC-R0'), flags: ['blocked'], flagSides: { blocked: 'executor' } },
+      })).toBe(false);
+      sent = [];
+      now += 6 * 60_000;
+      await automation.tick();
+      await flush();
+      expect(restarts).toBe(1);
+      expect(sentTo(BRAIN, 'decision-pending')).toHaveLength(1);
+      expect(sentTo(BRAIN, 'decision-pending')[0]!.text).toContain('round 1');
+
+      // Resolving that round=1 decision restores normal silent recovery on subsequent ticks.
+      store.recordDecision({
+        id: 'dec-r0-1', project: PROJECT, taskId: 'DEC-R0', round: 1, deliveryRound: 1,
+        kind: 'decision', author: BRAIN, requestId: r0Req.id, conclusion: 'Proceed', summary: 'Proceed', at: now + 10,
+      });
+      now += 6 * 60_000;
+      await automation.tick();
+      await flush();
+      expect(restarts).toBe(2);
     } finally {
       if (prevHealth === undefined) delete process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
       else process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = prevHealth;
@@ -583,6 +618,61 @@ describe('task-pair heartbeat, replacement and queue', () => {
     now += 5 * 60_000;
     await automation.tick();
     expect(attempts).toBe(4);
+  });
+
+  it('P0-2 (same-epoch recovery boundary): error -> normal -> same error preserves rolling 5m cap before window expiry, resets budget after expiry with fresh cap notice, and preserves continuous-error dedupe', async () => {
+    marker(BRAIN, `<!-- IMCODES_TASK DISPATCH CAP-REC executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
+    sent = [];
+    upsertSession(session(EXEC, 'w1', { state: 'error', error: 'crash-same', runtimeEpoch: 'ep-same', updatedAt: now }));
+    let attempts = 0;
+    automation = new TaskPairAutomation({
+      now: () => now,
+      isBusy: () => false,
+      restartParticipant: async () => { attempts += 1; return false; },
+      importLegacy: () => undefined,
+    });
+    taskPairService.setScheduler(automation);
+
+    // Exhaust initial 3-attempt budget + emit 1 cap notice on ep-same.
+    await automation.tick();
+    await automation.tick();
+    await automation.tick();
+    await automation.tick();
+    await flush();
+    expect(attempts).toBe(3);
+    expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(1);
+
+    // Real recovery out of error (error -> idle) records the recovery boundary and clears stale cap/error notices.
+    upsertSession(session(EXEC, 'w1', { state: 'idle', error: undefined, runtimeEpoch: 'ep-same', updatedAt: now }));
+    await automation.tick();
+
+    // Same epoch + same error reoccurs INSIDE the 5-minute rolling window: budget remains capped, distinct cap notice emitted once.
+    now += 60_000;
+    upsertSession(session(EXEC, 'w1', { state: 'error', error: 'crash-same', runtimeEpoch: 'ep-same', updatedAt: now }));
+    await automation.tick();
+    await automation.tick();
+    await flush();
+    expect(attempts).toBe(3);
+    expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(2);
+
+    // Once the 5-minute rolling window expires after priorAt, the post-recovery failure episode receives a fresh 3-attempt budget.
+    now += 5 * 60_000;
+    await automation.tick();
+    await automation.tick();
+    await automation.tick();
+    await automation.tick();
+    await flush();
+    expect(attempts).toBe(6);
+    expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(3);
+
+    // Staying continuously in error (no non-error recovery transition) must NEVER reset budget or re-spam cap notice even after another 5m+.
+    now += 10 * 60_000;
+    await automation.tick();
+    await automation.tick();
+    await flush();
+    expect(attempts).toBe(6);
+    expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(3);
   });
 
   it('queues a named participant held by another pair, then starts it when that pair ends', async () => {

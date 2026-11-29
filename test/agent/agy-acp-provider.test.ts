@@ -7275,6 +7275,97 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
         expect(hungRuntime.lastProviderError?.code).not.toBe('TRANSPORT_TURN_TIMEOUT');
         expect(hungNewCalls).toBe(1);
         await hungRuntime.kill();
+
+        // 3. Explicit constructor sessionRpcTimeoutMs (150s) widens the outer TransportSessionRuntime send deadline (180s),
+        // so a 135s slow cold-start completes cleanly and a truly hung session fails closed at 150s with AGY hint (not 120s transport timeout).
+        const slow150Provider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' }, { sessionRpcTimeoutMs: 150_000 });
+        resources.push({ provider: slow150Provider, root });
+        await slow150Provider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let slow150NewCalls = 0;
+        const fakeSlow150Conn = {
+          connection: { writeQueue: Promise.resolve(), abortController: new AbortController() },
+          newSession: vi.fn(() => new Promise((resolve) => {
+            slow150NewCalls += 1;
+            setTimeout(() => resolve({ sessionId: 'native-slow-135s', models: { availableModels: [{ modelId: 'model-a', name: 'model-a' }], currentModelId: 'model-a' } }), 135_000);
+          })),
+          setSessionModel: vi.fn(async () => ({})),
+          unstable_setSessionModel: vi.fn(async () => ({})),
+          prompt: vi.fn(async ({ sessionId, prompt }: { sessionId: string; prompt: Array<{ text?: string }> }) => {
+            const text = prompt[0]?.text ?? '';
+            (slow150Provider as any).handleSessionUpdate({
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `echo150:${text}` },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(slow150Provider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeSlow150Conn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+        vi.spyOn(slow150Provider as any, 'startAgyBridge').mockResolvedValue(undefined);
+
+        const slow150Id = 'deck_test_agy_fake_slow_135s';
+        const slow150Runtime = new TransportSessionRuntime(slow150Provider, slow150Id);
+        await slow150Runtime.initialize({ sessionKey: slow150Id, sessionName: slow150Id, cwd: root, agentId: 'model-a' });
+        const completed150: string[] = [];
+        const complete150Promise = new Promise<void>((resolve) => {
+          slow150Provider.onComplete((sid, msg) => {
+            if (sid === slow150Id) {
+              completed150.push(msg.content);
+              resolve();
+            }
+          });
+        });
+        expect(slow150Runtime.send('slow-135s-explicit-150s', 'cmd-slow-135')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(125_000);
+        // Past 120s default AGY outer cap: explicit 150s budget must NOT reject with TRANSPORT_TURN_TIMEOUT.
+        expect(slow150Runtime.lastProviderError).toBeNull();
+        expect(slow150NewCalls).toBe(1);
+        await vi.advanceTimersByTimeAsync(11_000);
+        await complete150Promise;
+        expect(slow150Runtime.lastProviderError).toBeNull();
+        expect(completed150).toHaveLength(1);
+        expect(completed150[0]).toContain('echo150:');
+        expect(completed150[0]).toContain('slow-135s-explicit-150s');
+        expect(slow150NewCalls).toBe(1);
+        await slow150Runtime.kill();
+
+        const hung150Provider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' }, { sessionRpcTimeoutMs: 150_000 });
+        resources.push({ provider: hung150Provider, root });
+        await hung150Provider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let hung150NewCalls = 0;
+        const fakeHung150Conn = {
+          newSession: vi.fn(() => {
+            hung150NewCalls += 1;
+            return new Promise(() => {});
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(hung150Provider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeHung150Conn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+
+        const hung150Id = 'deck_test_agy_fake_hung_150s';
+        const hung150Runtime = new TransportSessionRuntime(hung150Provider, hung150Id);
+        await hung150Runtime.initialize({ sessionKey: hung150Id, sessionName: hung150Id, cwd: root, agentId: 'model-a' });
+        expect(hung150Runtime.send('hung-150s-explicit', 'cmd-hung-150')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(125_000);
+        expect(hung150Runtime.lastProviderError).toBeNull();
+        await vi.advanceTimersByTimeAsync(25_500);
+        expect(hung150Runtime.lastProviderError?.message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+        expect(hung150Runtime.lastProviderError?.code).not.toBe('TRANSPORT_TURN_TIMEOUT');
+        expect(hung150NewCalls).toBe(1);
+        await hung150Runtime.kill();
       } finally {
         vi.useRealTimers();
       }

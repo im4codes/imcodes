@@ -498,7 +498,10 @@ function isRecoverableProviderBusyError(error: ProviderError): boolean {
     && /already busy|session is busy|provider is busy/i.test(error.message);
 }
 
-export function getTransportProviderSendTimeoutMs(providerId?: string): number {
+export function getTransportProviderSendTimeoutMs(
+  providerId?: string,
+  providerSessionRpcTimeoutMs?: number,
+): number {
   if (providerId === 'muse-code-sdk') {
     const museSpecific = process.env.IMCODES_TRANSPORT_MUSE_PROVIDER_SEND_TIMEOUT_MS;
     if (museSpecific) {
@@ -522,8 +525,13 @@ export function getTransportProviderSendTimeoutMs(providerId?: string): number {
     }
     return DEFAULT_MUSE_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS;
   }
+  const hasExplicitProviderRpcTimeout = typeof providerSessionRpcTimeoutMs === 'number'
+    && Number.isFinite(providerSessionRpcTimeoutMs)
+    && providerSessionRpcTimeoutMs > 0;
   if (providerId === AGY_SDK_PROVIDER_ID) {
-    const agyRpcBudgetMs = resolveAcpSessionRpcTimeoutMs(undefined, AGY_ACP_SESSION_RPC_TIMEOUT_MS);
+    const agyRpcBudgetMs = hasExplicitProviderRpcTimeout
+      ? Math.round(providerSessionRpcTimeoutMs)
+      : resolveAcpSessionRpcTimeoutMs(undefined, AGY_ACP_SESSION_RPC_TIMEOUT_MS);
     const agyDefaultSendTimeoutMs = Math.min(
       MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
       agyRpcBudgetMs + DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS,
@@ -536,9 +544,18 @@ export function getTransportProviderSendTimeoutMs(providerId?: string): number {
       { allowZero: true },
     );
   }
+  const defaultTimeoutMs = hasExplicitProviderRpcTimeout
+    ? Math.max(
+        DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+        Math.min(
+          MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+          Math.round(providerSessionRpcTimeoutMs) + DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS,
+        ),
+      )
+    : DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS;
   return readBoundedTimeoutMs(
     'IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS',
-    DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+    defaultTimeoutMs,
     MIN_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
     MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
     { allowZero: true },
@@ -5582,7 +5599,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             filePath: input.authoredContextFilePath,
           });
         },
-        sendTimeoutMs: getTransportProviderSendTimeoutMs(this.provider.id),
+        sendTimeoutMs: getTransportProviderSendTimeoutMs(this.provider.id, this.provider.getSessionRpcTimeoutMs?.()),
         onBeforeProviderSend: () => {
           // Context assembly/recall can await after FIFO admission. Invalidate
           // pre-pause automation at the actual provider boundary, preserving

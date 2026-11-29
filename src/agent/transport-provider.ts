@@ -740,6 +740,12 @@ export interface TransportProvider {
   getActiveWorkSnapshot?(sessionId: string, options?: ProviderActiveWorkSnapshotOptions): ProviderActiveWorkSnapshot | null;
 
   /**
+   * Effective provider-side session admission/RPC timeout budget in ms, when
+   * bounded (e.g. ACP session/new, loadSession, resumeSession).
+   */
+  getSessionRpcTimeoutMs?(): number;
+
+  /**
    * Create a new session on the provider.
    * @param config - Session creation parameters.
    * @returns The provider-assigned session ID to pass to subsequent calls.

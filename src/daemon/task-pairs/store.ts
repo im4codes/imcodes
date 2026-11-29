@@ -94,6 +94,8 @@ export interface TaskPairLiveness {
   participantRecoveryAttempts?: number;
   participantRecoveryLastAt?: number;
   participantRecoveryEpisodeKey?: string;
+  participantRecoveryGenerations?: Record<string, number>;
+  participantRecoveryErrorActive?: Record<string, boolean>;
   participantRecoveryEscalatedAt?: number;
   /** Runtime/restart identity for the last recovery state message delivered. */
   participantRecoveryRestartId?: string;
@@ -1286,6 +1288,24 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     ...(Number.isFinite(Number(raw.participantRecoveryAttempts)) ? { participantRecoveryAttempts: Number(raw.participantRecoveryAttempts) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryLastAt)) ? { participantRecoveryLastAt: Number(raw.participantRecoveryLastAt) } : {}),
     ...(typeof raw.participantRecoveryEpisodeKey === 'string' ? { participantRecoveryEpisodeKey: raw.participantRecoveryEpisodeKey } : {}),
+    ...(raw.participantRecoveryGenerations && typeof raw.participantRecoveryGenerations === 'object' && !Array.isArray(raw.participantRecoveryGenerations)
+      ? {
+          participantRecoveryGenerations: Object.fromEntries(
+            Object.entries(raw.participantRecoveryGenerations as Record<string, unknown>)
+              .filter(([, v]) => Number.isFinite(Number(v)))
+              .map(([k, v]) => [k, Number(v)]),
+          ),
+        }
+      : {}),
+    ...(raw.participantRecoveryErrorActive && typeof raw.participantRecoveryErrorActive === 'object' && !Array.isArray(raw.participantRecoveryErrorActive)
+      ? {
+          participantRecoveryErrorActive: Object.fromEntries(
+            Object.entries(raw.participantRecoveryErrorActive as Record<string, unknown>)
+              .filter(([, v]) => v === true)
+              .map(([k]) => [k, true as const]),
+          ),
+        }
+      : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryEscalatedAt)) ? { participantRecoveryEscalatedAt: Number(raw.participantRecoveryEscalatedAt) } : {}),
     ...(typeof raw.participantRecoveryRestartId === 'string' ? { participantRecoveryRestartId: raw.participantRecoveryRestartId } : {}),
     ...(typeof raw.participantObservedExecutorEpoch === 'string' ? { participantObservedExecutorEpoch: raw.participantObservedExecutorEpoch } : {}),

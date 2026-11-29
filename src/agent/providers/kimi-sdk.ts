@@ -2261,6 +2261,10 @@ export class KimiSdkProvider implements TransportProvider {
     return readAcpTimeoutOption(this.acpTimeoutOptions.cancelGraceMs, 'IMCODES_ACP_CANCEL_GRACE_MS', DEFAULT_ACP_CANCEL_GRACE_MS);
   }
 
+  getSessionRpcTimeoutMs(): number {
+    return this.resolveSessionRpcTimeoutMs();
+  }
+
   private resolveSessionRpcTimeoutMs(): number {
     return resolveAcpSessionRpcTimeoutMs(
       this.acpTimeoutOptions.sessionRpcTimeoutMs,

@@ -34,7 +34,7 @@ export function isTaskPairMissingExplanation(stored: StoredTaskPair): boolean {
 
   const store = getTaskPairStore();
   const deliveryRound = pair.deliveryRound ?? 1;
-  const currentReq = store.latestDecisionRequest(stored.project, pair.taskId, pair.round, deliveryRound);
+  const currentReq = store.latestDecisionRequest(stored.project, pair.taskId, Math.max(1, pair.round), deliveryRound);
   if (currentReq && !store.isDecisionResolved(currentReq)) return false;
 
   const side = pair.flagSides?.blocked || pair.flagSides?.needs_input;
