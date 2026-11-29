@@ -1869,6 +1869,8 @@ type ComposerUploadItem = {
   autoRetryCount?: number;
   /** True when hydrated/queued while disconnected or suspended, waiting to start transport on reconnect/resume. */
   waitingForConnection?: boolean;
+  /** True when initiated from the dedicated R2 Relay Upload action and preserved across queues/retries. */
+  preferRelay?: boolean;
 };
 
 type ComposerUploadEntry = {
@@ -8691,6 +8693,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           lastSampleBytes: 0,
           speedBps: 0,
           updatedAt: now,
+          ...(entry.preferRelay ? { preferRelay: true } : {}),
           ...(entry.autoRetryEpoch ? { lastAutoRetryEpoch: entry.autoRetryEpoch } : {}),
           ...(entry.autoRetryCount ? { autoRetryCount: entry.autoRetryCount } : {}),
         },
@@ -8729,6 +8732,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             composerKey: uploadKey,
             file: initialFile,
             signal: persistAbortController.signal,
+            ...(preferRelay ? { preferRelay: true } : {}),
           }).catch((err) => {
             if (err instanceof Error && (err.name === 'AbortError' || err.name === 'NotReadableError')) {
               throw err;
@@ -8929,7 +8933,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     composerUploadClientIds.delete(item.id);
     removeComposerUploadItems(composerUploadKey, [item.id]);
     updateComposerUploadSnapshot(composerUploadKey, { error: null });
-    void startComposerUploads([{ file, clientUploadId, fromPersistedStore: true }]);
+    void startComposerUploads([{
+      file,
+      clientUploadId,
+      fromPersistedStore: true,
+      ...(item.preferRelay ? { preferRelay: true } : {}),
+    }]);
   }, [composerUploadKey, startComposerUploads]);
 
   const handleDismissFailedUpload = useCallback((item: ComposerUploadItem) => {
@@ -8963,6 +8972,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       fromPersistedStore?: boolean;
       autoRetryEpoch?: string;
       autoRetryCount?: number;
+      preferRelay?: boolean;
     }> = [];
     const removeIds: string[] = [];
     for (const item of candidates) {
@@ -8976,6 +8986,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         file,
         clientUploadId,
         fromPersistedStore: true,
+        ...(item.preferRelay ? { preferRelay: true } : {}),
         ...(item.status === 'error'
           ? { autoRetryEpoch: wakeEpoch, autoRetryCount: (item.autoRetryCount ?? 0) + 1 }
           : {}),
@@ -9050,6 +9061,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           file,
           clientUploadId: meta.clientUploadId,
           fromPersistedStore: true,
+          ...(meta.preferRelay ? { preferRelay: true } : {}),
         })),
       );
     });

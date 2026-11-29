@@ -2643,7 +2643,7 @@ export function FileBrowser({
             handle,
             sessionName,
             signal,
-            downloadOptions?.preferRelay ? { preferRelay: true } : undefined,
+            { skipR2Fallback: true },
           ),
           signal,
           onSaveReady: wiring.onSaveReady,

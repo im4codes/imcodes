@@ -3679,8 +3679,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         sessionName: fileScopeSessionName,
         destination,
         httpFallback: () => (sessionId
-          ? downloadAttachment(serverId, downloadId, sessionId, signal)
-          : downloadAttachment(serverId, downloadId, undefined, signal)),
+          ? downloadAttachment(serverId, downloadId, sessionId, signal, { skipR2Fallback: true })
+          : downloadAttachment(serverId, downloadId, undefined, signal, { skipR2Fallback: true })),
         signal,
         onSaveReady: wiring.onSaveReady,
         onProgress: wiring.onProgress,

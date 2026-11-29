@@ -3875,7 +3875,7 @@ export function RemoteDesktopPanel({
           previewHandle: attachment.id,
           suggestedName: path.split(/[/\\]/).pop() || undefined,
           destination,
-          httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal),
+          httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal, { skipR2Fallback: true }),
           signal: controller.signal,
           onMode: (transport) => {
             if (transport === FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER) handedOffToBrowser = true;

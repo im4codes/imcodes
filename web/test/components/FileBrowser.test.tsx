@@ -5594,7 +5594,11 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
   });
 
   it('renders independent Relay Download button iff isServerR2RelayEnabled() and passes preferRelay=true', async () => {
-    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    const { setServerR2RelayEnabled, saveFileRelayMode } = await import('../../src/r2-relay-preference.js');
+    const { FILE_RELAY_MODE } = await import('../../../shared/r2-relay.js');
+    api.configureExpectedUserId('fb-r2-user');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     try {
       setServerR2RelayEnabled(false);
       const { ws } = makeWsFactory();
@@ -5615,6 +5619,7 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       await act(async () => {
         setServerR2RelayEnabled(true);
       });
+      saveFileRelayMode('fb-r2-user', FILE_RELAY_MODE.R2);
 
       const r2Btn = view.getByTestId('fb-r2-download-btn');
       fireEvent.click(r2Btn);
@@ -5624,13 +5629,36 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         previewHandle: 'preview-handle',
         preferRelay: true,
       })));
+      const firstCallOpts = directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0] as {
+        httpFallback?: () => Promise<void>;
+      };
+      expect(typeof firstCallOpts.httpFallback).toBe('function');
+      fetchSpy.mockClear();
+      anchorClick.mockClear();
+      await firstCallOpts.httpFallback!();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(anchorClick).toHaveBeenCalledTimes(1);
+      expect(anchorClick.mock.instances[0]!.href).toContain('/api/server/srv-1/uploads/preview-handle/download');
 
       directFileTransferMocks.downloadPreviewWithDirectFallback.mockClear();
       fireEvent.click(view.getByRole('button', { name: 'upload.download_file' }));
       await waitFor(() => expect(directFileTransferMocks.downloadPreviewWithDirectFallback).toHaveBeenCalledTimes(1));
       expect(directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+      const secondCallOpts = directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0] as {
+        httpFallback?: () => Promise<void>;
+      };
+      fetchSpy.mockClear();
+      anchorClick.mockClear();
+      await secondCallOpts.httpFallback!();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(anchorClick).toHaveBeenCalledTimes(1);
+      expect(anchorClick.mock.instances[0]!.href).toContain('/api/server/srv-1/uploads/preview-handle/download');
     } finally {
+      anchorClick.mockRestore();
+      fetchSpy.mockRestore();
+      localStorage.clear();
       setServerR2RelayEnabled(false);
+      api.configureExpectedUserId(null);
     }
   });
 });

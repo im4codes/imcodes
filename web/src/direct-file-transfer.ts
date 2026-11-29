@@ -2763,7 +2763,9 @@ export async function uploadFileDirect(
 
 function isR2FallbackTerminalError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted || isFileUploadCanceled(error)) return true;
-  if (error instanceof ApiError && error.status === 403) return true;
+  if (isQuotaOrCapacityError(error)) return true;
+  if (error instanceof DirectFileTransferFailure && !error.retryable) return true;
+  if (error instanceof ApiError && (error.status === 403 || error.message.includes('sensitive_path_forbidden'))) return true;
   return error instanceof Error && error.message.includes('sensitive_path_forbidden');
 }
 
@@ -2781,6 +2783,7 @@ export function uploadFileWithDirectFallback(options: {
 }): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
     const { clientUploadId, storageKey } = resumableUploadIdentity(options);
+    const preferR2First = Boolean(options.preferRelay && isServerR2RelayEnabled() && !options.destinationDirectory);
     let r2Attempted = false;
     const tryR2Upload = async (): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> => {
       if (!isServerR2RelayEnabled() || options.destinationDirectory) return null;
@@ -2808,13 +2811,13 @@ export function uploadFileWithDirectFallback(options: {
       }
     };
 
-    if (options.preferRelay && isServerR2RelayEnabled() && !options.destinationDirectory) {
+    if (preferR2First) {
       const r2 = await tryR2Upload();
       if (r2) return r2;
     }
 
     let broker: ReturnType<typeof getBroker> | null = null;
-    if (!options.preferRelay && options.ws && supportsUpload(options.ws)
+    if (!preferR2First && options.ws && supportsUpload(options.ws)
       && (!options.destinationDirectory || supportsDirectoryUpload(options.ws))) {
       broker = getBroker(options.ws, options.serverId);
       options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.CONNECTING);
@@ -2890,7 +2893,7 @@ export function uploadFileWithDirectFallback(options: {
       if (broker.active.size === 0) closePeer(broker);
       setConnectionStatus(broker, DIRECT_FILE_CONNECTION_STATUS.RELAY);
     }
-    if (!options.preferRelay) {
+    if (!preferR2First && !r2Attempted) {
       const r2Fallback = await tryR2Upload();
       if (r2Fallback) return r2Fallback;
     }
@@ -2898,22 +2901,18 @@ export function uploadFileWithDirectFallback(options: {
       throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'relay_size_limit');
     }
     options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
-    const result = r2Attempted
-      ? uploadFile(
+    const result = options.destinationDirectory !== undefined
+      ? await uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory)
+      : uploadFile(
           options.serverId,
           options.file,
           options.onProgress,
           clientUploadId,
           options.signal,
           options.sessionName,
-          options.destinationDirectory,
+          undefined,
           { skipR2Fallback: true },
-        )
-      : options.destinationDirectory !== undefined
-        ? await uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory)
-        : options.sessionName
-          ? uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName)
-          : uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal);
+        );
     try {
       const settled = await result;
       clearResumableUploadIdentity(storageKey, clientUploadId);
@@ -3127,35 +3126,71 @@ export async function downloadPreviewWithDirectFallback(options: {
       await handoffR2Download(r2Url, options.signal);
       return true;
     }
+    class R2SinkError extends Error {
+      constructor(readonly sinkCause: unknown, readonly stage: 'open' | 'write' | 'close') {
+        super(sinkCause instanceof Error ? sinkCause.message : String(sinkCause ?? 'r2_sink_failed'));
+        this.name = 'R2SinkError';
+      }
+    }
     let writable: FileSystemWritableFileStreamLike | null = null;
-    let wroteAnyBytes = false;
     try {
-      writable = await targetDestination.handle.createWritable();
+      try {
+        writable = await targetDestination.handle.createWritable();
+      } catch (openErr) {
+        throw new R2SinkError(openErr, 'open');
+      }
       options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.HTTP);
       const response = await fetch(r2Url, { signal: options.signal, credentials: 'omit' });
-      if (!response.ok || !response.body) throw new Error(R2_RELAY_ERROR.FAILED);
+      if (!response.ok) {
+        const body = await response.text().catch(() => '');
+        throw new ApiError(response.status, body || R2_RELAY_ERROR.FAILED);
+      }
+      if (!response.body) throw new Error(R2_RELAY_ERROR.FAILED);
       const totalBytes = response.headers.has('content-length') ? Number(response.headers.get('content-length')) : null;
       let loadedBytes = 0;
       const reader = response.body.getReader();
       try {
         for (;;) {
           const { done, value } = await reader.read(); if (done) break;
-          await writable.write(value);
-          wroteAnyBytes = true;
+          try {
+            await writable.write(value);
+          } catch (writeErr) {
+            throw new R2SinkError(writeErr, 'write');
+          }
           loadedBytes += value.byteLength;
           options.onProgress?.({ loadedBytes, totalBytes });
         }
       } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
-      if (totalBytes !== null && loadedBytes !== totalBytes) throw new Error(R2_RELAY_ERROR.FAILED);
-      await writable.close();
-    } catch (error) {
-      await writable?.abort(error).catch(() => undefined);
-      if (!options.signal?.aborted && !isPcAppDownloadDestination(targetDestination) && isFileSystemAccessRefusalError(error)) {
-        options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
-        await handoffR2Download(r2Url, options.signal);
-        return true;
+      if (totalBytes !== null && loadedBytes !== totalBytes) {
+        throw directError(DIRECT_FILE_TRANSFER_ERROR.CHECKSUM_MISMATCH, false, R2_RELAY_ERROR.FAILED);
       }
-      if (!wroteAnyBytes && !isR2FallbackTerminalError(error, options.signal) && !isFileSystemAccessRefusalError(error)) {
+      try {
+        await writable.close();
+        writable = null;
+      } catch (closeErr) {
+        throw new R2SinkError(closeErr, 'close');
+      }
+    } catch (error) {
+      let writerAborted = writable === null;
+      if (writable) {
+        try {
+          await writable.abort(error);
+          writerAborted = true;
+        } catch {
+          writerAborted = false;
+        }
+        writable = null;
+      }
+      if (error instanceof R2SinkError) {
+        const sinkFailure = wrapFileSystemWriteError(error.sinkCause, error.stage, 0);
+        if (isBrowserDownloadFallbackEligible(sinkFailure, nativeSink, options.signal, targetDestination)) {
+          options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
+          await handoffR2Download(r2Url, options.signal);
+          return true;
+        }
+        throw sinkFailure;
+      }
+      if (writerAborted && !isR2FallbackTerminalError(error, options.signal)) {
         return false;
       }
       throw error;
@@ -3172,10 +3207,21 @@ export async function downloadPreviewWithDirectFallback(options: {
 
   let r2FallbackAttempted = false;
   const preferR2First = Boolean(options.preferRelay || isFileRelaySelected());
+  // Mobile WebViews have no File System Access picker. Give the existing P2P
+  // protocol an in-memory writable target, then pass the completed bytes to the
+  // embedded Capacitor Filesystem/Share bridge (or a fresh Web Share tap). The
+  // same sink is recreated for the one HTTP fallback, so partial P2P bytes are
+  // never mixed with fallback bytes.
+  const nativeBlobSink = isNative() && options.destination == null && canUseNativeFileShare()
+    ? createNativeBlobDownloadSink()
+    : null;
+  const destination = nativeBlobSink?.destination ?? (options.destination === undefined
+    ? await selectPreviewDownloadDestination(options.suggestedName)
+    : options.destination);
   if (preferR2First) {
     r2FallbackAttempted = isServerR2RelayEnabled();
     const r2Url = await tryPrepareR2();
-    if (r2Url && await runR2Download(r2Url, options.destination, null)) {
+    if (r2Url && await runR2Download(r2Url, destination, nativeBlobSink)) {
       return;
     }
   }
@@ -3195,19 +3241,9 @@ export async function downloadPreviewWithDirectFallback(options: {
       options.previewHandle,
       options.sessionName,
       options.signal,
+      { skipR2Fallback: true },
     )))();
   };
-  // Mobile WebViews have no File System Access picker. Give the existing P2P
-  // protocol an in-memory writable target, then pass the completed bytes to the
-  // embedded Capacitor Filesystem/Share bridge (or a fresh Web Share tap). The
-  // same sink is recreated for the one HTTP fallback, so partial P2P bytes are
-  // never mixed with fallback bytes.
-  const nativeBlobSink = isNative() && options.destination == null && canUseNativeFileShare()
-    ? createNativeBlobDownloadSink()
-    : null;
-  const destination = nativeBlobSink?.destination ?? (options.destination === undefined
-    ? await selectPreviewDownloadDestination(options.suggestedName)
-    : options.destination);
   if (!destination) {
     // No File System Access API means no safe streaming sink.  Keep the
     // established HTTP browser download as the only fallback and do not start
@@ -3284,7 +3320,7 @@ export async function downloadPreviewWithDirectFallback(options: {
       });
     }
   };
-  if (!options.preferRelay && supportsPreviewDownload(options.ws)) {
+  if (!preferR2First && supportsPreviewDownload(options.ws)) {
     options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.CONNECTING);
     const { lease, release } = acquireLease(options.ws, options.serverId);
     try {

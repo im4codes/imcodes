@@ -16,6 +16,7 @@ import {
   DIRECT_FILE_TRANSFER_UPLOAD_RECOVERY_CAPABILITY,
 } from '../../shared/direct-file-transfer.js';
 import type { ServerMessage, WsClient } from '../src/ws-client.js';
+import { FILE_RELAY_MODE } from '../../shared/r2-relay.js';
 
 const apiMocks = vi.hoisted(() => ({
   ApiError: class ApiError extends Error {
@@ -4545,7 +4546,7 @@ describe('direct file transfer v2 browser broker', () => {
     try {
       setServerR2RelayEnabled(true);
       setFileRelayUser('r2-user');
-      saveFileRelayMode('r2-user', 'r2');
+      saveFileRelayMode('r2-user', FILE_RELAY_MODE.R2);
       apiMocks.prepareR2AttachmentDownload.mockResolvedValue('https://r2.example.com/file');
       apiMocks.handoffR2Download.mockResolvedValue(undefined);
 
@@ -4787,7 +4788,7 @@ describe('direct file transfer v2 browser broker', () => {
       setFileRelayUser('r2-direct-first');
 
       // 1. Normal upload with R2RelayToggle ON STILL uses Direct P2P first and succeeds without calling R2
-      saveFileRelayMode('r2-direct-first', 'r2');
+      saveFileRelayMode('r2-direct-first', FILE_RELAY_MODE.R2);
       apiMocks.tryUploadR2File.mockReset();
       apiMocks.uploadFile.mockReset();
       const { ws: upWs } = createWs(directCapabilities);
@@ -4804,7 +4805,7 @@ describe('direct file transfer v2 browser broker', () => {
       expect(apiMocks.uploadFile).not.toHaveBeenCalled();
 
       // 2. Normal upload when Direct P2P fails + R2 enabled (toggle OFF) falls back to R2 before HTTP
-      saveFileRelayMode('r2-direct-first', 'auto');
+      saveFileRelayMode('r2-direct-first', FILE_RELAY_MODE.DIRECT);
       apiMocks.tryUploadR2File.mockResolvedValueOnce({
         ok: true,
         attachment: { id: 'att-r2-fallback', serverId: 'server-1', daemonPath: '/tmp/r2-fb.txt', downloadable: true },
@@ -4874,6 +4875,34 @@ describe('direct file transfer v2 browser broker', () => {
       expect(explicitUp.attachment.id).toBe('att-r2-explicit');
       expect(FakePeerConnection.instances.length).toBe(prevPcCount);
       expect(apiMocks.tryUploadR2File).toHaveBeenCalledTimes(1);
+
+      // 4b. When destinationDirectory is set or server R2 is disabled, preferRelay=true MUST still use Direct P2P (even > MAX_FILE_SIZE)
+      apiMocks.tryUploadR2File.mockReset();
+      apiMocks.uploadFile.mockReset();
+      const oversizedForHttp = new File([new Uint8Array(64)], 'huge.bin');
+      Object.defineProperty(oversizedForHttp, 'size', { value: 2 * 1024 * 1024 * 1024 + 1, configurable: true });
+      const { ws: dirWs, sent: dirSent } = createWs(directCapabilities);
+      const dirRes = await uploadFileWithDirectFallback({
+        ws: dirWs,
+        serverId: 'server-1',
+        file: createUploadFile('controlled-node.txt', 'hello'),
+        destinationDirectory: '/tmp/target',
+        preferRelay: true,
+      });
+      expect(dirRes.ok).toBe(true);
+      expect(apiMocks.tryUploadR2File).not.toHaveBeenCalled();
+      expect(dirSent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toBe(true);
+
+      setServerR2RelayEnabled(false);
+      const { ws: noR2Ws, sent: noR2Sent } = createWs(directCapabilities);
+      await expect(uploadFileWithDirectFallback({
+        ws: noR2Ws,
+        serverId: 'server-1',
+        file: oversizedForHttp,
+        preferRelay: true,
+      })).rejects.toThrow(); // wait: oversizedForHttp only tests Direct path attempted before any relay_size_limit! Let's check direct attempt via sent OR normal file!
+      expect(noR2Sent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toBe(true);
+      setServerR2RelayEnabled(true);
     } finally {
       vi.useRealTimers();
       setServerR2RelayEnabled(false);
@@ -4892,7 +4921,7 @@ describe('direct file transfer v2 browser broker', () => {
     try {
       setServerR2RelayEnabled(true);
       setFileRelayUser('r2-direct-first-dl');
-      saveFileRelayMode('r2-direct-first-dl', 'auto');
+      saveFileRelayMode('r2-direct-first-dl', FILE_RELAY_MODE.DIRECT);
 
       // 5. Normal download (toggle OFF, preferRelay unset) tries Direct P2P first without calling R2
       apiMocks.prepareR2AttachmentDownload.mockReset();

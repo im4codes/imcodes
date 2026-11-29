@@ -164,6 +164,7 @@ describe('R2 user routing and progress', () => {
   });
 
   it('aborts direct upload XHR synchronously when R2 is disabled by default', async () => {
+    setServerR2RelayEnabled(false);
     expect(isR2RelaySelected()).toBe(false);
     const instances: Xhr[] = [];
     class Xhr {
@@ -357,5 +358,279 @@ describe('R2 user routing and progress', () => {
     } finally {
       click.mockRestore();
     }
+  });
+});
+
+describe('auditor R2 boundary counterexamples', () => {
+  it('never double-POSTs R2 on download fallback and degrades to HTTP on 204/404/503 for both toggle ON and preferRelay=true', async () => {
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const { downloadPreviewWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const { downloadAttachmentToCenter } = await import('../src/api.js');
+
+    try {
+      for (const status of [204, 404, 503]) {
+        // A. Toggle ON, no destination -> single R2 POST then HTTP browser anchor
+        saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+        fetchMock.mockReset().mockResolvedValueOnce(new Response(null, { status }));
+        click.mockClear();
+        await downloadPreviewWithDirectFallback({
+          ws: {} as never,
+          serverId: 'srv',
+          previewHandle: `h-toggle-${status}`,
+          destination: null,
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls[0]![0]).toContain(`/r2-relay/downloads/h-toggle-${status}`);
+        expect(click).toHaveBeenCalledTimes(1);
+        expect(click.mock.instances[0]!.href).toContain(`/api/server/srv/uploads/h-toggle-${status}/download`);
+
+        // B. Explicit preferRelay=true (toggle OFF) with custom FileBrowser-style httpFallback -> single R2 POST then HTTP
+        saveFileRelayMode('user-a', FILE_RELAY_MODE.DIRECT);
+        fetchMock.mockReset().mockResolvedValueOnce(new Response(null, { status }));
+        click.mockClear();
+        await downloadPreviewWithDirectFallback({
+          ws: {} as never,
+          serverId: 'srv',
+          previewHandle: `h-btn-${status}`,
+          destination: null,
+          preferRelay: true,
+          httpFallback: () => downloadAttachment('srv', `h-btn-${status}`, undefined, undefined, { skipR2Fallback: true }),
+        });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(click).toHaveBeenCalledTimes(1);
+        expect(click.mock.instances[0]!.href).toContain(`/api/server/srv/uploads/h-btn-${status}/download`);
+
+        // C. Standalone downloadAttachment & downloadAttachmentToCenter (toggle ON and preferRelay=true)
+        saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+        fetchMock.mockReset().mockResolvedValueOnce(new Response(null, { status }));
+        click.mockClear();
+        await downloadAttachment('srv', `h-att-${status}`);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(click).toHaveBeenCalledTimes(1);
+
+        fetchMock.mockReset().mockResolvedValueOnce(new Response(null, { status }));
+        click.mockClear();
+        await downloadAttachmentToCenter('srv', `h-ctr-${status}`, 'ctr.bin', undefined, null);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(click).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it('keeps QuotaExceededError, R2 GET 403, and truncated content-length terminal while allowing HTTP resume after uncommitted chunk read interruption', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+    const { downloadPreviewWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const r2Ready = () => JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: 'https://r2.example/get-item' }) + '\n';
+
+    // 1. First writer.write QuotaExceededError must NOT open a second HTTP writer
+    fetchMock.mockReset()
+      .mockResolvedValueOnce(new Response(r2Ready(), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-length': '3' } }));
+    const quotaAbort = vi.fn(async () => undefined);
+    const quotaCreateWritable = vi.fn(async () => ({
+      write: vi.fn(async () => { throw new DOMException('disk full', 'QuotaExceededError'); }),
+      close: vi.fn(async () => undefined),
+      abort: quotaAbort,
+    }));
+    await expect(downloadPreviewWithDirectFallback({
+      ws: {} as never,
+      serverId: 'srv',
+      previewHandle: 'h-quota',
+      destination: { handle: { createWritable: quotaCreateWritable } },
+    })).rejects.toMatchObject({ code: 'insufficient_capacity', retryable: false });
+    expect(quotaCreateWritable).toHaveBeenCalledTimes(1);
+    expect(quotaAbort).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 2. R2 GET 403 preserves ApiError(403) and does NOT fall back to HTTP
+    fetchMock.mockReset()
+      .mockResolvedValueOnce(new Response(r2Ready(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('denied', { status: 403 }));
+    const abort403 = vi.fn(async () => undefined);
+    const createWritable403 = vi.fn(async () => ({
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: abort403,
+    }));
+    await expect(downloadPreviewWithDirectFallback({
+      ws: {} as never,
+      serverId: 'srv',
+      previewHandle: 'h-get-403',
+      destination: { handle: { createWritable: createWritable403 } },
+    })).rejects.toMatchObject({ status: 403 });
+    expect(createWritable403).toHaveBeenCalledTimes(1);
+    expect(abort403).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 3. R2 GET truncated before content-length remains a terminal integrity error
+    fetchMock.mockReset()
+      .mockResolvedValueOnce(new Response(r2Ready(), { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2]), { status: 200, headers: { 'content-length': '8' } }));
+    const abortTrunc = vi.fn(async () => undefined);
+    await expect(downloadPreviewWithDirectFallback({
+      ws: {} as never,
+      serverId: 'srv',
+      previewHandle: 'h-trunc',
+      destination: { handle: { createWritable: vi.fn(async () => ({ write: vi.fn(), close: vi.fn(), abort: abortTrunc })) } },
+    })).rejects.toMatchObject({ code: 'checksum_mismatch', retryable: false });
+    expect(abortTrunc).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 4. R2 GET network failure AFTER writing 1 uncommitted chunk aborts staging writer cleanly and resumes HTTP from real committed prefix only
+    let committedBytes = new Uint8Array(0);
+    const firstPrefixChunks: number[] = [];
+    const prefixWriter = {
+      write: vi.fn(async (data: BufferSource) => {
+        const view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        firstPrefixChunks.push(...Array.from(view));
+      }),
+      close: vi.fn(async () => { committedBytes = new Uint8Array(firstPrefixChunks); }),
+      abort: vi.fn(async () => undefined),
+    };
+    const r2Writer = { write: vi.fn(async () => undefined), close: vi.fn(async () => undefined), abort: vi.fn(async () => undefined) };
+    const httpChunks: number[] = [];
+    const httpWriter = {
+      write: vi.fn(async (data: BufferSource) => {
+        const view = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        httpChunks.push(...Array.from(view));
+      }),
+      seek: vi.fn(async () => undefined),
+      close: vi.fn(async () => { committedBytes = new Uint8Array([...committedBytes, ...httpChunks]); }),
+      abort: vi.fn(async () => undefined),
+    };
+    const createWritableMid = vi.fn()
+      .mockResolvedValueOnce(prefixWriter)
+      .mockResolvedValueOnce(r2Writer)
+      .mockResolvedValueOnce(httpWriter);
+    const sharedMidDestination = {
+      handle: {
+        createWritable: createWritableMid,
+        getFile: vi.fn(async () => new File([committedBytes], 'item.bin')),
+      },
+    };
+
+    let attemptStage: 'prefix' | 'resume' = 'prefix';
+    fetchMock.mockReset().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes('/r2-relay/downloads/')) {
+        return new Response(r2Ready(), { status: 200 });
+      }
+      if (url === 'https://r2.example/get-item') {
+        let pulled = 0;
+        return new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulled += 1;
+            if (pulled === 1) {
+              controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+            } else {
+              controller.error(new TypeError('stream dropped'));
+            }
+          },
+        }), { status: 200, headers: { 'content-length': '6' } });
+      }
+      const reqHeaders = new Headers(init?.headers);
+      const rangeHeader = reqHeaders.get('Range');
+      if (attemptStage === 'prefix') {
+        if (rangeHeader) {
+          throw new TypeError('prefix dropped');
+        }
+        let prefixPull = 0;
+        return new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            prefixPull += 1;
+            if (prefixPull === 1) controller.enqueue(new Uint8Array([9, 8]));
+            else controller.error(new TypeError('prefix dropped'));
+          },
+        }), { status: 200, headers: { 'content-length': '6' } });
+      }
+      return new Response(new Uint8Array([7, 6, 5, 4]), {
+        status: 206,
+        headers: { 'content-range': 'bytes 2-5/6', 'content-length': '4' },
+      });
+    });
+
+    // First attempt (server R2 disabled): HTTP commits 2 of 6 bytes before stream error, saving real committed prefix = 2
+    setServerR2RelayEnabled(false);
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.DIRECT);
+    vi.useFakeTimers();
+    try {
+      const prefixPromise = downloadPreviewWithDirectFallback({
+        ws: {} as never,
+        serverId: 'srv',
+        previewHandle: 'h-mid-drop',
+        destination: sharedMidDestination,
+      });
+      const prefixAssert = expect(prefixPromise).rejects.toThrow('prefix dropped');
+      await vi.runAllTimersAsync();
+      await prefixAssert;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(Array.from(committedBytes)).toEqual([9, 8]);
+
+    // Second attempt (R2 enabled + R2 mode): writes 1 uncommitted 4-byte chunk to R2 staging writer then drops -> aborts staging writer and resumes HTTP from 2
+    attemptStage = 'resume';
+    setServerR2RelayEnabled(true);
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+
+    await downloadPreviewWithDirectFallback({
+      ws: {} as never,
+      serverId: 'srv',
+      previewHandle: 'h-mid-drop',
+      destination: sharedMidDestination,
+    });
+    expect(r2Writer.write).toHaveBeenCalledTimes(1);
+    expect(r2Writer.abort).toHaveBeenCalledTimes(1);
+    expect(r2Writer.close).not.toHaveBeenCalled();
+    expect(httpWriter.close).toHaveBeenCalledTimes(1);
+    expect(httpWriter.seek).toHaveBeenCalledWith(2);
+    expect(Array.from(committedBytes)).toEqual([9, 8, 7, 6, 5, 4]);
+  });
+
+  it('routes standalone uploadFile via R2 when server capability is enabled (falling back to HTTP on 503 while preserving 403/abort) and skips R2 with destinationDirectory', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.DIRECT);
+    expect(isR2RelaySelected()).toBe(false);
+
+    const open = vi.fn();
+    class HttpAttachmentXhr {
+      upload = {}; status = 200; responseText = JSON.stringify({ ok: true, attachment: { id: 'att-http-fallback' } });
+      onload?: () => void; onerror?: () => void; onabort?: () => void;
+      open = open; setRequestHeader = vi.fn(); abort = vi.fn();
+      send() { this.onload?.(); }
+    }
+    vi.stubGlobal('XMLHttpRequest', HttpAttachmentXhr);
+
+    // 1. 503 on R2 upload ticket falls back to app-server HTTP XHR even when download toggle is DIRECT
+    fetchMock.mockReset().mockResolvedValueOnce(new Response('r2 down', { status: 503 }));
+    const httpResult = await uploadFile('srv', new File(['hello'], 'fallback.txt'), undefined, undefined);
+    expect(httpResult.attachment.id).toBe('att-http-fallback');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]![0]).toContain('/r2-relay/uploads');
+    expect(open).toHaveBeenCalledWith('POST', expect.stringContaining('/api/server/srv/upload'));
+
+    // 2. 403 on R2 upload ticket remains terminal (no HTTP fallback)
+    open.mockClear();
+    fetchMock.mockReset().mockResolvedValueOnce(new Response('sensitive_path_forbidden', { status: 403 }));
+    await expect(uploadFile('srv', new File(['hello'], 'denied.txt'))).rejects.toMatchObject({ status: 403 });
+    expect(open).not.toHaveBeenCalled();
+
+    // 3. Abort during R2 ticket stays terminal (no HTTP fallback)
+    const ac = new AbortController();
+    fetchMock.mockReset().mockImplementationOnce(async () => {
+      ac.abort();
+      throw new DOMException('upload_canceled', 'AbortError');
+    });
+    await expect(uploadFile('srv', new File(['hello'], 'aborted.txt'), undefined, undefined, ac.signal))
+      .rejects.toMatchObject({ name: 'AbortError' });
+    expect(open).not.toHaveBeenCalled();
+
+    // 4. destinationDirectory skips R2 straight to HTTP XHR
+    fetchMock.mockReset();
+    const dirResult = await uploadFile('srv', new File(['hello'], 'dir.txt'), undefined, undefined, undefined, undefined, '/tmp/target');
+    expect(dirResult.attachment.id).toBe('att-http-fallback');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledTimes(1);
   });
 });

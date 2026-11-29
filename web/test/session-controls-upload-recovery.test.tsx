@@ -741,4 +741,128 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       unsub();
     }
   });
+
+  it('preserves preferRelay=true from dedicated R2 Relay Upload button across offline queueing, manual retry, and reload IDB recovery', async () => {
+    const { setServerR2RelayEnabled } = await import('../src/r2-relay-preference.js');
+    try {
+      setServerR2RelayEnabled(true);
+      const ws = makeWs();
+      const file = new File(['offline-r2'], 'offline-r2.bin', { type: 'application/octet-stream' });
+
+      // 1) Offline queue via composer-r2-upload-btn -> reconnects -> first call receives preferRelay: true
+      directMocks.uploadFileWithDirectFallback
+        .mockRejectedValueOnce(new Error('transient relay error'))
+        .mockResolvedValueOnce({
+          ok: true,
+          attachment: {
+            id: 'att-r2-retry-ok',
+            source: 'upload',
+            serverId: 'srv-1',
+            daemonPath: '/tmp/offline-r2.bin',
+            originalName: 'offline-r2.bin',
+            size: file.size,
+            createdAt: '2026-11-16T00:00:00.000Z',
+            downloadable: true,
+          },
+        });
+
+      const { rerender, unmount } = render(
+        <SessionControls
+          ws={{ ...ws, connected: false } as never}
+          connected={false}
+          activeSession={makeSession('r2-offline')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+
+      await waitFor(() => expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1));
+      await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(1));
+      expect((await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1'))[0]?.meta.preferRelay).toBe(true);
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+      // Reconnect -> waiting item starts with preferRelay: true
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('r2-offline')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).toMatchObject({
+        serverId: 'srv-1',
+        preferRelay: true,
+      });
+
+      // Manual retry of the failed item also preserves preferRelay: true
+      const retryBtn = await screen.findByRole('button', { name: 'Retry: offline-r2.bin' });
+      fireEvent.click(retryBtn);
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).toMatchObject({
+        serverId: 'srv-1',
+        preferRelay: true,
+      });
+      await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(0));
+      unmount();
+
+      // 2) Cold reload recovery restores meta.preferRelay: true, while legacy record without preferRelay stays direct-first
+      directMocks.uploadFileWithDirectFallback.mockReset();
+      directMocks.uploadFileWithDirectFallback.mockResolvedValue({
+        ok: true,
+        attachment: {
+          id: 'att-r2-cold',
+          source: 'upload',
+          serverId: 'srv-1',
+          daemonPath: '/tmp/recovered.bin',
+          originalName: 'recovered.bin',
+          size: 4,
+          createdAt: '2026-11-16T00:00:00.000Z',
+          downloadable: true,
+        },
+      });
+      await persistPendingUploadFile({
+        clientUploadId: 'cid-cold-r2-true',
+        serverId: 'srv-1',
+        sessionName: '',
+        composerKey: 'composer:session:r2-cold',
+        file: new File(['r2'], 'cold-r2.bin'),
+        preferRelay: true,
+      });
+      await persistPendingUploadFile({
+        clientUploadId: 'cid-cold-legacy',
+        serverId: 'srv-1',
+        sessionName: '',
+        composerKey: 'composer:session:r2-cold',
+        file: new File(['dr'], 'cold-legacy.bin'),
+      });
+
+      render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('r2-cold')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      const callsById = new Map(
+        directMocks.uploadFileWithDirectFallback.mock.calls.map((c) => [c[0]?.clientUploadId, c[0]]),
+      );
+      expect(callsById.get('cid-cold-r2-true')?.preferRelay).toBe(true);
+      expect(callsById.get('cid-cold-legacy')?.preferRelay).toBeUndefined();
+    } finally {
+      setServerR2RelayEnabled(false);
+    }
+  });
 });

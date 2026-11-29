@@ -361,4 +361,30 @@ describe('pending-upload-store', () => {
     const finalList = await listPendingUploadsForKey('composer:main', 'srv-1');
     expect(finalList.map((e) => e.meta.clientUploadId).sort()).toEqual(['upl-shared-abort', 'upl-shared-id']);
   });
+
+  it('persists preferRelay metadata when set and omits it for legacy/default direct-first records', async () => {
+    const relayFile = new File(['relay-bytes'], 'relay.bin', { type: 'application/octet-stream' });
+    const directFile = new File(['direct-bytes'], 'direct.bin', { type: 'application/octet-stream' });
+
+    await persistPendingUploadFile({
+      clientUploadId: 'upl-prefer-relay',
+      serverId: 'srv-1',
+      sessionName: '',
+      composerKey: 'composer:main',
+      file: relayFile,
+      preferRelay: true,
+    });
+    await persistPendingUploadFile({
+      clientUploadId: 'upl-direct-default',
+      serverId: 'srv-1',
+      sessionName: '',
+      composerKey: 'composer:main',
+      file: directFile,
+    });
+
+    const entries = await listPendingUploadsForKey('composer:main', 'srv-1');
+    const byId = new Map(entries.map((entry) => [entry.meta.clientUploadId, entry.meta]));
+    expect(byId.get('upl-prefer-relay')?.preferRelay).toBe(true);
+    expect(byId.get('upl-direct-default')?.preferRelay).toBeUndefined();
+  });
 });

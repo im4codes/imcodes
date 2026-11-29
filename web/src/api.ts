@@ -15,6 +15,7 @@ import {
   failDownloadTransfer,
 } from './download-transfer-store.js';
 import {
+  DirectFileTransferFailure,
   selectPreviewDownloadDestination,
   isFileUploadCanceled,
   isFileSystemAbortError,
@@ -24,6 +25,7 @@ import {
   type DirectPreviewDownloadDestination,
   type FileSystemWritableFileStreamLike,
 } from './download-destination.js';
+import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
 import { savedDownloadFileHandle } from './download-file-actions.js';
 import { writeDownloadDestinationWithFallback } from './download-destination-write.js';
 // background-transfer-keepalive.ts has zero top-level @capacitor/core imports (preserve globalThis.Capacitor)
@@ -2570,19 +2572,23 @@ export async function uploadFile(
   return withBackgroundTransferKeepAlive(async () => {
     const useR2 = !options?.skipR2Fallback
       && !destinationDirectory
-      && (options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+      && isServerR2RelayEnabled();
     if (useR2) {
-      const relayResult = await tryUploadR2File(
-        serverId,
-        file,
-        onProgress,
-        clientUploadId,
-        signal,
-        sessionName,
-        destinationDirectory,
-        { allowServerR2: Boolean(options?.preferRelay) },
-      );
-      if (relayResult) return relayResult;
+      try {
+        const relayResult = await tryUploadR2File(
+          serverId,
+          file,
+          onProgress,
+          clientUploadId,
+          signal,
+          sessionName,
+          destinationDirectory,
+          { allowServerR2: true },
+        );
+        if (relayResult) return relayResult;
+      } catch (error) {
+        if (isR2TerminalError(error, signal)) throw error;
+      }
     }
     let highestProgress = -1;
     const emitProgress = (pct: number) => {
@@ -3087,14 +3093,15 @@ async function triggerAttachmentBrowserAnchor(
 }
 
 function isR2TerminalError(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  if (error instanceof Error && error.name === 'AbortError') return true;
+  if (signal?.aborted || isFileSystemAbortError(error) || isFileUploadCanceled(error)) return true;
+  if (isQuotaOrCapacityError(error)) return true;
+  if (error instanceof DirectFileTransferFailure && !error.retryable) return true;
   if (error instanceof ApiError && (
     error.status === 403 || error.message.includes(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN)
   )) {
     return true;
   }
-  return false;
+  return error instanceof Error && error.message.includes(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
 }
 
 export async function downloadAttachment(
@@ -3102,10 +3109,11 @@ export async function downloadAttachment(
   attachmentId: string,
   sessionName?: string,
   signal?: AbortSignal,
-  options?: { preferRelay?: boolean },
+  options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  const useR2 = Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+  const useR2 = !options?.skipR2Fallback
+    && Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
   if (useR2) {
     let relayTransfer: string | undefined;
     let transferSignal: AbortSignal | undefined;
@@ -3130,10 +3138,10 @@ export async function downloadAttachment(
       }
     } catch (error) {
       if (relayTransfer) failDownloadTransfer(relayTransfer, relaySignal.aborted);
-      if (isR2TerminalError(error, relaySignal) || !options?.preferRelay) {
+      if (isR2TerminalError(error, relaySignal)) {
         throw error;
       }
-      // Explicit relay download falls through to HTTP attachment download when R2 prep fails non-terminally.
+      // Explicit relay or R2 toggle falls through to HTTP attachment download when R2 prep fails non-terminally.
     } finally {
       transferSignal?.removeEventListener('abort', abortRelay);
       signal?.removeEventListener('abort', abortRelay);
@@ -3159,7 +3167,7 @@ export async function downloadAttachmentToCenter(
   suggestedName?: string,
   sessionName?: string,
   preselectedDestination?: DirectPreviewDownloadDestination | null,
-  options?: { preferRelay?: boolean },
+  options?: { preferRelay?: boolean; skipR2Fallback?: boolean },
 ): Promise<void> {
   const displayName = suggestedName?.trim() || attachmentId;
   let destination = preselectedDestination;
@@ -3185,10 +3193,18 @@ export async function downloadAttachmentToCenter(
       return;
     }
     try {
-      if (options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected()) {
-        const r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, signal, (progress) => {
-          reportR2Preparation(transfer.id, progress, signal);
-        }, { allowServerR2: Boolean(options?.preferRelay) });
+      const useR2 = !options?.skipR2Fallback
+        && Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+      if (useR2) {
+        let r2Url: string | null = null;
+        try {
+          r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, signal, (progress) => {
+            reportR2Preparation(transfer.id, progress, signal);
+          }, { allowServerR2: Boolean(options?.preferRelay) });
+        } catch (prepErr) {
+          if (isR2TerminalError(prepErr, signal) || isDownloadTransferPaused(transfer.id)) throw prepErr;
+          r2Url = null;
+        }
         if (r2Url) {
           if (!destination) {
             updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
@@ -3199,24 +3215,50 @@ export async function downloadAttachmentToCenter(
           // Switch from daemon->R2 preparation (R2 route) to browser R2 GET -> disk (HTTP route)
           // so the store resets preparation byte counters cleanly before actual disk progress begins.
           updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.HTTP, DOWNLOAD_TRANSFER_STATUS.TRANSFERRING, Date.now(), signal);
-          await writeDownloadDestinationWithFallback({
-            transferId: transfer.id,
-            destination,
-            signal,
-            writeTo: async (writer) => {
-              const r2Res = await fetch(r2Url, { signal, credentials: 'omit' });
-              if (!r2Res.ok) {
-                const body = await r2Res.text().catch(() => '');
-                throw new ApiError(r2Res.status, body);
-              }
-              const contentLength = r2Res.headers.get('content-length');
-              const parsedLength = contentLength === null ? Number.NaN : Number(contentLength);
-              const totalBytes = Number.isSafeInteger(parsedLength) && parsedLength >= 0 ? parsedLength : null;
-              return await streamCloudDocResponse(r2Res, signal, transfer.id, totalBytes, (chunk) => writer.write(chunk));
-            },
-            fallbackToBrowser: () => handoffR2Download(r2Url, signal),
-          });
-          return;
+          let r2SourceError: unknown = null;
+          try {
+            const outcome = await writeDownloadDestinationWithFallback({
+              transferId: transfer.id,
+              destination,
+              signal,
+              writeTo: async (writer) => {
+                try {
+                  const r2Res = await fetch(r2Url, { signal, credentials: 'omit' });
+                  if (!r2Res.ok) {
+                    const body = await r2Res.text().catch(() => '');
+                    throw new ApiError(r2Res.status, body);
+                  }
+                  const contentLength = r2Res.headers.get('content-length');
+                  const parsedLength = contentLength === null ? Number.NaN : Number(contentLength);
+                  const totalBytes = Number.isSafeInteger(parsedLength) && parsedLength >= 0 ? parsedLength : null;
+                  let writtenBytes = 0;
+                  const completed = await streamCloudDocResponse(r2Res, signal, transfer.id, totalBytes, async (chunk) => {
+                    writtenBytes += chunk.byteLength;
+                    await writer.write(chunk);
+                  });
+                  if (completed && totalBytes !== null && writtenBytes !== totalBytes) {
+                    throw new DirectFileTransferFailure(DIRECT_FILE_TRANSFER_ERROR.CHECKSUM_MISMATCH, false, R2_RELAY_ERROR.FAILED);
+                  }
+                  return completed;
+                } catch (err) {
+                  if (!(err instanceof Error && err.name === 'DestinationSinkError')) {
+                    r2SourceError = err;
+                  }
+                  throw err;
+                }
+              },
+              fallbackToBrowser: () => handoffR2Download(r2Url, signal),
+            });
+            if (outcome === 'completed' || outcome === 'canceled' || outcome === 'fallback') return;
+          } catch (r2Err) {
+            if (
+              r2Err !== r2SourceError
+              || isR2TerminalError(r2Err, signal)
+              || isDownloadTransferPaused(transfer.id)
+            ) {
+              throw r2Err;
+            }
+          }
         }
       }
 

@@ -21,6 +21,7 @@ export interface PendingUploadMeta {
   chunkSize: number;
   complete: boolean;
   createdAt: number;
+  preferRelay?: boolean;
 }
 
 interface PendingUploadChunkRecord {
@@ -190,6 +191,7 @@ export async function persistPendingUploadFile(options: {
   composerKey: string;
   file: File;
   signal?: AbortSignal;
+  preferRelay?: boolean;
 }): Promise<{ persisted: boolean; snapshotFile: File | null }> {
   const { clientUploadId, signal } = options;
   if (signal?.aborted) throw createAbortError();
@@ -230,8 +232,9 @@ async function persistPendingUploadFileSerial(options: {
   composerKey: string;
   file: File;
   signal?: AbortSignal;
+  preferRelay?: boolean;
 }): Promise<{ persisted: boolean; snapshotFile: File | null }> {
-  const { clientUploadId, serverId, sessionName, composerKey, file, signal } = options;
+  const { clientUploadId, serverId, sessionName, composerKey, file, signal, preferRelay } = options;
   let db: IDBDatabase;
   try {
     db = await openPendingDb();
@@ -255,6 +258,7 @@ async function persistPendingUploadFileSerial(options: {
     chunkSize: PENDING_UPLOAD_CHUNK_BYTES,
     complete: false,
     createdAt,
+    ...(preferRelay ? { preferRelay: true } : {}),
   };
 
   try {
