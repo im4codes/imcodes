@@ -206,6 +206,7 @@ describe('hook-server shared participant isolation', () => {
   });
 
   afterEach(async () => {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
@@ -765,10 +766,15 @@ describe('hook-server shared participant isolation', () => {
       hookCredential: 'cred-toctou',
     } as never);
 
-    let resolveRefresh!: (v: boolean) => void;
-    vi.mocked(refreshSessionWatcher).mockImplementationOnce(() => new Promise<boolean>((resolve) => {
-      resolveRefresh = resolve;
-    }));
+    let resolveRefresh: ((v: boolean) => void) | undefined;
+    let refreshEnteredDeferred: (() => void) | undefined;
+    const refreshEntered = new Promise<void>((r) => { refreshEnteredDeferred = r; });
+    vi.mocked(refreshSessionWatcher).mockImplementationOnce(() => {
+      refreshEnteredDeferred?.();
+      return new Promise<boolean>((resolve) => {
+        resolveRefresh = resolve;
+      });
+    });
 
     const postIdle = () =>
       new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -789,49 +795,60 @@ describe('hook-server shared participant isolation', () => {
         req.end(payload);
       });
 
-    // Request enters BEFORE participant turn starts; waits at await refreshSessionWatcher.
-    const inFlight = postIdle();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(refreshSessionWatcher).toHaveBeenCalledTimes(1);
+    let resolveRotate: ((v: boolean) => void) | undefined;
+    let rotateEnteredDeferred: (() => void) | undefined;
+    const rotateEntered = new Promise<void>((r) => { rotateEnteredDeferred = r; });
 
-    // Participant turn starts while refreshSessionWatcher is still awaiting.
-    bindProcessSharedMachineActivity(
-      sessionName,
-      { sessionInstanceId: 'inst-toctou', runtimeEpoch: 'epoch-1' },
-      { kind: 'participant', actorUserId: 'part-toctou', authority: 'sma.jwt.toctou' },
-    );
-    resolveRefresh(true);
+    try {
+      // Request enters BEFORE participant turn starts; waits at await refreshSessionWatcher.
+      const inFlight = postIdle();
+      await refreshEntered;
+      expect(refreshSessionWatcher).toHaveBeenCalledTimes(1);
 
-    const res = await inFlight;
-    expect(res.status).toBe(403);
-    expect(onHook).not.toHaveBeenCalled();
-    expect(readProcessSharedMachineAuthority(sessionName, { sessionInstanceId: 'inst-toctou', runtimeEpoch: 'epoch-1' })).toEqual({
-      required: true,
-      authority: 'sma.jwt.toctou',
-    });
+      // Participant turn starts while refreshSessionWatcher is still awaiting.
+      bindProcessSharedMachineActivity(
+        sessionName,
+        { sessionInstanceId: 'inst-toctou', runtimeEpoch: 'epoch-1' },
+        { kind: 'participant', actorUserId: 'part-toctou', authority: 'sma.jwt.toctou' },
+      );
+      resolveRefresh?.(true);
 
-    // Runtime epoch rotation mid-await also drops stale idle safely.
-    clearProcessSharedMachineAuthoritiesForTests();
-    let resolveRotate!: (v: boolean) => void;
-    vi.mocked(refreshSessionWatcher).mockImplementationOnce(() => new Promise<boolean>((resolve) => {
-      resolveRotate = resolve;
-    }));
-    const rotating = postIdle();
-    await new Promise((r) => setTimeout(r, 20));
-    sessionsMap.set(sessionName, {
-      name: sessionName,
-      projectName: 'proj-shared',
-      agentType: 'claude-code',
-      state: 'running',
-      sessionInstanceId: 'inst-toctou',
-      runtimeEpoch: 'epoch-2',
-      hookCredential: 'cred-toctou',
-    } as never);
-    resolveRotate(true);
-    const rotateRes = await rotating;
-    expect(rotateRes).toEqual({ status: 200, body: 'ignored' });
-    expect(onHook).not.toHaveBeenCalled();
-    clearProcessSharedMachineAuthoritiesForTests();
+      const res = await inFlight;
+      expect(res.status).toBe(403);
+      expect(onHook).not.toHaveBeenCalled();
+      expect(readProcessSharedMachineAuthority(sessionName, { sessionInstanceId: 'inst-toctou', runtimeEpoch: 'epoch-1' })).toEqual({
+        required: true,
+        authority: 'sma.jwt.toctou',
+      });
+
+      // Runtime epoch rotation mid-await also drops stale idle safely.
+      clearProcessSharedMachineAuthoritiesForTests();
+      vi.mocked(refreshSessionWatcher).mockImplementationOnce(() => {
+        rotateEnteredDeferred?.();
+        return new Promise<boolean>((resolve) => {
+          resolveRotate = resolve;
+        });
+      });
+      const rotating = postIdle();
+      await rotateEntered;
+      sessionsMap.set(sessionName, {
+        name: sessionName,
+        projectName: 'proj-shared',
+        agentType: 'claude-code',
+        state: 'running',
+        sessionInstanceId: 'inst-toctou',
+        runtimeEpoch: 'epoch-2',
+        hookCredential: 'cred-toctou',
+      } as never);
+      resolveRotate?.(true);
+      const rotateRes = await rotating;
+      expect(rotateRes).toEqual({ status: 200, body: 'ignored' });
+      expect(onHook).not.toHaveBeenCalled();
+      clearProcessSharedMachineAuthoritiesForTests();
+    } finally {
+      resolveRefresh?.(false);
+      resolveRotate?.(false);
+    }
   });
 });
 
