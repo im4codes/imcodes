@@ -66,7 +66,7 @@ import { agentSkillSourceLabel, buildAgentSkillMarker } from '@shared/agent-skil
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { CURSOR_HEADLESS_MODEL_IDS } from '../../../src/shared/models/options.js';
 import { QuickAgentDelegationDialog, type QuickAgentDelegationCandidate } from './QuickAgentDelegationDialog.js';
-import { getActiveCssZoom } from '../ui-scale.js';
+import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
 import {
   applyContentEditableCaretTarget,
   placeContentEditableCaretAtPoint,
@@ -1152,9 +1152,11 @@ function ComposerUploadAction({
         });
         return;
       }
+      const rawZoom = getActiveCssZoom(anchorEl.ownerDocument);
+      const cssZoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
       const rightwardSpace = Math.max(0, clipRight - anchorRect.left);
       const leftwardSpace = Math.max(0, anchorRect.right - clipLeft);
-      const menuWidth = menuRect.width || 168;
+      const menuWidth = menuRect.width || 168 * cssZoom;
       let align: 'left' | 'right' = preferAlignRight ? 'right' : 'left';
       if (align === 'left' && rightwardSpace < menuWidth && leftwardSpace > rightwardSpace) {
         align = 'right';
@@ -1162,11 +1164,12 @@ function ComposerUploadAction({
         align = 'left';
       }
       const chosenWidthSpace = align === 'left' ? rightwardSpace : leftwardSpace;
-      const maxWidth = chosenWidthSpace > 8 ? Math.floor(chosenWidthSpace - 4) : undefined;
+      const chosenCssWidthSpace = chosenWidthSpace / cssZoom;
+      const maxWidth = chosenCssWidthSpace > 8 ? Math.floor(chosenCssWidthSpace - 4) : undefined;
 
       const upwardSpace = Math.max(0, anchorRect.top - clipTop);
       const downwardSpace = Math.max(0, clipBottom - anchorRect.bottom);
-      const neededHeight = (menuRect.height || 84) + 6;
+      const neededHeight = (menuRect.height || 84 * cssZoom) + 6 * cssZoom;
       let vertical: 'up' | 'down' = preferOpenDown ? 'down' : 'up';
       if (vertical === 'up' && upwardSpace < neededHeight && downwardSpace > upwardSpace) {
         vertical = 'down';
@@ -1177,7 +1180,11 @@ function ComposerUploadAction({
     };
     updatePlacement();
     window.addEventListener('resize', updatePlacement);
-    return () => window.removeEventListener('resize', updatePlacement);
+    window.addEventListener(UI_SCALE_EVENT, updatePlacement);
+    return () => {
+      window.removeEventListener('resize', updatePlacement);
+      window.removeEventListener(UI_SCALE_EVENT, updatePlacement);
+    };
   }, [uploadMenuOpen, disabled, r2RelayAvailable, preferAlignRight, preferOpenDown, menuRef]);
 
   if (!r2RelayAvailable) {

@@ -15,6 +15,7 @@ import { AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
+import { applyUiScale } from '../../src/ui-scale.js';
 
 const DEFAULT_INNER_WIDTH = 1280;
 const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() => ({
@@ -12970,6 +12971,62 @@ afterEach(() => {
       winHost.remove();
     } finally {
       rectSpy.mockRestore();
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('converts available viewport width by getActiveCssZoom() before writing CSS maxWidth and comparing against 168px minWidth', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    const prevInnerWidth = window.innerWidth;
+    const prevInnerHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 360 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 780 });
+
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    let anchorRect = { left: 296, top: 700, right: 344, bottom: 744, width: 48, height: 44 };
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('composer-upload-menu-anchor')) {
+        return { ...anchorRect, x: anchorRect.left, y: anchorRect.top, toJSON: () => anchorRect } as DOMRect;
+      }
+      if (this.classList.contains('composer-upload-menu')) {
+        const rect = { left: 20, top: 610, right: 344, bottom: 694, width: 324, height: 84 };
+        return { ...rect, x: rect.left, y: rect.top, toJSON: () => rect } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+      applyUiScale(150);
+
+      const { unmount } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-zoom"
+          activeSession={makeSession({ name: 'mobile-zoom', runtimeType: 'process' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      const menu = screen.getByTestId('composer-upload-menu');
+      // Available viewport width = 344px leftward; at 150% zoom -> 344 / 1.5 = 229.33 CSS px -> floor - 4 = 225px CSS maxWidth.
+      expect(menu.style.maxWidth).toBe('225px');
+      expect(menu.style.minWidth).toBe('');
+
+      // Narrow clip where zoomed viewport space >= 168px (200px) yet CSS space < 168px (200 / 1.5 = 133.3px -> 129px).
+      anchorRect = { left: 180, top: 700, right: 200, bottom: 744, width: 20, height: 44 };
+      await act(async () => {
+        window.dispatchEvent(new Event('resize'));
+      });
+      expect(menu.style.maxWidth).toBe('129px');
+      expect(menu.style.minWidth).toBe('0px');
+      unmount();
+    } finally {
+      applyUiScale(100);
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight });
       setServerR2RelayEnabled(false);
     }
   });

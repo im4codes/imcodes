@@ -1581,6 +1581,7 @@ html.native-ios-mac .chat-dl-btn {
   stroke-linejoin: round;
 }
 .composer-upload-menu {
+  box-sizing: border-box;
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
@@ -1614,12 +1615,14 @@ html.native-ios-mac .chat-dl-btn {
   top: calc(100% + 6px);
 }
 .composer-upload-menu-item {
+  box-sizing: border-box;
   width: 100%;
   min-height: 36px;
   padding: 7px 10px;
   display: flex;
   align-items: center;
   gap: 8px;
+  overflow: hidden;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
@@ -1654,6 +1657,8 @@ html.native-ios-mac .chat-dl-btn {
   line-height: 1;
 }
 .composer-upload-menu-label {
+  min-width: 0;
+  flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
 }
