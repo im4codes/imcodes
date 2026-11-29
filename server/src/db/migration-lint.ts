@@ -20,7 +20,7 @@ import {
 import {
   findTopLevelTransactionControlStatements,
   foldAsciiLower,
-  splitSqlStatements,
+  lexSqlStatements,
   type SqlToken,
 } from './sql-lexer.js';
 
@@ -429,7 +429,13 @@ export function lintMigrationSql(
     );
   }
 
-  const statements = splitSqlStatements(sql);
+  const { statements, lexicalIssues } = lexSqlStatements(sql);
+  for (const issue of lexicalIssues) {
+    recordViolation(
+      'valid-filename-and-directives',
+      `${issue}; rewrite using standard SQL syntax or document explicitly with \`-- imcodes:allow-unsafe-ddl=valid-filename-and-directives:<reason>\``,
+    );
+  }
   const createdTablesInFile = new Set<string>();
 
   for (const stmt of statements) {

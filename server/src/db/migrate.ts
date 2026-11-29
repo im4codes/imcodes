@@ -328,7 +328,7 @@ export function parseMigrationDirectives(sql: string, file = '<unknown>'): Migra
     allowUnsafeDdl: [],
   };
 
-  const lines = sql.split(/\r?\n/);
+  const lines = sql.split(/\r\n|\r|\n/);
   let inBlockComment = false;
 
   const inspectDirectiveText = (commentBody: string) => {

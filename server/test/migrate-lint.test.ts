@@ -498,12 +498,70 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       ).violations,
     ).toEqual([]);
 
+    // Round 6 counterexamples: UESCAPE E'!', CR-only `--` comments before UESCAPE / END AND CHAIN, and fail-closed lexical fallback
     expect(
       lintMigrationSql(
-        '124_unicode_indeterminate_no_exemption.sql',
-        'CREATE TABLE U&"bad\\z" (id INT PRIMARY KEY);\nCREATE INDEX idx_indet ON U&"bad\\z" (id);',
+        '124_unicode_uescape_e_string.sql',
+        `ALTER TABLE U&"!0061udit_live" UESCAPE E'!' DROP COLUMN old_value;`,
       ).violations.map((v) => v.rule),
-    ).toEqual(['require-concurrent-index']);
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      lintMigrationSql(
+        '124_unicode_uescape_escaped_char.sql',
+        `ALTER TABLE U&"!0061udit_live" UESCAPE E'\\!' DROP COLUMN old_value;`,
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      lintMigrationSql(
+        '124_unicode_cr_comment.sql',
+        `ALTER TABLE U&"!0061udit_live" -- cr line comment\r UESCAPE '!' DROP COLUMN old_value;`,
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      lintMigrationSql(
+        '124_unicode_crlf_and_e_string.sql',
+        `ALTER TABLE U&"!0061udit_live" -- crlf line comment\r\n UESCAPE E'!' DROP COLUMN old_value;`,
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      findTopLevelTransactionControlStatements(
+        'CREATE TABLE audit_partial(id INT); -- cr line comment\rEND AND CHAIN;',
+      ),
+    ).toEqual(['END AND CHAIN']);
+
+    expect(
+      lintMigrationSql(
+        '124_unicode_cr_safe.sql',
+        `ALTER TABLE U&"!0061udit_live" -- cr line comment\r UESCAPE E'!' ADD COLUMN role text NOT NULL DEFAULT 'member';
+         CREATE TABLE U&"!0061udit_new" /* /* nested */ */ UESCAPE E'!' (id INT PRIMARY KEY);
+         CREATE INDEX idx_u_new_e ON audit_new (id);`,
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
+        '124_unclosed_comment_fail_closed.sql',
+        'SELECT 1; /* unclosed comment',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['valid-filename-and-directives']);
+
+    expect(
+      lintMigrationSql(
+        '124_invalid_uescape_fail_closed.sql',
+        `ALTER TABLE U&"audit_live" UESCAPE 'ab' ADD COLUMN safe_col text;`,
+      ).violations.map((v) => v.rule),
+    ).toEqual(['valid-filename-and-directives']);
+
+    const indetViolations = lintMigrationSql(
+      '124_unicode_indeterminate_no_exemption.sql',
+      'CREATE TABLE U&"bad\\z" (id INT PRIMARY KEY);\nCREATE INDEX idx_indet ON U&"bad\\z" (id);',
+    ).violations.map((v) => v.rule);
+    expect(indetViolations).toContain('require-concurrent-index');
+    expect(indetViolations).toContain('valid-filename-and-directives');
 
     expect(
       lintMigrationSql(

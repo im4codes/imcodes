@@ -75,13 +75,14 @@ function matchDollarTag(sql: string, pos: number): string | null {
 
 /**
  * If `pos` starts a `--` line comment or nested `/* ... *\/` block comment,
- * return the index immediately after the comment; otherwise return `-1`.
+ * return `{ endPos, unclosed }`; otherwise return `null`.
+ * Per PostgreSQL lexical rules, `--` comments end at either `\r` or `\n`.
  */
-function skipSqlComment(sql: string, pos: number): number {
+function skipSqlComment(sql: string, pos: number): { endPos: number; unclosed: boolean } | null {
   if (sql[pos] === '-' && sql[pos + 1] === '-') {
     let k = pos + 2;
-    while (k < sql.length && sql[k] !== '\n') k += 1;
-    return k;
+    while (k < sql.length && sql[k] !== '\n' && sql[k] !== '\r') k += 1;
+    return { endPos: k, unclosed: false };
   }
   if (sql[pos] === '/' && sql[pos + 1] === '*') {
     let depth = 1;
@@ -97,46 +98,115 @@ function skipSqlComment(sql: string, pos: number): number {
         k += 1;
       }
     }
-    return k;
+    return { endPos: k, unclosed: depth > 0 };
   }
-  return -1;
+  return null;
 }
 
-function skipSqlTrivia(sql: string, pos: number): number {
+function skipSqlTrivia(sql: string, pos: number): { pos: number; unclosedComment: boolean } {
   let k = pos;
+  let unclosedComment = false;
   while (k < sql.length) {
     if (/\s/.test(sql[k])) {
       k += 1;
       continue;
     }
-    const commentEnd = skipSqlComment(sql, k);
-    if (commentEnd >= 0) {
-      k = commentEnd;
+    const comment = skipSqlComment(sql, k);
+    if (comment) {
+      if (comment.unclosed) unclosedComment = true;
+      k = comment.endPos;
       continue;
     }
     break;
   }
-  return k;
+  return { pos: k, unclosedComment };
 }
 
 function isValidPgUescapeChar(esc: string): boolean {
   return esc.length === 1 && !/^[0-9a-fA-F+\s'"]$/.test(esc);
 }
 
-function scanUescapeClause(sql: string, pos: number): { escapeChar: string | null; endPos: number } | null {
-  let k = skipSqlTrivia(sql, pos);
-  if (!/^UESCAPE(?![A-Za-z0-9_$\u0080-\uFFFF])/i.test(sql.slice(k))) {
-    return null;
+function decodeCEscapeChar(sql: string, backslashPos: number): { value: string | null; nextPos: number } {
+  const escChar = sql[backslashPos + 1];
+  if (escChar === undefined) return { value: null, nextPos: backslashPos + 1 };
+  if (escChar === 'n') return { value: '\n', nextPos: backslashPos + 2 };
+  if (escChar === 'r') return { value: '\r', nextPos: backslashPos + 2 };
+  if (escChar === 't') return { value: '\t', nextPos: backslashPos + 2 };
+  if (escChar === 'b') return { value: '\b', nextPos: backslashPos + 2 };
+  if (escChar === 'f') return { value: '\f', nextPos: backslashPos + 2 };
+  if (escChar === 'x') {
+    const m = /^[0-9a-fA-F]{1,2}/.exec(sql.slice(backslashPos + 2, backslashPos + 4));
+    if (m) return { value: String.fromCharCode(Number.parseInt(m[0], 16)), nextPos: backslashPos + 2 + m[0].length };
+    return { value: null, nextPos: backslashPos + 2 };
   }
-  k = skipSqlTrivia(sql, k + 7);
-  if (sql[k] !== "'") return null;
-  k += 1;
-  let esc = '';
+  if (escChar === 'u') {
+    const hex = sql.slice(backslashPos + 2, backslashPos + 6);
+    if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+      const cp = Number.parseInt(hex, 16);
+      return { value: cp >= 0xd800 && cp <= 0xdfff ? null : String.fromCodePoint(cp), nextPos: backslashPos + 6 };
+    }
+    return { value: null, nextPos: backslashPos + 2 };
+  }
+  if (escChar === 'U') {
+    const hex = sql.slice(backslashPos + 2, backslashPos + 10);
+    if (/^[0-9a-fA-F]{8}$/.test(hex)) {
+      const cp = Number.parseInt(hex, 16);
+      return {
+        value: cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? null : String.fromCodePoint(cp),
+        nextPos: backslashPos + 10,
+      };
+    }
+    return { value: null, nextPos: backslashPos + 2 };
+  }
+  if (escChar >= '0' && escChar <= '7') {
+    const m = /^[0-7]{1,3}/.exec(sql.slice(backslashPos + 1, backslashPos + 4))!;
+    return { value: String.fromCharCode(Number.parseInt(m[0], 8) & 0xff), nextPos: backslashPos + 1 + m[0].length };
+  }
+  return { value: escChar, nextPos: backslashPos + 2 };
+}
+
+/**
+ * Shared PostgreSQL single-quoted string literal scanner supporting `'...'`, `E'...'`,
+ * and (for top-level string literals) `U&'...' [UESCAPE '...']`.
+ */
+function scanSingleQuotedStringLiteral(
+  sql: string,
+  pos: number,
+  options?: { allowUescapeStr?: boolean },
+): { endPos: number; value: string | null; terminated: boolean; lexicalError: string | null } | null {
+  const ch = sql[pos];
+  const next = sql[pos + 1];
+  const hasPrevIdent = pos > 0 && isPgIdentContCodePoint(prevCodePointAt(sql, pos));
+  const isBare = ch === "'";
+  const isEscaped = (ch === 'e' || ch === 'E') && next === "'" && !hasPrevIdent;
+  const isUnicodeStr =
+    Boolean(options?.allowUescapeStr)
+    && (ch === 'u' || ch === 'U')
+    && next === '&'
+    && sql[pos + 2] === "'"
+    && !hasPrevIdent;
+  if (!isBare && !isEscaped && !isUnicodeStr) return null;
+
+  let k = pos + (isUnicodeStr ? 3 : isEscaped ? 2 : 1);
+  let out = '';
+  let valid = true;
   let terminated = false;
+  let lexicalError: string | null = null;
   while (k < sql.length) {
+    if (isEscaped && sql[k] === '\\') {
+      const dec = decodeCEscapeChar(sql, k);
+      if (dec.value === null) {
+        valid = false;
+        lexicalError ??= 'Invalid escape sequence in E\'...\' string literal';
+      } else {
+        out += dec.value;
+      }
+      k = dec.nextPos;
+      continue;
+    }
     if (sql[k] === "'") {
       if (sql[k + 1] === "'") {
-        esc += "'";
+        out += "'";
         k += 2;
         continue;
       }
@@ -144,10 +214,75 @@ function scanUescapeClause(sql: string, pos: number): { escapeChar: string | nul
       terminated = true;
       break;
     }
-    esc += sql[k];
+    out += sql[k];
     k += 1;
   }
-  return { escapeChar: terminated && isValidPgUescapeChar(esc) ? esc : null, endPos: k };
+  if (!terminated) {
+    lexicalError = 'Unclosed single-quoted SQL string literal';
+  }
+  if (isUnicodeStr) {
+    const uescape = scanUescapeClause(sql, k);
+    if (uescape) {
+      k = uescape.endPos;
+      if (uescape.lexicalError) {
+        valid = false;
+        lexicalError ??= uescape.lexicalError;
+      } else if (valid && uescape.escapeChar) {
+        const decoded = decodePgUnicodeEscapes(out, uescape.escapeChar);
+        if (decoded === null) {
+          valid = false;
+          lexicalError ??= 'Invalid or indeterminate Unicode escape in U&\'...\' string literal';
+        } else {
+          out = decoded;
+        }
+      } else {
+        valid = false;
+        lexicalError ??= 'Invalid UESCAPE delimiter on U&\'...\' string literal';
+      }
+    } else if (valid) {
+      const decoded = decodePgUnicodeEscapes(out, '\\');
+      if (decoded === null) {
+        valid = false;
+        lexicalError ??= 'Invalid or indeterminate Unicode escape in U&\'...\' string literal';
+      } else {
+        out = decoded;
+      }
+    }
+  }
+  return { endPos: k, value: terminated && valid ? out : null, terminated, lexicalError };
+}
+
+function scanUescapeClause(
+  sql: string,
+  pos: number,
+): { escapeChar: string | null; endPos: number; lexicalError: string | null } | null {
+  const preTrivia = skipSqlTrivia(sql, pos);
+  if (!/^UESCAPE(?![A-Za-z0-9_$\u0080-\uFFFF])/i.test(sql.slice(preTrivia.pos))) {
+    return null;
+  }
+  const postTrivia = skipSqlTrivia(sql, preTrivia.pos + 7);
+  const strLit = scanSingleQuotedStringLiteral(sql, postTrivia.pos);
+  if (!strLit) {
+    return {
+      escapeChar: null,
+      endPos: postTrivia.pos,
+      lexicalError: 'Invalid UESCAPE clause: expected a single-quoted escape delimiter',
+    };
+  }
+  const esc = strLit.value;
+  let lexicalError: string | null = null;
+  if (preTrivia.unclosedComment || postTrivia.unclosedComment) {
+    lexicalError = 'Unclosed block comment inside UESCAPE clause';
+  } else if (strLit.lexicalError) {
+    lexicalError = strLit.lexicalError;
+  } else if (esc === null || !isValidPgUescapeChar(esc)) {
+    lexicalError = 'Invalid UESCAPE delimiter: must be a single non-hex, non-+, non-quote, non-whitespace character';
+  }
+  return {
+    escapeChar: lexicalError === null && esc !== null && isValidPgUescapeChar(esc) ? esc : null,
+    endPos: strLit.endPos,
+    lexicalError,
+  };
 }
 
 function decodePgUnicodeEscapes(rawBody: string, escapeChar: string): string | null {
@@ -203,13 +338,21 @@ function isSqlRoutineHeader(tokens: SqlToken[]): boolean {
   return w1 === 'OR' && wordAt(tokens, 2) === 'REPLACE' && (wordAt(tokens, 3) === 'FUNCTION' || wordAt(tokens, 3) === 'PROCEDURE');
 }
 
+export interface SqlLexResult {
+  statements: SqlStatement[];
+  lexicalIssues: string[];
+}
+
 /**
  * Split a SQL script into non-empty top-level statements separated by `;` outside
  * comments, strings, quoted identifiers, dollar-quoted blocks, and SQL-standard
- * `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END` routine bodies.
+ * `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END` routine bodies,
+ * returning both statements and any fail-closed lexical defects (unclosed comments/literals,
+ * invalid UESCAPE or indeterminate Unicode escapes).
  */
-export function splitSqlStatements(sql: string): SqlStatement[] {
+export function lexSqlStatements(sql: string): SqlLexResult {
   const statements: SqlStatement[] = [];
+  const lexicalIssues: string[] = [];
   let rawStart = 0;
   let strippedBuf = '';
   let tokens: SqlToken[] = [];
@@ -239,10 +382,13 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
     const next = sql[i + 1];
 
     // Comments (`-- ...` and nested `/* ... */`)
-    const commentEnd = skipSqlComment(sql, i);
-    if (commentEnd >= 0) {
+    const comment = skipSqlComment(sql, i);
+    if (comment) {
+      if (comment.unclosed) {
+        lexicalIssues.push('Unclosed /* ... */ block comment');
+      }
       strippedBuf += ' ';
-      i = commentEnd;
+      i = comment.endPos;
       continue;
     }
 
@@ -261,6 +407,7 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
         if (closeIdx >= 0) {
           i = closeIdx + tag.length;
         } else {
+          lexicalIssues.push(`Unclosed dollar-quoted string ${tag}`);
           i = sql.length;
         }
         strippedBuf += ' $$ ';
@@ -273,36 +420,13 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       }
     }
 
-    // Single-quoted string literal ('...', E'...', U&'...' [UESCAPE 'c'])
-    if (
-      ch === "'"
-      || ((ch === 'e' || ch === 'E') && next === "'" && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
-      || ((ch === 'u' || ch === 'U') && next === '&' && sql[i + 2] === "'" && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
-    ) {
-      const isEscaped = ch === 'e' || ch === 'E';
-      const isUnicodeStr = (ch === 'u' || ch === 'U') && next === '&';
-      i += isUnicodeStr ? 3 : isEscaped ? 2 : 1;
-      while (i < sql.length) {
-        if (isEscaped && sql[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          if (sql[i + 1] === "'") {
-            i += 2;
-            continue;
-          }
-          i += 1;
-          break;
-        }
-        i += 1;
+    // Single-quoted string literal ('...', E'...', U&'...' [UESCAPE '...'])
+    const strLit = scanSingleQuotedStringLiteral(sql, i, { allowUescapeStr: true });
+    if (strLit) {
+      if (strLit.lexicalError) {
+        lexicalIssues.push(strLit.lexicalError);
       }
-      if (isUnicodeStr) {
-        const uescape = scanUescapeClause(sql, i);
-        if (uescape) {
-          i = uescape.endPos;
-        }
-      }
+      i = strLit.endPos;
       strippedBuf += " '' ";
       tokens.push({ kind: 'string' });
       if (atomicDepth > 0) {
@@ -312,7 +436,7 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       continue;
     }
 
-    // Double-quoted identifier ("..." or U&"..." [UESCAPE 'c'])
+    // Double-quoted identifier ("..." or U&"..." [UESCAPE '...'])
     if (
       ch === '"'
       || ((ch === 'u' || ch === 'U') && next === '&' && sql[i + 2] === '"' && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
@@ -321,6 +445,7 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       const isUnicodeIdent = (ch === 'u' || ch === 'U') && next === '&';
       i += isUnicodeIdent ? 3 : 1;
       let rawBody = '';
+      let closedQuote = false;
       while (i < sql.length) {
         if (sql[i] === '"') {
           if (sql[i + 1] === '"') {
@@ -329,19 +454,36 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
             continue;
           }
           i += 1;
+          closedQuote = true;
           break;
         }
         rawBody += sql[i];
         i += 1;
       }
-      let resolvedValue: string | null = rawBody;
+      if (!closedQuote) {
+        lexicalIssues.push('Unclosed double-quoted identifier');
+      }
+      let resolvedValue: string | null = closedQuote ? rawBody : null;
       if (isUnicodeIdent) {
         const uescape = scanUescapeClause(sql, i);
         if (uescape) {
           i = uescape.endPos;
-          resolvedValue = uescape.escapeChar ? decodePgUnicodeEscapes(rawBody, uescape.escapeChar) : null;
-        } else {
+          if (uescape.lexicalError) {
+            lexicalIssues.push(uescape.lexicalError);
+            resolvedValue = null;
+          } else if (closedQuote && uescape.escapeChar) {
+            resolvedValue = decodePgUnicodeEscapes(rawBody, uescape.escapeChar);
+            if (resolvedValue === null) {
+              lexicalIssues.push('Invalid or indeterminate Unicode escape in U&"..." identifier');
+            }
+          } else {
+            resolvedValue = null;
+          }
+        } else if (closedQuote) {
           resolvedValue = decodePgUnicodeEscapes(rawBody, '\\');
+          if (resolvedValue === null) {
+            lexicalIssues.push('Invalid or indeterminate Unicode escape in U&"..." identifier');
+          }
         }
       }
       const rawIdent = sql.slice(start, i);
@@ -455,7 +597,16 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
     flush(sql.length);
   }
 
-  return statements;
+  return { statements, lexicalIssues };
+}
+
+/**
+ * Split a SQL script into non-empty top-level statements separated by `;` outside
+ * comments, strings, quoted identifiers, dollar-quoted blocks, and SQL-standard
+ * `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END` routine bodies.
+ */
+export function splitSqlStatements(sql: string): SqlStatement[] {
+  return lexSqlStatements(sql).statements;
 }
 
 function wordAt(tokens: SqlToken[], idx: number): string | null {

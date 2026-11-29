@@ -504,10 +504,10 @@ describe('migration engine PG18 hardening integration', () => {
       });
       expect(await db.query("SELECT name FROM _migrations WHERE status = 'applied'")).toEqual([]);
 
-      // SQL routine body containing `AS begin;` followed by top-level `END AND CHAIN` must be rejected before ANY DDL
+      // SQL routine body containing `AS begin;` followed by top-level `END AND CHAIN` (and CR-terminated `--` comment) must be rejected before ANY DDL
       writeFileSync(
         join(pubDir, '001_tx_commit.sql'),
-        'CREATE TABLE audit_partial(id int); CREATE FUNCTION audit_f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 AS begin; END; END AND CHAIN; SELECT * FROM audit_missing;',
+        'CREATE TABLE audit_partial(id int); CREATE FUNCTION audit_f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 AS begin; END; -- cr\rEND AND CHAIN; SELECT * FROM audit_missing;',
       );
       await expect(runMigrationsDetailed(db, { publicDir: pubDir })).rejects.toThrowError(
         MigrationTransactionControlError,
