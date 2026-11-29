@@ -245,9 +245,10 @@ describe('update manager', () => {
 
     const pbxproj = readFileSync(join(WEB_ROOT, 'ios/App/App.xcodeproj/project.pbxproj'), 'utf8');
     // App, ShareActionExtension, ShareExtension, IMCodesWatch, and BackgroundAssetsExtension each have Debug and Release configurations.
-    expect(pbxproj.match(/CURRENT_PROJECT_VERSION = 1\.5;/g)).toHaveLength(10);
+    expect(pbxproj.match(/CURRENT_PROJECT_VERSION = 1\.5\.1;/g)).toHaveLength(10);
     expect(pbxproj.match(/MARKETING_VERSION = 1\.5;/g)).toHaveLength(10);
     expect(pbxproj).not.toContain('MARKETING_VERSION = 1.4;');
+    expect(pbxproj).not.toContain('CURRENT_PROJECT_VERSION = 1.5;');
     expect(pbxproj).not.toContain('CURRENT_PROJECT_VERSION = 1.4.2;');
     expect(pbxproj).not.toContain('CURRENT_PROJECT_VERSION = 1.4.1;');
     expect(pbxproj).not.toContain('CURRENT_PROJECT_VERSION = 1.4;');
