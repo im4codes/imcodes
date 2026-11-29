@@ -6273,6 +6273,7 @@ export class WsBridge {
     // stale result to a new waiter (10.6).
     this.daemonGeneration++;
     const connectionGeneration = this.daemonGeneration;
+    this.lastSentCronExecutionByJob.clear();
     // `daemon.hello.helloEpoch` is process-local and restarts from one after a
     // daemon upgrade.  Scope the cached capability advertisement to this exact
     // transport generation: when a replacement socket closes asynchronously,
@@ -14551,6 +14552,8 @@ export class WsBridge {
     promise: Promise<void>;
     resolve: () => void;
   }>>();
+  private readonly lastSentCronExecutionByJob = new Map<string, { generation: number; executionId: string }>();
+  private static readonly MAX_LAST_SENT_CRON_JOBS = 1000;
 
   /**
    * Track an in-flight cron dispatch whose DB settlement (`sending -> dispatched` or rollback)
@@ -14585,6 +14588,25 @@ export class WsBridge {
     };
   }
 
+  private setLastSentCronExecution(jobId: string, executionId: string, generation: number): { generation: number; executionId: string } | undefined {
+    const prev = this.lastSentCronExecutionByJob.get(jobId);
+    this.lastSentCronExecutionByJob.delete(jobId);
+    this.lastSentCronExecutionByJob.set(jobId, { generation, executionId });
+    while (this.lastSentCronExecutionByJob.size > WsBridge.MAX_LAST_SENT_CRON_JOBS) {
+      const oldest = this.lastSentCronExecutionByJob.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastSentCronExecutionByJob.delete(oldest);
+    }
+    return prev;
+  }
+
+  private restoreLastSentCronExecution(jobId: string, prev: { generation: number; executionId: string } | undefined): void {
+    this.lastSentCronExecutionByJob.delete(jobId);
+    if (prev) {
+      this.lastSentCronExecutionByJob.set(jobId, prev);
+    }
+  }
+
   private markCronDispatchWsSent(jobId: string, executionId: string, sent: boolean): void {
     const current = this.pendingCronSettlements.get(jobId);
     if (!current || !executionId) return;
@@ -14616,17 +14638,26 @@ export class WsBridge {
       });
       if (update) void this.db.execute(update.sql, update.params).catch(() => {});
     };
+    if (execId) {
+      executeUpdate(execId);
+      return;
+    }
+    const connGen = this.daemonGeneration;
+    const arrivalRecord = this.lastSentCronExecutionByJob.get(input.jobId);
+    const arrivalExecutionId = arrivalRecord && arrivalRecord.generation === connGen
+      ? arrivalRecord.executionId
+      : undefined;
     const active = this.pendingCronSettlements.get(input.jobId);
-    if (!execId && active && active.size > 0) {
+    if (active && active.size > 0) {
       // Snapshot ONLY the candidates present at receipt arrival time; never block on later dispatches.
       const snapshot = [...active];
       void Promise.allSettled(snapshot.map((entry) => entry.promise)).then(() => {
-        const sentTarget = [...snapshot].reverse().find((entry) => entry.wsSent && entry.executionId);
-        executeUpdate(sentTarget?.executionId);
+        const sentInSnapshot = [...snapshot].reverse().find((entry) => entry.wsSent && entry.executionId)?.executionId;
+        executeUpdate(sentInSnapshot ?? arrivalExecutionId);
       }).catch(() => {});
       return;
     }
-    executeUpdate(execId);
+    executeUpdate(arrivalExecutionId);
   }
 
   /**
@@ -14638,15 +14669,20 @@ export class WsBridge {
   sendCronDispatchNow(message: string, expectedGeneration?: number): boolean {
     const meta = this.parseCronDispatchMeta(message);
     if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      const prev = meta ? this.setLastSentCronExecution(meta.jobId, meta.executionId, this.daemonGeneration) : undefined;
       if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, true);
       try {
         const res = this.sendToDaemon(message) as unknown;
         if (res === false && meta) {
+          this.restoreLastSentCronExecution(meta.jobId, prev);
           this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
         }
         return res !== false;
       } catch {
-        if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+        if (meta) {
+          this.restoreLastSentCronExecution(meta.jobId, prev);
+          this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+        }
         return false;
       }
     }
@@ -14654,12 +14690,16 @@ export class WsBridge {
     if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
       return false;
     }
+    const prev = meta ? this.setLastSentCronExecution(meta.jobId, meta.executionId, this.daemonGeneration) : undefined;
     if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, true);
     try {
       this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
       return true;
     } catch (err) {
-      if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+      if (meta) {
+        this.restoreLastSentCronExecution(meta.jobId, prev);
+        this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+      }
       logger.warn({ serverId: this.serverId, err }, 'Failed to send immediate cron dispatch to daemon');
       return false;
     }

@@ -851,6 +851,75 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     const rowAAfterCase2 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-edge-a']);
     expect(rowAAfterCase2).toEqual({ status: 'dispatched', detail: 'A-result' });
 
+    // Case 3 (reversed order): PG settle throws & finishSettlement() COMPLETES BEFORE late job-only receipt arrives ->
+    // connection's last-sent executionId (B3) is still retained, updates B3 directly, leaves A untouched!
+    fakeWs.sent.length = 0;
+    const immediateFailDb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      exec: db.exec.bind(db),
+      close: db.close.bind(db),
+      transaction: db.transaction.bind(db),
+      execute: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE cron_executions SET status = $1, detail = CASE') && params?.[0] === 'dispatched') {
+          throw new Error('pg_settle_failed_first');
+        }
+        return db.execute(sql, params);
+      },
+    } as Database;
+    await expect(dispatchJobNow({ DB: immediateFailDb, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never)).rejects.toThrow('pg_settle_failed_first');
+    const sent3 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch');
+    expect(sent3).toHaveLength(1);
+    const execB3 = sent3[0]!.executionId!;
+
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      status: 'error',
+      detail: 'late-B3-result',
+    }));
+    const rowB3 = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execB3]);
+      return r?.detail === 'late-B3-result' ? r : null;
+    });
+    expect(rowB3).toEqual({ status: 'error', detail: 'late-B3-result' });
+    const rowAAfterCase3 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-edge-a']);
+    expect(rowAAfterCase3).toEqual({ status: 'dispatched', detail: 'A-result' });
+
+    // Case 4 (reversed order): B4 is cancelled BEFORE PG settle runs (settle updates 0 rows and completes BEFORE receipt arrives) ->
+    // late job-only receipt arrives AFTER finishSettlement(), still binds B4, writes 0 rows (preserves cancelled B4 & A)!
+    fakeWs.sent.length = 0;
+    const cancelBeforeSettleDb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      exec: db.exec.bind(db),
+      close: db.close.bind(db),
+      transaction: db.transaction.bind(db),
+      execute: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE cron_executions SET status = $1, detail = CASE') && params?.[0] === 'dispatched') {
+          await db.execute('UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2', ['cancelled', params[2]]);
+        }
+        return db.execute(sql, params);
+      },
+    } as Database;
+    await dispatchJobNow({ DB: cancelBeforeSettleDb, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never);
+    const sent4 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch');
+    expect(sent4).toHaveLength(1);
+    const execB4 = sent4[0]!.executionId!;
+
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      status: 'error',
+      detail: 'late-B4-cancelled-result',
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    const rowB4 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execB4]);
+    expect(rowB4?.status).toBe('cancelled');
+    expect(rowB4?.detail).not.toBe('late-B4-cancelled-result');
+    const rowAAfterCase4 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-edge-a']);
+    expect(rowAAfterCase4).toEqual({ status: 'dispatched', detail: 'A-result' });
+
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
   });
