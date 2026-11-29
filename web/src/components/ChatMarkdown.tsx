@@ -289,9 +289,9 @@ function renderToken(
         return <code key={key} class="chat-inline-code">{splitPathsAndUrlsInternal(t.text, { ...ctx, trailingCloudDocId: undefined })}</code>;
       }
       // Detect complete file references inside backtick code spans — agents
-      // commonly use this old output format, including source `path:line`.
+      // commonly use this old output format, including source `path:line` or spaced bare names.
       const codePath = normalizeChatFileReference(t.text);
-      if (codePath && isValidChatFileReference(codePath)) {
+      if (codePath && isValidChatFileReference(codePath, { allowSpaces: true })) {
         if (!inLink && ctx.trailingCloudDocId) {
           return renderCloudDocAction({
             key,

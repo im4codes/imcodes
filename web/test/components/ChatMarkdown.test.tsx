@@ -967,7 +967,9 @@ describe('streaming render mode', () => {
     expect(container.querySelectorAll('.chat-external-link')).toHaveLength(0);
     const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
     expect(dlButtons).toHaveLength(11);
-    for (const btn of dlButtons) fireEvent.click(btn);
+    fireEvent.click(dlButtons[0]!);
+    expect(onDownload.mock.calls.length).toBeGreaterThanOrEqual(1);
+    for (const btn of dlButtons.slice(1)) fireEvent.click(btn);
     expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
       '/home/big/Desktop/拼团经济模型v1.0.docx',
       './README.md',
@@ -980,6 +982,60 @@ describe('streaming render mode', () => {
       'run.sh',
       'main.rs',
       'script.py',
+    ]);
+  });
+
+  it('preserves full POSIX/Windows paths with CJK punctuation, spaced backtick filenames, and same-paragraph domains while blocking domain.photography and UNC', () => {
+    const onPathClick = vi.fn();
+    const onDownload = vi.fn();
+    const onUrlClick = vi.fn();
+    const text = [
+      '查看 /home/user/报告、总表.pdf、C:\\Users\\dev\\Downloads\\报告、总表.pdf、`quarterly report.pdf`',
+      '访问 speed.cloudflare.com 和 whois.pconline.com.cn，忽略 domain.photography/report.pdf、example.com/report.pdf 与 \\\\host\\share\\report.pdf。',
+    ].join('\n\n');
+
+    const { container } = render(
+      <ChatMarkdown
+        text={text}
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+        onUrlClick={onUrlClick}
+      />,
+    );
+
+    const pathLinks = Array.from(container.querySelectorAll('.chat-path-link')) as HTMLElement[];
+    expect(pathLinks.map((n) => n.textContent)).toEqual([
+      '/home/user/报告、总表.pdf',
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+      'quarterly report.pdf',
+    ]);
+    for (const link of pathLinks) fireEvent.click(link);
+    expect(onPathClick.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/报告、总表.pdf',
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+      'quarterly report.pdf',
+    ]);
+
+    const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
+    expect(dlButtons).toHaveLength(3);
+    for (const btn of dlButtons) fireEvent.click(btn);
+    expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/报告、总表.pdf',
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+      'quarterly report.pdf',
+    ]);
+
+    const extLinks = Array.from(container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(extLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'speed.cloudflare.com', href: 'https://speed.cloudflare.com' },
+      { text: 'whois.pconline.com.cn', href: 'https://whois.pconline.com.cn' },
+      { text: 'example.com/report.pdf', href: 'https://example.com/report.pdf' },
+    ]);
+    for (const link of extLinks) fireEvent.click(link);
+    expect(onUrlClick.mock.calls.map(([u]) => u)).toEqual([
+      'https://speed.cloudflare.com',
+      'https://whois.pconline.com.cn',
+      'https://example.com/report.pdf',
     ]);
   });
 });

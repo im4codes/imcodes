@@ -9549,7 +9549,7 @@ function splitPathsAndUrlsCore(
       while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
         const path = pm[1];
         if (path.length < 3) continue;
-        if (isLikelyDomainPath(path)) continue;
+        if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
         const leadingSlice = chunkText.slice(pathLast, pm.index);
         const tagMatch = compactPathBadge ? /#(\d+):\($/.exec(leadingSlice) : null;
         const hasClosingParen = !!tagMatch && chunkText[pm.index + pm[0].length] === ')';

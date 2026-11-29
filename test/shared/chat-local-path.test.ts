@@ -119,8 +119,67 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(isKnownBareFilename('run.sh')).toBe(true);
     expect(isKnownBareFilename('foo.bar')).toBe(false);
     expect(isKnownBareFilename('console.log')).toBe(false);
+    expect(isKnownBareFilename('quarterly report.pdf')).toBe(false);
+    expect(isKnownBareFilename('quarterly report.pdf', { allowSpaces: true })).toBe(true);
+    expect(isValidChatFileReference('quarterly report.pdf', { allowSpaces: true })).toBe(true);
+    expect(isValidChatFileReference('see console.log', { allowSpaces: true })).toBe(false);
     expect(isLikelyDomainPath('v1.0/report.pdf')).toBe(false);
     expect(isLikelyDomainPath('dir.v2/app.js')).toBe(false);
     expect(isLikelyDomainPath('src/foo.ts')).toBe(false);
+    expect(isLikelyDomainPath('./domain.photography/report.pdf')).toBe(false);
+  });
+
+  it('never leaks remote domains, uncommon-TLD domain paths, HTTP(S) URLs, or UNC shares into read grants while keeping independent real paths intact', () => {
+    const remoteSamples = [
+      'domain.photography/report.pdf',
+      'example.com/report.pdf',
+      String.raw`\\host\share\report.pdf`,
+      'https://example.com/a/b/report.pdf',
+      'http://foo.photography/a.txt',
+      'file://server/share/a.pdf',
+      '//server/share/a.pdf',
+      'speed.cloudflare.com',
+      'slardar-Cd.feishu.cn',
+      '`domain.photography/report.pdf`',
+      '`\\\\host\\share\\report.pdf`',
+    ];
+    for (const sample of remoteSamples) {
+      expect(normalizeChatFileReference(sample)).toBeNull();
+      expect(findChatFileReferencesInText(sample)).toEqual([]);
+      expect(extractChatFileReferences(sample)).toEqual([]);
+    }
+    expect(isLikelyDomainPath('domain.photography/report.pdf')).toBe(true);
+    expect(isBareWebDomain('domain.photography/report.pdf')).toBe(false);
+
+    const mixedLine = [
+      '参见 https://example.com/a.pdf、',
+      'domain.photography/report.pdf、',
+      'example.com/report.pdf、',
+      String.raw`\\host\share\report.pdf、`,
+      'speed.cloudflare.com，',
+      '本地文件 ./real/local.ts',
+    ].join('');
+    expect(findChatFileReferencesInText(mixedLine).map((m) => m.path)).toEqual(['./real/local.ts']);
+    expect(extractChatFileReferences(mixedLine)).toEqual(['./real/local.ts']);
+  });
+
+  it('preserves CJK punctuation inside rooted POSIX/Windows paths and spaced backtick filenames', () => {
+    expect(normalizeChatFileReference('/home/user/报告、总表.pdf')).toBe('/home/user/报告、总表.pdf');
+    expect(normalizeChatFileReference(String.raw`C:\Users\dev\Downloads\报告、总表.pdf`)).toBe(
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+    );
+    expect(findChatFileReferencesInText('/home/user/报告、总表.pdf').map((m) => m.path)).toEqual([
+      '/home/user/报告、总表.pdf',
+    ]);
+    expect(findChatFileReferencesInText(String.raw`C:\Users\dev\Downloads\报告、总表.pdf`).map((m) => m.path)).toEqual([
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+    ]);
+    expect(extractChatFileReferences('/home/user/报告、总表.pdf')).toEqual(['/home/user/报告、总表.pdf']);
+    expect(extractChatFileReferences(String.raw`C:\Users\dev\Downloads\报告、总表.pdf`)).toEqual([
+      String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+    ]);
+    expect(extractChatFileReferences('请下载 `quarterly report.pdf` 并忽略 `console.log` 和 `foo.bar`')).toEqual([
+      'quarterly report.pdf',
+    ]);
   });
 });
