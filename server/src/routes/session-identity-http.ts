@@ -240,7 +240,11 @@ export async function handleSessionIdentityPut<
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
     const resolvedScopeKey = scopeKey;
+    const myOpSeq = WsBridge.nextUserIdentityOpSeq(ownerUserId);
     const { result, committedSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
+      if (WsBridge.isUserIdentityOpSuperseded(ownerUserId, myOpSeq)) {
+        return { result: 'revision_conflict' as const, committedSeq: null as number | null };
+      }
       const row = await upsertSessionIdentityProfile(c.env.DB, {
         userId: ownerUserId,
         scope,
@@ -253,7 +257,7 @@ export async function handleSessionIdentityPut<
       if (row === 'revision_conflict') {
         return { result: row, committedSeq: null as number | null };
       }
-      const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId);
+      const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId, myOpSeq);
       return { result: row, committedSeq };
     });
     // No expected revision is supplied: identity edits are explicit
@@ -334,13 +338,17 @@ export async function handleSessionIdentityDelete<
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
     const resolvedScopeKey = scopeKey;
+    const myOpSeq = WsBridge.nextUserIdentityOpSeq(ownerUserId);
     const { result, committedSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
+      if (WsBridge.isUserIdentityOpSuperseded(ownerUserId, myOpSeq)) {
+        return { result: 'not_found' as const, committedSeq: null as number | null };
+      }
       const outcome = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, resolvedScopeKey);
       if (outcome === 'deleted') {
-        const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId);
+        const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId, myOpSeq);
         return { result: outcome, committedSeq };
       }
-      WsBridge.advanceUserIdentityValidOpSeq(ownerUserId);
+      WsBridge.markUserIdentityValidOp(ownerUserId, myOpSeq);
       return { result: outcome, committedSeq: null as number | null };
     });
     if (result === 'deleted' && committedSeq !== null) {

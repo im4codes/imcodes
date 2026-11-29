@@ -1149,4 +1149,73 @@ describe('enterprise user identity plugin socket', () => {
       },
     ]);
   });
+
+  it('commits and pushes the second valid MCP write when it arrives while the first is paused in DAO (both no-plugin and plugin)', async () => {
+    for (const withPlugin of [false, true]) {
+      WsBridge.getAll().clear();
+      const baseDb = makeMemDb();
+      const deferredFirstDao = createDeferred<void>();
+      const firstDaoStarted = createDeferred<void>();
+      const inserts: string[] = [];
+      let pauseFirst = true;
+      const slowFirstDb = {
+        ...baseDb,
+        queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+          if (sql.toLowerCase().includes('insert into session_identity_profiles')) {
+            inserts.push(String(params[3]));
+            if (pauseFirst) {
+              pauseFirst = false;
+              firstDaoStarted.resolve();
+              await deferredFirstDao.promise;
+            }
+          }
+          return baseDb.queryOne<T>(sql, params);
+        },
+      } as unknown as Database;
+      const testApp = buildApp(makeEnv(slowFirstDb));
+
+      if (withPlugin) {
+        __setLoadedEnterpriseServerPluginForTests({
+          id: 'test-enterprise-plugin',
+          apiVersion: 1,
+          registerRoutes: () => {},
+          normalizeReportedUserIdentity: async (_db, _userId, raw) => raw,
+          composeEffectiveUserIdentity: async (_db, _userId, personal) =>
+            personal ? makePayload(`ORG\n${personal.content}`, personal.revision, personal.updatedAt) : null,
+        });
+      } else {
+        __setLoadedEnterpriseServerPluginForTests(null);
+      }
+
+      const sender = await connectDaemon('srv-sender', slowFirstDb);
+      const sibling = await connectDaemon('srv-sibling', slowFirstDb);
+      const siblingBefore = sibling.userPushes().length;
+
+      sender.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'first',
+      })));
+      await firstDaoStarted.promise;
+
+      sender.emit('message', Buffer.from(JSON.stringify({
+        type: SESSION_IDENTITY_WS.USER_REPORT,
+        content: 'second',
+      })));
+      await flushAsync();
+
+      deferredFirstDao.resolve();
+      await flushAsync();
+
+      expect(inserts).toEqual(['first', 'second']);
+      const getRes = await testApp.request('/api/session-identities?scope=user', {
+        headers: { Authorization: bearer() },
+      });
+      expect(await getRes.json()).toMatchObject({ profile: { content: 'second' } });
+      expect(sibling.userPushes().length).toBeGreaterThan(siblingBefore);
+      expect(sibling.userPushes().at(-1)).toMatchObject({
+        scope: 'user',
+        content: withPlugin ? 'ORG\nsecond' : 'second',
+      });
+    }
+  });
 });
