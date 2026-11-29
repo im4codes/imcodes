@@ -131,6 +131,7 @@ describe('QuickInputPanel real-browser viewport containment and narrow-screen la
       plugins: [stubFileBrowserPlugin],
       alias: {
         '@shared': resolve(webRoot, '../shared'),
+        '@enterprise': resolve(webRoot, 'src/enterprise/noop.ts'),
         react: require.resolve('preact/compat'),
         'react-dom': require.resolve('preact/compat'),
       },

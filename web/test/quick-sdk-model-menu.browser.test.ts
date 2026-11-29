@@ -195,6 +195,7 @@ describe('QuickSdkModelMenu real-browser layout, safe-area & scroll isolation', 
       jsxImportSource: 'preact',
       alias: {
         '@shared': resolve(webRoot, '../shared'),
+        '@enterprise': resolve(webRoot, 'src/enterprise/noop.ts'),
         'react': require.resolve('preact/compat'),
         'react-dom': require.resolve('preact/compat'),
       },

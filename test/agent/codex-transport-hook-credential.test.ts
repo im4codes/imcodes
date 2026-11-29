@@ -58,10 +58,14 @@ vi.mock('../../src/agent/provider-registry.js', () => ({
   getProvider: () => fakeProvider,
 }));
 
-vi.mock('../../src/agent/runtime-context-bootstrap.js', () => ({
-  resolveTransportContextBootstrap: async () => ({ namespace: undefined, diagnostics: [] }),
-  buildTransportStartupMemory: async () => undefined,
-}));
+vi.mock('../../src/agent/runtime-context-bootstrap.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/runtime-context-bootstrap.js')>();
+  return {
+    ...actual,
+    resolveTransportContextBootstrap: async () => ({ namespace: undefined, diagnostics: [] }),
+    buildTransportStartupMemory: async () => undefined,
+  };
+});
 
 vi.mock('../../src/daemon/session-resource-service.js', () => ({
   registerTmuxSessionResource: async () => undefined,

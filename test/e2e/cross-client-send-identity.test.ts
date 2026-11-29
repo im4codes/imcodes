@@ -123,7 +123,7 @@ describe('one stable send across independent desktop and phone clients', () => {
           });
         },
       }],
-      resolve: { alias: { '@shared': path.join(ROOT, 'shared') } },
+      resolve: { alias: { '@shared': path.join(ROOT, 'shared'), '@enterprise': path.join(ROOT, 'web/src/enterprise/noop.ts') } },
       define: { __BUILD_TIME__: '"fixture"', __WEB_BUILD_ID__: '"fixture"', __PUSH_REGION__: '"global"' },
       server: { host: '127.0.0.1', port: PORT, strictPort: true, hmr: false, watch: null,
         fs: { allow: [ROOT, path.dirname(realpathSync(path.join(ROOT, 'web/node_modules'))), path.dirname(realpathSync(path.join(ROOT, 'node_modules')))] } }, logLevel: 'error',

@@ -156,7 +156,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       platform: 'browser',
       jsx: 'automatic',
       jsxImportSource: 'preact',
-      alias: { '@shared': sharedDir },
+      alias: { '@shared': sharedDir, '@enterprise': resolve(webDir, 'src/enterprise/noop.ts') },
       plugins: [{
         name: 'stub-i18next',
         setup(b) {

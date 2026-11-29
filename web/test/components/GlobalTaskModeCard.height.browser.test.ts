@@ -93,6 +93,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
           react: 'preact/compat',
           'react-dom': 'preact/compat',
           '@shared': resolve(repoRoot, 'shared'),
+          '@enterprise': resolve(webDir, 'src/enterprise/noop.ts'),
         },
         plugins: [
           {
@@ -377,6 +378,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
         react: 'preact/compat',
         'react-dom': 'preact/compat',
         '@shared': resolve(repoRoot, 'shared'),
+        '@enterprise': resolve(webDir, 'src/enterprise/noop.ts'),
       },
       plugins: [
         {
@@ -600,6 +602,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
         react: 'preact/compat',
         'react-dom': 'preact/compat',
         '@shared': resolve(repoRoot, 'shared'),
+        '@enterprise': resolve(webDir, 'src/enterprise/noop.ts'),
       },
       plugins: [
         {

@@ -76,16 +76,20 @@ vi.mock('../../src/agent/transport-session-runtime.js', () => ({
   },
 }));
 
-vi.mock('../../src/agent/runtime-context-bootstrap.js', () => ({
-  resolveTransportContextBootstrap: vi.fn(async () => ({
-    namespace: undefined,
-    diagnostics: undefined,
-    remoteProcessedFreshness: undefined,
-    localProcessedFreshness: undefined,
-    retryExhausted: false,
-    sharedPolicyOverride: undefined,
-  })),
-}));
+vi.mock('../../src/agent/runtime-context-bootstrap.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/runtime-context-bootstrap.js')>();
+  return {
+    ...actual,
+    resolveTransportContextBootstrap: vi.fn(async () => ({
+      namespace: undefined,
+      diagnostics: undefined,
+      remoteProcessedFreshness: undefined,
+      localProcessedFreshness: undefined,
+      retryExhausted: false,
+      sharedPolicyOverride: undefined,
+    })),
+  };
+});
 
 vi.mock('../../src/daemon/session-resource-service.js', () => ({
   registerTmuxSessionResource: vi.fn().mockResolvedValue(undefined),

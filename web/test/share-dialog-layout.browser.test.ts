@@ -91,7 +91,7 @@ describe('ShareSessionDialog mobile 375x667 & desktop layout in Chromium', () =>
       platform: 'browser',
       jsx: 'automatic',
       jsxImportSource: 'preact',
-      alias: { '@shared': sharedDir },
+      alias: { '@shared': sharedDir, '@enterprise': resolve(webDir, 'src/enterprise/noop.ts') },
       plugins: [
         {
           name: 'stub-modules',
