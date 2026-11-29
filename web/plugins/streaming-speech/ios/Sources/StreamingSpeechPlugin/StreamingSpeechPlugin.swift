@@ -330,7 +330,7 @@ enum TtsBackgroundLifecyclePolicy {
         case .audioSessionInterruptionBegan:
             return TtsLifecycleDecision(
                 shouldStopCapture: true,
-                shouldStopTts: isTtsActive,
+                shouldStopTts: isTtsActive || hasPendingInterSegmentGrace,
                 shouldDeactivateAudioSession: true,
                 shouldScheduleWarmHold: false
             )
@@ -355,22 +355,29 @@ enum TtsBackgroundLifecyclePolicy {
         }
     }
 
-    static func shouldStopTtsOnRouteChange(reasonRawValue: UInt, isTtsActive: Bool) -> Bool {
+    static func shouldStopTtsOnRouteChange(
+        reasonRawValue: UInt,
+        isTtsActive: Bool,
+        hasPendingInterSegmentGrace: Bool = false
+    ) -> Bool {
         // AVAudioSession.RouteChangeReason.oldDeviceUnavailable == 2 (e.g. headphones unplugged)
-        isTtsActive && reasonRawValue == 2
+        (isTtsActive || hasPendingInterSegmentGrace) && reasonRawValue == 2
     }
 }
 
 struct TtsInterSegmentGraceTracker: Equatable {
     private(set) var deadline: Date?
     private(set) var token: UInt64 = 0
+    private(set) var externalUtteranceId: String?
 
     mutating func arm(
         at now: Date = Date(),
-        graceSeconds: TimeInterval = TtsAudioSessionReleasePolicy.interSegmentGraceSeconds
+        graceSeconds: TimeInterval = TtsAudioSessionReleasePolicy.interSegmentGraceSeconds,
+        externalUtteranceId: String? = nil
     ) -> UInt64 {
         token &+= 1
         deadline = now.addingTimeInterval(graceSeconds)
+        self.externalUtteranceId = externalUtteranceId
         return token
     }
 
@@ -380,17 +387,20 @@ struct TtsInterSegmentGraceTracker: Equatable {
             return true
         }
         self.deadline = nil
+        self.externalUtteranceId = nil
         return false
     }
 
     mutating func clear() {
         deadline = nil
+        externalUtteranceId = nil
         token &+= 1
     }
 
     mutating func expireIfMatching(token expectedToken: UInt64) -> Bool {
         guard token == expectedToken else { return false }
         deadline = nil
+        externalUtteranceId = nil
         return true
     }
 }
@@ -2153,7 +2163,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 guard let self = self,
                       TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(
                         reasonRawValue: reasonRaw,
-                        isTtsActive: self.isTtsPlaybackActiveOnMain
+                        isTtsActive: self.isTtsPlaybackActiveOnMain,
+                        hasPendingInterSegmentGrace: self.ttsGraceTracker.isActive()
                       ) else {
                     return
                 }
@@ -2424,7 +2435,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         notifyListeners("ttsState", data: payload)
     }
 
-    private func scheduleTtsSessionRelease(reason: TtsPlaybackStopReason) {
+    private func scheduleTtsSessionRelease(reason: TtsPlaybackStopReason, externalUtteranceId: String? = nil) {
         dispatchPrecondition(condition: .onQueue(.main))
         let decision = TtsAudioSessionReleasePolicy.decide(reason: reason)
         let graceToken: UInt64?
@@ -2433,7 +2444,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             ttsGraceTracker.clear()
             graceToken = nil
         case .deferRelease(let delaySeconds):
-            graceToken = ttsGraceTracker.arm(graceSeconds: delaySeconds)
+            graceToken = ttsGraceTracker.arm(graceSeconds: delaySeconds, externalUtteranceId: externalUtteranceId)
         }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
@@ -2542,8 +2553,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func stopTtsPlaybackOnMain(deactivateSession: Bool, reason: TtsPlaybackStopReason = .explicitStop) {
         dispatchPrecondition(condition: .onQueue(.main))
-        let wasActive = isTtsPlaybackActiveOnMain
-        let stoppedExternalId = ttsExternalUtteranceId
+        let wasActiveOrGrace = isTtsPlaybackActiveOnMain || ttsGraceTracker.isActive()
+        let stoppedExternalId = ttsExternalUtteranceId ?? ttsGraceTracker.externalUtteranceId
         ttsGraceTracker.clear()
         ttsUtteranceId &+= 1
         ttsExternalUtteranceId = nil
@@ -2552,7 +2563,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         ttsPreparingPlayback = false
         ttsSpeaking = false
         stopActiveTtsEnginesOnMain()
-        if wasActive {
+        if wasActiveOrGrace {
             emitTtsStateOnMain(
                 status: "stopped",
                 utteranceId: stoppedExternalId,
@@ -2776,7 +2787,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         ttsSpeaking = false
         ttsExternalUtteranceId = nil
         emitTtsStateOnMain(status: "stopped", utteranceId: externalId)
-        scheduleTtsSessionRelease(reason: reason)
+        scheduleTtsSessionRelease(reason: reason, externalUtteranceId: externalId)
     }
 
     private func handleAudioPlayerFinishedOnMain(_ player: AVAudioPlayer, successfully flag: Bool, error: Error?) {
@@ -2792,7 +2803,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         ttsPreparingPlayback = false
         if flag && error == nil {
             emitTtsStateOnMain(status: "stopped", utteranceId: externalId)
-            scheduleTtsSessionRelease(reason: .naturalFinish)
+            scheduleTtsSessionRelease(reason: .naturalFinish, externalUtteranceId: externalId)
         } else {
             let message = error?.localizedDescription ?? "Server TTS audio playback failed"
             emitTtsStateOnMain(status: "error", utteranceId: externalId, message: message)

@@ -143,9 +143,10 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
         let start = Date(timeIntervalSince1970: 1_000)
 
         // Sequence A: finish -> background/lock -> next segment arrives before 1.5s deadline
-        let tokenA = tracker.arm(at: start)
+        let tokenA = tracker.arm(at: start, externalUtteranceId: "tts-1-1")
         let originalDeadline = tracker.deadline
         XCTAssertNotNil(originalDeadline)
+        XCTAssertEqual(tracker.externalUtteranceId, "tts-1-1")
 
         let duringBg = start.addingTimeInterval(0.4)
         XCTAssertTrue(tracker.isActive(at: duringBg))
@@ -168,27 +169,38 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
 
         // Next segment arrives within 1.5s -> clears grace and invalidates prior timer token
         tracker.clear()
+        XCTAssertNil(tracker.externalUtteranceId)
         XCTAssertFalse(tracker.isActive(at: duringBg.addingTimeInterval(0.05)))
         XCTAssertFalse(tracker.expireIfMatching(token: tokenA))
 
         // Sequence B: finish -> background/lock -> no next segment -> expires at original deadline
-        let tokenB = tracker.arm(at: start)
+        let tokenB = tracker.arm(at: start, externalUtteranceId: "tts-1-2")
         XCTAssertTrue(tracker.isActive(at: start.addingTimeInterval(1.49)))
         XCTAssertFalse(tracker.isActive(at: start.addingTimeInterval(1.5)))
-        let tokenB2 = tracker.arm(at: start)
+        XCTAssertNil(tracker.externalUtteranceId)
+        let tokenB2 = tracker.arm(at: start, externalUtteranceId: "tts-1-3")
         XCTAssertTrue(tracker.expireIfMatching(token: tokenB2))
         XCTAssertNil(tracker.deadline)
+        XCTAssertNil(tracker.externalUtteranceId)
         XCTAssertNotEqual(tokenB, tokenB2)
 
-        // Sequence C: interruption during inter-segment grace still immediately deactivates
-        _ = tracker.arm(at: start)
+        // Sequence C: interruption OR headphone unplug during inter-segment grace stops/notifies and releases immediately
+        _ = tracker.arm(at: start, externalUtteranceId: "tts-2-1")
         let interruptInGrace = TtsBackgroundLifecyclePolicy.decide(
             event: .audioSessionInterruptionBegan,
             isTtsActive: false,
             hasActiveCapture: false,
             hasPendingInterSegmentGrace: true
         )
+        XCTAssertTrue(interruptInGrace.shouldStopTts)
         XCTAssertTrue(interruptInGrace.shouldDeactivateAudioSession)
+        XCTAssertTrue(
+            TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(
+                reasonRawValue: 2,
+                isTtsActive: false,
+                hasPendingInterSegmentGrace: true
+            )
+        )
     }
 
     func testCaptureStartErrorDeactivatesAudioSessionOnlyWhenIdleAndNoCaptureRemains() {

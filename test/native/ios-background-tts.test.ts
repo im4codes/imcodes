@@ -111,11 +111,12 @@ require(
 let sample = Data([0x49, 0x44, 0x33, 0x03])
 require(TtsAudioPayloadValidator.decodeBase64Audio(sample.base64EncodedString()) == .success(sample), "valid base64 must decode")
 
-// 4. Bounded inter-segment grace window preserves session across background/lock and expires or clears cleanly.
+// 4. Bounded inter-segment grace window preserves session across background/lock and releases+notifies on interruption/unplug.
 var grace = TtsInterSegmentGraceTracker()
 let t0 = Date(timeIntervalSince1970: 2_000)
-let tok = grace.arm(at: t0)
+let tok = grace.arm(at: t0, externalUtteranceId: "tts-1-1")
 let origDeadline = grace.deadline
+require(grace.externalUtteranceId == "tts-1-1", "grace must preserve playback identity")
 require(grace.isActive(at: t0.addingTimeInterval(0.3)), "grace window must be active before deadline")
 let bgDuringGrace = TtsBackgroundLifecyclePolicy.decide(
     event: .didEnterBackground,
@@ -126,8 +127,9 @@ let bgDuringGrace = TtsBackgroundLifecyclePolicy.decide(
 require(!bgDuringGrace.shouldDeactivateAudioSession, "background during 1.5s grace must preserve session")
 require(grace.deadline == origDeadline, "background must preserve original grace deadline")
 grace.clear()
+require(grace.externalUtteranceId == nil, "clearing grace must clear external utterance id")
 require(!grace.expireIfMatching(token: tok), "cleared grace must invalidate old timer token")
-_ = grace.arm(at: t0)
+_ = grace.arm(at: t0, externalUtteranceId: "tts-1-2")
 require(!grace.isActive(at: t0.addingTimeInterval(1.5)), "grace must expire at deadline")
 let intDuringGrace = TtsBackgroundLifecyclePolicy.decide(
     event: .audioSessionInterruptionBegan,
@@ -135,7 +137,8 @@ let intDuringGrace = TtsBackgroundLifecyclePolicy.decide(
     hasActiveCapture: false,
     hasPendingInterSegmentGrace: true
 )
-require(intDuringGrace.shouldDeactivateAudioSession, "interruption during grace must release immediately")
+require(intDuringGrace.shouldStopTts && intDuringGrace.shouldDeactivateAudioSession, "interruption during grace must notify stop and release immediately")
+require(TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(reasonRawValue: 2, isTtsActive: false, hasPendingInterSegmentGrace: true), "headphone unplug during grace must stop and release immediately")
 
 // 5. Capture permission denial / start error releases audio session when idle.
 require(
