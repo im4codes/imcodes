@@ -685,10 +685,9 @@ async function claimExecutionForSend(
     acceptedMigratedFromAction?: string;
     leaseExpiresAt: number;
     requireActiveJob: boolean;
-    now: number;
   },
 ): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> {
-  const { executionId, job, persistentProv, triggerActorUserId, expectedAuth, expectedPersistentAuth, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob, now } = params;
+  const { executionId, job, persistentProv, triggerActorUserId, expectedAuth, expectedPersistentAuth, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob } = params;
   const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
   const inTransaction = typeof txFn === 'function';
   const runClaim = async (tx: Database): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> => {
@@ -990,7 +989,6 @@ export async function dispatchJobNow(
     ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
     leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
     requireActiveJob: false,
-    now: Date.now(),
   });
   if (!claim.claimed) {
     revokeCronDispatchAuthority(job.server_id, authorityFields);
@@ -1396,7 +1394,6 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
         leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
         requireActiveJob: true,
-        now: Date.now(),
       });
       if (!claim.claimed) {
         revokeCronDispatchAuthority(job.server_id, authorityFields);
