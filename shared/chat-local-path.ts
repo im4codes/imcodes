@@ -48,11 +48,15 @@ export const KNOWN_BARE_FILE_EXTENSIONS = new Set<string>([
 
 const BARE_CODE_FALSE_POSITIVES = new Set(['console.log', 'process.env', 'os.env']);
 
-function hasExplicitLocalPathPrefix(value: string): boolean {
+export function hasExplicitLocalPathPrefix(value: string): boolean {
   return /^(?:\/|\.\.?[/\\]|~[/\\]|[a-z]:[/\\]|file:\/\/)/i.test(value);
 }
 
-function parseDomainAuthority(value: string): { tld: string; hasPath: boolean; isIpWithTarget: boolean } | null {
+function isValidBracketedIpv6Host(inner: string): boolean {
+  return inner.includes(':') && /^[0-9a-f:]+$/i.test(inner);
+}
+
+function parseDomainAuthority(value: string): { tld: string; hasPath: boolean; isRemoteHostTarget: boolean } | null {
   const trimmed = value.trim();
   if (!trimmed || /[\s\\]/.test(trimmed)) return null;
   if (hasExplicitLocalPathPrefix(trimmed) || /^(?:https?:\/\/|mailto:)/i.test(trimmed) || trimmed.startsWith('.')) {
@@ -62,6 +66,19 @@ function parseDomainAuthority(value: string): { tld: string; hasPath: boolean; i
   const hasPath = pathBoundary >= 0 && trimmed[pathBoundary] === '/';
   const authority = pathBoundary < 0 ? trimmed : trimmed.slice(0, pathBoundary);
   if (!authority || authority.includes('@')) return null;
+
+  if (authority.startsWith('[')) {
+    const ipv6Match = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(authority);
+    if (!ipv6Match || !isValidBracketedIpv6Host(ipv6Match[1])) return null;
+    if (ipv6Match[2] !== undefined) {
+      const port = Number(ipv6Match[2]);
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
+    }
+    return pathBoundary >= 0 || ipv6Match[2] !== undefined
+      ? { tld: '', hasPath, isRemoteHostTarget: true }
+      : null;
+  }
+
   const portMatch = /^([^:]+):(\d{1,5})$/.exec(authority);
   let host = authority;
   if (portMatch) {
@@ -71,26 +88,26 @@ function parseDomainAuthority(value: string): { tld: string; hasPath: boolean; i
   } else if (authority.includes(':')) {
     return null;
   }
-  if (IPV4_HOST_RE.test(host)) {
-    return pathBoundary >= 0 || portMatch !== null ? { tld: '', hasPath, isIpWithTarget: true } : null;
+  if (IPV4_HOST_RE.test(host) || (host.toLowerCase() === 'localhost' && portMatch !== null)) {
+    return pathBoundary >= 0 || portMatch !== null ? { tld: '', hasPath, isRemoteHostTarget: true } : null;
   }
   const labels = host.split('.');
   if (labels.length < 2) return null;
   if (!labels.every((label) => DNS_LABEL_RE.test(label))) return null;
-  return { tld: labels[labels.length - 1].toLowerCase(), hasPath, isIpWithTarget: false };
+  return { tld: labels[labels.length - 1].toLowerCase(), hasPath, isRemoteHostTarget: false };
 }
 
 /** True when `value` is a bare DNS web domain in `CHAT_WEB_TLDS`, used for direct linkification. */
 export function isBareWebDomain(value: string): boolean {
   const parsed = parseDomainAuthority(value);
-  return !!parsed && !parsed.isIpWithTarget && CHAT_WEB_TLD_SET.has(parsed.tld);
+  return !!parsed && !parsed.isRemoteHostTarget && CHAT_WEB_TLD_SET.has(parsed.tld);
 }
 
-/** True when `value` looks like a bare web domain, IP host target, or `domain.tld/...` remote path (not an explicit local path). */
+/** True when `value` looks like a bare web domain, IP/localhost host target, or `domain.tld/...` remote path (not an explicit local path). */
 export function isLikelyDomainPath(value: string): boolean {
   const parsed = parseDomainAuthority(value);
   if (!parsed) return false;
-  if (parsed.isIpWithTarget || CHAT_WEB_TLD_SET.has(parsed.tld)) return true;
+  if (parsed.isRemoteHostTarget || CHAT_WEB_TLD_SET.has(parsed.tld)) return true;
   return parsed.hasPath && /^[a-z]{2,}$/i.test(parsed.tld);
 }
 
@@ -576,6 +593,10 @@ const NON_LOCAL_REFERENCE_RE = new RegExp(
     String.raw`(?<email>[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,24}(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
     // IPv4 host with explicit port/path (`192.168.1.1:8080/report.pdf` or `192.168.1.1/a`).
     String.raw`(?<ipv4>(?<![\d.:/\\~@#A-Za-z0-9_-])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
+    // Bracketed IPv6 host with target (`[::1]:8080/report.pdf`, `[2001:db8::1]/report.pdf`).
+    String.raw`(?<ipv6>(?<![:/\\~@#A-Za-z0-9_-])\[[0-9a-f:]*:[0-9a-f:]*\](?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
+    // `localhost:port` with optional path (`localhost:8080/report.pdf`).
+    String.raw`(?<localhost>(?<![:/\\~@.#A-Za-z0-9_-])localhost:\d{1,5}(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
     // Bare web domains & unknown-TLD `domain.tld/path` remote spans (not preceded by a local path prefix or identifier).
     String.raw`(?<domain>(?<![:/\\~@.#A-Za-z0-9_-])(?:[a-z0-9-]{1,63}\.)+[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
   ].join('|'),
@@ -584,11 +605,11 @@ const NON_LOCAL_REFERENCE_RE = new RegExp(
 
 /**
  * Find non-overlapping character ranges `[start, end)` for remote URLs, UNC/protocol-relative shares,
- * emails, IP host targets, and domain paths so neither `findChatFileReferencesInText` nor `ChatView`
+ * emails, IP/localhost host targets, and domain paths so neither `findChatFileReferencesInText` nor `ChatView`
  * can re-match inner `/path` or `file.ext` substrings.
  */
 export function findNonLocalReferenceRanges(text: string): Array<[number, number]> {
-  if (!text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes('.')) {
+  if (!text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes('.') && !text.includes(':')) {
     return [];
   }
   NON_LOCAL_REFERENCE_RE.lastIndex = 0;
@@ -602,7 +623,9 @@ export function findNonLocalReferenceRanges(text: string): Array<[number, number
       && !match.groups?.explicit
       && !match.groups?.share
       && !match.groups?.email
-      && !match.groups?.ipv4;
+      && !match.groups?.ipv4
+      && !match.groups?.ipv6
+      && !match.groups?.localhost;
     if (isDomainOnly && !isLikelyDomainPath(trimmed)) continue;
     const start = match.index;
     const end = start + trimmed.length;
@@ -610,6 +633,27 @@ export function findNonLocalReferenceRanges(text: string): Array<[number, number
     ranges.push([start, end]);
   }
   return ranges;
+}
+
+/**
+ * Match a complete standalone explicit local file path (`/...`, `./...`, `~/...`, `C:\...`, `file:///...`)
+ * containing spaces or domain-like directory names (e.g. `/home/user/Copy of example.com/report.pdf`)
+ * without accepting `/opt/mimic/ see domain.com` directory-prose lines.
+ */
+function tryMatchStandaloneExplicitLocalPath(text: string): ChatFileReferenceMatch | null {
+  if (!text || /[\r\n]/.test(text) || !hasExplicitLocalPathPrefix(text)) return null;
+  if (/[/\\]\s/.test(text) || text.includes('：') || /[`<>"|]/.test(text)) return null;
+  const afterFilePrefix = /^file:\/\//i.test(text) ? text.slice('file://'.length) : text;
+  if (afterFilePrefix.includes('://')) return null;
+  ROOTED_FILE_REFERENCE_RE.lastIndex = 0;
+  const match = ROOTED_FILE_REFERENCE_RE.exec(text);
+  if (!match || match.index !== 0 || match[0].length !== text.length) return null;
+  const path = normalizeChatFileReference(match[0]);
+  if (!path || !chatPathHasFileExtension(path)) return null;
+  const basename = path.split(/[/\\]/).pop() ?? '';
+  const lastBasenameToken = basename.split(/\s+/).pop() ?? '';
+  if (lastBasenameToken && isLikelyDomainPath(lastBasenameToken)) return null;
+  return { raw: match[0], path, start: 0, end: match[0].length };
 }
 
 function maskNonLocalReferences(text: string, ranges: Array<[number, number]>): string {
@@ -628,6 +672,19 @@ function maskNonLocalReferences(text: string, ranges: Array<[number, number]>): 
 
 export function findChatFileReferencesInText(text: string): ChatFileReferenceMatch[] {
   if (!text || !text.includes('.')) return [];
+  const leading = text.search(/\S/);
+  if (leading >= 0) {
+    const trailingEnd = text.trimEnd().length;
+    const standalone = tryMatchStandaloneExplicitLocalPath(text.slice(leading, trailingEnd));
+    if (standalone) {
+      return [{
+        raw: standalone.raw,
+        path: standalone.path,
+        start: leading,
+        end: trailingEnd,
+      }];
+    }
+  }
   const nonLocalRanges = findNonLocalReferenceRanges(text);
   const scanText = maskNonLocalReferences(text, nonLocalRanges);
   const matches: ChatFileReferenceMatch[] = [];

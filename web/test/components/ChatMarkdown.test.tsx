@@ -1038,4 +1038,49 @@ describe('streaming render mode', () => {
       'https://example.com/report.pdf',
     ]);
   });
+
+  it('preserves spaced explicit local paths with domain-named directories while direct-linking domains after directory prose', () => {
+    const onPathClick = vi.fn();
+    const onDownload = vi.fn();
+    const onUrlClick = vi.fn();
+    const text = [
+      '/home/user/Copy of example.com/report.pdf',
+      '`/home/user/Copy of example.com/report.pdf`',
+      '/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com',
+    ].join('\n\n');
+
+    const { container } = render(
+      <ChatMarkdown
+        text={text}
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+        onUrlClick={onUrlClick}
+      />,
+    );
+
+    const pathLinks = Array.from(container.querySelectorAll('.chat-path-link')) as HTMLElement[];
+    expect(pathLinks.map((n) => n.textContent)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+    for (const link of pathLinks) fireEvent.click(link);
+    expect(onPathClick.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+
+    const dlButtons = Array.from(container.querySelectorAll('.chat-dl-btn')) as HTMLButtonElement[];
+    expect(dlButtons).toHaveLength(2);
+    for (const btn of dlButtons) fireEvent.click(btn);
+    expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+
+    const extLinks = Array.from(container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(extLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'slardar-Cd.feishu.cn', href: 'https://slardar-Cd.feishu.cn' },
+      { text: 'store.steampowered.com', href: 'https://store.steampowered.com' },
+    ]);
+  });
 });

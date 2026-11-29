@@ -142,27 +142,42 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       's3://bucket/folder/report.pdf',
       '192.168.1.1:8080/report.pdf',
       '192.168.1.1/report.pdf',
+      '[::1]:8080/report.pdf',
+      '[2001:db8::1]/report.pdf',
+      'localhost:8080/report.pdf',
       'speed.cloudflare.com',
       'slardar-Cd.feishu.cn',
       '`domain.photography/report.pdf`',
       '`\\\\host\\share\\report.pdf`',
       '`ftp://example.com/report.pdf`',
       '`192.168.1.1:8080/report.pdf`',
+      '`[::1]:8080/report.pdf`',
+      '`[2001:db8::1]/report.pdf`',
+      '`localhost:8080/report.pdf`',
     ];
     for (const sample of remoteSamples) {
       expect(normalizeChatFileReference(sample)).toBeNull();
+      expect(isValidChatFileReference(sample, { allowSpaces: true })).toBe(false);
       expect(findChatFileReferencesInText(sample)).toEqual([]);
       expect(extractChatFileReferences(sample)).toEqual([]);
     }
     expect(isLikelyDomainPath('domain.photography/report.pdf')).toBe(true);
     expect(isLikelyDomainPath('192.168.1.1:8080/report.pdf')).toBe(true);
+    expect(isLikelyDomainPath('[::1]:8080/report.pdf')).toBe(true);
+    expect(isLikelyDomainPath('[2001:db8::1]/report.pdf')).toBe(true);
+    expect(isLikelyDomainPath('localhost:8080/report.pdf')).toBe(true);
     expect(isBareWebDomain('192.168.1.1:8080/report.pdf')).toBe(false);
+    expect(isBareWebDomain('[::1]:8080/report.pdf')).toBe(false);
+    expect(isBareWebDomain('localhost:8080/report.pdf')).toBe(false);
     expect(isBareWebDomain('domain.photography/report.pdf')).toBe(false);
 
     const mixedLine = [
       '参见 https://example.com/a.pdf、',
       'ftp://example.com/report.pdf、',
       '192.168.1.1:8080/report.pdf、',
+      '[::1]:8080/report.pdf、',
+      '[2001:db8::1]/report.pdf、',
+      'localhost:8080/report.pdf、',
       'domain.photography/report.pdf、',
       'example.com/report.pdf、',
       String.raw`\\host\share\report.pdf、`,
@@ -216,5 +231,17 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(extractChatFileReferences('请下载 `quarterly report.pdf` 并忽略 `console.log` 和 `foo.bar`')).toEqual([
       'quarterly report.pdf',
     ]);
+    expect(findChatFileReferencesInText('/home/user/Copy of example.com/report.pdf').map((m) => m.path)).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+    expect(extractChatFileReferences('/home/user/Copy of example.com/report.pdf')).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+    expect(extractChatFileReferences('`/home/user/Copy of example.com/report.pdf`')).toEqual([
+      '/home/user/Copy of example.com/report.pdf',
+    ]);
+    expect(extractChatFileReferences(
+      '/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com',
+    )).toEqual([]);
   });
 });

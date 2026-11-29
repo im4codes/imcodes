@@ -14,6 +14,7 @@ import { Marked, Tokenizer, type Token, type Tokens } from 'marked';
 import { useTranslation } from 'react-i18next';
 import {
   findChatFileReferencesInText,
+  hasExplicitLocalPathPrefix,
   isBareWebDomain,
   isValidChatFileReference,
   markdownLocalPath,
@@ -285,12 +286,18 @@ function renderToken(
           });
         }
       }
-      if (!inLink && splitTextByHttpUrls(t.text).some((chunk) => chunk.type === 'url')) {
+      const trimmedCode = t.text.trim();
+      const codePath = normalizeChatFileReference(t.text);
+      const isExplicitCodeFile = hasExplicitLocalPathPrefix(trimmedCode)
+        && !/[/\\]\s/.test(trimmedCode)
+        && !trimmedCode.includes('：')
+        && !!codePath
+        && isValidChatFileReference(codePath, { allowSpaces: true });
+      if (!isExplicitCodeFile && !inLink && splitTextByHttpUrls(t.text).some((chunk) => chunk.type === 'url')) {
         return <code key={key} class="chat-inline-code">{splitPathsAndUrlsInternal(t.text, { ...ctx, trailingCloudDocId: undefined })}</code>;
       }
       // Detect complete file references inside backtick code spans — agents
       // commonly use this old output format, including source `path:line` or spaced bare names.
-      const codePath = normalizeChatFileReference(t.text);
       if (codePath && isValidChatFileReference(codePath, { allowSpaces: true })) {
         if (!inLink && ctx.trailingCloudDocId) {
           return renderCloudDocAction({
