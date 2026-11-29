@@ -1722,4 +1722,56 @@ describe('OfficePreview fallback document transitions', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('installs zoom guard on standalone local OfficePreview even when content mounts asynchronously after delayed fetch', async () => {
+    let resolveFetch!: (val: { ok: boolean; status: number; arrayBuffer: () => Promise<ArrayBuffer> }) => void;
+    const delayedFetchPromise = new Promise<{ ok: boolean; status: number; arrayBuffer: () => Promise<ArrayBuffer> }>((res) => {
+      resolveFetch = res;
+    });
+    vi.stubGlobal('fetch', vi.fn(() => delayedFetchPromise));
+
+    const outerWheel = vi.fn();
+    const outerWrap = document.createElement('div');
+    outerWrap.addEventListener('wheel', outerWheel);
+    document.body.appendChild(outerWrap);
+
+    try {
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const view = render(
+        <OfficePreview
+          srcUrl="https://example.test/delayed-notes.txt"
+          mimeType="text/plain"
+          path="/docs/delayed-notes.txt"
+        />,
+        { container: outerWrap },
+      );
+
+      // Initially still loading (`data === null`): real preview container has not mounted yet.
+      expect(view.container.textContent).toContain('…');
+
+      // Now complete the async fetch so the local preview DOM root mounts post-initial-render.
+      const encoded = new TextEncoder().encode('hello delayed zoom guard').buffer;
+      resolveFetch({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => encoded,
+      });
+
+      await waitFor(() => expect(view.container.textContent).toContain('hello delayed zoom guard'));
+      const preEl = view.container.querySelector('pre')!;
+
+      const ctrlWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 });
+      preEl.dispatchEvent(ctrlWheel);
+      expect(ctrlWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).not.toHaveBeenCalled();
+
+      const normalWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 80 });
+      preEl.dispatchEvent(normalWheel);
+      expect(normalWheel.defaultPrevented).toBe(false);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+    } finally {
+      outerWrap.remove();
+      vi.restoreAllMocks();
+    }
+  });
 });

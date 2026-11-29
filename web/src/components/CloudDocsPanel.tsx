@@ -49,7 +49,7 @@ import {
 } from '@shared/cloud-docs.js';
 import { dismissHtmlSplashForDirectEntry } from '../html-splash.js';
 import { isFileUploadCanceled } from '../download-destination.js';
-import { installCloudDocsZoomGuard } from '../cloud-docs-zoom-guard.js';
+import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
@@ -496,9 +496,7 @@ export function CloudDocsPanel({
   const [shareAllowDownload, setShareAllowDownload] = useState(true);
 
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
-  const panelRootRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => installCloudDocsZoomGuard(panelRootRef.current), [Boolean(previewTarget)]);
+  const panelRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const previewTargetKey = previewTarget
     ? (previewTarget.kind === 'cloud_doc'
         ? `cloud_doc:${previewTarget.id}`

@@ -273,5 +273,101 @@ describe('cloud-docs-zoom-guard', () => {
 
       cleanup?.();
     });
+
+    it('survives same-origin -> cross-origin -> same-origin load transitions without throwing SecurityError during cleanup and isolates single-frame cleanup failures', async () => {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+
+      const sibling = createSameOriginIframeWithContent(host);
+      const navIframe = document.createElement('iframe');
+      host.appendChild(navIframe);
+
+      const initialDoc = navIframe.contentDocument!;
+      initialDoc.open();
+      initialDoc.write('<!doctype html><html><body><canvas id="c1"></canvas></body></html>');
+      initialDoc.close();
+
+      // Poison sibling's removeEventListener during cleanup to prove single-frame cleanup errors
+      // are isolated and never prevent other iframes from cleaning up cleanly.
+      const origSiblingRemove = sibling.doc.removeEventListener.bind(sibling.doc);
+      let poisonSibling = false;
+      vi.spyOn(sibling.doc, 'removeEventListener').mockImplementation((...args) => {
+        if (poisonSibling) {
+          throw new DOMException('Blocked a frame with origin', 'SecurityError');
+        }
+        return origSiblingRemove(...args);
+      });
+
+      const cleanup = installIframeZoomGuard(host);
+
+      // Same-origin initial document intercepts Ctrl+wheel
+      const ev1 = new initialDoc.defaultView!.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -120,
+      });
+      initialDoc.getElementById('c1')!.dispatchEvent(ev1);
+      expect(ev1.defaultPrevented).toBe(true);
+
+      // Transition 1: iframe navigates to cross-origin (contentDocument throws SecurityError)
+      let crossOrigin = true;
+      const origDocDescriptor = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'contentDocument')!;
+      Object.defineProperty(navIframe, 'contentDocument', {
+        configurable: true,
+        get() {
+          if (crossOrigin) {
+            throw new DOMException('Blocked a frame with origin', 'SecurityError');
+          }
+          return origDocDescriptor.get!.call(this);
+        },
+      });
+
+      expect(() => {
+        navIframe.dispatchEvent(new Event('load'));
+      }).not.toThrow();
+
+      // Sibling same-origin frame must remain guarded despite navIframe transition
+      const siblingEv = new sibling.win.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -120,
+      });
+      sibling.doc.body.dispatchEvent(siblingEv);
+      expect(siblingEv.defaultPrevented).toBe(true);
+
+      // Transition 2: iframe navigates back to same-origin and loads a new Document
+      crossOrigin = false;
+      const doc2 = navIframe.contentDocument!;
+      doc2.open();
+      doc2.write('<!doctype html><html><body><canvas id="c2"></canvas></body></html>');
+      doc2.close();
+      expect(() => {
+        navIframe.dispatchEvent(new Event('load'));
+      }).not.toThrow();
+
+      const ev2 = new doc2.defaultView!.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -120,
+      });
+      doc2.getElementById('c2')!.dispatchEvent(ev2);
+      expect(ev2.defaultPrevented).toBe(true);
+
+      // Unmount cleanup also does not throw even when sibling cleanup fails with SecurityError,
+      // and navIframe's listeners are still cleanly removed.
+      poisonSibling = true;
+      expect(() => cleanup()).not.toThrow();
+      const postCleanup = new doc2.defaultView!.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -120,
+      });
+      doc2.getElementById('c2')!.dispatchEvent(postCleanup);
+      expect(postCleanup.defaultPrevented).toBe(false);
+    });
   });
 });

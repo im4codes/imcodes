@@ -27,6 +27,14 @@ function isScrollZoomEvent(e: Event): boolean {
   return Boolean(scrollEv.ctrlKey || scrollEv.metaKey);
 }
 
+function safeRun(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Fail soft if a target document/frame transitioned cross-origin or detached before cleanup.
+  }
+}
+
 function attachZoomListeners(
   target: EventTarget,
   options: { stopPropagation: boolean },
@@ -55,12 +63,12 @@ function attachZoomListeners(
   target.addEventListener('keydown', onKeyDown, listenerOpts);
 
   return () => {
-    target.removeEventListener('wheel', onWheel, listenerOpts);
-    target.removeEventListener('DOMMouseScroll', onWheel, listenerOpts);
-    target.removeEventListener('MozMousePixelScroll', onWheel, listenerOpts);
-    target.removeEventListener('gesturestart', onGesture, listenerOpts);
-    target.removeEventListener('gesturechange', onGesture, listenerOpts);
-    target.removeEventListener('keydown', onKeyDown, listenerOpts);
+    safeRun(() => target.removeEventListener('wheel', onWheel, listenerOpts));
+    safeRun(() => target.removeEventListener('DOMMouseScroll', onWheel, listenerOpts));
+    safeRun(() => target.removeEventListener('MozMousePixelScroll', onWheel, listenerOpts));
+    safeRun(() => target.removeEventListener('gesturestart', onGesture, listenerOpts));
+    safeRun(() => target.removeEventListener('gesturechange', onGesture, listenerOpts));
+    safeRun(() => target.removeEventListener('keydown', onKeyDown, listenerOpts));
   };
 }
 
@@ -95,7 +103,7 @@ export function installIframeZoomGuard(hostContainer: HTMLElement | null): () =>
     const cleanup = watchedIframes.get(iframe);
     if (!cleanup) return;
     watchedIframes.delete(iframe);
-    cleanup();
+    safeRun(cleanup);
   };
 
   const watchIframe = (iframe: HTMLIFrameElement) => {
@@ -106,74 +114,75 @@ export function installIframeZoomGuard(hostContainer: HTMLElement | null): () =>
       if (!innerCleanup) return;
       const fn = innerCleanup;
       innerCleanup = null;
-      fn();
+      safeRun(fn);
     };
 
     const bindFrameDocument = () => {
       clearInner();
       if (disposed) return;
 
-      let win: Window | null = null;
+      // Bind to the per-load same-origin Document rather than WindowProxy: a WindowProxy
+      // switches origin on cross-origin navigation and throws SecurityError on cleanup,
+      // whereas Document keeps receiving bubbled element events and isolates cleanup safely.
       let doc: Document | null = null;
       try {
-        win = iframe.contentWindow;
         doc = iframe.contentDocument;
-        // Touch location/documentElement inside try/catch to trigger cross-origin SecurityError fail-soft.
         if (doc) void doc.documentElement;
-        if (win) void win.location.href;
       } catch {
         return;
       }
+      if (!doc) return;
 
       const cleanups: Array<() => void> = [];
-      // Attach bubble-phase listeners on contentWindow (falling back to contentDocument)
-      // so inner canvas/document handlers receive defaultPrevented === false first,
-      // while outer browser-level page zoom is still prevented.
-      const eventTarget: EventTarget | null = win ?? doc;
-      if (eventTarget) {
-        cleanups.push(attachZoomListeners(eventTarget, { stopPropagation: false }));
-      }
+      cleanups.push(attachZoomListeners(doc, { stopPropagation: false }));
 
-      if (doc) {
-        const nestedIframes = new Map<HTMLIFrameElement, () => void>();
-        const watchNested = (child: HTMLIFrameElement) => {
-          if (nestedIframes.has(child)) return;
-          watchIframe(child);
-          nestedIframes.set(child, () => unwatchIframe(child));
-        };
-        for (const child of collectIframesInSubtree(doc)) {
+      const nestedIframes = new Map<HTMLIFrameElement, () => void>();
+      const watchNested = (child: HTMLIFrameElement) => {
+        if (nestedIframes.has(child)) return;
+        watchIframe(child);
+        nestedIframes.set(child, () => unwatchIframe(child));
+      };
+
+      safeRun(() => {
+        for (const child of collectIframesInSubtree(doc!)) {
           watchNested(child);
         }
-        if (typeof MutationObserver !== 'undefined') {
-          const docObserver = new MutationObserver((mutations) => {
-            for (const m of mutations) {
-              for (const added of m.addedNodes) {
-                for (const child of collectIframesInSubtree(added)) {
-                  watchNested(child);
-                }
+      });
+
+      if (typeof MutationObserver !== 'undefined') {
+        const docObserver = new MutationObserver((mutations) => {
+          for (const m of mutations) {
+            for (const added of m.addedNodes) {
+              for (const child of collectIframesInSubtree(added)) {
+                watchNested(child);
               }
-              for (const removed of m.removedNodes) {
-                for (const child of collectIframesInSubtree(removed)) {
-                  const nestedCleanup = nestedIframes.get(child);
-                  if (nestedCleanup) {
-                    nestedIframes.delete(child);
-                    nestedCleanup();
-                  }
+            }
+            for (const removed of m.removedNodes) {
+              for (const child of collectIframesInSubtree(removed)) {
+                const nestedCleanup = nestedIframes.get(child);
+                if (nestedCleanup) {
+                  nestedIframes.delete(child);
+                  safeRun(nestedCleanup);
                 }
               }
             }
-          });
-          docObserver.observe(doc, { childList: true, subtree: true });
-          cleanups.push(() => docObserver.disconnect());
-        }
-        cleanups.push(() => {
-          for (const fn of nestedIframes.values()) fn();
-          nestedIframes.clear();
+          }
         });
+        safeRun(() => docObserver.observe(doc!, { childList: true, subtree: true }));
+        cleanups.push(() => docObserver.disconnect());
       }
 
+      cleanups.push(() => {
+        for (const fn of nestedIframes.values()) {
+          safeRun(fn);
+        }
+        nestedIframes.clear();
+      });
+
       innerCleanup = () => {
-        for (const fn of cleanups) fn();
+        for (const fn of cleanups) {
+          safeRun(fn);
+        }
       };
     };
 
@@ -184,7 +193,7 @@ export function installIframeZoomGuard(hostContainer: HTMLElement | null): () =>
     bindFrameDocument();
 
     watchedIframes.set(iframe, () => {
-      iframe.removeEventListener('load', onLoad);
+      safeRun(() => iframe.removeEventListener('load', onLoad));
       clearInner();
     });
   };
@@ -214,9 +223,9 @@ export function installIframeZoomGuard(hostContainer: HTMLElement | null): () =>
 
   return () => {
     disposed = true;
-    hostObserver?.disconnect();
+    safeRun(() => hostObserver?.disconnect());
     for (const cleanup of watchedIframes.values()) {
-      cleanup();
+      safeRun(cleanup);
     }
     watchedIframes.clear();
   };
