@@ -9,7 +9,7 @@
 
 export type SqlToken =
   | { kind: 'word'; raw: string; upper: string }
-  | { kind: 'quoted'; raw: string; value: string }
+  | { kind: 'quoted'; raw: string; value: string | null }
   | { kind: 'string' }
   | { kind: 'dollar' }
   | { kind: 'number'; raw: string }
@@ -71,6 +71,79 @@ function matchDollarTag(sql: string, pos: number): string | null {
     }
   }
   return sql.slice(pos, end + 1);
+}
+
+function scanUescapeClause(sql: string, pos: number): { escapeChar: string; endPos: number } | null {
+  let k = pos;
+  while (k < sql.length && /\s/.test(sql[k])) k += 1;
+  if (!/^UESCAPE(?![A-Za-z0-9_$\u0080-\uFFFF])/i.test(sql.slice(k))) {
+    return null;
+  }
+  k += 7;
+  while (k < sql.length && /\s/.test(sql[k])) k += 1;
+  if (sql[k] !== "'") return null;
+  k += 1;
+  let esc = '';
+  while (k < sql.length) {
+    if (sql[k] === "'") {
+      if (sql[k + 1] === "'") {
+        esc += "'";
+        k += 2;
+        continue;
+      }
+      k += 1;
+      break;
+    }
+    esc += sql[k];
+    k += 1;
+  }
+  return { escapeChar: esc.length === 1 ? esc : '\\', endPos: k };
+}
+
+function decodePgUnicodeEscapes(rawBody: string, escapeChar: string): string | null {
+  if (!escapeChar || escapeChar.length !== 1) return null;
+  let out = '';
+  for (let idx = 0; idx < rawBody.length; ) {
+    const c = rawBody[idx];
+    if (c !== escapeChar) {
+      out += c;
+      idx += 1;
+      continue;
+    }
+    if (rawBody[idx + 1] === escapeChar) {
+      out += escapeChar;
+      idx += 2;
+      continue;
+    }
+    if (rawBody[idx + 1] === '+') {
+      const hex = rawBody.slice(idx + 2, idx + 8);
+      if (!/^[0-9a-fA-F]{6}$/.test(hex)) return null;
+      const cp = Number.parseInt(hex, 16);
+      if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return null;
+      out += String.fromCodePoint(cp);
+      idx += 8;
+      continue;
+    }
+    const hex4 = rawBody.slice(idx + 1, idx + 5);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex4)) return null;
+    const code = Number.parseInt(hex4, 16);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      // Surrogate pair (\D8XX\DCXX)
+      if (rawBody[idx + 5] === escapeChar && /^[0-9a-fA-F]{4}$/.test(rawBody.slice(idx + 6, idx + 10))) {
+        const low = Number.parseInt(rawBody.slice(idx + 6, idx + 10), 16);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          out += String.fromCharCode(code, low);
+          idx += 10;
+          continue;
+        }
+      }
+      return null;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return null;
+    out += String.fromCodePoint(code);
+    idx += 5;
+  }
+  return out;
 }
 
 function isSqlRoutineHeader(tokens: SqlToken[]): boolean {
@@ -169,13 +242,15 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       }
     }
 
-    // Single-quoted string literal ('...' or E'...')
+    // Single-quoted string literal ('...', E'...', U&'...' [UESCAPE 'c'])
     if (
       ch === "'"
       || ((ch === 'e' || ch === 'E') && next === "'" && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
+      || ((ch === 'u' || ch === 'U') && next === '&' && sql[i + 2] === "'" && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
     ) {
-      const isEscaped = ch !== "'";
-      i += isEscaped ? 2 : 1;
+      const isEscaped = ch === 'e' || ch === 'E';
+      const isUnicodeStr = (ch === 'u' || ch === 'U') && next === '&';
+      i += isUnicodeStr ? 3 : isEscaped ? 2 : 1;
       while (i < sql.length) {
         if (isEscaped && sql[i] === '\\') {
           i += 2;
@@ -191,6 +266,12 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
         }
         i += 1;
       }
+      if (isUnicodeStr) {
+        const uescape = scanUescapeClause(sql, i);
+        if (uescape) {
+          i = uescape.endPos;
+        }
+      }
       strippedBuf += " '' ";
       tokens.push({ kind: 'string' });
       if (atomicDepth > 0) {
@@ -200,27 +281,39 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       continue;
     }
 
-    // Double-quoted identifier ("...") — preserves exact case after unescaping `""`
-    if (ch === '"') {
+    // Double-quoted identifier ("..." or U&"..." [UESCAPE 'c'])
+    if (
+      ch === '"'
+      || ((ch === 'u' || ch === 'U') && next === '&' && sql[i + 2] === '"' && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
+    ) {
       const start = i;
-      i += 1;
-      let value = '';
+      const isUnicodeIdent = (ch === 'u' || ch === 'U') && next === '&';
+      i += isUnicodeIdent ? 3 : 1;
+      let rawBody = '';
       while (i < sql.length) {
         if (sql[i] === '"') {
           if (sql[i + 1] === '"') {
-            value += '"';
+            rawBody += '"';
             i += 2;
             continue;
           }
           i += 1;
           break;
         }
-        value += sql[i];
+        rawBody += sql[i];
         i += 1;
+      }
+      let resolvedValue: string | null = rawBody;
+      if (isUnicodeIdent) {
+        const uescape = scanUescapeClause(sql, i);
+        if (uescape) {
+          i = uescape.endPos;
+        }
+        resolvedValue = decodePgUnicodeEscapes(rawBody, uescape?.escapeChar ?? '\\');
       }
       const rawIdent = sql.slice(start, i);
       strippedBuf += rawIdent;
-      tokens.push({ kind: 'quoted', raw: rawIdent, value });
+      tokens.push({ kind: 'quoted', raw: rawIdent, value: resolvedValue });
       if (atomicDepth > 0) {
         atInnerStmtStart = false;
         innerStartedWithBegin = false;

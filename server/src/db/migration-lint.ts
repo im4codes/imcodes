@@ -79,14 +79,15 @@ function isPunct(tok: SqlToken | undefined, ch: string): boolean {
 /**
  * PostgreSQL folds ONLY ASCII unquoted identifiers (`A-Z` -> `a-z`) and preserves exact case
  * and non-ASCII characters inside double-quoted identifiers (`"Users"` !== `users`, while `Users` === `users`).
+ * Returns `null` for quoted Unicode-escaped identifiers whose name could not be resolved reliably.
  */
-function normalizeIdentToken(tok: Extract<SqlToken, { kind: 'word' | 'quoted' }>): string {
+function normalizeIdentToken(tok: Extract<SqlToken, { kind: 'word' | 'quoted' }>): string | null {
   return tok.kind === 'quoted' ? tok.value : foldAsciiLower(tok.raw);
 }
 
 interface ParsedTableIdentity {
-  /** Collision-free canonical `[schema, table]` identity key. */
-  key: string;
+  /** Collision-free canonical `[schema, table]` identity key, or `null` when indeterminate. */
+  key: string | null;
   display: string;
   nextIdx: number;
 }
@@ -96,14 +97,17 @@ function parseTableIdentity(tokens: SqlToken[], idx: number): ParsedTableIdentit
   if (!isIdentToken(first)) return null;
   if (isPunct(tokens[idx + 1], '.') && isIdentToken(tokens[idx + 2])) {
     const second = tokens[idx + 2] as Extract<SqlToken, { kind: 'word' | 'quoted' }>;
+    const schemaNorm = normalizeIdentToken(first);
+    const tableNorm = normalizeIdentToken(second);
     return {
-      key: JSON.stringify([normalizeIdentToken(first), normalizeIdentToken(second)]),
+      key: schemaNorm !== null && tableNorm !== null ? JSON.stringify([schemaNorm, tableNorm]) : null,
       display: `${first.raw}.${second.raw}`,
       nextIdx: idx + 3,
     };
   }
+  const tableNorm = normalizeIdentToken(first);
   return {
-    key: JSON.stringify([null, normalizeIdentToken(first)]),
+    key: tableNorm !== null ? JSON.stringify([null, tableNorm]) : null,
     display: first.raw,
     nextIdx: idx + 1,
   };
@@ -263,6 +267,33 @@ function skipReferencesClause(action: SqlToken[], refIdx: number): number {
   return pos - 1;
 }
 
+function skipGeneratedClause(action: SqlToken[], genIdx: number): number {
+  let pos = genIdx + 1;
+  if (wordAt(action, pos) === 'ALWAYS') {
+    pos += 1;
+  } else if (wordAt(action, pos) === 'BY' && wordAt(action, pos + 1) === 'DEFAULT') {
+    pos += 2;
+  } else {
+    return genIdx;
+  }
+
+  if (wordAt(action, pos) !== 'AS') {
+    return pos - 1;
+  }
+  pos += 1;
+
+  if (wordAt(action, pos) === 'IDENTITY') {
+    pos += 1;
+    pos = skipBalancedParens(action, pos);
+  } else if (isPunct(action[pos], '(')) {
+    pos = skipBalancedParens(action, pos);
+    if (wordAt(action, pos) === 'STORED' || wordAt(action, pos) === 'VIRTUAL') {
+      pos += 1;
+    }
+  }
+  return pos - 1;
+}
+
 function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
   if (wordAt(action, 0) !== 'ADD') return false;
   let pos = 1;
@@ -296,7 +327,6 @@ function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
   let depth = 0;
   let hasNotNull = false;
   let hasDefault = false;
-  let hasGenerated = false;
 
   for (let i = pos; i < action.length; i += 1) {
     const tok = action[i];
@@ -322,6 +352,12 @@ function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
       i = skipReferencesClause(action, i);
       continue;
     }
+    if (tok.upper === 'GENERATED') {
+      // Skip `GENERATED [ALWAYS | BY DEFAULT] AS ...` so `BY DEFAULT` is never treated as a
+      // column DEFAULT and STORED/IDENTITY NOT NULL columns on existing tables remain gated.
+      i = skipGeneratedClause(action, i);
+      continue;
+    }
     if (tok.upper === 'NOT' && wordAt(action, i + 1) === 'NULL') {
       hasNotNull = true;
       i += 1;
@@ -329,17 +365,10 @@ function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
     }
     if (tok.upper === 'DEFAULT') {
       hasDefault = true;
-      continue;
-    }
-    if (
-      tok.upper === 'GENERATED'
-      && (wordAt(action, i + 1) === 'ALWAYS' || (wordAt(action, i + 1) === 'BY' && wordAt(action, i + 2) === 'DEFAULT'))
-    ) {
-      hasGenerated = true;
     }
   }
 
-  return hasNotNull && !hasDefault && !hasGenerated;
+  return hasNotNull && !hasDefault;
 }
 
 function formatTokenList(tokens: SqlToken[]): string {
@@ -427,7 +456,7 @@ export function lintMigrationSql(
     // Rule: require-concurrent-index
     const idxTarget = extractNonConcurrentIndexTarget(tokens);
     if (idxTarget) {
-      if (!createdTablesInFile.has(idxTarget.key)) {
+      if (idxTarget.key === null || !createdTablesInFile.has(idxTarget.key)) {
         recordViolation(
           'require-concurrent-index',
           `CREATE INDEX on existing table "${idxTarget.display}" must use CONCURRENTLY (with \`-- imcodes:no-transaction\`)`,
@@ -456,7 +485,7 @@ export function lintMigrationSql(
         pos = targetTable.nextIdx;
         if (isPunct(tokens[pos], '*')) pos += 1;
         const actions = splitActionTokenGroups(tokens.slice(pos));
-        const tableCreatedHere = createdTablesInFile.has(targetTable.key);
+        const tableCreatedHere = targetTable.key !== null && createdTablesInFile.has(targetTable.key);
 
         for (const actionTokens of actions) {
           const actionText = formatTokenList(actionTokens);
