@@ -256,11 +256,28 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(extractChatFileReferences(
       '`/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn`',
     )).toEqual([]);
+    expect(extractChatFileReferences(
+      '`/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com`',
+    )).toEqual([]);
+    expect(extractChatFileReferences('`Host：slardar-Cd.feishu.cn/report.pdf`')).toEqual([]);
+    expect(extractChatFileReferences('`/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn/report.pdf`')).toEqual([]);
     expect(resolveDelimitedChatFileReference('/home/user/报告：最终稿.pdf', { allowSpaces: true })).toBe(
       '/home/user/报告：最终稿.pdf',
     );
     expect(extractChatFileReferences('`/home/user/报告：最终稿.pdf`')).toEqual([
       '/home/user/报告：最终稿.pdf',
+    ]);
+    expect(findChatFileReferencesInText('/tmp/报告：最终版.pdf').map((m) => m.path)).toEqual([
+      '/tmp/报告：最终版.pdf',
+    ]);
+    expect(extractChatFileReferences('`/tmp/报告：最终版.pdf`')).toEqual([
+      '/tmp/报告：最终版.pdf',
+    ]);
+    expect(findChatFileReferencesInText('/opt/app/example.com/config.json').map((m) => m.path)).toEqual([
+      '/opt/app/example.com/config.json',
+    ]);
+    expect(extractChatFileReferences('/opt/app/example.com/config.json')).toEqual([
+      '/opt/app/example.com/config.json',
     ]);
     expect(resolveDelimitedChatFileReference('/usr/bin/curl https://example.com/report.pdf', { allowSpaces: true })).toBeNull();
   });

@@ -674,6 +674,9 @@ export function resolveDelimitedChatFileReference(
   const trimmed = rawInput.trim().replace(/^`+|`+$/g, '').trim();
   if (!trimmed || /[\r\n`]/.test(trimmed)) return null;
   if (containsHardNonLocalReference(trimmed)) return null;
+  if ((/[/\\]\s/.test(trimmed) || !hasExplicitLocalPathPrefix(trimmed)) && findNonLocalReferenceRanges(trimmed).length > 0) {
+    return null;
+  }
   const normalized = normalizeChatFileReference(trimmed);
   if (!normalized || !isValidChatFileReference(normalized, options)) return null;
   const basename = normalized.split(/[/\\]/).pop() ?? '';

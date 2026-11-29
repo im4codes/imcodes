@@ -1117,5 +1117,49 @@ describe('streaming render mode', () => {
     fireEvent.click(cjkColonDls[0]!);
     expect(onPathClick).toHaveBeenCalledWith('/home/user/报告：最终稿.pdf');
     expect(onDownload).toHaveBeenCalledWith('/home/user/报告：最终稿.pdf');
+
+    onUrlClick.mockClear();
+    const backtickMimicRendered = render(
+      <ChatMarkdown
+        text="`/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com`"
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onUrlClick={onUrlClick}
+      />,
+    );
+    expect(backtickMimicRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    expect(backtickMimicRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    const backtickMimicLinks = Array.from(backtickMimicRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(backtickMimicLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'slardar-Cd.feishu.cn', href: 'https://slardar-Cd.feishu.cn' },
+      { text: 'store.steampowered.com', href: 'https://store.steampowered.com' },
+    ]);
+
+    const backtickHostPathRendered = render(
+      <ChatMarkdown
+        text="`Host：slardar-Cd.feishu.cn/report.pdf`"
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onUrlClick={onUrlClick}
+      />,
+    );
+    expect(backtickHostPathRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    expect(backtickHostPathRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    const backtickHostPathLinks = Array.from(backtickHostPathRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(backtickHostPathLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'slardar-Cd.feishu.cn/report.pdf', href: 'https://slardar-Cd.feishu.cn/report.pdf' },
+    ]);
+
+    const brainLocalPaths = render(
+      <ChatMarkdown
+        text={'/tmp/报告：最终版.pdf\n\n/opt/app/example.com/config.json'}
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+      />,
+    );
+    expect(
+      Array.from(brainLocalPaths.container.querySelectorAll('.chat-path-link')).map((el) => el.textContent),
+    ).toEqual(['/tmp/报告：最终版.pdf', '/opt/app/example.com/config.json']);
+    expect(brainLocalPaths.container.querySelectorAll('.chat-dl-btn')).toHaveLength(2);
   });
 });
