@@ -3216,6 +3216,7 @@ export async function downloadAttachmentToCenter(
           // so the store resets preparation byte counters cleanly before actual disk progress begins.
           updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.HTTP, DOWNLOAD_TRANSFER_STATUS.TRANSFERRING, Date.now(), signal);
           let r2SourceError: unknown = null;
+          let r2WriterAborted = true;
           try {
             const outcome = await writeDownloadDestinationWithFallback({
               transferId: transfer.id,
@@ -3248,11 +3249,15 @@ export async function downloadAttachmentToCenter(
                 }
               },
               fallbackToBrowser: () => handoffR2Download(r2Url, signal),
+              onAbortCleanup: (aborted) => {
+                r2WriterAborted = aborted;
+              },
             });
             if (outcome === 'completed' || outcome === 'canceled' || outcome === 'fallback') return;
           } catch (r2Err) {
             if (
-              r2Err !== r2SourceError
+              !r2WriterAborted
+              || r2Err !== r2SourceError
               || isR2TerminalError(r2Err, signal)
               || isDownloadTransferPaused(transfer.id)
             ) {
@@ -4602,11 +4607,15 @@ async function streamCloudDocResponse(
             ? (value as Uint8Array<ArrayBuffer>)
             : new Uint8Array(value);
           await onChunk(view);
+          if (signal.aborted) {
+            await reader.cancel().catch(() => undefined);
+            return false;
+          }
           loadedBytes += value.byteLength;
           reportDownloadTransferProgress(transferId, loadedBytes, totalBytes, Date.now(), signal);
         }
       }
-      return true;
+      return !signal.aborted;
     } catch (err) {
       await reader.cancel().catch(() => undefined);
       throw err;

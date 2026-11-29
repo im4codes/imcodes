@@ -56,8 +56,9 @@ export async function writeDownloadDestinationWithFallback(options: {
   signal: AbortSignal;
   writeTo: (writer: FileSystemWritableFileStreamLike) => Promise<boolean>;
   fallbackToBrowser: () => Promise<void>;
+  onAbortCleanup?: (aborted: boolean) => void;
 }): Promise<'completed' | 'canceled' | 'fallback'> {
-  const { transferId, destination, signal, writeTo, fallbackToBrowser } = options;
+  const { transferId, destination, signal, writeTo, fallbackToBrowser, onAbortCleanup } = options;
   let writer: FileSystemWritableFileStreamLike | null = null;
   const triggerRefusalFallback = async (): Promise<'fallback' | 'canceled'> => {
     if (writer) {
@@ -131,8 +132,14 @@ export async function writeDownloadDestinationWithFallback(options: {
     return 'completed';
   } catch (err) {
     if (writer) {
-      await writer.abort().catch(() => undefined);
+      let abortedCleanly = true;
+      try {
+        await writer.abort(err);
+      } catch {
+        abortedCleanly = false;
+      }
       writer = null;
+      onAbortCleanup?.(abortedCleanly);
     }
     if (err instanceof DestinationSinkError) {
       const sinkErr = err.sinkCause;

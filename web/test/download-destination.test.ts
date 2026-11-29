@@ -1100,6 +1100,38 @@ describe('PC App download destination bridge', () => {
       expect(mismatchWriter.abort).toHaveBeenCalledTimes(1);
       expect(mismatchWriter.close).not.toHaveBeenCalled();
       expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // 5. PC App abortWriter rejecting on R2 mid-stream drop must NOT open a second HTTP writer
+      __resetDownloadTransfersForTests();
+      const abortRejectDownloads = {
+        pickSaveFile: vi.fn(async () => ({ canceled: false as const, handleId: 'h-abort-rej', name: 'abort-rej.bin' })),
+        openWriter: vi.fn(async () => ({ writerId: 'w-abort-rej' })),
+        writeChunk: vi.fn(async ({ chunk }: { chunk: Uint8Array | ArrayBuffer }) => ({
+          bytesWritten: chunk.byteLength,
+          position: chunk.byteLength,
+        })),
+        closeWriter: vi.fn(async () => undefined),
+        abortWriter: vi.fn(async () => { throw new Error('abort_ipc_failed'); }),
+        getFileSize: vi.fn(async () => ({ size: 0, name: 'abort-rej.bin' })),
+      };
+      vi.stubGlobal('__IMCODES_PC_APP__', { isElectron: true, downloads: abortRejectDownloads });
+      const pcAbortRejDest = await selectPreviewDownloadDestination('abort-rej.bin');
+      let pulledRej = 0;
+      fetchSpy.mockReset()
+        .mockResolvedValueOnce(new Response(r2ReadyBody(), { status: 200 }))
+        .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            pulledRej += 1;
+            if (pulledRej === 1) controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+            else controller.error(new TypeError('r2 stream broke'));
+          },
+        }), { status: 200, headers: { 'content-length': '8' } }));
+      await expect(api.downloadAttachmentToCenter('srv-1', 'att-abort-rej', 'abort-rej.bin', undefined, pcAbortRejDest))
+        .rejects.toThrow('r2 stream broke');
+      expect(abortRejectDownloads.openWriter).toHaveBeenCalledTimes(1);
+      expect(abortRejectDownloads.abortWriter).toHaveBeenCalledTimes(1);
+      expect(abortRejectDownloads.closeWriter).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
     } finally {
       localStorage.clear();
       setServerR2RelayEnabled(false);

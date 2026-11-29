@@ -1169,6 +1169,20 @@ describe('RemoteDesktopPanel mobile gestures', () => {
     );
     expect(container.textContent).toContain('upload.transport.direct');
     expect(fileApiMocks.downloadAttachment).not.toHaveBeenCalled();
+
+    const callOpts = directTransferMocks.downloadPreviewWithDirectFallback.mock.calls.at(-1)?.[0] as {
+      httpFallback?: () => Promise<void>;
+    };
+    expect(typeof callOpts.httpFallback).toBe('function');
+    fileApiMocks.downloadAttachment.mockResolvedValueOnce(undefined);
+    await callOpts.httpFallback!();
+    expect(fileApiMocks.downloadAttachment).toHaveBeenCalledWith(
+      'server-1',
+      'direct-handle-1',
+      undefined,
+      expect.any(AbortSignal),
+      { skipR2Fallback: true },
+    );
   });
 
   it('offers Show in folder, and no web-address Open file, on a finished fetch saved through the picker', async () => {

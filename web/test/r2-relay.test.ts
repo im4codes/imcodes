@@ -1,5 +1,32 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FILE_RELAY_MODE, R2_RELAY_PHASE } from '@shared/r2-relay.js';
+
+const capacitorState = vi.hoisted(() => ({
+  isNative: false,
+  platform: 'web',
+  pluginsAvailable: false,
+  browserOpen: vi.fn(async () => undefined),
+  shareCalls: vi.fn(async () => undefined),
+  fsWriteCalls: vi.fn(async () => ({ uri: 'file:///cache/item' })),
+}));
+
+vi.mock('@capacitor/core', () => ({
+  Capacitor: {
+    isNativePlatform: () => capacitorState.isNative,
+    getPlatform: () => capacitorState.platform,
+    isPluginAvailable: () => capacitorState.pluginsAvailable,
+  },
+  registerPlugin: (name: string) => (
+    name === 'Filesystem'
+      ? { writeFile: capacitorState.fsWriteCalls, deleteFile: vi.fn(async () => undefined) }
+      : { share: capacitorState.shareCalls }
+  ),
+}));
+
+vi.mock('@capacitor/browser', () => ({
+  Browser: { open: capacitorState.browserOpen },
+}));
+
 import { saveFileRelayMode, readFileRelayMode, setServerR2RelayEnabled } from '../src/r2-relay-preference.js';
 import { configureExpectedUserId, prepareR2AttachmentDownload, tryUploadR2File, isR2RelaySelected, downloadAttachment, uploadFile } from '../src/api.js';
 import { beginDownloadTransfer, getDownloadTransfers, __resetDownloadTransfersForTests, cancelDownloadTransfer,
@@ -632,5 +659,135 @@ describe('auditor R2 boundary counterexamples', () => {
     expect(dirResult.attachment.id).toBe('att-http-fallback');
     expect(fetchMock).not.toHaveBeenCalled();
     expect(open).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('auditor round 2 R2 resume boundaries', () => {
+  it('uses Browser.open signed URL handoff on supported Android instead of WebView fetch/Blob buffering', async () => {
+    const { downloadPreviewWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const readyBody = () => JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: 'https://r2.example/android-large.bin' }) + '\n';
+    const prevGlobalCap = (globalThis as { Capacitor?: unknown }).Capacitor;
+    capacitorState.isNative = true;
+    capacitorState.platform = 'android';
+    capacitorState.pluginsAvailable = true;
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: () => true,
+    };
+    try {
+      // A. Checked R2RelayToggle -> Browser.open once, single R2 POST, zero WebView R2 GET or Blob/Share
+      saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+      capacitorState.browserOpen.mockClear();
+      capacitorState.fsWriteCalls.mockClear();
+      capacitorState.shareCalls.mockClear();
+      fetchMock.mockReset().mockResolvedValueOnce(new Response(readyBody(), { status: 200 }));
+      await downloadPreviewWithDirectFallback({
+        ws: {} as never,
+        serverId: 'srv',
+        previewHandle: 'h-android-toggle',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]![0]).toContain('/r2-relay/downloads/h-android-toggle');
+      expect(capacitorState.browserOpen).toHaveBeenCalledTimes(1);
+      expect(capacitorState.browserOpen).toHaveBeenCalledWith({ url: 'https://r2.example/android-large.bin' });
+      expect(capacitorState.fsWriteCalls).not.toHaveBeenCalled();
+      expect(capacitorState.shareCalls).not.toHaveBeenCalled();
+
+      // B. Explicit preferRelay & auto R2 fallback (toggle OFF, no Direct) also use Browser.open once
+      saveFileRelayMode('user-a', FILE_RELAY_MODE.DIRECT);
+      capacitorState.browserOpen.mockClear();
+      fetchMock.mockReset().mockResolvedValueOnce(new Response(readyBody(), { status: 200 }));
+      await downloadPreviewWithDirectFallback({
+        ws: {} as never,
+        serverId: 'srv',
+        previewHandle: 'h-android-auto',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(capacitorState.browserOpen).toHaveBeenCalledTimes(1);
+
+      capacitorState.browserOpen.mockClear();
+      fetchMock.mockReset().mockResolvedValueOnce(new Response(readyBody(), { status: 200 }));
+      await downloadPreviewWithDirectFallback({
+        ws: {} as never,
+        serverId: 'srv',
+        previewHandle: 'h-android-explicit',
+        preferRelay: true,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(capacitorState.browserOpen).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prevGlobalCap === undefined) delete (globalThis as { Capacitor?: unknown }).Capacitor;
+      else (globalThis as { Capacitor?: unknown }).Capacitor = prevGlobalCap;
+      capacitorState.isNative = false;
+      capacitorState.platform = 'web';
+      capacitorState.pluginsAvailable = false;
+    }
+  });
+
+  it('aborts and rejects without closing when canceled during the final buffered writable.write', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+    const { downloadPreviewWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const { isFileUploadCanceled } = await import('../src/download-destination.js');
+    const readyBody = JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: 'https://r2.example/buffered-cancel.bin' }) + '\n';
+    const controller = new AbortController();
+    fetchMock.mockReset()
+      .mockResolvedValueOnce(new Response(readyBody, { status: 200 }))
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3, 4]), { status: 200, headers: { 'content-length': '4' } }));
+
+    const abortMock = vi.fn(async () => undefined);
+    const closeMock = vi.fn(async () => undefined);
+    const writeMock = vi.fn(async () => {
+      // Cancel fires during the final buffered chunk write before reader.read() sees { done: true }
+      controller.abort();
+    });
+    const dest = { handle: { createWritable: vi.fn(async () => ({ write: writeMock, close: closeMock, abort: abortMock })) } };
+
+    let caught: unknown;
+    try {
+      await downloadPreviewWithDirectFallback({
+        ws: {} as never,
+        serverId: 'srv',
+        previewHandle: 'h-final-write-cancel',
+        destination: dest,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(isFileUploadCanceled(caught)).toBe(true);
+    expect(writeMock).toHaveBeenCalledTimes(1);
+    expect(abortMock).toHaveBeenCalledTimes(1);
+    expect(closeMock).not.toHaveBeenCalled();
+  });
+
+  it('does not open a second HTTP writer when R2 stream drops and writable.abort rejects', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+    const { downloadPreviewWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const readyBody = JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: 'https://r2.example/abort-reject.bin' }) + '\n';
+    let pulled = 0;
+    fetchMock.mockReset()
+      .mockResolvedValueOnce(new Response(readyBody, { status: 200 }))
+      .mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled += 1;
+          if (pulled === 1) controller.enqueue(new Uint8Array([5, 6]));
+          else controller.error(new TypeError('r2 socket reset'));
+        },
+      }), { status: 200, headers: { 'content-length': '4' } }));
+
+    const createWritable = vi.fn(async () => ({
+      write: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => { throw new Error('abort_failed'); }),
+    }));
+    await expect(downloadPreviewWithDirectFallback({
+      ws: {} as never,
+      serverId: 'srv',
+      previewHandle: 'h-abort-reject',
+      destination: { handle: { createWritable } },
+    })).rejects.toThrow('r2 socket reset');
+    expect(createWritable).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

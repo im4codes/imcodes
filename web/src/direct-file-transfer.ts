@@ -3081,6 +3081,11 @@ async function committedDestinationBytes(destination: DirectPreviewDownloadDesti
   }
 }
 
+type PrepareR2DownloadOutcome =
+  | { status: 'ready'; url: string }
+  | { status: 'inapplicable' }
+  | { status: 'failed' };
+
 export async function downloadPreviewWithDirectFallback(options: {
   ws: WsClient;
   serverId: string;
@@ -3096,10 +3101,10 @@ export async function downloadPreviewWithDirectFallback(options: {
   onSaveReady?: (save: () => Promise<void>) => void;
   preferRelay?: boolean;
 }): Promise<void> {
-  const tryPrepareR2 = async (): Promise<string | null> => {
-    if (!isServerR2RelayEnabled()) return null;
+  const tryPrepareR2 = async (): Promise<PrepareR2DownloadOutcome> => {
+    if (!isServerR2RelayEnabled()) return { status: 'inapplicable' };
     try {
-      return await prepareR2AttachmentDownload(
+      const url = await prepareR2AttachmentDownload(
         options.serverId,
         options.previewHandle,
         options.sessionName,
@@ -3110,17 +3115,20 @@ export async function downloadPreviewWithDirectFallback(options: {
         },
         { allowServerR2: true },
       );
+      return url ? { status: 'ready', url } : { status: 'inapplicable' };
     } catch (error) {
       if (isR2FallbackTerminalError(error, options.signal)) throw error;
-      return null;
+      return { status: 'failed' };
     }
   };
 
   const runR2Download = async (
     r2Url: string,
-    targetDestination: DirectPreviewDownloadDestination | null | undefined,
-    nativeSink: NativeBlobDownloadSink | null,
+    targetDestination: DirectPreviewDownloadDestination | null,
   ): Promise<boolean> => {
+    if (options.signal?.aborted) {
+      throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false, 'download_canceled');
+    }
     if (!targetDestination) {
       options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
       await handoffR2Download(r2Url, options.signal);
@@ -3139,6 +3147,9 @@ export async function downloadPreviewWithDirectFallback(options: {
       } catch (openErr) {
         throw new R2SinkError(openErr, 'open');
       }
+      if (options.signal?.aborted) {
+        throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false, 'download_canceled');
+      }
       options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.HTTP);
       const response = await fetch(r2Url, { signal: options.signal, credentials: 'omit' });
       if (!response.ok) {
@@ -3151,16 +3162,29 @@ export async function downloadPreviewWithDirectFallback(options: {
       const reader = response.body.getReader();
       try {
         for (;;) {
-          const { done, value } = await reader.read(); if (done) break;
+          if (options.signal?.aborted) {
+            throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false, 'download_canceled');
+          }
+          const { done, value } = await reader.read();
+          if (options.signal?.aborted) {
+            throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false, 'download_canceled');
+          }
+          if (done) break;
           try {
             await writable.write(value);
           } catch (writeErr) {
             throw new R2SinkError(writeErr, 'write');
           }
+          if (options.signal?.aborted) {
+            throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false, 'download_canceled');
+          }
           loadedBytes += value.byteLength;
           options.onProgress?.({ loadedBytes, totalBytes });
         }
       } finally { await reader.cancel().catch(() => undefined); reader.releaseLock(); }
+      if (options.signal?.aborted) {
+        throw directError(DIRECT_FILE_TRANSFER_ERROR.CANCELED, false, 'download_canceled');
+      }
       if (totalBytes !== null && loadedBytes !== totalBytes) {
         throw directError(DIRECT_FILE_TRANSFER_ERROR.CHECKSUM_MISMATCH, false, R2_RELAY_ERROR.FAILED);
       }
@@ -3183,7 +3207,7 @@ export async function downloadPreviewWithDirectFallback(options: {
       }
       if (error instanceof R2SinkError) {
         const sinkFailure = wrapFileSystemWriteError(error.sinkCause, error.stage, 0);
-        if (isBrowserDownloadFallbackEligible(sinkFailure, nativeSink, options.signal, targetDestination)) {
+        if (isBrowserDownloadFallbackEligible(sinkFailure, null, options.signal, targetDestination)) {
           options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
           await handoffR2Download(r2Url, options.signal);
           return true;
@@ -3195,43 +3219,40 @@ export async function downloadPreviewWithDirectFallback(options: {
       }
       throw error;
     }
-    if (nativeSink) {
-      await presentNativeDownloadedBlob({
-        blob: nativeSink.takeCompletedBlob(),
-        suggestedName: options.suggestedName,
-        onSaveReady: options.onSaveReady,
-      });
-    }
     return true;
   };
 
   let r2FallbackAttempted = false;
-  const preferR2First = Boolean(options.preferRelay || isFileRelaySelected());
-  // Mobile WebViews have no File System Access picker. Give the existing P2P
-  // protocol an in-memory writable target, then pass the completed bytes to the
-  // embedded Capacitor Filesystem/Share bridge (or a fresh Web Share tap). The
-  // same sink is recreated for the one HTTP fallback, so partial P2P bytes are
-  // never mixed with fallback bytes.
-  const nativeBlobSink = isNative() && options.destination == null && canUseNativeFileShare()
+  let skipDirectForR2 = false;
+  const preferR2Requested = Boolean(options.preferRelay || isFileRelaySelected());
+  // Never create an in-memory WebView nativeBlobSink for R2 signed-URL handoffs;
+  // R2 uses system browser handoff when the caller has no real destination handle.
+  const callerDestination = options.destination === undefined
+    ? await selectPreviewDownloadDestination(options.suggestedName)
+    : options.destination;
+  const nativeBlobSink = callerDestination == null && isNative() && canUseNativeFileShare()
     ? createNativeBlobDownloadSink()
     : null;
-  const destination = nativeBlobSink?.destination ?? (options.destination === undefined
-    ? await selectPreviewDownloadDestination(options.suggestedName)
-    : options.destination);
-  if (preferR2First) {
-    r2FallbackAttempted = isServerR2RelayEnabled();
-    const r2Url = await tryPrepareR2();
-    if (r2Url && await runR2Download(r2Url, destination, nativeBlobSink)) {
-      return;
+  const destination = callerDestination ?? nativeBlobSink?.destination ?? null;
+  if (preferR2Requested && isServerR2RelayEnabled()) {
+    r2FallbackAttempted = true;
+    const prep = await tryPrepareR2();
+    if (prep.status === 'ready') {
+      if (await runR2Download(prep.url, callerDestination)) {
+        return;
+      }
+      skipDirectForR2 = true;
+    } else if (prep.status === 'failed') {
+      skipDirectForR2 = true;
     }
   }
   const runBrowserDownloadFallback = async () => {
     if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
       r2FallbackAttempted = true;
-      const r2Url = await tryPrepareR2();
-      if (r2Url) {
+      const prep = await tryPrepareR2();
+      if (prep.status === 'ready') {
         options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
-        await handoffR2Download(r2Url, options.signal);
+        await handoffR2Download(prep.url, options.signal);
         return;
       }
     }
@@ -3320,7 +3341,7 @@ export async function downloadPreviewWithDirectFallback(options: {
       });
     }
   };
-  if (!preferR2First && supportsPreviewDownload(options.ws)) {
+  if (!skipDirectForR2 && supportsPreviewDownload(options.ws)) {
     options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.CONNECTING);
     const { lease, release } = acquireLease(options.ws, options.serverId);
     try {
@@ -3363,8 +3384,8 @@ export async function downloadPreviewWithDirectFallback(options: {
       if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
         r2FallbackAttempted = true;
         options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.FALLING_BACK);
-        const r2Url = await tryPrepareR2();
-        if (r2Url && await runR2Download(r2Url, destination, nativeBlobSink)) {
+        const prep = await tryPrepareR2();
+        if (prep.status === 'ready' && await runR2Download(prep.url, callerDestination)) {
           clearDownloadResumeState(resumeStorageKey);
           return;
         }
@@ -3389,8 +3410,8 @@ export async function downloadPreviewWithDirectFallback(options: {
   }
   if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
     r2FallbackAttempted = true;
-    const r2Url = await tryPrepareR2();
-    if (r2Url && await runR2Download(r2Url, destination, nativeBlobSink)) {
+    const prep = await tryPrepareR2();
+    if (prep.status === 'ready' && await runR2Download(prep.url, callerDestination)) {
       clearDownloadResumeState(resumeStorageKey);
       return;
     }

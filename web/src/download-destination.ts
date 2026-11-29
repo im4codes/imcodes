@@ -186,7 +186,7 @@ function createPcAppDestinationHandle(
         async abort(): Promise<void> {
           if (settled) return;
           settled = true;
-          await downloads.abortWriter({ writerId }).catch(() => undefined);
+          await downloads.abortWriter({ writerId });
         },
       };
     },

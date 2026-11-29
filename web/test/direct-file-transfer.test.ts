@@ -5043,6 +5043,50 @@ describe('direct file transfer v2 browser broker', () => {
       })).rejects.toMatchObject({ code: DIRECT_FILE_TRANSFER_ERROR.INVALID_AUTHORITY });
       expect(apiMocks.prepareR2AttachmentDownload).not.toHaveBeenCalled();
       expect(apiMocks.streamAttachmentDownloadToWritable).not.toHaveBeenCalled();
+
+      // 9. Controlled node returning 204 on R2 download still uses Direct P2P (for both toggle ON and preferRelay=true),
+      //    and keeps r2FallbackAttempted=true so a subsequent Direct failure goes straight to HTTP with only 1 R2 POST
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      apiMocks.streamAttachmentDownloadToWritable.mockReset();
+      saveFileRelayMode('r2-direct-first-dl', FILE_RELAY_MODE.R2);
+      apiMocks.prepareR2AttachmentDownload.mockResolvedValueOnce(null);
+      const writerCtrl204 = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      await downloadPreviewWithDirectFallback({
+        ws: dlWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-controlled-204',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writerCtrl204) } },
+      });
+      expect(apiMocks.prepareR2AttachmentDownload).toHaveBeenCalledTimes(1);
+      expect(writerCtrl204.close).toHaveBeenCalledTimes(1);
+
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      apiMocks.prepareR2AttachmentDownload.mockResolvedValueOnce(null);
+      apiMocks.streamAttachmentDownloadToWritable.mockResolvedValueOnce(undefined);
+      const writerCtrlFail = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      await downloadPreviewWithDirectFallback({
+        ws: failDlWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-controlled-204-http',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writerCtrlFail) } },
+        preferRelay: true,
+      });
+      expect(apiMocks.prepareR2AttachmentDownload).toHaveBeenCalledTimes(1);
+      expect(apiMocks.streamAttachmentDownloadToWritable).toHaveBeenCalledTimes(1);
+
+      // 10. Explicit preferRelay=true download when server R2 is disabled still uses Direct P2P cleanly
+      setServerR2RelayEnabled(false);
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      const writerR2Off = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      await downloadPreviewWithDirectFallback({
+        ws: dlWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-prefer-r2-off',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writerR2Off) } },
+        preferRelay: true,
+      });
+      expect(apiMocks.prepareR2AttachmentDownload).not.toHaveBeenCalled();
+      expect(writerR2Off.close).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
       setServerR2RelayEnabled(false);
