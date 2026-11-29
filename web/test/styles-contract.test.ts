@@ -2402,4 +2402,19 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.cc-preset-env-key-input\s*\{[^}]*grid-column:\s*1\s*\/\s*-1[^}]*width:\s*100%[^}]*min-width:\s*0/);
     expect(mobileBlocks).toMatch(/\.cc-preset-env-val-input\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0/);
   });
+
+  it('positions the unified + upload menu above composer with viewport bounds and flips downward in mobile-expanded mode', () => {
+    const anchorRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu-anchor\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(anchorRule).toMatch(/position:\s*relative/);
+    expect(anchorRule).toMatch(/display:\s*inline-flex/);
+
+    const menuRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(menuRule).toMatch(/position:\s*absolute/);
+    expect(menuRule).toMatch(/bottom:\s*calc\(100%\s*\+\s*6px\)/);
+    expect(menuRule).toMatch(/right:\s*0/);
+    expect(menuRule).toMatch(/max-width:\s*calc\(var\(--imcodes-ui-vw,\s*100vw\)\s*-\s*24px\)/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.composer-upload-menu\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)/);
+  });
 });

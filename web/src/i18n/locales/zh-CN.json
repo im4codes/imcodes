@@ -2305,6 +2305,7 @@
   },
   "upload": {
     "upload_file": "上传文件",
+    "upload_menu": "上传附件或中转上传",
     "uploading": "上传中...",
     "upload_failed": "上传失败",
     "bg_notification_title": "正在后台上传文件",

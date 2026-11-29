@@ -1350,8 +1350,10 @@ describe('generic i18n coverage guard', () => {
     expect(titles.ru).toBe('IM.codes — Full-Stack AI-платформа · Твой AI-отряд');
   });
 
-  it('keeps all r2_relay keys present with full parity across all 7 locales', () => {
+  it('keeps all r2_relay and upload menu keys present with full parity and no raw R2 branding in upload/download labels across all 7 locales', () => {
     const keys = [
+      'upload.upload_file',
+      'upload.upload_menu',
       'r2_relay.route',
       'r2_relay.enable',
       'r2_relay.hint',
@@ -1368,6 +1370,9 @@ describe('generic i18n coverage guard', () => {
         expect(typeof val, `${locale}:${key}`).toBe('string');
         expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
       }
+      expect(String(readPath(messages, 'upload.upload_menu')), `${locale}:upload.upload_menu`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'r2_relay.upload_btn')), `${locale}:r2_relay.upload_btn`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'r2_relay.download_btn')), `${locale}:r2_relay.download_btn`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'r2_relay.eta'))).toContain('{{seconds}}');
     }
   });

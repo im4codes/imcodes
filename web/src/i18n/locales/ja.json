@@ -2305,6 +2305,7 @@
   },
   "upload": {
     "upload_file": "ファイルをアップロード",
+    "upload_menu": "ファイル添付・中継アップロード",
     "uploading": "アップロード中...",
     "upload_failed": "アップロード失敗",
     "bg_notification_title": "バックグラウンドでファイルをアップロード中",

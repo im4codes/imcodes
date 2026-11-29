@@ -12641,7 +12641,7 @@ afterEach(() => {
     expect(document.querySelectorAll('.quote-badge')).toHaveLength(1);
   });
 
-  it('renders independent Relay Upload button iff serverId && isServerR2RelayEnabled() and passes preferRelay=true', async () => {
+  it('merges normal and relay upload into a single + menu when r2RelayAvailable is true and preserves preferRelay=true vs direct upload', async () => {
     const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
     directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
     directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
@@ -12659,18 +12659,55 @@ afterEach(() => {
           quickData={makeQuickData() as any}
         />,
       );
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
       expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
       expect(screen.queryByTestId('composer-r2-upload-input')).toBeNull();
+
+      // Direct mode opens file picker immediately without a menu.
+      const normalInputDirect = container.querySelector('input[type="file"]') as HTMLInputElement;
+      const directClickSpy = vi.spyOn(normalInputDirect, 'click');
+      fireEvent.click(screen.getByTitle('upload_file'));
+      expect(directClickSpy).toHaveBeenCalledTimes(1);
 
       await act(async () => {
         setServerR2RelayEnabled(true);
       });
 
+      const menuBtn = screen.getByTestId('composer-upload-menu-btn');
+      expect(menuBtn.querySelector('svg.composer-upload-plus-icon')).toBeTruthy();
+      expect(menuBtn.textContent ?? '').not.toMatch(/R2/i);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
+
+      // Escape closes an open menu cleanly.
+      fireEvent.click(menuBtn);
+      const menu = screen.getByTestId('composer-upload-menu');
+      expect(menu.textContent ?? '').not.toMatch(/R2/i);
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Outside click closes an open menu cleanly.
+      fireEvent.click(menuBtn);
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+      fireEvent.mouseDown(document.body);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      fireEvent.click(menuBtn);
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+      fireEvent(document.body, new MouseEvent('pointerdown', { bubbles: true }));
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Relay upload option shows SVG relay icon without "R2" text, closes menu, and sends preferRelay=true.
+      fireEvent.click(menuBtn);
       const r2Btn = screen.getByTestId('composer-r2-upload-btn');
+      expect(r2Btn.querySelector('svg.composer-upload-relay-icon')).toBeTruthy();
+      expect(r2Btn.textContent ?? '').not.toMatch(/R2/i);
       const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
       const r2ClickSpy = vi.spyOn(r2Input, 'click');
       fireEvent.click(r2Btn);
       expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
       const file = new File(['r2-content'], 'relay.txt', { type: 'text/plain' });
       Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
@@ -12686,9 +12723,16 @@ afterEach(() => {
         }));
       });
 
-      // Normal upload button still omits preferRelay
+      // Re-open menu and trigger normal upload option -> closes menu and omits preferRelay.
       directFileTransferMocks.uploadFileWithDirectFallback.mockClear();
+      fireEvent.click(menuBtn);
+      const directBtn = screen.getByTestId('composer-upload-direct-btn');
       const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
+      const normalClickSpy = vi.spyOn(normalInput, 'click');
+      fireEvent.click(directBtn);
+      expect(normalClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
       const normalFile = new File(['direct-content'], 'direct.txt', { type: 'text/plain' });
       Object.defineProperty(normalInput, 'files', { configurable: true, value: [normalFile] });
       await act(async () => {
@@ -12699,6 +12743,60 @@ afterEach(() => {
         expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
       });
       expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+    } finally {
+      directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('renders a single + upload trigger in mobile embedded and multiline stacked modes without stacked R2 text', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
+    directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
+      ok: true,
+      attachment: { id: 'att-mob', serverId: 'srv-mob', daemonPath: '/tmp/mob.txt' },
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+      const { container } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-mob"
+          activeSession={makeSession({ name: 'mob-r2', runtimeType: 'transport' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      // Embedded mode: voice + single + menu anchor (only 2 trailing items, never 3; no R2↑ text)
+      const trailing = container.querySelector('.controls-composer-trailing-actions');
+      expect(trailing).toBeTruthy();
+      expect(trailing!.children).toHaveLength(2);
+      expect(screen.getAllByTestId('composer-upload-menu-btn')).toHaveLength(1);
+      expect(container.textContent ?? '').not.toContain('R2↑');
+
+      // Multiline stacked mode: single stacked + menu anchor + delivery toggle (2 items, never 3)
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
+      input.textContent = 'multiline text';
+      fireEvent.input(input);
+
+      expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+      const sideActions = container.querySelector('.composer-mobile-side-actions');
+      expect(sideActions).toBeTruthy();
+      expect(sideActions!.children).toHaveLength(2);
+      expect(screen.getAllByTestId('composer-upload-menu-btn')).toHaveLength(1);
+      expect(container.querySelector('.composer-mobile-side-actions .btn-attachment-mobile-stacked.composer-upload-trigger')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const r2ClickSpy = vi.spyOn(r2Input, 'click');
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
     } finally {
       directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
       setServerR2RelayEnabled(false);

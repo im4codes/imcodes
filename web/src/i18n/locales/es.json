@@ -2305,6 +2305,7 @@
   },
   "upload": {
     "upload_file": "Subir archivo",
+    "upload_menu": "Subir archivo o por retransmisión",
     "uploading": "Subiendo...",
     "upload_failed": "Error al subir",
     "bg_notification_title": "Subiendo archivos en segundo plano",

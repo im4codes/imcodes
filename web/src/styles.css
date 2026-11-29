@@ -1556,6 +1556,90 @@ html.native-ios-mac .chat-dl-btn {
   gap: 4px;
 }
 .composer-delivery-mode-mobile { width: 38px; height: 38px; padding: 0; border-radius: 10px; }
+.composer-upload-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+}
+.composer-upload-plus-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.composer-upload-relay-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.composer-upload-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 168px;
+  max-width: calc(var(--imcodes-ui-vw, 100vw) - 24px);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 10px;
+  background: linear-gradient(175deg, rgba(17, 27, 45, 0.98) 0%, rgba(10, 16, 27, 0.98) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.composer-upload-menu-item {
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #e2e8f0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.composer-upload-menu-item:hover:not(:disabled),
+.composer-upload-menu-item:active:not(:disabled),
+.composer-upload-menu-item:focus-visible {
+  background: rgba(8, 145, 178, 0.2);
+  border-color: rgba(34, 211, 238, 0.42);
+  color: #f8fafc;
+  outline: none;
+}
+.composer-upload-menu-icon {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: #67e8f9;
+  font-size: 14px;
+  line-height: 1;
+}
+.composer-upload-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .controls-queued-hint {
   margin: 0 8px 8px;
   padding: 8px 10px;
@@ -3462,6 +3546,10 @@ html.native-ios-mac .chat-dl-btn {
     right: 10px;
     bottom: auto;
     transform: none;
+  }
+  .controls-composer-mobile-expanded .composer-upload-menu {
+    bottom: auto;
+    top: calc(100% + 6px);
   }
   .controls-composer-mobile-expanded .btn-voice-embedded,
   .controls-composer-mobile-expanded .btn-attachment-embedded { height: 34px; }

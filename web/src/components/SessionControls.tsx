@@ -1044,6 +1044,131 @@ function ComposerDeliveryModeIcon({ append }: { append: boolean }) {
   );
 }
 
+function ComposerUploadPlusIcon() {
+  return (
+    <svg class="composer-upload-plus-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M10 4.25v11.5M4.25 10h11.5" />
+    </svg>
+  );
+}
+
+function ComposerRelayUploadIcon() {
+  return (
+    <svg class="composer-upload-relay-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d="M6.25 12.25h7.5a2.75 2.75 0 0 0 .35-5.48A3.85 3.85 0 0 0 6.75 6a2.85 2.85 0 0 0-.5 6.25Z" />
+      <path d="M10 15.75V7.75" />
+      <path d="M7.85 9.9 10 7.75l2.15 2.15" />
+      <circle cx="3.75" cy="15.75" r="1.25" />
+      <circle cx="16.25" cy="15.75" r="1.25" />
+      <path d="M4.85 14.85 6.95 12.6M15.15 14.85l-2.1-2.25" />
+    </svg>
+  );
+}
+
+interface ComposerUploadActionProps {
+  buttonClass: string;
+  r2RelayAvailable: boolean;
+  uploadMenuOpen: boolean;
+  onToggleMenu: () => void;
+  onDirectUpload: () => void;
+  onRelayUpload: () => void;
+  menuRef: { current: HTMLDivElement | null };
+  disabled: boolean;
+  uploading: boolean;
+  uploadingText: string;
+  uploadingGlyph: string;
+  directLabel: string;
+  relayLabel: string;
+  menuLabel: string;
+  preventPointerBlur?: boolean;
+}
+
+function ComposerUploadAction({
+  buttonClass,
+  r2RelayAvailable,
+  uploadMenuOpen,
+  onToggleMenu,
+  onDirectUpload,
+  onRelayUpload,
+  menuRef,
+  disabled,
+  uploading,
+  uploadingText,
+  uploadingGlyph,
+  directLabel,
+  relayLabel,
+  menuLabel,
+  preventPointerBlur = false,
+}: ComposerUploadActionProps) {
+  const preventFocusLoss = preventPointerBlur ? (e: { preventDefault(): void }) => e.preventDefault() : undefined;
+  if (!r2RelayAvailable) {
+    return (
+      <button
+        type="button"
+        class={buttonClass}
+        onPointerDown={preventFocusLoss}
+        onClick={onDirectUpload}
+        disabled={disabled}
+        title={uploading ? uploadingText : directLabel}
+        aria-label={uploading ? uploadingText : directLabel}
+      >
+        {uploading ? uploadingGlyph : '\u{1F4CE}'}
+      </button>
+    );
+  }
+  return (
+    <div ref={menuRef} class="composer-upload-menu-anchor">
+      <button
+        type="button"
+        class={`${buttonClass} composer-upload-trigger`}
+        data-testid="composer-upload-menu-btn"
+        aria-haspopup="menu"
+        aria-expanded={uploadMenuOpen}
+        onPointerDown={preventFocusLoss}
+        onClick={onToggleMenu}
+        disabled={disabled}
+        title={uploading ? uploadingText : menuLabel}
+        aria-label={uploading ? uploadingText : menuLabel}
+      >
+        {uploading ? uploadingGlyph : <ComposerUploadPlusIcon />}
+      </button>
+      {uploadMenuOpen && !disabled && (
+        <div
+          class="composer-upload-menu"
+          role="menu"
+          data-testid="composer-upload-menu"
+          aria-label={menuLabel}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="composer-upload-menu-item"
+            data-testid="composer-upload-direct-btn"
+            onPointerDown={preventFocusLoss}
+            onClick={onDirectUpload}
+          >
+            <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4CE}'}</span>
+            <span class="composer-upload-menu-label">{directLabel}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="composer-upload-menu-item"
+            data-testid="composer-r2-upload-btn"
+            onPointerDown={preventFocusLoss}
+            onClick={onRelayUpload}
+          >
+            <span class="composer-upload-menu-icon" aria-hidden="true">
+              <ComposerRelayUploadIcon />
+            </span>
+            <span class="composer-upload-menu-label">{relayLabel}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 type OpenSpecChangeListItem = {
   name: string;
   taskStats?: OpenSpecTaskStatsSummary;
@@ -3351,6 +3476,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // File upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
   const relayFileInputRef = useRef<HTMLInputElement>(null);
+  const uploadMenuRef = useRef<HTMLDivElement>(null);
+  const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
   const [r2RelayAvailable, setR2RelayAvailable] = useState(isServerR2RelayEnabled);
   useEffect(() => {
     setR2RelayAvailable(isServerR2RelayEnabled());
@@ -9627,22 +9754,53 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const showEmbeddedVoiceButton = isMobileLayout && VoiceInput.isAvailable() && (inlineDesktopVoice || !hasText);
-  const showRelayUploadButton = !!serverId && r2RelayAvailable;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
     && mobileComposerMultiline
     && !mobileComposerExpanded;
-  const showMobileStackedRelayUploadButton = showMobileStackedAttachmentButton && showRelayUploadButton;
   const showEmbeddedAttachmentButton = isMobileLayout
     && !!serverId
     && !showMobileStackedAttachmentButton;
-  const showEmbeddedRelayUploadButton = isMobileLayout
-    && showRelayUploadButton
-    && !showMobileStackedRelayUploadButton;
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
-    + Number(showEmbeddedAttachmentButton)
-    + Number(showEmbeddedRelayUploadButton);
+    + Number(showEmbeddedAttachmentButton);
+  const uploadDisabled = inputDisabled || uploading;
+  useEffect(() => {
+    if (!r2RelayAvailable || uploadDisabled || !serverId) {
+      setUploadMenuOpen(false);
+    }
+  }, [r2RelayAvailable, uploadDisabled, serverId, activeSession?.name]);
+  useLayoutEffect(() => {
+    if (!uploadMenuOpen) return;
+    const handlePointerOutside = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && uploadMenuRef.current?.contains(target)) return;
+      setUploadMenuOpen(false);
+    };
+    const handleKeyDownEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setUploadMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerOutside, true);
+    document.addEventListener('mousedown', handlePointerOutside, true);
+    document.addEventListener('keydown', handleKeyDownEscape, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerOutside, true);
+      document.removeEventListener('mousedown', handlePointerOutside, true);
+      document.removeEventListener('keydown', handleKeyDownEscape, true);
+    };
+  }, [uploadMenuOpen]);
+  const triggerDirectFileUpload = () => {
+    setUploadMenuOpen(false);
+    fileInputRef.current?.click();
+  };
+  const triggerRelayFileUpload = () => {
+    setUploadMenuOpen(false);
+    relayFileInputRef.current?.click();
+  };
   const deliveryModeLabel = directAppendMode
     ? t('session.delivery_mode_append')
     : t('session.delivery_mode_queue');
@@ -12284,30 +12442,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 </button>
               )}
               {showEmbeddedAttachmentButton && (
-                <button
-                  class="btn btn-voice btn-attachment-embedded"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={inputDisabled || uploading}
-                  title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                  aria-label={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                >
-                  {uploading ? '…' : '\u{1F4CE}'}
-                </button>
-              )}
-              {showEmbeddedRelayUploadButton && (
-                <button
-                  type="button"
-                  class="btn btn-voice btn-attachment-embedded"
-                  data-testid="composer-r2-upload-btn"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => relayFileInputRef.current?.click()}
-                  disabled={inputDisabled || uploading}
-                  title={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
-                  aria-label={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
-                >
-                  {uploading ? '…' : 'R2↑'}
-                </button>
+                <ComposerUploadAction
+                  buttonClass="btn btn-voice btn-attachment-embedded"
+                  r2RelayAvailable={r2RelayAvailable}
+                  uploadMenuOpen={uploadMenuOpen}
+                  onToggleMenu={() => setUploadMenuOpen((open) => !open)}
+                  onDirectUpload={triggerDirectFileUpload}
+                  onRelayUpload={triggerRelayFileUpload}
+                  menuRef={uploadMenuRef}
+                  disabled={uploadDisabled}
+                  uploading={uploading}
+                  uploadingText={t('upload.uploading')}
+                  uploadingGlyph="…"
+                  directLabel={t('upload.upload_file')}
+                  relayLabel={t('r2_relay.upload_btn')}
+                  menuLabel={t('upload.upload_menu')}
+                  preventPointerBlur
+                />
               )}
             </div>
           )}
@@ -12315,31 +12466,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         {isMobileLayout && isTransport && (
           <div class="composer-mobile-side-actions">
             {showMobileStackedAttachmentButton && (
-              <button
-                type="button"
-                class="btn btn-voice btn-attachment-mobile-stacked"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => fileInputRef.current?.click()}
-                disabled={inputDisabled || uploading}
-                title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                aria-label={uploading ? t('upload.uploading') : t('upload.upload_file')}
-              >
-                {uploading ? '…' : '\u{1F4CE}'}
-              </button>
-            )}
-            {showMobileStackedRelayUploadButton && (
-              <button
-                type="button"
-                class="btn btn-voice btn-attachment-mobile-stacked"
-                data-testid="composer-r2-upload-btn"
-                onPointerDown={(e) => e.preventDefault()}
-                onClick={() => relayFileInputRef.current?.click()}
-                disabled={inputDisabled || uploading}
-                title={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
-                aria-label={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
-              >
-                {uploading ? '…' : 'R2↑'}
-              </button>
+              <ComposerUploadAction
+                buttonClass="btn btn-voice btn-attachment-mobile-stacked"
+                r2RelayAvailable={r2RelayAvailable}
+                uploadMenuOpen={uploadMenuOpen}
+                onToggleMenu={() => setUploadMenuOpen((open) => !open)}
+                onDirectUpload={triggerDirectFileUpload}
+                onRelayUpload={triggerRelayFileUpload}
+                menuRef={uploadMenuRef}
+                disabled={uploadDisabled}
+                uploading={uploading}
+                uploadingText={t('upload.uploading')}
+                uploadingGlyph="…"
+                directLabel={t('upload.upload_file')}
+                relayLabel={t('r2_relay.upload_btn')}
+                menuLabel={t('upload.upload_menu')}
+                preventPointerBlur
+              />
             )}
             <button
               type="button"
@@ -12382,29 +12525,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               />
             )}
             {!isMobileLayout && (
-              <>
-                <button
-                  class="btn btn-voice"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={inputDisabled || uploading}
-                  title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-                >
-                  {uploading ? '...' : '\u{1F4CE}'}
-                </button>
-                {r2RelayAvailable && (
-                  <button
-                    type="button"
-                    class="btn btn-voice"
-                    data-testid="composer-r2-upload-btn"
-                    onClick={() => relayFileInputRef.current?.click()}
-                    disabled={inputDisabled || uploading}
-                    title={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
-                    aria-label={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
-                  >
-                    {uploading ? '...' : 'R2↑'}
-                  </button>
-                )}
-              </>
+              <ComposerUploadAction
+                buttonClass="btn btn-voice"
+                r2RelayAvailable={r2RelayAvailable}
+                uploadMenuOpen={uploadMenuOpen}
+                onToggleMenu={() => setUploadMenuOpen((open) => !open)}
+                onDirectUpload={triggerDirectFileUpload}
+                onRelayUpload={triggerRelayFileUpload}
+                menuRef={uploadMenuRef}
+                disabled={uploadDisabled}
+                uploading={uploading}
+                uploadingText={t('upload.uploading')}
+                uploadingGlyph="..."
+                directLabel={t('upload.upload_file')}
+                relayLabel={t('r2_relay.upload_btn')}
+                menuLabel={t('upload.upload_menu')}
+              />
             )}
           </>
         )}

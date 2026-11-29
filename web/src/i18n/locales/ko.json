@@ -2305,6 +2305,7 @@
   },
   "upload": {
     "upload_file": "파일 업로드",
+    "upload_menu": "파일 첨부 또는 중계 업로드",
     "uploading": "업로드 중...",
     "upload_failed": "업로드 실패",
     "bg_notification_title": "백그라운드에서 파일 업로드 중",

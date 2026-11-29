@@ -2305,6 +2305,7 @@
   },
   "upload": {
     "upload_file": "Upload file",
+    "upload_menu": "Upload file or relay upload",
     "uploading": "Uploading...",
     "upload_failed": "Upload failed",
     "bg_notification_title": "Uploading files in background",
