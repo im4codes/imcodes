@@ -20,6 +20,7 @@ import {
 } from '../src/storage/cloud-doc-storage.js';
 import {
   __setLoadedEnterpriseServerPluginForTests,
+  EnterpriseSchemaGuardError,
 } from '../src/enterprise-host.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 import {
@@ -37,6 +38,16 @@ import {
 
 const JWT_KEY = 'cloud-docs-test-signing-key-32chars-minimum!';
 const OO_SECRET = 'cloud-docs-onlyoffice-jwt-secret-32chars!';
+
+export interface InMemoryTransactionTrace {
+  id: string;
+  tx: Database;
+  queries: Array<{ sql: string; params?: unknown[] }>;
+  executes: Array<{ sql: string; params?: unknown[] }>;
+  committed: boolean;
+  rolledBack: boolean;
+  error?: unknown;
+}
 
 function createInMemoryCloudDocsDb() {
   const users = new Map<string, { id: string; username: string; display_name: string; status: string; sessions_valid_after: number; is_admin: boolean }>([
@@ -733,8 +744,64 @@ function createInMemoryCloudDocsDb() {
     },
 
     exec: async () => {},
-    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => fn(db),
+    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+      const snapshotShares = new Map(shares);
+      const snapshotDocs = new Map(docs);
+      const snapshotFolders = new Map(folders);
+
+      const trace: InMemoryTransactionTrace = {
+        id: `tx_${Math.random().toString(36).slice(2, 10)}`,
+        tx: null as unknown as Database,
+        queries: [],
+        executes: [],
+        committed: false,
+        rolledBack: false,
+      };
+
+      const tx: Database = {
+        query: async <R = unknown>(sql: string, params: unknown[] = []): Promise<R[]> => {
+          trace.queries.push({ sql, params });
+          return db.query<R>(sql, params);
+        },
+        queryOne: async <R = unknown>(sql: string, params: unknown[] = []): Promise<R | null> => {
+          trace.queries.push({ sql, params });
+          return db.queryOne<R>(sql, params);
+        },
+        execute: async (sql: string, params: unknown[] = []): Promise<{ changes: number }> => {
+          trace.executes.push({ sql, params });
+          return db.execute(sql, params);
+        },
+        exec: async (sql: string): Promise<void> => {
+          trace.executes.push({ sql });
+          return db.exec(sql);
+        },
+        transaction: async <R>(nestedFn: (nestedTx: Database) => Promise<R>): Promise<R> => {
+          return nestedFn(tx);
+        },
+      } as unknown as Database;
+
+      trace.tx = tx;
+      transactionTraces.push(trace);
+
+      try {
+        const result = await fn(tx);
+        trace.committed = true;
+        return result;
+      } catch (err) {
+        trace.rolledBack = true;
+        trace.error = err;
+        shares.clear();
+        for (const [k, v] of snapshotShares) shares.set(k, { ...v });
+        docs.clear();
+        for (const [k, v] of snapshotDocs) docs.set(k, { ...v });
+        folders.clear();
+        for (const [k, v] of snapshotFolders) folders.set(k, { ...v });
+        throw err;
+      }
+    },
   } as unknown as Database;
+
+  const transactionTraces: InMemoryTransactionTrace[] = [];
 
   return {
     db,
@@ -754,6 +821,9 @@ function createInMemoryCloudDocsDb() {
     setFailNextDocCommit: (v: boolean) => { failNextDocCommitMode = v ? 'pre_commit' : 'none'; },
     setFailNextDocCommitMode: (mode: 'none' | 'pre_commit' | 'ambiguous') => { failNextDocCommitMode = mode; },
     setAppliedEeMigration: (v: number) => { appliedEeMigration = v; },
+    getTransactionTraces: () => transactionTraces,
+    getLastTransactionTrace: () => transactionTraces[transactionTraces.length - 1] ?? null,
+    clearTransactionTraces: () => { transactionTraces.length = 0; },
   };
 }
 
@@ -2891,7 +2961,7 @@ describe('cloud docs & recent documents', () => {
   });
 
   describe('Enterprise Cloud Doc Share Seam & Schema Guard', () => {
-    it('succeeds in standalone public mode (plugin === null) with 201', async () => {
+    it('succeeds in standalone public mode (plugin === null) with 201 and commits exactly once in tx', async () => {
       __setLoadedEnterpriseServerPluginForTests(null);
       memDb.setAppliedEeMigration(0);
 
@@ -2902,6 +2972,8 @@ describe('cloud docs & recent documents', () => {
       });
       expect(createRes.status).toBe(201);
       const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      memDb.clearTransactionTraces();
 
       const shareRes = await app.request('/api/cloud-docs/shares', {
         method: 'POST',
@@ -2919,9 +2991,25 @@ describe('cloud docs & recent documents', () => {
       expect(share.targetUserId).toBe('user-bob');
       expect(memDb.shares.has(share.id)).toBe(true);
       expect(memDb.shares.get(share.id)?.target_user_id).toBe('user-bob');
+
+      // Verify transaction boundary & commit
+      expect(memDb.getTransactionTraces().length).toBe(1);
+      const trace = memDb.getLastTransactionTrace();
+      expect(trace).toBeTruthy();
+      expect(trace!.committed).toBe(true);
+      expect(trace!.rolledBack).toBe(false);
+      expect(trace!.tx).not.toBe(memDb.db);
+
+      // Verify schema guard, ownership check, user target resolution, and share insertion all used tx
+      const normSql = (s: string) => s.replace(/\s+/g, ' ').trim();
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('pg_advisory_xact_lock'))).toBe(true);
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('FROM cloud_docs WHERE id = $1 AND user_id = $2'))).toBe(true);
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('SELECT id, status FROM users WHERE id = $1'))).toBe(true);
+      expect(trace!.queries.some((q) => normSql(q.sql).includes('FROM cloud_doc_shares'))).toBe(true);
+      expect(trace!.executes.some((e) => normSql(e.sql).includes('INSERT INTO cloud_doc_shares'))).toBe(true);
     });
 
-    it('returns 503 enterprise_plugin_required when ee migration exists but plugin is null, rolling back share', async () => {
+    it('returns 503 enterprise_plugin_required when ee migration exists but plugin is null, triggering rollback', async () => {
       __setLoadedEnterpriseServerPluginForTests(null);
       memDb.setAppliedEeMigration(1);
 
@@ -2934,6 +3022,8 @@ describe('cloud docs & recent documents', () => {
       const { doc } = (await createRes.json()) as { doc: { id: string } };
 
       const sharesBefore = memDb.shares.size;
+      memDb.clearTransactionTraces();
+
       const shareRes = await app.request('/api/cloud-docs/shares', {
         method: 'POST',
         headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
@@ -2948,14 +3038,29 @@ describe('cloud docs & recent documents', () => {
       expect(shareRes.status).toBe(503);
       expect(await shareRes.json()).toEqual({ error: 'enterprise_plugin_required' });
       expect(memDb.shares.size).toBe(sharesBefore);
+
+      // Verify transaction boundary & rollback
+      expect(memDb.getTransactionTraces().length).toBe(1);
+      const trace = memDb.getLastTransactionTrace();
+      expect(trace).toBeTruthy();
+      expect(trace!.committed).toBe(false);
+      expect(trace!.rolledBack).toBe(true);
+      expect(trace!.error).toBeInstanceOf(EnterpriseSchemaGuardError);
+      expect((trace!.error as EnterpriseSchemaGuardError).code).toBe('enterprise_plugin_required');
     });
 
-    it('denies share with plugin authorizeCloudDocShareInTx returning 403 or 409 without creating share row', async () => {
+    it('denies share with plugin authorizeCloudDocShareInTx returning 403 or 409, rolling back transaction and speculative writes', async () => {
+      let authorizedTx: Database | null = null;
       const mockPlugin: EnterpriseServerPlugin = {
         name: 'test-enterprise',
         schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
         registerRoutes: () => {},
-        authorizeCloudDocShareInTx: async (_tx, ctx) => {
+        authorizeCloudDocShareInTx: async (tx, ctx) => {
+          authorizedTx = tx;
+          // Perform a speculative in-transaction write to verify causal transactional rollback
+          await tx.execute(
+            `INSERT INTO cloud_doc_shares (id, target_kind, target_id, share_mode, target_team_id, target_user_id, role, allow_download, created_by, created_at, updated_at) VALUES ('cds_speculative_deny', 'doc', '${ctx.targetUserId}', 'user', NULL, '${ctx.targetUserId}', 'viewer', false, 'owner-1', 1, 1)`,
+          );
           if (ctx.targetUserId === 'user-bob') {
             return { allowed: false, status: 403, error: 'enterprise_cross_tenant_share_forbidden' };
           }
@@ -2976,6 +3081,9 @@ describe('cloud docs & recent documents', () => {
       expect(createRes.status).toBe(201);
       const { doc } = (await createRes.json()) as { doc: { id: string } };
 
+      const sharesBefore = memDb.shares.size;
+      memDb.clearTransactionTraces();
+
       // 403 case
       const res403 = await app.request('/api/cloud-docs/shares', {
         method: 'POST',
@@ -2991,7 +3099,18 @@ describe('cloud docs & recent documents', () => {
       expect(res403.status).toBe(403);
       expect(await res403.json()).toEqual({ error: 'enterprise_cross_tenant_share_forbidden' });
 
+      const trace403 = memDb.getLastTransactionTrace();
+      expect(trace403).toBeTruthy();
+      expect(trace403!.committed).toBe(false);
+      expect(trace403!.rolledBack).toBe(true);
+      expect(authorizedTx).toBe(trace403!.tx);
+      expect(authorizedTx).not.toBe(memDb.db);
+      // Speculative in-tx write was rolled back and is not in memDb.shares
+      expect(memDb.shares.has('cds_speculative_deny')).toBe(false);
+      expect(memDb.shares.size).toBe(sharesBefore);
+
       // 409 case
+      memDb.clearTransactionTraces();
       const res409 = await app.request('/api/cloud-docs/shares', {
         method: 'POST',
         headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
@@ -3006,18 +3125,23 @@ describe('cloud docs & recent documents', () => {
       expect(res409.status).toBe(409);
       expect(await res409.json()).toEqual({ error: 'enterprise_share_conflict' });
 
-      // Verify no shares were written for this doc
-      for (const row of memDb.shares.values()) {
-        expect(row.target_id).not.toBe(doc.id);
-      }
+      const trace409 = memDb.getLastTransactionTrace();
+      expect(trace409).toBeTruthy();
+      expect(trace409!.committed).toBe(false);
+      expect(trace409!.rolledBack).toBe(true);
+      expect(memDb.shares.has('cds_speculative_deny')).toBe(false);
+      expect(memDb.shares.size).toBe(sharesBefore);
     });
 
-    it('resolves directory user via plugin.resolveLoginUser fallback and authorizes share', async () => {
+    it('resolves directory user via plugin.resolveLoginUser fallback and authorizes share in same transaction', async () => {
+      let resolvedTx: Database | null = null;
+      let authorizedTx: Database | null = null;
       const mockPlugin: EnterpriseServerPlugin = {
         name: 'test-enterprise',
         schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
         registerRoutes: () => {},
-        resolveLoginUser: async (_tx, identifier) => {
+        resolveLoginUser: async (tx, identifier) => {
+          resolvedTx = tx;
           if (identifier === 'david@acme.corp') {
             return {
               id: 'user-david-ee',
@@ -3030,7 +3154,8 @@ describe('cloud docs & recent documents', () => {
           }
           return null;
         },
-        authorizeCloudDocShareInTx: async (_tx, ctx) => {
+        authorizeCloudDocShareInTx: async (tx, ctx) => {
+          authorizedTx = tx;
           expect(ctx.actorUserId).toBe('owner-1');
           expect(ctx.targetUserId).toBe('user-david-ee');
           expect(ctx.shareMode).toBe('user');
@@ -3047,6 +3172,8 @@ describe('cloud docs & recent documents', () => {
       });
       expect(createRes.status).toBe(201);
       const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      memDb.clearTransactionTraces();
 
       const shareRes = await app.request('/api/cloud-docs/shares', {
         method: 'POST',
@@ -3065,6 +3192,16 @@ describe('cloud docs & recent documents', () => {
       expect(share.targetUserId).toBe('user-david-ee');
       expect(share.role).toBe('editor');
       expect(memDb.shares.get(share.id)?.target_user_id).toBe('user-david-ee');
+
+      // Verify single transaction commit and that both plugin callbacks received the transaction tx
+      expect(memDb.getTransactionTraces().length).toBe(1);
+      const trace = memDb.getLastTransactionTrace();
+      expect(trace).toBeTruthy();
+      expect(trace!.committed).toBe(true);
+      expect(trace!.rolledBack).toBe(false);
+      expect(trace!.tx).not.toBe(memDb.db);
+      expect(resolvedTx).toBe(trace!.tx);
+      expect(authorizedTx).toBe(trace!.tx);
     });
   });
 });
