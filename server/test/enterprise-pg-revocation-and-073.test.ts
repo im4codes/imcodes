@@ -379,4 +379,108 @@ describe.runIf(Boolean(PG_BIN_DIR))('Enterprise PG real LISTEN/NOTIFY, transacti
     await waitFor(async () => isEnterpriseDrainRequested());
     expect((await app.request('/readyz')).status).toBe(503);
   });
+
+  it('automatically reconnects after pg_terminate_backend and retries transient schema check errors to compatible or 503 drain', async () => {
+    await db.execute(
+      `INSERT INTO _migrations (name, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      ['ee_001_enterprise_init.sql', Date.now()],
+    );
+    await db.execute("DELETE FROM _migrations WHERE name LIKE 'ee\\_004%' ESCAPE '\\'");
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'ee-pg-compat',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 3 },
+      registerRoutes: () => {},
+    });
+
+    // Inject transient error ONLY on the 2nd check (first reconnect check after backend kill), then recover cleanly
+    let migrationsReads = 0;
+    let failNextMigrationsRead = false;
+    const wrappedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'queryOne') {
+          return async <T = unknown>(sql: string, params?: unknown[]): Promise<T | null> => {
+            if (failNextMigrationsRead && sql.includes('FROM _migrations')) {
+              failNextMigrationsRead = false;
+              migrationsReads += 1;
+              throw new Error('transient_pool_timeout');
+            }
+            if (sql.includes('FROM _migrations')) migrationsReads += 1;
+            return target.queryOne<T>(sql, params);
+          };
+        }
+        if (prop === 'transaction') {
+          return async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+            return target.transaction(async (realTx) => {
+              const txProxy = new Proxy(realTx, {
+                get(tTarget, tProp, tReceiver) {
+                  if (tProp === 'queryOne') {
+                    return async <R = unknown>(sql: string, params?: unknown[]): Promise<R | null> => {
+                      if (failNextMigrationsRead && sql.includes('FROM _migrations')) {
+                        failNextMigrationsRead = false;
+                        migrationsReads += 1;
+                        throw new Error('transient_pool_timeout');
+                      }
+                      if (sql.includes('FROM _migrations')) migrationsReads += 1;
+                      return tTarget.queryOne<R>(sql, params);
+                    };
+                  }
+                  return Reflect.get(tTarget, tProp, tReceiver);
+                },
+              });
+              return fn(txProxy);
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const app = buildApp(makeEnv({ DB: wrappedDb }));
+    stopWatch = startAccountConnectionWatch(wrappedDb, 120, { DATABASE_URL: databaseUrl });
+
+    const pid1 = await waitFor(async () => {
+      const row = await db.queryOne<{ pid: number }>(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = 'imcodes-account-watch' AND pid <> pg_backend_pid() LIMIT 1",
+      );
+      return row?.pid ?? null;
+    });
+
+    // Path A: Kill listener backend while compatible, fail first reconnect check transiently, then retry -> stays ready (200)
+    const baselineReads = migrationsReads;
+    failNextMigrationsRead = true;
+    await db.queryOne('SELECT pg_terminate_backend($1)', [pid1]);
+
+    const pid2 = await waitFor(async () => {
+      const row = await db.queryOne<{ pid: number }>(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = 'imcodes-account-watch' AND pid <> $1 AND pid <> pg_backend_pid() LIMIT 1",
+        [pid1],
+      );
+      return row?.pid ?? null;
+    }, 8_000);
+    expect(pid2).not.toBe(pid1);
+
+    // Wait for both the failed check AND the automatic retry/sweep check to run
+    await waitFor(async () => migrationsReads >= baselineReads + 2, 5_000);
+    expect(isEnterpriseDrainRequested()).toBe(false);
+    expect((await app.request('/readyz')).status).toBe(200);
+
+    // Path B: Bump schema to incompatible (ee_004), fail first post-reconnect check transiently, terminate backend -> auto-reconnect + retry marks 503 drain!
+    await db.execute(
+      `INSERT INTO _migrations (name, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      ['ee_004_incompatible.sql', Date.now()],
+    );
+    const readsBeforeKill2 = migrationsReads;
+    failNextMigrationsRead = true;
+    await db.queryOne('SELECT pg_terminate_backend($1)', [pid2]);
+
+    await waitFor(async () => {
+      const row = await db.queryOne<{ pid: number }>(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = 'imcodes-account-watch' AND pid <> $1 AND pid <> pg_backend_pid() LIMIT 1",
+        [pid2],
+      );
+      return row?.pid ?? null;
+    }, 8_000);
+    await waitFor(async () => migrationsReads >= readsBeforeKill2 + 2 && isEnterpriseDrainRequested(), 6_000);
+    expect((await app.request('/readyz')).status).toBe(503);
+  });
 });

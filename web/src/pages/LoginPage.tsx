@@ -10,7 +10,6 @@ import {
   passkeyRegisterComplete,
   passwordLogin,
   passwordChange,
-  passwordChangeNativeHandover,
   passwordRegister,
 } from '../api.js';
 import {
@@ -608,9 +607,10 @@ export function LoginPage({
     setError(null);
     try {
       const native = isNative();
-      const res = native && pendingNativeAccessToken
-        ? await passwordChangeNativeHandover(password, newPassword, pendingNativeAccessToken)
-        : (await passwordChange(password, newPassword), null);
+      const res = await passwordChange(password, newPassword, {
+        ...(native ? { native: true } : {}),
+        ...(native && pendingNativeAccessToken ? { accessToken: pendingNativeAccessToken } : {}),
+      });
       if (!attempt.isCurrent()) return;
       // The persisted password is now stale — refresh storage with the new
       // value (or wipe it if the user has unticked remember in the meantime).

@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
 import type { Env } from '../env.js';
-import type { AuthErrorCode } from '../../../shared/auth-error-codes.js';
+import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
 import { resolveBearerOutcome } from '../security/authorization.js';
 import {
   createBearerAccountSession,
@@ -71,4 +71,33 @@ export async function resolveRemoteDesktopAccountSession(
   c: AccountRouteContext,
 ): Promise<AccountSession | null> {
   return (await resolveRemoteDesktopAccountSessionOutcome(c)).session;
+}
+
+/**
+ * Resolve an account session for Remote Desktop HTTP handlers, returning HTTP 403
+ * `{ error: 'password_change_required' }` when the credential belongs to an active
+ * user subject to forced password change, and preserving each route's normal 401
+ * unauthenticated body otherwise.
+ */
+export async function requireRemoteDesktopAccountSession(
+  c: AccountRouteContext & Pick<Context, 'json'>,
+  options?: {
+    unauthenticatedError?: string;
+    nativeOnly?: boolean;
+  },
+): Promise<{ ok: true; session: AccountSession } | { ok: false; response: Response }> {
+  const outcome = await resolveRemoteDesktopAccountSessionOutcome(c);
+  if (outcome.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
+    return {
+      ok: false,
+      response: c.json({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }, 403),
+    };
+  }
+  if (!outcome.session || (options?.nativeOnly && outcome.session.kind !== 'native')) {
+    return {
+      ok: false,
+      response: c.json({ error: options?.unauthenticatedError ?? 'unauthorized' }, 401),
+    };
+  }
+  return { ok: true, session: outcome.session };
 }

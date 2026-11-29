@@ -1064,7 +1064,7 @@ describe('auth nonce exchange API', () => {
       .mockResolvedValueOnce(jsonResponse({ credentials: [] }));
     const { listPasskeys, passwordChange } = await import('../src/api.js');
 
-    await expect(passwordChange('old-pw', 'NewPassw0rd1!')).resolves.toBeUndefined();
+    await expect(passwordChange('old-pw', 'NewPassw0rd1!')).resolves.toEqual({ ok: true });
     await expect(listPasskeys()).resolves.toEqual({ credentials: [] });
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
       '/api/auth/password/change',
@@ -1200,7 +1200,7 @@ describe('auth nonce exchange API', () => {
     const request = passwordChange('old-pw', 'NewPassw0rd1!');
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     await vi.advanceTimersByTimeAsync(2_000);
-    await expect(request).resolves.toBeUndefined();
+    await expect(request).resolves.toEqual({ ok: true });
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
       '/api/auth/password/change',
       '/api/auth/refresh',

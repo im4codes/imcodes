@@ -2465,36 +2465,31 @@ export async function passwordLogin(
   });
 }
 
+export interface PasswordChangeOptions {
+  emailCode?: string;
+  native?: boolean;
+  accessToken?: string;
+}
+
 export async function passwordChange(
   oldPassword: string,
   newPassword: string,
-  emailCode?: string,
-): Promise<void> {
-  const body: PasswordChangeRequest = {
-    ...(oldPassword ? { oldPassword } : {}),
-    newPassword,
-    ...(emailCode ? { emailCode } : {}),
-  };
-  await apiFetch('/api/auth/password/change', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  });
-}
-
-export async function passwordChangeNativeHandover(
-  oldPassword: string,
-  newPassword: string,
-  accessToken: string,
+  emailCodeOrOptions?: string | PasswordChangeOptions,
+  extraOptions?: Omit<PasswordChangeOptions, 'emailCode'>,
 ): Promise<PasswordChangeResponse> {
+  const opts: PasswordChangeOptions = typeof emailCodeOrOptions === 'string'
+    ? { emailCode: emailCodeOrOptions, ...extraOptions }
+    : { ...(emailCodeOrOptions ?? {}), ...extraOptions };
   const body: PasswordChangeRequest = {
     ...(oldPassword ? { oldPassword } : {}),
     newPassword,
-    native: true,
+    ...(opts.emailCode ? { emailCode: opts.emailCode } : {}),
+    ...(opts.native ? { native: true } : {}),
   };
   return apiFetch<PasswordChangeResponse>('/api/auth/password/change', {
     method: 'POST',
     body: JSON.stringify(body),
-    bearerToken: accessToken,
+    ...(opts.accessToken ? { bearerToken: opts.accessToken } : {}),
   });
 }
 

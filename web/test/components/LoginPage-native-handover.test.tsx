@@ -148,8 +148,11 @@ describe('Native deferred password_must_change handover', () => {
     apiMod.clearApiKey();
     apiMod.configure('https://example.test');
 
-    // Start handover without persisting or mutating module-global _apiKey
-    const handoverPromise = apiMod.passwordChangeNativeHandover('OldPassword1!', 'NewPassword2!', 'temp-handover-jwt');
+    // Start unified passwordChange with native + accessToken without persisting or mutating module-global _apiKey
+    const handoverPromise = apiMod.passwordChange('OldPassword1!', 'NewPassword2!', {
+      native: true,
+      accessToken: 'temp-handover-jwt',
+    });
 
     // While handover is in flight, global _apiKey remains null and concurrent apiFetch does NOT inherit temp-handover-jwt
     expect(apiMod.getApiKey()).toBeNull();

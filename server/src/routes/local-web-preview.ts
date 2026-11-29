@@ -2,7 +2,8 @@ import { Hono } from 'hono';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { getCookie, setCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
-import { requireAuth, resolveAuth } from '../security/authorization.js';
+import { requireAuth, resolveAuthOutcome } from '../security/authorization.js';
+import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { LocalWebPreviewRegistry, normalizeLocalPreviewPath } from '../preview/registry.js';
 import { commitAuthorizedAccess, resolveLocalPreviewAccess } from '../preview/access.js';
 import { resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
@@ -321,7 +322,11 @@ localWebPreviewRoutes.all('/:id/local-web/:previewId/*', async (c) => {
   const serverId = c.req.param('id')!;
   const previewId = c.req.param('previewId')!;
   const previewAccessToken = new URL(c.req.url).searchParams.get(PREVIEW_ACCESS_TOKEN_QUERY_PARAM) ?? getCookie(c, COOKIE_PREVIEW_ACCESS) ?? null;
-  const auth = await resolveAuth(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
+    return c.json({ error: authOutcome.denied }, 403);
+  }
+  const auth = authOutcome.auth;
   // A controlled node's credential resolves to the userId of the account that
   // owns it, and `resolveLocalPreviewAccess` lets a session stand in for the
   // preview token. Without this it could read the owner's local previews by

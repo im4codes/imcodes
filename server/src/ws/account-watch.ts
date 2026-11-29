@@ -102,23 +102,34 @@ export async function publishAccountRevocationTx(
   await dbOrTx.execute('SELECT pg_notify($1, $2)', [ACCOUNT_REVOCATION_CHANNEL, payload]);
 }
 
+export type EnterpriseSchemaCheckStatus = 'compatible' | 'drained' | 'error';
+
+/**
+ * Re-check enterprise schema compatibility against the DB and trigger readiness drain
+ * ONLY when this pod lacks the required plugin or falls outside DB `max_ee` bounds.
+ * Distinguishes confirmed compatibility from transient DB errors so callers can retry.
+ */
+export async function checkEnterpriseSchemaStatus(db: Database): Promise<EnterpriseSchemaCheckStatus> {
+  try {
+    await checkEnterpriseSchemaAtStartup(db, getLoadedEnterpriseServerPlugin());
+    return 'compatible';
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      logger.warn({ code: err.code, message: err.message }, 'Enterprise schema compatibility check failed; requesting pod readiness drain');
+      markEnterpriseDrainRequested();
+      return 'drained';
+    }
+    logger.warn({ err }, 'Enterprise schema compatibility check failed transiently; will retry');
+    return 'error';
+  }
+}
+
 /**
  * Re-check enterprise schema compatibility against the DB and trigger readiness drain
  * ONLY when this pod lacks the required plugin or falls outside DB `max_ee` bounds.
  */
 export async function checkEnterpriseSchemaOrDrain(db: Database): Promise<boolean> {
-  try {
-    await checkEnterpriseSchemaAtStartup(db, getLoadedEnterpriseServerPlugin());
-    return true;
-  } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      logger.warn({ code: err.code, message: err.message }, 'Enterprise schema compatibility check failed; requesting pod readiness drain');
-      markEnterpriseDrainRequested();
-      return false;
-    }
-    logger.warn({ err }, 'Enterprise schema compatibility check failed transiently; will retry on reconnect');
-    return true;
-  }
+  return (await checkEnterpriseSchemaStatus(db)) !== 'drained';
 }
 
 /**
@@ -273,13 +284,64 @@ export function startAccountConnectionWatch(
   let listener: pg.Client | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempts = 0;
+  let pendingEnterpriseSchemaCheck = false;
+  let schemaCheckInFlight = false;
+  let schemaRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let schemaRetryAttempts = 0;
+
+  const clearSchemaRetryTimer = () => {
+    if (schemaRetryTimer) {
+      clearTimeout(schemaRetryTimer);
+      schemaRetryTimer = null;
+    }
+  };
+
+  const scheduleSchemaRetry = () => {
+    if (stopped || schemaRetryTimer) return;
+    const delay = Math.min(LISTEN_RECONNECT_MAX_MS, LISTEN_RECONNECT_INITIAL_MS * Math.pow(2, schemaRetryAttempts));
+    schemaRetryAttempts = Math.min(schemaRetryAttempts + 1, 10);
+    schemaRetryTimer = setTimeout(() => {
+      schemaRetryTimer = null;
+      if (!stopped && pendingEnterpriseSchemaCheck) {
+        void runEnterpriseSchemaCheck();
+      }
+    }, delay);
+    schemaRetryTimer.unref?.();
+  };
+
+  const runEnterpriseSchemaCheck = async (): Promise<void> => {
+    if (stopped) return;
+    if (schemaCheckInFlight) {
+      pendingEnterpriseSchemaCheck = true;
+      return;
+    }
+    schemaCheckInFlight = true;
+    try {
+      const status = await checkEnterpriseSchemaStatus(db);
+      if (status === 'error') {
+        pendingEnterpriseSchemaCheck = true;
+        scheduleSchemaRetry();
+      } else {
+        pendingEnterpriseSchemaCheck = false;
+        schemaRetryAttempts = 0;
+        clearSchemaRetryTimer();
+      }
+    } finally {
+      schemaCheckInFlight = false;
+    }
+  };
 
   const runSweep = () => {
     if (stopped || running) return;
     running = true;
-    closeConnectionsOfInactiveUsers(db)
-      .catch((err) => logger.warn({ err }, 'account connection watch failed (retried next tick)'))
-      .finally(() => { running = false; });
+    const tasks: Array<Promise<unknown>> = [
+      closeConnectionsOfInactiveUsers(db)
+        .catch((err) => logger.warn({ err }, 'account connection watch failed (retried next tick)')),
+    ];
+    if (pendingEnterpriseSchemaCheck) {
+      tasks.push(runEnterpriseSchemaCheck());
+    }
+    Promise.all(tasks).finally(() => { running = false; });
   };
 
   const timer = setInterval(runSweep, intervalMs);
@@ -317,7 +379,7 @@ export function startAccountConnectionWatch(
         if (msg.channel === ACCOUNT_REVOCATION_CHANNEL) {
           handleAccountNotifyPayload(db, msg.payload);
         } else if (msg.channel === ENTERPRISE_ACTIVATED_CHANNEL) {
-          void checkEnterpriseSchemaOrDrain(db);
+          void runEnterpriseSchemaCheck();
         }
       });
       client.on('error', scheduleReconnect);
@@ -334,7 +396,7 @@ export function startAccountConnectionWatch(
       reconnectAttempts = 0;
       void Promise.all([
         closeConnectionsOfInactiveUsers(db),
-        checkEnterpriseSchemaOrDrain(db),
+        runEnterpriseSchemaCheck(),
       ]).catch((err) => {
         logger.warn({ err }, 'account connection watch catch-up sweep failed');
       });
@@ -352,6 +414,7 @@ export function startAccountConnectionWatch(
     stopped = true;
     ++listenerGeneration;
     clearInterval(timer);
+    clearSchemaRetryTimer();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;

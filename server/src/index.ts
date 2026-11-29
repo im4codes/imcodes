@@ -162,6 +162,7 @@ import { csrfMiddleware } from './security/csrf.js';
 import { cors } from 'hono/cors';
 import { verifyJwt } from './security/crypto.js';
 import { evaluateUserAccess, loadUserAccess, nextSessionValidAfter } from './security/user-status.js';
+import { AUTH_ERROR_CODES } from '../../shared/auth-error-codes.js';
 import {
   requireAuth,
   resolveAuth,
@@ -1387,9 +1388,16 @@ async function handlePreviewWsUpgrade(
     if (isAccountSessionJwt(payload) && (payload as Record<string, unknown>).scope !== 'doc_collaborator') {
       // A disabled user's cookie is no identity (security/user-status.ts): the upgrade proceeds as an anonymous visitor, which the
       // access resolver below then decides (a preview access token may still be valid on its own).
+      // Forced-password-change sessions are explicitly refused so callers can direct the user to password change.
       const userAccess = await loadUserAccess(env.DB, payload.sub);
       const decision = evaluateUserAccess(userAccess, typeof payload.iat === 'number' ? payload.iat : undefined);
-      if (decision.ok && !userAccess?.passwordMustChange) sessionUserId = payload.sub;
+      if (decision.ok && userAccess?.passwordMustChange) {
+        const body = JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+        socket.write(`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+        socket.destroy();
+        return;
+      }
+      if (decision.ok) sessionUserId = payload.sub;
     }
   }
 

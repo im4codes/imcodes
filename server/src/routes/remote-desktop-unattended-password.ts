@@ -11,7 +11,7 @@ import {
   validateRemoteDesktopPasswordMutation,
   type RemoteDesktopPasswordMutation,
 } from '../../../shared/remote-desktop-access.js';
-import { resolveRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
+import { requireRemoteDesktopAccountSession } from './remote-desktop-account-session.js';
 import {
   RemoteDesktopUnattendedPasswordProofService,
   UNATTENDED_PASSWORD_PROOF_REFUSAL,
@@ -41,8 +41,9 @@ remoteDesktopUnattendedPasswordRoutes.use('/*', async (c, next) => {
 });
 
 remoteDesktopUnattendedPasswordRoutes.post('/remote-desktop/unattended-password', async (c) => {
-  const session = await resolveRemoteDesktopAccountSession(c);
-  if (!session) return c.json({ error: 'unauthorized' }, 401);
+  const auth = await requireRemoteDesktopAccountSession(c);
+  if (!auth.ok) return auth.response;
+  const session = auth.session;
   const body = await c.req.json().catch(() => null);
   const parsed = parseOwnerMutationRequest(body);
   if (!parsed) return c.json({ error: UNATTENDED_PASSWORD_MUTATION_ERROR.INVALID }, 400);
@@ -81,10 +82,10 @@ export function createRemoteDesktopUnattendedPasswordPublicRoutes(
 ): Hono<RouteEnv> {
   const routes = new Hono<RouteEnv>();
   routes.post('/remote-desktop/unattended-password/proof', async (c) => {
-    const accountSession = await resolveRemoteDesktopAccountSession(c);
-    if (!accountSession) {
-      return c.json({ error: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED }, 401);
-    }
+    const auth = await requireRemoteDesktopAccountSession(c, {
+      unauthenticatedError: REMOTE_DESKTOP_GUEST_AUTH_ERROR.AUTHENTICATION_REQUIRED,
+    });
+    if (!auth.ok) return auth.response;
     const body = await c.req.json().catch(() => null);
     const parsed = parsePublicProofRequest(body);
     if (!parsed) return fixedPublicResponse(PUBLIC_UNAVAILABLE_BODY, 404);

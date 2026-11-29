@@ -1412,6 +1412,75 @@ describe('Enterprise Server Seams, Password Gate & Cross-Replica Revocation', ()
     expect(anonOoRes.status).toBe(500);
     expect(await anonOoRes.json()).toEqual({ error: 1, message: 'durable_room_state_failed' });
 
+    // P0-2 (Round 2): RD guest challenge/bootstrap/links, unattended-password owner, and local-web preview HTTP + WS must reject password_must_change with 403
+    const fullApp = buildApp(makeEnv(store.db));
+    const csrfCookieHeader = `${cookieHeader}; rcc_csrf=test-csrf`;
+    const csrfHeaders = { 'Content-Type': 'application/json', Cookie: csrfCookieHeader, 'X-CSRF-Token': 'test-csrf' };
+    const guestChallengeGate = await fullApp.request('/api/remote-desktop/guest/challenge', {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({ token: 'tok_x' }),
+    });
+    expect(guestChallengeGate.status).toBe(403);
+    expect(await guestChallengeGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    const guestBootstrapGate = await fullApp.request('/api/remote-desktop/guest/link/bootstrap', {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({ token: 'tok_x' }),
+    });
+    expect(guestBootstrapGate.status).toBe(403);
+    expect(await guestBootstrapGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    const guestChallengeAnon = await fullApp.request('/api/remote-desktop/guest/challenge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: 'rcc_csrf=test-csrf', 'X-CSRF-Token': 'test-csrf' },
+      body: JSON.stringify({ token: 'tok_x' }),
+    });
+    expect(guestChallengeAnon.status).toBe(401);
+
+    const unattendedGate = await fullApp.request('/api/remote-desktop/unattended-password', {
+      method: 'POST',
+      headers: csrfHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(unattendedGate.status).toBe(403);
+    expect(await unattendedGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    const previewHttpGate = await fullApp.request('/api/server/srv-1/local-web/prev-1/', {
+      headers: { Cookie: cookieHeader },
+    });
+    expect(previewHttpGate.status).toBe(403);
+    expect(await previewHttpGate.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    // Preview WS upgrade rejects password_must_change cookie with 403 Forbidden + password_change_required
+    const httpSrv: HttpServer = createServer();
+    setupWebSocketUpgrade(httpSrv, makeEnv(store.db));
+    await new Promise<void>((resolve) => httpSrv.listen(0, '127.0.0.1', resolve));
+    try {
+      const addr = httpSrv.address();
+      if (!addr || typeof addr === 'string') throw new Error('Expected address');
+      const wsStatus = await new Promise<{ code?: number; body: string }>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/api/server/srv-1/local-web/prev-1/ws`, {
+          headers: { Origin: 'http://localhost', Cookie: cookieHeader },
+        });
+        ws.on('unexpected-response', (_req, res) => {
+          let body = '';
+          res.on('data', (chunk) => { body += String(chunk); });
+          res.on('end', () => resolve({ code: res.statusCode, body }));
+        });
+        ws.on('open', () => {
+          ws.close();
+          reject(new Error('Preview WS should not open for password_must_change cookie'));
+        });
+        ws.on('error', () => {});
+      });
+      expect(wsStatus.code).toBe(403);
+      expect(wsStatus.body).toContain(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED);
+    } finally {
+      await new Promise<void>((resolve) => httpSrv.close(() => resolve()));
+    }
+
     // P0-6: Redeemed magic_invite fail-closed on missing/stale epoch + mid-config ONLYOFFICE TOCTOU race
     const resetEpoch = Date.now() + 10_000;
     store.users.set('u-magic', {
