@@ -211,8 +211,8 @@ const IDLE_HISTORY_STATUS = {
 } as const;
 
 const LOCAL_KEY = (id: string) => `rcc_subsession_${id}`;
-const DEFAULT_W = 620;
-const DEFAULT_H = 620;
+const DEFAULT_W = 1120;
+const DEFAULT_H = 860;
 const MIN_W = 600;
 const MIN_H = 400;
 // Mobile sub-session windows should only clear the bottom sub-session
@@ -298,11 +298,14 @@ function clampMaximizedGeom(bounds: WorkspaceBounds): WindowGeometry {
 }
 
 function loadLocal(id: string): { geom: WindowGeometry; viewMode: ViewMode } {
+  const bounds = currentDesktopBounds();
+  const defaultW = Math.min(DEFAULT_W, Math.max(MIN_W, bounds.w));
+  const defaultH = Math.min(DEFAULT_H, Math.max(MIN_H, bounds.h));
   const fallback = {
-    x: Math.max(0, (window.innerWidth - DEFAULT_W) / 2),
-    y: Math.max(0, (window.innerHeight - DEFAULT_H) / 2 - 80),
-    w: DEFAULT_W,
-    h: DEFAULT_H,
+    x: bounds.x + Math.max(0, Math.round((bounds.w - defaultW) / 2)),
+    y: bounds.y + Math.max(0, Math.round((bounds.h - defaultH) / 2)),
+    w: defaultW,
+    h: defaultH,
   };
   try {
     const raw = localStorage.getItem(LOCAL_KEY(id));
