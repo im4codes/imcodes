@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -91,10 +91,30 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(workflow).toContain('--ios');
     expect(workflow).toContain('MetalToolchain');
     expect(workflow).toContain('ios-models');
+    expect(workflow).toContain('ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle');
+    expect(workflow).toContain('model.safetensors');
+    expect(workflow).toContain('-lt 1024');
     const pluginPkg = await readFile(new URL('../../web/plugins/streaming-speech/Package.swift', import.meta.url), 'utf8');
     expect(pluginPkg).toContain('.iOS(.v17)');
     expect(pluginPkg).toContain('mlx-swift.git');
     expect(pluginPkg).toContain('"Cordova"');
+    const pluginExcludeMatch = pluginPkg.match(/name:\s*"StreamingSpeechPlugin"[\s\S]*?exclude:\s*\[([\s\S]*?)\][\s\S]*?resources:\s*\[([\s\S]*?)\]/);
+    expect(pluginExcludeMatch).not.toBeNull();
+    expect(pluginExcludeMatch![1]).toContain('"ios-models"');
+    expect(pluginExcludeMatch![2]).toContain('.copy("ios/Resources")');
+    expect(pluginExcludeMatch![2]).not.toContain('ios-models');
+    const iosResourcesDir = fileURLToPath(new URL('../../web/plugins/streaming-speech/ios/Resources', import.meta.url));
+    const iosResourceFiles = (await readdir(iosResourcesDir)).sort();
+    expect(iosResourceFiles).toEqual(['LICENSE.mlx-swift.txt', 'LICENSE.speech-swift.txt', 'NOTICE.txt']);
+    let iosResourcesBytes = 0;
+    for (const name of iosResourceFiles) {
+      iosResourcesBytes += (await stat(join(iosResourcesDir, name))).size;
+    }
+    expect(iosResourcesBytes).toBeGreaterThan(0);
+    expect(iosResourcesBytes).toBeLessThan(50_000);
+    const pluginReadme = await readFile(new URL('../../web/plugins/streaming-speech/README.md', import.meta.url), 'utf8');
+    expect(pluginReadme).toContain('ios/Resources');
+    expect(pluginReadme).toContain('Background Assets');
     const capAppPkg = await readFile(new URL('../../web/ios/App/CapApp-SPM/Package.swift', import.meta.url), 'utf8');
     expect(capAppPkg).toContain('.iOS(.v17)');
     const pbxproj = await readFile(new URL('../../web/ios/App/App.xcodeproj/project.pbxproj', import.meta.url), 'utf8');
@@ -4355,3 +4375,119 @@ print("MAC_SEGMENTED_DECODE:PASS")
     expect((await runNativeOrThrow(cppBin, [], { timeout: 60000 })).trim()).toBe('win speech pipeline tests passed');
   }
 }, 180_000);
+
+it.runIf(process.platform === 'darwin' && existsSync('/usr/bin/swift'))(
+  'excludes ios-models from SwiftPM Bundle.module even when model.safetensors is present on disk',
+  async () => {
+    const pluginDir = fileURLToPath(new URL('../../web/plugins/streaming-speech', import.meta.url));
+    const dumpRaw = await runNativeOrThrow('/usr/bin/swift', ['package', '--package-path', pluginDir, 'dump-package'], {
+      timeout: 30000,
+    });
+    const dump = JSON.parse(dumpRaw) as {
+      targets: Array<{ name: string; exclude: string[]; resources: Array<{ path: string; rule: Record<string, unknown> }> }>;
+    };
+    const pluginTarget = dump.targets.find((t) => t.name === 'StreamingSpeechPlugin');
+    expect(pluginTarget).toBeDefined();
+    expect(pluginTarget!.exclude).toContain('ios-models');
+    expect(pluginTarget!.resources).toEqual([{ path: 'ios/Resources', rule: { copy: {} } }]);
+
+    await setup();
+    const pkgDir = join(root, 'ImcodesStreamingSpeech');
+    await mkdir(join(pkgDir, 'ios/Sources/StreamingSpeechPlugin'), { recursive: true });
+    await mkdir(join(pkgDir, 'ios/Sources/ProbeMain'), { recursive: true });
+    await mkdir(join(pkgDir, 'ios-models'), { recursive: true });
+    await cp(join(pluginDir, 'ios/Resources'), join(pkgDir, 'ios/Resources'), { recursive: true });
+
+    // Place mock 708 MB weight placeholder & config on disk inside ios-models/
+    await writeFile(join(pkgDir, 'ios-models/model.safetensors'), Buffer.from('FAKE_SAFETENSORS_WEIGHTS'));
+    await writeFile(join(pkgDir, 'ios-models/config.json'), '{}');
+
+    const excludedList = pluginTarget!.exclude
+      .filter((entry) => ['android', 'models', 'ios-models', 'package.json', 'README.md'].includes(entry))
+      .map((entry) => `"${entry}"`)
+      .join(', ');
+    await writeFile(
+      join(pkgDir, 'Package.swift'),
+      `// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "ImcodesStreamingSpeech",
+    platforms: [.macOS(.v14)],
+    products: [.library(name: "StreamingSpeechPlugin", targets: ["StreamingSpeechPlugin"])],
+    targets: [
+        .target(
+            name: "StreamingSpeechPlugin",
+            path: ".",
+            exclude: [${excludedList}, "ios/Sources/ProbeMain"],
+            sources: ["ios/Sources/StreamingSpeechPlugin"],
+            resources: [.copy("ios/Resources")]
+        ),
+        .executableTarget(
+            name: "ProbeMain",
+            dependencies: ["StreamingSpeechPlugin"],
+            path: "ios/Sources/ProbeMain"
+        )
+    ]
+)
+`,
+    );
+    await writeFile(
+      join(pkgDir, 'ios/Sources/StreamingSpeechPlugin/BundleProbe.swift'),
+      `import Foundation
+
+public enum StreamingSpeechBundleProbe {
+    public static func inspect() -> [String] {
+        guard let url = Bundle.module.resourceURL else { return [] }
+        let items = (try? FileManager.default.subpathsOfDirectory(atPath: url.path)) ?? []
+        return items.sorted()
+    }
+}
+`,
+    );
+    await writeFile(
+      join(pkgDir, 'ios/Sources/ProbeMain/main.swift'),
+      `import Foundation
+import StreamingSpeechPlugin
+
+let entries = StreamingSpeechBundleProbe.inspect()
+guard !entries.isEmpty else {
+    fputs("Bundle.module.resourceURL missing or empty\\n", stderr)
+    exit(1)
+}
+for entry in entries {
+    print(entry)
+}
+`,
+    );
+
+    const probeOut = await runNativeOrThrow('/usr/bin/swift', ['run', '--package-path', pkgDir, 'ProbeMain'], {
+      timeout: 60000,
+    });
+    const entries = probeOut
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const leafNames = entries.map((e) => e.replace(/^Resources\//, '')).sort();
+    expect(leafNames).toEqual(['LICENSE.mlx-swift.txt', 'LICENSE.speech-swift.txt', 'NOTICE.txt']);
+    expect(entries.some((e) => e.includes('ios-models') || e.includes('model.safetensors'))).toBe(false);
+
+    const bundleMatches = (await readdir(join(pkgDir, '.build'), { recursive: true })).filter((p) =>
+      p.endsWith('ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle'),
+    );
+    expect(bundleMatches.length).toBeGreaterThanOrEqual(1);
+    for (const relBundle of bundleMatches) {
+      const bundleDir = join(pkgDir, '.build', relBundle);
+      const bundleContents = await readdir(bundleDir, { recursive: true });
+      expect(bundleContents.some((e) => e.includes('model.safetensors') || e.includes('ios-models'))).toBe(false);
+      let bundleBytes = 0;
+      for (const rel of bundleContents) {
+        const st = await stat(join(bundleDir, rel));
+        if (st.isFile()) bundleBytes += st.size;
+      }
+      expect(bundleBytes).toBeGreaterThan(0);
+      expect(bundleBytes).toBeLessThan(50_000);
+    }
+  },
+  90_000,
+);

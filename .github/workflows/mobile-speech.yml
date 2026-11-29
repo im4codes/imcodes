@@ -52,3 +52,25 @@ jobs:
           -configuration Debug -destination 'generic/platform=iOS Simulator'
           -derivedDataPath "$RUNNER_TEMP/imcodes-speech-ios"
           CODE_SIGNING_ALLOWED=NO build
+      - name: Verify iOS app bundle excludes speech weights
+        run: |
+          set -euo pipefail
+          APP_PATH="$RUNNER_TEMP/imcodes-speech-ios/Build/Products/Debug-iphonesimulator/App.app"
+          test -d "$APP_PATH"
+          PLUGIN_BUNDLE="$(find "$APP_PATH" -name 'ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle' -type d | head -n 1)"
+          test -n "$PLUGIN_BUNDLE"
+          BUNDLE_KB="$(du -sk "$PLUGIN_BUNDLE" | awk '{print $1}')"
+          echo "StreamingSpeechPlugin bundle size: ${BUNDLE_KB} KB ($PLUGIN_BUNDLE)"
+          test "$BUNDLE_KB" -lt 1024
+          LEAKED_WEIGHTS="$(find "$APP_PATH" \( -name 'model.safetensors*' -o -name '*.safetensors' -o -name '*.onnx' -o -name '*.weights' -o -name 'ios-models' \) -print)"
+          if [ -n "$LEAKED_WEIGHTS" ]; then
+            echo "ERROR: speech model weights leaked into App.app:"
+            echo "$LEAKED_WEIGHTS"
+            exit 1
+          fi
+          LARGE_FILES="$(find "$APP_PATH" -type f -size +52428800c -print)"
+          if [ -n "$LARGE_FILES" ]; then
+            echo "ERROR: oversized (>50 MB) files found inside App.app:"
+            echo "$LARGE_FILES"
+            exit 1
+          fi
