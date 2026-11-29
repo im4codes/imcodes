@@ -17,6 +17,7 @@ import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
 import { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry } from '../onlyoffice-zoom.js';
 import { scaledCssFontPx } from '../global-font.js';
 import { isFileUploadCanceled } from '../download-destination.js';
+import { installCloudDocsZoomGuard, installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
@@ -395,6 +396,7 @@ function OnlyOfficeEmbeddedEditor({
   const holderIdRef = useRef(`onlyoffice-editor-${Math.random().toString(36).slice(2, 10)}`);
   const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const editorHostRef = useRef<HTMLDivElement | null>(null);
+  const embeddedRootRef = useRef<HTMLDivElement | null>(null);
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
   const editorGenerationRef = useRef(0);
   const onOnlyOfficeOpenedRef = useRef(onOnlyOfficeOpened);
@@ -408,6 +410,16 @@ function OnlyOfficeEmbeddedEditor({
     if (scriptError) return;
     return observeOnlyOfficeEditorHostGeometry(editorWrapRef.current, editorHostRef.current);
   }, [isFullscreen, scriptError]);
+
+  useEffect(() => {
+    if (scriptError) return;
+    return installCloudDocsZoomGuard(embeddedRootRef.current);
+  }, [scriptError]);
+
+  useEffect(() => {
+    if (scriptError) return;
+    return installIframeZoomGuard(editorHostRef.current);
+  }, [scriptError]);
 
   useEffect(() => {
     const generation = ++editorGenerationRef.current;
@@ -553,6 +565,7 @@ function OnlyOfficeEmbeddedEditor({
 
   return (
     <div
+      ref={embeddedRootRef}
       className={`office-preview-embedded${isFullscreen ? ' is-fullscreen' : ''}`}
       data-testid="onlyoffice-embedded-wrapper"
       style={{
@@ -826,6 +839,7 @@ function OfficePreviewDocument({
     : (initialMode ?? (isMobileViewport ? 'view' : 'edit'));
   const [mode, setMode] = useState<'view' | 'edit'>(effectiveInitialMode);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const fallbackRootRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -927,6 +941,11 @@ function OfficePreviewDocument({
     !ooState.forceLocal &&
     ooState.config?.enabled === true &&
     Boolean(ooState.config?.config);
+
+  useEffect(
+    () => installCloudDocsZoomGuard(fallbackRootRef.current),
+    [authDeniedError, ooState.loading, useOnlyOffice, ooState.config],
+  );
 
   const effectiveSrcUrl =
     authorizedFileUrl ||
@@ -1149,7 +1168,7 @@ function OfficePreviewDocument({
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
+    <div ref={fallbackRootRef} style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
       {(fallbackNotice || ooState.forceLocal) && hasRemoteTarget && (
         <div
           className="office-preview-toolbar is-fallback"

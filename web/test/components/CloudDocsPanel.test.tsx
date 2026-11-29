@@ -2760,4 +2760,53 @@ describe('CloudDocsPanel', () => {
     expect(screen.queryByTestId('shared-cloud-folder-ai-badge-sf-excl')).toBeNull();
     expect(screen.queryByTestId('shared-cloud-doc-ai-badge-sd-excl')).toBeNull();
   });
+
+  it('prevents browser zoom wheel and keyboard shortcuts from escaping CloudDocsPanel in both list and preview modes', async () => {
+    const doc = makeDoc({ id: 'doc-zoom', name: 'ZoomSpec.docx' });
+    listCloudDocsApiMock.mockResolvedValue({
+      folders: [],
+      docs: [doc],
+      sharedFolders: [],
+      sharedDocs: [],
+    });
+
+    const outer = document.createElement('div');
+    const outerWheel = vi.fn();
+    const outerKey = vi.fn();
+    outer.addEventListener('wheel', outerWheel);
+    outer.addEventListener('keydown', outerKey);
+    document.body.appendChild(outer);
+
+    try {
+      render(<CloudDocsPanel initialTab="my_docs" />, { container: outer });
+      const panel = await screen.findByTestId('cloud-docs-panel');
+
+      // List mode blocks Ctrl+wheel and Ctrl+=
+      const ctrlWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 });
+      panel.dispatchEvent(ctrlWheel);
+      expect(ctrlWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).not.toHaveBeenCalled();
+
+      const ctrlPlus = new KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true });
+      panel.dispatchEvent(ctrlPlus);
+      expect(ctrlPlus.defaultPrevented).toBe(true);
+      expect(outerKey).not.toHaveBeenCalled();
+
+      // Plain wheel still propagates
+      const normalWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 60 });
+      panel.dispatchEvent(normalWheel);
+      expect(normalWheel.defaultPrevented).toBe(false);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+
+      // Switch to preview mode and confirm guard remains active on preview root
+      fireEvent.click((await screen.findByTestId('cloud-doc-row-doc-zoom')).querySelector('button.cloud-docs-row-main')!);
+      const previewPanel = await screen.findByTestId('cloud-docs-panel');
+      const previewMetaWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, metaKey: true, deltaY: -100 });
+      previewPanel.dispatchEvent(previewMetaWheel);
+      expect(previewMetaWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+    } finally {
+      outer.remove();
+    }
+  });
 });

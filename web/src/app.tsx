@@ -13415,6 +13415,7 @@ function InternalMainApp() {
           } : undefined}
           openNewWindowTooltip={trans('cloud_docs.open_new_window', 'Open in new window')}
           enableMaximize
+          maximizeFullViewport
           isMaximized={desktopCloudDocsMaximized}
           onToggleMaximized={() => setDesktopCloudDocsMaximized((current) => !current)}
           getMaximizeBounds={getDesktopMaximizeBounds}

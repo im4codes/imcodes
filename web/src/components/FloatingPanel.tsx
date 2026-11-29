@@ -42,6 +42,7 @@ interface Props {
   isMaximized?: boolean;
   onToggleMaximized?: () => void;
   getMaximizeBounds?: () => WorkspaceBounds | null;
+  maximizeFullViewport?: boolean;
   desktopLayoutCapable?: boolean;
   geometryRequest?: { version: number; geometry: WindowGeometry } | null;
   className?: string;
@@ -188,6 +189,7 @@ export function FloatingPanel({
   isMaximized = false,
   onToggleMaximized,
   getMaximizeBounds,
+  maximizeFullViewport = false,
   desktopLayoutCapable = true,
   geometryRequest = null,
   className,
@@ -418,7 +420,8 @@ export function FloatingPanel({
   }
 
   // Desktop: floating window
-  const displayGeom = isDesktopMaximized
+  const isFullViewportMaximized = isDesktopMaximized && maximizeFullViewport;
+  const displayGeom = isDesktopMaximized && !maximizeFullViewport
     ? geometryFromWorkspace(
       getMaximizeBounds?.() ?? fallbackMaximizedGeometry(minW, minH, fitSmallViewport),
     )
@@ -426,13 +429,41 @@ export function FloatingPanel({
   return (
     <div
       ref={panelElRef}
-      className={['floating-panel', resizingDir ? 'is-resizing' : '', className].filter(Boolean).join(' ')}
+      className={['floating-panel', isFullViewportMaximized ? 'is-full-viewport-maximized' : '', resizingDir ? 'is-resizing' : '', className].filter(Boolean).join(' ')}
       data-testid={`floating-panel-${id}`}
       style={{
-        position: 'fixed', left: displayGeom.x, top: displayGeom.y, width: displayGeom.w, height: displayGeom.h,
-        zIndex, display: 'flex', flexDirection: 'column',
-        background: '#0f172a', border: isDesktopMaximized ? '2px solid #3b82f6' : '1px solid #334155', borderRadius: 8,
-        boxShadow: isDesktopMaximized ? '0 0 0 1px rgba(96,165,250,0.45), 0 12px 40px #00000060' : '0 12px 40px #00000060',
+        position: 'fixed',
+        ...(isFullViewportMaximized
+          ? {
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              width: '100%',
+              height: 'var(--vvh, 100%)',
+              maxHeight: 'var(--vvh, 100%)',
+            }
+          : {
+              left: displayGeom.x,
+              top: displayGeom.y,
+              width: displayGeom.w,
+              height: displayGeom.h,
+            }),
+        zIndex: isFullViewportMaximized ? Math.max(zIndex, 9990) : zIndex,
+        display: 'flex',
+        flexDirection: 'column',
+        background: '#0f172a',
+        border: isFullViewportMaximized
+          ? 'none'
+          : isDesktopMaximized
+            ? '2px solid #3b82f6'
+            : '1px solid #334155',
+        borderRadius: isFullViewportMaximized ? 0 : 8,
+        boxShadow: isFullViewportMaximized
+          ? 'none'
+          : isDesktopMaximized
+            ? '0 0 0 1px rgba(96,165,250,0.45), 0 12px 40px #00000060'
+            : '0 12px 40px #00000060',
         overflow: 'hidden',
         boxSizing: 'border-box',
       }}

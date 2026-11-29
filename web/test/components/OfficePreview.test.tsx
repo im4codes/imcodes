@@ -1634,4 +1634,92 @@ describe('OfficePreview fallback document transitions', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('installs zoom guards on ONLYOFFICE wrapper and same-origin editor iframe while preserving inner canvas zoom', async () => {
+    const origDocsApi = window.DocsAPI;
+    let iframeDoc: Document | null = null;
+
+    const api = await import('../../src/api.js');
+    vi.spyOn(api, 'fetchCloudDocOnlyOfficeConfig').mockResolvedValue({
+      enabled: true,
+      role: 'editor',
+      canManageShare: false,
+      allowDownload: true,
+      mode: 'edit',
+      scriptUrl: 'https://onlyoffice.test/web-apps/apps/api/documents/api.js',
+      config: {
+        documentType: 'word',
+        document: { title: 'notes.docx', url: 'https://files.test/notes.docx', fileType: 'docx', key: 'k-zoom-guard' },
+        editorConfig: { mode: 'edit' },
+      },
+    } as unknown as Awaited<ReturnType<typeof api.fetchCloudDocOnlyOfficeConfig>>);
+
+    const scriptSpy = installOnlyOfficeScriptLoadMock(
+      vi.fn((holderId: string) => {
+        const editorHostEl = document.getElementById(holderId);
+        if (editorHostEl) {
+          const iframe = document.createElement('iframe');
+          editorHostEl.appendChild(iframe);
+          iframeDoc = iframe.contentDocument!;
+          iframeDoc.open();
+          iframeDoc.write('<!doctype html><html><body><canvas id="canvas"></canvas></body></html>');
+          iframeDoc.close();
+        }
+        return { destroyEditor: vi.fn() };
+      }),
+    );
+
+    const outerWheel = vi.fn();
+    const outerWrap = document.createElement('div');
+    outerWrap.addEventListener('wheel', outerWheel);
+    document.body.appendChild(outerWrap);
+
+    try {
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const view = render(
+        <OfficePreview
+          cloudDocId="cdoc-zoom-guard"
+          path="notes.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />,
+        { container: outerWrap },
+      );
+
+      const wrapper = await waitFor(() => view.getByTestId('onlyoffice-embedded-wrapper') as HTMLElement);
+      await waitFor(() => expect(iframeDoc?.getElementById('canvas')).toBeTruthy());
+
+      // Outer wrapper blocks Ctrl+wheel propagation
+      const wrapperZoomWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -120 });
+      wrapper.dispatchEvent(wrapperZoomWheel);
+      expect(wrapperZoomWheel.defaultPrevented).toBe(true);
+      expect(outerWheel).not.toHaveBeenCalled();
+
+      // Normal wheel still bubbles
+      const wrapperNormalWheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 100 });
+      wrapper.dispatchEvent(wrapperNormalWheel);
+      expect(wrapperNormalWheel.defaultPrevented).toBe(false);
+      expect(outerWheel).toHaveBeenCalledTimes(1);
+
+      // Same-origin ONLYOFFICE iframe canvas sees defaultPrevented=false first, then iframe guard cancels browser zoom
+      const canvas = iframeDoc!.getElementById('canvas')!;
+      let innerSawPrevented: boolean | null = null;
+      canvas.addEventListener('wheel', (e) => {
+        innerSawPrevented = e.defaultPrevented;
+      });
+      const iframeZoomWheel = new iframeDoc!.defaultView!.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        ctrlKey: true,
+        deltaY: -120,
+      });
+      canvas.dispatchEvent(iframeZoomWheel);
+      expect(innerSawPrevented).toBe(false);
+      expect(iframeZoomWheel.defaultPrevented).toBe(true);
+    } finally {
+      outerWrap.remove();
+      scriptSpy.mockRestore();
+      window.DocsAPI = origDocsApi;
+      vi.restoreAllMocks();
+    }
+  });
 });

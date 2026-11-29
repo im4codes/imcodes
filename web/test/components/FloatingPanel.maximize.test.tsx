@@ -457,4 +457,97 @@ describe('FloatingPanel maximize integration', () => {
     expect(panel.style.width).toBe('592px');
     expect(panel.style.height).toBe('680px');
   });
+
+  it('expands maximizeFullViewport panels to full browser tab viewport and restores exact saved floating geometry', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X)');
+    Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true });
+    Object.defineProperty(window, 'innerHeight', { value: 900, configurable: true });
+    localStorage.setItem(
+      'rcc_float_cloud-docs',
+      JSON.stringify({ x: 320, y: 80, w: 900, h: 640, _dv: 2 }),
+    );
+
+    const onToggleMaximized = vi.fn();
+    const { rerender } = render(
+      <FloatingPanel
+        id="cloud-docs"
+        title="Cloud Docs"
+        onClose={() => {}}
+        defaultVersion={2}
+        zIndex={5102}
+        enableMaximize
+        maximizeFullViewport
+        isMaximized={false}
+        getMaximizeBounds={() => ({ x: 240, y: 40, w: 1200, h: 820 })}
+        onToggleMaximized={onToggleMaximized}
+      >
+        <div>content</div>
+      </FloatingPanel>,
+    );
+
+    const panel = document.querySelector('.floating-panel') as HTMLElement;
+    expect(panel.classList.contains('is-full-viewport-maximized')).toBe(false);
+    expect(panel.style.left).toBe('320px');
+    expect(panel.style.top).toBe('80px');
+    expect(panel.style.width).toBe('900px');
+    expect(panel.style.height).toBe('640px');
+
+    // Double-clicking the title bar invokes maximize toggle
+    fireEvent.dblClick(document.querySelector('.floating-panel-titlebar')!);
+    expect(onToggleMaximized).toHaveBeenCalledTimes(1);
+
+    // Maximized: fills full viewport above workspace bounds without clobbering saved geometry
+    rerender(
+      <FloatingPanel
+        id="cloud-docs"
+        title="Cloud Docs"
+        onClose={() => {}}
+        defaultVersion={2}
+        zIndex={5102}
+        enableMaximize
+        maximizeFullViewport
+        isMaximized
+        getMaximizeBounds={() => ({ x: 240, y: 40, w: 1200, h: 820 })}
+        onToggleMaximized={onToggleMaximized}
+      >
+        <div>content</div>
+      </FloatingPanel>,
+    );
+
+    expect(panel.classList.contains('is-full-viewport-maximized')).toBe(true);
+    expect(panel.style.position).toBe('fixed');
+    expect(panel.style.top).toBe('0px');
+    expect(panel.style.right).toBe('0px');
+    expect(panel.style.bottom).toBe('0px');
+    expect(panel.style.left).toBe('0px');
+    expect(panel.style.width).toBe('100%');
+    expect(panel.style.height).toBe('var(--vvh, 100%)');
+    expect(panel.style.maxHeight).toBe('var(--vvh, 100%)');
+    expect(Number(panel.style.zIndex)).toBeGreaterThanOrEqual(9990);
+    expect(panel.style.borderRadius).toBe('0px');
+
+    // Unmaximize: restores exact pre-maximized floating geometry
+    rerender(
+      <FloatingPanel
+        id="cloud-docs"
+        title="Cloud Docs"
+        onClose={() => {}}
+        defaultVersion={2}
+        zIndex={5102}
+        enableMaximize
+        maximizeFullViewport
+        isMaximized={false}
+        getMaximizeBounds={() => ({ x: 240, y: 40, w: 1200, h: 820 })}
+        onToggleMaximized={onToggleMaximized}
+      >
+        <div>content</div>
+      </FloatingPanel>,
+    );
+
+    expect(panel.classList.contains('is-full-viewport-maximized')).toBe(false);
+    expect(panel.style.left).toBe('320px');
+    expect(panel.style.top).toBe('80px');
+    expect(panel.style.width).toBe('900px');
+    expect(panel.style.height).toBe('640px');
+  });
 });

@@ -23159,6 +23159,8 @@ button.quick-agent-delegation-preset.active {
   background: #0b1120;
   color: #e2e8f0;
   font-size: 13px;
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
 }
 
 .cloud-docs-standalone-root,
@@ -24122,6 +24124,15 @@ button.quick-agent-delegation-preset.active {
   min-height: var(--vvh, 100%) !important;
   z-index: 9999;
   box-sizing: border-box;
+}
+
+.floating-panel:has(.office-preview-embedded.is-fullscreen) {
+  z-index: 9999 !important;
+}
+
+.office-preview-embedded {
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
 }
 
 .office-preview-editor-wrap > div,

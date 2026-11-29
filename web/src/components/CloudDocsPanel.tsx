@@ -49,6 +49,7 @@ import {
 } from '@shared/cloud-docs.js';
 import { dismissHtmlSplashForDirectEntry } from '../html-splash.js';
 import { isFileUploadCanceled } from '../download-destination.js';
+import { installCloudDocsZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
@@ -495,6 +496,9 @@ export function CloudDocsPanel({
   const [shareAllowDownload, setShareAllowDownload] = useState(true);
 
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const panelRootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => installCloudDocsZoomGuard(panelRootRef.current), [Boolean(previewTarget)]);
   const previewTargetKey = previewTarget
     ? (previewTarget.kind === 'cloud_doc'
         ? `cloud_doc:${previewTarget.id}`
@@ -2318,7 +2322,7 @@ export function CloudDocsPanel({
     const canShareInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.isOwner;
 
     return (
-      <div class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+      <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
         <div class="cloud-docs-preview-header" data-testid="cloud-docs-preview-header">
           <button
             type="button"
@@ -2517,7 +2521,7 @@ export function CloudDocsPanel({
   const showGallery = activeTab === 'recent' || activeTab === 'my_docs';
 
   return (
-    <div class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
+    <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
       <div
         class={`cloud-docs-header${mobileSearchOpen ? ' is-mobile-search-open' : ''}`}
         data-testid="cloud-docs-header"

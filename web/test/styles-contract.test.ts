@@ -1892,6 +1892,9 @@ describe('styles.css regression contracts', () => {
     const cloudDocsMobileShellRule = cssWithoutComments.match(/\.floating-panel\.is-mobile:has\(>\s*\.floating-panel-content\s*>\s*\.cloud-docs-panel\),\s*\.floating-panel\.is-mobile\.cloud-docs-floating-panel\s*\{[^}]*\}/)?.[0];
     const fbMobilePreviewRule = cssWithoutComments.match(/\.fb-body-split\s+\.fb-preview:has\(\.office-preview-embedded\)\s*\{[^}]*\}/)?.[0];
     const fullscreenRule = cssWithoutComments.match(/\.office-preview-embedded\.is-fullscreen\s*\{[^}]*\}/)?.[0];
+    const floatingFullscreenParentRule = cssWithoutComments.match(/\.floating-panel:has\(\.office-preview-embedded\.is-fullscreen\)\s*\{[^}]*\}/)?.[0];
+    const cloudDocsPanelRule = cssWithoutComments.match(/\.cloud-docs-panel\s*\{[^}]*\}/)?.[0];
+    const officeEmbeddedBaseRule = cssWithoutComments.match(/\.office-preview-embedded\s*\{[^}]*\}/)?.[0];
     const editorHostRule = cssWithoutComments.match(/\.office-preview-editor-wrap\s*>\s*\.office-preview-editor-host\s*\{[^}]*\}/)?.[0];
     const iframeRule = cssWithoutComments.match(/\.office-preview-editor-wrap\s*>\s*div,\s*\.office-preview-editor-wrap\s+iframe\s*\{[^}]*\}/)?.[0];
 
@@ -1906,9 +1909,17 @@ describe('styles.css regression contracts', () => {
     expect(fullscreenRule).toMatch(/width:\s*100%\s*!important/);
     expect(fullscreenRule).toMatch(/height:\s*var\(--vvh,\s*100%\)\s*!important/);
     expect(fullscreenRule).toMatch(/min-height:\s*var\(--vvh,\s*100%\)\s*!important/);
+    expect(floatingFullscreenParentRule).toMatch(/z-index:\s*9999\s*!important/);
+    expect(cloudDocsPanelRule).toMatch(/overscroll-behavior:\s*contain/);
+    expect(cloudDocsPanelRule).toMatch(/touch-action:\s*pan-x\s+pan-y/);
+    expect(officeEmbeddedBaseRule).toMatch(/overscroll-behavior:\s*contain/);
+    expect(officeEmbeddedBaseRule).toMatch(/touch-action:\s*pan-x\s+pan-y/);
     expect(editorHostRule).toMatch(/zoom:\s*calc\(1\s*\/\s*var\(--imcodes-ui-zoom,\s*1\)\)/);
     expect(iframeRule).toMatch(/height:\s*100%\s*!important/);
     expect(iframeRule).toMatch(/max-height:\s*100%\s*!important/);
+
+    const app = readFileSync(resolve(__dirname, '../src/app.tsx'), 'utf8');
+    expect(app).toMatch(/id=\{DESKTOP_WINDOW_IDS\.cloudDocs\}[\s\S]*?maximizeFullViewport/);
 
     for (const mq of [/@media \(max-width:\s*600px\)/, /@media \(max-width:\s*767px\)/]) {
       const blocks = extractBalancedAtRuleBlocks(cssWithoutComments, mq);
