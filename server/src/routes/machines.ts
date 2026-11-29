@@ -38,7 +38,11 @@ import {
   REMOTE_DESKTOP_CAPABILITY,
 } from '../../../shared/remote-desktop.js';
 import { CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY } from '../../../shared/controlled-node-worker-refresh.js';
-import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+} from '../enterprise-host.js';
 
 class DeskBindingRouteAbortError extends Error {
   constructor(
@@ -555,8 +559,9 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
         : tx.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [serverId, teamId]);
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof DeskBindingRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);

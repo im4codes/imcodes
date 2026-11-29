@@ -4,7 +4,7 @@ import type { Database } from './db/client.js';
 import {
   MIGRATIONS_ADVISORY_SHARED_LOCK_SQL,
   MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL,
-  acquireAdvisoryLockWithPolling,
+  MigrationLockTimeoutError,
   withSessionAdvisoryLock,
 } from './db/migrate.js';
 import type { CreateEnterprisePlugin, EnterpriseServerPlugin } from './enterprise-contract.js';
@@ -13,6 +13,8 @@ export const ENTERPRISE_SCHEMA_GUARD_ERRORS = {
   PLUGIN_REQUIRED: 'enterprise_plugin_required',
   SCHEMA_MISMATCH: 'enterprise_schema_version_mismatch',
 } as const;
+
+export const ENTERPRISE_SCHEMA_LOCK_CONTENTION_CODE = 'enterprise_schema_migration_in_progress' as const;
 
 export type EnterpriseSchemaGuardErrorCode =
   (typeof ENTERPRISE_SCHEMA_GUARD_ERRORS)[keyof typeof ENTERPRISE_SCHEMA_GUARD_ERRORS];
@@ -26,6 +28,39 @@ export class EnterpriseSchemaGuardError extends Error {
     this.name = 'EnterpriseSchemaGuardError';
     this.code = code;
   }
+}
+
+/**
+ * Thrown immediately by `assertEnterpriseSchemaGuardInTx` on live PostgreSQL connections
+ * when an exclusive migration lock is held and the caller has not pre-acquired the shared
+ * migration session lock outside the transaction. Callers must roll back the transaction
+ * (releasing table locks/snapshots), wait outside any transaction, and retry.
+ */
+export class EnterpriseSchemaGuardLockContentionError extends Error {
+  readonly status = 503 as const;
+  readonly code = ENTERPRISE_SCHEMA_LOCK_CONTENTION_CODE;
+
+  constructor(
+    message = 'Database migration holds the exclusive migration lock; roll back transaction before waiting to retry.',
+  ) {
+    super(message);
+    this.name = 'EnterpriseSchemaGuardLockContentionError';
+  }
+}
+
+export function isEnterpriseSchemaGuardHttpError(
+  err: unknown,
+): { status: 503; code: string } | null {
+  if (err instanceof EnterpriseSchemaGuardError) {
+    return { status: err.status, code: err.code };
+  }
+  if (err instanceof EnterpriseSchemaGuardLockContentionError) {
+    return { status: err.status, code: err.code };
+  }
+  if (err instanceof MigrationLockTimeoutError) {
+    return { status: 503, code: ENTERPRISE_SCHEMA_LOCK_CONTENTION_CODE };
+  }
+  return null;
 }
 
 let loadedEnterprisePlugin: EnterpriseServerPlugin | null = null;
@@ -244,21 +279,57 @@ export function assertEnterpriseSchemaCompat(
 
 /**
  * Synchronous fail-closed schema compatibility check bound to the same advisory lock key as
- * `runMigrations`, polling `pg_try_advisory_xact_lock_shared` in Node between attempts on live
- * PostgreSQL connections so concurrent `CREATE INDEX CONCURRENTLY` runs never snapshot-deadlock.
+ * `runMigrations`. On dedicated live PostgreSQL connections, attempts a SINGLE non-blocking
+ * `pg_try_advisory_xact_lock_shared` so an open transaction holding table locks or snapshots
+ * NEVER sleeps waiting for a concurrent migration (`CREATE INDEX CONCURRENTLY`); on contention,
+ * throws `EnterpriseSchemaGuardLockContentionError` immediately so callers roll back first.
  */
 export async function assertEnterpriseSchemaGuardInTx(
   tx: Database,
   plugin: EnterpriseServerPlugin | null = loadedEnterprisePlugin,
 ): Promise<number> {
   if (typeof (tx as Partial<Database>).isDedicatedConnection === 'function' && tx.isDedicatedConnection()) {
-    await acquireAdvisoryLockWithPolling(tx, MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL, 'shared');
+    const lockRow = await tx.queryOne<{ acquired?: boolean }>(MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL);
+    if (!lockRow?.acquired) {
+      throw new EnterpriseSchemaGuardLockContentionError();
+    }
   } else {
     await tx.queryOne(MIGRATIONS_ADVISORY_SHARED_LOCK_SQL);
   }
   const state = await readAppliedEeMigrationState(tx);
   assertEnterpriseSchemaCompat(state, plugin);
   return state.maxEe;
+}
+
+/**
+ * Execute a guarded database transaction safely alongside concurrent migrations:
+ * runs `fn` once, and if `assertEnterpriseSchemaGuardInTx` throws
+ * `EnterpriseSchemaGuardLockContentionError`, the failed transaction has already rolled back
+ * (releasing all table locks and snapshots), so this helper waits OUTSIDE any transaction via
+ * `withSessionAdvisoryLock(db, 'shared', ...)` and retries the full transaction cleanly once.
+ */
+export async function withEnterpriseGuardedTransaction<T>(
+  db: Database,
+  fn: (tx: Database) => Promise<T>,
+): Promise<T> {
+  if (typeof (db as Partial<Database>).transaction !== 'function') {
+    return fn(db);
+  }
+  try {
+    return await db.transaction(fn);
+  } catch (err) {
+    if (!(err instanceof EnterpriseSchemaGuardLockContentionError)) {
+      throw err;
+    }
+    if (
+      typeof (db as Partial<Database>).withConnection !== 'function'
+      || typeof (db as Partial<Database>).hasPool !== 'function'
+      || !db.hasPool()
+    ) {
+      throw err;
+    }
+    return withSessionAdvisoryLock(db, 'shared', (conn) => conn.transaction(fn));
+  }
 }
 
 export async function checkEnterpriseSchemaAtStartup(

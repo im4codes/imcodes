@@ -3,12 +3,16 @@ import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import type { Database } from '../db/client.js';
-import { withTransaction } from '../db/queries.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
 import { mutateAndRevalidateMachineGroupAccess } from '../ws/machine-group-revalidation.js';
 import { pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
-import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import type { EnterpriseMutationDispatchResult, EnterpriseTeamMutationContext } from '../enterprise-contract.js';
 
 class TeamRouteAbortError extends Error {
@@ -116,7 +120,7 @@ teamRoutes.post('/:id/invite', requireAuth(), async (c) => {
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
     | { kind: 'ok'; token: string; expiresAt: number };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         actorUserId: userId,
@@ -151,8 +155,9 @@ teamRoutes.post('/:id/invite', requireAuth(), async (c) => {
       return { kind: 'ok' as const, token, expiresAt };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -181,7 +186,7 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
     | { kind: 'ok'; team_id: string; role: string };
   try {
-    invite = await withTransaction(c.env.DB, async (tx) => {
+    invite = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       const dispatch = await runTeamPluginInTx(tx, {
         teamId: null,
         inviteToken: token,
@@ -208,8 +213,9 @@ teamRoutes.post('/join/:token', requireAuth(), async (c) => {
       return { kind: 'ok' as const, team_id: row.team_id, role: row.role };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -241,7 +247,7 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
     | { kind: 'ok'; role: string };
   try {
-    invite = await withTransaction(c.env.DB, async (tx) => {
+    invite = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         inviteToken: body.token,
@@ -268,8 +274,9 @@ teamRoutes.post('/:id/join', requireAuth(), async (c) => {
       return { kind: 'ok' as const, role: row.role };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -300,7 +307,7 @@ teamRoutes.patch('/:id', requireAuth(), async (c) => {
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
     | { kind: 'ok' };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         actorUserId: userId,
@@ -326,8 +333,9 @@ teamRoutes.patch('/:id', requireAuth(), async (c) => {
       return { kind: 'ok' as const };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -362,7 +370,7 @@ teamRoutes.delete('/:id', requireAuth(), async (c) => {
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
     | { kind: 'ok' };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       const dispatch = await runTeamPluginInTx(tx, {
         teamId,
         actorUserId: userId,
@@ -399,8 +407,9 @@ teamRoutes.delete('/:id', requireAuth(), async (c) => {
       return { kind: 'ok' as const };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -438,7 +447,7 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
     | { kind: 'handled'; status: number; body: Record<string, unknown> }
     | { kind: 'ok'; created: boolean; member: { user_id: string; username: string | null; display_name: string | null; role: string } };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, getLoadedEnterpriseServerPlugin());
       // Only a manager of THIS team may add to it. Checked before the lookup so a
       // non-manager cannot use this route to probe which usernames exist.
@@ -500,8 +509,9 @@ teamRoutes.post('/:id/member', requireAuth(), async (c) => {
       };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -578,8 +588,9 @@ teamRoutes.put('/:id/member/:memberId/role', requireAuth(), async (c) => {
       );
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
@@ -640,8 +651,9 @@ teamRoutes.delete('/:id/member/:memberId', requireAuth(), async (c) => {
       );
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     if (err instanceof TeamRouteAbortError) {
       return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);

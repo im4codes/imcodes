@@ -29,9 +29,15 @@ import {
 import { runMigrateCli } from '../src/db/migrate-cli.js';
 import {
   EnterpriseSchemaGuardError,
+  EnterpriseSchemaGuardLockContentionError,
   assertEnterpriseSchemaGuardInTx,
   checkEnterpriseSchemaAtStartup,
+  withEnterpriseGuardedTransaction,
 } from '../src/enterprise-host.js';
+import {
+  MachineGroupInvalidationRuntime,
+  mutateMachineGroupAccess,
+} from '../src/services/machine-group-invalidation.js';
 import { applyOrVerifyStartupMigrations } from '../src/index.js';
 
 let adminDb: Database;
@@ -151,7 +157,7 @@ describe('migration engine PG18 hardening integration', () => {
       join(pubDir, '001_base.sql'),
       [
         'CREATE TABLE cic_items (id INT PRIMARY KEY, email TEXT, org TEXT);',
-        "INSERT INTO cic_items VALUES (1, 'a@example.com', 'org1');",
+        "INSERT INTO cic_items VALUES (1, 'a@example.com', 'org1'), (2, 'b@example.com', 'org1'), (3, 'c@example.com', 'org1');",
       ].join('\n'),
     );
 
@@ -196,11 +202,19 @@ describe('migration engine PG18 hardening integration', () => {
       await new Promise((r) => setTimeout(r, 50));
       const migBPromise = runMigrationsDetailed(migConnB, { publicDir: pubDir });
       const startupGuardPromise = checkEnterpriseSchemaAtStartup(guardConn, eePlugin);
-      const routeGuardPromise = routeConn.transaction(async (tx) => {
+      const routeGuardPromise = withEnterpriseGuardedTransaction(routeConn, async (tx) => {
+        await tx.execute("UPDATE cic_items SET org = 'org_before_guard' WHERE id = 2");
         const ee = await assertEnterpriseSchemaGuardInTx(tx, eePlugin);
-        await tx.execute("INSERT INTO cic_items VALUES (2, 'b@example.com', 'org2')");
+        await tx.execute("INSERT INTO cic_items VALUES (4, 'd@example.com', 'org2')");
         return ee;
       });
+      // Unwrapped direct route call fails immediately with lock contention (never sleeps holding snapshot/locks)
+      await expect(
+        db.transaction(async (tx) => {
+          await tx.execute("UPDATE cic_items SET org = 'should_rollback' WHERE id = 3");
+          return assertEnterpriseSchemaGuardInTx(tx, eePlugin);
+        }),
+      ).rejects.toThrowError(EnterpriseSchemaGuardLockContentionError);
 
       await new Promise((r) => setTimeout(r, 150));
       releaseWriter();
@@ -241,6 +255,131 @@ describe('migration engine PG18 hardening integration', () => {
       await migConnB.close();
       await guardConn.close();
       await routeConn.close();
+      await db.close();
+    }
+  });
+
+  it('prevents deadlock in production mutateMachineGroupAccess write order (epoch UPDATE + guard) during CREATE INDEX CONCURRENTLY', async () => {
+    const { db, dbUrl } = await createIsolatedDatabase('mgi_cic');
+    const migDb = createDatabase(dbUrl);
+    const writerDb = createDatabase(dbUrl);
+    const probeDb = createDatabase(dbUrl);
+    const pubDir = makeTempDir('imcodes-mig-mgi-');
+
+    writeFileSync(
+      join(pubDir, '001_mgi.sql'),
+      `CREATE TABLE machine_group_invalidation_epoch (singleton BOOLEAN PRIMARY KEY, revision BIGINT NOT NULL DEFAULT 0);
+       INSERT INTO machine_group_invalidation_epoch (singleton, revision) VALUES (TRUE, 0);
+       CREATE TABLE machine_group_invalidations (
+         id TEXT PRIMARY KEY,
+         created_at BIGINT NOT NULL,
+         team_id TEXT,
+         server_id TEXT,
+         actor_id TEXT,
+         recipients TEXT[] NOT NULL,
+         acknowledgements TEXT[] NOT NULL DEFAULT '{}'
+       );
+       CREATE TABLE machine_group_invalidation_receivers (id TEXT PRIMARY KEY, expires_at BIGINT NOT NULL);`,
+    );
+
+    const eePlugin = {
+      name: 'ee-mgi-test',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 5 },
+      registerRoutes: () => {},
+    };
+
+    const runtime = new MachineGroupInvalidationRuntime(
+      db,
+      async () => {},
+      () => {},
+    );
+
+    try {
+      await runMigrationsDetailed(migDb, { publicDir: pubDir });
+      await runtime.start();
+
+      writeFileSync(
+        join(pubDir, '002_cic_epoch.sql'),
+        [
+          '-- imcodes:no-transaction',
+          '-- imcodes:statement-timeout=45s',
+          'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_epoch_revision ON machine_group_invalidation_epoch (revision);',
+        ].join('\n'),
+      );
+
+      let releaseWriter!: () => void;
+      let markWriterLocked!: () => void;
+      const writerLocked = new Promise<void>((r) => {
+        markWriterLocked = r;
+      });
+      const writerDone = writerDb.transaction(async (tx) => {
+        await tx.execute('UPDATE machine_group_invalidation_epoch SET revision = revision + 10 WHERE singleton = TRUE');
+        markWriterLocked();
+        await new Promise<void>((r) => {
+          releaseWriter = r;
+        });
+      });
+
+      await writerLocked;
+
+      const migPromise = runMigrationsDetailed(migDb, { publicDir: pubDir });
+      await new Promise((r) => setTimeout(r, 80));
+
+      let guardChecked = false;
+      const mutatePromise = mutateMachineGroupAccess(
+        db,
+        { serverId: 'srv-1' },
+        async (tx) => {
+          const ee = await assertEnterpriseSchemaGuardInTx(tx, eePlugin);
+          guardChecked = true;
+          return ee;
+        },
+        async () => {},
+      );
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      // While waiting on the migration exclusive lock BEFORE BEGIN, `mutateMachineGroupAccess` must NOT hold any table lock or backend_xmin snapshot!
+      const waitingLocks = await probeDb.query<{ pid: number }>(
+        `SELECT l.pid
+         FROM pg_locks l
+         JOIN pg_class c ON c.oid = l.relation
+         JOIN pg_stat_activity a ON a.pid = l.pid
+         WHERE c.relname = 'machine_group_invalidation_epoch'
+           AND l.mode = 'RowExclusiveLock'
+           AND a.state = 'idle'
+           AND a.backend_xmin IS NOT NULL`,
+      );
+      expect(waitingLocks).toEqual([]);
+
+      releaseWriter();
+
+      const [migRes] = await Promise.all([migPromise, mutatePromise, writerDone]);
+      expect(migRes.applied).toEqual(['002_cic_epoch.sql']);
+      expect(guardChecked).toBe(true);
+
+      const idxRow = await probeDb.queryOne<{ indisvalid: boolean }>(
+        `SELECT indisvalid
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE c.relname = 'idx_epoch_revision'`,
+      );
+      expect(idxRow).toEqual({ indisvalid: true });
+
+      const migLedger = await probeDb.queryOne<{ status: string }>(
+        "SELECT status FROM _migrations WHERE name = '002_cic_epoch.sql'",
+      );
+      expect(migLedger).toEqual({ status: 'applied' });
+
+      const epochRow = await probeDb.queryOne<{ revision: number }>(
+        'SELECT revision FROM machine_group_invalidation_epoch WHERE singleton = TRUE',
+      );
+      expect(epochRow).toEqual({ revision: 11 });
+    } finally {
+      await runtime.stop().catch(() => {});
+      await writerDb.close();
+      await probeDb.close();
+      await migDb.close();
       await db.close();
     }
   });
@@ -321,7 +460,7 @@ describe('migration engine PG18 hardening integration', () => {
     }
   });
 
-  it('rejects top-level BEGIN/COMMIT in both tx and no-tx migrations before any DDL writes or connection contamination', async () => {
+  it('rejects top-level BEGIN/COMMIT/END/ABORT synonyms before DDL writes while allowing ROLLBACK TO SAVEPOINT and SQL BEGIN ATOMIC functions', async () => {
     const { db } = await createIsolatedDatabase('txctl');
     const pubDir = makeTempDir('imcodes-mig-txctl-');
     writeFileSync(
@@ -337,8 +476,53 @@ describe('migration engine PG18 hardening integration', () => {
         rel: null,
       });
 
+      // PG synonym: END AND CHAIN
       writeFileSync(
         join(pubDir, '001_tx_commit.sql'),
+        'CREATE TABLE leaked_end_chain (id INT); END AND CHAIN; SELECT * FROM nonexistent_table_abc;',
+      );
+      await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationTransactionControlError,
+      );
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('leaked_end_chain') AS rel")).toEqual({
+        rel: null,
+      });
+
+      // PG synonym: ABORT AND CHAIN
+      writeFileSync(
+        join(pubDir, '001_tx_commit.sql'),
+        'CREATE TABLE leaked_abort_chain (id INT); ABORT AND CHAIN; SELECT * FROM nonexistent_table_abc;',
+      );
+      await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationTransactionControlError,
+      );
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('leaked_abort_chain') AS rel")).toEqual({
+        rel: null,
+      });
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('_migrations') AS rel")).toEqual({
+        rel: '_migrations',
+      });
+      expect(await db.query("SELECT name FROM _migrations WHERE status = 'applied'")).toEqual([]);
+
+      // Replacing with compliant SQL (including SQL-standard BEGIN ATOMIC ... END function + ROLLBACK TO SAVEPOINT) succeeds on retry
+      writeFileSync(
+        join(pubDir, '001_tx_commit.sql'),
+        `CREATE TABLE clean_retry_tbl (id INT PRIMARY KEY);
+         CREATE FUNCTION clean_fn(v INT) RETURNS INT LANGUAGE SQL BEGIN ATOMIC
+           SELECT CASE WHEN v > 0 THEN v ELSE 0 END;
+         END;
+         SAVEPOINT sp1;
+         ROLLBACK WORK TO SAVEPOINT sp1;
+         RELEASE SAVEPOINT sp1;`,
+      );
+      await runMigrations(db, { publicDir: pubDir });
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('clean_retry_tbl') AS rel")).toEqual({
+        rel: 'clean_retry_tbl',
+      });
+      expect(await db.queryOne<{ res: number }>('SELECT clean_fn(7) AS res')).toEqual({ res: 7 });
+
+      writeFileSync(
+        join(pubDir, '002_nontx_begin.sql'),
         '-- imcodes:no-transaction\nBEGIN;\nCREATE TABLE leaked_nontx_tbl (id INT);',
       );
       await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(

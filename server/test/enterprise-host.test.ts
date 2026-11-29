@@ -12,7 +12,9 @@ import {
 } from '../src/db/migrate.js';
 import {
   ENTERPRISE_SCHEMA_GUARD_ERRORS,
+  ENTERPRISE_SCHEMA_LOCK_CONTENTION_CODE,
   EnterpriseSchemaGuardError,
+  EnterpriseSchemaGuardLockContentionError,
   __setLoadedEnterpriseServerPluginForTests,
   assertEnterpriseSchemaCompat,
   assertEnterpriseSchemaGuardInTx,
@@ -24,7 +26,9 @@ import {
   readAppliedEeMigrationState,
   readMaxAppliedEeMigration,
   resetEnterpriseDrainForTests,
+  withEnterpriseGuardedTransaction,
 } from '../src/enterprise-host.js';
+import { MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL } from '../src/db/migrate.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 
 function createTempDir(prefix: string): string {
@@ -337,5 +341,91 @@ describe('enterprise migration helpers & host loader', () => {
     expect(isEnterpriseDrainRequested()).toBe(true);
     resetEnterpriseDrainForTests();
     expect(isEnterpriseDrainRequested()).toBe(false);
+  });
+
+  it('tries xact shared lock at most once on dedicated connections and retries cleanly outside tx via withEnterpriseGuardedTransaction', async () => {
+    const calls: string[] = [];
+    let attempt = 0;
+    let rolledBack = false;
+    let tryLockAcquired = false;
+    let sessionLockReleased = false;
+
+    const dedicatedConn = {
+      hasPool: () => false,
+      isDedicatedConnection: () => true,
+      async queryOne<T = Record<string, unknown>>(sql: string): Promise<T | null> {
+        calls.push(sql);
+        if (sql === MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL) {
+          return { acquired: tryLockAcquired } as unknown as T;
+        }
+        if (sql.includes('pg_try_advisory_lock_shared')) {
+          tryLockAcquired = true;
+          return { acquired: true } as unknown as T;
+        }
+        if (sql.includes('pg_advisory_unlock_shared')) {
+          sessionLockReleased = true;
+          return { unlocked: true } as unknown as T;
+        }
+        if (sql.includes("to_regclass('_migrations')")) {
+          return { rel: '_migrations', has_status: true } as unknown as T;
+        }
+        if (sql.includes('FROM _migrations')) {
+          return { ee_count: 0, dirty_ee_count: 0, min_ee: null, max_ee: 0 } as unknown as T;
+        }
+        return null;
+      },
+      async execute(sql: string) {
+        calls.push(sql);
+        return { changes: 1 };
+      },
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        calls.push('BEGIN');
+        try {
+          const out = await fn(dedicatedConn as unknown as Database);
+          calls.push('COMMIT');
+          return out;
+        } catch (err) {
+          rolledBack = true;
+          calls.push('ROLLBACK');
+          throw err;
+        }
+      },
+    } as unknown as Database;
+
+    // 1. Direct call on dedicated connection tries ONCE and fails immediately without sleeping
+    await expect(
+      dedicatedConn.transaction(async (tx) => {
+        await tx.execute('UPDATE machine_group_invalidation_epoch SET revision = revision + 1');
+        return assertEnterpriseSchemaGuardInTx(tx, null);
+      }),
+    ).rejects.toThrowError(EnterpriseSchemaGuardLockContentionError);
+    expect(rolledBack).toBe(true);
+    expect(calls.filter((c) => c === MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL)).toHaveLength(1);
+
+    // 2. withEnterpriseGuardedTransaction catches contention after rollback, acquires session lock outside tx, and retries cleanly
+    calls.length = 0;
+    rolledBack = false;
+    tryLockAcquired = false;
+    const poolDb = {
+      hasPool: () => true,
+      async withConnection<T>(fn: (conn: Database) => Promise<T>): Promise<T> {
+        return fn(dedicatedConn);
+      },
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        return dedicatedConn.transaction(fn);
+      },
+    } as unknown as Database;
+
+    const res = await withEnterpriseGuardedTransaction(poolDb, async (tx) => {
+      attempt += 1;
+      await tx.execute('UPDATE demo SET v = 1');
+      const ee = await assertEnterpriseSchemaGuardInTx(tx, null);
+      return { attempt, ee };
+    });
+
+    expect(res).toEqual({ attempt: 2, ee: 0 });
+    expect(rolledBack).toBe(true);
+    expect(sessionLockReleased).toBe(true);
+    expect(ENTERPRISE_SCHEMA_LOCK_CONTENTION_CODE).toBe('enterprise_schema_migration_in_progress');
   });
 });

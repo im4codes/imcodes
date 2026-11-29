@@ -3,6 +3,7 @@ import { HTTPException } from 'hono/http-exception';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Database } from '../db/client.js';
+import { withSessionAdvisoryLock } from '../db/migrate.js';
 import { MACHINE_GROUP_INVALIDATION as POLICY, type MachineGroupInvalidationScope } from '../../../shared/machine-group-invalidation.js';
 
 interface InvalidationRow {
@@ -50,7 +51,7 @@ export async function mutateMachineGroupAccess(
     return;
   }
   const eventId = randomUUID();
-  await db.transaction(async (tx) => {
+  const runMutationTx = async (tx: Database) => {
     // Serialize mutation commits, not sequence allocation: an earlier allocation cannot commit after and hide behind a later revision.
     await tx.execute('UPDATE machine_group_invalidation_epoch SET revision = revision + 1 WHERE singleton = TRUE');
     await mutate(tx);
@@ -61,7 +62,17 @@ export async function mutateMachineGroupAccess(
       [eventId, scope.teamId ?? null, scope.serverId ?? null, scope.actorId ?? null],
     );
     await tx.query('SELECT pg_notify($1, $2)', [POLICY.CHANNEL, eventId]);
-  });
+  };
+  const supportsPooledLock = typeof (db as Partial<Database>).withConnection === 'function'
+    && typeof (db as Partial<Database>).hasPool === 'function'
+    && db.hasPool();
+  if (supportsPooledLock) {
+    // Acquire the shared migration advisory lock BEFORE BEGIN and BEFORE updating `epoch` so
+    // an active CREATE INDEX CONCURRENTLY never deadlocks against a transaction holding table locks.
+    await withSessionAdvisoryLock(db, 'shared', (conn) => conn.transaction(runMutationTx));
+  } else {
+    await db.transaction(runMutationTx);
+  }
   // Even the publishing pod may own no node. It still waits for the other pods' durable receipts.
   runtime.wake();
   const end = performance.now() + POLICY.WAIT_TIMEOUT_MS;

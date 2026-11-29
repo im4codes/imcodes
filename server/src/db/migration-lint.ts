@@ -3,7 +3,7 @@
  *
  * Uses shared SQL tokenization (`splitSqlStatements`, `findTopLevelTransactionControlStatements`)
  * and shared prefix validation (`findDuplicateMigrationPrefixes`) so runtime runner
- * and CI lint enforce identical numbering and safety semantics.
+ * and CI lint enforce identical numbering, identifier case-folding, and safety semantics.
  */
 
 import { readFile, readdir } from 'node:fs/promises';
@@ -17,7 +17,11 @@ import {
   parsePublicMigrationNumber,
   sortMigrations,
 } from './migrate.js';
-import { findTopLevelTransactionControlStatements, splitSqlStatements } from './sql-lexer.js';
+import {
+  findTopLevelTransactionControlStatements,
+  splitSqlStatements,
+  type SqlToken,
+} from './sql-lexer.js';
 
 export type MigrationLintRule =
   | 'require-concurrent-index'
@@ -58,45 +62,233 @@ export interface MigrationLintResult {
 export const PUBLIC_HISTORICAL_FREEZE_NUMBER = 123;
 export const ENTERPRISE_HISTORICAL_FREEZE_NUMBER = 1;
 
-function normalizeIdent(raw: string): string {
-  return raw
-    .trim()
-    .replace(/"/g, '')
-    .replace(/\s+/g, '')
-    .toLowerCase();
+function wordAt(tokens: SqlToken[], idx: number): string | null {
+  const tok = tokens[idx];
+  return tok?.kind === 'word' ? tok.upper : null;
+}
+
+function isIdentToken(tok: SqlToken | undefined): tok is Extract<SqlToken, { kind: 'word' | 'quoted' }> {
+  return tok !== undefined && (tok.kind === 'word' || tok.kind === 'quoted');
+}
+
+function isPunct(tok: SqlToken | undefined, ch: string): boolean {
+  return tok?.kind === 'punct' && tok.raw === ch;
+}
+
+/**
+ * PostgreSQL folds unquoted identifiers to lowercase and preserves exact case inside
+ * double-quoted identifiers (`"Users"` !== `users`, while `Users` === `users`).
+ */
+function normalizeIdentToken(tok: Extract<SqlToken, { kind: 'word' | 'quoted' }>): string {
+  return tok.kind === 'quoted' ? tok.value : tok.raw.toLowerCase();
+}
+
+interface ParsedTableIdentity {
+  /** Collision-free canonical `[schema, table]` identity key. */
+  key: string;
+  display: string;
+  nextIdx: number;
+}
+
+function parseTableIdentity(tokens: SqlToken[], idx: number): ParsedTableIdentity | null {
+  const first = tokens[idx];
+  if (!isIdentToken(first)) return null;
+  if (isPunct(tokens[idx + 1], '.') && isIdentToken(tokens[idx + 2])) {
+    const second = tokens[idx + 2] as Extract<SqlToken, { kind: 'word' | 'quoted' }>;
+    return {
+      key: JSON.stringify([normalizeIdentToken(first), normalizeIdentToken(second)]),
+      display: `${first.raw}.${second.raw}`,
+      nextIdx: idx + 3,
+    };
+  }
+  return {
+    key: JSON.stringify([null, normalizeIdentToken(first)]),
+    display: first.raw,
+    nextIdx: idx + 1,
+  };
 }
 
 /**
  * Only unqualified `CREATE [UNLOGGED | TEMP | TEMPORARY] TABLE <name>` (WITHOUT `IF NOT EXISTS`)
  * guarantees the table is brand new inside this migration.
  */
-function extractNewlyCreatedTableName(strippedSql: string): string | null {
-  const m =
-    /^\s*CREATE\s+(?:UNLOGGED\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)/i.exec(
-      strippedSql,
-    );
-  return m ? normalizeIdent(m[1]) : null;
+function extractNewlyCreatedTableKey(tokens: SqlToken[]): string | null {
+  if (wordAt(tokens, 0) !== 'CREATE') return null;
+  let pos = 1;
+  const mod = wordAt(tokens, pos);
+  if (mod === 'UNLOGGED' || mod === 'TEMP' || mod === 'TEMPORARY') {
+    pos += 1;
+  }
+  if (wordAt(tokens, pos) !== 'TABLE') return null;
+  pos += 1;
+  if (wordAt(tokens, pos) === 'IF' && wordAt(tokens, pos + 1) === 'NOT' && wordAt(tokens, pos + 2) === 'EXISTS') {
+    return null;
+  }
+  return parseTableIdentity(tokens, pos)?.key ?? null;
 }
 
-/** Split an ALTER TABLE body at top-level commas (outside parentheses). */
-function splitTopLevelCommas(text: string): string[] {
-  const parts: string[] = [];
+function isConcurrentIndexOperation(tokens: SqlToken[]): boolean {
+  if (wordAt(tokens, 0) === 'CREATE') {
+    let pos = 1;
+    if (wordAt(tokens, pos) === 'UNIQUE') pos += 1;
+    return wordAt(tokens, pos) === 'INDEX' && wordAt(tokens, pos + 1) === 'CONCURRENTLY';
+  }
+  if (wordAt(tokens, 0) === 'DROP') {
+    return wordAt(tokens, 1) === 'INDEX' && wordAt(tokens, 2) === 'CONCURRENTLY';
+  }
+  return false;
+}
+
+function extractNonConcurrentIndexTarget(tokens: SqlToken[]): ParsedTableIdentity | null {
+  if (wordAt(tokens, 0) !== 'CREATE') return null;
+  let pos = 1;
+  if (wordAt(tokens, pos) === 'UNIQUE') pos += 1;
+  if (wordAt(tokens, pos) !== 'INDEX') return null;
+  pos += 1;
+  if (wordAt(tokens, pos) === 'CONCURRENTLY') return null;
+  if (wordAt(tokens, pos) === 'IF' && wordAt(tokens, pos + 1) === 'NOT' && wordAt(tokens, pos + 2) === 'EXISTS') {
+    pos += 3;
+  }
+  // Index name is optional before `ON`; an unquoted `ON` begins the table target.
+  if (wordAt(tokens, pos) !== 'ON') {
+    if (!isIdentToken(tokens[pos])) return null;
+    pos += 1;
+  }
+  if (wordAt(tokens, pos) !== 'ON') return null;
+  pos += 1;
+  if (wordAt(tokens, pos) === 'ONLY') pos += 1;
+  return parseTableIdentity(tokens, pos);
+}
+
+/** Split ALTER TABLE action token lists at top-level commas (outside parentheses). */
+function splitActionTokenGroups(tokens: SqlToken[]): SqlToken[][] {
+  const groups: SqlToken[][] = [];
+  let current: SqlToken[] = [];
   let depth = 0;
-  let start = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '(') depth += 1;
-    else if (ch === ')' && depth > 0) depth -= 1;
-    else if (ch === ',' && depth === 0) {
-      parts.push(text.slice(start, i));
-      start = i + 1;
+  for (const tok of tokens) {
+    if (tok.kind === 'punct') {
+      if (tok.raw === '(') depth += 1;
+      else if (tok.raw === ')' && depth > 0) depth -= 1;
+      else if (tok.raw === ',' && depth === 0) {
+        if (current.length > 0) groups.push(current);
+        current = [];
+        continue;
+      }
+    }
+    current.push(tok);
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
+
+function isDestructiveAlterAction(action: SqlToken[]): boolean {
+  const first = wordAt(action, 0);
+  if (first === 'DROP') {
+    // DROP CONSTRAINT is safe under expand/contract; dropping a column (even named `"constraint"`) is not.
+    return wordAt(action, 1) !== 'CONSTRAINT';
+  }
+  if (first === 'RENAME') {
+    if (wordAt(action, 1) === 'TO') return true;
+    if (wordAt(action, 1) === 'CONSTRAINT') return false;
+    let pos = 1;
+    if (wordAt(action, pos) === 'COLUMN') pos += 1;
+    return isIdentToken(action[pos]) && wordAt(action, pos + 1) === 'TO' && isIdentToken(action[pos + 2]);
+  }
+  if (first === 'ALTER') {
+    let pos = 1;
+    if (wordAt(action, pos) === 'COLUMN') pos += 1;
+    if (!isIdentToken(action[pos])) return false;
+    pos += 1;
+    return (
+      wordAt(action, pos) === 'TYPE'
+      || (wordAt(action, pos) === 'SET' && wordAt(action, pos + 1) === 'DATA' && wordAt(action, pos + 2) === 'TYPE')
+    );
+  }
+  return false;
+}
+
+function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
+  if (wordAt(action, 0) !== 'ADD') return false;
+  let pos = 1;
+  const hasColumnKeyword = wordAt(action, pos) === 'COLUMN';
+  if (hasColumnKeyword) {
+    pos += 1;
+  } else {
+    // Table-level constraints (`ADD CONSTRAINT`, `ADD PRIMARY KEY`, `ADD CHECK`, etc.)
+    // do not share ADD COLUMN's default/not-null rewrite semantics.
+    const nextWord = wordAt(action, pos);
+    if (
+      nextWord === 'CONSTRAINT'
+      || nextWord === 'UNIQUE'
+      || nextWord === 'CHECK'
+      || nextWord === 'EXCLUDE'
+      || ((nextWord === 'PRIMARY' || nextWord === 'FOREIGN') && wordAt(action, pos + 1) === 'KEY')
+    ) {
+      return false;
     }
   }
-  parts.push(text.slice(start));
-  return parts;
+
+  if (wordAt(action, pos) === 'IF' && wordAt(action, pos + 1) === 'NOT' && wordAt(action, pos + 2) === 'EXISTS') {
+    pos += 3;
+  }
+
+  // Skip the `<column_name>` token so column names like `"default"` or `"not"`
+  // are never mistaken for column-constraint keywords.
+  if (!isIdentToken(action[pos])) return false;
+  pos += 1;
+
+  let depth = 0;
+  let hasNotNull = false;
+  let hasDefault = false;
+  let hasGenerated = false;
+
+  for (let i = pos; i < action.length; i += 1) {
+    const tok = action[i];
+    if (tok.kind === 'punct') {
+      if (tok.raw === '(') depth += 1;
+      else if (tok.raw === ')' && depth > 0) depth -= 1;
+      continue;
+    }
+    if (depth !== 0 || tok.kind !== 'word') continue;
+
+    if (tok.upper === 'CONSTRAINT' || tok.upper === 'COLLATE') {
+      // Next token is a constraint/collation identifier, not a constraint keyword.
+      i += 1;
+      continue;
+    }
+    if (tok.upper === 'REFERENCES') {
+      // Skip referenced `[schema.]table` identifier slot.
+      i += 1;
+      if (isPunct(action[i + 1], '.')) {
+        i += 2;
+      }
+      continue;
+    }
+    if (tok.upper === 'NOT' && wordAt(action, i + 1) === 'NULL') {
+      hasNotNull = true;
+      i += 1;
+      continue;
+    }
+    if (tok.upper === 'DEFAULT') {
+      hasDefault = true;
+      continue;
+    }
+    if (
+      tok.upper === 'GENERATED'
+      && (wordAt(action, i + 1) === 'ALWAYS' || (wordAt(action, i + 1) === 'BY' && wordAt(action, i + 2) === 'DEFAULT'))
+    ) {
+      hasGenerated = true;
+    }
+  }
+
+  return hasNotNull && !hasDefault && !hasGenerated;
 }
 
-const TX_EXEMPTABLE_CONCURRENT_CHECK = /^(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b/i;
+function formatTokenList(tokens: SqlToken[]): string {
+  return tokens
+    .map((t) => (t.kind === 'string' ? "''" : t.kind === 'dollar' ? '$$' : t.raw))
+    .join(' ');
+}
 
 /**
  * Lint a single migration file's SQL contents.
@@ -154,14 +346,16 @@ export function lintMigrationSql(
   const createdTablesInFile = new Set<string>();
 
   for (const stmt of statements) {
+    const tokens = stmt.tokens;
     const s = stmt.stripped.replace(/\s+/g, ' ').trim();
-    const created = extractNewlyCreatedTableName(s);
-    if (created) {
-      createdTablesInFile.add(created);
+
+    const createdKey = extractNewlyCreatedTableKey(tokens);
+    if (createdKey) {
+      createdTablesInFile.add(createdKey);
     }
 
     // Rule: concurrent-requires-no-tx
-    if (TX_EXEMPTABLE_CONCURRENT_CHECK.test(s)) {
+    if (isConcurrentIndexOperation(tokens)) {
       if (!directives.noTransaction) {
         recordViolation(
           'concurrent-requires-no-tx',
@@ -173,23 +367,19 @@ export function lintMigrationSql(
     }
 
     // Rule: require-concurrent-index
-    const createIdxMatch =
-      /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?ON\s+(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)/i.exec(
-        s,
-      );
-    if (createIdxMatch) {
-      const targetTable = normalizeIdent(createIdxMatch[1]);
-      if (!createdTablesInFile.has(targetTable)) {
+    const idxTarget = extractNonConcurrentIndexTarget(tokens);
+    if (idxTarget) {
+      if (!createdTablesInFile.has(idxTarget.key)) {
         recordViolation(
           'require-concurrent-index',
-          `CREATE INDEX on existing table "${createIdxMatch[1]}" must use CONCURRENTLY (with \`-- imcodes:no-transaction\`)`,
+          `CREATE INDEX on existing table "${idxTarget.display}" must use CONCURRENTLY (with \`-- imcodes:no-transaction\`)`,
           s,
         );
       }
     }
 
     // Rule: forbid-destructive-ddl (DROP TABLE)
-    if (/^DROP\s+TABLE\b/i.test(s)) {
+    if (wordAt(tokens, 0) === 'DROP' && wordAt(tokens, 1) === 'TABLE') {
       recordViolation(
         'forbid-destructive-ddl',
         'Destructive DDL (DROP TABLE) is blocked under zero-downtime Expand-Contract policy without `-- imcodes:allow-unsafe-ddl=forbid-destructive-ddl:<reason>`',
@@ -198,44 +388,34 @@ export function lintMigrationSql(
       continue;
     }
 
-    // Rules for ALTER TABLE (supports IF EXISTS, ONLY, qualified name, inheritance `*`)
-    const alterMatch =
-      /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)(?:\s*\*)?\s+([\s\S]+)$/i.exec(
-        s,
-      );
-    if (alterMatch) {
-      const targetTable = normalizeIdent(alterMatch[1]);
-      const actions = splitTopLevelCommas(alterMatch[2]);
-      const tableCreatedHere = createdTablesInFile.has(targetTable);
+    // Rules for ALTER TABLE (supports IF EXISTS, ONLY, qualified/quoted names, inheritance `*`)
+    if (wordAt(tokens, 0) === 'ALTER' && wordAt(tokens, 1) === 'TABLE') {
+      let pos = 2;
+      if (wordAt(tokens, pos) === 'IF' && wordAt(tokens, pos + 1) === 'EXISTS') pos += 2;
+      if (wordAt(tokens, pos) === 'ONLY') pos += 1;
+      const targetTable = parseTableIdentity(tokens, pos);
+      if (targetTable) {
+        pos = targetTable.nextIdx;
+        if (isPunct(tokens[pos], '*')) pos += 1;
+        const actions = splitActionTokenGroups(tokens.slice(pos));
+        const tableCreatedHere = createdTablesInFile.has(targetTable.key);
 
-      for (const rawAction of actions) {
-        const action = rawAction.trim();
-        if (!action) continue;
-
-        if (
-          /^DROP\s+(?:COLUMN\s+(?:IF\s+EXISTS\s+)?|(?!CONSTRAINT\b)(?:IF\s+EXISTS\s+)?)/i.test(action)
-          || /^RENAME\s+(?:TO\b|(?:COLUMN\s+)?(?!(?:CONSTRAINT)\b)(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+TO\b)/i.test(action)
-          || /^ALTER\s+(?:COLUMN\s+)?(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+(?:SET\s+DATA\s+)?TYPE\b/i.test(action)
-        ) {
-          recordViolation(
-            'forbid-destructive-ddl',
-            `Destructive ALTER TABLE action on "${alterMatch[1]}" requires Expand-Contract or explicit \`-- imcodes:allow-unsafe-ddl=forbid-destructive-ddl:<reason>\``,
-            action,
-          );
-        }
-
-        if (
-          !tableCreatedHere
-          && /^ADD\s+(?:COLUMN\s+)?(?!CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|FOREIGN\s+KEY\b|CHECK\b|EXCLUDE\b)/i.test(action)
-          && /\bNOT\s+NULL\b/i.test(action)
-          && !/\bDEFAULT\b/i.test(action)
-          && !/\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\b/i.test(action)
-        ) {
-          recordViolation(
-            'require-default-for-not-null',
-            `ALTER TABLE "${alterMatch[1]}" ADD COLUMN ... NOT NULL must declare a DEFAULT (or backfill nullable column first before adding NOT NULL)`,
-            action,
-          );
+        for (const actionTokens of actions) {
+          const actionText = formatTokenList(actionTokens);
+          if (isDestructiveAlterAction(actionTokens)) {
+            recordViolation(
+              'forbid-destructive-ddl',
+              `Destructive ALTER TABLE action on "${targetTable.display}" requires Expand-Contract or explicit \`-- imcodes:allow-unsafe-ddl=forbid-destructive-ddl:<reason>\``,
+              actionText,
+            );
+          }
+          if (!tableCreatedHere && isAddColumnNotNullWithoutDefault(actionTokens)) {
+            recordViolation(
+              'require-default-for-not-null',
+              `ALTER TABLE "${targetTable.display}" ADD COLUMN ... NOT NULL must declare a DEFAULT (or backfill nullable column first before adding NOT NULL)`,
+              actionText,
+            );
+          }
         }
       }
     }

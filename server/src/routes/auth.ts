@@ -45,7 +45,12 @@ import { deleteTokenUsageFactsForUser } from '../db/token-usage-queries.js';
 import { z } from 'zod';
 import logger from '../util/logger.js';
 import { CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } from '../../../shared/http-header-names.js';
-import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 import type { EnterpriseUserSummary, PasswordChangeResponse } from '../../../shared/enterprise-contract.js';
 import { rememberClientTimezone } from '../util/client-timezone.js';
 import { revokeBrowserAccountSession } from '../services/remote-desktop-account-auth.js';
@@ -1088,7 +1093,7 @@ authRoutes.post('/password/register', async (c) => {
     let regTx: { ok: true } | { ok: false; status: 400 | 409 | 503; error: string };
     const plugin = getLoadedEnterpriseServerPlugin();
     try {
-      regTx = await withTransaction(c.env.DB, async (tx) => {
+      regTx = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
         if (plugin) {
           await assertEnterpriseSchemaGuardInTx(tx, plugin);
         }
@@ -1122,8 +1127,9 @@ authRoutes.post('/password/register', async (c) => {
         return { ok: true as const };
       });
     } catch (err) {
-      if (err instanceof EnterpriseSchemaGuardError) {
-        return c.json({ error: err.code }, 503);
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) {
+        return c.json({ error: guardErr.code }, guardErr.status);
       }
       const conflict = mapPgUniqueConstraintError(err);
       if (conflict) {
@@ -1139,7 +1145,7 @@ authRoutes.post('/password/register', async (c) => {
     // Legacy flow when EMAIL_AUTH_ENABLED is off
     const plugin = getLoadedEnterpriseServerPlugin();
     try {
-      await withTransaction(c.env.DB, async (tx) => {
+      await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
         if (plugin) {
           await assertEnterpriseSchemaGuardInTx(tx, plugin);
         }
@@ -1153,8 +1159,9 @@ authRoutes.post('/password/register', async (c) => {
         }
       });
     } catch (err) {
-      if (err instanceof EnterpriseSchemaGuardError) {
-        return c.json({ error: err.code }, 503);
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) {
+        return c.json({ error: guardErr.code }, guardErr.status);
       }
       const conflict = mapPgUniqueConstraintError(err);
       if (conflict) {
@@ -1244,13 +1251,14 @@ authRoutes.post('/password/login', async (c) => {
     }
     if (!user) {
       try {
-        user = await withTransaction(c.env.DB, async (tx) => {
+        user = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
           await assertEnterpriseSchemaGuardInTx(tx, plugin);
           return plugin?.resolveLoginUser ? await plugin.resolveLoginUser(tx, normalizedUsername) : null;
         });
       } catch (err) {
-        if (err instanceof EnterpriseSchemaGuardError) {
-          return c.json({ error: err.code }, 503);
+        const guardErr = isEnterpriseSchemaGuardHttpError(err);
+        if (guardErr) {
+          return c.json({ error: guardErr.code }, guardErr.status);
         }
         throw err;
       }
@@ -1301,7 +1309,7 @@ authRoutes.post('/password/login', async (c) => {
     | { ok: true; accessToken: string; passwordMustChange: boolean; deferredNative: boolean }
     | { ok: false; status: 401 | 403 | 426 | 429; error: string; retryAfterMs?: number };
   try {
-    loginTx = await withTransaction(c.env.DB, async (tx) => {
+    loginTx = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       if (plugin || normalizedUsername.includes('@')) {
         await assertEnterpriseSchemaGuardInTx(tx, plugin);
       }
@@ -1362,8 +1370,9 @@ authRoutes.post('/password/login', async (c) => {
       return { ok: true as const, accessToken, passwordMustChange, deferredNative };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     throw err;
   }

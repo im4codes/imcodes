@@ -109,8 +109,9 @@ import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   assertEnterpriseSchemaGuardInTx,
-  EnterpriseSchemaGuardError,
   getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
 
 type RouteContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
@@ -689,7 +690,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
 
     const plugin = getLoadedEnterpriseServerPlugin();
     try {
-      const share = await c.env.DB.transaction(async (tx) => {
+      const share = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
         await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
         if (targetKind === 'doc') {
@@ -773,8 +774,9 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       });
       return c.json({ share }, 201);
     } catch (err) {
-      if (err instanceof EnterpriseSchemaGuardError) {
-        return c.json({ error: err.code }, 503);
+      const guardErr = isEnterpriseSchemaGuardHttpError(err);
+      if (guardErr) {
+        return c.json({ error: guardErr.code }, guardErr.status);
       }
       if (err instanceof CloudDocShareRouteAbortError) {
         return c.json({ error: err.code }, err.status);

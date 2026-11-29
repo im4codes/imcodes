@@ -274,13 +274,96 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       DO $$ BEGIN
         PERFORM 1;
       END $$;
+      CREATE FUNCTION fn_sql_atomic(v INT) RETURNS INT LANGUAGE SQL BEGIN ATOMIC
+        SELECT CASE WHEN v > 0 THEN v ELSE 0 END;
+      END;
       SAVEPOINT sp_a;
       ROLLBACK TO SAVEPOINT sp_a;
+      ROLLBACK WORK TO SAVEPOINT sp_a;
       RELEASE SAVEPOINT sp_a;
       ALTER TABLE users DROP CONSTRAINT IF EXISTS chk_old;
     `;
     expect(findTopLevelTransactionControlStatements(trickySafeSql)).toEqual([]);
     expect(lintMigrationSql('124_safe_literals.sql', trickySafeSql).violations).toEqual([]);
+
+    // PostgreSQL END/ABORT/COMMIT/ROLLBACK synonym forms with WORK/TRANSACTION + AND [NO] CHAIN
+    const txSynonyms = findTopLevelTransactionControlStatements(`
+      CREATE TABLE a(id INT);
+      END AND CHAIN;
+      END WORK AND NO CHAIN;
+      ABORT;
+      ABORT WORK AND CHAIN;
+      COMMIT TRANSACTION AND CHAIN;
+      ROLLBACK TRANSACTION AND NO CHAIN;
+      PREPARE TRANSACTION 'tx1';
+      ROLLBACK WORK TO SAVEPOINT keep_me;
+    `);
+    expect(txSynonyms).toEqual([
+      'END AND CHAIN',
+      'END WORK AND NO CHAIN',
+      'ABORT',
+      'ABORT WORK AND CHAIN',
+      'COMMIT TRANSACTION AND CHAIN',
+      'ROLLBACK TRANSACTION AND NO CHAIN',
+      "PREPARE TRANSACTION ''",
+    ]);
+
+    // Quoted vs unquoted identifier case-folding and ADD COLUMN constraint positioning
+    expect(
+      lintMigrationSql(
+        '124_quoted_tbl_mismatch.sql',
+        'CREATE TABLE "Users" (id INT);\nCREATE INDEX idx_lower_users ON users(id);',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-concurrent-index']);
+
+    expect(
+      lintMigrationSql(
+        '124_quoted_tbl_match.sql',
+        'CREATE TABLE "Users" (id INT);\nCREATE INDEX idx_quoted_users ON "Users"(id);',
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
+        '124_unquoted_case_fold.sql',
+        'CREATE TABLE MixedCaseTbl (id INT);\nCREATE INDEX idx_folded ON mixedcasetbl(id);',
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
+        '124_schema_quote_mismatch.sql',
+        'CREATE TABLE "AppSchema"."Tbl" (id INT);\nCREATE INDEX idx_schema ON appschema."Tbl"(id);',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-concurrent-index']);
+
+    expect(
+      lintMigrationSql(
+        '124_schema_unquoted_match.sql',
+        'CREATE TABLE AppSchema."Tbl" (id INT);\nCREATE INDEX idx_schema ON appschema."Tbl"(id);',
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
+        '124_col_named_default.sql',
+        'ALTER TABLE users ADD COLUMN "default" text NOT NULL;',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-default-for-not-null']);
+
+    expect(
+      lintMigrationSql(
+        '124_col_ref_default.sql',
+        'ALTER TABLE users ADD COLUMN ref_id INT NOT NULL REFERENCES "default"(id);',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-default-for-not-null']);
+
+    expect(
+      lintMigrationSql(
+        '124_col_real_default.sql',
+        `ALTER TABLE users ADD COLUMN "default" text NOT NULL DEFAULT 'ok';`,
+      ).violations,
+    ).toEqual([]);
 
     // Mock runtime runner blocks outer BEGIN/COMMIT before executing anything
     const badPubDir = makeTempDir('imcodes-runtime-txctl-');

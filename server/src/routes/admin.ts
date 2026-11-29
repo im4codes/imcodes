@@ -14,14 +14,18 @@ import {
   countActiveAdmins,
   getAllSettings,
   setSetting,
-  withTransaction,
 } from '../db/queries.js';
 import { logAudit } from '../security/audit.js';
 import { requireAuth } from '../security/authorization.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { closeConnectionsOfInactiveUsers, revokeAccountEverywhere } from '../ws/account-watch.js';
 import { EmailServiceError, getEmailConfigStatus, sendEmail } from '../services/email.js';
-import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  getLoadedEnterpriseServerPlugin,
+  isEnterpriseSchemaGuardHttpError,
+  withEnterpriseGuardedTransaction,
+} from '../enterprise-host.js';
 
 export const adminRoutes = new Hono<{ Bindings: Env }>();
 
@@ -66,7 +70,7 @@ adminRoutes.post('/users/:id/approve', async (c) => {
     | { kind: 'deny'; status: 403 | 409 | 503; error: string }
     | { kind: 'ok'; previousStatus: string };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
       const target = await getUserById(tx, targetId);
       if (!target) return { kind: 'not_found' as const };
@@ -90,8 +94,9 @@ adminRoutes.post('/users/:id/approve', async (c) => {
       return { kind: 'ok' as const, previousStatus: target.status };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     throw err;
   }
@@ -119,7 +124,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
     | { kind: 'deny'; status: 403 | 409 | 503; error: string }
     | { kind: 'ok'; previousStatus: string; ended: Awaited<ReturnType<typeof disableUserEndingSessionsTx>> };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
       const target = await getUserById(tx, targetId);
       if (!target) return { kind: 'not_found' as const };
@@ -146,8 +151,9 @@ adminRoutes.post('/users/:id/disable', async (c) => {
       return { kind: 'ok' as const, previousStatus: target.status, ended };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     throw err;
   }
@@ -188,7 +194,7 @@ adminRoutes.delete('/users/:id', async (c) => {
     | { kind: 'deny'; status: 403 | 409 | 503; error: string }
     | { kind: 'ok' };
   try {
-    txResult = await withTransaction(c.env.DB, async (tx) => {
+    txResult = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
       const target = await getUserById(tx, targetId);
       if (!target) return { kind: 'not_found' as const };
@@ -215,8 +221,9 @@ adminRoutes.delete('/users/:id', async (c) => {
       return { kind: 'ok' as const };
     });
   } catch (err) {
-    if (err instanceof EnterpriseSchemaGuardError) {
-      return c.json({ error: err.code }, 503);
+    const guardErr = isEnterpriseSchemaGuardHttpError(err);
+    if (guardErr) {
+      return c.json({ error: guardErr.code }, guardErr.status);
     }
     throw err;
   }
