@@ -2222,7 +2222,7 @@ describe('styles.css regression contracts', () => {
     }
   });
 
-  it('docks pending ask.question without artificial vh/px height cap, styles compact non-interactive answered cards, and stops highlight pulse on reduced motion', () => {
+  it('places pending ask.question in-flow inside .chat-view without nested scroll trap, styles compact non-interactive answered cards, and stops highlight pulse on reduced motion', () => {
     const topLevelCss = `{\n${cssWithoutComments}\n}`;
     const scrollRegionRule = extractDirectStyleRule(topLevelCss, /\.chat-scroll-region\s*/) ?? '';
     expect(scrollRegionRule).toMatch(/position:\s*relative/);
@@ -2230,16 +2230,19 @@ describe('styles.css regression contracts', () => {
     expect(scrollRegionRule).toMatch(/min-height:\s*0/);
 
     const dockRule = extractDirectStyleRule(topLevelCss, /\.chat-pending-ask-dock\s*/) ?? '';
-    expect(dockRule).toMatch(/flex:\s*0\s+1\s+auto/);
-    expect(dockRule).toMatch(/min-height:\s*0/);
-    expect(dockRule).toMatch(/overflow-y:\s*auto/);
-    expect(dockRule).toMatch(/max-height:\s*100%/);
-    expect(dockRule).not.toMatch(/360px|46vh/);
+    expect(dockRule).toMatch(/flex:\s*0\s+0\s+auto/);
+    expect(dockRule).toMatch(/max-height:\s*none/);
+    expect(dockRule).toMatch(/overflow:\s*visible/);
+    expect(dockRule).not.toMatch(/overflow-y:\s*auto/);
+    expect(dockRule).not.toMatch(/overscroll-behavior:\s*contain/);
+    expect(dockRule).not.toMatch(/max-height:\s*100%|360px|46vh/);
 
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*720px\)/).join('\n');
     const mobileDockRule = mobileBlocks.match(/\.chat-pending-ask-dock\s*\{[^}]*\}/)?.[0] ?? '';
-    expect(mobileDockRule.length).toBeGreaterThan(0);
-    expect(mobileDockRule).not.toMatch(/300px|42vh/);
+    expect(mobileDockRule).not.toMatch(/overflow-y:\s*auto|overscroll-behavior:\s*contain|300px|42vh/);
+
+    const customInputRule = extractDirectStyleRule(topLevelCss, /\.ask-custom-input\s*/) ?? '';
+    expect(customInputRule).toMatch(/user-select:\s*text/);
 
     expect(cssWithoutComments).toMatch(/\.ask-question-timeline-card-compact,\s*\.ask-question-timeline-card-answered\s*\{[^}]*cursor:\s*default/s);
     expect(cssWithoutComments).toMatch(/\.ask-question-compact-badge\.is-unanswered\s*\{/);

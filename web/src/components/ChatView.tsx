@@ -5184,12 +5184,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // engaged with auto-follow. Preview mode keeps its existing "always follow"
   // contract because it is a tiny live monitor, not a reading surface.
   // Skip while prepending older history so anchor restoration can preserve position.
+  const dockedAskKey = isDockedPendingAsk ? activeAskQuestionEventId : null;
+  const prevDockedAskKeyRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     const revisionChanged = renderedRevision !== prevRenderedRevisionRef.current;
     const contentBecameVisible = prevLoadingRef.current && !loading;
+    const dockedAskChanged = dockedAskKey !== prevDockedAskKeyRef.current && dockedAskKey !== null;
     prevRenderedRevisionRef.current = renderedRevision;
     prevLoadingRef.current = loading;
-    if (!revisionChanged && !contentBecameVisible) return;
+    prevDockedAskKeyRef.current = dockedAskKey;
+    if (!revisionChanged && !contentBecameVisible && !dockedAskChanged) return;
     if (loadingOlder || scrollAnchorRef.current) return;
     const shouldFollow = preview || autoScrollRef.current;
     if (!shouldFollow) {
@@ -5232,6 +5236,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       && (
         !hasInitialPinCompletedRef.current
         || contentBecameVisible
+        || dockedAskChanged
         || el.scrollTop === 0
         || el.scrollHeight > lastScrollHeightRef.current
         || (lastClientHeightRef.current > 0 && el.clientHeight < lastClientHeightRef.current)
@@ -5244,7 +5249,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     scrollToBottom(false);
     layoutHandledVisibleTsRef.current = lastVisibleTs;
-  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds]);
+  }, [preview, renderedRevision, loading, loadingOlder, lastVisibleTs, finalVisibleEventIds, dockedAskKey]);
 
   // Restore scroll position after Load Older prepends events
   useLayoutEffect(() => {
@@ -6529,6 +6534,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           tabIndex={preview ? undefined : -1}
           onKeyDown={preview ? undefined : (e: KeyboardEvent) => {
             if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+            const target = e.target as HTMLElement | null;
+            if (
+              target
+              && (
+                target.tagName === 'INPUT'
+                || target.tagName === 'TEXTAREA'
+                || target.tagName === 'SELECT'
+                || target.isContentEditable
+                || Boolean(target.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]'))
+              )
+            ) return;
             if (e.key === 'End') {
               clearActiveLocateSmooth();
               e.preventDefault();
@@ -6744,6 +6760,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             );
             }}
           />
+          {isDockedPendingAsk && activeAskQuestionEvent && (
+            <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
+              <AskQuestionTimelineCard
+                event={activeAskQuestionEvent}
+                showTime
+                isPending
+                onAskAnswer={handleDockedAskAnswer}
+                {...(activeAskQuestionEvent.type === 'tool.call'
+                  ? {
+                      questionsOverride: dockedAskQuestionsOverride,
+                      toolUseIdOverride: trailingAskQuestion?.toolUseId,
+                    }
+                  : {})}
+              />
+            </div>
+          )}
           {!loading && <div ref={bottomRef} />}
         </div>
         {!preview && showScrollBtn && (
@@ -6763,22 +6795,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           </button>
         )}
         </div>
-        {isDockedPendingAsk && activeAskQuestionEvent && (
-          <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
-            <AskQuestionTimelineCard
-              event={activeAskQuestionEvent}
-              showTime
-              isPending
-              onAskAnswer={handleDockedAskAnswer}
-              {...(activeAskQuestionEvent.type === 'tool.call'
-                ? {
-                    questionsOverride: dockedAskQuestionsOverride,
-                    toolUseIdOverride: trailingAskQuestion?.toolUseId,
-                  }
-                : {})}
-            />
-          </div>
-        )}
         {selMenu && !preview && (
           <div
             ref={selMenuRef}

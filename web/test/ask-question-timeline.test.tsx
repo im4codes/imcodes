@@ -585,7 +585,7 @@ describe('ask.question timeline card in ChatView', () => {
     expect(onAskAnswer).toHaveBeenCalledWith('tu-shared', '[Env] Prod');
   });
 
-  it('docks unanswered ask.question in the bottom fixed dock with interactive highlight border, keeps single instance on delayed pre-ask text / non-answer events, and restores inline read-only after submit', () => {
+  it('renders unanswered ask.question in-flow at the bottom of .chat-view with interactive highlight border, keeps single instance on delayed pre-ask text / non-answer events, and restores inline read-only after submit', () => {
     const onAskAnswer = vi.fn(() => true);
     const events: TimelineEvent[] = [
       makeTextEvent('u-prev', 'user.message', 'Start', false, 1_700_000_000_000),
@@ -619,13 +619,19 @@ describe('ask.question timeline card in ChatView', () => {
       />,
     );
 
-    const dock = container.querySelector('[data-testid="chat-pending-ask-dock"].chat-pending-ask-dock');
+    const chatView = container.querySelector('.chat-view') as HTMLElement;
+    expect(chatView).not.toBeNull();
+    const dock = chatView.querySelector('[data-testid="chat-pending-ask-dock"].chat-pending-ask-dock');
     expect(dock).not.toBeNull();
+    // Must not sit outside .chat-scroll-region
+    expect(container.querySelector('.chat-main > .chat-pending-ask-dock')).toBeNull();
     const dockedCard = dock!.querySelector('[data-event-id="ask-docked"].ask-question-timeline-card.ask-question-timeline-card-interactive');
     expect(dockedCard).not.toBeNull();
-    // Scrollable timeline must not render a duplicate interactive card while docked
+    // Scrollable timeline must render ask-docked only once, positioned AFTER earlier & delayed events
     expect(container.querySelectorAll('[data-event-id="ask-docked"]')).toHaveLength(1);
-    expect(container.querySelector('.chat-view [data-event-id="ask-docked"]')).toBeNull();
+    const a59El = chatView.querySelector('[data-event-id="a-59ms"]');
+    expect(a59El).not.toBeNull();
+    expect(Boolean(a59El!.compareDocumentPosition(dock!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     const radios = dockedCard!.querySelectorAll('input[type="radio"]');
     fireEvent.click(radios[0]!);
@@ -649,6 +655,49 @@ describe('ask.question timeline card in ChatView', () => {
     expect(settledCard?.querySelector('button')).toBeNull();
     expect(settledCard?.querySelector('label')).toBeNull();
     expect(settledCard?.querySelector('.ask-question-timeline-options')).toBeNull();
+  });
+
+  it('does not let .chat-view onKeyDown intercept End/Home/Arrow/Space keys inside .ask-custom-input or radio/checkbox controls', () => {
+    const events: TimelineEvent[] = [
+      makeTextEvent('u-prev', 'user.message', 'Earlier context', false, 1_700_000_000_000),
+      makeAskEvent('ask-kb', [
+        {
+          header: 'Scope',
+          question: 'Pick scope',
+          options: [{ label: 'Web' }, { label: 'Daemon' }],
+        },
+      ], 'tu-kb', 1_700_000_001_000),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        onAskAnswer={vi.fn(() => true)}
+      />,
+    );
+
+    const chatView = container.querySelector('.chat-view') as HTMLElement;
+    const customInput = chatView.querySelector('input.ask-custom-input') as HTMLInputElement;
+    const radioInput = chatView.querySelector('input[type="radio"]') as HTMLInputElement;
+    expect(customInput).not.toBeNull();
+    expect(radioInput).not.toBeNull();
+
+    for (const key of ['End', 'Home', 'ArrowUp', 'ArrowDown', ' ']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      const notPrevented = customInput.dispatchEvent(ev);
+      expect(notPrevented).toBe(true);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+
+    const radioSpace = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    expect(radioInput.dispatchEvent(radioSpace)).toBe(true);
+    expect(radioSpace.defaultPrevented).toBe(false);
+
+    // End directly on .chat-view still triggers scroll-to-bottom preventDefault
+    const chatEnd = new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true });
+    chatView.dispatchEvent(chatEnd);
+    expect(chatEnd.defaultPrevented).toBe(true);
   });
 
   it('never mounts the bottom ask dock in preview mode or read-only shared view without onAskAnswer', () => {

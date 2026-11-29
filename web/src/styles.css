@@ -11985,25 +11985,19 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 }
 .ask-option-label { font-size: 13px; color: #e2e8f0; overflow-wrap: anywhere; word-break: break-word; }
 .ask-option-desc { font-size: 11px; color: #64748b; overflow-wrap: anywhere; word-break: break-word; }
-.ask-custom-input { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 8px 12px; color: #e2e8f0; font-size: 13px; outline: none; }
+.ask-custom-input { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 8px 12px; color: #e2e8f0; font-size: 13px; outline: none; user-select: text; -webkit-user-select: text; }
 .ask-custom-input:focus { border-color: #818cf8; }
 .ask-actions { display: flex; gap: 8px; justify-content: flex-end; padding-top: 4px; }
 .ask-btn-cancel { background: transparent; border: 1px solid #334155; border-radius: 8px; padding: 8px 16px; color: #64748b; font-size: 13px; cursor: pointer; }
 .ask-btn-submit { background: #818cf8; border: none; border-radius: 8px; padding: 8px 16px; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
 .ask-btn-submit:hover { background: #6366f1; }
 
-/* Inline ask.question timeline card + bottom pending dock */
+/* Inline ask.question timeline card + in-flow pending tail inside .chat-view */
 .chat-pending-ask-dock {
-  flex: 0 1 auto;
-  min-height: 0;
-  padding: 8px 12px 10px;
-  max-height: 100%;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  border-top: 1px solid rgba(129, 140, 248, 0.28);
-  background: linear-gradient(180deg, rgba(15, 23, 42, 0.78), rgba(15, 23, 42, 0.96));
-  z-index: 5;
+  flex: 0 0 auto;
+  padding: 6px 0 8px;
+  max-height: none;
+  overflow: visible;
 }
 .ask-question-timeline-card {
   display: flex;
@@ -20949,7 +20943,6 @@ button.quick-agent-delegation-preset.active {
 .task-pair-status-icon b { font-size: 10px; font-weight: 700; }
 .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-view,
 .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-view { padding-right: calc(var(--task-pair-panel-width) + 12px); }
-.chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pending-ask-dock { padding-right: calc(var(--task-pair-panel-width) + 12px); }
 /* The pinned "last sent" banner is a flow sibling of the panel (not inside
    .chat-view), so the .chat-view padding-right above never reaches it -- it
    still spans the full wrap width and its right edge sits under the panel.
@@ -21056,11 +21049,9 @@ button.quick-agent-delegation-preset.active {
   }
   .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-view,
   .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-view { padding-right: 12px; }
-  .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pending-ask-dock { padding-right: 10px; }
   .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pinned-last-sent { margin-right: 10px; }
   .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn,
   .chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-btn { right: 12px; }
-  .chat-pending-ask-dock { padding: 6px 10px 8px; }
   /* Compact single-line "last sent" banner on mobile (tap to expand). */
   .chat-pinned-last-sent { flex-direction: row; align-items: center; gap: 6px; min-width: 0; padding: 4px 8px; }
   .chat-pinned-last-sent-meta { flex: 0 0 auto; flex-wrap: nowrap; gap: 4px; }
@@ -21133,10 +21124,6 @@ button.quick-agent-delegation-preset.active {
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-view,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-view,
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-view {
-  padding-right: calc(min(var(--task-pair-panel-width, 360px), 46vw) + 12px);
-}
-.layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pending-ask-dock,
-.layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .chat-titlebar > .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pending-ask-dock {
   padding-right: calc(min(var(--task-pair-panel-width, 360px), 46vw) + 12px);
 }
 .layout-mobile-expanded .chat-view-wrap > .chat-main:has(> .task-pair-status-panel.is-mobile:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-pinned-last-sent,

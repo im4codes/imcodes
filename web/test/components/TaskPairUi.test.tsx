@@ -1563,29 +1563,26 @@ describe('TaskPairStatusPanel', () => {
     expect(varRef(/width:\s*([^;]+);/.exec(panelRule)?.[1] ?? '')).toBe('--task-pair-panel-width');
     const hostPrefix = '\\.chat-view-wrap > \\.chat-main:has\\(> \\.task-pair-status-panel:not\\(\\.is-collapsed\\):not\\(\\.is-fullscreen\\):not\\(\\.is-overlay\\)\\)';
     const chatViewRule = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-view,[\\s\\S]*?${hostPrefix} > \\.chat-view \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
-    const askDockRule = new RegExp(`${hostPrefix} > \\.chat-pending-ask-dock \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
     const lastSentRule = new RegExp(`${hostPrefix} > \\.chat-pinned-last-sent \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
     const scrollBtnRule = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-scroll-btn,[\\s\\S]*?${hostPrefix} > \\.chat-scroll-btn \\{([^}]*)\\}`).exec(css)?.[1] ?? '';
     expect(varRef(chatViewRule)).toBe('--task-pair-panel-width');
-    expect(varRef(askDockRule)).toBe('--task-pair-panel-width');
     expect(varRef(lastSentRule)).toBe('--task-pair-panel-width');
     expect(varRef(scrollBtnRule)).toBe('--task-pair-panel-width');
     expect(scrollBtnRule).toContain('calc(var(--task-pair-panel-width) + 12px)');
     expect(scrollBtnRule).toContain('calc(100% - 48px)');
 
-    // No un-scoped .chat-view-wrap:has(...) layout reservation rules remain for chat content/scroll/dock.
+    // No un-scoped or obsolete .chat-main > .chat-pending-ask-dock sibling reservation rules remain.
     expect(css).not.toMatch(/\.chat-view-wrap:has\([^)]*\)\s+\.(chat-view|chat-pending-ask-dock|chat-pinned-last-sent|chat-scroll-btn)\b/);
+    expect(css).not.toMatch(/>\s*\.chat-pending-ask-dock\b/);
 
     const scrollBtnOffsetIdx = css.indexOf('.chat-view-wrap > .chat-main:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen):not(.is-overlay)) > .chat-scroll-region > .chat-scroll-btn');
     const mobileBlockStart = css.indexOf('@media (max-width: 720px)', scrollBtnOffsetIdx);
     expect(mobileBlockStart).toBeGreaterThan(scrollBtnOffsetIdx);
     const mobileCss = css.slice(mobileBlockStart);
     const mobileChatView = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-view,[\\s\\S]*?${hostPrefix} > \\.chat-view \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
-    const mobileAskDock = new RegExp(`${hostPrefix} > \\.chat-pending-ask-dock \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
     const mobileLastSent = new RegExp(`${hostPrefix} > \\.chat-pinned-last-sent \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
     const mobileScrollBtn = new RegExp(`${hostPrefix} > \\.chat-scroll-region > \\.chat-scroll-btn,[\\s\\S]*?${hostPrefix} > \\.chat-scroll-btn \\{([^}]*)\\}`).exec(mobileCss)?.[1] ?? '';
     expect(mobileChatView).toMatch(/padding-right:\s*12px\s*;/);
-    expect(mobileAskDock).toMatch(/padding-right:\s*10px\s*;/);
     expect(mobileLastSent).toMatch(/margin-right:\s*10px\s*;/);
     expect(mobileScrollBtn).toMatch(/right:\s*12px\s*;/);
 
@@ -3348,16 +3345,18 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
                     <div class="chat-titlebar" style="height:30px;">nested</div>
                     <div class="chat-pinned-last-sent" data-testid="nested-pinned">nested pinned</div>
                     <div class="chat-scroll-region">
-                      <div class="chat-view" data-testid="nested-chat-view">nested msg</div>
+                      <div class="chat-view" data-testid="nested-chat-view">
+                        <div>nested msg</div>
+                        <div class="chat-pending-ask-dock" data-testid="nested-ask-dock">nested ask</div>
+                      </div>
                       <button class="chat-scroll-btn" data-testid="nested-scroll-btn" type="button">↓</button>
                     </div>
-                    <div class="chat-pending-ask-dock" data-testid="nested-ask-dock">nested ask</div>
                   </div>
                 </div>
+                <div class="chat-pending-ask-dock" data-testid="ask-dock">ask</div>
               </div>
               <button class="chat-scroll-btn" data-testid="scroll-btn" type="button">↓</button>
             </div>
-            <div class="chat-pending-ask-dock" data-testid="ask-dock">ask</div>
           </div>
         </div>
       </div>
@@ -3372,7 +3371,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
         const q = (id: string) => document.querySelector(`[data-testid="${p}${id}"]`)!;
         return {
           chatViewPadRight: parseFloat(getComputedStyle(q('chat-view')).paddingRight),
-          askDockPadRight: parseFloat(getComputedStyle(q('ask-dock')).paddingRight),
+          askDockPadRight: Math.round(q('chat-view').getBoundingClientRect().right - q('ask-dock').getBoundingClientRect().right),
           pinnedMarginRight: parseFloat(getComputedStyle(q('pinned')).marginRight),
           scrollBtnRight: parseFloat(getComputedStyle(q('scroll-btn')).right),
         };
