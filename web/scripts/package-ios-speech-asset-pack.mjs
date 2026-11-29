@@ -23,7 +23,7 @@ const DEFAULT_OUTPUT_PATH = fileURLToPath(
 );
 
 /**
- * Builds an Apple-Hosted Background Assets manifest for on-demand delivery.
+ * Builds an Apple-Hosted Background Assets manifest for Wi-Fi background prefetch delivery.
  * Deliberately omits `userInfo` per Apple's App Store Connect hosted pack schema.
  */
 export function buildIosSpeechAssetPackManifest({
@@ -33,7 +33,9 @@ export function buildIosSpeechAssetPackManifest({
   return {
     assetPackID,
     downloadPolicy: {
-      onDemand: {},
+      prefetch: {
+        installationEventTypes: ['firstInstallation', 'subsequentUpdate'],
+      },
     },
     fileSelectors: [
       {

@@ -476,8 +476,18 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(appPlist).toContain('<string>group.com.im.codes</string>');
 
     const baExtSwift = await readFile(new URL('../../web/ios/App/BackgroundAssetsExtension/BackgroundAssetsDownloader.swift', import.meta.url), 'utf8');
+    expect(baExtSwift).toContain('import Network');
     expect(baExtSwift).toContain('StoreDownloaderExtension');
     expect(baExtSwift).toContain('shouldDownload(_ assetPack: AssetPack)');
+    expect(baExtSwift).toContain('com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit');
+    expect(baExtSwift).toContain('NWPathMonitor');
+    expect(baExtSwift).toContain('.usesInterfaceType(.wifi)');
+    expect(baExtSwift).toContain('!path.isExpensive');
+    expect(baExtSwift).toContain('!path.isConstrained');
+    expect(baExtSwift).toContain('volumeAvailableCapacityForImportantUsageKey');
+    expect(baExtSwift).toContain('1_500_000_000');
+    expect(baExtSwift).toContain('monitor.cancel()');
+    expect(baExtSwift).toContain('return true');
     expect(baExtSwift).toContain('return false');
 
     const baExtPlist = await readFile(new URL('../../web/ios/App/BackgroundAssetsExtension/Info.plist', import.meta.url), 'utf8');
@@ -492,11 +502,15 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(pbxproj).toContain('IPHONEOS_DEPLOYMENT_TARGET = 26.0;');
   });
 
-  it('builds valid on-demand Apple-Hosted asset pack manifests, validates inputs, and invokes ba-package with expected args', async () => {
+  it('builds valid Wi-Fi prefetch Apple-Hosted asset pack manifests, validates inputs, and invokes ba-package with expected args', async () => {
     const manifest = buildIosSpeechAssetPackManifest();
     expect(manifest).toEqual({
       assetPackID: IOS_SPEECH_ASSET_PACK_ID,
-      downloadPolicy: { onDemand: {} },
+      downloadPolicy: {
+        prefetch: {
+          installationEventTypes: ['firstInstallation', 'subsequentUpdate'],
+        },
+      },
       fileSelectors: [{ directory: 'ios-models' }],
       platforms: ['iOS'],
     });
