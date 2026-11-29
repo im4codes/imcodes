@@ -137,4 +137,87 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
             .success(sample)
         )
     }
+
+    func testInterSegmentGraceWindowPreservesAudioSessionOnBackgroundAndExpiresOrCancelsCleanly() {
+        var tracker = TtsInterSegmentGraceTracker()
+        let start = Date(timeIntervalSince1970: 1_000)
+
+        // Sequence A: finish -> background/lock -> next segment arrives before 1.5s deadline
+        let tokenA = tracker.arm(at: start)
+        let originalDeadline = tracker.deadline
+        XCTAssertNotNil(originalDeadline)
+
+        let duringBg = start.addingTimeInterval(0.4)
+        XCTAssertTrue(tracker.isActive(at: duringBg))
+        let bgDecision = TtsBackgroundLifecyclePolicy.decide(
+            event: .didEnterBackground,
+            isTtsActive: false,
+            hasActiveCapture: false,
+            hasPendingInterSegmentGrace: tracker.isActive(at: duringBg)
+        )
+        XCTAssertEqual(
+            bgDecision,
+            TtsLifecycleDecision(
+                shouldStopCapture: false,
+                shouldStopTts: false,
+                shouldDeactivateAudioSession: false,
+                shouldScheduleWarmHold: false
+            )
+        )
+        XCTAssertEqual(tracker.deadline, originalDeadline, "Backgrounding must not reset or clear original grace deadline")
+
+        // Next segment arrives within 1.5s -> clears grace and invalidates prior timer token
+        tracker.clear()
+        XCTAssertFalse(tracker.isActive(at: duringBg.addingTimeInterval(0.05)))
+        XCTAssertFalse(tracker.expireIfMatching(token: tokenA))
+
+        // Sequence B: finish -> background/lock -> no next segment -> expires at original deadline
+        let tokenB = tracker.arm(at: start)
+        XCTAssertTrue(tracker.isActive(at: start.addingTimeInterval(1.49)))
+        XCTAssertFalse(tracker.isActive(at: start.addingTimeInterval(1.5)))
+        let tokenB2 = tracker.arm(at: start)
+        XCTAssertTrue(tracker.expireIfMatching(token: tokenB2))
+        XCTAssertNil(tracker.deadline)
+        XCTAssertNotEqual(tokenB, tokenB2)
+
+        // Sequence C: interruption during inter-segment grace still immediately deactivates
+        _ = tracker.arm(at: start)
+        let interruptInGrace = TtsBackgroundLifecyclePolicy.decide(
+            event: .audioSessionInterruptionBegan,
+            isTtsActive: false,
+            hasActiveCapture: false,
+            hasPendingInterSegmentGrace: true
+        )
+        XCTAssertTrue(interruptInGrace.shouldDeactivateAudioSession)
+    }
+
+    func testCaptureStartErrorDeactivatesAudioSessionOnlyWhenIdleAndNoCaptureRemains() {
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldDeactivateAudioSessionOnStartError(
+                activeMainOwner: 0,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false,
+                isTtsActive: false,
+                hasPendingTtsGrace: false
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldDeactivateAudioSessionOnStartError(
+                activeMainOwner: 1,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false,
+                isTtsActive: false,
+                hasPendingTtsGrace: false
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldDeactivateAudioSessionOnStartError(
+                activeMainOwner: 0,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false,
+                isTtsActive: true,
+                hasPendingTtsGrace: false
+            )
+        )
+    }
 }

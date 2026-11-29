@@ -226,6 +226,20 @@ enum RawPcmCaptureLifecyclePolicy {
     ) -> Bool {
         activeAsrTapOwner == nil && activeRawPcmTapOwner == expectedOwner
     }
+
+    static func shouldDeactivateAudioSessionOnStartError(
+        activeMainOwner: UInt64,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool,
+        isTtsActive: Bool,
+        hasPendingTtsGrace: Bool
+    ) -> Bool {
+        activeMainOwner == 0
+            && !isRawPcmCaptureActive
+            && !hasPendingRawPcmStart
+            && !isTtsActive
+            && !hasPendingTtsGrace
+    }
 }
 
 /// Thread-safe start-token and at-most-once settlement tracker for raw PCM capture.
@@ -302,7 +316,8 @@ enum TtsBackgroundLifecyclePolicy {
     static func decide(
         event: TtsLifecycleEvent,
         isTtsActive: Bool,
-        hasActiveCapture: Bool
+        hasActiveCapture: Bool,
+        hasPendingInterSegmentGrace: Bool = false
     ) -> TtsLifecycleDecision {
         switch event {
         case .audioSessionInterruptionEnded:
@@ -320,9 +335,10 @@ enum TtsBackgroundLifecyclePolicy {
                 shouldScheduleWarmHold: false
             )
         case .willResignActive, .didEnterBackground:
-            if isTtsActive {
-                // Keep AVAudioSession alive for the active utterance; stop capture only if a race left STT open,
-                // never deactivating or scheduling warm-hold while TTS is speaking.
+            if isTtsActive || hasPendingInterSegmentGrace {
+                // Keep AVAudioSession alive for the active utterance or bounded 1.5s inter-segment
+                // grace window; stop capture only if a race left STT open, never deactivating early
+                // or resetting the grace deadline.
                 return TtsLifecycleDecision(
                     shouldStopCapture: hasActiveCapture,
                     shouldStopTts: false,
@@ -342,6 +358,40 @@ enum TtsBackgroundLifecyclePolicy {
     static func shouldStopTtsOnRouteChange(reasonRawValue: UInt, isTtsActive: Bool) -> Bool {
         // AVAudioSession.RouteChangeReason.oldDeviceUnavailable == 2 (e.g. headphones unplugged)
         isTtsActive && reasonRawValue == 2
+    }
+}
+
+struct TtsInterSegmentGraceTracker: Equatable {
+    private(set) var deadline: Date?
+    private(set) var token: UInt64 = 0
+
+    mutating func arm(
+        at now: Date = Date(),
+        graceSeconds: TimeInterval = TtsAudioSessionReleasePolicy.interSegmentGraceSeconds
+    ) -> UInt64 {
+        token &+= 1
+        deadline = now.addingTimeInterval(graceSeconds)
+        return token
+    }
+
+    mutating func isActive(at now: Date = Date()) -> Bool {
+        guard let deadline else { return false }
+        if now < deadline {
+            return true
+        }
+        self.deadline = nil
+        return false
+    }
+
+    mutating func clear() {
+        deadline = nil
+        token &+= 1
+    }
+
+    mutating func expireIfMatching(token expectedToken: UInt64) -> Bool {
+        guard token == expectedToken else { return false }
+        deadline = nil
+        return true
     }
 }
 
@@ -1066,8 +1116,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private var speechSynthesizer: AVSpeechSynthesizer?
     private var audioPlayer: AVAudioPlayer?
     private var audioPlayerUtteranceId: UInt64?
+    private var audioPlayerExternalUtteranceId: String?
     private var ttsUtteranceId: UInt64 = 0
+    private var ttsExternalUtteranceId: String?
     private var ttsUtteranceMap: [ObjectIdentifier: UInt64] = [:]
+    private var ttsUtteranceExternalMap: [ObjectIdentifier: String] = [:]
+    private var ttsGraceTracker = TtsInterSegmentGraceTracker()
     private var ttsSpeaking = false
     private var ttsPreparingPlayback = false
     private var isTtsPlaybackActiveOnMain: Bool {
@@ -1140,6 +1194,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         audioPlayer?.stop()
         audioPlayer = nil
         audioPlayerUtteranceId = nil
+        audioPlayerExternalUtteranceId = nil
+        ttsExternalUtteranceId = nil
+        ttsUtteranceMap.removeAll()
+        ttsUtteranceExternalMap.removeAll()
+        ttsGraceTracker.clear()
         let retainedRecognizer = recognizer
         if retainedRecognizer != nil {
             coordinator.worker.async {
@@ -1502,8 +1561,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             guard self.modelAvailable else {
                 call.reject("Offline speech model missing"); return
             }
-            if self.isTtsPlaybackActiveOnMain {
-                self.stopTtsPlaybackOnMain(deactivateSession: false, reason: .capturePreempted)
+            if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
             }
             if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
                 self.stopRawPcmCaptureOnMain(nil, deactivateSession: false, flush: false)
@@ -1571,6 +1630,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
                 guard self.coordinator.isCurrent(owner) else {
+                    if !self.tapInstalled && self.audioSessionActive && !self.coordinator.hasActiveCapture {
+                        self.cancelTtsSessionReleaseOnAudioQueue()
+                        self.releasePlaybackAudioSessionOnAudioQueue()
+                    }
                     DispatchQueue.main.async {
                         if self.startingCall === expectedCall {
                             self.settleStartingCall(errorMessage: "Offline speech cancelled during startup")
@@ -1581,6 +1644,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 let session = AVAudioSession.sharedInstance()
                 guard session.recordPermission == .granted else {
                     self.coordinator.cancelStartSetup(owner: owner)
+                    if !self.tapInstalled && self.audioSessionActive {
+                        self.cancelTtsSessionReleaseOnAudioQueue()
+                        self.releasePlaybackAudioSessionOnAudioQueue()
+                    }
                     DispatchQueue.main.async {
                         if self.startingCall === expectedCall {
                             self.settleStartingCall(errorMessage: "Microphone permission denied")
@@ -1588,7 +1655,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         if self.activeMainOwner == owner {
                             self.activeMainOwner = 0
                         }
-                        self.endCapture(nil, deactivateSession: false)
+                        self.endCapture(nil, deactivateSession: true, allowWarmHold: false)
                     }
                     return
                 }
@@ -1717,8 +1784,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             guard UIApplication.shared.applicationState != .background else {
                 call.reject("Speech requires a foreground app"); return
             }
-            if self.isTtsPlaybackActiveOnMain {
-                self.stopTtsPlaybackOnMain(deactivateSession: false, reason: .capturePreempted)
+            if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
             }
             if self.activeMainOwner != 0 || self.startingCall != nil || self.coordinator.hasActiveCapture {
                 self.settleStartingCall(errorMessage: "Offline speech superseded by raw PCM capture")
@@ -1756,6 +1823,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     }
                     let session = AVAudioSession.sharedInstance()
                     guard session.recordPermission == .granted else {
+                        if !self.tapInstalled && self.audioSessionActive {
+                            self.cancelTtsSessionReleaseOnAudioQueue()
+                            self.releasePlaybackAudioSessionOnAudioQueue()
+                        }
                         DispatchQueue.main.async {
                             self.finishRawPcmStartErrorOnMain(
                                 token: startToken,
@@ -1764,7 +1835,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         }
                         return
                     }
-                    guard startController.isExpected(token: startToken) else { return }
+                    guard startController.isExpected(token: startToken) else {
+                        if !self.tapInstalled && self.audioSessionActive {
+                            self.cancelTtsSessionReleaseOnAudioQueue()
+                            self.releasePlaybackAudioSessionOnAudioQueue()
+                        }
+                        return
+                    }
                     var startedOwner: UInt64? = nil
                     do {
                         self.cancelWarmHoldDeactivationOnAudioQueue()
@@ -1878,6 +1955,19 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             hasPendingRawPcmStart: rawPcmStartController.hasPendingStart
         ) {
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        }
+        if RawPcmCaptureLifecyclePolicy.shouldDeactivateAudioSessionOnStartError(
+            activeMainOwner: activeMainOwner,
+            isRawPcmCaptureActive: isRawPcmCaptureActive,
+            hasPendingRawPcmStart: rawPcmStartController.hasPendingStart,
+            isTtsActive: isTtsPlaybackActiveOnMain,
+            hasPendingTtsGrace: ttsGraceTracker.isActive()
+        ) {
+            audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.releasePlaybackAudioSessionOnAudioQueue()
+            }
         }
         if let error = error {
             settled.reject(message, nil, error)
@@ -2018,7 +2108,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let decision = TtsBackgroundLifecyclePolicy.decide(
             event: event,
             isTtsActive: isTtsPlaybackActiveOnMain,
-            hasActiveCapture: hasActiveCapture
+            hasActiveCapture: hasActiveCapture,
+            hasPendingInterSegmentGrace: ttsGraceTracker.isActive()
         )
         if decision.shouldStopCapture {
             if hasRawPcm {
@@ -2047,6 +2138,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 : .explicitStop
             stopTtsPlaybackOnMain(deactivateSession: decision.shouldDeactivateAudioSession, reason: stopReason)
         } else if decision.shouldDeactivateAudioSession {
+            ttsGraceTracker.clear()
             audioQueue.async { [weak self] in
                 self?.cancelTtsSessionReleaseOnAudioQueue()
                 self?.releasePlaybackAudioSessionOnAudioQueue()
@@ -2305,8 +2397,44 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
 
+    private static func normalizeExternalUtteranceId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func emitTtsStateOnMain(
+        status: String,
+        utteranceId: String? = nil,
+        message: String? = nil,
+        reason: String? = nil
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        var payload: [String: Any] = ["status": status]
+        if let utteranceId {
+            payload["utteranceId"] = utteranceId
+        }
+        if let message {
+            payload["message"] = message
+        }
+        if let reason {
+            payload["reason"] = reason
+        }
+        notifyListeners("ttsState", data: payload)
+    }
+
     private func scheduleTtsSessionRelease(reason: TtsPlaybackStopReason) {
+        dispatchPrecondition(condition: .onQueue(.main))
         let decision = TtsAudioSessionReleasePolicy.decide(reason: reason)
+        let graceToken: UInt64?
+        switch decision {
+        case .releaseImmediately:
+            ttsGraceTracker.clear()
+            graceToken = nil
+        case .deferRelease(let delaySeconds):
+            graceToken = ttsGraceTracker.arm(graceSeconds: delaySeconds)
+        }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             switch decision {
@@ -2315,13 +2443,19 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 self.releasePlaybackAudioSessionOnAudioQueue()
             case .deferRelease(let delaySeconds):
                 self.cancelTtsSessionReleaseOnAudioQueue()
-                let token = self.ttsSessionReleaseGeneration
+                let queueToken = self.ttsSessionReleaseGeneration
+                let expectedGraceToken = graceToken
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self else { return }
                     dispatchPrecondition(condition: .onQueue(self.audioQueue))
-                    guard self.ttsSessionReleaseGeneration == token else { return }
+                    guard self.ttsSessionReleaseGeneration == queueToken else { return }
                     self.ttsSessionReleaseWorkItem = nil
                     self.releasePlaybackAudioSessionOnAudioQueue()
+                    if let expectedGraceToken {
+                        DispatchQueue.main.async { [weak self] in
+                            _ = self?.ttsGraceTracker.expireIfMatching(token: expectedGraceToken)
+                        }
+                    }
                 }
                 self.ttsSessionReleaseWorkItem = work
                 self.audioQueue.asyncAfter(deadline: .now() + delaySeconds, execute: work)
@@ -2337,6 +2471,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if let player = audioPlayer {
             audioPlayer = nil
             audioPlayerUtteranceId = nil
+            audioPlayerExternalUtteranceId = nil
             player.delegate = nil
             if player.isPlaying {
                 player.stop()
@@ -2344,7 +2479,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
 
-    private func prepareForNewTtsPlaybackOnMain() -> UInt64 {
+    private func prepareForNewTtsPlaybackOnMain(externalUtteranceId: String?) -> UInt64 {
         dispatchPrecondition(condition: .onQueue(.main))
         if isRawPcmCaptureActive || rawPcmStartController.hasPendingStart {
             stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
@@ -2353,8 +2488,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             settleStartingCall(errorMessage: "Speech recognition stopped for TTS playback")
             endCapture(nil, deactivateSession: true, forceTeardown: true)
         }
+        ttsGraceTracker.clear()
         ttsUtteranceId &+= 1
+        ttsExternalUtteranceId = externalUtteranceId
         ttsUtteranceMap.removeAll()
+        ttsUtteranceExternalMap.removeAll()
         ttsPreparingPlayback = true
         ttsSpeaking = false
         stopActiveTtsEnginesOnMain()
@@ -2363,6 +2501,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func runOnPlaybackSessionMain(
         requestId: UInt64,
+        externalUtteranceId: String?,
         sessionErrorPrefix: String,
         call: CAPPluginCall,
         onReadyOnMain: @escaping () -> Void
@@ -2377,7 +2516,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     if self.ttsUtteranceId == requestId {
                         self.ttsPreparingPlayback = false
                         self.ttsSpeaking = false
-                        self.notifyListeners("ttsState", data: ["status": "error", "message": error.localizedDescription])
+                        self.ttsExternalUtteranceId = nil
+                        self.emitTtsStateOnMain(
+                            status: "error",
+                            utteranceId: externalUtteranceId,
+                            message: error.localizedDescription
+                        )
                         call.reject(sessionErrorPrefix, nil, error)
                     } else {
                         call.resolve()
@@ -2399,17 +2543,21 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private func stopTtsPlaybackOnMain(deactivateSession: Bool, reason: TtsPlaybackStopReason = .explicitStop) {
         dispatchPrecondition(condition: .onQueue(.main))
         let wasActive = isTtsPlaybackActiveOnMain
+        let stoppedExternalId = ttsExternalUtteranceId
+        ttsGraceTracker.clear()
         ttsUtteranceId &+= 1
+        ttsExternalUtteranceId = nil
         ttsUtteranceMap.removeAll()
+        ttsUtteranceExternalMap.removeAll()
         ttsPreparingPlayback = false
         ttsSpeaking = false
         stopActiveTtsEnginesOnMain()
         if wasActive {
-            var payload: [String: Any] = ["status": "stopped"]
-            if reason == .audioSessionInterruption {
-                payload["reason"] = "interrupted"
-            }
-            notifyListeners("ttsState", data: payload)
+            emitTtsStateOnMain(
+                status: "stopped",
+                utteranceId: stoppedExternalId,
+                reason: reason == .audioSessionInterruption ? "interrupted" : nil
+            )
         }
         if deactivateSession {
             scheduleTtsSessionRelease(reason: .explicitStop)
@@ -2430,15 +2578,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         let lang = Self.normalizeBcp47LanguageTag(call.getString("lang"))
         let rate = call.getDouble("rate")
+        let externalUtteranceId = Self.normalizeExternalUtteranceId(call.getString("utteranceId"))
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
                 call.reject("TTS plugin unavailable")
                 return
             }
-            let requestId = self.prepareForNewTtsPlaybackOnMain()
+            let requestId = self.prepareForNewTtsPlaybackOnMain(externalUtteranceId: externalUtteranceId)
             self.runOnPlaybackSessionMain(
                 requestId: requestId,
+                externalUtteranceId: externalUtteranceId,
                 sessionErrorPrefix: "System TTS audio session failed",
                 call: call
             ) {
@@ -2453,6 +2603,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     utterance.voice = voice
                 }
                 self.ttsUtteranceMap[ObjectIdentifier(utterance)] = requestId
+                if let externalUtteranceId {
+                    self.ttsUtteranceExternalMap[ObjectIdentifier(utterance)] = externalUtteranceId
+                }
                 self.ttsPreparingPlayback = false
                 self.ttsSpeaking = true
                 synth.speak(utterance)
@@ -2463,6 +2616,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     @objc public func playAudio(_ call: CAPPluginCall) {
         let _ = call.getString("mimeType")
+        let externalUtteranceId = Self.normalizeExternalUtteranceId(call.getString("utteranceId"))
         let audioData: Data
         switch TtsAudioPayloadValidator.decodeBase64Audio(call.getString("data")) {
         case .success(let decoded):
@@ -2477,9 +2631,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 call.reject("TTS plugin unavailable")
                 return
             }
-            let requestId = self.prepareForNewTtsPlaybackOnMain()
+            let requestId = self.prepareForNewTtsPlaybackOnMain(externalUtteranceId: externalUtteranceId)
             self.runOnPlaybackSessionMain(
                 requestId: requestId,
+                externalUtteranceId: externalUtteranceId,
                 sessionErrorPrefix: "Server TTS audio session failed",
                 call: call
             ) {
@@ -2495,16 +2650,23 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     }
                     self.audioPlayer = player
                     self.audioPlayerUtteranceId = requestId
+                    self.audioPlayerExternalUtteranceId = externalUtteranceId
                     self.ttsPreparingPlayback = false
                     self.ttsSpeaking = true
-                    self.notifyListeners("ttsState", data: ["status": "started"])
+                    self.emitTtsStateOnMain(status: "started", utteranceId: externalUtteranceId)
                     call.resolve()
                 } catch {
                     self.audioPlayer = nil
                     self.audioPlayerUtteranceId = nil
+                    self.audioPlayerExternalUtteranceId = nil
                     self.ttsPreparingPlayback = false
                     self.ttsSpeaking = false
-                    self.notifyListeners("ttsState", data: ["status": "error", "message": error.localizedDescription])
+                    self.ttsExternalUtteranceId = nil
+                    self.emitTtsStateOnMain(
+                        status: "error",
+                        utteranceId: externalUtteranceId,
+                        message: error.localizedDescription
+                    )
                     self.scheduleTtsSessionRelease(reason: .playbackError)
                     call.reject("Server TTS audio playback failed", nil, error)
                 }
@@ -2607,37 +2769,44 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func handleUtteranceFinishedOnMain(_ utterance: AVSpeechUtterance, reason: TtsPlaybackStopReason) {
         dispatchPrecondition(condition: .onQueue(.main))
-        let owner = ttsUtteranceMap.removeValue(forKey: ObjectIdentifier(utterance))
+        let key = ObjectIdentifier(utterance)
+        let owner = ttsUtteranceMap.removeValue(forKey: key)
+        let externalId = ttsUtteranceExternalMap.removeValue(forKey: key)
         guard owner == ttsUtteranceId else { return }
         ttsSpeaking = false
-        notifyListeners("ttsState", data: ["status": "stopped"])
+        ttsExternalUtteranceId = nil
+        emitTtsStateOnMain(status: "stopped", utteranceId: externalId)
         scheduleTtsSessionRelease(reason: reason)
     }
 
     private func handleAudioPlayerFinishedOnMain(_ player: AVAudioPlayer, successfully flag: Bool, error: Error?) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard audioPlayer === player, audioPlayerUtteranceId == ttsUtteranceId else { return }
+        let externalId = audioPlayerExternalUtteranceId
         audioPlayer = nil
         audioPlayerUtteranceId = nil
+        audioPlayerExternalUtteranceId = nil
+        ttsExternalUtteranceId = nil
         player.delegate = nil
         ttsSpeaking = false
         ttsPreparingPlayback = false
         if flag && error == nil {
-            notifyListeners("ttsState", data: ["status": "stopped"])
+            emitTtsStateOnMain(status: "stopped", utteranceId: externalId)
             scheduleTtsSessionRelease(reason: .naturalFinish)
         } else {
             let message = error?.localizedDescription ?? "Server TTS audio playback failed"
-            notifyListeners("ttsState", data: ["status": "error", "message": message])
+            emitTtsStateOnMain(status: "error", utteranceId: externalId, message: message)
             scheduleTtsSessionRelease(reason: .playbackError)
         }
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { [weak self] in
+            let key = ObjectIdentifier(utterance)
             guard let self = self,
-                  self.ttsUtteranceMap[ObjectIdentifier(utterance)] == self.ttsUtteranceId else { return }
+                  self.ttsUtteranceMap[key] == self.ttsUtteranceId else { return }
             self.ttsSpeaking = true
-            self.notifyListeners("ttsState", data: ["status": "started"])
+            self.emitTtsStateOnMain(status: "started", utteranceId: self.ttsUtteranceExternalMap[key])
         }
     }
 

@@ -52,7 +52,7 @@ describe('iOS background & lock-screen TTS contract', () => {
         import.meta.url,
       );
       const source = await readFile(swiftUrl, 'utf8');
-      const start = source.indexOf('enum TtsLifecycleEvent: Equatable {');
+      const start = source.indexOf('enum RawPcmCaptureLifecyclePolicy {');
       const end = source.indexOf('/// Pure Foundation/Dispatch session coordinator');
       expect(start).toBeGreaterThan(0);
       expect(end).toBeGreaterThan(start);
@@ -110,6 +110,44 @@ require(
 )
 let sample = Data([0x49, 0x44, 0x33, 0x03])
 require(TtsAudioPayloadValidator.decodeBase64Audio(sample.base64EncodedString()) == .success(sample), "valid base64 must decode")
+
+// 4. Bounded inter-segment grace window preserves session across background/lock and expires or clears cleanly.
+var grace = TtsInterSegmentGraceTracker()
+let t0 = Date(timeIntervalSince1970: 2_000)
+let tok = grace.arm(at: t0)
+let origDeadline = grace.deadline
+require(grace.isActive(at: t0.addingTimeInterval(0.3)), "grace window must be active before deadline")
+let bgDuringGrace = TtsBackgroundLifecyclePolicy.decide(
+    event: .didEnterBackground,
+    isTtsActive: false,
+    hasActiveCapture: false,
+    hasPendingInterSegmentGrace: grace.isActive(at: t0.addingTimeInterval(0.3))
+)
+require(!bgDuringGrace.shouldDeactivateAudioSession, "background during 1.5s grace must preserve session")
+require(grace.deadline == origDeadline, "background must preserve original grace deadline")
+grace.clear()
+require(!grace.expireIfMatching(token: tok), "cleared grace must invalidate old timer token")
+_ = grace.arm(at: t0)
+require(!grace.isActive(at: t0.addingTimeInterval(1.5)), "grace must expire at deadline")
+let intDuringGrace = TtsBackgroundLifecyclePolicy.decide(
+    event: .audioSessionInterruptionBegan,
+    isTtsActive: false,
+    hasActiveCapture: false,
+    hasPendingInterSegmentGrace: true
+)
+require(intDuringGrace.shouldDeactivateAudioSession, "interruption during grace must release immediately")
+
+// 5. Capture permission denial / start error releases audio session when idle.
+require(
+    RawPcmCaptureLifecyclePolicy.shouldDeactivateAudioSessionOnStartError(
+        activeMainOwner: 0,
+        isRawPcmCaptureActive: false,
+        hasPendingRawPcmStart: false,
+        isTtsActive: false,
+        hasPendingTtsGrace: false
+    ),
+    "idle capture error must deactivate leftover session"
+)
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")
 `,

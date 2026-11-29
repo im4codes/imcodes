@@ -96,6 +96,8 @@ let state: TtsPlaybackState = {
 };
 
 let playbackGeneration = 0;
+let nextNativeInvocationSeq = 0;
+let activeNativeUtteranceId: string | null = null;
 let activeWebUtterance: SpeechSynthesisUtterance | null = null;
 let nativeTtsBoundPlugin: NativeSystemTts | null = null;
 let nativeTtsListenerHandle: { remove: () => Promise<void> } | null = null;
@@ -1035,6 +1037,16 @@ function extractErrorMessage(err: unknown): string {
   return 'System TTS playback failed';
 }
 
+function createNativeUtteranceId(gen: number): string {
+  nextNativeInvocationSeq += 1;
+  return `tts-${gen}-${nextNativeInvocationSeq}`;
+}
+
+function isAndroidNativePlatform(): boolean {
+  const capacitor = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+  return capacitor?.getPlatform?.() === 'android';
+}
+
 async function ensureNativeTtsListener(plugin: NativeSystemTts): Promise<void> {
   if (nativeTtsBoundPlugin === plugin) return;
   if (nativeTtsListenerHandle) {
@@ -1045,12 +1057,17 @@ async function ensureNativeTtsListener(plugin: NativeSystemTts): Promise<void> {
   if (typeof plugin.addListener !== 'function') return;
   try {
     nativeTtsListenerHandle = await plugin.addListener(STREAMING_SPEECH_TTS_STATE_EVENT, (event) => {
+      if (event.utteranceId && event.utteranceId !== activeNativeUtteranceId) {
+        return;
+      }
       if (nativeStateWaiter) {
         const waiter = nativeStateWaiter;
         waiter(event);
       } else if (event.status === STREAMING_SPEECH_TTS_STATUS.STOPPED) {
+        activeNativeUtteranceId = null;
         setState({ status: 'idle', activeMessageId: null, error: null });
       } else if (event.status === STREAMING_SPEECH_TTS_STATUS.ERROR) {
+        activeNativeUtteranceId = null;
         setState({ status: 'idle', activeMessageId: null, error: event.message ?? 'System TTS playback failed' });
       }
     });
@@ -1132,16 +1149,21 @@ function speakWithWebSpeech(
   }
 }
 
-function waitForNativeSegmentCompletion(gen: number): Promise<NativeTtsStateEvent> {
+function waitForNativeSegmentCompletion(gen: number, expectedUtteranceId: string): Promise<NativeTtsStateEvent> {
   return new Promise((resolve) => {
     const waiter = (event: NativeTtsStateEvent): void => {
       if (playbackGeneration !== gen) {
         if (nativeStateWaiter === waiter) nativeStateWaiter = null;
+        if (activeNativeUtteranceId === expectedUtteranceId) activeNativeUtteranceId = null;
         resolve({ status: STREAMING_SPEECH_TTS_STATUS.STOPPED });
+        return;
+      }
+      if (event.utteranceId && event.utteranceId !== expectedUtteranceId) {
         return;
       }
       if (event.status === STREAMING_SPEECH_TTS_STATUS.STARTED) return;
       if (nativeStateWaiter === waiter) nativeStateWaiter = null;
+      if (activeNativeUtteranceId === expectedUtteranceId) activeNativeUtteranceId = null;
       resolve(event);
     };
     nativeStateWaiter = waiter;
@@ -1164,15 +1186,25 @@ async function runNativeSegments(
     return { started: false, reason: 'superseded' };
   }
 
+  const sendUtteranceId = !isAndroidNativePlatform();
+  const buildSpeakOptions = (seg: TtsSegment, utteranceId: string) => (
+    sendUtteranceId
+      ? { text: seg.text, lang: seg.lang, rate, utteranceId }
+      : { text: seg.text, lang: seg.lang, rate }
+  );
+
   const first = segments[0];
+  const firstUtteranceId = createNativeUtteranceId(gen);
+  activeNativeUtteranceId = firstUtteranceId;
   let completionPromise = typeof nativeTts.addListener === 'function'
-    ? waitForNativeSegmentCompletion(gen)
+    ? waitForNativeSegmentCompletion(gen, firstUtteranceId)
     : null;
 
   try {
-    await nativeTts.speak({ text: first.text, lang: first.lang, rate });
+    await nativeTts.speak(buildSpeakOptions(first, firstUtteranceId));
   } catch (err) {
     nativeStateWaiter = null;
+    if (activeNativeUtteranceId === firstUtteranceId) activeNativeUtteranceId = null;
     if (playbackGeneration !== gen) {
       return { started: false, reason: 'superseded' };
     }
@@ -1186,6 +1218,7 @@ async function runNativeSegments(
   }
 
   if (playbackGeneration !== gen) {
+    if (activeNativeUtteranceId === firstUtteranceId) activeNativeUtteranceId = null;
     return { started: false, reason: 'superseded' };
   }
 
@@ -1202,8 +1235,10 @@ async function runNativeSegments(
           ) {
             break;
           }
-          completionPromise = waitForNativeSegmentCompletion(gen);
-          await nativeTts.speak({ text: segments[i].text, lang: segments[i].lang, rate });
+          const nextUtteranceId = createNativeUtteranceId(gen);
+          activeNativeUtteranceId = nextUtteranceId;
+          completionPromise = waitForNativeSegmentCompletion(gen, nextUtteranceId);
+          await nativeTts.speak(buildSpeakOptions(segments[i], nextUtteranceId));
           result = await completionPromise;
         }
         if (playbackGeneration === gen) {
@@ -1227,6 +1262,7 @@ async function runNativeSegments(
       } catch (err) {
         if (playbackGeneration === gen) {
           nativeStateWaiter = null;
+          activeNativeUtteranceId = null;
           pendingQueue.length = 0;
           setState({ status: 'idle', activeMessageId: null, error: extractErrorMessage(err) });
         }
@@ -1406,6 +1442,7 @@ async function beginNativeAudioBlobPlayback(
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  const utteranceId = createNativeUtteranceId(gen);
   let settled = false;
   let resolveCompletion!: (result: { ok: boolean; error?: string; interrupted?: boolean }) => void;
   let myNativeWaiter!: (event: NativeTtsStateEvent) => void;
@@ -1415,6 +1452,7 @@ async function beginNativeAudioBlobPlayback(
       settled = true;
       if (activeAudioWaiter === settleFromExternal) activeAudioWaiter = null;
       if (nativeStateWaiter === myNativeWaiter) nativeStateWaiter = null;
+      if (activeNativeUtteranceId === utteranceId) activeNativeUtteranceId = null;
       if (activeServerNativeAudioGen === gen) {
         activeServerNativeAudioPlugin = null;
         activeServerNativeAudioGen = null;
@@ -1432,6 +1470,9 @@ async function beginNativeAudioBlobPlayback(
       resolveCompletion({ ok: false });
       return;
     }
+    if (event.utteranceId && event.utteranceId !== utteranceId) {
+      return;
+    }
     if (event.status === STREAMING_SPEECH_TTS_STATUS.STARTED) return;
     if (event.status === STREAMING_SPEECH_TTS_STATUS.ERROR) {
       resolveCompletion({ ok: false, error: event.message ?? 'Server TTS audio playback failed' });
@@ -1447,6 +1488,7 @@ async function beginNativeAudioBlobPlayback(
   activeServerNativeAudioPlugin = nativeTts;
   activeServerNativeAudioGen = gen;
   activeAudioWaiter = settleFromExternal;
+  activeNativeUtteranceId = utteranceId;
   if (typeof nativeTts.addListener === 'function') {
     nativeStateWaiter = myNativeWaiter;
   }
@@ -1455,6 +1497,7 @@ async function beginNativeAudioBlobPlayback(
     await nativeTts.playAudio!({
       data: base64,
       mimeType: blob.type || 'audio/mpeg',
+      utteranceId,
     });
   } catch (err) {
     if (isNativeUnimplementedError(err) && playbackGeneration === gen && !abortController.signal.aborted) {
@@ -1806,6 +1849,7 @@ function startPlayback(
   const hadPendingNativeWaiter = nativeStateWaiter !== null;
   const gen = ++playbackGeneration;
   nativeStateWaiter = null;
+  activeNativeUtteranceId = null;
   clearActiveWebUtterance();
   cancelWebSpeechSynthesis();
 
@@ -1885,6 +1929,7 @@ export async function stopSpeaking(): Promise<void> {
   clearActiveWebUtterance();
   const pendingWaiter = nativeStateWaiter;
   nativeStateWaiter = null;
+  activeNativeUtteranceId = null;
   if (pendingWaiter) {
     pendingWaiter({ status: STREAMING_SPEECH_TTS_STATUS.STOPPED });
   }
@@ -1904,6 +1949,8 @@ export async function __resetTtsForTests(): Promise<void> {
   playbackGeneration += 1;
   cleanupActiveServerPlayback({ stopNative: false });
   nativePlayAudioUnsupportedPlugin = null;
+  activeNativeUtteranceId = null;
+  nextNativeInvocationSeq = 0;
   clearActiveWebUtterance();
   cachedServerTtsConfig = null;
   cachedServerTtsVoices = null;
