@@ -3,6 +3,7 @@ import { useState } from 'preact/hooks';
 import { isHtmlPreviewPath } from '@shared/html-preview.js';
 import {
   chatPathHasFileExtension,
+  findNonLocalReferenceRanges,
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
@@ -77,7 +78,7 @@ const IMAGE_PREVIEW_EXTENSIONS = new Set([
   'webp',
 ]);
 
-export { chatPathHasFileExtension, isLikelyDomainPath, isLocalChatPath };
+export { chatPathHasFileExtension, findNonLocalReferenceRanges, isLikelyDomainPath, isLocalChatPath };
 
 export function isImagePreviewPath(path: string): boolean {
   const basename = path.split(/[/\\]/).pop() ?? '';

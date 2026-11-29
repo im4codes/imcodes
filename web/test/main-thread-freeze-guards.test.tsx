@@ -544,6 +544,16 @@ describe('main-thread freeze guards & timer/observer gating', () => {
     const cloudSegs = splitTextByCloudDocQuoteTags(malformedCloudDocs);
     expect(cloudSegs.some((seg) => seg.type === 'cloud_doc' && seg.docId === 'cdoc_1234')).toBe(true);
     expect(performance.now() - tCloud).toBeLessThan(250);
+
+    // Long URL followed by thousands of closing parens must stay O(N) without triggering remote extraction
+    const urlLongParensOnly = `https://example.com/report.pdf${')'.repeat(10_000)}`;
+    const urlLongParensMixed = `${urlLongParensOnly} ./real/local.ts`;
+    const tUrl = performance.now();
+    expect(findChatFileReferencesInText(urlLongParensOnly)).toEqual([]);
+    expect(extractChatFileReferences(urlLongParensOnly)).toEqual([]);
+    expect(findChatFileReferencesInText(urlLongParensMixed).map((m) => m.path)).toEqual(['./real/local.ts']);
+    expect(extractChatFileReferences(urlLongParensMixed)).toEqual(['./real/local.ts']);
+    expect(performance.now() - tUrl).toBeLessThan(150);
   });
 
   it('keeps ChatView PATH_REGEX linear on repeated tilde/dot prefixes without separators', () => {

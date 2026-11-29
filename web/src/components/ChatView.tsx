@@ -149,6 +149,7 @@ import {
 } from './ChatLocalImagePreview.js';
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
 import {
+  findNonLocalReferenceRanges,
   isImagePreviewPath,
   isLikelyDomainPath,
   isLocalChatPath,
@@ -9544,11 +9545,15 @@ function splitPathsAndUrlsCore(
       }
       const parts: h.JSX.Element[] = [];
       let pathLast = 0;
+      const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
       PATH_REGEX.lastIndex = 0;
       let pm: RegExpExecArray | null;
       while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
         const path = pm[1];
         if (path.length < 3) continue;
+        const matchStart = pm.index;
+        const matchEnd = matchStart + pm[0].length;
+        if (nonLocalRanges.some(([left, right]) => matchStart < right && matchEnd > left)) continue;
         if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
         const leadingSlice = chunkText.slice(pathLast, pm.index);
         const tagMatch = compactPathBadge ? /#(\d+):\($/.exec(leadingSlice) : null;

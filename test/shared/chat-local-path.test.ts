@@ -138,10 +138,16 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       'http://foo.photography/a.txt',
       'file://server/share/a.pdf',
       '//server/share/a.pdf',
+      'ftp://example.com/report.pdf',
+      's3://bucket/folder/report.pdf',
+      '192.168.1.1:8080/report.pdf',
+      '192.168.1.1/report.pdf',
       'speed.cloudflare.com',
       'slardar-Cd.feishu.cn',
       '`domain.photography/report.pdf`',
       '`\\\\host\\share\\report.pdf`',
+      '`ftp://example.com/report.pdf`',
+      '`192.168.1.1:8080/report.pdf`',
     ];
     for (const sample of remoteSamples) {
       expect(normalizeChatFileReference(sample)).toBeNull();
@@ -149,21 +155,37 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       expect(extractChatFileReferences(sample)).toEqual([]);
     }
     expect(isLikelyDomainPath('domain.photography/report.pdf')).toBe(true);
+    expect(isLikelyDomainPath('192.168.1.1:8080/report.pdf')).toBe(true);
+    expect(isBareWebDomain('192.168.1.1:8080/report.pdf')).toBe(false);
     expect(isBareWebDomain('domain.photography/report.pdf')).toBe(false);
 
     const mixedLine = [
       '参见 https://example.com/a.pdf、',
+      'ftp://example.com/report.pdf、',
+      '192.168.1.1:8080/report.pdf、',
       'domain.photography/report.pdf、',
       'example.com/report.pdf、',
       String.raw`\\host\share\report.pdf、`,
+      '//server/share/a.pdf、',
+      'file://server/share/a.pdf、',
       'speed.cloudflare.com，',
-      '本地文件 ./real/local.ts',
+      '前置文件 ./before/ok.ts 与 后置文件 ./real/local.ts',
     ].join('');
-    expect(findChatFileReferencesInText(mixedLine).map((m) => m.path)).toEqual(['./real/local.ts']);
-    expect(extractChatFileReferences(mixedLine)).toEqual(['./real/local.ts']);
+    expect(findChatFileReferencesInText(mixedLine).map((m) => m.path)).toEqual([
+      './before/ok.ts',
+      './real/local.ts',
+    ]);
+    expect(extractChatFileReferences(mixedLine)).toEqual([
+      './before/ok.ts',
+      './real/local.ts',
+    ]);
+    expect(findChatFileReferencesInText('/opt/mimic/ see speed.cloudflare.com report.pdf').map((m) => m.path)).toEqual([
+      'report.pdf',
+    ]);
+    expect(findChatFileReferencesInText('/opt/mimic/ see speed.cloudflare.com')).toEqual([]);
   });
 
-  it('preserves CJK punctuation inside rooted POSIX/Windows paths and spaced backtick filenames', () => {
+  it('preserves CJK punctuation and duplicate separators inside real local POSIX/Windows/relative paths', () => {
     expect(normalizeChatFileReference('/home/user/报告、总表.pdf')).toBe('/home/user/报告、总表.pdf');
     expect(normalizeChatFileReference(String.raw`C:\Users\dev\Downloads\报告、总表.pdf`)).toBe(
       String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
@@ -173,6 +195,19 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     ]);
     expect(findChatFileReferencesInText(String.raw`C:\Users\dev\Downloads\报告、总表.pdf`).map((m) => m.path)).toEqual([
       String.raw`C:\Users\dev\Downloads\报告、总表.pdf`,
+    ]);
+    expect(findChatFileReferencesInText('see ./dir//nested/report.pdf').map((m) => m.path)).toEqual([
+      './dir//nested/report.pdf',
+    ]);
+    expect(findChatFileReferencesInText('see /home/user//nested/report.pdf').map((m) => m.path)).toEqual([
+      '/home/user//nested/report.pdf',
+    ]);
+    expect(findChatFileReferencesInText(String.raw`see C:\Users\dev\\nested\report.pdf`).map((m) => m.path)).toEqual([
+      String.raw`C:\Users\dev\\nested\report.pdf`,
+    ]);
+    expect(findChatFileReferencesInText('see file:///home/user/report.pdf and file://localhost/home/user/b.pdf').map((m) => m.path)).toEqual([
+      '/home/user/report.pdf',
+      '/home/user/b.pdf',
     ]);
     expect(extractChatFileReferences('/home/user/报告、总表.pdf')).toEqual(['/home/user/报告、总表.pdf']);
     expect(extractChatFileReferences(String.raw`C:\Users\dev\Downloads\报告、总表.pdf`)).toEqual([
