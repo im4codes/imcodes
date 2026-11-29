@@ -249,6 +249,20 @@ async function defaultImportLegacy(now: number): Promise<void> {
   importLegacyTasks(getSupervisionTaskRegistry(), now);
 }
 
+function latestUnresolvedDecisionRequest(project: string, pair: TaskPairState) {
+  const store = getTaskPairStore();
+  const req = store.latestDecisionRequest(project, pair.taskId, pair.round, pair.deliveryRound ?? 1);
+  return req && !store.isDecisionResolved(req) ? req : undefined;
+}
+
+function buildRecoveryEpisodeKey(
+  sessionName: string,
+  record: Pick<SessionRecord, 'sessionInstanceId' | 'runtimeEpoch' | 'state' | 'error' | 'restarts'>,
+  activityWatermark: number,
+): string {
+  return `${sessionName}:${record.sessionInstanceId ?? ''}:${record.runtimeEpoch ?? ''}:${record.state}:${record.error ?? ''}:${record.restarts}:${activityWatermark}`;
+}
+
 export class TaskPairAutomation implements TaskPairScheduler {
   #timer?: NodeJS.Timeout;
   #bothIdleTimer?: NodeJS.Timeout;
@@ -644,6 +658,33 @@ export class TaskPairAutomation implements TaskPairScheduler {
     return this.#withQueueTimeout(this.#provision(input), 'provision', input.taskId);
   }
 
+  #clearRecoveredErrorNotices(stored: StoredTaskPair): void {
+    const pair = stored.state;
+    const store = getTaskPairStore();
+    const current = store.getPair(stored.project, pair.taskId);
+    if (!current || current.liveness.notified.length === 0) return;
+    const recoveredPrefixes: string[] = [];
+    for (const name of [pair.executor, pair.auditor]) {
+      if (!name || name === TASK_PAIR_NO_AUDITOR) continue;
+      const record = getSession(name);
+      if (record && record.state !== 'error') {
+        recoveredPrefixes.push(`participant-recovery:${name}:`);
+      }
+    }
+    if (recoveredPrefixes.length === 0) return;
+    const isStaleErrorNotice = (item: string) => (
+      recoveredPrefixes.some((prefix) => item.startsWith(prefix)) && item.includes(':error:')
+    );
+    if (!current.liveness.notified.some(isStaleErrorNotice)) return;
+    for (const key of [...this.#participantRecoveryNoticeKeys]) {
+      if (isStaleErrorNotice(key)) this.#participantRecoveryNoticeKeys.delete(key);
+    }
+    store.saveLiveness(stored.project, pair.taskId, {
+      ...current.liveness,
+      notified: current.liveness.notified.filter((item) => !isStaleErrorNotice(item)),
+    });
+  }
+
   /**
    * Recover a participant whose provider is in an error state (or whose
    * acting turn has gone idle without any material activity for the bounded
@@ -661,11 +702,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const actingSide = taskPairSideToAct(pair);
     if (!actingSide) return false;
     const waitingOnBrainFlags = (pair.flags.includes('needs_input') || pair.flags.includes('blocked')) && !pair.lastWaitResolution;
-    const decisionRecords = getTaskPairStore().listDecisions(stored.project, [pair.taskId], 100).filter((record) => record.round === pair.round);
-    const latestRequest = decisionRecords.find((record) => record.kind === 'request');
-    const latestDecision = decisionRecords.find((record) => record.kind === 'decision');
-    const waitingOnBrain = waitingOnBrainFlags
-      || (!!latestRequest && (latestDecision === undefined || latestDecision.at < latestRequest.at));
+    const waitingOnBrain = waitingOnBrainFlags || !!latestUnresolvedDecisionRequest(stored.project, pair);
     const candidates: Array<{ side: 'executor' | 'auditor'; name: string | undefined; activityAt: number | undefined }> = [
       { side: 'executor', name: pair.executor, activityAt: stored.liveness.activityExecutorAt ?? stored.liveness.progressExecutorAt },
       { side: 'auditor', name: pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR ? pair.auditor : undefined, activityAt: stored.liveness.activityAuditorAt ?? stored.liveness.progressAuditorAt },
@@ -689,14 +726,14 @@ export class TaskPairAutomation implements TaskPairScheduler {
       const latest = getTaskPairStore().getPair(stored.project, pair.taskId);
       const priorAttempts = latest?.liveness.participantRecoveryAttempts ?? 0;
       const priorAt = latest?.liveness.participantRecoveryLastAt ?? 0;
-      const activityWatermark = candidate.activityAt ?? pair.updatedAt;
-      const episodeKey = `${candidate.name}:${record.runtimeEpoch ?? ''}:${record.state}:${record.updatedAt}:${record.restarts}:${activityWatermark}`;
-      const priorEpisodeKey = latest?.liveness.participantRecoveryEpisodeKey;
-      const episodeChanged = priorEpisodeKey !== undefined && priorEpisodeKey !== episodeKey;
+      const activityWatermark = candidate.activityAt ?? 0;
+      const episodeKey = buildRecoveryEpisodeKey(candidate.name, record, activityWatermark);
+      const priorBudgetEpisodeKey = latest?.liveness.participantRecoveryEpisodeKey;
+      const episodeChangedSinceLastAttempt = priorBudgetEpisodeKey !== episodeKey;
       const recoveryKey = `participant-recovery:${episodeKey}`;
       const capKey = `participant-recovery-cap:${episodeKey}`;
       const windowElapsed = priorAt > 0 && now - priorAt >= TASK_PAIR_PARTICIPANT_RECOVERY_WINDOW_MS;
-      const resetWindowBudget = episodeChanged && windowElapsed;
+      const resetWindowBudget = episodeChangedSinceLastAttempt && windowElapsed;
 
       if (transportNoCustomRestart && crashed) {
         this.#recoverySeenThisTick.add(candidate.name);
@@ -719,12 +756,14 @@ export class TaskPairAutomation implements TaskPairScheduler {
 
       const effectivePriorAttempts = resetWindowBudget ? 0 : priorAttempts;
       if (effectivePriorAttempts >= TASK_PAIR_PARTICIPANT_RECOVERY_MAX_ATTEMPTS) {
+        // Never overwrite participantRecoveryEpisodeKey on a cap skip: a new episode first
+        // observed inside the cooldown window must remain distinct so it gets a recovery
+        // attempt once the 5-minute window elapses.
         if (latest && !latest.liveness.notified.includes(capKey) && !this.#participantRecoveryNoticeKeys.has(capKey)) {
           this.#participantRecoveryNoticeKeys.add(capKey);
           getTaskPairStore().saveLiveness(stored.project, pair.taskId, {
             ...latest.liveness,
             participantRecoveryEscalatedAt: now,
-            participantRecoveryEpisodeKey: episodeKey,
             notified: [...latest.liveness.notified, capKey],
           });
           this.#queueLineNotice(latest.state, 'participant-recovery-cap', `Participant ${candidate.name} exceeded the automatic recovery limit for ${pair.taskId}; Brain intervention is required.`);
@@ -761,7 +800,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
       // survives a daemon restart without re-spamming Brain.
       const restarted = getSession(candidate.name);
       const postEpisodeKey = restarted
-        ? `${candidate.name}:${restarted.runtimeEpoch ?? ''}:${restarted.state}:${restarted.updatedAt}:${restarted.restarts}:${activityWatermark}`
+        ? buildRecoveryEpisodeKey(candidate.name, restarted, activityWatermark)
         : episodeKey;
       const key = recoveryKey;
       const postKey = `participant-recovery:${postEpisodeKey}`;
@@ -861,13 +900,11 @@ export class TaskPairAutomation implements TaskPairScheduler {
     const pair = stored.state;
     if (!TASK_PAIR_DECISION_REMINDER_STATUSES.includes(pair.status) || isTaskPairSuspended(pair)) return;
     const store = getTaskPairStore();
-    const records = store.listDecisions(stored.project, [pair.taskId], 100).filter((record) => record.round === pair.round);
-    const latestRequest = records.find((record) => record.kind === 'request');
+    const latestRequest = latestUnresolvedDecisionRequest(stored.project, pair);
     if (!latestRequest) return;
-    const latestDecision = records.find((record) => record.kind === 'decision');
     if (!taskPairDecisionReminderDue({
       status: pair.status, now, pairUpdatedAt: pair.updatedAt,
-      latestRequestAt: latestRequest.at, latestDecisionAt: latestDecision?.at, reminderAt: stored.liveness.decisionReminderAt,
+      latestRequestAt: latestRequest.at, latestDecisionAt: undefined, reminderAt: stored.liveness.decisionReminderAt,
     })) return;
     store.saveLiveness(stored.project, pair.taskId, { ...stored.liveness, decisionReminderAt: now });
     this.#queueLineNotice(
@@ -915,7 +952,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
    */
   async #detectExternalParticipantRestart(stored: StoredTaskPair): Promise<boolean> {
     const pair = stored.state;
-    let live = stored.liveness;
+    let live = getTaskPairStore().getPair(stored.project, pair.taskId)?.liveness ?? stored.liveness;
     let changed = false;
     let delivered = false;
     for (const candidate of [
@@ -1078,11 +1115,13 @@ export class TaskPairAutomation implements TaskPairScheduler {
           await refreshTaskPairWorkspaceHead(stored.project, stored.state.taskId);
           if (isTaskPairSuspended(store.getPair(stored.project, stored.state.taskId)?.state ?? stored.state)) continue;
           // A participant that is not a session at all cannot be nudged, restarted or recovered: Brain is told its name instead.
-          const missingParticipant = this.#reportMissingParticipants(stored);
-          const externallyRecovered = !missingParticipant && await this.#detectExternalParticipantRestart(stored);
-          const recovered = missingParticipant || externallyRecovered || await this.#recoverParticipant(stored, now);
+          this.#clearRecoveredErrorNotices(stored);
+          const freshStored = store.getPair(stored.project, stored.state.taskId) ?? stored;
+          const missingParticipant = this.#reportMissingParticipants(freshStored);
+          const externallyRecovered = !missingParticipant && await this.#detectExternalParticipantRestart(freshStored);
+          const recovered = missingParticipant || externallyRecovered || await this.#recoverParticipant(freshStored, now);
           if (!recovered) {
-            this.#checkEscalatedExecutor(stored, now);
+            this.#checkEscalatedExecutor(freshStored, now);
             // The follow-up reminder updates liveness immediately; refresh the
             // stored pair before the ordinary heartbeat so its stale snapshot
             // cannot overwrite the reminder count/timestamp in the same tick.

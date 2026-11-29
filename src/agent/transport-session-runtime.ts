@@ -1,5 +1,7 @@
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../shared/agy-agent.js';
+import { AGY_ACP_SESSION_RPC_TIMEOUT_MS } from './providers/agy-acp.js';
+import { resolveAcpSessionRpcTimeoutMs } from './providers/kimi-sdk.js';
 import { queuedPairWakeAllowed } from '../daemon/task-pairs/wake-authority.js';
 import {
   allocateTurnAuthorityIssueSeq,
@@ -432,6 +434,7 @@ export interface TransportRuntimeDiagnosticSnapshot {
 
 const DEFAULT_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS = 60_000;
 const DEFAULT_MUSE_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS = 180_000;
+const DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS = 30_000;
 const DEFAULT_ACTIVE_DELEGATION_NOTIFICATION_TIMEOUT_MS = 10_000;
 const DEFAULT_TRANSPORT_STALE_PENDING_RECOVERY_MS = 300_000;
 const DEFAULT_TRANSPORT_STALE_PENDING_CANCEL_FALLBACK_MS = 5_000;
@@ -518,6 +521,20 @@ export function getTransportProviderSendTimeoutMs(providerId?: string): number {
       );
     }
     return DEFAULT_MUSE_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS;
+  }
+  if (providerId === AGY_SDK_PROVIDER_ID) {
+    const agyRpcBudgetMs = resolveAcpSessionRpcTimeoutMs(undefined, AGY_ACP_SESSION_RPC_TIMEOUT_MS);
+    const agyDefaultSendTimeoutMs = Math.min(
+      MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+      agyRpcBudgetMs + DEFAULT_AGY_TRANSPORT_PROVIDER_SEND_HEADROOM_MS,
+    );
+    return readBoundedTimeoutMs(
+      'IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS',
+      agyDefaultSendTimeoutMs,
+      MIN_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+      MAX_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS,
+      { allowZero: true },
+    );
   }
   return readBoundedTimeoutMs(
     'IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS',

@@ -458,15 +458,131 @@ describe('task-pair heartbeat, replacement and queue', () => {
       expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(1);
       expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(0);
 
-      // Advancing runtimeEpoch/updatedAt for a distinct episode emits once for the new episode.
+      // Advancing runtimeEpoch for a distinct episode emits once for the new episode.
       upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'error', error: 'CONFIG_ERROR', runtimeEpoch: 'ep-2', updatedAt: now }));
       await tick(3);
       await flush();
       expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(2);
+
+      // P0-3: Refreshing label / updatedAt on the SAME error & epoch must NOT emit duplicate notices.
+      now += 6 * 60_000;
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'error', error: 'CONFIG_ERROR', runtimeEpoch: 'ep-2', label: 'renamed-1', updatedAt: now }));
+      await tick(2);
+      now += 6 * 60_000;
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'error', error: 'CONFIG_ERROR', runtimeEpoch: 'ep-2', label: 'renamed-2', updatedAt: now }));
+      await tick(2);
+      await flush();
+      expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(2);
+
+      // Genuine state recovery (error -> idle) followed by a new error transition (idle -> error) allows a fresh notice.
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'idle', error: undefined, runtimeEpoch: 'ep-2', updatedAt: now }));
+      await automation.tick();
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'error', error: 'CONFIG_ERROR', runtimeEpoch: 'ep-2', updatedAt: now }));
+      await automation.tick();
+      await flush();
+      expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(3);
     } finally {
       if (prevHealth === undefined) delete process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
       else process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = prevHealth;
     }
+  });
+
+  it('P0-1: distinguishes requestId and deliveryRound so answering A does not mark newer B resolved, and stale deliveryRound does not block current deliveryRound recovery', async () => {
+    const prevHealth = process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
+    process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = '1000';
+    try {
+      let restarts = 0;
+      automation = new TaskPairAutomation({
+        now: () => now,
+        isBusy: () => false,
+        restartParticipant: async (record) => {
+          restarts += 1;
+          upsertSession({ ...record, updatedAt: now + 1 });
+          return false;
+        },
+        importLegacy: () => undefined,
+      });
+      taskPairService.setScheduler(automation);
+
+      const store = getTaskPairStore();
+      // Same round & deliveryRound: requests A and B, decision answers ONLY requestId=A.
+      putTaskPairFixture(store, PROJECT, {
+        taskId: 'DEC-AB', brain: BRAIN, status: 'working', flags: [], flagSides: {},
+        round: 1, deliveryRound: 1, blocking: ['P0'], previousAuditors: [], capCounts: {}, capRound: 0,
+        createdAt: now, updatedAt: now, executor: EXEC, auditor: AUD,
+      } satisfies TaskPairState);
+      store.recordDecision({
+        id: 'req-a', project: PROJECT, taskId: 'DEC-AB', round: 1, deliveryRound: 1,
+        kind: 'request', author: EXEC, question: 'Question A?', conclusion: 'Need A', summary: 'Q A', at: now,
+      });
+      store.recordDecision({
+        id: 'req-b', project: PROJECT, taskId: 'DEC-AB', round: 1, deliveryRound: 1,
+        kind: 'request', author: EXEC, question: 'Question B?', conclusion: 'Need B', summary: 'Q B', at: now + 10,
+      });
+      store.recordDecision({
+        id: 'dec-only-a', project: PROJECT, taskId: 'DEC-AB', round: 1, deliveryRound: 1,
+        kind: 'decision', author: BRAIN, requestId: 'req-a', conclusion: 'Answer A', summary: 'Ans A', at: now + 20,
+      });
+
+      upsertSession(session(EXEC, 'w1', { state: 'idle', updatedAt: now }));
+      sent = [];
+      now += 6 * 60_000;
+      await automation.tick();
+      await flush();
+      expect(restarts).toBe(0);
+      expect(sentTo(BRAIN, 'decision-pending')).toHaveLength(1);
+
+      // Pair advanced to deliveryRound=2 with no request in deliveryRound=2: stale unresolved request in deliveryRound=1 must NOT block silent recovery.
+      putTaskPairFixture(store, PROJECT, {
+        taskId: 'DEC-DELIV2', brain: BRAIN, status: 'working', flags: [], flagSides: {},
+        round: 1, deliveryRound: 2, blocking: ['P0'], previousAuditors: [], capCounts: {}, capRound: 0,
+        createdAt: now, updatedAt: now, executor: EXEC, auditor: AUD,
+      } satisfies TaskPairState);
+      store.recordDecision({
+        id: 'req-deliv1', project: PROJECT, taskId: 'DEC-DELIV2', round: 1, deliveryRound: 1,
+        kind: 'request', author: EXEC, question: 'Old deliveryRound question', conclusion: 'Old', summary: 'Old', at: now - 10_000,
+      });
+      now += 6 * 60_000;
+      await automation.tick();
+      await flush();
+      expect(restarts).toBe(1);
+    } finally {
+      if (prevHealth === undefined) delete process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
+      else process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = prevHealth;
+    }
+  });
+
+  it('P0-2: allows a new epoch first observed during cooldown cap to recover after the 5-minute window elapses', async () => {
+    marker(BRAIN, `<!-- IMCODES_TASK DISPATCH CAP-WIN executor=${EXEC} auditor=${AUD} -->`);
+    await flush();
+    sent = [];
+    upsertSession(session(EXEC, 'w1', { state: 'error', error: 'crash-1', runtimeEpoch: 'ep-1', updatedAt: now }));
+    let attempts = 0;
+    automation = new TaskPairAutomation({
+      now: () => now,
+      isBusy: () => false,
+      restartParticipant: async () => { attempts += 1; return false; },
+      importLegacy: () => undefined,
+    });
+    taskPairService.setScheduler(automation);
+
+    // Consume 3 attempts + hit cap on ep-1 inside the 5-minute window.
+    await automation.tick();
+    await automation.tick();
+    await automation.tick();
+    await automation.tick();
+    expect(attempts).toBe(3);
+
+    // A new epoch (ep-2) crashes while still inside ep-1's 5-minute cooldown window: hits cap cleanly without stealing ep-1's budget slot or locking ep-2 forever.
+    now += 60_000;
+    upsertSession(session(EXEC, 'w1', { state: 'error', error: 'crash-2', runtimeEpoch: 'ep-2', updatedAt: now }));
+    await automation.tick();
+    expect(attempts).toBe(3);
+
+    // Once the 5-minute window elapses past the last actual attempt, ep-2 gets its own recovery attempt!
+    now += 5 * 60_000;
+    await automation.tick();
+    expect(attempts).toBe(4);
   });
 
   it('queues a named participant held by another pair, then starts it when that pair ends', async () => {

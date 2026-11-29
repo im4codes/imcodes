@@ -19,6 +19,7 @@ import {
   sanitizeAgyTrajectoryWorkspaceBlob,
   stripAgentIdentityBlock,
 } from '../../src/agent/agy-persisted-system-prompt.js';
+import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { AGY_ACP_AGENT_NAME, AGY_CLI_PATH_ENV } from '../../shared/agy-agent.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,7 +35,7 @@ import { PROVIDER_CANCEL_ORIGINS, PROVIDER_ERROR_CODES, normalizeProviderPayload
 import { AGY_NATIVE_START_RECOVERY_HINT, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../shared/agy-agent.js';
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { onConfirmedProviderStop } from '../../src/agent/provider-stop-confirmation.js';
-import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { TransportSessionRuntime, getTransportProviderSendTimeoutMs } from '../../src/agent/transport-session-runtime.js';
 import type { SessionInfoUpdate, ToolCallEvent } from '../../src/agent/transport-provider.js';
 
 const resources: Array<{ provider: AgyAcpProvider; root: string }> = [];
@@ -7161,6 +7162,124 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(1);
     } finally {
       await rm(newHoldFile, { force: true }).catch(() => {});
+    }
+  });
+
+  it('P0-4: AGY full runtime send path completes slow cold-start past 60s without TRANSPORT_TURN_TIMEOUT and surfaces 90s AGY hint on real hang', async () => {
+    expect(getTransportProviderSendTimeoutMs('agy-sdk')).toBe(120_000);
+    expect(getTransportProviderSendTimeoutMs('claude-code-sdk')).toBe(60_000);
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '95000');
+    expect(getTransportProviderSendTimeoutMs('agy-sdk')).toBe(125_000);
+    vi.stubEnv('IMCODES_TRANSPORT_PROVIDER_SEND_TIMEOUT_MS', '45000');
+    expect(getTransportProviderSendTimeoutMs('agy-sdk')).toBe(45_000);
+    vi.unstubAllEnvs();
+
+    vi.useFakeTimers();
+    try {
+      resetTransportQueueStoreForTests();
+      const root = await mkdtemp(path.join(tmpdir(), 'imcodes-test-agy-fake-timeout-'));
+      try {
+        // 1. Slow newSession resolving at 75s (> 60s old transport cap, < 90s AGY budget) completes cleanly.
+        const slowProvider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' });
+        resources.push({ provider: slowProvider, root });
+        await slowProvider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let slowNewCalls = 0;
+        let slowState: any;
+        const makeFakeChild = () => {
+          const emitter = new EventEmitter();
+          return Object.assign(emitter, { killed: false, exitCode: 0, kill: vi.fn(() => { emitter.emit('exit', 0, null); emitter.emit('close', 0, null); }) });
+        };
+        const fakeSlowConn = {
+          connection: { writeQueue: Promise.resolve(), abortController: new AbortController() },
+          newSession: vi.fn(() => new Promise((resolve) => {
+            slowNewCalls += 1;
+            setTimeout(() => resolve({ sessionId: 'native-slow-75s', models: { availableModels: [{ modelId: 'model-a', name: 'model-a' }], currentModelId: 'model-a' } }), 75_000);
+          })),
+          setSessionModel: vi.fn(async () => ({})),
+          unstable_setSessionModel: vi.fn(async () => ({})),
+          prompt: vi.fn(async ({ sessionId, prompt }: { sessionId: string; prompt: Array<{ text?: string }> }) => {
+            const text = prompt[0]?.text ?? '';
+            (slowProvider as any).handleSessionUpdate({
+              sessionId,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `echo:${text}` },
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(slowProvider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          slowState = st;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeSlowConn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+        vi.spyOn(slowProvider as any, 'startAgyBridge').mockResolvedValue(undefined);
+
+        const slowId = 'deck_test_agy_fake_slow_75s';
+        const slowRuntime = new TransportSessionRuntime(slowProvider, slowId);
+        await slowRuntime.initialize({ sessionKey: slowId, sessionName: slowId, cwd: root, agentId: 'model-a' });
+        const completedSlow: string[] = [];
+        const slowCompletePromise = new Promise<void>((resolve) => {
+          slowProvider.onComplete((sid, msg) => {
+            if (sid === slowId) {
+              completedSlow.push(msg.content);
+              resolve();
+            }
+          });
+        });
+
+        expect(slowRuntime.send('slow-75s-cold-start', 'cmd-slow-75')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(65_000);
+        // Past old 60s cap: must NOT reject with TRANSPORT_TURN_TIMEOUT.
+        expect(slowRuntime.lastProviderError).toBeNull();
+        expect(slowNewCalls).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(11_000);
+        await slowCompletePromise;
+        expect(slowRuntime.lastProviderError).toBeNull();
+        expect(completedSlow).toHaveLength(1);
+        expect(completedSlow[0]).toContain('echo:');
+        expect(completedSlow[0]).toContain('slow-75s-cold-start');
+        expect(slowNewCalls).toBe(1);
+        await slowRuntime.kill();
+
+        // 2. Truly hung newSession fails closed at 90s AGY budget with AGY_NATIVE_START_RECOVERY_HINT before 120s transport send timeout, with only 1 newSession attempt.
+        const hungProvider = new AgyAcpProvider({ executable: 'agy-stub', prependArgs: [], source: 'config' });
+        resources.push({ provider: hungProvider, root });
+        await hungProvider.connect({ binaryPath: 'agy-stub', env: { HOME: root } });
+        let hungNewCalls = 0;
+        const fakeHungConn = {
+          newSession: vi.fn(() => {
+            hungNewCalls += 1;
+            return new Promise(() => {});
+          }),
+          closeSession: vi.fn(async () => ({})),
+        };
+        vi.spyOn(hungProvider as any, 'startPerSessionAcpServer').mockImplementation(async (...args: unknown[]) => {
+          const st = args[1] as any;
+          st.isolatedTransport = { child: makeFakeChild(), connection: fakeHungConn, env: { HOME: root } };
+          st.confirmedModel = 'model-a';
+          return st.isolatedTransport;
+        });
+
+        const hungId = 'deck_test_agy_fake_hung_90s';
+        const hungRuntime = new TransportSessionRuntime(hungProvider, hungId);
+        await hungRuntime.initialize({ sessionKey: hungId, sessionName: hungId, cwd: root, agentId: 'model-a' });
+        expect(hungRuntime.send('hung-90s-cold-start', 'cmd-hung-90')).toBe('sent');
+        await vi.advanceTimersByTimeAsync(90_500);
+        expect(hungRuntime.lastProviderError?.message).toContain(AGY_NATIVE_START_RECOVERY_HINT);
+        expect(hungRuntime.lastProviderError?.code).not.toBe('TRANSPORT_TURN_TIMEOUT');
+        expect(hungNewCalls).toBe(1);
+        await hungRuntime.kill();
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

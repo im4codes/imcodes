@@ -563,6 +563,13 @@ function readAcpTimeoutOption(override: number | undefined, envKey: string, fall
   return fallback;
 }
 
+export function resolveAcpSessionRpcTimeoutMs(
+  override?: number,
+  profileDefault = DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS,
+): number {
+  return readAcpTimeoutOption(override, 'IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', profileDefault);
+}
+
 function isAcpRpcTimeoutError(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as Record<symbol, unknown>)[ACP_RPC_TIMEOUT_MARKER] === true);
 }
@@ -2255,10 +2262,9 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   private resolveSessionRpcTimeoutMs(): number {
-    return readAcpTimeoutOption(
+    return resolveAcpSessionRpcTimeoutMs(
       this.acpTimeoutOptions.sessionRpcTimeoutMs,
-      'IMCODES_ACP_SESSION_RPC_TIMEOUT_MS',
-      this.profile.defaultSessionRpcTimeoutMs ?? DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS,
+      this.profile.defaultSessionRpcTimeoutMs,
     );
   }
 
