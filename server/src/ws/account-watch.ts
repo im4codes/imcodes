@@ -29,6 +29,56 @@ export const ENTERPRISE_ACTIVATED_CHANNEL = 'imcodes_enterprise_activated';
 
 const LISTEN_RECONNECT_INITIAL_MS = 1_000;
 const LISTEN_RECONNECT_MAX_MS = 30_000;
+const IDENTITY_STRIP_PUSH_TIMEOUT_MS = 2_000;
+const IDENTITY_STRIP_CONCURRENCY = 8;
+
+function hasOnlineFullDaemonForUser(
+  userId: string,
+  bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+): boolean {
+  for (const bridge of bridges) {
+    if (typeof bridge.canAcceptCapabilityOperation === 'function' && bridge.canAcceptCapabilityOperation(userId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function stripComposedUserIdentityBeforeDisconnect(
+  db: Database,
+  userId: string,
+  bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  timeoutMs: number = IDENTITY_STRIP_PUSH_TIMEOUT_MS,
+): Promise<void> {
+  if (!userId) return;
+  if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function') return;
+  if (!hasOnlineFullDaemonForUser(userId, bridges)) return;
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const pushPromise = WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId);
+    const timeoutPromise = new Promise<'timed_out'>((resolve) => {
+      timer = setTimeout(() => resolve('timed_out'), timeoutMs);
+      timer.unref?.();
+    });
+    const outcome = await Promise.race([
+      pushPromise.then(() => 'done' as const),
+      timeoutPromise,
+    ]);
+    if (outcome === 'timed_out') {
+      // Prevent late unhandled rejection if the underlying push rejects after timeout.
+      void pushPromise.catch(() => {});
+      logger.warn({ userId, timeoutMs }, 'timed out pushing stripped user identity before disconnect');
+    }
+  } catch (err) {
+    logger.warn({ err, userId }, 'failed to push stripped user identity before disconnect');
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+}
 
 export interface AccountWatchResult {
   inactiveUsers: number;
@@ -143,6 +193,12 @@ export async function revokeAccountEverywhere(
 ): Promise<void> {
   if (!userId) return;
   if (options.kind === 'disable' || options.kind === 'delete') {
+    if (
+      typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
+      && hasOnlineFullDaemonForUser(userId)
+    ) {
+      await stripComposedUserIdentityBeforeDisconnect(db, userId);
+    }
     closeAllUserConnectionsLocally(userId, undefined, options.reason ?? userStatusDenialCode(USER_STATUS.DISABLED));
   } else if ((options.sessionsValidAfter ?? 0) > 0) {
     evictStaleUserBrowserSockets(
@@ -205,6 +261,15 @@ export async function closeConnectionsOfInactiveUsers(
   const inactive = await findInactiveUsers(db, liveIds);
   const result: AccountWatchResult = { inactiveUsers: inactive.size, browserSockets: 0, daemons: 0 };
   if (inactive.size > 0) {
+    if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
+      const daemonUsers = [...inactive].filter((uid) => hasOnlineFullDaemonForUser(uid, all));
+      for (let i = 0; i < daemonUsers.length; i += IDENTITY_STRIP_CONCURRENCY) {
+        const batch = daemonUsers.slice(i, i + IDENTITY_STRIP_CONCURRENCY);
+        await Promise.allSettled(
+          batch.map((uid) => stripComposedUserIdentityBeforeDisconnect(db, uid, all)),
+        );
+      }
+    }
     result.browserSockets += globalTaskHub.closeInactiveUserSockets(inactive);
     result.browserSockets += pushStreamHub.closeInactiveUsers(inactive);
     result.browserSockets += remoteVoiceHub.closeInactiveUserSockets(inactive);
@@ -259,7 +324,20 @@ function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
       return;
     }
     if (parsed.kind === 'disable' || parsed.kind === 'delete') {
-      closeAllUserConnectionsLocally(userId);
+      if (
+        typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function'
+        || !hasOnlineFullDaemonForUser(userId)
+      ) {
+        closeAllUserConnectionsLocally(userId);
+        return;
+      }
+      void (async () => {
+        try {
+          await stripComposedUserIdentityBeforeDisconnect(db, userId);
+        } finally {
+          closeAllUserConnectionsLocally(userId);
+        }
+      })();
       return;
     }
     if (parsed.kind === 'session_reset' && typeof parsed.sessionsValidAfter === 'number' && parsed.sessionsValidAfter > 0) {
