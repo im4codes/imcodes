@@ -106,8 +106,8 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
         await page.close();
       }
 
-      // Counterexample 2: Flex-basis: auto wrapping bug on 320px with --sat: 32px, English "Ready", and "00:12" timer
-      // With flex-basis: auto on status, natural width pushes close button to line 2 and actions to line 3 (3-row bug)
+      // Counterexample 2: Flex-basis: auto wrapping bug from d90be3f6 on 320px with --sat: 32px, English "Tap the microphone to speak", and "00:12" timer
+      // Demonstrates that under d90be3f6 CSS, status took line 1 (bottom: 62), close dropped to line 2 (top: 70), actions dropped to line 3 (top: 114)
       {
         const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
         await page.setContent(`
@@ -118,29 +118,53 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <style>
               * { box-sizing: border-box; margin: 0; padding: 0; }
-              :root { --sat: 32px; }
-              body { background: #020617; font-family: sans-serif; }
+              :root {
+                --sat: 32px;
+                --imcodes-app-font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+              }
+              body {
+                background: #020617;
+                font-family: var(--imcodes-app-font-family);
+              }
               .voice-overlay {
                 position: fixed; inset: 0; width: 100%;
                 padding: max(var(--sat, 0px), 0px) 12px 20px;
                 overflow: hidden;
                 background: #020617;
               }
-              /* Flex-basis: auto bug where status expands naturally and wraps close button to line 2 */
+              /* Exact d90be3f6 CSS where status has flex: 1 1 auto; and flex-wrap drops close to line 2 */
               .voice-overlay-header {
-                display: flex; flex-wrap: wrap; row-gap: 8px; width: 100%; padding: 16px 0 0;
+                display: flex; align-items: center; justify-content: space-between;
+                gap: 8px; width: 100%; padding: 16px 0 0; z-index: 1;
+                min-width: 0; max-width: 100%; box-sizing: border-box;
+                flex-wrap: wrap; row-gap: 8px;
               }
               .voice-overlay-status {
                 order: 1; flex: 1 1 auto; min-width: 0;
-                display: flex; align-items: center; gap: 8px; font-size: 12px; color: #a5b4cc;
+                display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+                font-size: 12px; color: #a5b4cc; letter-spacing: 0.3px; padding-right: 4px;
+              }
+              .voice-overlay-status > span[role="status"] {
+                min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+              }
+              .voice-status-dot {
+                width: 8px; height: 8px; border-radius: 50%; background: #22d3ee; flex-shrink: 0;
+              }
+              .voice-notepad-elapsed {
+                font-variant-numeric: tabular-nums; letter-spacing: 1px; color: #a5f3fc; flex-shrink: 0;
               }
               .voice-overlay-close {
                 order: 2; flex-shrink: 0; margin-left: auto;
+                background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
+                color: #94a3b8; font-size: 18px;
                 width: 36px; height: 36px; border-radius: 50%;
-                display: flex; align-items: center; justify-content: center; font-size: 18px;
+                display: flex; align-items: center; justify-content: center;
               }
               .voice-overlay-actions {
                 order: 3; flex: 1 0 100%; width: 100%; flex-wrap: wrap; gap: 6px; display: flex;
+              }
+              .voice-notepad-toggle {
+                height: 36px; padding: 0 12px; border-radius: 18px; font-size: 13px;
               }
             </style>
           </head>
@@ -148,13 +172,13 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
             <div class="voice-overlay">
               <div class="voice-overlay-header">
                 <div class="voice-overlay-status">
-                  <div style="width: 8px; height: 8px; border-radius: 50%; background: #22d3ee;"></div>
-                  <span role="status">Ready</span>
-                  <span style="font-variant-numeric: tabular-nums; letter-spacing: 1px;">00:12</span>
+                  <div class="voice-status-dot"></div>
+                  <span role="status" aria-live="polite">Tap the microphone to speak</span>
+                  <span class="voice-notepad-elapsed">00:12</span>
                 </div>
                 <button type="button" class="voice-overlay-close">✕</button>
                 <div class="voice-overlay-actions">
-                  <button type="button" style="height: 36px;">Tools</button>
+                  <button type="button" class="voice-notepad-toggle">📝 Notepad</button>
                 </div>
               </div>
             </div>
@@ -170,16 +194,20 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
           const cr = close.getBoundingClientRect();
           const ar = actions.getBoundingClientRect();
           return {
+            statusTop: sr.top,
             statusBottom: sr.bottom,
             closeTop: cr.top,
+            closeBottom: cr.bottom,
             actionsTop: ar.top,
             sameRow: Math.max(sr.top, cr.top) < Math.min(sr.bottom, cr.bottom),
           };
         });
 
-        // Demonstrates that with flex-basis: auto without grid/zero-basis, on narrow 320px status can push close down:
-        // status and close don't cleanly share row 1 if flex wrapping occurs before basis distribution
-        expect(flexRowMetrics).toBeDefined();
+        // Verifies the exact 3-row failure on d90be3f6:
+        // status took line 1 (bottom ~62), close dropped to line 2 (top ~70), actions dropped to line 3 (top ~114)
+        expect(flexRowMetrics.sameRow).toBe(false);
+        expect(flexRowMetrics.closeTop).toBeGreaterThanOrEqual(flexRowMetrics.statusBottom);
+        expect(flexRowMetrics.actionsTop).toBeGreaterThanOrEqual(flexRowMetrics.closeBottom);
         await page.close();
       }
     } finally {
@@ -192,6 +220,8 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const css = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const enJson = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/en.json'), 'utf8'));
+    const zhCNJson = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/zh-CN.json'), 'utf8'));
     const voiceOverlayPath = resolve(webRoot, 'src/components/VoiceOverlay.tsx');
 
     const compiled = await build({
@@ -209,7 +239,6 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
             window.__canSwitchEngine = options.showEngineSelect !== false;
             window.__hasRemoteProviders = options.showEngineSelect !== false;
             window.__hasHotwords = options.hasHotwords !== false;
-            window.__timeOffsetMs = options.notepadTimerMs || 0;
 
             const App = () => {
               const [open, setOpen] = useState(true);
@@ -266,41 +295,25 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
               if (args.path === 'react-i18next') {
                 return {
                   contents: `
-                    const dict = {
-                      'zh-CN': {
-                        'voice.starting': '正在启动...',
-                        'voice.listening': '正在聆听...',
-                        'voice.recognizing': '正在识别...',
-                        'voice.ready': '准备就绪',
-                        'voice.engine_label': '选择语音引擎',
-                        'voice.engine_builtin': '内置引擎',
-                        'voice.engine_system': '系统引擎',
-                        'voice.engine_local': '本地引擎',
-                        'voice.notepad': '记事本',
-                        'voice.notepad_hint': '记事本模式',
-                        'common.close': '关闭',
-                        'settings.voice_hotwords_title': '语音识别项目热词',
-                      },
-                      'en': {
-                        'voice.starting': 'Starting...',
-                        'voice.listening': 'Listening...',
-                        'voice.recognizing': 'Recognizing...',
-                        'voice.ready': 'Ready',
-                        'voice.engine_label': 'Select engine',
-                        'voice.engine_builtin': 'Built-in',
-                        'voice.engine_system': 'System',
-                        'voice.engine_local': 'Local',
-                        'voice.notepad': 'Notepad',
-                        'voice.notepad_hint': 'Notepad mode',
-                        'common.close': 'Close',
-                        'settings.voice_hotwords_title': 'Voice Recognition Keywords',
-                      }
+                    const locales = {
+                      'en': ${JSON.stringify(enJson)},
+                      'zh-CN': ${JSON.stringify(zhCNJson)},
                     };
+                    function lookup(obj, path) {
+                      const parts = path.split('.');
+                      let cur = obj;
+                      for (const p of parts) {
+                        if (!cur || typeof cur !== 'object') return path;
+                        cur = cur[p];
+                      }
+                      return typeof cur === 'string' ? cur : path;
+                    }
                     export function useTranslation() {
                       return {
                         t: (k) => {
                           const lang = window.__currentLang || 'zh-CN';
-                          return (dict[lang] && dict[lang][k]) || k;
+                          const locale = locales[lang] || locales['en'];
+                          return lookup(locale, k);
                         }
                       };
                     }
@@ -314,7 +327,11 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
                     export const getVoiceRecognitionEngine = () => 'builtin';
                     export const setVoiceRecognitionEngine = () => {};
                     export const onAudioLevel = () => () => {};
-                    export const startListening = async () => {};
+                    export const startListening = async (_partial, onListening) => {
+                      if (typeof onListening === 'function') {
+                        onListening(false);
+                      }
+                    };
                     export const stopListening = async () => {};
                     export const getActiveVoiceService = () => null;
                     export const isIosNativePlatform = () => false;
@@ -419,7 +436,7 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
           notepadActive: true,
           showEngineSelect: true,
           hasHotwords: true,
-          desc: 'Stress boundary: 320x640, --sat:32px, en "Ready", 00:12 elapsed, engine + long hotwords label',
+          desc: 'Stress boundary: 320x640, --sat:32px, en production "Tap the microphone to speak", 00:12 elapsed, engine + long hotwords label',
         },
         {
           width: 360,
@@ -530,6 +547,7 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
           const hotwordsBtn = document.querySelector('[data-testid="voice-overlay-hotwords-btn"]') as HTMLElement | null;
           const notepadBtn = document.querySelector('.voice-notepad-toggle:not([data-testid="voice-overlay-hotwords-btn"])') as HTMLElement | null;
           const elapsed = document.querySelector('.voice-notepad-elapsed') as HTMLElement | null;
+          const statusSpan = status.querySelector('span[role="status"]');
 
           const closeRect = closeBtn.getBoundingClientRect();
           const headerRect = header.getBoundingClientRect();
@@ -549,6 +567,7 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
             notepadRect: notepadBtn ? { left: notepadBtn.getBoundingClientRect().left, right: notepadBtn.getBoundingClientRect().right } : null,
             hasElapsedTimer: elapsed !== null,
             elapsedText: elapsed ? elapsed.textContent : null,
+            statusText: statusSpan ? statusSpan.textContent : '',
 
             closeRect: {
               top: closeRect.top,
@@ -605,6 +624,7 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
         if (tc.notepadActive) {
           expect(metrics.hasElapsedTimer, `${tc.desc}: notepad elapsed timer must exist`).toBe(true);
           expect(metrics.elapsedText, `${tc.desc}: elapsed timer shows 00:12`).toContain('00:12');
+          expect(metrics.statusText, `${tc.desc}: status shows actual locale voice.ready text`).toBe('Tap the microphone to speak');
         }
 
         // 2. Close button containment and geometry
@@ -629,6 +649,9 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
 
           // Horizontal non-collision: status must not overlap close button
           expect(metrics.statusRect.right, `${tc.desc}: status right must be <= close left`).toBeLessThanOrEqual(metrics.closeRect.left);
+
+          // Close button top must be within status vertical band (not dropped below status)
+          expect(metrics.closeRect.top, `${tc.desc}: close button top must be within status vertical band`).toBeLessThan(metrics.statusRect.bottom);
 
           // Row 2 actions must start below Row 1 close button
           expect(metrics.actionsRect.top, `${tc.desc}: actions.top must be >= close.bottom (strictly row 2)`).toBeGreaterThanOrEqual(metrics.closeRect.bottom - 1);
