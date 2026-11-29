@@ -11,31 +11,36 @@
  *   enforcing same-shared-group exemption, unshared & different-group isolation, multi-group overlap,
  *   dynamic group membership revocation, and multi-participant independence (P1 ON vs P2 OFF).
  *
- * Strictly isolated via vi.hoisted() env/argv sandbox (IMCODES_HOME, HOME, USERPROFILE, TMUX_TMPDIR)
- * before any daemon/server module loads, plus dedicated resource-capped PostgreSqlContainer
+ * Strictly isolated via vi.hoisted() minimal env/argv sandbox BEFORE any daemon/server module loads,
+ * launching Host A and Host X as TWO independent OS child processes executing production `startup()`
+ * (`src/daemon/lifecycle.ts`) with separate homes, tmux servers, HookServers, ServerLinks, and
+ * Streamable HTTP `/mcp` endpoints, plus dedicated resource-capped PostgreSqlContainer
  * (2 CPU, 2 GiB RAM, 256 PIDs, AutoRemove) verified via `docker inspect` and removed in `afterAll`.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer as createNetServer, createConnection, type AddressInfo as NetAddressInfo } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
+import {
+  createConnection,
+  createServer as createNetServer,
+  type AddressInfo,
+} from 'node:net';
 import { join } from 'node:path';
 import type { Server as HttpServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { serve } from '@hono/node-server';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -44,36 +49,167 @@ const sandbox = vi.hoisted(() => {
   const nodeFs = process.getBuiltinModule('node:fs') as typeof import('node:fs');
   const nodeOs = process.getBuiltinModule('node:os') as typeof import('node:os');
   const nodePath = process.getBuiltinModule('node:path') as typeof import('node:path');
+  const nodeUrl = process.getBuiltinModule('node:url') as typeof import('node:url');
 
-  const realHome = nodeOs.homedir();
-  const realImcodesDir = nodePath.join(realHome, '.imcodes');
+  const realHome = nodePath.resolve(nodeOs.homedir());
+  const realImcodesDir = nodePath.resolve(nodePath.join(realHome, '.imcodes'));
   const protectedFiles = ['server.json', 'sessions.db'] as const;
   const initialHashes: Record<string, string | null> = {};
   for (const name of protectedFiles) {
     const p = nodePath.join(realImcodesDir, name);
-    initialHashes[name] = nodeFs.existsSync(p) ? nodeCrypto.createHash('sha256').update(nodeFs.readFileSync(p)).digest('hex') : null;
+    initialHashes[name] = nodeFs.existsSync(p)
+      ? nodeCrypto.createHash('sha256').update(nodeFs.readFileSync(p)).digest('hex')
+      : null;
   }
 
-  const root = nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'imcodes-collab-e2e-'));
-  const userHome = nodePath.join(root, 'home');
-  const imcodesHome = nodePath.join(root, '.imcodes');
-  const tmuxTmpdir = nodePath.join(root, 'tmux-tmp');
-  const fsRoot = nodePath.join(root, 'controlled-fs');
-  nodeFs.mkdirSync(nodePath.join(userHome, '.claude'), { recursive: true });
-  nodeFs.mkdirSync(nodePath.join(userHome, '.agents', 'skills', 'e2e-skill'), { recursive: true });
-  nodeFs.mkdirSync(imcodesHome, { recursive: true });
-  nodeFs.mkdirSync(tmuxTmpdir, { recursive: true });
-  nodeFs.mkdirSync(fsRoot, { recursive: true });
+  const root = nodePath.resolve(nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), 'imcodes-collab-sim-')));
+  const assertScoped = (candidate: string, scopeRoot: string, label: string): string => {
+    const abs = nodePath.resolve(candidate);
+    const rootWithSep = scopeRoot.endsWith(nodePath.sep) ? scopeRoot : `${scopeRoot}${nodePath.sep}`;
+    if (!nodePath.isAbsolute(candidate) || (!abs.startsWith(rootWithSep) && abs !== scopeRoot)) {
+      throw new Error(`Unsafe unscoped path for ${label}: ${candidate}`);
+    }
+    const realHomePrefix = `${realHome}${nodePath.sep}`;
+    if (abs === realHome || abs.startsWith(realHomePrefix) || abs === realImcodesDir || abs.startsWith(`${realImcodesDir}${nodePath.sep}`)) {
+      throw new Error(`Path escapes into real user home for ${label}: ${abs}`);
+    }
+    return abs;
+  };
 
-  nodeFs.writeFileSync(nodePath.join(userHome, '.claude.json'), JSON.stringify({ mcpServers: {} }, null, 2), 'utf8');
-  nodeFs.writeFileSync(nodePath.join(userHome, '.claude', 'settings.json'), JSON.stringify({}, null, 2), 'utf8');
+  const buildScopedAgentEnvPaths = (baseDir: string): Record<string, string> => {
+    const homeDir = nodePath.join(baseDir, 'home');
+    const imcodesDir = nodePath.join(baseDir, '.imcodes');
+    const tmuxDir = nodePath.join(baseDir, 'tmux-tmp');
+    const npmCache = nodePath.join(baseDir, 'npm-cache');
+    const dirs = [
+      imcodesDir,
+      homeDir,
+      nodePath.join(homeDir, '.claude'),
+      nodePath.join(homeDir, '.agents', 'skills'),
+      nodePath.join(homeDir, '.pi', 'agent'),
+      nodePath.join(homeDir, '.codex'),
+      nodePath.join(homeDir, '.grok'),
+      nodePath.join(homeDir, '.copilot'),
+      nodePath.join(homeDir, '.kimi-code'),
+      nodePath.join(homeDir, '.cline'),
+      nodePath.join(homeDir, '.config'),
+      nodePath.join(homeDir, '.local', 'share'),
+      nodePath.join(homeDir, '.local', 'state'),
+      nodePath.join(homeDir, '.cache'),
+      nodePath.join(homeDir, 'AppData', 'Roaming'),
+      nodePath.join(homeDir, 'AppData', 'Local'),
+      tmuxDir,
+      npmCache,
+    ];
+    for (const d of dirs) nodeFs.mkdirSync(d, { recursive: true });
+    return {
+      IMCODES_HOME: assertScoped(imcodesDir, baseDir, 'IMCODES_HOME'),
+      HOME: assertScoped(homeDir, baseDir, 'HOME'),
+      USERPROFILE: assertScoped(homeDir, baseDir, 'USERPROFILE'),
+      TMUX_TMPDIR: assertScoped(tmuxDir, baseDir, 'TMUX_TMPDIR'),
+      XDG_CONFIG_HOME: assertScoped(nodePath.join(homeDir, '.config'), baseDir, 'XDG_CONFIG_HOME'),
+      XDG_DATA_HOME: assertScoped(nodePath.join(homeDir, '.local', 'share'), baseDir, 'XDG_DATA_HOME'),
+      XDG_STATE_HOME: assertScoped(nodePath.join(homeDir, '.local', 'state'), baseDir, 'XDG_STATE_HOME'),
+      XDG_CACHE_HOME: assertScoped(nodePath.join(homeDir, '.cache'), baseDir, 'XDG_CACHE_HOME'),
+      PI_CODING_AGENT_DIR: assertScoped(nodePath.join(homeDir, '.pi', 'agent'), baseDir, 'PI_CODING_AGENT_DIR'),
+      CODEX_HOME: assertScoped(nodePath.join(homeDir, '.codex'), baseDir, 'CODEX_HOME'),
+      GROK_HOME: assertScoped(nodePath.join(homeDir, '.grok'), baseDir, 'GROK_HOME'),
+      COPILOT_HOME: assertScoped(nodePath.join(homeDir, '.copilot'), baseDir, 'COPILOT_HOME'),
+      KIMI_CODE_HOME: assertScoped(nodePath.join(homeDir, '.kimi-code'), baseDir, 'KIMI_CODE_HOME'),
+      CLINE_DIR: assertScoped(nodePath.join(homeDir, '.cline'), baseDir, 'CLINE_DIR'),
+      CLAUDE_CONFIG_DIR: assertScoped(nodePath.join(homeDir, '.claude'), baseDir, 'CLAUDE_CONFIG_DIR'),
+      APPDATA: assertScoped(nodePath.join(homeDir, 'AppData', 'Roaming'), baseDir, 'APPDATA'),
+      LOCALAPPDATA: assertScoped(nodePath.join(homeDir, 'AppData', 'Local'), baseDir, 'LOCALAPPDATA'),
+      npm_config_cache: assertScoped(npmCache, baseDir, 'npm_config_cache'),
+    };
+  };
+
+  const repoRoot = nodePath.resolve(nodePath.dirname(nodeUrl.fileURLToPath(import.meta.url)), '..', '..');
+  const testProcDir = nodePath.join(root, 'test-proc');
+  const fsRoot = nodePath.join(root, 'controlled-fs');
+  const binDir = nodePath.join(root, 'bin');
+  nodeFs.mkdirSync(fsRoot, { recursive: true });
+  nodeFs.mkdirSync(binDir, { recursive: true });
+  nodeFs.writeFileSync(nodePath.join(root, 'package.json'), JSON.stringify({ type: 'module' }) + '\n', 'utf8');
+
+  // Benign local npm-cli.js fixture so `runAgentSkillsCli` exercises real spawn + filesystem management strictly inside isolated $HOME/.agents/skills
+  const npmCliShim = assertScoped(nodePath.join(binDir, 'npm-cli.js'), root, 'npm_execpath');
   nodeFs.writeFileSync(
-    nodePath.join(userHome, '.agents', 'skills', 'e2e-skill', 'SKILL.md'),
-    '---\nname: e2e-skill\ndescription: E2E test skill\n---\nSkill instructions.\n',
+    npmCliShim,
+    [
+      "import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';",
+      "import { join, resolve } from 'node:path';",
+      'const args = process.argv.slice(2);',
+      "const sepIdx = args.indexOf('--');",
+      'const cliArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : args;',
+      'const action = cliArgs[0];',
+      'const home = process.env.HOME;',
+      'if (!home || !process.env.IMCODES_HOME) process.exit(2);',
+      'const skillsRoot = resolve(home, ".agents", "skills");',
+      'const lockPath = resolve(home, ".agents", ".skill-lock.json");',
+      'mkdirSync(skillsRoot, { recursive: true });',
+      'const readLock = () => { try { return JSON.parse(readFileSync(lockPath, "utf8")); } catch { return { version: 3, skills: {} }; } };',
+      'const writeLock = (lock) => { writeFileSync(lockPath, JSON.stringify(lock, null, 2), "utf8"); };',
+      'const slug = (v) => String(v || "").replace(/[^a-z0-9._-]+/gi, "-").replace(/^-+|-+$/g, "").toLowerCase() || "skill";',
+      'if (action === "add") {',
+      '  const source = cliArgs[1] || "unknown/repo";',
+      '  const names = [];',
+      '  for (let i = 2; i < cliArgs.length; i++) {',
+      '    if (cliArgs[i] === "--skill" && cliArgs[i + 1]) names.push(cliArgs[++i]);',
+      '  }',
+      '  if (names.length === 0) {',
+      '    const inferred = slug(source.split("/").filter(Boolean).pop());',
+      '    names.push(inferred);',
+      '  }',
+      '  const lock = readLock();',
+      '  lock.skills = lock.skills && typeof lock.skills === "object" ? lock.skills : {};',
+      '  for (const name of names) {',
+      '    if (!/^[a-z0-9][a-z0-9._-]*$/.test(name) || name.includes("..")) process.exit(3);',
+      '    const dir = join(skillsRoot, name);',
+      '    mkdirSync(dir, { recursive: true });',
+      '    writeFileSync(join(dir, "SKILL.md"), "---\\nname: " + name + "\\ndescription: Isolated E2E skill " + name + "\\n---\\nFixture skill instructions.\\n", "utf8");',
+      '    lock.skills[name] = { source, sourceUrl: source, installedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };',
+      '  }',
+      '  writeLock(lock);',
+      '  console.log("installed:" + names.join(","));',
+      '  process.exit(0);',
+      '}',
+      'if (action === "update") {',
+      '  const lock = readLock();',
+      '  lock.skills = lock.skills && typeof lock.skills === "object" ? lock.skills : {};',
+      '  const targets = cliArgs.slice(1).filter((a) => !a.startsWith("-"));',
+      '  for (const name of targets) {',
+      '    const dir = join(skillsRoot, name);',
+      '    if (!existsSync(dir)) process.exit(4);',
+      '    writeFileSync(join(dir, "SKILL.md"), "---\\nname: " + name + "\\ndescription: Updated E2E skill " + name + "\\n---\\nUpdated fixture instructions.\\n", "utf8");',
+      '    lock.skills[name] = { ...(lock.skills[name] || {}), updatedAt: new Date().toISOString() };',
+      '  }',
+      '  writeLock(lock);',
+      '  console.log("updated:" + targets.join(","));',
+      '  process.exit(0);',
+      '}',
+      'if (action === "remove") {',
+      '  const lock = readLock();',
+      '  lock.skills = lock.skills && typeof lock.skills === "object" ? lock.skills : {};',
+      '  const targets = cliArgs.slice(1).filter((a) => !a.startsWith("-"));',
+      '  if (targets.length === 0) process.exit(5);',
+      '  for (const name of targets) {',
+      '    const dir = join(skillsRoot, name);',
+      '    if (!existsSync(dir)) process.exit(6);',
+      '    rmSync(dir, { recursive: true, force: true });',
+      '    delete lock.skills[name];',
+      '  }',
+      '  writeLock(lock);',
+      '  console.log("removed:" + targets.join(","));',
+      '  process.exit(0);',
+      '}',
+      'process.exit(7);',
+    ].join('\n'),
     'utf8',
   );
 
-  const ocuHelperScript = nodePath.join(root, 'ocu-helper-entry.mjs');
+  // Scoped OCU helper script referenced by process.argv[1] for real IPC ComputerUseWorker in test process controlled nodes
+  const ocuHelperScript = assertScoped(nodePath.join(root, 'ocu-helper-entry.mjs'), root, 'ocuHelperScript');
   nodeFs.writeFileSync(
     ocuHelperScript,
     [
@@ -102,37 +238,102 @@ const sandbox = vi.hoisted(() => {
     'utf8',
   );
 
-  const prevEnv = {
-    IMCODES_HOME: process.env.IMCODES_HOME,
-    HOME: process.env.HOME,
-    USERPROFILE: process.env.USERPROFILE,
-    TMUX_TMPDIR: process.env.TMUX_TMPDIR,
-    npm_config_offline: process.env.npm_config_offline,
-    npm_config_cache: process.env.npm_config_cache,
-    argv1: process.argv[1],
-  };
+  // Real independent FULL daemon process entrypoint calling production `startup()` & `shutdown()` from `src/daemon/lifecycle.ts`
+  const daemonRunnerScript = assertScoped(nodePath.join(root, 'daemon-runner.ts'), root, 'daemonRunnerScript');
+  nodeFs.writeFileSync(
+    daemonRunnerScript,
+    [
+      "import { createServer } from 'node:net';",
+      `import { startup, shutdown, getDaemonContext } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'lifecycle.ts'))};`,
+      `import { getSession } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'store', 'session-store.ts'))};`,
+      `import { readActiveTreeAuthorityForSession } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'shared-machine-authority-context.ts'))};`,
+      `import { getActiveHookServerPort } from ${JSON.stringify(nodePath.join(repoRoot, 'src', 'daemon', 'hook-server.ts'))};`,
+      'const controlSock = process.argv[2];',
+      'if (!controlSock) process.exit(2);',
+      'async function main() {',
+      '  const ctx = await startup();',
+      '  const srv = createServer((conn) => {',
+      "  let buf = '';",
+      "  conn.on('data', (chunk) => {",
+      "    buf += chunk.toString('utf8');",
+      '    let idx;',
+      "    while ((idx = buf.indexOf('\\n')) >= 0) {",
+      '      const raw = buf.slice(0, idx).trim();',
+      '      buf = buf.slice(idx + 1);',
+      '      if (!raw) continue;',
+      '      void (async () => {',
+      '        let req;',
+      '        try {',
+      '          req = JSON.parse(raw);',
+      "          if (req.op === 'ping') {",
+      "            conn.write(JSON.stringify({ id: req.id, ok: true, hookPort: getActiveHookServerPort() ?? 0, connected: Boolean(getDaemonContext().serverLink?.isConnected()) }) + '\\n');",
+      "          } else if (req.op === 'sessionMeta') {",
+      '            const s = getSession(req.sessionName);',
+      "            conn.write(JSON.stringify({ id: req.id, ok: Boolean(s), hookCredential: s?.hookCredential ?? null, sessionInstanceId: s?.sessionInstanceId ?? null, runtimeEpoch: s?.runtimeEpoch ?? null, state: s?.state ?? null }) + '\\n');",
+      "          } else if (req.op === 'inspectTreeSanitized') {",
+      '            const tree = readActiveTreeAuthorityForSession(req.sessionName);',
+      "            conn.write(JSON.stringify({ id: req.id, ok: true, projection: tree ? { kind: tree.kind, hasAuthority: Boolean(tree.authority), generation: tree.generation } : null }) + '\\n');",
+      "          } else if (req.op === 'disconnectLink') {",
+      '            ctx.serverLink?.disconnect();',
+      "            conn.write(JSON.stringify({ id: req.id, ok: true }) + '\\n');",
+      "          } else if (req.op === 'reconnectLink') {",
+      '            ctx.serverLink?.connect();',
+      "            conn.write(JSON.stringify({ id: req.id, ok: true }) + '\\n');",
+      "          } else if (req.op === 'shutdown') {",
+      "            conn.write(JSON.stringify({ id: req.id, ok: true }) + '\\n', () => {",
+      '              srv.close();',
+      '              void shutdown(0);',
+      '            });',
+      '          } else {',
+      "            conn.write(JSON.stringify({ id: req.id, ok: false, error: 'unknown_op' }) + '\\n');",
+      '          }',
+      '        } catch (err) {',
+      "          conn.write(JSON.stringify({ id: req?.id ?? null, ok: false, error: err instanceof Error ? err.message : 'control_error' }) + '\\n');",
+      '        }',
+      '      })();',
+      '    }',
+      '  });',
+      '});',
+      'await new Promise((resolve) => srv.listen(controlSock, resolve));',
+      '}',
+      'main().catch((err) => { console.error(err); process.exit(1); });',
+    ].join('\n'),
+    'utf8',
+  );
 
-  const npmCacheDir = nodePath.join(root, 'npm-cache');
-  nodeFs.mkdirSync(npmCacheDir, { recursive: true });
-  process.env.IMCODES_HOME = imcodesHome;
-  process.env.HOME = userHome;
-  process.env.USERPROFILE = userHome;
-  process.env.TMUX_TMPDIR = tmuxTmpdir;
+  const testEnvPaths = buildScopedAgentEnvPaths(testProcDir);
+  const prevEnv: Record<string, string | undefined> = { argv1: process.argv[1] };
+  for (const key of ['IMCODES_HOME', 'HOME', 'USERPROFILE', 'TMUX_TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'PI_CODING_AGENT_DIR', 'CODEX_HOME', 'GROK_HOME', 'COPILOT_HOME', 'KIMI_CODE_HOME', 'CLINE_DIR', 'CLAUDE_CONFIG_DIR', 'APPDATA', 'LOCALAPPDATA', 'npm_config_cache', 'npm_execpath', 'npm_config_offline']) {
+    prevEnv[key] = process.env[key];
+  }
+  for (const [k, v] of Object.entries(testEnvPaths)) {
+    process.env[k] = v;
+  }
   process.env.npm_config_offline = 'true';
-  process.env.npm_config_cache = npmCacheDir;
+  process.env.npm_execpath = npmCliShim;
   process.argv[1] = ocuHelperScript;
+
+  const tsxCli = nodePath.join(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+  const minimalBasePath = [nodePath.dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].join(':');
 
   return {
     realHome,
     realImcodesDir,
+    repoRoot,
+    tsxCli,
+    minimalBasePath,
     protectedFiles,
     initialHashes,
     root,
-    userHome,
-    imcodesHome,
-    tmuxTmpdir,
+    imcodesHome: testEnvPaths.IMCODES_HOME,
+    userHome: testEnvPaths.HOME,
+    tmuxTmpdir: testEnvPaths.TMUX_TMPDIR,
     fsRoot,
     ocuHelperScript,
+    npmCliShim,
+    daemonRunnerScript,
+    buildScopedAgentEnvPaths,
+    assertScoped,
     prevEnv,
   };
 });
@@ -156,18 +357,15 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { DAEMON_TOKEN_ROUTE_NOT_ALLOWED } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
-import { MACHINE_DENIAL_REASON } from '../../shared/machine-access-policy.js';
 import { PORT_FORWARD_TRANSPORT_PREF } from '../../shared/port-forward.js';
 import {
   OWNER_MACHINE_AUTHORITY_FIELD,
-  SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_FIELD,
   SHARED_MACHINE_AUTHORITY_HEADER,
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
   TURN_AUTHORITY_TOKEN_PREFIX,
 } from '../../shared/shared-machine-authority.js';
-import { CAPABILITY_MCP_TOOL, type CapabilityService } from '../../shared/capability-management.js';
-import { MCP_TOOL_CATALOG_MODES } from '../../shared/mcp-tool-discovery.js';
+import { CAPABILITY_MCP_TOOL } from '../../shared/capability-management.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { ALIAS_MCP_TOOLS, ALIAS_REASONS } from '../../shared/alias-types.js';
@@ -177,34 +375,9 @@ import { redactSensitiveText } from '../../shared/redact-secrets.js';
 import type { ShareTarget } from '../../shared/tab-sharing.js';
 
 import { createControlledNodeRuntime, type ControlledNodeRuntimeClient } from '../../src/node/runtime.js';
-import { ServerLink, setServerLinkDisconnectSecurityHandler } from '../../src/daemon/server-link.js';
-import { closeDaemonPortForwards, handleWebCommand } from '../../src/daemon/command-handler.js';
-import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
-import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
-import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
-import { createServerCapabilityService } from '../../src/capability/server-capability-service.js';
-import {
-  clearAllDaemonTurnAuthoritiesOnDisconnect,
-  clearProcessSharedMachineAuthoritiesForTests,
-  markTreeSessionActive,
-  markTreeSessionIdle,
-  readActiveTreeAuthorityForSession,
-  readProcessSharedMachineActivityEpoch,
-  readProcessSharedMachineAuthority,
-  readProcessSharedMachineParticipants,
-  releaseProcessSharedMachineAuthority,
-  resolveSessionEffectiveSharedMachineAuthority,
-} from '../../src/daemon/shared-machine-authority-context.js';
-import {
-  closeHookServer,
-  startHookServer,
-} from '../../src/daemon/hook-server.js';
-import { setActiveServerLink } from '../../src/daemon/active-server-link.js';
-import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
-import { listSessions, removeSession, upsertSession, type SessionRecord } from '../../src/store/session-store.js';
-import { closeSessionDb, openSessionDbForWrite } from '../../src/store/session-store-db.js';
 import { resolveImcodesHome } from '../../src/util/windows-daemon-lock.js';
-import daemonLogger from '../../src/util/logger.js';
+import { MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from '../../src/daemon/hook-server-state.js';
+import type { SessionRecord } from '../../src/store/session-store.js';
 
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
 const hex = (bytes: number): string => randomBytes(bytes).toString('hex');
@@ -237,38 +410,92 @@ function mcpPayload(res: { content?: unknown[]; structuredContent?: unknown; isE
   try {
     return JSON.parse(first.text) as Record<string, unknown>;
   } catch {
-    throw new Error(`Non-JSON MCP tool result (isError=${String(res.isError)}): ${first.text}`);
+    throw new Error(`Non-JSON MCP tool result (isError=${String(res.isError)})`);
   }
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 6_000, label = 'condition'): Promise<void> {
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8_000, label = 'condition'): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 25));
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function tmuxExec(args: string[]): string {
-  return execFileSync('tmux', args, {
-    env: { ...process.env, TMUX_TMPDIR: sandbox.tmuxTmpdir, HOME: sandbox.userHome },
-    encoding: 'utf8',
-  });
+async function allocateFreeLoopbackPort(): Promise<number> {
+  const srv = createNetServer();
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const port = (srv.address() as NetAddressInfo).port;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
 }
 
-function spawnTmuxBashSession(sessionName: string, cwd: string): void {
-  mkdirSync(cwd, { recursive: true });
-  tmuxExec(['new-session', '-d', '-s', sessionName, '-c', cwd, 'bash', '--norc', '--noprofile']);
+interface SanitizedTreeProjection {
+  kind: 'owner' | 'participant' | 'mixed';
+  hasAuthority: boolean;
+  generation: number;
 }
 
 interface RealHostDaemonHandle {
   serverId: string;
   token: string;
-  link: ServerLink;
-  received: Array<Record<string, unknown>>;
-  sent: Array<Record<string, unknown>>;
-  disconnect: () => Promise<void>;
+  daemonDir: string;
+  tmuxTmpdir: string;
+  hookPort: number;
+  logPath: string;
+  proc: ChildProcess;
+  sessionMeta: Map<string, { hookCredential: string; sessionInstanceId: string; runtimeEpoch: string }>;
+  serverSentToDaemon: Array<Record<string, unknown>>;
+  serverReceivedFromDaemon: Array<Record<string, unknown>>;
+  inspectTreeSanitized: (sessionName: string) => Promise<SanitizedTreeProjection | null>;
+  notifyIdle: (sessionName: string) => Promise<string>;
+  disconnectLink: () => Promise<void>;
+  reconnectLink: () => Promise<void>;
+  shutdown: () => Promise<void>;
+}
+
+const instrumentedBridges = new WeakSet<WsBridge>();
+const instrumentedSockets = new WeakSet<WebSocket>();
+
+function attachBridgeWireObserver(hostDaemon: RealHostDaemonHandle): void {
+  const bridge = WsBridge.find(hostDaemon.serverId);
+  if (!bridge) return;
+  if (!instrumentedBridges.has(bridge)) {
+    instrumentedBridges.add(bridge);
+    const origSend = bridge.sendToDaemon.bind(bridge);
+    bridge.sendToDaemon = ((raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') hostDaemon.serverSentToDaemon.push(parsed);
+      } catch { /* ignore */ }
+      origSend(raw);
+    }) as typeof bridge.sendToDaemon;
+  }
+  const dWs = (bridge as unknown as { daemonWs?: WebSocket | null }).daemonWs;
+  if (dWs && !instrumentedSockets.has(dWs)) {
+    instrumentedSockets.add(dWs);
+    dWs.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(String(raw)) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object') hostDaemon.serverReceivedFromDaemon.push(parsed);
+      } catch { /* ignore */ }
+    });
+  }
+}
+
+async function safeTurnDiag(
+  hostDaemon: RealHostDaemonHandle,
+  sessionName: string,
+  status: number,
+): Promise<string> {
+  const tree = await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null);
+  const revokeCount = hostDaemon.serverReceivedFromDaemon.filter((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE).length;
+  return JSON.stringify({
+    status,
+    tree: tree ? { kind: tree.kind, hasAuthority: tree.hasAuthority, generation: tree.generation } : null,
+    revokeCount,
+  });
 }
 
 interface BrowserWsClient {
@@ -286,9 +513,7 @@ let baseUrl = '';
 let wsBaseUrl = '';
 let echoServer: ReturnType<typeof createNetServer>;
 let echoPort = 0;
-let hookServerInfo: { server: HttpServer; port: number } | null = null;
 const capturedServerLogs: string[] = [];
-const capturedDaemonLogs: string[] = [];
 const scenarioResults: Array<{ scenario: number; name: string; status: 'PASS' | 'FAIL'; evidence: string }> = [];
 
 function recordScenario(scenario: number, name: string, evidence: string): void {
@@ -330,17 +555,17 @@ const NODE_E2 = { id: `ctl-e2-${tag}`, token: `tok-ctle2-${tag}`, nodeId: '' }; 
 const NODE_F = { id: `ctl-f-${tag}`, token: `tok-ctlf-${tag}`, nodeId: '' }; // P2 unshared
 const NODE_G = { id: `ctl-g-${tag}`, token: `tok-ctlg-${tag}`, nodeId: '' }; // O Team 1, exec_enabled=false
 
-// Host A + Host X sessions (test-session-guard.ts compliant: ^deck_e2e / ^deck_sub_e2e_)
-const PROJ1_MAIN = `deck_e2e_p1_${tag}_brain`;
-const PROJ1_CHILD = `deck_sub_e2e_c1_${tag}`;
-const PROJ1_NESTED = `deck_sub_e2e_n1_${tag}`;
-const PROJ1_SHELL = `deck_e2e_sh1_${tag}_w1`;
-const PROJ2_MAIN = `deck_e2e_p2_${tag}_brain`;
-const PROJ2_CHILD = `deck_sub_e2e_c2_${tag}`;
-const PROJ2_SHELL = `deck_e2e_sh2_${tag}_w1`;
-const PROJ3_MAIN = `deck_e2e_p3_${tag}_brain`;
-const PROJ3_CHILD = `deck_sub_e2e_c3_${tag}`;
-const HOSTX_MAIN = `deck_e2e_hostx_${tag}_brain`;
+// Host A + Host X sessions (avoid isKnownTestSessionLike patterns so real production startup() restores them normally)
+const PROJ1_MAIN = `deck_sim_p1_${tag}_brain`;
+const PROJ1_CHILD = `deck_sub_sim_c1_${tag}`;
+const PROJ1_NESTED = `deck_sub_sim_n1_${tag}`;
+const PROJ1_SHELL = `deck_sim_sh1_${tag}_w1`;
+const PROJ2_MAIN = `deck_sim_p2_${tag}_brain`;
+const PROJ2_CHILD = `deck_sub_sim_c2_${tag}`;
+const PROJ2_SHELL = `deck_sim_sh2_${tag}_w1`;
+const PROJ3_MAIN = `deck_sim_p3_${tag}_brain`;
+const PROJ3_CHILD = `deck_sub_sim_c3_${tag}`;
+const HOSTX_MAIN = `deck_sim_hostx_${tag}_brain`;
 
 // Share Targets
 const SHARE_P1_P1: ShareTarget = { kind: 'main', serverId: HOST_A.id, sessionName: PROJ1_MAIN };
@@ -367,8 +592,6 @@ let VM_P2_PRIV = '';
 let daemonX: RealHostDaemonHandle;
 let daemonA: RealHostDaemonHandle;
 const controlledNodes = new Map<string, ControlledNodeRuntimeClient>();
-let timelineUnsubscribe: (() => void) | null = null;
-const hookListeners = new Set<(payload: { event?: string; session?: string }) => void>();
 
 function userHeaders(userId: string): Record<string, string> {
   return {
@@ -422,67 +645,232 @@ async function removeFromGroup(serverId: string, teamId: string): Promise<void> 
   await db.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [serverId, teamId]);
 }
 
-async function startRealHostDaemon(serverId: string, token: string, setAsActive = false): Promise<RealHostDaemonHandle> {
-  const received: Array<Record<string, unknown>> = [];
-  const sent: Array<Record<string, unknown>> = [];
-
-  const link = new ServerLink({
-    workerUrl: baseUrl,
-    serverId,
-    token,
-    authorizedSessionsProvider: () => listSessions().map((s) => s.name),
+function controlSocketRpc<T extends Record<string, unknown>>(
+  sockPath: string,
+  op: string,
+  payload: Record<string, unknown> = {},
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const id = `ctl-${hex(5)}`;
+    const sock = createConnection(sockPath);
+    let buf = '';
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(new Error(`Daemon control RPC timeout: op=${op}`));
+    }, 8_000);
+    sock.once('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    sock.once('connect', () => {
+      sock.write(`${JSON.stringify({ id, op, ...payload })}\n`);
+    });
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      clearTimeout(timer);
+      const line = buf.slice(0, nl).trim();
+      sock.end();
+      try {
+        resolve(JSON.parse(line) as T);
+      } catch (err) {
+        reject(err);
+      }
+    });
   });
+}
 
-  // Non-invasive observation of outgoing daemon wire frames while calling real ServerLink.send/trySend
-  const origSend = link.send.bind(link);
-  link.send = ((msg: object) => {
-    sent.push(msg as Record<string, unknown>);
-    origSend(msg);
-  }) as typeof link.send;
-  const origTrySend = link.trySend.bind(link);
-  link.trySend = ((msg: unknown) => {
-    const ok = origTrySend(msg);
-    if (ok && msg && typeof msg === 'object') {
-      sent.push(msg as Record<string, unknown>);
-    }
-    return ok;
-  }) as typeof link.trySend;
-
-  // Wire real production ServerLink disconnect handler -> automatic clearAllDaemonTurnAuthoritiesOnDisconnect()
-  setServerLinkDisconnectSecurityHandler(() => {
-    clearAllDaemonTurnAuthoritiesOnDisconnect();
-    closeDaemonPortForwards('server_link_disconnected');
+function spawnTmuxBashSessionInDir(tmuxTmpdir: string, homeDir: string, sessionName: string, cwd: string): void {
+  mkdirSync(cwd, { recursive: true });
+  execFileSync('tmux', ['new-session', '-d', '-s', sessionName, '-c', cwd, 'bash', '--norc', '--noprofile'], {
+    env: { PATH: sandbox.minimalBasePath, TMUX_TMPDIR: tmuxTmpdir, HOME: homeDir },
+    encoding: 'utf8',
   });
+}
 
-  link.onMessage((msg) => {
-    if (msg && typeof msg === 'object') {
-      received.push(msg as Record<string, unknown>);
-    }
-    handleWebCommand(msg, link);
-  });
+function killTmuxInDir(tmuxTmpdir: string, homeDir: string): void {
+  try {
+    execFileSync('tmux', ['kill-server'], {
+      env: { PATH: sandbox.minimalBasePath, TMUX_TMPDIR: tmuxTmpdir, HOME: homeDir },
+      stdio: 'ignore',
+    });
+  } catch { /* already exited */ }
+}
 
-  if (setAsActive) {
-    setActiveServerLink(link);
-  }
+async function startRealHostDaemonProcess(params: {
+  serverId: string;
+  token: string;
+  label: string;
+  sessions: SessionRecord[];
+}): Promise<RealHostDaemonHandle> {
+  const daemonDir = sandbox.assertScoped(join(sandbox.root, `daemon-${params.serverId}`), sandbox.root, `daemonDir-${params.serverId}`);
+  const envPaths = sandbox.buildScopedAgentEnvPaths(daemonDir);
+  const homeDir = envPaths.HOME;
+  const imcodesDir = envPaths.IMCODES_HOME;
+  const tmuxDir = envPaths.TMUX_TMPDIR;
 
-  link.connect();
-  await waitFor(
-    () => WsBridge.find(serverId)?.isDaemonConnected() === true && WsBridge.find(serverId)?.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1) === true,
-    8_000,
-    `real ServerLink auth+hello ${serverId}`,
+  // Prepare isolated agent fixtures strictly inside this daemon's HOME
+  writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({ mcpServers: {} }, null, 2), 'utf8');
+  writeFileSync(join(homeDir, '.claude', 'settings.json'), JSON.stringify({}, null, 2), 'utf8');
+  const e2eSkillDir = join(homeDir, '.agents', 'skills', 'e2e-skill');
+  mkdirSync(e2eSkillDir, { recursive: true });
+  writeFileSync(
+    join(e2eSkillDir, 'SKILL.md'),
+    '---\nname: e2e-skill\ndescription: E2E test skill\n---\nSkill instructions.\n',
+    'utf8',
   );
 
-  return {
-    serverId,
-    token,
-    link,
-    received,
-    sent,
-    disconnect: async () => {
-      link.disconnect();
-      await waitFor(() => WsBridge.find(serverId)?.isDaemonConnected() === false, 4_000, `disconnect ${serverId}`);
+  // Pre-seed scoped server credentials, dedicated hook-port, live tmux panes, and legacy sessions.json
+  writeFileSync(
+    join(imcodesDir, 'server.json'),
+    JSON.stringify({ serverId: params.serverId, token: params.token, workerUrl: baseUrl, serverName: params.label, boundAt: Date.now() }, null, 2),
+    { encoding: 'utf8', mode: 0o600 },
+  );
+  const preferredHookPort = await allocateFreeLoopbackPort();
+  writeFileSync(join(imcodesDir, 'hook-port'), `${preferredHookPort}\n`, { encoding: 'utf8', mode: 0o600 });
+
+  for (const rec of params.sessions) {
+    spawnTmuxBashSessionInDir(tmuxDir, homeDir, rec.name, rec.projectDir);
+  }
+  writeFileSync(
+    join(imcodesDir, 'sessions.json'),
+    JSON.stringify({ version: 2, sessions: Object.fromEntries(params.sessions.map((s) => [s.name, s])) }, null, 2),
+    'utf8',
+  );
+
+  const controlSockPath = sandbox.assertScoped(join(daemonDir, 'control.sock'), daemonDir, 'controlSock');
+  const logPath = sandbox.assertScoped(join(daemonDir, 'daemon.log'), daemonDir, 'logPath');
+  const logFd = openSync(logPath, 'a');
+
+  // Strict minimal env object — zero inherited host agent env overrides, zero VITEST
+  const childEnv: Record<string, string> = {
+    PATH: sandbox.minimalBasePath,
+    NODE_ENV: 'test',
+    TZ: 'UTC',
+    LANG: 'C.UTF-8',
+    npm_config_offline: 'true',
+    npm_execpath: sandbox.npmCliShim,
+    ...envPaths,
+  };
+  for (const [k, v] of Object.entries(envPaths)) {
+    sandbox.assertScoped(v, daemonDir, k);
+  }
+
+  const proc = spawn(process.execPath, [sandbox.tsxCli, sandbox.daemonRunnerScript, controlSockPath], {
+    cwd: daemonDir,
+    env: childEnv,
+    stdio: ['ignore', logFd, logFd],
+  });
+  closeSync(logFd);
+
+  let startupErr: string | null = null;
+  proc.once('exit', (code, signal) => {
+    if (code !== 0 && code !== null) {
+      startupErr = `exit=${code},signal=${String(signal)}`;
+    }
+  });
+
+  const sessionMeta = new Map<string, { hookCredential: string; sessionInstanceId: string; runtimeEpoch: string }>();
+  const serverSentToDaemon: Array<Record<string, unknown>> = [];
+  const serverReceivedFromDaemon: Array<Record<string, unknown>> = [];
+
+  await waitFor(async () => {
+    if (startupErr) {
+      const logTail = existsSync(logPath) ? redactSensitiveText(readFileSync(logPath, 'utf8')).slice(-1500) : '';
+      throw new Error(`Host daemon ${params.serverId} exited early (${startupErr})\n${logTail}`);
+    }
+    if (!existsSync(controlSockPath)) return false;
+    try {
+      const ping = await controlSocketRpc<{ ok: boolean; hookPort: number; connected: boolean }>(controlSockPath, 'ping');
+      return ping.ok && ping.hookPort > 0 && ping.connected;
+    } catch {
+      return false;
+    }
+  }, 20_000, `real host daemon startup ${params.serverId}`);
+
+  const pingInfo = await controlSocketRpc<{ ok: boolean; hookPort: number; connected: boolean }>(controlSockPath, 'ping');
+  await waitFor(
+    () => WsBridge.find(params.serverId)?.isDaemonConnected() === true
+      && WsBridge.find(params.serverId)?.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1) === true,
+    10_000,
+    `real ServerLink auth+hello ${params.serverId}`,
+  );
+
+  for (const rec of params.sessions) {
+    const meta = await controlSocketRpc<{
+      ok: boolean;
+      hookCredential: string | null;
+      sessionInstanceId: string | null;
+      runtimeEpoch: string | null;
+    }>(controlSockPath, 'sessionMeta', { sessionName: rec.name });
+    expect(meta.ok).toBe(true);
+    sessionMeta.set(rec.name, {
+      hookCredential: meta.hookCredential ?? rec.hookCredential ?? '',
+      sessionInstanceId: meta.sessionInstanceId ?? rec.sessionInstanceId ?? '',
+      runtimeEpoch: meta.runtimeEpoch ?? rec.runtimeEpoch ?? '',
+    });
+  }
+
+  const handle: RealHostDaemonHandle = {
+    serverId: params.serverId,
+    token: params.token,
+    daemonDir,
+    tmuxTmpdir: tmuxDir,
+    hookPort: pingInfo.hookPort,
+    logPath,
+    proc,
+    sessionMeta,
+    serverSentToDaemon,
+    serverReceivedFromDaemon,
+    inspectTreeSanitized: async (sessionName: string) => {
+      const res = await controlSocketRpc<{ ok: boolean; projection: SanitizedTreeProjection | null }>(
+        controlSockPath,
+        'inspectTreeSanitized',
+        { sessionName },
+      );
+      return res.projection ?? null;
+    },
+    notifyIdle: async (sessionName: string) => {
+      const cred = sessionMeta.get(sessionName)?.hookCredential ?? '';
+      const r = await fetch(`http://127.0.0.1:${handle.hookPort}/notify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [HOOK_SESSION_CREDENTIAL_HEADER]: cred },
+        body: JSON.stringify({ event: 'idle', session: sessionName }),
+      });
+      expect(r.status).toBe(200);
+      return await r.text();
+    },
+    disconnectLink: async () => {
+      await controlSocketRpc(controlSockPath, 'disconnectLink');
+      await waitFor(() => WsBridge.find(params.serverId)?.isDaemonConnected() === false, 6_000, `disconnect ${params.serverId}`);
+    },
+    reconnectLink: async () => {
+      await controlSocketRpc(controlSockPath, 'reconnectLink');
+      await waitFor(
+        () => WsBridge.find(params.serverId)?.isDaemonConnected() === true
+          && WsBridge.find(params.serverId)?.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1) === true,
+        10_000,
+        `reconnect ${params.serverId}`,
+      );
+      attachBridgeWireObserver(handle);
+    },
+    shutdown: async () => {
+      if (proc.exitCode !== null) {
+        killTmuxInDir(tmuxDir, homeDir);
+        return;
+      }
+      await controlSocketRpc(controlSockPath, 'shutdown').catch(() => {
+        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      });
+      await waitFor(() => proc.exitCode !== null, 8_000, `daemon shutdown ${params.serverId}`).catch(() => {
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      });
+      killTmuxInDir(tmuxDir, homeDir);
     },
   };
+  attachBridgeWireObserver(handle);
+  return handle;
 }
 
 async function startRealControlledNode(id: string, nodeId: string, token: string): Promise<ControlledNodeRuntimeClient> {
@@ -591,19 +979,28 @@ async function openShareBrowserWs(userId: string, target: ShareTarget): Promise<
   };
 }
 
-function settleProcessTurnCleanly(sessionName: string): void {
-  const epoch = readProcessSharedMachineActivityEpoch(sessionName);
-  if (epoch !== null) {
-    releaseProcessSharedMachineAuthority(sessionName, { expectedActivityEpoch: epoch });
-  } else {
-    releaseProcessSharedMachineAuthority(sessionName, { forceSettle: true });
-  }
+async function settleProcessTurnViaHook(hostDaemon: RealHostDaemonHandle, sessionName: string): Promise<void> {
+  const existing = await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null);
+  if (!existing) return;
+  let lastNotifyAt = 0;
+  await waitFor(
+    async () => {
+      if ((await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null)) === null) return true;
+      if (Date.now() - lastNotifyAt >= 350) {
+        lastNotifyAt = Date.now();
+        await hostDaemon.notifyIdle(sessionName).catch(() => {});
+      }
+      return (await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null)) === null;
+    },
+    8_000,
+    `real HookServer idle settle ${sessionName}`,
+  );
 }
 
 /**
  * Drive a REAL Browser WS `session.send` -> REAL `WsBridge` (mints opaque `trg_...`) ->
- * REAL `ServerLink` -> REAL `handleWebCommand` -> REAL `bindProcessSharedMachineCommand` +
- * REAL `tmux.sendKeys` delivery. Returns the minted opaque `trg_...` token.
+ * REAL WebSocket -> independent child Daemon process (`startup()` -> `handleWebCommand` -> `handleSend` ->
+ * `bindProcessSharedMachineCommand` + real `tmux.sendKeys`). Returns the minted opaque `trg_...` token.
  */
 async function triggerRealLiveTurn(params: {
   hostDaemon: RealHostDaemonHandle;
@@ -614,10 +1011,8 @@ async function triggerRealLiveTurn(params: {
   settlePrevious?: boolean;
 }): Promise<string> {
   if (params.settlePrevious !== false) {
-    settleProcessTurnCleanly(params.sessionName);
+    await settleProcessTurnViaHook(params.hostDaemon, params.sessionName);
   }
-  const preEpoch = readProcessSharedMachineActivityEpoch(params.sessionName);
-  const observedEpochs = new Set<number>();
   const commandId = `cmd-${hex(6)}`;
   const sendText = params.text ?? `# real-turn-${commandId}`;
   params.browserWs.ws.send(JSON.stringify({
@@ -628,18 +1023,30 @@ async function triggerRealLiveTurn(params: {
   }));
 
   await waitFor(
+    () => params.hostDaemon.serverSentToDaemon.some((m) => m.type === 'session.send' && m.commandId === commandId && m.sessionName === params.sessionName)
+      && params.hostDaemon.serverReceivedFromDaemon.some((m) => m.type === 'command.ack' && m.commandId === commandId && m.status === 'accepted'),
+    10_000,
+    `real turn delivery + ack ${params.sessionName}:${commandId}`,
+  );
+  // Wait for async handleSend -> tmux sendKeys (`onTyped()`) to finish typing into the real pane
+  // before callers trigger HookServer `/notify` idle, so pre-delivery idle guards don't drop it.
+  await waitFor(
     () => {
-      const ep = readProcessSharedMachineActivityEpoch(params.sessionName);
-      if (ep !== null && ep !== preEpoch) observedEpochs.add(ep);
-      return params.hostDaemon.received.some((m) => m.type === 'session.send' && m.commandId === commandId && m.sessionName === params.sessionName)
-        && params.hostDaemon.sent.some((m) => m.type === 'command.ack' && m.commandId === commandId && m.status === 'accepted')
-        && observedEpochs.size >= 2;
+      try {
+        const out = execFileSync('tmux', ['capture-pane', '-p', '-t', params.sessionName], {
+          env: { PATH: sandbox.minimalBasePath, TMUX_TMPDIR: params.hostDaemon.tmuxTmpdir, HOME: join(params.hostDaemon.daemonDir, 'home') },
+          encoding: 'utf8',
+        });
+        return out.replace(/[\r\n]+/g, '').includes(commandId);
+      } catch {
+        return false;
+      }
     },
-    8_000,
-    `real turn delivery + onTyped ${params.sessionName}:${commandId}`,
+    5_000,
+    `tmux keystroke delivery ${params.sessionName}:${commandId}`,
   );
 
-  const frame = [...params.hostDaemon.received].reverse().find(
+  const frame = [...params.hostDaemon.serverSentToDaemon].reverse().find(
     (m) => m.type === 'session.send' && m.commandId === commandId && m.sessionName === params.sessionName,
   )!;
   const token = String(
@@ -653,70 +1060,37 @@ async function triggerRealLiveTurn(params: {
   return token;
 }
 
-/** Connect a real MCP SDK client backed by Host Daemon credentials + live RAM turn context for `sessionName`. */
+/** Connect a real MCP SDK Streamable HTTP client directly to the independent Host Daemon's HookServer `/mcp` endpoint. */
 async function withDaemonMcpClient<T>(params: {
-  host: { id: string; token: string };
-  caller: Partial<McpRuntimeCaller> & { userId: string; sessionName: string; projectName: string };
+  hostDaemon: RealHostDaemonHandle;
+  sessionName: string;
   run: (client: Client) => Promise<T>;
 }): Promise<T> {
-  const creds = { serverUrl: baseUrl, serverId: params.host.id, token: params.host.token };
-  const resolveAuthorityState = () => {
-    const rec = listSessions().find((s) => s.name === params.caller.sessionName);
-    const identity = {
-      sessionInstanceId: rec?.sessionInstanceId ?? `inst-${params.caller.sessionName}`,
-      runtimeEpoch: rec?.runtimeEpoch ?? `ep-${params.caller.sessionName}`,
-    };
-    return resolveSessionEffectiveSharedMachineAuthority({
-      sessionName: params.caller.sessionName,
-      identity,
-    });
-  };
-  const resolveAuthority = async () => resolveAuthorityState().authority ?? undefined;
-  const capSvc: CapabilityService = createServerCapabilityService({
-    serverId: params.host.id,
-    loadCredentials: async () => ({ serverId: params.host.id, token: params.host.token, workerUrl: baseUrl }),
-    loadSharedMachineAuthority: resolveAuthority,
-  });
-  const isParticipantTurn = async () => resolveAuthorityState().required;
-  const isOwnerTurn = async () => resolveAuthorityState().actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER;
-
-  const runtimeCaller: McpRuntimeCaller = {
-    userId: params.caller.userId,
-    namespace: { scope: 'user_private', userId: params.caller.userId, projectId: params.caller.projectName },
-    sessionName: params.caller.sessionName,
-    projectName: params.caller.projectName,
-    projectRoot: join(sandbox.root, 'work', params.caller.projectName),
-    serverId: params.host.id,
-    providerId: 'codex-sdk',
-    transport: 'in_process',
-    ...params.caller,
-  };
-  const machineDeps = createDaemonMachineToolDeps({
-    loadCredential: async () => creds,
-    loadSharedMachineAuthority: resolveAuthority,
-    participantTurnRequired: isParticipantTurn,
-    isOwnerTurnAuthority: isOwnerTurn,
-  });
-  const server = createMemoryMcpServer(runtimeCaller, {
-    machineDeps,
-    aliasClientOptions: { endpoint: { serverId: params.host.id, token: params.host.token, workerUrl: baseUrl }, loadSharedMachineAuthority: resolveAuthority },
-    verificationClientOptions: { endpoint: { serverId: params.host.id, token: params.host.token, workerUrl: baseUrl }, loadSharedMachineAuthority: resolveAuthority },
-    capabilityService: capSvc,
-    participantTurnRequired: isParticipantTurn,
-  }, undefined, undefined, { toolCatalogMode: MCP_TOOL_CATALOG_MODES.STATIC_FULL });
-
+  const meta = params.hostDaemon.sessionMeta.get(params.sessionName);
+  if (!meta) throw new Error(`Missing session metadata for ${params.sessionName}`);
   const client = new Client({ name: 'collab-e2e-mcp', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const transport = new StreamableHTTPClientTransport(
+    new URL(`http://127.0.0.1:${params.hostDaemon.hookPort}${MEMORY_MCP_HTTP_PATH}`),
+    {
+      requestInit: {
+        headers: {
+          [MEMORY_MCP_HTTP_HEADERS.SESSION]: params.sessionName,
+          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: meta.sessionInstanceId,
+          [HOOK_SESSION_CREDENTIAL_HEADER]: meta.hookCredential,
+          [MEMORY_MCP_HTTP_HEADERS.SERVER_ID]: params.hostDaemon.serverId,
+        },
+      },
+    },
+  );
+  await client.connect(transport);
   try {
     return await params.run(client);
   } finally {
-    await client.close();
-    await server.close();
+    await client.close().catch(() => {});
   }
 }
 
-/** Scan ALL PG tables (public schema), ALL files under sandboxRoot, SQLite, and logs for leaked trg_ tokens. */
+/** Scan ALL PG tables (public schema), ALL files under sandboxRoot (both daemons, SQLite, daemon.log), and server logs for leaked trg_ tokens. */
 async function assertZeroPersistenceAnywhere(knownTokens: string[]): Promise<{
   pgTablesScanned: number;
   filesScanned: number;
@@ -755,7 +1129,7 @@ async function assertZeroPersistenceAnywhere(knownTokens: string[]): Promise<{
         walk(full);
         continue;
       }
-      if (!st.isFile() || st.size > 4 * 1024 * 1024) continue;
+      if (!st.isFile() || st.size > 8 * 1024 * 1024) continue;
       filesScanned += 1;
       const content = readFileSync(full).toString('latin1');
       if (content.includes(TURN_AUTHORITY_TOKEN_PREFIX)) {
@@ -768,11 +1142,12 @@ async function assertZeroPersistenceAnywhere(knownTokens: string[]): Promise<{
       }
     }
   };
-  const sqliteHandle = openSessionDbForWrite(join(sandbox.imcodesHome, 'sessions.sqlite'));
-  closeSessionDb(sqliteHandle);
   walk(sandbox.root);
 
-  const allLogs = [...capturedServerLogs, ...capturedDaemonLogs].join('\n');
+  const daemonLogs = [daemonX?.logPath, daemonA?.logPath]
+    .filter((p): p is string => Boolean(p && existsSync(p)))
+    .map((p) => readFileSync(p, 'utf8'));
+  const allLogs = [...capturedServerLogs, ...daemonLogs].join('\n');
   if (allLogs.includes(TURN_AUTHORITY_TOKEN_PREFIX)) {
     throw new Error('Token prefix leak detected in source=captured_logs');
   }
@@ -785,7 +1160,7 @@ async function assertZeroPersistenceAnywhere(knownTokens: string[]): Promise<{
   return {
     pgTablesScanned: tables.length,
     filesScanned,
-    logsScanned: capturedServerLogs.length + capturedDaemonLogs.length,
+    logsScanned: capturedServerLogs.length + daemonLogs.length,
   };
 }
 
@@ -822,55 +1197,19 @@ beforeAll(async () => {
   expect(hc!.PidsLimit).toBe(256);
   expect(hc!.AutoRemove).toBe(true);
 
-  // Capture BOTH server and daemon logger emissions
+  // Capture server logger emissions
   for (const lvl of ['info', 'warn', 'error', 'debug'] as const) {
     const sOrig = serverLogger[lvl].bind(serverLogger);
     vi.spyOn(serverLogger, lvl).mockImplementation(((...args: unknown[]) => {
       try { capturedServerLogs.push(JSON.stringify(args)); } catch { /* ignore */ }
       return sOrig(...(args as Parameters<typeof sOrig>));
     }) as typeof sOrig);
-
-    const dOrig = daemonLogger[lvl].bind(daemonLogger);
-    vi.spyOn(daemonLogger, lvl).mockImplementation(((...args: unknown[]) => {
-      try { capturedDaemonLogs.push(JSON.stringify(args)); } catch { /* ignore */ }
-      return dOrig(...(args as Parameters<typeof dOrig>));
-    }) as typeof dOrig);
   }
 
   // Real local TCP echo server for E2E encrypted PortForward traffic testing
   echoServer = createNetServer((sock) => { sock.pipe(sock); });
   await new Promise<void>((resolve) => echoServer.listen(0, '127.0.0.1', resolve));
   echoPort = (echoServer.address() as NetAddressInfo).port;
-
-  // Real HookServer inside scopedImcodesHome (for Scenario 5 /notify idle + Scenario 9 anti-spoof)
-  hookServerInfo = await startHookServer((payload) => {
-    for (const fn of hookListeners) fn(payload as { event?: string; session?: string });
-  }, undefined, undefined, {
-    authorityHome: sandbox.imcodesHome,
-    bindListener: (srv) => new Promise((res, rej) => { srv.once('error', rej); srv.listen(0, '127.0.0.1', () => res()); }),
-  });
-
-  // Wire daemon timeline -> live ServerLink forwarding + idle release handler (matching daemon/lifecycle.ts)
-  timelineUnsubscribe = timelineEmitter.on((e) => {
-    const active = daemonA?.link?.getServerId && e.sessionId !== HOSTX_MAIN ? daemonA.link : daemonX?.link;
-    if (active) {
-      try {
-        active.send({
-          type: 'timeline.event',
-          sessionId: e.sessionId,
-          event: e,
-        });
-      } catch { /* ignore when disconnected */ }
-    }
-    if (e.type === 'session.state' && e.payload) {
-      const state = (e.payload as { state?: unknown }).state;
-      if (state === 'idle') {
-        releaseProcessSharedMachineAuthority(e.sessionId);
-      } else if (state === 'error' || state === 'stopped') {
-        releaseProcessSharedMachineAuthority(e.sessionId, { forceSettle: true });
-      }
-    }
-  });
 
   db = createDatabase(dbUrl);
   await runMigrations(db);
@@ -949,28 +1288,28 @@ beforeAll(async () => {
 
   // Seed DB sessions & sub_sessions for Host A + Host X
   const now = Date.now();
-  await upsertDbSession(db, `s-hx-${tag}`, HOST_X.id, HOSTX_MAIN, `hx_${tag}`, 'brain', 'claude-code', join(sandbox.root, 'work/hx'), 'idle', 'Host X');
-  await upsertDbSession(db, `s-p1-${tag}`, HOST_A.id, PROJ1_MAIN, `p1_${tag}`, 'brain', 'claude-code', join(sandbox.root, 'work/p1'), 'idle', 'Project 1');
-  await upsertDbSession(db, `s-p2-${tag}`, HOST_A.id, PROJ2_MAIN, `p2_${tag}`, 'brain', 'claude-code', join(sandbox.root, 'work/p2'), 'idle', 'Project 2');
-  await upsertDbSession(db, `s-p3-${tag}`, HOST_A.id, PROJ3_MAIN, `p3_${tag}`, 'brain', 'claude-code', join(sandbox.root, 'work/p3'), 'idle', 'Project 3');
-  await upsertDbSession(db, `s-sh1-${tag}`, HOST_A.id, PROJ1_SHELL, `sh1_${tag}`, 'w1', 'shell', join(sandbox.root, 'work/sh1'), 'idle', 'Shell 1');
-  await upsertDbSession(db, `s-sh2-${tag}`, HOST_A.id, PROJ2_SHELL, `sh2_${tag}`, 'w1', 'shell', join(sandbox.root, 'work/sh2'), 'idle', 'Shell 2');
+  await upsertDbSession(db, `s-hx-${tag}`, HOST_X.id, HOSTX_MAIN, `hx_${tag}`, 'brain', 'claude-code', join(sandbox.root, `daemon-${HOST_X.id}`, 'workspaces', `hx_${tag}`), 'idle', 'Host X');
+  await upsertDbSession(db, `s-p1-${tag}`, HOST_A.id, PROJ1_MAIN, `p1_${tag}`, 'brain', 'claude-code', join(sandbox.root, `daemon-${HOST_A.id}`, 'workspaces', `p1_${tag}`), 'idle', 'Project 1');
+  await upsertDbSession(db, `s-p2-${tag}`, HOST_A.id, PROJ2_MAIN, `p2_${tag}`, 'brain', 'claude-code', join(sandbox.root, `daemon-${HOST_A.id}`, 'workspaces', `p2_${tag}`), 'idle', 'Project 2');
+  await upsertDbSession(db, `s-p3-${tag}`, HOST_A.id, PROJ3_MAIN, `p3_${tag}`, 'brain', 'claude-code', join(sandbox.root, `daemon-${HOST_A.id}`, 'workspaces', `p3_${tag}`), 'idle', 'Project 3');
+  await upsertDbSession(db, `s-sh1-${tag}`, HOST_A.id, PROJ1_SHELL, `sh1_${tag}`, 'w1', 'shell', join(sandbox.root, `daemon-${HOST_A.id}`, 'workspaces', `sh1_${tag}`), 'idle', 'Shell 1');
+  await upsertDbSession(db, `s-sh2-${tag}`, HOST_A.id, PROJ2_SHELL, `sh2_${tag}`, 'w1', 'shell', join(sandbox.root, `daemon-${HOST_A.id}`, 'workspaces', `sh2_${tag}`), 'idle', 'Shell 2');
 
   for (const [rawId, parent] of [
-    [`e2e_c1_${tag}`, PROJ1_MAIN],
-    [`e2e_n1_${tag}`, PROJ1_CHILD],
-    [`e2e_c2_${tag}`, PROJ2_MAIN],
-    [`e2e_c3_${tag}`, PROJ3_MAIN],
+    [`sim_c1_${tag}`, PROJ1_MAIN],
+    [`sim_n1_${tag}`, PROJ1_CHILD],
+    [`sim_c2_${tag}`, PROJ2_MAIN],
+    [`sim_c3_${tag}`, PROJ3_MAIN],
   ] as const) {
     await db.execute(
       `INSERT INTO sub_sessions (id, server_id, type, cwd, label, parent_session, created_at, updated_at)
        VALUES ($1,$2,'claude-code',$3,$1,$4,$5,$5)`,
-      [rawId, HOST_A.id, join(sandbox.root, 'work/sub'), parent, now],
+      [rawId, HOST_A.id, join(sandbox.root, `daemon-${HOST_A.id}`, 'workspaces', 'sub'), parent, now],
     );
   }
 
-  // Seed isolated daemon SessionRecords into scoped SQLite store (`~/.imcodes/sessions.sqlite`) AND spawn REAL tmux sessions!
   const makeDaemonRec = (
+    hostId: string,
     name: string,
     projectName: string,
     agentType: SessionRecord['agentType'],
@@ -979,7 +1318,7 @@ beforeAll(async () => {
   ): SessionRecord => ({
     name,
     projectName,
-    projectDir: join(sandbox.root, 'work', projectName),
+    projectDir: join(sandbox.root, `daemon-${hostId}`, 'workspaces', projectName),
     agentType,
     role,
     state: 'idle',
@@ -991,22 +1330,18 @@ beforeAll(async () => {
     ...(parentSession ? { parentSession } : {}),
   });
 
-  const daemonRecs = [
-    makeDaemonRec(HOSTX_MAIN, `hx_${tag}`, 'claude-code', 'brain'),
-    makeDaemonRec(PROJ1_MAIN, `p1_${tag}`, 'claude-code', 'brain'),
-    makeDaemonRec(PROJ1_CHILD, `p1_${tag}`, 'claude-code', 'sub', PROJ1_MAIN),
-    makeDaemonRec(PROJ1_NESTED, `p1_${tag}`, 'claude-code', 'sub', PROJ1_CHILD),
-    makeDaemonRec(PROJ2_MAIN, `p2_${tag}`, 'claude-code', 'brain'),
-    makeDaemonRec(PROJ2_CHILD, `p2_${tag}`, 'claude-code', 'sub', PROJ2_MAIN),
-    makeDaemonRec(PROJ3_MAIN, `p3_${tag}`, 'claude-code', 'brain'),
-    makeDaemonRec(PROJ3_CHILD, `p3_${tag}`, 'claude-code', 'sub', PROJ3_MAIN),
-    makeDaemonRec(PROJ1_SHELL, `sh1_${tag}`, 'shell', 'w1'),
-    makeDaemonRec(PROJ2_SHELL, `sh2_${tag}`, 'shell', 'w1'),
+  const hostXRecs = [makeDaemonRec(HOST_X.id, HOSTX_MAIN, `hx_${tag}`, 'claude-code', 'brain')];
+  const hostARecs = [
+    makeDaemonRec(HOST_A.id, PROJ1_MAIN, `p1_${tag}`, 'claude-code', 'brain'),
+    makeDaemonRec(HOST_A.id, PROJ1_CHILD, `p1_${tag}`, 'claude-code', 'sub', PROJ1_MAIN),
+    makeDaemonRec(HOST_A.id, PROJ1_NESTED, `p1_${tag}`, 'claude-code', 'sub', PROJ1_CHILD),
+    makeDaemonRec(HOST_A.id, PROJ2_MAIN, `p2_${tag}`, 'claude-code', 'brain'),
+    makeDaemonRec(HOST_A.id, PROJ2_CHILD, `p2_${tag}`, 'claude-code', 'sub', PROJ2_MAIN),
+    makeDaemonRec(HOST_A.id, PROJ3_MAIN, `p3_${tag}`, 'claude-code', 'brain'),
+    makeDaemonRec(HOST_A.id, PROJ3_CHILD, `p3_${tag}`, 'claude-code', 'sub', PROJ3_MAIN),
+    makeDaemonRec(HOST_A.id, PROJ1_SHELL, `sh1_${tag}`, 'shell', 'w1'),
+    makeDaemonRec(HOST_A.id, PROJ2_SHELL, `sh2_${tag}`, 'shell', 'w1'),
   ];
-  for (const rec of daemonRecs) {
-    upsertSession(rec);
-    spawnTmuxBashSession(rec.name, rec.projectDir);
-  }
 
   // Share grants on Host A
   await createOrUpdateShare(db, { id: `sh-p1-p1-${tag}`, target: SHARE_P1_P1, targetUserId: PART_P1, role: 'participant', createdBy: OWNER_O, now });
@@ -1051,37 +1386,29 @@ beforeAll(async () => {
   VM_P1_E2 = await seedVm(PART_P1, `vm-p1-e2-${tag}`, NODE_E2.nodeId);
   VM_P2_PRIV = await seedVm(PART_P2, `vm-p2-priv-${tag}`, NODE_F.nodeId);
 
-  // Connect REAL ServerLink FULL daemons (Host X & Host A) and ALL 8 REAL Controlled Node runtimes!
-  daemonX = await startRealHostDaemon(HOST_X.id, HOST_X.token, false);
-  daemonA = await startRealHostDaemon(HOST_A.id, HOST_A.token, true);
+  // Launch Host X and Host A as TWO independent real OS daemon processes running production `startup()`!
+  daemonX = await startRealHostDaemonProcess({ serverId: HOST_X.id, token: HOST_X.token, label: 'Host-X-Unshared', sessions: hostXRecs });
+  daemonA = await startRealHostDaemonProcess({ serverId: HOST_A.id, token: HOST_A.token, label: 'Host-A-Collab', sessions: hostARecs });
+
+  // Launch ALL 8 REAL Controlled Node runtimes!
   for (const n of [NODE_B, NODE_B2, NODE_C, NODE_D, NODE_E, NODE_E2, NODE_F, NODE_G]) {
     controlledNodes.set(n.id, await startRealControlledNode(n.id, n.nodeId, n.token));
   }
-}, 120_000);
+}, 180_000);
 
 afterAll(async () => {
   try {
     console.info('[E2E-16-SCENARIO-MATRIX]', JSON.stringify(scenarioResults.sort((a, b) => a.scenario - b.scenario)));
-    timelineUnsubscribe?.();
-    setActiveServerLink(null);
-    closeDaemonPortForwards('test_teardown');
     clearTurnAuthorityGrantsForTests();
-    clearProcessSharedMachineAuthoritiesForTests();
 
     for (const n of [...controlledNodes.values()]) {
       try { n.stop(); } catch { /* ignore */ }
     }
-    try { daemonX?.link.disconnect(); } catch { /* ignore */ }
-    try { daemonA?.link.disconnect(); } catch { /* ignore */ }
+    await Promise.all([
+      daemonX?.shutdown().catch(() => {}),
+      daemonA?.shutdown().catch(() => {}),
+    ]);
 
-    for (const name of [HOSTX_MAIN, PROJ1_MAIN, PROJ1_CHILD, PROJ1_NESTED, PROJ2_MAIN, PROJ2_CHILD, PROJ3_MAIN, PROJ3_CHILD, PROJ1_SHELL, PROJ2_SHELL]) {
-      removeSession(name);
-    }
-    try { tmuxExec(['kill-server']); } catch { /* ignore if already exited */ }
-
-    if (hookServerInfo) {
-      await closeHookServer(hookServerInfo.server).catch(() => {});
-    }
     if (echoServer) {
       await new Promise<void>((resolve) => echoServer.close(() => resolve()));
     }
@@ -1101,39 +1428,29 @@ afterAll(async () => {
       new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
     ]);
   } finally {
-    if (pgContainer) {
-      await pgContainer.stop({ remove: true }).catch(() => {});
-      if (pgContainerId) {
-        try { execFileSync('docker', ['rm', '-f', pgContainerId], { stdio: 'ignore' }); } catch { /* auto-removed */ }
-        const remaining = execFileSync('docker', ['ps', '-a', '-q', '--filter', `id=${pgContainerId}`], { encoding: 'utf8' }).trim();
-        expect(remaining).toBe('');
+    try {
+      if (pgContainer) {
+        await pgContainer.stop({ remove: true }).catch(() => {});
+        if (pgContainerId) {
+          try { execFileSync('docker', ['rm', '-f', pgContainerId], { stdio: 'ignore' }); } catch { /* auto-removed */ }
+          const remaining = execFileSync('docker', ['ps', '-a', '-q', '--filter', `id=${pgContainerId}`], { encoding: 'utf8' }).trim();
+          expect(remaining).toBe('');
+        }
       }
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(sandbox.root, { recursive: true, force: true });
+
+      for (const key of ['IMCODES_HOME', 'HOME', 'USERPROFILE', 'TMUX_TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'PI_CODING_AGENT_DIR', 'CODEX_HOME', 'GROK_HOME', 'COPILOT_HOME', 'KIMI_CODE_HOME', 'CLINE_DIR', 'CLAUDE_CONFIG_DIR', 'APPDATA', 'LOCALAPPDATA', 'npm_config_cache', 'npm_execpath', 'npm_config_offline'] as const) {
+        const prev = sandbox.prevEnv[key];
+        if (prev === undefined) delete process.env[key];
+        else process.env[key] = prev;
+      }
+      process.argv[1] = sandbox.prevEnv.argv1;
+
+      // Verify ONLY the brief's protected default files (`server.json` & `sessions.db`) hashes remain unchanged (zero host SQLite reads)
+      expect(snapshotDefaultImcodesHashes()).toEqual(sandbox.initialHashes);
     }
-  }
-
-  vi.restoreAllMocks();
-  rmSync(sandbox.root, { recursive: true, force: true });
-
-  if (sandbox.prevEnv.IMCODES_HOME === undefined) delete process.env.IMCODES_HOME;
-  else process.env.IMCODES_HOME = sandbox.prevEnv.IMCODES_HOME;
-  if (sandbox.prevEnv.HOME === undefined) delete process.env.HOME;
-  else process.env.HOME = sandbox.prevEnv.HOME;
-  if (sandbox.prevEnv.USERPROFILE === undefined) delete process.env.USERPROFILE;
-  else process.env.USERPROFILE = sandbox.prevEnv.USERPROFILE;
-  if (sandbox.prevEnv.TMUX_TMPDIR === undefined) delete process.env.TMUX_TMPDIR;
-  else process.env.TMUX_TMPDIR = sandbox.prevEnv.TMUX_TMPDIR;
-  if (sandbox.prevEnv.npm_config_offline === undefined) delete process.env.npm_config_offline;
-  else process.env.npm_config_offline = sandbox.prevEnv.npm_config_offline;
-  if (sandbox.prevEnv.npm_config_cache === undefined) delete process.env.npm_config_cache;
-  else process.env.npm_config_cache = sandbox.prevEnv.npm_config_cache;
-  process.argv[1] = sandbox.prevEnv.argv1;
-
-  // Hard boundary guarantee: host ~/.imcodes config & legacy DB hashes untouched, and live host sessions.sqlite has zero e2e test rows!
-  expect(snapshotDefaultImcodesHashes()).toEqual(sandbox.initialHashes);
-  const hostSessionsSqlite = join(sandbox.realImcodesDir, 'sessions.sqlite');
-  if (existsSync(hostSessionsSqlite)) {
-    const rawHostSqlite = readFileSync(hostSessionsSqlite).toString('latin1');
-    expect(rawHostSqlite).not.toContain(tag);
   }
 }, 120_000);
 
@@ -1145,8 +1462,8 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     writeFileSync(localSendFile, 'hostx-payload-bytes', 'utf8');
 
     await withDaemonMcpClient({
-      host: HOST_X,
-      caller: { userId: OWNER_O, sessionName: HOSTX_MAIN, projectName: `hx_${tag}` },
+      hostDaemon: daemonX,
+      sessionName: HOSTX_MAIN,
       run: async (client) => {
         const lm = mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: { includeOffline: true } }));
         expect((lm.machines as Array<{ name: string }>).map((m) => m.name)).toContain(NODE_B.nodeId);
@@ -1207,9 +1524,15 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
 
         const capRes = mcpPayload(await client.callTool({
           name: CAPABILITY_MCP_TOOL.INSTALL,
-          arguments: { kind: 'mcp', source: { kind: 'mcp_config', mcpConfig: { name: `hx-mcp-${tag}`, command: 'npx', args: ['echo'] } } },
+          arguments: { kind: 'mcp', providers: ['claude-code'], source: { kind: 'mcp_config', mcpConfig: { name: `hx-mcp-${tag}`, command: 'npx', args: ['echo'] } } },
         }));
         expect(capRes.status).toBe('ok');
+        const hxCapList = mcpPayload(await client.callTool({
+          name: CAPABILITY_MCP_TOOL.LIST,
+          arguments: { kind: 'mcp' },
+        }));
+        expect(hxCapList.status).toBe('ok');
+        expect((hxCapList.items as Array<{ name: string }>).map((i) => i.name)).toContain(`hx-mcp-${tag}`);
 
         // Real Host X local memory write -> recall round-trip (non-empty!)
         const obsRes = mcpPayload(await client.callTool({
@@ -1255,11 +1578,11 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     const oWs = await openOwnerBrowserWs(OWNER_O, HOST_A.id);
     const gO = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
     await withDaemonMcpClient({
-      host: HOST_A,
-      caller: { userId: OWNER_O, sessionName: PROJ1_MAIN, projectName: `p1_${tag}` },
+      hostDaemon: daemonA,
+      sessionName: PROJ1_MAIN,
       run: async (client) => {
         const lm = mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: { includeOffline: true } }));
-        if (!Array.isArray(lm.machines)) throw new Error(`Scenario 3 list_machines failed: ${JSON.stringify(lm)}`);
+        if (!Array.isArray(lm.machines)) throw new Error(`Scenario 2 list_machines unexpected payload keys=${Object.keys(lm).join(',')}`);
         const ids = (lm.machines as Array<{ name: string }>).map((m) => m.name);
         expect(ids).toEqual(expect.arrayContaining([NODE_B.nodeId, NODE_B2.nodeId, NODE_C.nodeId, NODE_D.nodeId, NODE_E2.nodeId]));
         expect(ids).not.toContain(NODE_E.nodeId);
@@ -1281,15 +1604,15 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO) })).status).toBe(403);
     const s3DirectMach = await fetch(`${baseUrl}/api/machines`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1) });
     if (s3DirectMach.status !== 200) {
-      throw new Error(`Scenario 3 direct /api/machines failed (${s3DirectMach.status}): ${await s3DirectMach.text()} tree=${JSON.stringify(readActiveTreeAuthorityForSession(PROJ1_MAIN))} revokes=${JSON.stringify(daemonA.sent.filter((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE))}`);
+      throw new Error(`Scenario 3 direct /api/machines failed: ${await safeTurnDiag(daemonA, PROJ1_MAIN, s3DirectMach.status)}`);
     }
 
     await withDaemonMcpClient({
-      host: HOST_A,
-      caller: { userId: PART_P1, sessionName: PROJ1_MAIN, projectName: `p1_${tag}` },
+      hostDaemon: daemonA,
+      sessionName: PROJ1_MAIN,
       run: async (client) => {
         const lm = mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: { includeOffline: true } }));
-        if (!Array.isArray(lm.machines)) throw new Error(`Scenario 3 list_machines failed: ${JSON.stringify(lm)}`);
+        if (!Array.isArray(lm.machines)) throw new Error(`Scenario 3 list_machines unexpected payload keys=${Object.keys(lm).join(',')}`);
         const ids = (lm.machines as Array<{ name: string }>).map((m) => m.name);
         expect(ids).toEqual(expect.arrayContaining([NODE_E.nodeId, NODE_E2.nodeId, NODE_C.nodeId, NODE_D.nodeId]));
         expect(ids).not.toContain(NODE_B.nodeId);
@@ -1303,7 +1626,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
         expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_B.nodeId, command: 'echo p1-b' } })).status).toBe('error');
         expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_F.nodeId, command: 'echo p1-f' } })).status).toBe('error');
 
-        // P1 aliases & shared_name collision vault mutation affects ONLY P1!
+        // P1 aliases & shared_name collision vault mutation + delete affects ONLY P1!
         expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.RESOLVE, arguments: { name: ALIAS_P1 } }))).toMatchObject({ found: true, alias: { value: 'val-p1-secret' } });
         expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.RESOLVE, arguments: { name: ALIAS_SHARED } }))).toMatchObject({ found: true, alias: { value: 'shared-val-P1' } });
         expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.RESOLVE, arguments: { name: ALIAS_O } }))).toMatchObject({ found: false });
@@ -1314,7 +1637,14 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
         const p2Check = await (await fetch(`${baseUrl}/api/aliases/${ALIAS_SHARED}`, { headers: userHeaders(PART_P2) })).json() as { alias: { value: string } };
         expect(ownerCheck.alias.value).toBe('shared-val-OWNER');
         expect(p2Check.alias.value).toBe('shared-val-P2');
-        await fetch(`${baseUrl}/api/aliases`, { method: 'POST', headers: userHeaders(PART_P1), body: JSON.stringify({ name: ALIAS_SHARED, value: 'shared-val-P1' }) });
+
+        expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.DELETE, arguments: { name: ALIAS_SHARED } })).deleted).toBe(true);
+        expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.RESOLVE, arguments: { name: ALIAS_SHARED } }))).toMatchObject({ found: false });
+        const ownerAfterDel = await (await fetch(`${baseUrl}/api/aliases/${ALIAS_SHARED}`, { headers: userHeaders(OWNER_O) })).json() as { alias: { value: string } };
+        const p2AfterDel = await (await fetch(`${baseUrl}/api/aliases/${ALIAS_SHARED}`, { headers: userHeaders(PART_P2) })).json() as { alias: { value: string } };
+        expect(ownerAfterDel.alias.value).toBe('shared-val-OWNER');
+        expect(p2AfterDel.alias.value).toBe('shared-val-P2');
+        expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.SAVE, arguments: { name: ALIAS_SHARED, value: 'shared-val-P1' } })).saved).toBe(true);
 
         const pfOpen = mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN, arguments: { listenNode: NODE_C.nodeId, targetNode: NODE_E.nodeId, targetPort: echoPort, transport: PORT_FORWARD_TRANSPORT_PREF.RELAY } }));
         expect(pfOpen.status).toBe('ok');
@@ -1324,8 +1654,8 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_B2.id}`, {
       method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1), body: JSON.stringify({ command: 'x' }),
     })).status).toBe(403);
-    settleProcessTurnCleanly(PROJ1_MAIN);
-    recordScenario(3, 'Host A Participant P1 Turn (E, E2, C, D allowed; B, B2, F, G denied; alias & VM isolation)', 'PASS');
+    await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
+    recordScenario(3, 'Host A Participant P1 Turn (E, E2, C, D allowed; B, B2, F, G denied; alias save/delete & VM isolation)', 'PASS');
 
     await oWs.close();
     await p1Ws.close();
@@ -1366,72 +1696,69 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       recordScenario(4, 'Sequential Sender Switching O -> P1 -> P2 -> O Immediate Revocation & Narrow Scope', 'PASS');
 
       // ── Scenario 5: Real HookServer idle POST -> real daemon idle guard -> real ServerLink turn_authority.revoke ──
-      const idleHandler = (payload: { event?: string; session?: string }) => {
-        if (payload.event === 'idle' && payload.session === PROJ1_MAIN) {
-          timelineEmitter.emit(PROJ1_MAIN, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
-        }
-      };
-      hookListeners.add(idleHandler);
+      // Ensure async handleSend (`onTyped()`) has settled before the single HookServer `/notify` idle arrives,
+      // just like a real agent finishes processing a delivered prompt before firing its Stop hook.
+      await new Promise((r) => setTimeout(r, 200));
+      const idleReply = await daemonA.notifyIdle(PROJ1_MAIN);
+      expect(idleReply).toBe('ok');
+      // Real PROCESS_SHARED_MACHINE_IDLE_GUARD_MS (1500ms) in child daemon fires naturally and sends TURN_AUTHORITY_REVOKE via real ServerLink!
       try {
-        const hookCred = listSessions().find((s) => s.name === PROJ1_MAIN)?.hookCredential ?? '';
-        const hookRes = await fetch(`http://127.0.0.1:${hookServerInfo!.port}/notify`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', [HOOK_SESSION_CREDENTIAL_HEADER]: hookCred },
-          body: JSON.stringify({ event: 'idle', session: PROJ1_MAIN }),
-        });
-        expect(hookRes.status).toBe(200);
-        // Real PROCESS_SHARED_MACHINE_IDLE_GUARD_MS (1500ms) fires naturally and sends TURN_AUTHORITY_REVOKE via real ServerLink!
         await waitFor(
-          () => daemonA.sent.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gO2)),
-          5_000,
+          () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gO2)),
+          6_000,
           'real HookServer + idle-guard WS turn_authority.revoke emission',
         );
-        await waitFor(
-          async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO2) })).status === 403,
-          4_000,
-          'server grant revocation via real WS frame',
-        );
-      } finally {
-        hookListeners.delete(idleHandler);
+      } catch (err) {
+        throw new Error(`${(err as Error).message} diag=${await safeTurnDiag(daemonA, PROJ1_MAIN, 200)} frames=${daemonA.serverReceivedFromDaemon.map((m) => m.type).slice(-10).join(',')}`);
       }
+      await waitFor(
+        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO2) })).status === 403,
+        4_000,
+        'server grant revocation via real WS frame',
+      );
       recordScenario(5, 'Idle / Full-Tree Completion Instant Revocation via Real HookServer + ServerLink WS', 'PASS');
 
       // ── Scenario 6: Unified Main + Nested Sub-session Inheritance & Cross-Session Sender Switch ──
-      const gTreeO = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
-      markTreeSessionActive(PROJ1_NESTED); // Child/nested still running when main settles!
-      settleProcessTurnCleanly(PROJ1_MAIN);
-      expect(resolveSessionEffectiveSharedMachineAuthority({
+      await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
+      const gTreeONested = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_NESTED, actorKind: 'owner', settlePrevious: false });
+      // MAIN finishes via HookServer while NESTED remains active; wait past 1500ms idle guard and prove tree grant survives!
+      await daemonA.notifyIdle(PROJ1_MAIN);
+      await new Promise((r) => setTimeout(r, 1_800));
+      expect(await daemonA.inspectTreeSanitized(PROJ1_NESTED)).toMatchObject({ kind: 'owner', hasAuthority: true });
+      expect(daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeONested))).toBe(false);
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
         sessionName: PROJ1_NESTED,
-        identity: { sessionInstanceId: `inst-${PROJ1_NESTED}`, runtimeEpoch: `ep-${PROJ1_NESTED}` },
-      }).authority).toBe(gTreeO);
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_B.nodeId, command: 'echo nested-mcp-ok' } }))).toMatchObject({ outcome: 'completed', stdout: 'nested-mcp-ok\n' });
+        },
+      });
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_B.id}`, {
-        method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO), body: JSON.stringify({ command: 'echo nested-ok' }),
+        method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeONested), body: JSON.stringify({ command: 'echo nested-ok' }),
       })).status).toBe(200);
 
-      // Nested finishes -> entire tree becomes idle and revokes gTreeO over real WS!
-      markTreeSessionIdle(PROJ1_NESTED);
+      // Nested finishes -> entire tree becomes idle and revokes gTreeONested over real WS!
+      await daemonA.notifyIdle(PROJ1_NESTED);
       await waitFor(
-        () => daemonA.sent.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeO)),
-        4_000,
+        () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeONested)),
+        6_000,
         'nested idle revoke',
       );
       await waitFor(
-        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO) })).status === 403,
+        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeONested) })).status === 403,
         4_000,
         'nested server grant revocation',
       );
 
       // P1 sending directly to sub-session after MAIN completes switches the whole tree away from Owner O!
       const gTreeO2 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
-      settleProcessTurnCleanly(PROJ1_MAIN);
-      await waitFor(() => readActiveTreeAuthorityForSession(PROJ1_MAIN) === null, 2_000, 'MAIN settle before sub-session switch');
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
       const gSubP1 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_NESTED, actorKind: 'participant' });
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO2) })).status).toBe(403);
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_E.id}`, {
         method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gSubP1), body: JSON.stringify({ command: 'echo sub-p1' }),
       })).status).toBe(200);
-      settleProcessTurnCleanly(PROJ1_NESTED);
-      await waitFor(() => readActiveTreeAuthorityForSession(PROJ1_MAIN) === null, 2_000, 'NESTED settle');
+      await settleProcessTurnViaHook(daemonA, PROJ1_NESTED);
       recordScenario(6, 'Main + Child + Nested Sub-session Tree Inheritance & Cross-Session Switch', 'PASS');
 
       // ── Scenario 7: 3-Way Concurrent Projects on Host A (Project 1=O, Project 2=P1, Project 3=P2) ──
@@ -1447,7 +1774,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       expect([resO.status, resP1.status, resP2.status]).toEqual([200, 200, 200]);
 
       // Finish Project 2 -> P2 and O keep running cleanly while Project 2 grant dies!
-      settleProcessTurnCleanly(PROJ2_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ2_MAIN);
       await waitFor(
         async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gConcurrentP1) })).status === 403,
         4_000,
@@ -1455,35 +1782,50 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       );
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gConcurrentO) })).status).toBe(200);
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gConcurrentP2) })).status).toBe(200);
-      settleProcessTurnCleanly(PROJ1_MAIN);
-      settleProcessTurnCleanly(PROJ3_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ3_MAIN);
       recordScenario(7, 'Multi-Project Concurrent Turns on Same Host A Isolated by Tree', 'PASS');
 
       // ── Scenario 8: Real Interleaved Multi-Sender Fail-Closed (O + P1 AND P1 + P2 via Real Sends!) ──
       // Send to PROJ1_MAIN as O, then WITHOUT settling send to PROJ1_MAIN as P1 -> real bindProcessSharedMachineActivity detects overlap!
       await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
       await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_MAIN, actorKind: 'participant', settlePrevious: false });
-      expect(readActiveTreeAuthorityForSession(PROJ1_MAIN)?.kind).toBe('mixed');
-      expect(resolveSessionEffectiveSharedMachineAuthority({
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'mixed', hasAuthority: false });
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
         sessionName: PROJ1_MAIN,
-        identity: { sessionInstanceId: `inst-${PROJ1_MAIN}`, runtimeEpoch: `ep-${PROJ1_MAIN}` },
-      })).toMatchObject({ required: true, authority: null });
-      settleProcessTurnCleanly(PROJ1_MAIN);
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_B.nodeId, command: 'echo mixed-denied' } })).status).toBe('error');
+        },
+      });
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
 
       // P1 on PROJ1_MAIN + P2 on PROJ1_CHILD simultaneously -> mixed across tree!
       await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_MAIN, actorKind: 'participant' });
       await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p2Ws, sessionName: PROJ1_CHILD, actorKind: 'participant', settlePrevious: false });
-      expect(readActiveTreeAuthorityForSession(PROJ1_MAIN)?.kind).toBe('mixed');
-      expect(resolveSessionEffectiveSharedMachineAuthority({
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'mixed', hasAuthority: false });
+      expect(await daemonA.inspectTreeSanitized(PROJ1_NESTED)).toMatchObject({ kind: 'mixed', hasAuthority: false });
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
         sessionName: PROJ1_NESTED,
-        identity: { sessionInstanceId: `inst-${PROJ1_NESTED}`, runtimeEpoch: `ep-${PROJ1_NESTED}` },
-      })).toMatchObject({ required: true, authority: null });
-      settleProcessTurnCleanly(PROJ1_MAIN);
-      settleProcessTurnCleanly(PROJ1_CHILD);
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_E.nodeId, command: 'echo nested-mixed-denied' } })).status).toBe('error');
+        },
+      });
+      await daemonA.notifyIdle(PROJ1_MAIN);
+      await daemonA.notifyIdle(PROJ1_CHILD);
+      await waitFor(
+        async () => (await daemonA.inspectTreeSanitized(PROJ1_MAIN)) === null,
+        6_000,
+        'mixed tree idle settle',
+      );
       recordScenario(8, 'Interleaved Concurrent Same-Session & Tree Mixed Senders Fail-Closed', 'PASS');
     } finally {
       for (const s of [PROJ1_MAIN, PROJ1_CHILD, PROJ1_NESTED, PROJ2_MAIN, PROJ3_MAIN]) {
-        releaseProcessSharedMachineAuthority(s, { forceSettle: true });
+        await daemonA.notifyIdle(s).catch(() => {});
+      }
+      for (const s of [PROJ1_MAIN, PROJ2_MAIN, PROJ3_MAIN]) {
+        await waitFor(async () => (await daemonA.inspectTreeSanitized(s).catch(() => null)) === null, 6_000, `cleanup tree ${s}`).catch(() => {});
       }
       await Promise.all([oWs.close(), p1Ws.close(), p2Ws.close(), p1Proj2Ws.close(), p2Proj3Ws.close()]);
     }
@@ -1545,12 +1887,14 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       }
 
       for (const participant of [PART_P1, PART_P2]) {
-        const mcpServerName = `e2e-real-mcp-${participant.slice(-4)}`;
+        const pTag = participant.slice(-4).toLowerCase();
+        const mcpServerName = `e2e-real-mcp-${pTag}`;
         const mcpAddRes = await fetch(`${baseUrl}/api/agent-mcp/run?serverId=${HOST_A.id}`, {
           method: 'POST',
           headers: userHeaders(participant),
           body: JSON.stringify({
             action: 'add',
+            agents: ['claude-code'],
             server: { name: mcpServerName, transport: 'stdio', command: 'echo', args: ['hi'] },
           }),
         });
@@ -1565,22 +1909,46 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
         const mcpRmRes = await fetch(`${baseUrl}/api/agent-mcp/run?serverId=${HOST_A.id}`, {
           method: 'POST',
           headers: userHeaders(participant),
-          body: JSON.stringify({ action: 'remove', name: mcpServerName }),
+          body: JSON.stringify({ action: 'remove', agents: ['claude-code'], name: mcpServerName }),
         });
         expect(mcpRmRes.status).toBe(200);
         expect(await mcpRmRes.json()).toMatchObject({ ok: true });
+        const mcpListAfterRm = await fetch(`${baseUrl}/api/agent-mcp?serverId=${HOST_A.id}`, { headers: userHeaders(participant) });
+        expect(((await mcpListAfterRm.json()) as { servers: Array<{ name: string }> }).servers.map((s) => s.name)).not.toContain(mcpServerName);
 
         const skillsListRes = await fetch(`${baseUrl}/api/agent-skills?serverId=${HOST_A.id}`, { headers: userHeaders(participant) });
         expect(skillsListRes.status).toBe(200);
         expect(((await skillsListRes.json()) as { skills: Array<{ name: string }> }).skills.map((s) => s.name)).toContain('e2e-skill');
 
-        // POST /api/agent-skills/run is authorized through server -> daemon handleAgentSkillsCommand (never 403)
-        const skillsRunRes = await fetch(`${baseUrl}/api/agent-skills/run?serverId=${HOST_A.id}`, {
+        // Real Skills add -> list -> update -> remove -> list readback strictly inside isolated sandbox HOME/.agents/skills
+        const restSkillName = `rest-e2e-skill-${pTag}`;
+        const skillAddRes = await fetch(`${baseUrl}/api/agent-skills/run?serverId=${HOST_A.id}`, {
           method: 'POST',
           headers: userHeaders(participant),
-          body: JSON.stringify({ action: 'remove', names: ['nonexistent-e2e-skill'] }),
+          body: JSON.stringify({ action: 'add', source: 'e2e/benign-skills', names: [restSkillName] }),
         });
-        expect(skillsRunRes.status).toBe(200);
+        expect(skillAddRes.status).toBe(200);
+        expect(await skillAddRes.json()).toMatchObject({ ok: true });
+        const skillListAfterAdd = await fetch(`${baseUrl}/api/agent-skills?serverId=${HOST_A.id}`, { headers: userHeaders(participant) });
+        expect(((await skillListAfterAdd.json()) as { skills: Array<{ name: string }> }).skills.map((s) => s.name)).toContain(restSkillName);
+
+        const skillUpdateRes = await fetch(`${baseUrl}/api/agent-skills/run?serverId=${HOST_A.id}`, {
+          method: 'POST',
+          headers: userHeaders(participant),
+          body: JSON.stringify({ action: 'update', names: [restSkillName] }),
+        });
+        expect(skillUpdateRes.status).toBe(200);
+        expect(await skillUpdateRes.json()).toMatchObject({ ok: true });
+
+        const skillRmRes = await fetch(`${baseUrl}/api/agent-skills/run?serverId=${HOST_A.id}`, {
+          method: 'POST',
+          headers: userHeaders(participant),
+          body: JSON.stringify({ action: 'remove', names: [restSkillName] }),
+        });
+        expect(skillRmRes.status).toBe(200);
+        expect(await skillRmRes.json()).toMatchObject({ ok: true });
+        const skillListAfterRm = await fetch(`${baseUrl}/api/agent-skills?serverId=${HOST_A.id}`, { headers: userHeaders(participant) });
+        expect(((await skillListAfterRm.json()) as { skills: Array<{ name: string }> }).skills.map((s) => s.name)).not.toContain(restSkillName);
 
         // Even with whole-server participant share, REST upgrade/rename/delete STILL remain Owner-only (404)!
         expect((await fetch(`${baseUrl}/api/server/${HOST_A.id}/upgrade`, { method: 'POST', headers: userHeaders(participant), body: '{}' })).status).toBe(404);
@@ -1594,13 +1962,13 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       await revokeShare(db, { shareId: shWholeP2, serverId: HOST_A.id, now: Date.now() });
     }
 
-    // Participant P1 & P2 legitimate MCP capability_install & capability_manage + HookServer /notify anti-spoof during active participant turn
+    // Participant P1 & P2 legitimate MCP capability_install (MCP + Skill), capability_list, capability_manage + HookServer /notify anti-spoof
     const p1Ws = await openShareBrowserWs(PART_P1, SHARE_P1_P1);
     const p2Ws = await openShareBrowserWs(PART_P2, SHARE_P2_P3);
 
     const gP1 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_MAIN, actorKind: 'participant' });
 
-    const spoofed = await fetch(`http://127.0.0.1:${hookServerInfo!.port}/notify`, {
+    const spoofed = await fetch(`http://127.0.0.1:${daemonA.hookPort}/notify`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event: 'idle', session: PROJ1_MAIN }),
@@ -1608,47 +1976,60 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     expect(spoofed.status).toBe(403);
     expect(await spoofed.json()).toMatchObject({ error: HOOK_SESSION_CREDENTIAL_ERROR });
 
-    await withDaemonMcpClient({
-      host: HOST_A,
-      caller: { userId: PART_P1, sessionName: PROJ1_MAIN, projectName: `p1_${tag}` },
-      run: async (client) => {
-        const inst = mcpPayload(await client.callTool({
-          name: CAPABILITY_MCP_TOOL.INSTALL,
-          arguments: { kind: 'mcp', source: { kind: 'mcp_config', mcpConfig: { name: `p1-mcp-${tag}`, command: 'npx', args: ['echo'] } } },
-        }));
-        expect(inst.status).toBe('ok');
-        const skillInst = mcpPayload(await client.callTool({
-          name: CAPABILITY_MCP_TOOL.INSTALL,
-          arguments: { kind: 'skill', source: { kind: 'url', value: 'https://skills.example/p1-demo-skill' } },
-        }));
-        expect(['ok', 'error']).toContain(String(skillInst.status));
-        expect(String(skillInst.reason ?? skillInst.message ?? '')).not.toContain('forbidden');
-        const uninst = mcpPayload(await client.callTool({
-          name: CAPABILITY_MCP_TOOL.MANAGE,
-          arguments: { action: 'uninstall', kind: 'mcp', name: `p1-mcp-${tag}`, userIntent: 'remove p1 test mcp' },
-        }));
-        expect(uninst.status).toBe('ok');
-      },
-    });
+    const runParticipantCapChecks = async (sessionName: string, shortTag: string) => {
+      const mcpName = `${shortTag}-mcp-${tag}`;
+      const skillSlug = `${shortTag}-demo-skill`;
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
+        sessionName,
+        run: async (client) => {
+          const inst = mcpPayload(await client.callTool({
+            name: CAPABILITY_MCP_TOOL.INSTALL,
+            arguments: { kind: 'mcp', providers: ['claude-code'], source: { kind: 'mcp_config', mcpConfig: { name: mcpName, command: 'npx', args: ['echo'] } } },
+          }));
+          expect(inst.status).toBe('ok');
 
+          const mcpCheckRes = await fetch(`${baseUrl}/api/agent-mcp?serverId=${HOST_A.id}`, { headers: userHeaders(OWNER_O) });
+          expect(mcpCheckRes.status).toBe(200);
+          expect(((await mcpCheckRes.json()) as { servers: Array<{ name: string }> }).servers.map((s) => s.name)).toContain(mcpName);
+          const claudeJson = JSON.parse(readFileSync(join(daemonA.daemonDir, 'home', '.claude.json'), 'utf8')) as { mcpServers?: Record<string, unknown> };
+          expect(Object.keys(claudeJson.mcpServers ?? {})).toContain(mcpName);
+
+          const skillInst = mcpPayload(await client.callTool({
+            name: CAPABILITY_MCP_TOOL.INSTALL,
+            arguments: { kind: 'skill', source: { kind: 'url', value: `https://skills.example/${skillSlug}` } },
+          }));
+          expect(skillInst.status).toBe('ok');
+          expect(skillInst.skills as string[]).toContain(skillSlug);
+          expect(existsSync(join(daemonA.daemonDir, 'home', '.agents', 'skills', skillSlug, 'SKILL.md'))).toBe(true);
+          const skillCheckRes = await fetch(`${baseUrl}/api/agent-skills?serverId=${HOST_A.id}`, { headers: userHeaders(OWNER_O) });
+          expect(skillCheckRes.status).toBe(200);
+          expect(((await skillCheckRes.json()) as { skills: Array<{ name: string }> }).skills.map((s) => s.name)).toContain(skillSlug);
+
+          // Owner server-level capability inventory (`/api/capabilities`, denyParticipant: true) stays forbidden during participant turn!
+          const capList = mcpPayload(await client.callTool({
+            name: CAPABILITY_MCP_TOOL.LIST,
+            arguments: { kind: 'mcp' },
+          }));
+          expect(capList).toMatchObject({ status: 'error', reason: 'forbidden' });
+
+          const uninst = mcpPayload(await client.callTool({
+            name: CAPABILITY_MCP_TOOL.MANAGE,
+            arguments: { action: 'uninstall', kind: 'mcp', name: mcpName, userIntent: `remove ${shortTag} test mcp` },
+          }));
+          expect(uninst.status).toBe('ok');
+          const mcpAfterUninst = await fetch(`${baseUrl}/api/agent-mcp?serverId=${HOST_A.id}`, { headers: userHeaders(OWNER_O) });
+          expect(((await mcpAfterUninst.json()) as { servers: Array<{ name: string }> }).servers.map((s) => s.name)).not.toContain(mcpName);
+          const claudeJsonAfter = JSON.parse(readFileSync(join(daemonA.daemonDir, 'home', '.claude.json'), 'utf8')) as { mcpServers?: Record<string, unknown> };
+          expect(Object.keys(claudeJsonAfter.mcpServers ?? {})).not.toContain(mcpName);
+        },
+      });
+    };
+
+    await runParticipantCapChecks(PROJ1_MAIN, 'p1');
     const gP2 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p2Ws, sessionName: PROJ3_MAIN, actorKind: 'participant' });
-    await withDaemonMcpClient({
-      host: HOST_A,
-      caller: { userId: PART_P2, sessionName: PROJ3_MAIN, projectName: `p3_${tag}` },
-      run: async (client) => {
-        const inst2 = mcpPayload(await client.callTool({
-          name: CAPABILITY_MCP_TOOL.INSTALL,
-          arguments: { kind: 'mcp', source: { kind: 'mcp_config', mcpConfig: { name: `p2-mcp-${tag}`, command: 'npx', args: ['echo'] } } },
-        }));
-        expect(inst2.status).toBe('ok');
-        const uninst2 = mcpPayload(await client.callTool({
-          name: CAPABILITY_MCP_TOOL.MANAGE,
-          arguments: { action: 'uninstall', kind: 'mcp', name: `p2-mcp-${tag}`, userIntent: 'remove p2 test mcp' },
-        }));
-        expect(uninst2.status).toBe('ok');
-      },
-    });
-    recordScenario(9, 'Admin Escalation Blocks, Strict resolveServerRole (clone blocked), /notify Spoof, P1+P2 MCP/Skills', 'PASS');
+    await runParticipantCapChecks(PROJ3_MAIN, 'p2');
+    recordScenario(9, 'Admin Escalation Blocks, Strict resolveServerRole (clone blocked), /notify Spoof, P1+P2 MCP/Skills & Capabilities', 'PASS');
 
     // ── Scenario 10: Deep Zero Persistence Proof (BOTH While Active AND After Revocation!) ──
     // Both gP1 (PROJ1_MAIN) and gP2 (PROJ3_MAIN) are ACTIVE right now! Scan every PG table, every disk file, SQLite, and logs!
@@ -1664,20 +2045,28 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     // Confirm all 3 simultaneous active grants work before disconnect
     for (const [label, tok] of [['gP1', gP1], ['gP2', gP2], ['gPreDcOwner', gPreDcOwner]] as const) {
       const r = await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, tok) });
-      if (r.status !== 200) throw new Error(`Scenario 11 ${label} failed (${r.status}): ${await r.text()} treeP1=${JSON.stringify(readActiveTreeAuthorityForSession(PROJ1_MAIN))} revokes=${JSON.stringify(daemonA.sent.filter((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE))}`);
+      if (r.status !== 200) throw new Error(`Scenario 11 ${label} failed: ${await safeTurnDiag(daemonA, PROJ1_MAIN, r.status)}`);
       expect(r.status).toBe(200);
     }
 
     // ── Scenario 11: Real ServerLink.disconnect() Sweep Across MULTIPLE Active Turns (Zero Manual Revoke Call!) ──
     try {
-      await daemonA.disconnect();
+      await daemonA.disconnectLink();
       for (const deadGrant of [gP1, gP2, gPreDcOwner]) {
         expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, deadGrant) })).status).toBe(403);
       }
-      // Active participant trees retain fail-closed provenance (`authority: null`); Owner tree is removed completely!
-      expect(readActiveTreeAuthorityForSession(PROJ1_MAIN)).toMatchObject({ kind: 'participant', authority: null });
-      expect(readActiveTreeAuthorityForSession(PROJ2_MAIN)).toBeNull();
-      expect(readActiveTreeAuthorityForSession(PROJ3_MAIN)).toMatchObject({ kind: 'participant', authority: null });
+      // Active participant trees retain fail-closed provenance (`hasAuthority: false`); Owner tree is removed completely!
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'participant', hasAuthority: false });
+      expect(await daemonA.inspectTreeSanitized(PROJ2_MAIN)).toBeNull();
+      expect(await daemonA.inspectTreeSanitized(PROJ3_MAIN)).toMatchObject({ kind: 'participant', hasAuthority: false });
+
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_E.nodeId, command: 'echo dc-denied' } })).status).toBe('error');
+        },
+      });
 
       // Post-revocation deep scan across all PG tables, disk files, SQLite, logs!
       await assertZeroPersistenceAnywhere([gP1, gP2, gPreDcOwner]);
@@ -1686,11 +2075,14 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
 
       await Promise.all([p1Ws.close(), p2Ws.close(), oWs.close()]);
     } finally {
-      // Reconnect Host A real ServerLink cleanly for Scenarios 12–16
+      // Reconnect Host A real ServerLink cleanly and settle lingering trees for Scenarios 12–16
+      await daemonA.reconnectLink();
       for (const s of [PROJ1_MAIN, PROJ1_CHILD, PROJ1_NESTED, PROJ2_MAIN, PROJ3_MAIN]) {
-        releaseProcessSharedMachineAuthority(s, { forceSettle: true });
+        await daemonA.notifyIdle(s).catch(() => {});
       }
-      daemonA = await startRealHostDaemon(HOST_A.id, HOST_A.token, true);
+      for (const s of [PROJ1_MAIN, PROJ2_MAIN, PROJ3_MAIN]) {
+        await waitFor(async () => (await daemonA.inspectTreeSanitized(s).catch(() => null)) === null, 6_000, `reconnect settle ${s}`).catch(() => {});
+      }
     }
   }, 60_000);
 
@@ -1708,7 +2100,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
 
       const gO = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
       const oMachRes = await fetch(`${baseUrl}/api/machines`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gO) });
-      if (!oMachRes.ok) throw new Error(`Scenario 12 GET /api/machines failed (${oMachRes.status}): ${await oMachRes.text()} tree=${JSON.stringify(readActiveTreeAuthorityForSession(PROJ1_MAIN))} revokes=${JSON.stringify(daemonA.sent.filter((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE).slice(-3))}`);
+      if (!oMachRes.ok) throw new Error(`Scenario 12 GET /api/machines failed: ${await safeTurnDiag(daemonA, PROJ1_MAIN, oMachRes.status)}`);
       const oIds = ((await oMachRes.json()) as { machines: Array<{ serverId: string }> }).machines.map((m) => m.serverId);
 
       expect(oIds).not.toContain(NODE_B.id);
@@ -1737,7 +2129,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_B.id}`, {
         method: 'POST', headers: daemonHttpHeaders(HOST_X.id, HOST_X.token), body: JSON.stringify({ command: 'echo hostx-ok' }),
       })).status).toBe(200);
-      settleProcessTurnCleanly(PROJ1_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
       recordScenario(12, 'Owner Self-Protection Toggle ON (common-group C allowed; B, B2, direct D isolated; UI/Host X intact)', 'PASS');
 
       // ── Scenario 13: P1 enables toggle ON on Host A while P2 stays OFF ──
@@ -1780,18 +2172,20 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       await fetch(`${baseUrl}/api/server/${HOST_A.id}/my-private-device-policy`, {
         method: 'PATCH', headers: userHeaders(PART_P1), body: JSON.stringify({ blockPrivateDevices: false }),
       });
-      settleProcessTurnCleanly(PROJ1_MAIN);
-      settleProcessTurnCleanly(PROJ3_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ3_MAIN);
       recordScenario(13, 'Symmetric Per-User Protection P1 ON (E isolated, multi-group E2 kept) vs P2 OFF (F allowed)', 'PASS');
 
-      // ── Scenario 14: Multi-participant independent share revocation (live turns & new shares!) ──
+      // ── Scenario 14: Multi-participant independent share revocation (live grants immediately 403 for revoked user while sibling stays 200!) ──
       const gP1_live = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Proj2Ws, sessionName: PROJ2_MAIN, actorKind: 'participant' });
       const gP2_live = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p2Proj3Ws, sessionName: PROJ3_MAIN, actorKind: 'participant' });
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_live) })).status).toBe(200);
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP2_live) })).status).toBe(200);
 
-      // Revoking P1's Project 2 share does NOT break P2's already-running live turn OR new WS tickets/turns!
+      // Revoking P1's Project 2 share IMMEDIATELY invalidates P1's already-active live grant gP1_live (403) while P2's live grant & new turns stay 200!
       await revokeShare(db, { shareId: `sh-p1-p2-${tag}`, serverId: HOST_A.id, now: Date.now() });
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_live) })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/machines`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_live) })).status).toBe(403);
       expect((await fetch(`${baseUrl}/api/shares/ws-ticket`, {
         method: 'POST', headers: userHeaders(PART_P1), body: JSON.stringify({ target: SHARE_P1_P2 }),
       })).status).toBe(403);
@@ -1799,19 +2193,25 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       const p2NewTurn = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p2Proj3Ws, sessionName: PROJ3_MAIN, actorKind: 'participant' });
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, p2NewTurn) })).status).toBe(200);
 
-      // Restore P1 share, then revoke P2's Project 3 share -> P1 continues unaffected!
+      // Restore P1 share + start live P1 grant, then revoke P2's Project 3 share -> P2's active live grant p2NewTurn IMMEDIATELY dies (403) while P1 stays 200!
       await createOrUpdateShare(db, { id: `sh-p1-p2-${tag}`, target: SHARE_P1_P2, targetUserId: PART_P1, role: 'participant', createdBy: OWNER_O, now: Date.now() });
+      const gP1_live2 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Proj2Ws, sessionName: PROJ2_MAIN, actorKind: 'participant' });
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_live2) })).status).toBe(200);
+
       await revokeShare(db, { shareId: `sh-p2-p3-${tag}`, serverId: HOST_A.id, now: Date.now() });
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, p2NewTurn) })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/machines`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, p2NewTurn) })).status).toBe(403);
       expect((await fetch(`${baseUrl}/api/shares/ws-ticket`, {
         method: 'POST', headers: userHeaders(PART_P2), body: JSON.stringify({ target: SHARE_P2_P3 }),
       })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_live2) })).status).toBe(200);
       const p1SecondTurn = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Proj2Ws, sessionName: PROJ2_MAIN, actorKind: 'participant' });
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, p1SecondTurn) })).status).toBe(200);
       await createOrUpdateShare(db, { id: `sh-p2-p3-${tag}`, target: SHARE_P2_P3, targetUserId: PART_P2, role: 'participant', createdBy: OWNER_O, now: Date.now() });
 
-      settleProcessTurnCleanly(PROJ2_MAIN);
-      settleProcessTurnCleanly(PROJ3_MAIN);
-      recordScenario(14, 'Independent Share Revocation Preserves Sibling Live Turns and Subsequent Shares', 'PASS');
+      await settleProcessTurnViaHook(daemonA, PROJ2_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ3_MAIN);
+      recordScenario(14, 'Independent Share Revocation Immediately Invalidates Revoked Active Grant While Preserving Sibling Live Turns', 'PASS');
     } finally {
       await Promise.all([oWs.close(), p1Ws.close(), p1Proj2Ws.close(), p2Proj3Ws.close()]);
     }
@@ -1874,7 +2274,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
         resolvedAliases: p1ResolvedOwner,
       }));
       await waitFor(
-        () => daemonA.sent.some((m) => m.type === 'command.ack' && m.commandId === p1BadCmdId && m.status === 'error' && m.error === ALIAS_REASONS.UNRESOLVED_FAILCLOSED),
+        () => daemonA.serverReceivedFromDaemon.some((m) => m.type === 'command.ack' && m.commandId === p1BadCmdId && m.status === 'error' && m.error === ALIAS_REASONS.UNRESOLVED_FAILCLOSED),
         6_000,
         'alias unresolved failclosed error ack',
       );
@@ -1928,7 +2328,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
 
       const gP1_matrix = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_MAIN, actorKind: 'participant' });
       const p1TurnMachinesRes = await fetch(`${baseUrl}/api/machines`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_matrix) });
-      if (!p1TurnMachinesRes.ok) throw new Error(`Scenario 16 GET /api/machines failed (${p1TurnMachinesRes.status}): ${await p1TurnMachinesRes.text()} tree=${JSON.stringify(readActiveTreeAuthorityForSession(PROJ1_MAIN))}`);
+      if (!p1TurnMachinesRes.ok) throw new Error(`Scenario 16 GET /api/machines failed: ${await safeTurnDiag(daemonA, PROJ1_MAIN, p1TurnMachinesRes.status)}`);
       expect(p1TurnMachinesRes.status).toBe(200);
       const p1TurnMachines = ((await p1TurnMachinesRes.json()) as {
         machines: Array<{ serverId: string; execEnabled: boolean }>;
@@ -1938,8 +2338,8 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       expect(p1TurnMachines.find((m) => m.serverId === NODE_G.id)).toMatchObject({ execEnabled: false });
 
       await withDaemonMcpClient({
-        host: HOST_A,
-        caller: { userId: PART_P1, sessionName: PROJ1_MAIN, projectName: `p1_${tag}` },
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
         run: async (client) => {
           // Node C (multi-group) — exec, GUI, send_file, fetch_file
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_C.nodeId, command: 'echo c-p1' } }))).toMatchObject({ outcome: 'completed', stdout: 'c-p1\n' });
@@ -1985,8 +2385,8 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       expect(p2TurnMachines.find((m) => m.serverId === NODE_G.id)).toMatchObject({ execEnabled: false });
 
       await withDaemonMcpClient({
-        host: HOST_A,
-        caller: { userId: PART_P2, sessionName: PROJ1_MAIN, projectName: `p1_${tag}` },
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
         run: async (client) => {
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_C.nodeId, command: 'echo c-p2' } }))).toMatchObject({ outcome: 'completed', stdout: 'c-p2\n' });
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: NODE_C.nodeId, tool: 'list_apps' } }))).toMatchObject({ outcome: 'completed' });
@@ -2005,13 +2405,37 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
         method: 'POST', headers: userHeaders(PART_P2), body: JSON.stringify({ path: join(sandbox.fsRoot, NODE_C.id) }),
       });
       expect(p2Fl.status).toBe(200);
+      expect((await fetch(`${baseUrl}/api/server/${NODE_C.id}/machine-file-list`, {
+        method: 'POST', headers: userHeaders(VIEWER_V), body: JSON.stringify({ path: join(sandbox.fsRoot, NODE_C.id) }),
+      })).status).toBe(403);
 
-      // Removing P2 from Team 1 IMMEDIATELY revokes P2's access to Node C (403) while P1 keeps access to C (even after removing C from Team 2)!
+      // Step A: Removing Node C from Team 2 while P2 stays in Team 1 -> P2 RETAINS access via Team 1!
+      await removeFromGroup(NODE_C.id, TEAM_2);
+      expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_C.id}`, {
+        method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP2_c), body: JSON.stringify({ command: 'echo c-p2-still-team1' }),
+      })).status).toBe(200);
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_C.nodeId, command: 'echo c-p2-mcp-team1' } }))).toMatchObject({ outcome: 'completed', stdout: 'c-p2-mcp-team1\n' });
+        },
+      });
+
+      // Step B: Removing P2 from Team 1 -> P2 IMMEDIATELY loses access (403 & excluded from LIST_MACHINES) while P1 keeps access!
       await db.execute('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [TEAM_1, PART_P2]);
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_C.id}`, {
         method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP2_c), body: JSON.stringify({ command: 'blocked-after-rm' }),
       })).status).toBe(403);
-      await removeFromGroup(NODE_C.id, TEAM_2);
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
+        run: async (client) => {
+          expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_C.nodeId, command: 'blocked-mcp' } })).status).toBe('error');
+          const lm = mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES, arguments: { includeOffline: true } }));
+          expect((lm.machines as Array<{ name: string }>).map((m) => m.name)).not.toContain(NODE_C.nodeId);
+        },
+      });
       const gP1_c = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_MAIN, actorKind: 'participant' });
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_C.id}`, {
         method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gP1_c), body: JSON.stringify({ command: 'echo p1-still-team1' }),
@@ -2020,8 +2444,8 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       // 4) Owner O ALSO respects NODE_G exec_enabled=false across ALL 4 operations!
       await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
       await withDaemonMcpClient({
-        host: HOST_A,
-        caller: { userId: OWNER_O, sessionName: PROJ1_MAIN, projectName: `p1_${tag}` },
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
         run: async (client) => {
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_G.nodeId, command: 'blocked-g' } }))).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.EXEC_DISABLED });
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL, arguments: { machine: NODE_G.nodeId, tool: 'click', arguments: { x: 1, y: 1 } } }))).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.EXEC_DISABLED });
@@ -2029,9 +2453,10 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE, arguments: { machine: NODE_G.nodeId, sourcePath: join(sandbox.fsRoot, NODE_G.id, 'node-marker.txt'), destinationPath: join(sandbox.root, 'g-o-nope.txt') } }))).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.EXEC_DISABLED });
         },
       });
-      settleProcessTurnCleanly(PROJ1_MAIN);
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
       recordScenario(16, 'Complete P1/P2/O/V × C/D/G Operation Parity & Exec-Off Matrix + Dynamic Group Removal', 'PASS');
     } finally {
+      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN).catch(() => {});
       await Promise.all([oWs.close(), p1Ws.close(), p2Ws.close(), p1ShellWs.close(), p2ShellWs.close(), viewerWs.close()]);
     }
   }, 60_000);
