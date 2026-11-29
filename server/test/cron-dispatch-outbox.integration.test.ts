@@ -700,9 +700,11 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     await settleEnteredPromise;
 
     // B's frame has been written on WS, and PG still holds B in 'sending'
-    expect(fakeWs.sent).toHaveLength(1);
-    const sentFrame = JSON.parse(fakeWs.sent[0]!) as { executionId: string };
-    const execBId = sentFrame.executionId;
+    const cronFrames = fakeWs.sent
+      .map((s) => JSON.parse(s) as { type?: string; executionId?: string })
+      .filter((m) => m.type === 'cron.dispatch');
+    expect(cronFrames).toHaveLength(1);
+    const execBId = cronFrames[0]!.executionId!;
     expect(execBId).toBeTruthy();
 
     // Legacy daemon emits fast job-only receipt (NO executionId) BEFORE PG settle finishes
