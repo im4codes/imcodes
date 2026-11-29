@@ -1080,7 +1080,15 @@ interface ComposerUploadActionProps {
   directLabel: string;
   relayLabel: string;
   menuLabel: string;
+  preferAlignRight: boolean;
+  preferOpenDown?: boolean;
   preventPointerBlur?: boolean;
+}
+
+interface UploadMenuPlacement {
+  align: 'left' | 'right';
+  vertical: 'up' | 'down';
+  maxWidth?: number;
 }
 
 function ComposerUploadAction({
@@ -1098,9 +1106,80 @@ function ComposerUploadAction({
   directLabel,
   relayLabel,
   menuLabel,
+  preferAlignRight,
+  preferOpenDown = false,
   preventPointerBlur = false,
 }: ComposerUploadActionProps) {
   const preventFocusLoss = preventPointerBlur ? (e: { preventDefault(): void }) => e.preventDefault() : undefined;
+  const menuElRef = useRef<HTMLDivElement>(null);
+  const [placement, setPlacement] = useState<UploadMenuPlacement | null>(null);
+
+  useLayoutEffect(() => {
+    if (!uploadMenuOpen || disabled || !r2RelayAvailable) {
+      setPlacement(null);
+      return;
+    }
+    const updatePlacement = () => {
+      const anchorEl = menuRef.current;
+      const menuEl = menuElRef.current;
+      if (!anchorEl || !menuEl || typeof window === 'undefined') return;
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const menuRect = menuEl.getBoundingClientRect();
+      let clipLeft = 0;
+      let clipTop = 0;
+      let clipRight = window.innerWidth || document.documentElement.clientWidth || 0;
+      let clipBottom = window.innerHeight || document.documentElement.clientHeight || 0;
+      for (let el = anchorEl.parentElement; el && el !== document.documentElement; el = el.parentElement) {
+        const style = window.getComputedStyle(el);
+        const overflowX = `${style.overflow} ${style.overflowX}`;
+        const overflowY = `${style.overflow} ${style.overflowY}`;
+        if (!/(hidden|clip|auto|scroll)/.test(`${overflowX} ${overflowY}`)) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        if (/(hidden|clip|auto|scroll)/.test(overflowX)) {
+          clipLeft = Math.max(clipLeft, rect.left);
+          clipRight = Math.min(clipRight, rect.right);
+        }
+        if (/(hidden|clip|auto|scroll)/.test(overflowY)) {
+          clipTop = Math.max(clipTop, rect.top);
+          clipBottom = Math.min(clipBottom, rect.bottom);
+        }
+      }
+      if ((anchorRect.width === 0 && anchorRect.height === 0) || clipRight <= clipLeft || clipBottom <= clipTop) {
+        setPlacement({
+          align: preferAlignRight ? 'right' : 'left',
+          vertical: preferOpenDown ? 'down' : 'up',
+        });
+        return;
+      }
+      const rightwardSpace = Math.max(0, clipRight - anchorRect.left);
+      const leftwardSpace = Math.max(0, anchorRect.right - clipLeft);
+      const menuWidth = menuRect.width || 168;
+      let align: 'left' | 'right' = preferAlignRight ? 'right' : 'left';
+      if (align === 'left' && rightwardSpace < menuWidth && leftwardSpace > rightwardSpace) {
+        align = 'right';
+      } else if (align === 'right' && leftwardSpace < menuWidth && rightwardSpace > leftwardSpace) {
+        align = 'left';
+      }
+      const chosenWidthSpace = align === 'left' ? rightwardSpace : leftwardSpace;
+      const maxWidth = chosenWidthSpace > 8 ? Math.floor(chosenWidthSpace - 4) : undefined;
+
+      const upwardSpace = Math.max(0, anchorRect.top - clipTop);
+      const downwardSpace = Math.max(0, clipBottom - anchorRect.bottom);
+      const neededHeight = (menuRect.height || 84) + 6;
+      let vertical: 'up' | 'down' = preferOpenDown ? 'down' : 'up';
+      if (vertical === 'up' && upwardSpace < neededHeight && downwardSpace > upwardSpace) {
+        vertical = 'down';
+      } else if (vertical === 'down' && downwardSpace < neededHeight && upwardSpace > downwardSpace) {
+        vertical = 'up';
+      }
+      setPlacement({ align, vertical, ...(maxWidth !== undefined ? { maxWidth } : {}) });
+    };
+    updatePlacement();
+    window.addEventListener('resize', updatePlacement);
+    return () => window.removeEventListener('resize', updatePlacement);
+  }, [uploadMenuOpen, disabled, r2RelayAvailable, preferAlignRight, preferOpenDown, menuRef]);
+
   if (!r2RelayAvailable) {
     return (
       <button
@@ -1116,6 +1195,14 @@ function ComposerUploadAction({
       </button>
     );
   }
+  const activeAlign = placement?.align ?? (preferAlignRight ? 'right' : 'left');
+  const activeVertical = placement?.vertical ?? (preferOpenDown ? 'down' : 'up');
+  const menuStyle = placement?.maxWidth !== undefined
+    ? {
+        maxWidth: `${placement.maxWidth}px`,
+        ...(placement.maxWidth < 168 ? { minWidth: '0px' } : {}),
+      }
+    : undefined;
   return (
     <div ref={menuRef} class="composer-upload-menu-anchor">
       <button
@@ -1134,7 +1221,9 @@ function ComposerUploadAction({
       </button>
       {uploadMenuOpen && !disabled && (
         <div
-          class="composer-upload-menu"
+          ref={menuElRef}
+          class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+          style={menuStyle}
           role="menu"
           data-testid="composer-upload-menu"
           aria-label={menuLabel}
@@ -9765,11 +9854,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
     + Number(showEmbeddedAttachmentButton);
   const uploadDisabled = inputDisabled || uploading;
+  useLayoutEffect(() => {
+    setUploadMenuOpen(false);
+  }, [serverId, activeSession?.name]);
   useEffect(() => {
     if (!r2RelayAvailable || uploadDisabled || !serverId) {
       setUploadMenuOpen(false);
     }
-  }, [r2RelayAvailable, uploadDisabled, serverId, activeSession?.name]);
+  }, [r2RelayAvailable, uploadDisabled, serverId]);
   useLayoutEffect(() => {
     if (!uploadMenuOpen) return;
     const handlePointerOutside = (e: Event) => {
@@ -12457,6 +12549,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   directLabel={t('upload.upload_file')}
                   relayLabel={t('r2_relay.upload_btn')}
                   menuLabel={t('upload.upload_menu')}
+                  preferAlignRight={isMobileLayout}
+                  preferOpenDown={isMobileLayout && mobileComposerExpanded}
                   preventPointerBlur
                 />
               )}
@@ -12481,6 +12575,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 directLabel={t('upload.upload_file')}
                 relayLabel={t('r2_relay.upload_btn')}
                 menuLabel={t('upload.upload_menu')}
+                preferAlignRight={isMobileLayout}
+                preferOpenDown={false}
                 preventPointerBlur
               />
             )}
@@ -12540,6 +12636,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 directLabel={t('upload.upload_file')}
                 relayLabel={t('r2_relay.upload_btn')}
                 menuLabel={t('upload.upload_menu')}
+                preferAlignRight={isMobileLayout}
               />
             )}
           </>

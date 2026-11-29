@@ -2403,7 +2403,7 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.cc-preset-env-val-input\s*\{[^}]*width:\s*100%[^}]*min-width:\s*0/);
   });
 
-  it('positions the unified + upload menu above composer with viewport bounds and flips downward in mobile-expanded mode', () => {
+  it('positions the unified + upload menu rightward on desktop, leftward/downward on mobile, with clip-aware modifier overrides', () => {
     const anchorRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu-anchor\s*\{[^}]*\}/)?.[0] ?? '';
     expect(anchorRule).toMatch(/position:\s*relative/);
     expect(anchorRule).toMatch(/display:\s*inline-flex/);
@@ -2411,10 +2411,15 @@ describe('styles.css regression contracts', () => {
     const menuRule = cssWithoutComments.match(/(?:^|\n)\.composer-upload-menu\s*\{[^}]*\}/)?.[0] ?? '';
     expect(menuRule).toMatch(/position:\s*absolute/);
     expect(menuRule).toMatch(/bottom:\s*calc\(100%\s*\+\s*6px\)/);
-    expect(menuRule).toMatch(/right:\s*0/);
+    expect(menuRule).toMatch(/left:\s*0/);
+    expect(menuRule).toMatch(/right:\s*auto/);
     expect(menuRule).toMatch(/max-width:\s*calc\(var\(--imcodes-ui-vw,\s*100vw\)\s*-\s*24px\)/);
 
+    expect(cssWithoutComments).toMatch(/\.composer-upload-menu\.is-align-right\s*\{[^}]*left:\s*auto[^}]*right:\s*0/);
+    expect(cssWithoutComments).toMatch(/\.composer-upload-menu\.is-open-down\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)/);
+
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
-    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.composer-upload-menu\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)/);
+    expect(mobileBlocks).toMatch(/\.composer-upload-menu\s*\{[^}]*left:\s*auto[^}]*right:\s*0/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.composer-upload-menu\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)[^}]*left:\s*auto[^}]*right:\s*0/);
   });
 });

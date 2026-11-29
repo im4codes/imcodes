@@ -1583,7 +1583,8 @@ html.native-ios-mac .chat-dl-btn {
 .composer-upload-menu {
   position: absolute;
   bottom: calc(100% + 6px);
-  right: 0;
+  left: 0;
+  right: auto;
   z-index: 60;
   min-width: 168px;
   max-width: calc(var(--imcodes-ui-vw, 100vw) - 24px);
@@ -1595,6 +1596,22 @@ html.native-ios-mac .chat-dl-btn {
   background: linear-gradient(175deg, rgba(17, 27, 45, 0.98) 0%, rgba(10, 16, 27, 0.98) 100%);
   border: 1px solid rgba(125, 211, 252, 0.28);
   box-shadow: 0 12px 28px rgba(2, 6, 23, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.composer-upload-menu.is-align-left {
+  left: 0;
+  right: auto;
+}
+.composer-upload-menu.is-align-right {
+  left: auto;
+  right: 0;
+}
+.composer-upload-menu.is-open-up {
+  bottom: calc(100% + 6px);
+  top: auto;
+}
+.composer-upload-menu.is-open-down {
+  bottom: auto;
+  top: calc(100% + 6px);
 }
 .composer-upload-menu-item {
   width: 100%;
@@ -3547,9 +3564,23 @@ html.native-ios-mac .chat-dl-btn {
     bottom: auto;
     transform: none;
   }
+  .composer-upload-menu {
+    left: auto;
+    right: 0;
+  }
   .controls-composer-mobile-expanded .composer-upload-menu {
     bottom: auto;
     top: calc(100% + 6px);
+    left: auto;
+    right: 0;
+  }
+  .controls-composer-mobile-expanded .composer-upload-menu.is-align-left {
+    left: 0;
+    right: auto;
+  }
+  .controls-composer-mobile-expanded .composer-upload-menu.is-open-up {
+    bottom: calc(100% + 6px);
+    top: auto;
   }
   .controls-composer-mobile-expanded .btn-voice-embedded,
   .controls-composer-mobile-expanded .btn-attachment-embedded { height: 34px; }

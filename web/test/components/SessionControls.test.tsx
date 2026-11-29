@@ -12803,4 +12803,175 @@ afterEach(() => {
     }
   });
 
+  it('closes the open + upload menu when switching activeSession or serverId across upload-capable scopes and reopens on the new scope', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
+    directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
+      ok: true,
+      attachment: { id: 'att-switch', serverId: 'srv-b', daemonPath: '/tmp/switch.txt' },
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+      const { rerender } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+
+      // Switch session within the same upload-capable server -> menu must close unconditionally.
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-b' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Re-opening works on the switched session.
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+
+      // Switch serverId with identical session name -> menu must also close unconditionally.
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-b"
+          activeSession={makeSession({ name: 'session-b' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Re-open on srv-b and verify relay upload targets srv-b cleanly.
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const file = new File(['switch-content'], 'switch.txt', { type: 'text/plain' });
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+          serverId: 'srv-b',
+          file,
+          preferRelay: true,
+        }));
+      });
+    } finally {
+      directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
+      setServerR2RelayEnabled(false);
+    }
+  });
+
+  it('keeps the + upload menu inside desktop .session-pane and dragged .subsession-window clip bounds', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+
+    const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    let clipRect = { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 };
+    let anchorRect = { left: 61, top: 750, right: 93, bottom: 782, width: 32, height: 32 };
+    const menuSize = { width: 168, height: 84 };
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('session-pane') || this.classList.contains('subsession-window')) {
+        return { ...clipRect, x: clipRect.left, y: clipRect.top, toJSON: () => clipRect } as DOMRect;
+      }
+      if (this.classList.contains('composer-upload-menu-anchor')) {
+        return { ...anchorRect, x: anchorRect.left, y: anchorRect.top, toJSON: () => anchorRect } as DOMRect;
+      }
+      if (this.classList.contains('composer-upload-menu')) {
+        const isRight = this.classList.contains('is-align-right');
+        const isDown = this.classList.contains('is-open-down');
+        const left = isRight ? anchorRect.right - menuSize.width : anchorRect.left;
+        const top = isDown ? anchorRect.bottom + 6 : anchorRect.top - 6 - menuSize.height;
+        const rect = {
+          left,
+          top,
+          right: left + menuSize.width,
+          bottom: top + menuSize.height,
+          width: menuSize.width,
+          height: menuSize.height,
+        };
+        return { ...rect, x: rect.left, y: rect.top, toJSON: () => rect } as DOMRect;
+      }
+      return originalGetBoundingClientRect.call(this);
+    });
+
+    try {
+      setServerR2RelayEnabled(true);
+
+      // 1) Desktop left-edge process composer (anchor x=61..93): expands rightward (x=61..229), never x=-75!
+      const paneHost = document.createElement('div');
+      paneHost.className = 'session-pane';
+      paneHost.style.overflow = 'hidden';
+      document.body.appendChild(paneHost);
+
+      const { unmount } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-clip"
+          activeSession={makeSession({ name: 'desktop-left', runtimeType: 'process' })}
+          quickData={makeQuickData() as any}
+        />,
+        { container: paneHost },
+      );
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      const leftMenu = screen.getByTestId('composer-upload-menu');
+      expect(leftMenu.classList.contains('is-align-left')).toBe(true);
+      expect(leftMenu.classList.contains('is-open-up')).toBe(true);
+      const leftRect = leftMenu.getBoundingClientRect();
+      expect(leftRect.left).toBeGreaterThanOrEqual(clipRect.left);
+      expect(leftRect.right).toBeLessThanOrEqual(clipRect.right);
+      expect(leftRect.top).toBeGreaterThanOrEqual(clipRect.top);
+      unmount();
+      paneHost.remove();
+
+      // 2) Dragged floating SubSessionWindow near top-right boundary: flips leftward and downward cleanly!
+      clipRect = { left: 960, top: 8, right: 1272, bottom: 260, width: 312, height: 252 };
+      anchorRect = { left: 1220, top: 38, right: 1252, bottom: 70, width: 32, height: 32 };
+      const winHost = document.createElement('div');
+      winHost.className = 'subsession-window';
+      winHost.style.overflow = 'hidden';
+      document.body.appendChild(winHost);
+
+      render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-clip"
+          activeSession={makeSession({ name: 'sub-dragged', runtimeType: 'transport' })}
+          quickData={makeQuickData() as any}
+        />,
+        { container: winHost },
+      );
+
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      const draggedMenu = screen.getByTestId('composer-upload-menu');
+      expect(draggedMenu.classList.contains('is-align-right')).toBe(true);
+      expect(draggedMenu.classList.contains('is-open-down')).toBe(true);
+      const draggedRect = draggedMenu.getBoundingClientRect();
+      expect(draggedRect.left).toBeGreaterThanOrEqual(clipRect.left);
+      expect(draggedRect.right).toBeLessThanOrEqual(clipRect.right);
+      expect(draggedRect.top).toBeGreaterThanOrEqual(clipRect.top);
+      expect(draggedRect.bottom).toBeLessThanOrEqual(clipRect.bottom);
+      winHost.remove();
+    } finally {
+      rectSpy.mockRestore();
+      setServerR2RelayEnabled(false);
+    }
+  });
+
 });
