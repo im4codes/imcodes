@@ -249,6 +249,10 @@ export interface AcpCliProviderProfile {
   strictModelSelection?: boolean;
   /** Preferred default model for brand-new sessions when supported by the catalogue. */
   defaultModel?: string;
+  /** Default timeout (ms) for session/new, session/load, and session/resume RPCs
+   *  when neither KimiSdkProviderOptions.sessionRpcTimeoutMs nor
+   *  IMCODES_ACP_SESSION_RPC_TIMEOUT_MS is set. */
+  defaultSessionRpcTimeoutMs?: number;
   runtimeSubagent?: {
     provider: SdkSubagentProvider;
     providerKind: SdkSubagentProviderKind;
@@ -2251,7 +2255,11 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   private resolveSessionRpcTimeoutMs(): number {
-    return readAcpTimeoutOption(this.acpTimeoutOptions.sessionRpcTimeoutMs, 'IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS);
+    return readAcpTimeoutOption(
+      this.acpTimeoutOptions.sessionRpcTimeoutMs,
+      'IMCODES_ACP_SESSION_RPC_TIMEOUT_MS',
+      this.profile.defaultSessionRpcTimeoutMs ?? DEFAULT_ACP_SESSION_RPC_TIMEOUT_MS,
+    );
   }
 
   private resolveModeModelRpcTimeoutMs(): number {

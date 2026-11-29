@@ -25,7 +25,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, writeFile, readFile, rm, mkdir, unlink, appendFile, rename } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
+import { AGY_ACP_SESSION_RPC_TIMEOUT_MS, AgyAcpProvider, createAgyProvider, supportsAgyAcp } from '../../src/agent/providers/agy-acp.js';
 import { AgySdkProvider, resolveAgyBinary } from '../../src/agent/providers/agy-sdk.js';
 import { extractAgyBackgroundTaskLogPath, KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
 import { AGENT_DELEGATION_NOTIFICATION_RESULTS } from '../../shared/agent-delegation.js';
@@ -7133,6 +7133,34 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
       expect(rows.filter((r) => r.method === 'session/resume')).toHaveLength(0);
     } finally {
       evictSpy.mockRestore();
+    }
+  });
+
+  it('uses a wider 90s default session RPC timeout for AgyAcpProvider while honoring env/explicit overrides and failing closed', async () => {
+    expect(AGY_ACP_SESSION_RPC_TIMEOUT_MS).toBe(90_000);
+    const defaultAgy = new AgyAcpProvider();
+    expect((defaultAgy as any).resolveSessionRpcTimeoutMs()).toBe(90_000);
+
+    const defaultKimi = new KimiSdkProvider();
+    expect((defaultKimi as any).resolveSessionRpcTimeoutMs()).toBe(30_000);
+
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '8000');
+    expect((defaultAgy as any).resolveSessionRpcTimeoutMs()).toBe(8000);
+
+    const explicitOverride = new AgyAcpProvider(undefined, { sessionRpcTimeoutMs: 120 });
+    expect((explicitOverride as any).resolveSessionRpcTimeoutMs()).toBe(120);
+
+    // Verify fail-closed newSession timeout still appends AGY_NATIVE_START_RECOVERY_HINT and does not retry a duplicate session.
+    vi.stubEnv('IMCODES_ACP_SESSION_RPC_TIMEOUT_MS', '150');
+    const { provider, root, requests } = await setup();
+    const id = await route(provider, 'deck_test_agy_env_timeout');
+    const newHoldFile = path.join(root, 'rpc.jsonl.new-hold');
+    await writeFile(newHoldFile, 'hold');
+    try {
+      await expect(provider.send(id, 'cold-timeout')).rejects.toThrow(AGY_NATIVE_START_RECOVERY_HINT);
+      expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(1);
+    } finally {
+      await rm(newHoldFile, { force: true }).catch(() => {});
     }
   });
 });

@@ -93,6 +93,7 @@ export interface TaskPairLiveness {
   participantRecoveryCount?: number;
   participantRecoveryAttempts?: number;
   participantRecoveryLastAt?: number;
+  participantRecoveryEpisodeKey?: string;
   participantRecoveryEscalatedAt?: number;
   /** Runtime/restart identity for the last recovery state message delivered. */
   participantRecoveryRestartId?: string;
@@ -1284,6 +1285,7 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     ...(Number.isFinite(Number(raw.participantRecoveryCount)) ? { participantRecoveryCount: Number(raw.participantRecoveryCount) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryAttempts)) ? { participantRecoveryAttempts: Number(raw.participantRecoveryAttempts) } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryLastAt)) ? { participantRecoveryLastAt: Number(raw.participantRecoveryLastAt) } : {}),
+    ...(typeof raw.participantRecoveryEpisodeKey === 'string' ? { participantRecoveryEpisodeKey: raw.participantRecoveryEpisodeKey } : {}),
     ...(Number.isFinite(Number(raw.participantRecoveryEscalatedAt)) ? { participantRecoveryEscalatedAt: Number(raw.participantRecoveryEscalatedAt) } : {}),
     ...(typeof raw.participantRecoveryRestartId === 'string' ? { participantRecoveryRestartId: raw.participantRecoveryRestartId } : {}),
     ...(typeof raw.participantObservedExecutorEpoch === 'string' ? { participantObservedExecutorEpoch: raw.participantObservedExecutorEpoch } : {}),

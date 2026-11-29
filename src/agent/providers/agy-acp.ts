@@ -18,12 +18,15 @@ import logger from '../../util/logger.js';
 import { AgySdkProvider, resolveAgyBinary } from './agy-sdk.js';
 import { KimiSdkProvider, type AcpCliProviderProfile, type KimiSdkProviderOptions } from './kimi-sdk.js';
 
+export const AGY_ACP_SESSION_RPC_TIMEOUT_MS = 90_000;
+
 const PROFILE: AcpCliProviderProfile = {
   id: AGY_SDK_PROVIDER_ID,
   displayName: 'Antigravity',
   binary: AGY_CLI_BINARY,
   args: [AGY_ACP_COMMAND, '--stdio', AGY_CLI_FLAG.SKIP_PERMISSIONS],
   defaultModel: AGY_DEFAULT_MODEL_ID,
+  defaultSessionRpcTimeoutMs: AGY_ACP_SESSION_RPC_TIMEOUT_MS,
   approval: 'auto-allow',
   loadFailure: 'error',
   resumeWithoutReplay: true,

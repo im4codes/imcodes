@@ -361,6 +361,112 @@ describe('task-pair heartbeat, replacement and queue', () => {
     expect(attempts).toBe(3);
     expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(1);
     expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(1);
+
+    // Advancing past multiple 5-minute windows without a state/epoch/activity change must NOT wipe notified or spam Brain.
+    await tick(10);
+    await flush();
+    expect(attempts).toBe(3);
+    expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(1);
+    expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(1);
+
+    // Once the participant transitions to a new runtimeEpoch/updatedAt after the window, recovery may run again.
+    upsertSession(session(EXEC, 'w1', { state: 'error', error: 'new crash', runtimeEpoch: 'epoch_new', updatedAt: now }));
+    await tick(1);
+    await flush();
+    expect(attempts).toBe(4);
+    expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(2);
+  });
+
+  it('does not recover idle acting participants waiting on Brain (needs_input, blocked, or pending decision)', async () => {
+    const prevHealth = process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
+    process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = '1000';
+    try {
+      let restarts = 0;
+      automation = new TaskPairAutomation({
+        now: () => now,
+        isBusy: () => false,
+        restartParticipant: async () => { restarts += 1; return false; },
+        importLegacy: () => undefined,
+      });
+      taskPairService.setScheduler(automation);
+
+      // 1. needs_input flag
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        taskId: 'WAIT-NI', brain: BRAIN, status: 'working', flags: ['needs_input'],
+        flagSides: { needs_input: 'executor' }, round: 1, blocking: ['P0'], previousAuditors: [],
+        capCounts: {}, capRound: 0, createdAt: now, updatedAt: now, executor: EXEC, auditor: AUD,
+      } satisfies TaskPairState);
+      // 2. blocked flag
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        taskId: 'WAIT-BLK', brain: BRAIN, status: 'working', flags: ['blocked'],
+        flagSides: { blocked: 'executor' }, round: 1, blocking: ['P0'], previousAuditors: [],
+        capCounts: {}, capRound: 0, createdAt: now, updatedAt: now, executor: EXEC, auditor: AUD,
+      } satisfies TaskPairState);
+      // 3. unanswered current-round decision request (even without blocked/needs_input flag)
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        taskId: 'WAIT-DEC', brain: BRAIN, status: 'working', flags: [],
+        flagSides: {}, round: 1, blocking: ['P0'], previousAuditors: [],
+        capCounts: {}, capRound: 0, createdAt: now, updatedAt: now, executor: EXEC, auditor: AUD,
+      } satisfies TaskPairState);
+      getTaskPairStore().recordDecision({
+        project: PROJECT, taskId: 'WAIT-DEC', round: 1, kind: 'request',
+        author: EXEC, question: 'Which option?',
+        conclusion: 'awaiting_brain_choice',
+        summary: 'Need Brain choice', at: now, idempotencyKey: 'dec-wait-1',
+      });
+
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', state: 'idle', updatedAt: now }));
+      sent = [];
+      now += 6 * 60_000;
+      await automation.tick();
+      await flush();
+
+      expect(restarts).toBe(0);
+      expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(0);
+    } finally {
+      if (prevHealth === undefined) delete process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
+      else process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = prevHealth;
+    }
+  });
+
+  it('never runs tmux restart on idle transport sessions and notifies errored transport sessions at most once per unchanged episode', async () => {
+    const prevHealth = process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
+    process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = '1000';
+    try {
+      // Production scheduler path (no restartParticipant override).
+      automation = new TaskPairAutomation({
+        now: () => now,
+        isBusy: () => false,
+        importLegacy: () => undefined,
+      });
+      taskPairService.setScheduler(automation);
+
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'idle', updatedAt: now }));
+      marker(BRAIN, `<!-- IMCODES_TASK DISPATCH TR-IDLE executor=${EXEC} auditor=${AUD} -->`);
+      await flush();
+      sent = [];
+
+      // Healthy idle transport session past health threshold must not trigger participant-recovery-failed.
+      await tick(3);
+      await flush();
+      expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(0);
+
+      // Errored transport session emits participant-recovery-failed once across many 5-minute windows until state/epoch/activity changes.
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'error', error: 'CONFIG_ERROR', runtimeEpoch: 'ep-1', updatedAt: now }));
+      await tick(10); // 60 minutes across 10 ticks
+      await flush();
+      expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(1);
+      expect(sentTo(BRAIN, 'participant-recovery-cap')).toHaveLength(0);
+
+      // Advancing runtimeEpoch/updatedAt for a distinct episode emits once for the new episode.
+      upsertSession(session(EXEC, 'w1', { runtimeType: 'transport', agentType: 'claude-code-sdk', state: 'error', error: 'CONFIG_ERROR', runtimeEpoch: 'ep-2', updatedAt: now }));
+      await tick(3);
+      await flush();
+      expect(sentTo(BRAIN, 'participant-recovery-failed')).toHaveLength(2);
+    } finally {
+      if (prevHealth === undefined) delete process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS;
+      else process.env.IMCODES_TASK_PAIR_PARTICIPANT_HEALTH_MS = prevHealth;
+    }
   });
 
   it('queues a named participant held by another pair, then starts it when that pair ends', async () => {
