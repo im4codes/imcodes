@@ -5592,4 +5592,45 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       globalThis.ResizeObserver = prevResizeObserver;
     }
   });
+
+  it('renders independent Relay Download button iff isServerR2RelayEnabled() and passes preferRelay=true', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    try {
+      setServerR2RelayEnabled(false);
+      const { ws } = makeWsFactory();
+      const view = render(
+        <FileBrowser
+          ws={ws}
+          mode="file-single"
+          layout="panel"
+          initialPath="/home/user"
+          serverId="srv-1"
+          sessionName="deck_project_brain"
+          initialPreview={{ status: 'ok', path: '/home/user/report.pdf', content: 'preview', downloadId: 'preview-handle' }}
+          onConfirm={vi.fn()}
+        />,
+      );
+      expect(view.queryByTestId('fb-r2-download-btn')).toBeNull();
+
+      await act(async () => {
+        setServerR2RelayEnabled(true);
+      });
+
+      const r2Btn = view.getByTestId('fb-r2-download-btn');
+      fireEvent.click(r2Btn);
+      await waitFor(() => expect(directFileTransferMocks.downloadPreviewWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+        ws,
+        serverId: 'srv-1',
+        previewHandle: 'preview-handle',
+        preferRelay: true,
+      })));
+
+      directFileTransferMocks.downloadPreviewWithDirectFallback.mockClear();
+      fireEvent.click(view.getByRole('button', { name: 'upload.download_file' }));
+      await waitFor(() => expect(directFileTransferMocks.downloadPreviewWithDirectFallback).toHaveBeenCalledTimes(1));
+      expect(directFileTransferMocks.downloadPreviewWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+    } finally {
+      setServerR2RelayEnabled(false);
+    }
+  });
 });

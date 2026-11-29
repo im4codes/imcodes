@@ -2565,10 +2565,23 @@ export async function uploadFile(
   signal?: AbortSignal,
   sessionName?: string,
   destinationDirectory?: string,
+  options?: { skipR2Fallback?: boolean; preferRelay?: boolean },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
-    if (isR2RelaySelected() && !destinationDirectory) {
-      const relayResult = await tryUploadR2File(serverId, file, onProgress, clientUploadId, signal, sessionName, destinationDirectory);
+    const useR2 = !options?.skipR2Fallback
+      && !destinationDirectory
+      && (options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+    if (useR2) {
+      const relayResult = await tryUploadR2File(
+        serverId,
+        file,
+        onProgress,
+        clientUploadId,
+        signal,
+        sessionName,
+        destinationDirectory,
+        { allowServerR2: Boolean(options?.preferRelay) },
+      );
       if (relayResult) return relayResult;
     }
     let highestProgress = -1;
@@ -3073,14 +3086,27 @@ async function triggerAttachmentBrowserAnchor(
   document.body.removeChild(anchor);
 }
 
+function isR2TerminalError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof Error && error.name === 'AbortError') return true;
+  if (error instanceof ApiError && (
+    error.status === 403 || error.message.includes(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN)
+  )) {
+    return true;
+  }
+  return false;
+}
+
 export async function downloadAttachment(
   serverId: string,
   attachmentId: string,
   sessionName?: string,
   signal?: AbortSignal,
+  options?: { preferRelay?: boolean },
 ): Promise<void> {
   throwIfDownloadAborted(signal);
-  if (isR2RelaySelected()) {
+  const useR2 = Boolean(options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected());
+  if (useR2) {
     let relayTransfer: string | undefined;
     let transferSignal: AbortSignal | undefined;
     const relayAbort = new AbortController();
@@ -3096,7 +3122,7 @@ export async function downloadAttachment(
           transferSignal.addEventListener('abort', abortRelay, { once: true });
         }
         reportR2Preparation(relayTransfer, progress);
-      });
+      }, { allowServerR2: Boolean(options?.preferRelay) });
       if (r2Url) {
         await handoffR2Download(r2Url, relaySignal);
         if (relayTransfer) completeDownloadTransfer(relayTransfer, true);
@@ -3104,7 +3130,10 @@ export async function downloadAttachment(
       }
     } catch (error) {
       if (relayTransfer) failDownloadTransfer(relayTransfer, relaySignal.aborted);
-      throw error;
+      if (isR2TerminalError(error, relaySignal) || !options?.preferRelay) {
+        throw error;
+      }
+      // Explicit relay download falls through to HTTP attachment download when R2 prep fails non-terminally.
     } finally {
       transferSignal?.removeEventListener('abort', abortRelay);
       signal?.removeEventListener('abort', abortRelay);
@@ -3130,6 +3159,7 @@ export async function downloadAttachmentToCenter(
   suggestedName?: string,
   sessionName?: string,
   preselectedDestination?: DirectPreviewDownloadDestination | null,
+  options?: { preferRelay?: boolean },
 ): Promise<void> {
   const displayName = suggestedName?.trim() || attachmentId;
   let destination = preselectedDestination;
@@ -3155,10 +3185,10 @@ export async function downloadAttachmentToCenter(
       return;
     }
     try {
-      if (isR2RelaySelected()) {
+      if (options?.preferRelay ? isServerR2RelayEnabled() : isR2RelaySelected()) {
         const r2Url = await prepareR2AttachmentDownload(serverId, attachmentId, sessionName, signal, (progress) => {
           reportR2Preparation(transfer.id, progress, signal);
-        });
+        }, { allowServerR2: Boolean(options?.preferRelay) });
         if (r2Url) {
           if (!destination) {
             updateDownloadTransfer(transfer.id, DOWNLOAD_TRANSFER_ROUTE.BROWSER, DOWNLOAD_TRANSFER_STATUS.PREPARING, Date.now(), signal);
@@ -4243,8 +4273,10 @@ async function runR2StepWithLifecycleRecovery<T>(
 
 export async function tryUploadR2File(serverId: string, file: File, onProgress?: (pct: number) => void,
   clientUploadId?: string, signal?: AbortSignal, sessionName?: string, destinationDirectory?: string,
+  options?: { allowServerR2?: boolean },
 ): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> {
-  if (!isR2RelaySelected() || destinationDirectory) return null;
+  const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
+  if (!allowed || destinationDirectory) return null;
   if (signal?.aborted) throw new DOMException('upload_canceled', 'AbortError');
   const lifecycleState = createUploadLifecycleRecoveryState();
   const root = withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, sessionName);
@@ -4287,8 +4319,11 @@ export async function tryUploadR2File(serverId: string, file: File, onProgress?:
   return result;
 }
 export async function prepareR2AttachmentDownload(serverId: string, attachmentId: string, sessionName?: string,
-  signal?: AbortSignal, onProgress?: (progress: R2RelayProgress) => void): Promise<string | null> {
-  if (!isR2RelaySelected()) return null;
+  signal?: AbortSignal, onProgress?: (progress: R2RelayProgress) => void,
+  options?: { allowServerR2?: boolean },
+): Promise<string | null> {
+  const allowed = options?.allowServerR2 ? isServerR2RelayEnabled() : isR2RelaySelected();
+  if (!allowed) return null;
   const response = await rawFetch(withSessionName(`/api/server/${encodeURIComponent(serverId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/${encodeURIComponent(attachmentId)}`, sessionName), { method: 'POST', signal });
   if (response.status === 204 || response.status === 404) return null;
   if (!response.ok) throw new ApiError(response.status, await response.text());

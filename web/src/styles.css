@@ -2082,6 +2082,7 @@ html.native-ios-mac .chat-dl-btn {
 .controls-input-disabled { opacity: 0.4; pointer-events: none; }
 .controls-input.controls-input-with-trailing-1 { padding-right: 54px; }
 .controls-input.controls-input-with-trailing-2 { padding-right: 96px; }
+.controls-input.controls-input-with-trailing-3 { padding-right: 138px; }
 /* ── Desktop composer: one box, controls tucked underneath ────────────────
    The buttons live in the DOM as SIBLINGS of `.controls-composer`, not inside
    it, so this needs no markup change: letting `.controls` wrap and giving the

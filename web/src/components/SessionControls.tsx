@@ -22,6 +22,7 @@ import { ConfirmButton } from './ConfirmButton.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
+import { isServerR2RelayEnabled, subscribeR2RelayState } from '../r2-relay-preference.js';
 import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SupervisionHeartbeatBadge } from './SupervisionHeartbeatBadge.js';
 import * as VoiceInput from './VoiceInput.js';
@@ -3347,6 +3348,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [voiceNotepadDraftScope, voiceOpen]);
   // File upload state
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const relayFileInputRef = useRef<HTMLInputElement>(null);
+  const [r2RelayAvailable, setR2RelayAvailable] = useState(isServerR2RelayEnabled);
+  useEffect(() => {
+    setR2RelayAvailable(isServerR2RelayEnabled());
+    return subscribeR2RelayState(() => {
+      setR2RelayAvailable(isServerR2RelayEnabled());
+    });
+  }, []);
   const [uploadSnapshot, setUploadSnapshot] = useState(() => getComposerUploadSnapshot(composerUploadKey));
   const uploadRows = uploadSnapshot.uploads;
   // A row is pending until its resolved daemon path is attached to the
@@ -8645,6 +8654,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       fromPersistedStore?: boolean;
       autoRetryEpoch?: string;
       autoRetryCount?: number;
+      preferRelay?: boolean;
     }>,
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
@@ -8668,6 +8678,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         clientUploadId,
         fromPersistedStore: !!entry.fromPersistedStore,
         autoRetryCount: entry.autoRetryCount ?? 0,
+        preferRelay: !!entry.preferRelay,
         item: {
           id,
           name: entry.file.name || 'file',
@@ -8698,7 +8709,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // subset in `prepared` order before the transient row becomes `done`.
     const completedAttachments = new Map<string, ComposerAttachmentRecord>();
     const uploadedAttachments = await Promise.all(prepared.map(async (entry): Promise<ComposerAttachmentRecord | null> => {
-      const { file: initialFile, clientUploadId, fromPersistedStore, autoRetryCount, item: uploadItem } = entry;
+      const { file: initialFile, clientUploadId, fromPersistedStore, autoRetryCount, preferRelay, item: uploadItem } = entry;
       let effectiveFile = initialFile;
       const attemptStartEpoch = getComposerUploadWakeEpoch();
       const abortController = new AbortController();
@@ -8749,6 +8760,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           ...(uploadSessionName ? { sessionName: uploadSessionName } : {}),
           file: effectiveFile,
           clientUploadId,
+          ...(preferRelay ? { preferRelay: true } : {}),
           onProgress: (pct) => {
             updateComposerUploadProgress(uploadKey, uploadItem.id, pct);
           },
@@ -8882,8 +8894,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return successfulAttachments.length > 0;
   }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, isShareScopedSession, serverId, t, ws]);
 
-  const uploadAttachmentFiles = useCallback(async (files: readonly File[]): Promise<boolean> => (
-    startComposerUploads(files.map((file) => ({ file })))
+  const uploadAttachmentFiles = useCallback(async (
+    files: readonly File[],
+    options?: { preferRelay?: boolean },
+  ): Promise<boolean> => (
+    startComposerUploads(files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })))
   ), [startComposerUploads]);
 
 
@@ -9222,10 +9237,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     pending.resolve('rejected');
   }, []);
 
-  const handleFileUpload = useCallback(async (files: FileList | null) => {
+  const handleFileUpload = useCallback(async (
+    files: FileList | null,
+    options?: { preferRelay?: boolean },
+  ) => {
     if (!files || files.length === 0) return;
     closeQuickSuggestions();
-    await uploadAttachmentFiles(Array.from(files));
+    await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
 
   const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
@@ -9597,15 +9615,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const showEmbeddedVoiceButton = isMobileLayout && VoiceInput.isAvailable() && (inlineDesktopVoice || !hasText);
+  const showRelayUploadButton = !!serverId && r2RelayAvailable;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
     && mobileComposerMultiline
     && !mobileComposerExpanded;
+  const showMobileStackedRelayUploadButton = showMobileStackedAttachmentButton && showRelayUploadButton;
   const showEmbeddedAttachmentButton = isMobileLayout
     && !!serverId
     && !showMobileStackedAttachmentButton;
-  const embeddedComposerActionCount = Number(showEmbeddedVoiceButton) + Number(showEmbeddedAttachmentButton);
+  const showEmbeddedRelayUploadButton = isMobileLayout
+    && showRelayUploadButton
+    && !showMobileStackedRelayUploadButton;
+  const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
+    + Number(showEmbeddedAttachmentButton)
+    + Number(showEmbeddedRelayUploadButton);
   const deliveryModeLabel = directAppendMode
     ? t('session.delivery_mode_append')
     : t('session.delivery_mode_queue');
@@ -12258,6 +12283,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   {uploading ? '…' : '\u{1F4CE}'}
                 </button>
               )}
+              {showEmbeddedRelayUploadButton && (
+                <button
+                  type="button"
+                  class="btn btn-voice btn-attachment-embedded"
+                  data-testid="composer-r2-upload-btn"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={() => relayFileInputRef.current?.click()}
+                  disabled={inputDisabled || uploading}
+                  title={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
+                  aria-label={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
+                >
+                  {uploading ? '…' : 'R2↑'}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -12274,6 +12313,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 aria-label={uploading ? t('upload.uploading') : t('upload.upload_file')}
               >
                 {uploading ? '…' : '\u{1F4CE}'}
+              </button>
+            )}
+            {showMobileStackedRelayUploadButton && (
+              <button
+                type="button"
+                class="btn btn-voice btn-attachment-mobile-stacked"
+                data-testid="composer-r2-upload-btn"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => relayFileInputRef.current?.click()}
+                disabled={inputDisabled || uploading}
+                title={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
+                aria-label={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
+              >
+                {uploading ? '…' : 'R2↑'}
               </button>
             )}
             <button
@@ -12302,15 +12355,44 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 input.value = '';
               }}
             />
+            {r2RelayAvailable && (
+              <input
+                ref={relayFileInputRef}
+                data-testid="composer-r2-upload-input"
+                type="file"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const input = e.target as HTMLInputElement;
+                  void handleFileUpload(input.files, { preferRelay: true });
+                  input.value = '';
+                }}
+              />
+            )}
             {!isMobileLayout && (
-              <button
-                class="btn btn-voice"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={inputDisabled || uploading}
-                title={uploading ? t('upload.uploading') : t('upload.upload_file')}
-              >
-                {uploading ? '...' : '\u{1F4CE}'}
-              </button>
+              <>
+                <button
+                  class="btn btn-voice"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={inputDisabled || uploading}
+                  title={uploading ? t('upload.uploading') : t('upload.upload_file')}
+                >
+                  {uploading ? '...' : '\u{1F4CE}'}
+                </button>
+                {r2RelayAvailable && (
+                  <button
+                    type="button"
+                    class="btn btn-voice"
+                    data-testid="composer-r2-upload-btn"
+                    onClick={() => relayFileInputRef.current?.click()}
+                    disabled={inputDisabled || uploading}
+                    title={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
+                    aria-label={uploading ? t('upload.uploading') : t('r2_relay.upload_btn')}
+                  >
+                    {uploading ? '...' : 'R2↑'}
+                  </button>
+                )}
+              </>
             )}
           </>
         )}

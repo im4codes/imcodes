@@ -5662,8 +5662,10 @@
   },
   "r2_relay": {
     "route": "R2",
-    "enable": "Usar retransmisión de archivos R2",
-    "hint": "Opcional: requiere R2 configurado por el administrador. Desactivado por defecto; subidas y descargas usan R2 si está disponible. Los objetos caducan a las 12 horas.",
+    "enable": "Preferir R2 para descargas",
+    "hint": "Opcional: requiere R2 configurado por el administrador. Siempre se intenta conexión directa P2P primero con respaldo automático a R2; activar esta opción prioriza R2 para descargas (o usa los botones dedicados de subida/descarga por retransmisión). Los objetos caducan a las 12 horas.",
+    "upload_btn": "Subida por retransmisión",
+    "download_btn": "Descarga por retransmisión",
     "preparing": "Subiendo a R2 antes de descargar",
     "estimating": "Estimando espera…",
     "eta": "Quedan unos {{seconds}} s"

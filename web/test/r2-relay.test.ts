@@ -135,7 +135,7 @@ describe('R2 user routing and progress', () => {
     expect(fetchMock.mock.calls[1]![1]).toMatchObject({ credentials: 'omit' });
   });
 
-  it('routes a selected R2 upload before WebRTC and clears the upload retry identity on success', async () => {
+  it('routes an explicit preferRelay upload before WebRTC and clears the upload retry identity on success', async () => {
     saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
     fetchMock.mockResolvedValueOnce(Response.json({ id: 'ticket', url: 'https://r2.example/signed-put' }))
       .mockResolvedValueOnce(Response.json({ ok: true, attachment: { id: 'attachment' } }));
@@ -146,7 +146,7 @@ describe('R2 user routing and progress', () => {
     }
     vi.stubGlobal('XMLHttpRequest', Xhr);
     const { uploadFileWithDirectFallback } = await import('../src/direct-file-transfer.js');
-    expect((await uploadFileWithDirectFallback({ ws: {} as never, serverId: 'srv', file: new File(['x'], 'r2.txt') })).attachment.id).toBe('attachment');
+    expect((await uploadFileWithDirectFallback({ ws: {} as never, serverId: 'srv', file: new File(['x'], 'r2.txt'), preferRelay: true })).attachment.id).toBe('attachment');
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -302,6 +302,60 @@ describe('R2 user routing and progress', () => {
     } finally {
       setVisibility('visible');
       lifecycle.resetUploadLifecycleForTests();
+    }
+  });
+
+  it('supports explicit preferRelay and allowServerR2 bypass when local download toggle is unchecked', async () => {
+    // Toggle is OFF (readFileRelayMode === DIRECT), server has R2 enabled
+    expect(isR2RelaySelected()).toBe(false);
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ id: 't-explicit', url: 'https://r2.example/put-explicit' }))
+      .mockResolvedValueOnce(Response.json({ ok: true, attachment: { id: 'att-explicit' } }));
+    class Xhr {
+      upload = {}; status = 200; onload?: () => void;
+      open = vi.fn(); setRequestHeader = vi.fn(); abort = vi.fn();
+      send() { this.onload?.(); }
+    }
+    vi.stubGlobal('XMLHttpRequest', Xhr);
+
+    const { uploadFileWithDirectFallback, downloadPreviewWithDirectFallback } = await import('../src/direct-file-transfer.js');
+    const up = await uploadFileWithDirectFallback({
+      ws: {} as never,
+      serverId: 'srv',
+      file: new File(['explicit'], 'explicit.txt'),
+      preferRelay: true,
+    });
+    expect(up.attachment.id).toBe('att-explicit');
+
+    // Controlled-node destinationDirectory still skips R2 even with allowServerR2
+    expect(await tryUploadR2File('srv', new File(['x'], 'c.txt'), undefined, undefined, undefined, undefined, '/tmp/dir', { allowServerR2: true })).toBeNull();
+
+    // Explicit preferRelay download without checked toggle
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ phase: R2_RELAY_PHASE.READY, url: 'https://r2.example/get-explicit' }) + '\n'));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      await downloadPreviewWithDirectFallback({
+        ws: {} as never,
+        serverId: 'srv',
+        previewHandle: 'h-explicit',
+        destination: null,
+        preferRelay: true,
+      });
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]![0]).toContain('/api/server/srv/r2-relay/downloads/h-explicit');
+
+      // Non-403 error on explicit preferRelay downloadAttachment falls back to browser anchor, while 403 still rejects
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValueOnce(new Response('r2 down', { status: 503 }));
+      await downloadAttachment('srv', 'h-fallback', undefined, undefined, { preferRelay: true });
+      expect(click).toHaveBeenCalledTimes(2);
+
+      fetchMock.mockReset();
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ phase: R2_RELAY_PHASE.ERROR, error: 'sensitive_path_forbidden' }) + '\n'));
+      await expect(downloadAttachment('srv', 'h-denied', undefined, undefined, { preferRelay: true })).rejects.toMatchObject({ status: 403 });
+    } finally {
+      click.mockRestore();
     }
   });
 });

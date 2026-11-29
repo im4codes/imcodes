@@ -1349,4 +1349,26 @@ describe('generic i18n coverage guard', () => {
     expect(titles.es).toBe('IM.codes — Estación Full-Stack de IA · Tu Escuadrón de IA');
     expect(titles.ru).toBe('IM.codes — Full-Stack AI-платформа · Твой AI-отряд');
   });
+
+  it('keeps all r2_relay keys present with full parity across all 7 locales', () => {
+    const keys = [
+      'r2_relay.route',
+      'r2_relay.enable',
+      'r2_relay.hint',
+      'r2_relay.upload_btn',
+      'r2_relay.download_btn',
+      'r2_relay.preparing',
+      'r2_relay.estimating',
+      'r2_relay.eta',
+    ];
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      for (const key of keys) {
+        const val = readPath(messages, key);
+        expect(typeof val, `${locale}:${key}`).toBe('string');
+        expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
+      }
+      expect(String(readPath(messages, 'r2_relay.eta'))).toContain('{{seconds}}');
+    }
+  });
 });

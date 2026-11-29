@@ -12641,4 +12641,68 @@ afterEach(() => {
     expect(document.querySelectorAll('.quote-badge')).toHaveLength(1);
   });
 
+  it('renders independent Relay Upload button iff serverId && isServerR2RelayEnabled() and passes preferRelay=true', async () => {
+    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
+    directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
+      ok: true,
+      attachment: { id: 'att-r2-btn', serverId: 'srv-r2', daemonPath: '/tmp/r2.txt' },
+    });
+
+    try {
+      setServerR2RelayEnabled(false);
+      const { container } = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-r2"
+          activeSession={makeSession({ name: 'r2-session' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
+      expect(screen.queryByTestId('composer-r2-upload-input')).toBeNull();
+
+      await act(async () => {
+        setServerR2RelayEnabled(true);
+      });
+
+      const r2Btn = screen.getByTestId('composer-r2-upload-btn');
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const r2ClickSpy = vi.spyOn(r2Input, 'click');
+      fireEvent.click(r2Btn);
+      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+
+      const file = new File(['r2-content'], 'relay.txt', { type: 'text/plain' });
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [file] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledWith(expect.objectContaining({
+          serverId: 'srv-r2',
+          file,
+          preferRelay: true,
+        }));
+      });
+
+      // Normal upload button still omits preferRelay
+      directFileTransferMocks.uploadFileWithDirectFallback.mockClear();
+      const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
+      const normalFile = new File(['direct-content'], 'direct.txt', { type: 'text/plain' });
+      Object.defineProperty(normalInput, 'files', { configurable: true, value: [normalFile] });
+      await act(async () => {
+        fireEvent(normalInput, new Event('change', { bubbles: true }));
+      });
+
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+      });
+      expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+    } finally {
+      directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
+      setServerR2RelayEnabled(false);
+    }
+  });
+
 });

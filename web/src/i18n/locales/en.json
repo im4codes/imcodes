@@ -5662,8 +5662,10 @@
   },
   "r2_relay": {
     "route": "R2",
-    "enable": "Use R2 file relay",
-    "hint": "Optional: requires R2 configured by the server administrator. Off by default; both uploads and downloads use R2 when available. Temporary objects expire after 12 hours.",
+    "enable": "Prefer R2 relay for downloads",
+    "hint": "Optional: requires R2 configured by the server administrator. Direct P2P is always tried first with automatic R2 fallback on failure. Checking this prefers R2 relay for downloads (or use the dedicated Relay upload / Relay download buttons). Temporary objects expire after 12 hours.",
+    "upload_btn": "Relay upload",
+    "download_btn": "Relay download",
     "preparing": "Uploading to R2 before download",
     "estimating": "Estimating wait…",
     "eta": "About {{seconds}}s remaining"

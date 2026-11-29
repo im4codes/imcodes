@@ -32,6 +32,7 @@ const apiMocks = vi.hoisted(() => ({
     }
   },
   uploadFile: vi.fn(),
+  tryUploadR2File: vi.fn(),
   downloadAttachment: vi.fn(),
   streamAttachmentDownloadToWritable: vi.fn(),
   prepareR2AttachmentDownload: vi.fn(),
@@ -4771,4 +4772,252 @@ describe('direct file transfer v2 browser broker', () => {
       expect(httpFallback).not.toHaveBeenCalled();
     }
   });
+
+  it('prefers Direct P2P first for normal uploads, falls back to R2 before HTTP on direct failure, and honors preferRelay=true', async () => {
+    const {
+      uploadFileWithDirectFallback,
+      downloadPreviewWithDirectFallback,
+      FILE_UPLOAD_TRANSPORT_MODE,
+      FILE_DOWNLOAD_TRANSPORT_MODE,
+    } = await import('../src/direct-file-transfer.js');
+    const { setServerR2RelayEnabled, setFileRelayUser, saveFileRelayMode } = await import('../src/r2-relay-preference.js');
+
+    try {
+      setServerR2RelayEnabled(true);
+      setFileRelayUser('r2-direct-first');
+
+      // 1. Normal upload with R2RelayToggle ON STILL uses Direct P2P first and succeeds without calling R2
+      saveFileRelayMode('r2-direct-first', 'r2');
+      apiMocks.tryUploadR2File.mockReset();
+      apiMocks.uploadFile.mockReset();
+      const { ws: upWs } = createWs(directCapabilities);
+      const upModes: string[] = [];
+      const directUpRes = await uploadFileWithDirectFallback({
+        ws: upWs,
+        serverId: 'server-1',
+        file: createUploadFile('direct-even-when-toggle-on.txt', 'hello'),
+        onMode: (m) => upModes.push(m),
+      });
+      expect(directUpRes.ok).toBe(true);
+      expect(upModes).toContain(FILE_UPLOAD_TRANSPORT_MODE.DIRECT);
+      expect(apiMocks.tryUploadR2File).not.toHaveBeenCalled();
+      expect(apiMocks.uploadFile).not.toHaveBeenCalled();
+
+      // 2. Normal upload when Direct P2P fails + R2 enabled (toggle OFF) falls back to R2 before HTTP
+      saveFileRelayMode('r2-direct-first', 'auto');
+      apiMocks.tryUploadR2File.mockResolvedValueOnce({
+        ok: true,
+        attachment: { id: 'att-r2-fallback', serverId: 'server-1', daemonPath: '/tmp/r2-fb.txt', downloadable: true },
+      });
+      const { ws: failUpWs } = createWs(directCapabilities);
+      failUpWs.sendUrgent = vi.fn(); // hangs/fails direct connect
+      vi.useFakeTimers();
+      const fallbackUpPromise = uploadFileWithDirectFallback({
+        ws: failUpWs,
+        serverId: 'server-1',
+        file: createUploadFile('fallback-r2.txt', 'data'),
+      });
+      await vi.advanceTimersByTimeAsync(25_000);
+      const fallbackUpRes = await fallbackUpPromise;
+      vi.useRealTimers();
+      expect(fallbackUpRes.attachment.id).toBe('att-r2-fallback');
+      expect(apiMocks.tryUploadR2File).toHaveBeenCalledWith(
+        'server-1',
+        expect.objectContaining({ name: 'fallback-r2.txt' }),
+        undefined,
+        expect.any(String),
+        undefined,
+        undefined,
+        undefined,
+        { allowServerR2: true },
+      );
+      expect(apiMocks.uploadFile).not.toHaveBeenCalled();
+
+      // 3. When R2 fallback returns null (204/404) or retryable error, upload falls through to HTTP with skipR2Fallback=true
+      apiMocks.tryUploadR2File.mockRejectedValueOnce(new apiMocks.ApiError(502, 'bad_gateway'));
+      apiMocks.uploadFile.mockResolvedValueOnce({
+        ok: true,
+        attachment: { id: 'att-http-fb', serverId: 'server-1', daemonPath: '/tmp/http-fb.txt', downloadable: true },
+      });
+      const { ws: legacyUpWs } = createWs([]);
+      const httpUpRes = await uploadFileWithDirectFallback({
+        ws: legacyUpWs,
+        serverId: 'server-1',
+        file: createUploadFile('http-fb.txt', 'data'),
+      });
+      expect(httpUpRes.attachment.id).toBe('att-http-fb');
+      expect(apiMocks.uploadFile).toHaveBeenCalledWith(
+        'server-1',
+        expect.objectContaining({ name: 'http-fb.txt' }),
+        undefined,
+        expect.any(String),
+        undefined,
+        undefined,
+        undefined,
+        { skipR2Fallback: true },
+      );
+
+      // 4. Explicit preferRelay=true upload skips Direct P2P even when Direct capabilities are present
+      apiMocks.tryUploadR2File.mockReset();
+      apiMocks.uploadFile.mockReset();
+      apiMocks.tryUploadR2File.mockResolvedValueOnce({
+        ok: true,
+        attachment: { id: 'att-r2-explicit', serverId: 'server-1', daemonPath: '/tmp/r2-ex.txt', downloadable: true },
+      });
+      const prevPcCount = FakePeerConnection.instances.length;
+      const explicitUp = await uploadFileWithDirectFallback({
+        ws: upWs,
+        serverId: 'server-1',
+        file: createUploadFile('explicit-relay.txt', 'payload'),
+        preferRelay: true,
+      });
+      expect(explicitUp.attachment.id).toBe('att-r2-explicit');
+      expect(FakePeerConnection.instances.length).toBe(prevPcCount);
+      expect(apiMocks.tryUploadR2File).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      setServerR2RelayEnabled(false);
+      setFileRelayUser(null);
+    }
+  });
+
+  it('prefers Direct P2P first for normal downloads, falls back to R2 before HTTP on direct failure, and honors preferRelay=true', async () => {
+    const {
+      probeDirectConnectivity,
+      downloadPreviewWithDirectFallback,
+      FILE_DOWNLOAD_TRANSPORT_MODE,
+    } = await import('../src/direct-file-transfer.js');
+    const { setServerR2RelayEnabled, setFileRelayUser, saveFileRelayMode } = await import('../src/r2-relay-preference.js');
+
+    try {
+      setServerR2RelayEnabled(true);
+      setFileRelayUser('r2-direct-first-dl');
+      saveFileRelayMode('r2-direct-first-dl', 'auto');
+
+      // 5. Normal download (toggle OFF, preferRelay unset) tries Direct P2P first without calling R2
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      apiMocks.streamAttachmentDownloadToWritable.mockReset();
+      const writer1 = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      const { ws: dlWs } = createWs(directCapabilities);
+      await downloadPreviewWithDirectFallback({
+        ws: dlWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-direct-first',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writer1) } },
+      });
+      expect(writer1.close).toHaveBeenCalledTimes(1);
+      expect(apiMocks.prepareR2AttachmentDownload).not.toHaveBeenCalled();
+
+      // 6. Normal download when Direct P2P fails (non-terminal) falls back to R2 before HTTP
+      apiMocks.prepareR2AttachmentDownload.mockResolvedValueOnce('https://r2.example.com/dl-fallback');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(new TextEncoder().encode('r2-bytes'), { status: 200, headers: { 'content-length': '8' } }),
+      );
+      const { ws: failDlWs, emit: failDlEmit } = createWs(directCapabilities);
+      await probeDirectConnectivity(failDlWs, undefined, 'server-1');
+      const origFailSendUrgent = failDlWs.sendUrgent.bind(failDlWs);
+      failDlWs.sendUrgent = ((message: Record<string, unknown>) => {
+        if (message.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT) {
+          queueMicrotask(() => failDlEmit({
+            type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+            protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+            scope: DIRECT_FILE_TRANSFER_ERROR_SCOPE.OPERATION,
+            serverId: message.serverId,
+            browserTabId: message.browserTabId,
+            leaseId: message.leaseId,
+            leaseGeneration: message.leaseGeneration,
+            daemonGeneration: message.daemonGeneration,
+            requestId: message.requestId,
+            attemptId: message.attemptId,
+            attempt: message.attempt,
+            direction: message.direction,
+            operationId: message.operationId,
+            error: DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED,
+            retryable: false,
+          }));
+          return;
+        }
+        origFailSendUrgent(message as never);
+      }) as typeof failDlWs.sendUrgent;
+      const writer2 = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      const dlModes: string[] = [];
+      await downloadPreviewWithDirectFallback({
+        ws: failDlWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-r2-fallback',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writer2) } },
+        onMode: (m) => dlModes.push(m),
+      });
+      expect(dlModes).toContain(FILE_DOWNLOAD_TRANSPORT_MODE.FALLING_BACK);
+      expect(apiMocks.prepareR2AttachmentDownload).toHaveBeenCalledWith(
+        'server-1',
+        'dl-r2-fallback',
+        undefined,
+        undefined,
+        expect.any(Function),
+        { allowServerR2: true },
+      );
+      expect(apiMocks.streamAttachmentDownloadToWritable).not.toHaveBeenCalled();
+
+      // 7. Explicit preferRelay=true download (toggle OFF) skips Direct P2P and downloads via R2
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      apiMocks.prepareR2AttachmentDownload.mockResolvedValueOnce('https://r2.example.com/dl-explicit');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(new TextEncoder().encode('r2-ex'), { status: 200, headers: { 'content-length': '5' } }),
+      );
+      const writer3 = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      const pcBeforeExplicitDl = FakePeerConnection.instances.length;
+      await downloadPreviewWithDirectFallback({
+        ws: dlWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-explicit-r2',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writer3) } },
+        preferRelay: true,
+      });
+      expect(FakePeerConnection.instances.length).toBe(pcBeforeExplicitDl);
+      expect(writer3.close).toHaveBeenCalledTimes(1);
+
+      // 8. Terminal direct error never falls back to R2 or HTTP even when R2 is enabled
+      apiMocks.prepareR2AttachmentDownload.mockReset();
+      const { ws: termWs, emit: termEmit } = createWs(directCapabilities);
+      await probeDirectConnectivity(termWs, undefined, 'server-1');
+      const origTermSendUrgent = termWs.sendUrgent.bind(termWs);
+      termWs.sendUrgent = ((message: Record<string, unknown>) => {
+        if (message.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT) {
+          queueMicrotask(() => termEmit({
+            type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+            protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+            scope: DIRECT_FILE_TRANSFER_ERROR_SCOPE.OPERATION,
+            serverId: message.serverId,
+            browserTabId: message.browserTabId,
+            leaseId: message.leaseId,
+            leaseGeneration: message.leaseGeneration,
+            daemonGeneration: message.daemonGeneration,
+            requestId: message.requestId,
+            attemptId: message.attemptId,
+            attempt: message.attempt,
+            direction: message.direction,
+            operationId: message.operationId,
+            error: DIRECT_FILE_TRANSFER_ERROR.INVALID_AUTHORITY,
+            retryable: false,
+          }));
+          return;
+        }
+        origTermSendUrgent(message as never);
+      }) as typeof termWs.sendUrgent;
+      const writer4 = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      await expect(downloadPreviewWithDirectFallback({
+        ws: termWs,
+        serverId: 'server-1',
+        previewHandle: 'dl-terminal-no-r2',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writer4) } },
+      })).rejects.toMatchObject({ code: DIRECT_FILE_TRANSFER_ERROR.INVALID_AUTHORITY });
+      expect(apiMocks.prepareR2AttachmentDownload).not.toHaveBeenCalled();
+      expect(apiMocks.streamAttachmentDownloadToWritable).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      setServerR2RelayEnabled(false);
+      setFileRelayUser(null);
+    }
+  }, 15_000);
 });
