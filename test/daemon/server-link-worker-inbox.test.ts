@@ -256,15 +256,102 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     const beforeMsg = h.posted.length;
     current().emit('message', Buffer.from(raw), false);
 
-    // Must NOT emit parent passthrough message or mark accepted.
+    // Must NOT emit parent passthrough message, must NOT fire WebSocket error,
+    // and must keep the healthy connection alive for parallel commands.
     const emittedMsgs = h.posted.slice(beforeMsg).filter((event) => event.event === 'message');
     expect(emittedMsgs).toHaveLength(0);
+    expect(h.posted.slice(beforeMsg).filter((event) => event.event === 'error')).toHaveLength(0);
     expect(h.posted.slice(beforeMsg)).toContainEqual(expect.objectContaining({
-      event: 'error',
-      message: expect.stringContaining('depth_exceeded'),
+      event: 'worker_diagnostic',
+      code: 'inbound_scrub_rejected',
+      detail: 'depth_exceeded',
     }));
     const ack = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
     expect(ack).toMatchObject({ commandId: 'cmd-scrub-fail', status: 'error', error: 'invalid_payload' });
+
+    // Parallel normal send with live sharedMachineAuthority still delivers intact.
+    const goodRaw = JSON.stringify({
+      type: 'session.send',
+      commandId: 'cmd-good-parallel',
+      sessionName: 'deck_a',
+      text: 'ok',
+      sharedMachineAuthority: 'trg_parallel_intact',
+    });
+    const beforeGood = h.posted.length;
+    current().emit('message', Buffer.from(goodRaw), false);
+    const goodAck = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+    expect(goodAck).toMatchObject({ commandId: 'cmd-good-parallel', status: 'accepted' });
+    const goodMsg = h.posted.slice(beforeGood).find((event) => event.event === 'message');
+    expect(typeof goodMsg?.inboundId).toBe('string');
+    expect(JSON.parse(String(goodMsg?.data))).toMatchObject({ sharedMachineAuthority: 'trg_parallel_intact' });
+  });
+
+  it('automatically retries failed inbound_commit and startup legacy rewrite in the same worker without external second commit or new messages', async () => {
+    const inboxFile = join(h.dir, 'core-lane-inbound.jsonl');
+    const tmpBlock = `${inboxFile}.tmp-${process.pid}`;
+
+    // Part A: Startup dirty already-ACKed legacy file + tmpBlock -> auto-rewrites once fault clears with 0 new messages.
+    const legacyPayload = JSON.stringify({
+      type: 'session.send',
+      commandId: 'c-acked-legacy',
+      sessionName: 'deck_a',
+      text: 'old',
+      sharedMachineAuthority: 'trg_legacy_idle_leak',
+    });
+    writeFileSync(
+      inboxFile,
+      [
+        JSON.stringify({ kind: 'entry', entry: { id: 'old-acked-1', commandId: 'c-acked-legacy', session: 'deck_a', payload: legacyPayload, ts: 1 } }),
+        JSON.stringify({ kind: 'ack', id: 'old-acked-1' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    mkdirSync(tmpBlock);
+
+    await loadWorker(['deck_a']);
+    current().emit('open');
+    expect(readFileSync(inboxFile, 'utf8')).toContain('trg_legacy_idle_leak');
+
+    // Clear compaction fault without sending any new messages; bounded worker timer cleans disk.
+    rmSync(tmpBlock, { recursive: true, force: true });
+    await vi.waitFor(() => {
+      expect(readFileSync(inboxFile, 'utf8')).toBe('');
+    }, { timeout: 2_000, interval: 20 });
+
+    // Part B: Single inbound_commit during EISDIR fault -> worker schedules bounded auto-retry
+    // (no WebSocket 'error' emitted) and commits + returns bytes automatically once disk recovers.
+    const raw = JSON.stringify({
+      type: 'session.send',
+      commandId: 'cmd-auto-commit-retry',
+      sessionName: 'deck_a',
+      text: 'z'.repeat(256 * 1024),
+    });
+    const beforeSend = h.posted.length;
+    current().emit('message', Buffer.from(raw), false);
+    const msg = h.posted.slice(beforeSend).find((e) => e.event === 'message');
+    const inboundId = String(msg!.inboundId);
+
+    const saved = readFileSync(inboxFile, 'utf8');
+    rmSync(inboxFile, { force: true });
+    mkdirSync(inboxFile);
+
+    const beforeCommitFault = h.posted.length;
+    sendCommit(inboundId); // single commit call only!
+    expect(h.posted.slice(beforeCommitFault).filter((e) => e.event === 'error')).toHaveLength(0);
+    expect(h.posted.slice(beforeCommitFault).filter((e) => e.event === 'inbound_committed')).toHaveLength(0);
+    expect(h.posted.slice(beforeCommitFault)).toContainEqual(expect.objectContaining({
+      event: 'worker_diagnostic',
+      code: 'inbound_commit_retry_scheduled',
+    }));
+
+    // Restore file on disk without issuing a second sendCommit.
+    rmSync(inboxFile, { recursive: true, force: true });
+    writeFileSync(inboxFile, saved, 'utf8');
+
+    await vi.waitFor(() => {
+      expect(h.posted.slice(beforeCommitFault)).toContainEqual({ event: 'inbound_committed', inboundId });
+    }, { timeout: 2_000, interval: 20 });
+    expect(readFileSync(inboxFile, 'utf8')).toBe('');
   });
 
   it('recovers cleanly across EISDIR failures on append, inbound_commit ACK, and compaction with full 4 MiB budget restoration', async () => {
@@ -286,6 +373,11 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     const beforeFault = h.posted.length;
     current().emit('message', Buffer.from(cmd1), false);
     expect(h.posted.slice(beforeFault).filter((e) => e.event === 'message')).toHaveLength(0);
+    expect(h.posted.slice(beforeFault).filter((e) => e.event === 'error')).toHaveLength(0);
+    expect(h.posted.slice(beforeFault)).toContainEqual(expect.objectContaining({
+      event: 'worker_diagnostic',
+      code: 'inbound_append_failed',
+    }));
     const errAck = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
     expect(errAck).toMatchObject({ commandId: 'cmd-fault-retry', status: 'error', error: 'daemon_busy' });
 
@@ -298,7 +390,7 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     const retryMsg = h.posted.slice(beforeRetry).find((e) => e.event === 'message');
     expect(typeof retryMsg?.inboundId).toBe('string');
 
-    // 2. Inject EISDIR on ACK write: inbound_commit must fail without losing entry/budget,
+    // 2. Inject EISDIR on ACK write: inbound_commit must fail without emitting WebSocket error,
     //    then succeed cleanly once file is restored.
     const saved = readFileSync(inboxFile, 'utf8');
     rmSync(inboxFile, { force: true });
@@ -306,12 +398,16 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     const beforeAckFail = h.posted.length;
     sendCommit(String(retryMsg!.inboundId));
     expect(h.posted.slice(beforeAckFail).filter((e) => e.event === 'inbound_committed')).toHaveLength(0);
-    expect(h.posted.slice(beforeAckFail).some((e) => e.event === 'error')).toBe(true);
+    expect(h.posted.slice(beforeAckFail).filter((e) => e.event === 'error')).toHaveLength(0);
+    expect(h.posted.slice(beforeAckFail)).toContainEqual(expect.objectContaining({
+      event: 'worker_diagnostic',
+      code: 'inbound_commit_retry_scheduled',
+    }));
 
     rmSync(inboxFile, { recursive: true, force: true });
     writeFileSync(inboxFile, saved, 'utf8');
 
-    // 3. Inject EISDIR on compaction (.tmp-*): durable ACK succeeds, so worker MUST
+    // 3. Inject EISDIR on compaction (.tmp-*): durable ACK succeeds via retry or commit, so worker MUST
     //    decrement inboundHandoffBytes and emit inbound_committed.
     mkdirSync(tmpBlock);
     const beforeAckRecover = h.posted.length;

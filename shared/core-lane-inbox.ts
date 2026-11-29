@@ -1,4 +1,15 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from './shared-machine-authority.js';
 
@@ -117,6 +128,7 @@ type DiskRecord =
 export class CoreLaneInboundInbox {
   private readonly filePath: string;
   private readonly entries = new Map<string, CoreLaneInboundRecord>();
+  private needsRewrite = false;
 
   /** `filePath` is required: the shared module cannot know the state directory (the daemon resolves it once and hands it to the worker). */
   constructor(filePath: string) {
@@ -127,6 +139,18 @@ export class CoreLaneInboundInbox {
 
   pending(): CoreLaneInboundRecord[] {
     return [...this.entries.values()].sort((a, b) => a.ts - b.ts);
+  }
+
+  hasPendingRewrite(): boolean {
+    return this.needsRewrite;
+  }
+
+  /** Retry deferred compaction / boundary / scrub rewrite until it succeeds cleanly. */
+  flushRewrite(): boolean {
+    if (!this.needsRewrite) return true;
+    this.compact();
+    this.needsRewrite = false;
+    return true;
   }
 
   append(entry: CoreLaneInboundRecord): void {
@@ -144,12 +168,13 @@ export class CoreLaneInboundInbox {
     // failure keeps the entry pending for retry and preserves byte accounting.
     this.appendDurable({ kind: 'ack', id });
     this.entries.delete(id);
-    if (this.entries.size === 0) {
+    if (this.entries.size === 0 || this.needsRewrite) {
+      this.needsRewrite = true;
       try {
-        this.compact();
+        this.flushRewrite();
       } catch {
-        // The ACK record is already fsynced above; defer best-effort compaction
-        // so the caller still decrements bytes and confirms commit.
+        // The ACK record is already fsynced above; keep needsRewrite=true so
+        // the worker retries compaction cleanly without blocking the commit.
       }
     }
   }
@@ -160,38 +185,73 @@ export class CoreLaneInboundInbox {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       return;
     }
-    let dirtyLegacy = false;
+    if (text.length > 0 && !text.endsWith('\n')) {
+      // Torn/unterminated tail: must repair boundary before any future append.
+      this.needsRewrite = true;
+    }
     for (const line of text.split('\n')) {
       if (!line) continue;
+      let record: DiskRecord;
       try {
-        const record = JSON.parse(line) as DiskRecord;
-        if (record.kind === 'entry' && record.entry?.id) {
-          const scrubbed = tryScrubCoreLaneInboundPayload(record.entry.payload);
-          if (!scrubbed.ok) {
-            this.entries.delete(record.entry.id);
-            dirtyLegacy = true;
-            continue;
-          }
-          if (scrubbed.payload !== record.entry.payload) dirtyLegacy = true;
-          this.entries.set(
-            record.entry.id,
-            scrubbed.payload === record.entry.payload ? record.entry : { ...record.entry, payload: scrubbed.payload },
-          );
-        } else if (record.kind === 'ack' && record.id) {
-          this.entries.delete(record.id);
+        record = JSON.parse(line) as DiskRecord;
+      } catch {
+        // Ignore a torn line while marking the file for boundary repair so the
+        // next append cannot concatenate onto partial bytes.
+        this.needsRewrite = true;
+        continue;
+      }
+      if (record.kind === 'entry' && record.entry?.id) {
+        const scrubbed = tryScrubCoreLaneInboundPayload(record.entry.payload);
+        if (!scrubbed.ok) {
+          this.entries.delete(record.entry.id);
+          this.needsRewrite = true;
+          continue;
         }
-      } catch { /* ignore a torn final line; entries are retried from the last fsync */ }
+        if (scrubbed.payload !== record.entry.payload) this.needsRewrite = true;
+        this.entries.set(
+          record.entry.id,
+          scrubbed.payload === record.entry.payload ? record.entry : { ...record.entry, payload: scrubbed.payload },
+        );
+      } else if (record.kind === 'ack' && record.id) {
+        this.entries.delete(record.id);
+      } else {
+        this.needsRewrite = true;
+      }
     }
-    if (dirtyLegacy) {
-      try { this.compact(); } catch { /* scrubbed/blocked entries remain excluded in memory */ }
+    if (this.needsRewrite) {
+      try {
+        this.flushRewrite();
+      } catch {
+        // Retain needsRewrite=true; blocked/dirty entries stay excluded in memory
+        // and the worker / next write retries the safe rewrite before appending.
+      }
     }
   }
 
   private appendDurable(record: DiskRecord): void {
-    const fd = openSync(this.filePath, 'a');
+    // Repair any torn boundary or pending dirty rewrite before appending a new line.
+    if (this.needsRewrite) {
+      this.flushRewrite();
+    }
+    const buf = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
+    const fd = openSync(this.filePath, 'a+');
+    let priorSize = 0;
     try {
-      writeFileSync(fd, `${JSON.stringify(record)}\n`, 'utf8');
+      priorSize = fstatSync(fd).size;
+      let offset = 0;
+      while (offset < buf.length) {
+        offset += writeSync(fd, buf, offset, buf.length - offset);
+      }
       fsyncSync(fd);
+    } catch (error) {
+      // Roll back partial writes in the same generation back to the known line boundary.
+      try {
+        ftruncateSync(fd, priorSize);
+        fsyncSync(fd);
+      } catch {
+        this.needsRewrite = true;
+      }
+      throw error;
     } finally {
       closeSync(fd);
     }

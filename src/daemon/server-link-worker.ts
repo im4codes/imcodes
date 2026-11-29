@@ -42,6 +42,8 @@ const SILENCE_TIMEOUT_MS = Math.max(HEARTBEAT_MS * 4, 30_000);
 const SEND_QUEUE_HIGH_WATER_BYTES = 512 * 1024;
 const SEND_QUEUE_TIMEOUT_MS = 10_000;
 const INBOUND_HANDOFF_MAX_BYTES = 4 * 1024 * 1024;
+const INBOUND_RETRY_BASE_MS = 50;
+const INBOUND_RETRY_MAX_MS = 5_000;
 let pendingHeartbeats: number[] = [];
 let lastInboundAt = 0;
 let sendQueueBlockedAt: number | null = null;
@@ -51,6 +53,78 @@ const inboundInbox = new CoreLaneInboundInbox(config.inboundInboxPath ?? join(im
 let authorizedSessions = new Set(config.authorizedSessions ?? []);
 let authorizedSessionsReady = Array.isArray(config.authorizedSessions);
 let inboundHandoffBytes = inboundInbox.pending().reduce((total, entry) => total + Buffer.byteLength(entry.payload), 0);
+const pendingCommitRetries = new Map<string, { attempt: number; timer?: ReturnType<typeof setTimeout> }>();
+let rewriteRetryAttempt = 0;
+let rewriteRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function emitWorkerDiagnostic(code: string, detailSource?: unknown): void {
+  const detail = detailSource instanceof Error
+    ? detailSource.message
+    : detailSource !== undefined
+      ? String(detailSource)
+      : undefined;
+  emit({ event: 'worker_diagnostic', code, ...(detail ? { detail } : {}) });
+}
+
+function clearCommitRetry(id: string): void {
+  const existing = pendingCommitRetries.get(id);
+  if (existing?.timer) clearTimeout(existing.timer);
+  pendingCommitRetries.delete(id);
+}
+
+function scheduleRewriteRetry(): void {
+  if (stopping || !inboundInbox.hasPendingRewrite() || rewriteRetryTimer) return;
+  const delay = Math.min(INBOUND_RETRY_MAX_MS, INBOUND_RETRY_BASE_MS * (2 ** Math.min(rewriteRetryAttempt++, 7)));
+  rewriteRetryTimer = setTimeout(() => {
+    rewriteRetryTimer = undefined;
+    if (stopping || !inboundInbox.hasPendingRewrite()) return;
+    try {
+      inboundInbox.flushRewrite();
+      rewriteRetryAttempt = 0;
+    } catch (error) {
+      emitWorkerDiagnostic('inbound_rewrite_retry_scheduled', error);
+      scheduleRewriteRetry();
+    }
+  }, delay);
+}
+
+function processInboundCommit(id: string): void {
+  if (!id) return;
+  const entry = inboundInbox.pending().find((item) => item.id === id);
+  if (!entry) {
+    clearCommitRetry(id);
+    emit({ event: 'inbound_committed', inboundId: id });
+    if (inboundInbox.hasPendingRewrite()) scheduleRewriteRetry();
+    return;
+  }
+  try {
+    inboundInbox.acknowledge(id);
+  } catch (error) {
+    emitWorkerDiagnostic('inbound_commit_retry_scheduled', error);
+    scheduleCommitRetry(id);
+    return;
+  }
+  clearCommitRetry(id);
+  inboundHandoffBytes = Math.max(0, inboundHandoffBytes - Buffer.byteLength(entry.payload));
+  // Let the parent forget this commit only after this worker has applied
+  // the durable ack.  If the worker exits before this frame, the parent
+  // re-sends the still-pending commit to the replacement generation.
+  emit({ event: 'inbound_committed', inboundId: id });
+  if (inboundInbox.hasPendingRewrite()) scheduleRewriteRetry();
+}
+
+function scheduleCommitRetry(id: string): void {
+  if (stopping || !id) return;
+  const state = pendingCommitRetries.get(id) ?? { attempt: 0 };
+  if (state.timer) return;
+  const delay = Math.min(INBOUND_RETRY_MAX_MS, INBOUND_RETRY_BASE_MS * (2 ** Math.min(state.attempt++, 7)));
+  state.timer = setTimeout(() => {
+    state.timer = undefined;
+    if (stopping) return;
+    processInboundCommit(id);
+  }, delay);
+  pendingCommitRetries.set(id, state);
+}
 
 function emitInbound(entry: CoreLaneInboundRecord): void {
   emit({ event: 'message', data: entry.payload, inboundId: entry.id });
@@ -64,6 +138,7 @@ function replayPendingInbound(): void {
 // map makes replay exactly-once while the inbox remains durable across a
 // process crash.
 replayPendingInbound();
+if (inboundInbox.hasPendingRewrite()) scheduleRewriteRetry();
 
 function emit(event: Record<string, unknown>, transfer?: ArrayBuffer[], force = false): void {
   if (stopping && !force) return;
@@ -75,6 +150,12 @@ function stopTimers(): void {
   reconnectTimer = undefined;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = undefined;
+  if (rewriteRetryTimer) clearTimeout(rewriteRetryTimer);
+  rewriteRetryTimer = undefined;
+  for (const state of pendingCommitRetries.values()) {
+    if (state.timer) clearTimeout(state.timer);
+  }
+  pendingCommitRetries.clear();
 }
 
 function sendHeartbeat(): void {
@@ -204,7 +285,7 @@ function connect(): void {
           }
           const scrubbed = tryScrubCoreLaneInboundPayload(text);
           if (!scrubbed.ok) {
-            emit({ event: 'error', message: `inbound scrub failed: ${scrubbed.reason}` });
+            emitWorkerDiagnostic('inbound_scrub_rejected', scrubbed.reason);
             try { current.send(coreLaneReceiptFrame(receipt, 'error', 'invalid_payload')); } catch { /* socket closed */ }
             return;
           }
@@ -224,7 +305,7 @@ function connect(): void {
                 ts: Date.now(),
               });
             } catch (error) {
-              emit({ event: 'error', message: error instanceof Error ? error.message : String(error) });
+              emitWorkerDiagnostic('inbound_append_failed', error);
               try { current.send(coreLaneReceiptFrame(receipt, 'error', 'daemon_busy')); } catch { /* socket closed */ }
               return;
             }
@@ -284,13 +365,7 @@ port.on('message', (command: { type: string; payload?: string | Uint8Array; code
       else sendQueueBlockedAt = null;
     } else if (command.type === 'inbound_commit') {
       const id = typeof command.inboundId === 'string' ? command.inboundId : '';
-      const entry = id ? inboundInbox.pending().find((item) => item.id === id) : undefined;
-      inboundInbox.acknowledge(id);
-      inboundHandoffBytes = Math.max(0, inboundHandoffBytes - (entry ? Buffer.byteLength(entry.payload) : 0));
-      // Let the parent forget this commit only after this worker has applied
-      // the durable ack.  If the worker exits before this frame, the parent
-      // re-sends the still-pending commit to the replacement generation.
-      if (id) emit({ event: 'inbound_committed', inboundId: id });
+      processInboundCommit(id);
     } else if (command.type === 'sessions') {
       if (Array.isArray(command.sessions)) {
         authorizedSessions = new Set(command.sessions.filter((name): name is string => typeof name === 'string' && name.length > 0));

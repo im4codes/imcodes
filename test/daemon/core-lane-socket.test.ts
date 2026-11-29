@@ -112,4 +112,39 @@ describe('CoreLaneSocket', () => {
     socket.terminate();
     vi.useRealTimers();
   });
+
+  it('routes worker_diagnostic without firing WebSocket error listeners or closing the socket', () => {
+    const onDiagnostic = vi.fn();
+    const onError = vi.fn();
+    const onMessage = vi.fn();
+    const socket = new CoreLaneSocket('ws://test', { onDiagnostic });
+    socket.addEventListener('error', onError);
+    socket.addEventListener('message', onMessage);
+    workers[0].emit('message', { event: 'open' });
+
+    (workers[0] as unknown as { emit: (n: string, v: unknown) => void }).emit('message', {
+      event: 'worker_diagnostic',
+      code: 'inbound_scrub_rejected',
+      detail: 'depth_exceeded',
+    });
+
+    expect(onDiagnostic).toHaveBeenCalledWith({
+      code: 'inbound_scrub_rejected',
+      detail: 'depth_exceeded',
+    });
+    expect(onError).not.toHaveBeenCalled();
+    expect(socket.readyState).toBe(CoreLaneSocket.OPEN);
+
+    // Parallel normal message still arrives; genuine error still fires 'error'.
+    (workers[0] as unknown as { emit: (n: string, v: unknown) => void }).emit('message', {
+      event: 'message',
+      data: '{"ok":true}',
+      inboundId: 'inb-2',
+    });
+    expect(onMessage).toHaveBeenCalledTimes(1);
+
+    workers[0].emit('message', { event: 'error', message: 'ECONNRESET' } as unknown as { event: string });
+    expect(onError).toHaveBeenCalledTimes(1);
+    socket.terminate();
+  });
 });

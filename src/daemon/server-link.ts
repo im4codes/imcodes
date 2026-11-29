@@ -687,6 +687,9 @@ export class ServerLink {
         heartbeatMs: HEARTBEAT_MS,
         connectTimeoutMs: CONNECT_TIMEOUT_MS,
         authorizedSessions: this.authorizedSessions,
+        onDiagnostic: ({ code, detail }) => {
+          logger.warn({ code, detail }, 'ServerLink: core-lane worker diagnostic');
+        },
       })
       : new WebSocket(wsUrl);
     this.ws = ws;

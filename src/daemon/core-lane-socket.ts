@@ -5,6 +5,11 @@ import { join } from 'node:path';
 type Kind = 'open' | 'message' | 'error' | 'close';
 type Listener = (event: Event & { data?: unknown; message?: string; code?: number; reason?: string }) => void;
 export type CoreLanePriority = 'priority' | 'normal';
+export type CoreLaneDiagnostic = {
+  code: string;
+  detail?: string;
+};
+
 export type CoreLaneSocketOptions = {
   auth?: string;
   daemonVersion?: string;
@@ -15,6 +20,7 @@ export type CoreLaneSocketOptions = {
   inboundInboxPath?: string;
   maxQueueBytes?: number;
   priorityReserveBytes?: number;
+  onDiagnostic?: (diagnostic: CoreLaneDiagnostic) => void;
 };
 
 const DEFAULT_QUEUE_BYTES = 8 * 1024 * 1024;
@@ -61,25 +67,35 @@ export class CoreLaneSocket {
   private spawnWorker(): void {
     if (this.stopping) return;
     const workerFile = 'server-link-worker-bootstrap.mjs';
+    const workerOptions: CoreLaneSocketOptions = { ...this.options };
+    delete workerOptions.onDiagnostic;
     const worker = new Worker(new URL(`./${workerFile}`, import.meta.url), {
       // The worker gets the resolved path in its init message: it must not re-derive the state directory from homedir().
-      workerData: { url: this.url, ...this.options, inboundInboxPath: this.options.inboundInboxPath ?? join(imcodesStateDir(), 'core-lane-inbound.jsonl') },
+      workerData: { url: this.url, ...workerOptions, inboundInboxPath: this.options.inboundInboxPath ?? join(imcodesStateDir(), 'core-lane-inbound.jsonl') },
       execArgv: process.execArgv,
     });
     this.worker = worker;
     this.workerFailureHandled = false;
     this.readyState = 0;
     worker.on('message', (message: {
-      event: Kind | 'drained' | 'reconnecting' | 'liveness_timeout' | 'inbound_committed';
+      event: Kind | 'drained' | 'reconnecting' | 'liveness_timeout' | 'inbound_committed' | 'worker_diagnostic';
       data?: unknown;
       binary?: boolean;
       message?: string;
-      code?: number;
+      code?: string | number;
       reason?: string;
       bytes?: number;
       inboundId?: string;
+      detail?: string;
     }) => {
       if (worker !== this.worker) return;
+      if (message.event === 'worker_diagnostic') {
+        this.options.onDiagnostic?.({
+          code: typeof message.code === 'string' ? message.code : 'worker_diagnostic',
+          ...(typeof message.detail === 'string' ? { detail: message.detail } : {}),
+        });
+        return;
+      }
       if (message.event === 'open') {
         this.readyState = CoreLaneSocket.OPEN;
         this.respawnAttempt = 0;
@@ -97,7 +113,7 @@ export class CoreLaneSocket {
       const event = Object.assign(new Event(message.event), {
         data: message.binary ? Buffer.from(message.data as ArrayBuffer) : message.data,
         message: message.message,
-        code: message.code,
+        code: typeof message.code === 'number' ? message.code : undefined,
         reason: message.reason,
         inboundId: message.inboundId,
       });

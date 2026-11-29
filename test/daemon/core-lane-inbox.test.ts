@@ -203,7 +203,86 @@ describe('core-lane durable inbound inbox', () => {
       mkdirSync(tmpBlock);
       expect(() => inbox.acknowledge(entry2.id)).not.toThrow();
       expect(inbox.pending()).toEqual([]);
+      expect(inbox.hasPendingRewrite()).toBe(true);
       expect(new CoreLaneInboundInbox(file).pending()).toEqual([]);
+      rmSync(tmpBlock, { recursive: true, force: true });
+      expect(inbox.flushRewrite()).toBe(true);
+      expect(inbox.hasPendingRewrite()).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks pending rewrite for already-ACKed legacy secrets when startup compact fails and cleans disk on recovery with zero new messages', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'core-lane-inbox-legacy-retry-'));
+    const file = join(dir, 'inbound.jsonl');
+    const tmpBlock = `${file}.tmp-${process.pid}`;
+    try {
+      const legacyPayload = JSON.stringify({
+        type: 'session.send',
+        commandId: 'c-acked',
+        sessionName: 'deck-a',
+        text: 'hello',
+        sharedMachineAuthority: 'trg_acked_plaintext_secret',
+      });
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ kind: 'entry', entry: { id: 'old-acked', commandId: 'c-acked', session: 'deck-a', payload: legacyPayload, ts: 1 } }),
+          JSON.stringify({ kind: 'ack', id: 'old-acked' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      mkdirSync(tmpBlock);
+
+      const inbox = new CoreLaneInboundInbox(file);
+      expect(inbox.pending()).toEqual([]);
+      expect(inbox.hasPendingRewrite()).toBe(true);
+      expect(readFileSync(file, 'utf8')).toContain('trg_acked_plaintext_secret');
+
+      // Disk recovers without any new inbound message: flushRewrite() wipes legacy plaintext.
+      rmSync(tmpBlock, { recursive: true, force: true });
+      expect(inbox.flushRewrite()).toBe(true);
+      expect(inbox.hasPendingRewrite()).toBe(false);
+      expect(readFileSync(file, 'utf8')).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('repairs torn trailing fragments lacking newline before the next append so second entry survives restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'core-lane-inbox-tail-'));
+    const file = join(dir, 'inbound.jsonl');
+    try {
+      const first = {
+        id: 'tail-1',
+        commandId: 'c-tail-1',
+        session: 'deck-a',
+        payload: JSON.stringify({ type: 'session.send', commandId: 'c-tail-1', sessionName: 'deck-a', text: 'first' }),
+        ts: 1,
+      };
+      const second = {
+        id: 'tail-2',
+        commandId: 'c-tail-2',
+        session: 'deck-a',
+        payload: JSON.stringify({ type: 'session.send', commandId: 'c-tail-2', sessionName: 'deck-a', text: 'second' }),
+        ts: 2,
+      };
+      // Write first valid record plus a truncated second line missing trailing newline.
+      writeFileSync(
+        file,
+        `${JSON.stringify({ kind: 'entry', entry: first })}\n{"kind":"entry","entry":{"id":"broken"`,
+        'utf8',
+      );
+
+      const inbox = new CoreLaneInboundInbox(file);
+      expect(inbox.pending()).toEqual([first]);
+      inbox.append(second);
+      expect(inbox.pending()).toEqual([first, second]);
+
+      // Restarting must reload BOTH first and second cleanly (second was not glued to torn fragment).
+      const reloaded = new CoreLaneInboundInbox(file);
+      expect(reloaded.pending()).toEqual([first, second]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
