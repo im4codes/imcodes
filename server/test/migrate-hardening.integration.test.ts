@@ -504,12 +504,25 @@ describe('migration engine PG18 hardening integration', () => {
       });
       expect(await db.query("SELECT name FROM _migrations WHERE status = 'applied'")).toEqual([]);
 
-      // Replacing with compliant SQL (including SQL-standard BEGIN ATOMIC ... END function + ROLLBACK TO SAVEPOINT) succeeds on retry
+      // SQL routine body containing `AS begin;` followed by top-level `END AND CHAIN` must be rejected before ANY DDL
+      writeFileSync(
+        join(pubDir, '001_tx_commit.sql'),
+        'CREATE TABLE audit_partial(id int); CREATE FUNCTION audit_f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 AS begin; END; END AND CHAIN; SELECT * FROM audit_missing;',
+      );
+      await expect(runMigrationsDetailed(db, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationTransactionControlError,
+      );
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('audit_partial') AS rel")).toEqual({
+        rel: null,
+      });
+      expect(await db.query("SELECT name FROM _migrations WHERE status = 'applied'")).toEqual([]);
+
+      // Replacing with compliant SQL (including SQL-standard BEGIN ATOMIC ... END function with CASE+alias + ROLLBACK TO SAVEPOINT) succeeds on retry
       writeFileSync(
         join(pubDir, '001_tx_commit.sql'),
         `CREATE TABLE clean_retry_tbl (id INT PRIMARY KEY);
-         CREATE FUNCTION clean_fn(v INT) RETURNS INT LANGUAGE SQL BEGIN ATOMIC
-           SELECT CASE WHEN v > 0 THEN v ELSE 0 END;
+         CREATE OR REPLACE FUNCTION clean_fn(v INT) RETURNS INT LANGUAGE SQL BEGIN ATOMIC
+           SELECT CASE WHEN v > 0 THEN v ELSE 0 END AS begin;
          END;
          SAVEPOINT sp1;
          ROLLBACK WORK TO SAVEPOINT sp1;

@@ -365,6 +365,73 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       ).violations,
     ).toEqual([]);
 
+    // Round 3 counterexamples: REFERENCES ... ON DELETE SET DEFAULT, non-ASCII identifiers, and `AS begin` in BEGIN ATOMIC
+    expect(
+      lintMigrationSql(
+        '124_ref_on_delete_set_default.sql',
+        'ALTER TABLE users ADD COLUMN manager_id int NOT NULL REFERENCES managers(id) ON DELETE SET DEFAULT;',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-default-for-not-null']);
+
+    expect(
+      lintMigrationSql(
+        '124_ref_before_not_null.sql',
+        'ALTER TABLE users ADD COLUMN manager_id int REFERENCES managers(id) ON UPDATE SET DEFAULT NOT NULL;',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-default-for-not-null']);
+
+    expect(
+      lintMigrationSql(
+        '124_ref_set_default_plus_real_default.sql',
+        'ALTER TABLE users ADD COLUMN manager_id int NOT NULL REFERENCES managers(id) ON DELETE SET DEFAULT DEFAULT 1;',
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
+        '124_non_ascii_drop.sql',
+        'ALTER TABLE 项目 DROP COLUMN old_col;',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      lintMigrationSql(
+        '124_non_ascii_idx.sql',
+        'CREATE INDEX audit_proj_id ON 项目(id);',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['require-concurrent-index']);
+
+    expect(
+      lintMigrationSql(
+        '124_non_ascii_new_tbl_ok.sql',
+        'CREATE TABLE 项目 (id INT PRIMARY KEY);\nCREATE INDEX audit_proj_id ON 项目(id);',
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
+        '124_non_ascii_dollar_ident.sql',
+        'SELECT 项目$tag$b FROM tbl; DROP TABLE bad_tbl;',
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      findTopLevelTransactionControlStatements(
+        'CREATE TABLE audit_partial(id int); CREATE FUNCTION audit_f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 AS begin; END; END AND CHAIN; SELECT * FROM audit_missing;',
+      ),
+    ).toEqual(['END AND CHAIN']);
+
+    expect(
+      lintMigrationSql(
+        '124_atomic_alias_safe.sql',
+        `CREATE TABLE audit_ok_tbl(id INT PRIMARY KEY);
+         CREATE OR REPLACE FUNCTION audit_ok(v INT) RETURNS INT LANGUAGE SQL BEGIN ATOMIC
+           SELECT CASE WHEN v > 0 THEN v ELSE 1 END AS begin;
+         END;
+         CREATE INDEX idx_audit_ok ON audit_ok_tbl(id);`,
+      ).violations,
+    ).toEqual([]);
+
     // Mock runtime runner blocks outer BEGIN/COMMIT before executing anything
     const badPubDir = makeTempDir('imcodes-runtime-txctl-');
     writeFileSync(join(badPubDir, '001_bad.sql'), 'CREATE TABLE x(id INT); COMMIT;');

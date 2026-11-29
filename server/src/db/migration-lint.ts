@@ -19,6 +19,7 @@ import {
 } from './migrate.js';
 import {
   findTopLevelTransactionControlStatements,
+  foldAsciiLower,
   splitSqlStatements,
   type SqlToken,
 } from './sql-lexer.js';
@@ -76,11 +77,11 @@ function isPunct(tok: SqlToken | undefined, ch: string): boolean {
 }
 
 /**
- * PostgreSQL folds unquoted identifiers to lowercase and preserves exact case inside
- * double-quoted identifiers (`"Users"` !== `users`, while `Users` === `users`).
+ * PostgreSQL folds ONLY ASCII unquoted identifiers (`A-Z` -> `a-z`) and preserves exact case
+ * and non-ASCII characters inside double-quoted identifiers (`"Users"` !== `users`, while `Users` === `users`).
  */
 function normalizeIdentToken(tok: Extract<SqlToken, { kind: 'word' | 'quoted' }>): string {
-  return tok.kind === 'quoted' ? tok.value : tok.raw.toLowerCase();
+  return tok.kind === 'quoted' ? tok.value : foldAsciiLower(tok.raw);
 }
 
 interface ParsedTableIdentity {
@@ -207,6 +208,61 @@ function isDestructiveAlterAction(action: SqlToken[]): boolean {
   return false;
 }
 
+function skipBalancedParens(tokens: SqlToken[], idx: number): number {
+  if (!isPunct(tokens[idx], '(')) return idx;
+  let depth = 1;
+  let pos = idx + 1;
+  while (pos < tokens.length && depth > 0) {
+    if (isPunct(tokens[pos], '(')) depth += 1;
+    else if (isPunct(tokens[pos], ')')) depth -= 1;
+    pos += 1;
+  }
+  return pos;
+}
+
+/**
+ * Skip a complete PostgreSQL `REFERENCES reftable [ ( refcol [, ...] ) ]
+ * [ MATCH FULL|PARTIAL|SIMPLE ] [ ON DELETE|UPDATE action [ ( col [, ...] ) ] ]...`
+ * clause so `ON DELETE SET DEFAULT` / `ON UPDATE SET DEFAULT` is never mistaken for a column `DEFAULT`.
+ */
+function skipReferencesClause(action: SqlToken[], refIdx: number): number {
+  let pos = refIdx + 1;
+  if (isIdentToken(action[pos])) {
+    pos += 1;
+    if (isPunct(action[pos], '.') && isIdentToken(action[pos + 1])) {
+      pos += 2;
+    }
+  }
+  pos = skipBalancedParens(action, pos);
+
+  while (pos < action.length) {
+    const w = wordAt(action, pos);
+    if (
+      w === 'MATCH'
+      && (wordAt(action, pos + 1) === 'FULL' || wordAt(action, pos + 1) === 'PARTIAL' || wordAt(action, pos + 1) === 'SIMPLE')
+    ) {
+      pos += 2;
+      continue;
+    }
+    if (w === 'ON' && (wordAt(action, pos + 1) === 'DELETE' || wordAt(action, pos + 1) === 'UPDATE')) {
+      pos += 2;
+      const act = wordAt(action, pos);
+      if (act === 'NO' && wordAt(action, pos + 1) === 'ACTION') {
+        pos += 2;
+      } else if (act === 'RESTRICT' || act === 'CASCADE') {
+        pos += 1;
+      } else if (act === 'SET' && (wordAt(action, pos + 1) === 'NULL' || wordAt(action, pos + 1) === 'DEFAULT')) {
+        pos += 2;
+        pos = skipBalancedParens(action, pos);
+      }
+      continue;
+    }
+    break;
+  }
+
+  return pos - 1;
+}
+
 function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
   if (wordAt(action, 0) !== 'ADD') return false;
   let pos = 1;
@@ -251,17 +307,19 @@ function isAddColumnNotNullWithoutDefault(action: SqlToken[]): boolean {
     }
     if (depth !== 0 || tok.kind !== 'word') continue;
 
-    if (tok.upper === 'CONSTRAINT' || tok.upper === 'COLLATE') {
-      // Next token is a constraint/collation identifier, not a constraint keyword.
+    if (tok.upper === 'CONSTRAINT') {
       i += 1;
       continue;
     }
-    if (tok.upper === 'REFERENCES') {
-      // Skip referenced `[schema.]table` identifier slot.
+    if (tok.upper === 'COLLATE') {
       i += 1;
-      if (isPunct(action[i + 1], '.')) {
+      if (isPunct(action[i + 1], '.') && isIdentToken(action[i + 2])) {
         i += 2;
       }
+      continue;
+    }
+    if (tok.upper === 'REFERENCES') {
+      i = skipReferencesClause(action, i);
       continue;
     }
     if (tok.upper === 'NOT' && wordAt(action, i + 1) === 'NULL') {

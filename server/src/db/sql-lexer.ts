@@ -1,9 +1,10 @@
 /**
  * Lightweight PostgreSQL SQL lexer and top-level statement splitter.
- * Tokenizes SQL into words, double-quoted identifiers, string/dollar literals,
- * numbers, and punctuation while stripping `--` and nested block comments so
- * both runtime transaction-boundary checks and static DDL lint operate on exact
- * PostgreSQL lexical structure without regex bypasses.
+ * Tokenizes SQL according to PostgreSQL lexical rules: unquoted identifiers (including
+ * valid non-ASCII UTF-8 letters/digits) with ASCII-only keyword folding, double-quoted
+ * case-preserving identifiers, string/dollar literals, numbers, and punctuation while
+ * stripping `--` and nested block comments so both runtime transaction-boundary checks
+ * and static DDL lint operate on exact lexical structure without regex bypasses.
  */
 
 export type SqlToken =
@@ -23,21 +24,66 @@ export interface SqlStatement {
   tokens: SqlToken[];
 }
 
+export function foldAsciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+export function foldAsciiUpper(s: string): string {
+  return s.replace(/[a-z]/g, (c) => c.toUpperCase());
+}
+
+function isPgIdentStartCodePoint(cp: number | undefined): boolean {
+  if (cp === undefined) return false;
+  return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp === 95 || cp >= 0x80;
+}
+
+function isPgIdentContCodePoint(cp: number | undefined): boolean {
+  if (cp === undefined) return false;
+  return isPgIdentStartCodePoint(cp) || (cp >= 48 && cp <= 57) || cp === 36;
+}
+
+function prevCodePointAt(sql: string, pos: number): number | undefined {
+  if (pos <= 0) return undefined;
+  const code = sql.charCodeAt(pos - 1);
+  if (code >= 0xdc00 && code <= 0xdfff && pos >= 2) {
+    const hi = sql.charCodeAt(pos - 2);
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      return sql.codePointAt(pos - 2);
+    }
+  }
+  return code;
+}
+
 function matchDollarTag(sql: string, pos: number): string | null {
   if (sql[pos] !== '$') return null;
-  // Identifiers like `a$tag$b` can contain `$`; a dollar-quoted string tag cannot follow an identifier char.
-  if (pos > 0 && /[A-Za-z0-9_$]/.test(sql[pos - 1])) return null;
+  // Identifiers like `a$tag$b` or `项目$tag$b` can contain `$`; a dollar-quoted tag cannot follow an ident char.
+  if (pos > 0 && isPgIdentContCodePoint(prevCodePointAt(sql, pos))) return null;
   const end = sql.indexOf('$', pos + 1);
   if (end < 0) return null;
   const body = sql.slice(pos + 1, end);
-  if (body.length > 0 && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(body)) return null;
+  if (body.length > 0) {
+    const firstCp = body.codePointAt(0);
+    if (!isPgIdentStartCodePoint(firstCp)) return null;
+    for (let k = firstCp! > 0xffff ? 2 : 1; k < body.length; ) {
+      const cp = body.codePointAt(k)!;
+      if (cp === 36 || !isPgIdentContCodePoint(cp)) return null;
+      k += cp > 0xffff ? 2 : 1;
+    }
+  }
   return sql.slice(pos, end + 1);
+}
+
+function isSqlRoutineHeader(tokens: SqlToken[]): boolean {
+  if (wordAt(tokens, 0) !== 'CREATE') return false;
+  const w1 = wordAt(tokens, 1);
+  if (w1 === 'FUNCTION' || w1 === 'PROCEDURE') return true;
+  return w1 === 'OR' && wordAt(tokens, 2) === 'REPLACE' && (wordAt(tokens, 3) === 'FUNCTION' || wordAt(tokens, 3) === 'PROCEDURE');
 }
 
 /**
  * Split a SQL script into non-empty top-level statements separated by `;` outside
  * comments, strings, quoted identifiers, dollar-quoted blocks, and SQL-standard
- * `CREATE ... BEGIN ATOMIC ... END` routine bodies.
+ * `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END` routine bodies.
  */
 export function splitSqlStatements(sql: string): SqlStatement[] {
   const statements: SqlStatement[] = [];
@@ -45,6 +91,9 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
   let strippedBuf = '';
   let tokens: SqlToken[] = [];
   let atomicDepth = 0;
+  let headerParenDepth = 0;
+  let atInnerStmtStart = false;
+  let innerStartedWithBegin = false;
   let i = 0;
 
   const flush = (rawEnd: number) => {
@@ -57,6 +106,9 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
     strippedBuf = '';
     tokens = [];
     atomicDepth = 0;
+    headerParenDepth = 0;
+    atInnerStmtStart = false;
+    innerStartedWithBegin = false;
   };
 
   while (i < sql.length) {
@@ -109,12 +161,19 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
         }
         strippedBuf += ' $$ ';
         tokens.push({ kind: 'dollar' });
+        if (atomicDepth > 0) {
+          atInnerStmtStart = false;
+          innerStartedWithBegin = false;
+        }
         continue;
       }
     }
 
     // Single-quoted string literal ('...' or E'...')
-    if (ch === "'" || ((ch === 'e' || ch === 'E') && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1])))) {
+    if (
+      ch === "'"
+      || ((ch === 'e' || ch === 'E') && next === "'" && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i))))
+    ) {
       const isEscaped = ch !== "'";
       i += isEscaped ? 2 : 1;
       while (i < sql.length) {
@@ -134,6 +193,10 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       }
       strippedBuf += " '' ";
       tokens.push({ kind: 'string' });
+      if (atomicDepth > 0) {
+        atInnerStmtStart = false;
+        innerStartedWithBegin = false;
+      }
       continue;
     }
 
@@ -158,11 +221,15 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       const rawIdent = sql.slice(start, i);
       strippedBuf += rawIdent;
       tokens.push({ kind: 'quoted', raw: rawIdent, value });
+      if (atomicDepth > 0) {
+        atInnerStmtStart = false;
+        innerStartedWithBegin = false;
+      }
       continue;
     }
 
     // Numeric literal
-    if (/[0-9]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))) {
+    if (ch >= '0' && ch <= '9' && (i === 0 || !isPgIdentContCodePoint(prevCodePointAt(sql, i)))) {
       const start = i;
       i += 1;
       while (i < sql.length && /[0-9._eE+-]/.test(sql[i])) {
@@ -172,46 +239,85 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
       const rawNum = sql.slice(start, i);
       strippedBuf += rawNum;
       tokens.push({ kind: 'number', raw: rawNum });
-      continue;
-    }
-
-    // Unquoted identifier or SQL keyword
-    if (/[A-Za-z_]/.test(ch)) {
-      const start = i;
-      i += 1;
-      while (i < sql.length && /[A-Za-z0-9_$]/.test(sql[i])) i += 1;
-      const rawWord = sql.slice(start, i);
-      const upper = rawWord.toUpperCase();
-      const prevTok = tokens[tokens.length - 1];
-      strippedBuf += rawWord;
-      tokens.push({ kind: 'word', raw: rawWord, upper });
-
-      // Keep SQL-standard `CREATE ... BEGIN ATOMIC ... END;` intact as one routine DDL statement.
-      const firstTok = tokens[0];
-      if (firstTok?.kind === 'word' && firstTok.upper === 'CREATE') {
-        if (atomicDepth === 0 && prevTok?.kind === 'word' && prevTok.upper === 'BEGIN' && upper === 'ATOMIC') {
-          atomicDepth = 1;
-        } else if (atomicDepth > 0) {
-          if (upper === 'BEGIN' || upper === 'CASE') {
-            atomicDepth += 1;
-          } else if (upper === 'END') {
-            atomicDepth -= 1;
-          }
-        }
+      if (atomicDepth > 0) {
+        atInnerStmtStart = false;
+        innerStartedWithBegin = false;
       }
       continue;
     }
 
-    // Top-level statement terminator (ignored inside `BEGIN ATOMIC ... END`)
+    // Unquoted identifier or SQL keyword (PostgreSQL UTF-8 identifier boundaries, ASCII-only case folding)
+    const cp = sql.codePointAt(i)!;
+    if (isPgIdentStartCodePoint(cp)) {
+      const start = i;
+      i += cp > 0xffff ? 2 : 1;
+      while (i < sql.length) {
+        const contCp = sql.codePointAt(i)!;
+        if (!isPgIdentContCodePoint(contCp)) break;
+        i += contCp > 0xffff ? 2 : 1;
+      }
+      const rawWord = sql.slice(start, i);
+      const upper = foldAsciiUpper(rawWord);
+      const prevTok = tokens[tokens.length - 1];
+      strippedBuf += rawWord;
+      tokens.push({ kind: 'word', raw: rawWord, upper });
+
+      // Track SQL-standard `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END;`
+      // strictly at inner statement boundaries (never triggered by expressions like `AS begin` or `CASE ... END`).
+      if (atomicDepth === 0) {
+        if (
+          headerParenDepth === 0
+          && isSqlRoutineHeader(tokens)
+          && prevTok?.kind === 'word'
+          && prevTok.upper === 'BEGIN'
+          && upper === 'ATOMIC'
+        ) {
+          atomicDepth = 1;
+          atInnerStmtStart = true;
+          innerStartedWithBegin = false;
+        }
+      } else if (atInnerStmtStart) {
+        if (upper === 'END') {
+          atomicDepth -= 1;
+          atInnerStmtStart = false;
+          innerStartedWithBegin = false;
+        } else if (upper === 'BEGIN') {
+          atInnerStmtStart = false;
+          innerStartedWithBegin = true;
+        } else {
+          atInnerStmtStart = false;
+          innerStartedWithBegin = false;
+        }
+      } else if (innerStartedWithBegin && upper === 'ATOMIC') {
+        atomicDepth += 1;
+        atInnerStmtStart = true;
+        innerStartedWithBegin = false;
+      } else {
+        innerStartedWithBegin = false;
+      }
+      continue;
+    }
+
+    // Top-level statement terminator (inside `BEGIN ATOMIC ... END`, marks inner statement boundary only)
     if (ch === ';') {
       if (atomicDepth > 0) {
         strippedBuf += ';';
         tokens.push({ kind: 'punct', raw: ';' });
+        atInnerStmtStart = true;
+        innerStartedWithBegin = false;
       } else {
         flush(i);
       }
       i += 1;
       continue;
+    }
+
+    if (ch === '(') headerParenDepth += 1;
+    else if (ch === ')' && headerParenDepth > 0) headerParenDepth -= 1;
+
+    if (atomicDepth > 0) {
+      atInnerStmtStart = false;
+      innerStartedWithBegin = false;
     }
 
     strippedBuf += ch;
@@ -265,7 +371,6 @@ function isCommitEndAbortOrRollbackStatement(tokens: SqlToken[]): boolean {
       if (wordAt(tokens, pos + 1) === 'NO' && wordAt(tokens, pos + 2) === 'CHAIN' && pos + 3 === tokens.length) {
         return true;
       }
-      // Catch any `AND ...` modifier on top-level COMMIT/END/ABORT/ROLLBACK.
       return true;
     }
     return false;
@@ -278,7 +383,7 @@ function isCommitEndAbortOrRollbackStatement(tokens: SqlToken[]): boolean {
  * Return normalized top-level transaction-control statements (`BEGIN`, `COMMIT`,
  * `END`, `ABORT`, `ROLLBACK`, `START TRANSACTION`, `PREPARE TRANSACTION` including
  * `WORK`/`TRANSACTION` and `AND [NO] CHAIN`) while preserving `ROLLBACK TO SAVEPOINT`
- * and routine-body `END` inside `$$...$$` or `BEGIN ATOMIC ... END`.
+ * and routine-body `END` inside `$$...$$` or `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ... END`.
  */
 export function findTopLevelTransactionControlStatements(sql: string): string[] {
   const found: string[] = [];
