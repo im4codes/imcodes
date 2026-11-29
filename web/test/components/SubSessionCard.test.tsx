@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as haptics from '../../src/util/haptics.js';
 import { h } from 'preact';
 import { useEffect } from 'preact/hooks';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
@@ -638,9 +639,14 @@ describe('SubSessionCard', () => {
       />,
     );
 
+    const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
     const stop = container.querySelector('.subcard-stop-btn') as HTMLButtonElement | null;
     expect(stop).not.toBeNull();
     fireEvent.click(stop!);
+
+    expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    hapticSpy.mockRestore();
 
     await waitFor(() => {
       expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith('cancel', {

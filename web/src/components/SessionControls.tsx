@@ -50,6 +50,7 @@ import {
   clearVoiceRobotLevel,
 } from './VoiceStreamingRobot.js';
 import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions } from '../util/composer-focus.js';
+import { triggerHaptic } from '../util/haptics.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
 import {
   buildNotepadInlineMessage,
@@ -6278,9 +6279,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
   }, [activeSession?.name]);
 
-  const handleStopPress = useCallback(() => {
+  const handleStopPress = useCallback((options?: { haptic?: boolean }) => {
     const now = Date.now();
     if (now - stopPressGuardRef.current < 600) return; // dedupe pointerdown + click
+    if (options?.haptic) triggerHaptic('medium', 20);
     showStopFeedback();
     cancelActiveTransportTurn();
   }, [cancelActiveTransportTurn, showStopFeedback]);
@@ -6648,13 +6650,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return true;
   }, [activeSession, incomingQueuedTransportEntries, isEditableQueuedEntry, onSend, queuedTransportEntries, sendQueuedMessageMutation, showSendWarning, transportQueueAppendFailedLabel]);
 
-  const handleStopButtonPress = useCallback(() => {
+  const handleStopButtonPress = useCallback((options?: { haptic?: boolean }) => {
     const queued = queuedTransportEntries.filter((entry) => entry.status !== 'failed');
     if (queued.length > 0) {
       if (pendingStopQueueRef.current) return;
       const now = Date.now();
       if (now - stopPressGuardRef.current < 600) return;
       stopPressGuardRef.current = now;
+      if (options?.haptic) triggerHaptic('medium', 20);
       const commandId = makeCommandId();
       const timer = setTimeout(() => {
         if (pendingStopQueueRef.current?.commandId !== commandId) return;
@@ -6674,7 +6677,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       return;
     }
-    handleStopPress();
+    handleStopPress(options);
   }, [queuedTransportEntries, cancelActiveTransportTurn, handleStopPress, makeCommandId, showAppendSuccessNotice, showSendWarning, t]);
 
   // Escape and the visible Stop button must share the same queue-first policy.
@@ -10266,7 +10269,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               onPointerDown={(e) => {
                 e.preventDefault();
                 stopPointerActivationRef.current = true;
-                handleStopButtonPress();
+                handleStopButtonPress({ haptic: true });
               }}
               onClick={(e) => {
                 // Pointer-origin clicks have detail > 0. Keyboard/programmatic
@@ -10276,7 +10279,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   return;
                 }
                 stopPointerActivationRef.current = false;
-                handleStopButtonPress();
+                handleStopButtonPress({ haptic: true });
               }}
               style={activeSessionLiveStatus.sweep ? { color: '#f87171' } : undefined}
             >

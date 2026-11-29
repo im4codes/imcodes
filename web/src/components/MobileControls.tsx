@@ -1,4 +1,5 @@
 import { useState, useRef } from 'preact/hooks';
+import { triggerHaptic } from '../util/haptics.js';
 
 interface MobileControlsProps {
   sessions: string[];
@@ -79,7 +80,16 @@ export function MobileControls({ sessions, activeSession, onSessionChange, onSen
           placeholder="Send message…"
           rows={1}
         />
-        <button class="btn-mobile-stop" onClick={onStop} title="Stop">■</button>
+        <button
+          class="btn-mobile-stop"
+          onClick={() => {
+            triggerHaptic('medium', 20);
+            onStop();
+          }}
+          title="Stop"
+        >
+          ■
+        </button>
         <button
           class="btn-mobile-send"
           onClick={handleSend}

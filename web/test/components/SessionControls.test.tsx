@@ -13,6 +13,7 @@ import { DIRECT_FILE_TRANSFER_ERROR } from '../../../shared/direct-file-transfer
 import { HERMES_AGENT_PROVIDER_ID } from '../../../shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
 import { readFileSync } from 'node:fs';
+import * as haptics from '../../src/util/haptics.js';
 import { resolve } from 'node:path';
 import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
 import { applyUiScale } from '../../src/ui-scale.js';
@@ -13031,4 +13032,123 @@ afterEach(() => {
     }
   });
 
+  describe('Stop button haptic feedback', () => {
+    it('triggers haptic feedback once when clicking .shortcut-btn-stop directly without queued messages', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+              transportPendingMessageEntries: [],
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const stop = screen.getByRole('button', { name: /^stop$/i });
+        fireEvent.click(stop);
+
+        expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+
+    it('triggers haptic feedback on pointerDown and prevents double-trigger on synthetic click', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+              transportPendingMessageEntries: [],
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const stop = screen.getByRole('button', { name: /^stop$/i });
+        fireEvent.pointerDown(stop);
+        expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(stop, { detail: 1 });
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+
+    it('triggers haptic feedback when pressing stop with queued messages without duplicate on synthetic click', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+              transportPendingMessageEntries: [
+                { clientMessageId: 'msg-haptic-1', text: 'queued for haptic stop' },
+              ],
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const stop = screen.getByRole('button', { name: /^stop$/i });
+        fireEvent.pointerDown(stop);
+        expect(hapticSpy).toHaveBeenCalledWith('medium', 20);
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+
+        fireEvent.click(stop, { detail: 1 });
+        expect(hapticSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+
+    it('pressing Escape key does NOT trigger haptic feedback', () => {
+      const hapticSpy = vi.spyOn(haptics, 'triggerHaptic');
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            activeSession={makeSession({
+              name: 'qwen-session',
+              agentType: 'qwen',
+              runtimeType: 'transport',
+              state: 'running',
+            })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+
+        const input = screen.getByRole('textbox') as HTMLDivElement;
+        input.focus();
+        fireEvent.keyDown(input, { key: 'Escape' });
+
+        expectUrgentCancelPayload(ws, { sessionName: 'qwen-session' });
+        expect(hapticSpy).not.toHaveBeenCalled();
+      } finally {
+        hapticSpy.mockRestore();
+      }
+    });
+  });
 });

@@ -46,6 +46,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
+import { triggerHaptic } from '../util/haptics.js';
 
 const TYPE_ICON: Record<string, string> = {
   'claude-code': '⚡',
@@ -573,6 +574,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               disabled={!connected || sub.state === 'stopped' || sub.state === 'stopping'}
               onClick={(e) => {
                 e.stopPropagation();
+                triggerHaptic('medium', 20);
                 handleTransportStop();
               }}
             >
