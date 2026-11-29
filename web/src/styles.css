@@ -3837,23 +3837,33 @@ html.native-ios-mac .chat-dl-btn {
     padding-right: max(12px, var(--sar, 0px), env(safe-area-inset-right, 0px));
   }
   .voice-overlay-header {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     row-gap: 8px;
+    column-gap: 8px;
+    align-items: center;
   }
   .voice-overlay-status {
+    grid-column: 1;
+    grid-row: 1;
     order: 1;
-    flex: 1 1 auto;
+    flex: 1 1 0%;
     min-width: 0;
   }
   .voice-overlay-close {
+    grid-column: 2;
+    grid-row: 1;
     order: 2;
     flex-shrink: 0;
     margin-left: auto;
   }
   .voice-overlay-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
     order: 3;
     flex: 1 0 100%;
     width: 100%;
+    min-width: 0;
     flex-wrap: wrap;
     gap: 6px;
   }
