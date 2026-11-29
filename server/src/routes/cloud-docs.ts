@@ -107,8 +107,23 @@ import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import {
+  assertEnterpriseSchemaGuardInTx,
+  EnterpriseSchemaGuardError,
+  getLoadedEnterpriseServerPlugin,
+} from '../enterprise-host.js';
 
 type RouteContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
+
+class CloudDocShareRouteAbortError extends Error {
+  constructor(
+    public readonly status: 400 | 403 | 404 | 409 | 503,
+    public readonly code: string,
+  ) {
+    super(code);
+    this.name = 'CloudDocShareRouteAbortError';
+  }
+}
 
 export interface CloudDocOnlyOfficeTokenClaims {
   type: 'onlyoffice-cloud-doc';
@@ -672,68 +687,100 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       return c.json({ error: 'invalid_role' }, 400);
     }
 
-    if (targetKind === 'doc') {
-      const owned = await getCloudDocById(c.env.DB, targetId, auth.userId);
-      if (!owned) {
-        const anyDoc = await getCloudDocById(c.env.DB, targetId);
-        return c.json({ error: anyDoc ? 'forbidden' : 'not_found' }, anyDoc ? 403 : 404);
-      }
-    } else {
-      const owned = await getCloudDocFolderById(c.env.DB, auth.userId, targetId);
-      if (!owned) {
-        const access = await resolveCloudDocFolderAccess(c.env.DB, targetId, auth.userId);
-        return c.json({ error: access.allowed ? 'forbidden' : 'folder_not_found' }, access.allowed ? 403 : 404);
-      }
-    }
+    const plugin = getLoadedEnterpriseServerPlugin();
+    try {
+      const share = await c.env.DB.transaction(async (tx) => {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
-    let resolvedTeamId: string | null = null;
-    let resolvedUserId: string | null = null;
-
-    if (shareMode === 'team') {
-      const teamId = body.targetTeamId?.trim() || '';
-      if (!teamId) return c.json({ error: 'team_id_required' }, 400);
-      const userTeams = await listUserTeamsForCloudDocs(c.env.DB, auth.userId);
-      if (!userTeams.some((t) => t.id === teamId)) {
-        return c.json({ error: 'forbidden' }, 403);
-      }
-      resolvedTeamId = teamId;
-    } else {
-      let targetUser: { id: string; status?: string } | null = null;
-      if (body.targetUserId?.trim()) {
-        targetUser = await c.env.DB.queryOne<{ id: string; status: string }>(
-          'SELECT id, status FROM users WHERE id = $1',
-          [body.targetUserId.trim()],
-        );
-      } else if (body.targetUsername?.trim()) {
-        const found = await resolveUserByIdentifier(c.env.DB, body.targetUsername.trim());
-        if (found) {
-          targetUser = await c.env.DB.queryOne<{ id: string; status: string }>(
-            'SELECT id, status FROM users WHERE id = $1',
-            [found.id],
-          );
+        if (targetKind === 'doc') {
+          const owned = await getCloudDocById(tx, targetId, auth.userId);
+          if (!owned) {
+            const anyDoc = await getCloudDocById(tx, targetId);
+            throw new CloudDocShareRouteAbortError(anyDoc ? 403 : 404, anyDoc ? 'forbidden' : 'not_found');
+          }
+        } else {
+          const owned = await getCloudDocFolderById(tx, auth.userId, targetId);
+          if (!owned) {
+            const access = await resolveCloudDocFolderAccess(tx, targetId, auth.userId);
+            throw new CloudDocShareRouteAbortError(access.allowed ? 403 : 404, access.allowed ? 'forbidden' : 'folder_not_found');
+          }
         }
-      }
-      if (!targetUser) return c.json({ error: 'user_not_found' }, 404);
-      if (targetUser.status && targetUser.status !== 'active') {
-        return c.json({ error: 'user_disabled' }, 400);
-      }
-      if (targetUser.id === auth.userId) {
-        return c.json({ error: 'cannot_share_to_self' }, 400);
-      }
-      resolvedUserId = targetUser.id;
-    }
 
-    const share = await upsertCloudDocShare(c.env.DB, {
-      targetKind,
-      targetId,
-      shareMode,
-      targetTeamId: resolvedTeamId,
-      targetUserId: resolvedUserId,
-      role,
-      allowDownload,
-      createdBy: auth.userId,
-    });
-    return c.json({ share }, 201);
+        let resolvedTeamId: string | null = null;
+        let resolvedUserId: string | null = null;
+
+        if (shareMode === 'team') {
+          const teamId = body.targetTeamId?.trim() || '';
+          if (!teamId) throw new CloudDocShareRouteAbortError(400, 'team_id_required');
+          const userTeams = await listUserTeamsForCloudDocs(tx, auth.userId);
+          if (!userTeams.some((t) => t.id === teamId)) {
+            throw new CloudDocShareRouteAbortError(403, 'forbidden');
+          }
+          resolvedTeamId = teamId;
+        } else {
+          let targetUser: { id: string; status?: string } | null = null;
+          if (body.targetUserId?.trim()) {
+            targetUser = await tx.queryOne<{ id: string; status: string }>(
+              'SELECT id, status FROM users WHERE id = $1',
+              [body.targetUserId.trim()],
+            );
+          } else if (body.targetUsername?.trim()) {
+            const found = await resolveUserByIdentifier(tx, body.targetUsername.trim());
+            if (found) {
+              targetUser = await tx.queryOne<{ id: string; status: string }>(
+                'SELECT id, status FROM users WHERE id = $1',
+                [found.id],
+              );
+            } else if (plugin?.resolveLoginUser) {
+              const pluginUser = await plugin.resolveLoginUser(tx, body.targetUsername.trim().toLowerCase());
+              if (pluginUser) {
+                targetUser = { id: pluginUser.id, status: pluginUser.status };
+              }
+            }
+          }
+          if (!targetUser) throw new CloudDocShareRouteAbortError(404, 'user_not_found');
+          if (targetUser.status && targetUser.status !== 'active') {
+            throw new CloudDocShareRouteAbortError(400, 'user_disabled');
+          }
+          if (targetUser.id === auth.userId) {
+            throw new CloudDocShareRouteAbortError(400, 'cannot_share_to_self');
+          }
+          resolvedUserId = targetUser.id;
+        }
+
+        if (plugin?.authorizeCloudDocShareInTx) {
+          const decision = await plugin.authorizeCloudDocShareInTx(tx, {
+            actorUserId: auth.userId,
+            shareMode,
+            targetTeamId: resolvedTeamId,
+            targetUserId: resolvedUserId,
+          });
+          if (!decision.allowed) {
+            throw new CloudDocShareRouteAbortError(decision.status, decision.error);
+          }
+        }
+
+        return upsertCloudDocShare(tx, {
+          targetKind,
+          targetId,
+          shareMode,
+          targetTeamId: resolvedTeamId,
+          targetUserId: resolvedUserId,
+          role,
+          allowDownload,
+          createdBy: auth.userId,
+        });
+      });
+      return c.json({ share }, 201);
+    } catch (err) {
+      if (err instanceof EnterpriseSchemaGuardError) {
+        return c.json({ error: err.code }, 503);
+      }
+      if (err instanceof CloudDocShareRouteAbortError) {
+        return c.json({ error: err.code }, err.status);
+      }
+      throw err;
+    }
   });
 
   routes.delete('/cloud-docs/shares/:shareId', async (c): Promise<Response> => {

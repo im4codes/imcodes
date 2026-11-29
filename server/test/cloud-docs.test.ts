@@ -19,6 +19,10 @@ import {
   type CloudDocStorage,
 } from '../src/storage/cloud-doc-storage.js';
 import {
+  __setLoadedEnterpriseServerPluginForTests,
+} from '../src/enterprise-host.js';
+import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import {
   listRecentDocumentsRaw,
   type CloudDocFolderRow,
   type CloudDocRow,
@@ -88,6 +92,7 @@ function createInMemoryCloudDocsDb() {
 
   let failNextDocInsertMode: 'none' | 'pre_commit' | 'ambiguous' = 'none';
   let failNextDocCommitMode: 'none' | 'pre_commit' | 'ambiguous' = 'none';
+  let appliedEeMigration = 0;
 
   const db: Database = {
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
@@ -247,6 +252,20 @@ function createInMemoryCloudDocsDb() {
 
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
+
+      if (s.includes("to_regclass('_migrations')")) {
+        return { rel: '_migrations' } as unknown as T;
+      }
+
+      if (s.includes('pg_advisory_xact_lock')) {
+        return { pg_advisory_xact_lock: '' } as unknown as T;
+      }
+
+      if (s.includes('from _migrations') || s.includes('FROM _migrations')) {
+        return (appliedEeMigration > 0
+          ? { ee_count: appliedEeMigration, min_ee: 1, max_ee: appliedEeMigration }
+          : { ee_count: 0, min_ee: null, max_ee: 0 }) as unknown as T;
+      }
 
       // User lookup (exact match or resolveUserByIdentifier)
       if (s.includes('WHERE id = $1 OR lower(username) = lower($1)')) {
@@ -734,6 +753,7 @@ function createInMemoryCloudDocsDb() {
     setFailNextDocInsertMode: (mode: 'none' | 'pre_commit' | 'ambiguous') => { failNextDocInsertMode = mode; },
     setFailNextDocCommit: (v: boolean) => { failNextDocCommitMode = v ? 'pre_commit' : 'none'; },
     setFailNextDocCommitMode: (mode: 'none' | 'pre_commit' | 'ambiguous') => { failNextDocCommitMode = mode; },
+    setAppliedEeMigration: (v: number) => { appliedEeMigration = v; },
   };
 }
 
@@ -773,6 +793,7 @@ describe('cloud docs & recent documents', () => {
   });
 
   afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
     const b = WsBridge.get('srv-1') as unknown as { daemonWs: unknown; authenticated: boolean };
     b.daemonWs = null;
     b.authenticated = false;
@@ -2867,5 +2888,183 @@ describe('cloud docs & recent documents', () => {
     const ooFileRes = await app.request(new URL(cfg.config.document.url).pathname);
     expect(ooFileRes.status).toBe(200);
     assertRfc5987Disposition(ooFileRes.headers.get('content-disposition'), 'inline');
+  });
+
+  describe('Enterprise Cloud Doc Share Seam & Schema Guard', () => {
+    it('succeeds in standalone public mode (plugin === null) with 201', async () => {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(0);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'StandaloneShare.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      const shareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+        }),
+      });
+      expect(shareRes.status).toBe(201);
+      const { share } = (await shareRes.json()) as { share: { id: string; targetUserId?: string } };
+      expect(share.targetUserId).toBe('user-bob');
+      expect(memDb.shares.has(share.id)).toBe(true);
+      expect(memDb.shares.get(share.id)?.target_user_id).toBe('user-bob');
+    });
+
+    it('returns 503 enterprise_plugin_required when ee migration exists but plugin is null, rolling back share', async () => {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      memDb.setAppliedEeMigration(1);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'EeGuardTest.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      const sharesBefore = memDb.shares.size;
+      const shareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+        }),
+      });
+      expect(shareRes.status).toBe(503);
+      expect(await shareRes.json()).toEqual({ error: 'enterprise_plugin_required' });
+      expect(memDb.shares.size).toBe(sharesBefore);
+    });
+
+    it('denies share with plugin authorizeCloudDocShareInTx returning 403 or 409 without creating share row', async () => {
+      const mockPlugin: EnterpriseServerPlugin = {
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        authorizeCloudDocShareInTx: async (_tx, ctx) => {
+          if (ctx.targetUserId === 'user-bob') {
+            return { allowed: false, status: 403, error: 'enterprise_cross_tenant_share_forbidden' };
+          }
+          if (ctx.targetUserId === 'user-carol') {
+            return { allowed: false, status: 409, error: 'enterprise_share_conflict' };
+          }
+          return { allowed: true };
+        },
+      };
+      __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+      memDb.setAppliedEeMigration(1);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'PluginDenyTest.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      // 403 case
+      const res403 = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-bob',
+          role: 'viewer',
+        }),
+      });
+      expect(res403.status).toBe(403);
+      expect(await res403.json()).toEqual({ error: 'enterprise_cross_tenant_share_forbidden' });
+
+      // 409 case
+      const res409 = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUserId: 'user-carol',
+          role: 'editor',
+        }),
+      });
+      expect(res409.status).toBe(409);
+      expect(await res409.json()).toEqual({ error: 'enterprise_share_conflict' });
+
+      // Verify no shares were written for this doc
+      for (const row of memDb.shares.values()) {
+        expect(row.target_id).not.toBe(doc.id);
+      }
+    });
+
+    it('resolves directory user via plugin.resolveLoginUser fallback and authorizes share', async () => {
+      const mockPlugin: EnterpriseServerPlugin = {
+        name: 'test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        resolveLoginUser: async (_tx, identifier) => {
+          if (identifier === 'david@acme.corp') {
+            return {
+              id: 'user-david-ee',
+              username: 'david@acme.corp',
+              display_name: 'David Acme',
+              status: 'active',
+              is_admin: false,
+              sessions_valid_after: 0,
+            };
+          }
+          return null;
+        },
+        authorizeCloudDocShareInTx: async (_tx, ctx) => {
+          expect(ctx.actorUserId).toBe('owner-1');
+          expect(ctx.targetUserId).toBe('user-david-ee');
+          expect(ctx.shareMode).toBe('user');
+          return { allowed: true };
+        },
+      };
+      __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+      memDb.setAppliedEeMigration(1);
+
+      const createRes = await app.request('/api/cloud-docs/blank', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'docx', name: 'EnterpriseDirectoryShare.docx' }),
+      });
+      expect(createRes.status).toBe(201);
+      const { doc } = (await createRes.json()) as { doc: { id: string } };
+
+      const shareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'user',
+          targetUsername: 'david@acme.corp',
+          role: 'editor',
+          allowDownload: true,
+        }),
+      });
+      expect(shareRes.status).toBe(201);
+      const { share } = (await shareRes.json()) as { share: { id: string; targetUserId?: string; role: string } };
+      expect(share.targetUserId).toBe('user-david-ee');
+      expect(share.role).toBe('editor');
+      expect(memDb.shares.get(share.id)?.target_user_id).toBe('user-david-ee');
+    });
   });
 });
