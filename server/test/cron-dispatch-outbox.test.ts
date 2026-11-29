@@ -128,9 +128,12 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
         const u = users.get(String(params[0]));
         return (u ? { managed_enterprise_id: u.managed_enterprise_id } : null) as T | null;
       }
-      if (s.startsWith('select status, sessions_valid_after from users where id = $1')) {
+      if (
+        s.startsWith('select status, sessions_valid_after from users where id = $1') ||
+        (s.startsWith('select status, sessions_valid_after') && s.includes('from users where id = $1'))
+      ) {
         const u = users.get(String(params[0]));
-        return (u ? { status: u.status, sessions_valid_after: 0 } : null) as T | null;
+        return (u ? { status: u.status, sessions_valid_after: 0, password_must_change: false } : null) as T | null;
       }
       if (s.startsWith('select (select u.status from users u where u.id = $1) as actor_status')) {
         const actor = users.get(String(params[0]));
