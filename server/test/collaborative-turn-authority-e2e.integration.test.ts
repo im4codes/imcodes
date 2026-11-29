@@ -588,10 +588,12 @@ let VM_P1_PRIV = '';
 let VM_P1_E2 = '';
 let VM_P2_PRIV = '';
 
-// Live connected runtimes
+// Live connected runtimes & early-owned cleanup registries
 let daemonX: RealHostDaemonHandle;
 let daemonA: RealHostDaemonHandle;
 const controlledNodes = new Map<string, ControlledNodeRuntimeClient>();
+const activeDaemonCleanupHooks = new Map<string, () => Promise<string[]>>();
+const activeControlledNodes = new Set<ControlledNodeRuntimeClient>();
 
 function userHeaders(userId: string): Record<string, string> {
   return {
@@ -698,118 +700,212 @@ function killTmuxInDir(tmuxTmpdir: string, homeDir: string): void {
   } catch { /* already exited */ }
 }
 
+function listTmuxSessionsInDir(tmuxTmpdir: string, homeDir: string): string {
+  try {
+    return execFileSync('tmux', ['list-sessions'], {
+      env: { PATH: sandbox.minimalBasePath, TMUX_TMPDIR: tmuxTmpdir, HOME: homeDir },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+async function stopHostResources(params: {
+  serverId: string;
+  proc: ChildProcess | null;
+  controlSockPath: string;
+  tmuxTmpdir: string;
+  homeDir: string;
+}): Promise<string[]> {
+  const residuals: string[] = [];
+  const { proc, controlSockPath, tmuxTmpdir, homeDir, serverId } = params;
+  if (proc && proc.exitCode === null) {
+    if (existsSync(controlSockPath)) {
+      await controlSocketRpc(controlSockPath, 'shutdown').catch(() => {
+        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      });
+    } else {
+      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+    }
+    const gracefulExited = await waitFor(() => proc.exitCode !== null, 6_000, `daemon shutdown ${serverId}`)
+      .then(() => true)
+      .catch(() => false);
+    if (!gracefulExited && proc.exitCode === null) {
+      try { proc.kill('SIGTERM'); } catch { /* ignore */ }
+      const sigtermExited = await waitFor(() => proc.exitCode !== null, 2_000, `daemon SIGTERM ${serverId}`)
+        .then(() => true)
+        .catch(() => false);
+      if (!sigtermExited && proc.exitCode === null) {
+        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+        await waitFor(() => proc.exitCode !== null, 2_000, `daemon SIGKILL ${serverId}`).catch(() => {
+          residuals.push(`daemon ${serverId} pid=${String(proc.pid)} failed to exit`);
+        });
+      }
+    }
+  }
+  killTmuxInDir(tmuxTmpdir, homeDir);
+  const leftoverTmux = listTmuxSessionsInDir(tmuxTmpdir, homeDir);
+  if (leftoverTmux.length > 0) {
+    residuals.push(`tmux sessions still alive for ${serverId}: ${leftoverTmux}`);
+  }
+  return residuals;
+}
+
 async function startRealHostDaemonProcess(params: {
   serverId: string;
   token: string;
   label: string;
   sessions: SessionRecord[];
+  dirTag?: string;
+  readinessTimeoutMs?: number;
+  onSpawnedPid?: (pid: number) => void;
 }): Promise<RealHostDaemonHandle> {
-  const daemonDir = sandbox.assertScoped(join(sandbox.root, `daemon-${params.serverId}`), sandbox.root, `daemonDir-${params.serverId}`);
+  const dirName = params.dirTag ? `daemon-${params.serverId}-${params.dirTag}` : `daemon-${params.serverId}`;
+  const daemonDir = sandbox.assertScoped(join(sandbox.root, dirName), sandbox.root, `daemonDir-${params.serverId}`);
   const envPaths = sandbox.buildScopedAgentEnvPaths(daemonDir);
   const homeDir = envPaths.HOME;
   const imcodesDir = envPaths.IMCODES_HOME;
   const tmuxDir = envPaths.TMUX_TMPDIR;
-
-  // Prepare isolated agent fixtures strictly inside this daemon's HOME
-  writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({ mcpServers: {} }, null, 2), 'utf8');
-  writeFileSync(join(homeDir, '.claude', 'settings.json'), JSON.stringify({}, null, 2), 'utf8');
-  const e2eSkillDir = join(homeDir, '.agents', 'skills', 'e2e-skill');
-  mkdirSync(e2eSkillDir, { recursive: true });
-  writeFileSync(
-    join(e2eSkillDir, 'SKILL.md'),
-    '---\nname: e2e-skill\ndescription: E2E test skill\n---\nSkill instructions.\n',
-    'utf8',
-  );
-
-  // Pre-seed scoped server credentials, dedicated hook-port, live tmux panes, and legacy sessions.json
-  writeFileSync(
-    join(imcodesDir, 'server.json'),
-    JSON.stringify({ serverId: params.serverId, token: params.token, workerUrl: baseUrl, serverName: params.label, boundAt: Date.now() }, null, 2),
-    { encoding: 'utf8', mode: 0o600 },
-  );
-  const preferredHookPort = await allocateFreeLoopbackPort();
-  writeFileSync(join(imcodesDir, 'hook-port'), `${preferredHookPort}\n`, { encoding: 'utf8', mode: 0o600 });
-
-  for (const rec of params.sessions) {
-    spawnTmuxBashSessionInDir(tmuxDir, homeDir, rec.name, rec.projectDir);
-  }
-  writeFileSync(
-    join(imcodesDir, 'sessions.json'),
-    JSON.stringify({ version: 2, sessions: Object.fromEntries(params.sessions.map((s) => [s.name, s])) }, null, 2),
-    'utf8',
-  );
-
   const controlSockPath = sandbox.assertScoped(join(daemonDir, 'control.sock'), daemonDir, 'controlSock');
   const logPath = sandbox.assertScoped(join(daemonDir, 'daemon.log'), daemonDir, 'logPath');
-  const logFd = openSync(logPath, 'a');
+  const daemonKey = `${params.serverId}:${params.dirTag ?? 'main'}`;
+  const readinessTimeoutMs = params.readinessTimeoutMs ?? 20_000;
 
-  // Strict minimal env object — zero inherited host agent env overrides, zero VITEST
-  const childEnv: Record<string, string> = {
-    PATH: sandbox.minimalBasePath,
-    NODE_ENV: 'test',
-    TZ: 'UTC',
-    LANG: 'C.UTF-8',
-    npm_config_offline: 'true',
-    npm_execpath: sandbox.npmCliShim,
-    ...envPaths,
+  let proc: ChildProcess | null = null;
+  const stopHost = async (): Promise<string[]> => {
+    const res = await stopHostResources({
+      serverId: daemonKey,
+      proc,
+      controlSockPath,
+      tmuxTmpdir: tmuxDir,
+      homeDir,
+    });
+    if (res.length === 0) activeDaemonCleanupHooks.delete(daemonKey);
+    return res;
   };
-  for (const [k, v] of Object.entries(envPaths)) {
-    sandbox.assertScoped(v, daemonDir, k);
-  }
-
-  const proc = spawn(process.execPath, [sandbox.tsxCli, sandbox.daemonRunnerScript, controlSockPath], {
-    cwd: daemonDir,
-    env: childEnv,
-    stdio: ['ignore', logFd, logFd],
-  });
-  closeSync(logFd);
-
-  let startupErr: string | null = null;
-  proc.once('exit', (code, signal) => {
-    if (code !== 0 && code !== null) {
-      startupErr = `exit=${code},signal=${String(signal)}`;
-    }
-  });
+  // Register cleanup ownership BEFORE creating tmux panes or spawning the OS child process.
+  activeDaemonCleanupHooks.set(daemonKey, stopHost);
 
   const sessionMeta = new Map<string, { hookCredential: string; sessionInstanceId: string; runtimeEpoch: string }>();
   const serverSentToDaemon: Array<Record<string, unknown>> = [];
   const serverReceivedFromDaemon: Array<Record<string, unknown>> = [];
+  let pingInfo: { ok: boolean; hookPort: number; connected: boolean };
 
-  await waitFor(async () => {
-    if (startupErr) {
-      const logTail = existsSync(logPath) ? redactSensitiveText(readFileSync(logPath, 'utf8')).slice(-1500) : '';
-      throw new Error(`Host daemon ${params.serverId} exited early (${startupErr})\n${logTail}`);
+  try {
+    // Prepare isolated agent fixtures strictly inside this daemon's HOME
+    writeFileSync(join(homeDir, '.claude.json'), JSON.stringify({ mcpServers: {} }, null, 2), 'utf8');
+    writeFileSync(join(homeDir, '.claude', 'settings.json'), JSON.stringify({}, null, 2), 'utf8');
+    const e2eSkillDir = join(homeDir, '.agents', 'skills', 'e2e-skill');
+    mkdirSync(e2eSkillDir, { recursive: true });
+    writeFileSync(
+      join(e2eSkillDir, 'SKILL.md'),
+      '---\nname: e2e-skill\ndescription: E2E test skill\n---\nSkill instructions.\n',
+      'utf8',
+    );
+
+    // Pre-seed scoped server credentials, dedicated hook-port, live tmux panes, and legacy sessions.json
+    writeFileSync(
+      join(imcodesDir, 'server.json'),
+      JSON.stringify({ serverId: params.serverId, token: params.token, workerUrl: baseUrl, serverName: params.label, boundAt: Date.now() }, null, 2),
+      { encoding: 'utf8', mode: 0o600 },
+    );
+    const preferredHookPort = await allocateFreeLoopbackPort();
+    writeFileSync(join(imcodesDir, 'hook-port'), `${preferredHookPort}\n`, { encoding: 'utf8', mode: 0o600 });
+
+    for (const rec of params.sessions) {
+      spawnTmuxBashSessionInDir(tmuxDir, homeDir, rec.name, rec.projectDir);
     }
-    if (!existsSync(controlSockPath)) return false;
+    writeFileSync(
+      join(imcodesDir, 'sessions.json'),
+      JSON.stringify({ version: 2, sessions: Object.fromEntries(params.sessions.map((s) => [s.name, s])) }, null, 2),
+      'utf8',
+    );
+
+    const childTmpDir = sandbox.assertScoped(join(daemonDir, 'tmp'), daemonDir, 'TMPDIR');
+    mkdirSync(childTmpDir, { recursive: true });
+    const logFd = openSync(logPath, 'a');
+    const childEnv: Record<string, string> = {
+      PATH: sandbox.minimalBasePath,
+      NODE_ENV: 'test',
+      TZ: 'UTC',
+      LANG: 'C.UTF-8',
+      TMPDIR: childTmpDir,
+      npm_config_offline: 'true',
+      npm_execpath: sandbox.npmCliShim,
+      ...envPaths,
+    };
+    for (const [k, v] of Object.entries(envPaths)) {
+      sandbox.assertScoped(v, daemonDir, k);
+    }
+
     try {
-      const ping = await controlSocketRpc<{ ok: boolean; hookPort: number; connected: boolean }>(controlSockPath, 'ping');
-      return ping.ok && ping.hookPort > 0 && ping.connected;
-    } catch {
-      return false;
+      proc = spawn(process.execPath, [sandbox.tsxCli, sandbox.daemonRunnerScript, controlSockPath], {
+        cwd: daemonDir,
+        env: childEnv,
+        stdio: ['ignore', logFd, logFd],
+      });
+    } finally {
+      closeSync(logFd);
     }
-  }, 20_000, `real host daemon startup ${params.serverId}`);
+    if (typeof proc.pid === 'number') {
+      params.onSpawnedPid?.(proc.pid);
+    }
 
-  const pingInfo = await controlSocketRpc<{ ok: boolean; hookPort: number; connected: boolean }>(controlSockPath, 'ping');
-  await waitFor(
-    () => WsBridge.find(params.serverId)?.isDaemonConnected() === true
-      && WsBridge.find(params.serverId)?.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1) === true,
-    10_000,
-    `real ServerLink auth+hello ${params.serverId}`,
-  );
-
-  for (const rec of params.sessions) {
-    const meta = await controlSocketRpc<{
-      ok: boolean;
-      hookCredential: string | null;
-      sessionInstanceId: string | null;
-      runtimeEpoch: string | null;
-    }>(controlSockPath, 'sessionMeta', { sessionName: rec.name });
-    expect(meta.ok).toBe(true);
-    sessionMeta.set(rec.name, {
-      hookCredential: meta.hookCredential ?? rec.hookCredential ?? '',
-      sessionInstanceId: meta.sessionInstanceId ?? rec.sessionInstanceId ?? '',
-      runtimeEpoch: meta.runtimeEpoch ?? rec.runtimeEpoch ?? '',
+    let startupErr: string | null = null;
+    proc.once('exit', (code, signal) => {
+      if (code !== 0 && code !== null) {
+        startupErr = `exit=${code},signal=${String(signal)}`;
+      }
     });
+
+    await waitFor(async () => {
+      if (startupErr) {
+        const logTail = existsSync(logPath) ? redactSensitiveText(readFileSync(logPath, 'utf8')).slice(-1500) : '';
+        throw new Error(`Host daemon ${params.serverId} exited early (${startupErr})\n${logTail}`);
+      }
+      if (!existsSync(controlSockPath)) return false;
+      try {
+        const ping = await controlSocketRpc<{ ok: boolean; hookPort: number; connected: boolean }>(controlSockPath, 'ping');
+        return ping.ok && ping.hookPort > 0 && ping.connected;
+      } catch {
+        return false;
+      }
+    }, readinessTimeoutMs, `real host daemon startup ${params.serverId}`);
+
+    pingInfo = await controlSocketRpc<{ ok: boolean; hookPort: number; connected: boolean }>(controlSockPath, 'ping');
+    await waitFor(
+      () => WsBridge.find(params.serverId)?.isDaemonConnected() === true
+        && WsBridge.find(params.serverId)?.hasDaemonCapability(TURN_AUTHORITY_REVOKE_CAPABILITY_V1) === true,
+      Math.min(10_000, readinessTimeoutMs),
+      `real ServerLink auth+hello ${params.serverId}`,
+    );
+
+    for (const rec of params.sessions) {
+      const meta = await controlSocketRpc<{
+        ok: boolean;
+        hookCredential: string | null;
+        sessionInstanceId: string | null;
+        runtimeEpoch: string | null;
+      }>(controlSockPath, 'sessionMeta', { sessionName: rec.name });
+      expect(meta.ok).toBe(true);
+      sessionMeta.set(rec.name, {
+        hookCredential: meta.hookCredential ?? rec.hookCredential ?? '',
+        sessionInstanceId: meta.sessionInstanceId ?? rec.sessionInstanceId ?? '',
+        runtimeEpoch: meta.runtimeEpoch ?? rec.runtimeEpoch ?? '',
+      });
+    }
+  } catch (startupError) {
+    const cleanupResiduals = await stopHost().catch((cleanupErr) => [
+      cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+    ]);
+    if (cleanupResiduals.length > 0) {
+      throw new Error(
+        `${(startupError as Error).message} [rollback cleanup residuals: ${cleanupResiduals.join('; ')}]`,
+      );
+    }
+    throw startupError;
   }
 
   const handle: RealHostDaemonHandle = {
@@ -819,7 +915,7 @@ async function startRealHostDaemonProcess(params: {
     tmuxTmpdir: tmuxDir,
     hookPort: pingInfo.hookPort,
     logPath,
-    proc,
+    proc: proc!,
     sessionMeta,
     serverSentToDaemon,
     serverReceivedFromDaemon,
@@ -856,24 +952,22 @@ async function startRealHostDaemonProcess(params: {
       attachBridgeWireObserver(handle);
     },
     shutdown: async () => {
-      if (proc.exitCode !== null) {
-        killTmuxInDir(tmuxDir, homeDir);
-        return;
+      const residuals = await stopHost();
+      if (residuals.length > 0) {
+        throw new Error(`Host daemon ${daemonKey} shutdown residuals: ${residuals.join('; ')}`);
       }
-      await controlSocketRpc(controlSockPath, 'shutdown').catch(() => {
-        try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-      });
-      await waitFor(() => proc.exitCode !== null, 8_000, `daemon shutdown ${params.serverId}`).catch(() => {
-        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-      });
-      killTmuxInDir(tmuxDir, homeDir);
     },
   };
   attachBridgeWireObserver(handle);
   return handle;
 }
 
-async function startRealControlledNode(id: string, nodeId: string, token: string): Promise<ControlledNodeRuntimeClient> {
+async function startRealControlledNode(
+  id: string,
+  nodeId: string,
+  token: string,
+  opts?: { connectTimeoutMs?: number },
+): Promise<ControlledNodeRuntimeClient> {
   const nodeStateDir = join(sandbox.root, 'nodes', id);
   const nodeWorkDir = join(sandbox.fsRoot, id);
   mkdirSync(nodeStateDir, { recursive: true });
@@ -904,11 +998,26 @@ async function startRealControlledNode(id: string, nodeId: string, token: string
       },
     },
   );
-  runtime.start();
+  activeControlledNodes.add(runtime);
+  controlledNodes.set(id, runtime);
   try {
-    await waitFor(() => WsBridge.find(id)?.isDaemonConnected() === true, 8_000, `real controlled node auth ${id}`);
+    runtime.start();
+    await waitFor(
+      () => WsBridge.find(id)?.isDaemonConnected() === true,
+      opts?.connectTimeoutMs ?? 8_000,
+      `real controlled node auth ${id}`,
+    );
   } catch (err) {
-    throw new Error(`${(err as Error).message} (status=${JSON.stringify(runtime.connectionStatus())}, authErr=${String(ctlAuthError)})`);
+    const cleanupErrors: string[] = [];
+    try { runtime.stop(); } catch (stopErr) {
+      cleanupErrors.push(stopErr instanceof Error ? stopErr.message : String(stopErr));
+    }
+    activeControlledNodes.delete(runtime);
+    controlledNodes.delete(id);
+    throw new Error(
+      `${(err as Error).message} (status=${JSON.stringify(runtime.connectionStatus())}, authErr=${String(ctlAuthError)}`
+      + `${cleanupErrors.length > 0 ? `, cleanupErrors=${cleanupErrors.join('; ')}` : ''})`,
+    );
   }
   return runtime;
 }
@@ -979,22 +1088,28 @@ async function openShareBrowserWs(userId: string, target: ShareTarget): Promise<
   };
 }
 
-async function settleProcessTurnViaHook(hostDaemon: RealHostDaemonHandle, sessionName: string): Promise<void> {
-  const existing = await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null);
-  if (!existing) return;
+async function settleProcessTreeViaHook(hostDaemon: RealHostDaemonHandle, sessionNames: string[]): Promise<void> {
+  const initial = await Promise.all(sessionNames.map((s) => hostDaemon.inspectTreeSanitized(s).catch(() => null)));
+  if (initial.every((st) => st === null)) return;
   let lastNotifyAt = 0;
   await waitFor(
     async () => {
-      if ((await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null)) === null) return true;
+      const states = await Promise.all(sessionNames.map((s) => hostDaemon.inspectTreeSanitized(s).catch(() => null)));
+      if (states.every((st) => st === null)) return true;
       if (Date.now() - lastNotifyAt >= 350) {
         lastNotifyAt = Date.now();
-        await hostDaemon.notifyIdle(sessionName).catch(() => {});
+        await Promise.all(sessionNames.map((s) => hostDaemon.notifyIdle(s).catch(() => {})));
       }
-      return (await hostDaemon.inspectTreeSanitized(sessionName).catch(() => null)) === null;
+      const after = await Promise.all(sessionNames.map((s) => hostDaemon.inspectTreeSanitized(s).catch(() => null)));
+      return after.every((st) => st === null);
     },
     8_000,
-    `real HookServer idle settle ${sessionName}`,
+    `real HookServer idle settle ${sessionNames.join(',')}`,
   );
+}
+
+async function settleProcessTurnViaHook(hostDaemon: RealHostDaemonHandle, sessionName: string): Promise<void> {
+  return settleProcessTreeViaHook(hostDaemon, [sessionName]);
 }
 
 /**
@@ -1119,20 +1234,20 @@ async function assertZeroPersistenceAnywhere(knownTokens: string[]): Promise<{
   }
 
   let filesScanned = 0;
-  const walk = (dir: string) => {
+  const walk = (dir: string, inTsxCache = false) => {
     for (const entry of readdirSync(dir)) {
       const full = join(dir, entry);
       let st;
       try { st = statSync(full); } catch { continue; }
       if (st.isDirectory()) {
         if (entry === 'tmux-tmp') continue;
-        walk(full);
+        walk(full, inTsxCache || (dir.endsWith(`${join('', 'tmp')}`) && entry.startsWith('tsx-')));
         continue;
       }
       if (!st.isFile() || st.size > 8 * 1024 * 1024) continue;
       filesScanned += 1;
       const content = readFileSync(full).toString('latin1');
-      if (content.includes(TURN_AUTHORITY_TOKEN_PREFIX)) {
+      if (inTsxCache ? new RegExp(`${TURN_AUTHORITY_TOKEN_PREFIX}[A-Za-z0-9_-]{6,}`).test(content) : content.includes(TURN_AUTHORITY_TOKEN_PREFIX)) {
         throw new Error(`Persistence leak detected in source=disk_file file=${entry}`);
       }
       for (const tok of knownTokens) {
@@ -1401,13 +1516,14 @@ afterAll(async () => {
     console.info('[E2E-16-SCENARIO-MATRIX]', JSON.stringify(scenarioResults.sort((a, b) => a.scenario - b.scenario)));
     clearTurnAuthorityGrantsForTests();
 
-    for (const n of [...controlledNodes.values()]) {
+    for (const n of new Set([...controlledNodes.values(), ...activeControlledNodes])) {
       try { n.stop(); } catch { /* ignore */ }
     }
-    await Promise.all([
-      daemonX?.shutdown().catch(() => {}),
-      daemonA?.shutdown().catch(() => {}),
-    ]);
+    controlledNodes.clear();
+    activeControlledNodes.clear();
+    const daemonCleanupResults = await Promise.all([...activeDaemonCleanupHooks.values()].map((cleanup) => cleanup().catch((e) => [String(e)])));
+    const cleanupResiduals = daemonCleanupResults.flat();
+    expect(cleanupResiduals).toEqual([]);
 
     if (echoServer) {
       await new Promise<void>((resolve) => echoServer.close(() => resolve()));
@@ -1718,48 +1834,108 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       );
       recordScenario(5, 'Idle / Full-Tree Completion Instant Revocation via Real HookServer + ServerLink WS', 'PASS');
 
-      // ── Scenario 6: Unified Main + Nested Sub-session Inheritance & Cross-Session Sender Switch ──
-      await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
-      const gTreeONested = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_NESTED, actorKind: 'owner', settlePrevious: false });
-      // MAIN finishes via HookServer while NESTED remains active; wait past 1500ms idle guard and prove tree grant survives!
-      await daemonA.notifyIdle(PROJ1_MAIN);
+      // ── Scenario 6: Unified Main + Nested Sub-session Inheritance (Production Main -> Sub Dispatch) & Active Cross-Session Revocation ──
+      const gTreeO = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
+      const nestedMarker = `nested-inherit-${tag}`;
+      // Dispatch from MAIN to NESTED via production `send_message` MCP tool (buildServerMemberSharedActorOption inherits MAIN's owner authority gTreeO)
+      let lastSendRes: Record<string, unknown> = {};
+      await withDaemonMcpClient({
+        hostDaemon: daemonA,
+        sessionName: PROJ1_MAIN,
+        run: async (client) => {
+          const sendRes = mcpPayload(await client.callTool({
+            name: MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
+            arguments: { target: PROJ1_NESTED, message: `# ${nestedMarker}` },
+          }));
+          lastSendRes = sendRes;
+          expect(sendRes.status).toBe('accepted');
+        },
+      });
+      await waitFor(
+        () => {
+          try {
+            const pane = execFileSync('tmux', ['capture-pane', '-p', '-J', '-S', '-200', '-t', PROJ1_NESTED], {
+              env: { PATH: sandbox.minimalBasePath, TMUX_TMPDIR: daemonA.tmuxTmpdir, HOME: join(daemonA.daemonDir, 'home') },
+              encoding: 'utf8',
+            });
+            if (pane.replace(/[\r\n]+/g, '').includes(nestedMarker)) return true;
+            // Multi-line dispatch payloads for non-shell agent types are delivered via a scoped @.imcodes-prompt-<hash>.md file in TMPDIR.
+            const promptRefs = [...pane.matchAll(/@([^\s'"]+\.imcodes-prompt-[0-9a-f]+\.md)/g)];
+            return promptRefs.some((m) => {
+              const promptPath = m[1];
+              return promptPath.startsWith(sandbox.root)
+                && existsSync(promptPath)
+                && readFileSync(promptPath, 'utf8').includes(nestedMarker);
+            });
+          } catch {
+            return false;
+          }
+        },
+        8_000,
+        `production send_message delivery into nested sub-session tmux pane (deliveries=${JSON.stringify(lastSendRes.deliveries ?? null)})`,
+      );
+      await new Promise((r) => setTimeout(r, 200)); // ensure onTyped() settles in both MAIN and NESTED
+
+      // MAIN finishes via HookServer while NESTED remains active; wait past 1500ms idle guard and prove ORIGINAL MAIN grant gTreeO survives!
+      expect(await daemonA.notifyIdle(PROJ1_MAIN)).toBe('ok');
       await new Promise((r) => setTimeout(r, 1_800));
       expect(await daemonA.inspectTreeSanitized(PROJ1_NESTED)).toMatchObject({ kind: 'owner', hasAuthority: true });
-      expect(daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeONested))).toBe(false);
+      expect(daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeO))).toBe(false);
       await withDaemonMcpClient({
         hostDaemon: daemonA,
         sessionName: PROJ1_NESTED,
         run: async (client) => {
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_B.nodeId, command: 'echo nested-mcp-ok' } }))).toMatchObject({ outcome: 'completed', stdout: 'nested-mcp-ok\n' });
+          expect(mcpPayload(await client.callTool({ name: ALIAS_MCP_TOOLS.RESOLVE, arguments: { name: ALIAS_O } }))).toMatchObject({ found: true, alias: { value: 'val-owner-secret' } });
         },
       });
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_B.id}`, {
-        method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeONested), body: JSON.stringify({ command: 'echo nested-ok' }),
+        method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO), body: JSON.stringify({ command: 'echo nested-ok' }),
       })).status).toBe(200);
 
-      // Nested finishes -> entire tree becomes idle and revokes gTreeONested over real WS!
-      await daemonA.notifyIdle(PROJ1_NESTED);
+      // Nested finishes -> entire tree becomes idle and revokes ORIGINAL gTreeO over real WS!
+      expect(await daemonA.notifyIdle(PROJ1_NESTED)).toBe('ok');
       await waitFor(
-        () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeONested)),
+        () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeO)),
         6_000,
-        'nested idle revoke',
+        'nested idle revoke of inherited main grant',
       );
       await waitFor(
-        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeONested) })).status === 403,
+        async () => (await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO) })).status === 403,
         4_000,
-        'nested server grant revocation',
+        'inherited main server grant revocation',
       );
 
-      // P1 sending directly to sub-session after MAIN completes switches the whole tree away from Owner O!
+      // Start another active Owner turn, prove gTreeO2 works BEFORE sending to sub-session as P1,
+      // then send P1 directly to PROJ1_NESTED while MAIN is STILL active -> proves sub-session send itself revokes gTreeO2 and moves tree to mixed!
       const gTreeO2 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
-      await settleProcessTurnViaHook(daemonA, PROJ1_MAIN);
-      const gSubP1 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_NESTED, actorKind: 'participant' });
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO2) })).status).toBe(200);
+      expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_B.id}`, {
+        method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO2), body: JSON.stringify({ command: 'echo active-before-sub-send' }),
+      })).status).toBe(200);
+
+      const gSubP1Overlap = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_NESTED, actorKind: 'participant', settlePrevious: false });
+      await waitFor(
+        () => daemonA.serverReceivedFromDaemon.some((m) => m.type === DAEMON_MSG.TURN_AUTHORITY_REVOKE && m.tokenHash === sha256(gTreeO2)),
+        4_000,
+        'sub-session P1 send triggers revoke of active Owner main grant gTreeO2',
+      );
       expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gTreeO2) })).status).toBe(403);
+      expect((await fetch(`${baseUrl}/api/aliases`, { headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gSubP1Overlap) })).status).toBe(403);
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'mixed', hasAuthority: false });
+      expect(await daemonA.inspectTreeSanitized(PROJ1_NESTED)).toMatchObject({ kind: 'mixed', hasAuthority: false });
+
+      await settleProcessTreeViaHook(daemonA, [PROJ1_MAIN, PROJ1_NESTED]);
+
+      // Clean cross-session P1 takeover directly on nested sub-session once tree is idle
+      const gSubP1 = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: p1Ws, sessionName: PROJ1_NESTED, actorKind: 'participant' });
+      expect(await daemonA.inspectTreeSanitized(PROJ1_MAIN)).toMatchObject({ kind: 'participant', hasAuthority: true });
+      expect(await daemonA.inspectTreeSanitized(PROJ1_NESTED)).toMatchObject({ kind: 'participant', hasAuthority: true });
       expect((await fetch(`${baseUrl}/api/machine/exec?serverId=${NODE_E.id}`, {
         method: 'POST', headers: daemonHttpHeaders(HOST_A.id, HOST_A.token, gSubP1), body: JSON.stringify({ command: 'echo sub-p1' }),
       })).status).toBe(200);
       await settleProcessTurnViaHook(daemonA, PROJ1_NESTED);
-      recordScenario(6, 'Main + Child + Nested Sub-session Tree Inheritance & Cross-Session Switch', 'PASS');
+      recordScenario(6, 'Main + Child + Nested Sub-session Tree Inheritance (Production Main->Sub Dispatch) & Cross-Session Switch', 'PASS');
 
       // ── Scenario 7: 3-Way Concurrent Projects on Host A (Project 1=O, Project 2=P1, Project 3=P2) ──
       const gConcurrentO = await triggerRealLiveTurn({ hostDaemon: daemonA, browserWs: oWs, sessionName: PROJ1_MAIN, actorKind: 'owner' });
@@ -1812,21 +1988,10 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
           expect(mcpPayload(await client.callTool({ name: MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE, arguments: { machine: NODE_E.nodeId, command: 'echo nested-mixed-denied' } })).status).toBe('error');
         },
       });
-      await daemonA.notifyIdle(PROJ1_MAIN);
-      await daemonA.notifyIdle(PROJ1_CHILD);
-      await waitFor(
-        async () => (await daemonA.inspectTreeSanitized(PROJ1_MAIN)) === null,
-        6_000,
-        'mixed tree idle settle',
-      );
+      await settleProcessTreeViaHook(daemonA, [PROJ1_MAIN, PROJ1_CHILD]);
       recordScenario(8, 'Interleaved Concurrent Same-Session & Tree Mixed Senders Fail-Closed', 'PASS');
     } finally {
-      for (const s of [PROJ1_MAIN, PROJ1_CHILD, PROJ1_NESTED, PROJ2_MAIN, PROJ3_MAIN]) {
-        await daemonA.notifyIdle(s).catch(() => {});
-      }
-      for (const s of [PROJ1_MAIN, PROJ2_MAIN, PROJ3_MAIN]) {
-        await waitFor(async () => (await daemonA.inspectTreeSanitized(s).catch(() => null)) === null, 6_000, `cleanup tree ${s}`).catch(() => {});
-      }
+      await settleProcessTreeViaHook(daemonA, [PROJ1_MAIN, PROJ1_CHILD, PROJ1_NESTED, PROJ2_MAIN, PROJ3_MAIN]).catch(() => {});
       await Promise.all([oWs.close(), p1Ws.close(), p2Ws.close(), p1Proj2Ws.close(), p2Proj3Ws.close()]);
     }
   }, 60_000);
@@ -2460,4 +2625,62 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       await Promise.all([oWs.close(), p1Ws.close(), p2Ws.close(), p1ShellWs.close(), p2ShellWs.close(), viewerWs.close()]);
     }
   }, 60_000);
+
+  it('Startup failure rollback: cleans up spawned child daemon process, tmux server, and controlled node runtime on readiness timeout', async () => {
+    const failServerId = `srv-fail-${tag}`;
+    const failSessionName = `deck_sim_fail_${tag}_brain`;
+    const failDirTag = 'readiness-fail';
+    const failDaemonDir = sandbox.assertScoped(join(sandbox.root, `daemon-${failServerId}-${failDirTag}`), sandbox.root, 'failDaemonDir');
+    const failTmuxDir = join(failDaemonDir, 'tmux-tmp');
+    const failHomeDir = join(failDaemonDir, 'home');
+    let spawnedPid = 0;
+
+    try {
+      await expect(
+        startRealHostDaemonProcess({
+          serverId: failServerId,
+          token: 'invalid-handshake-token',
+          label: 'Host-Fail-Rollback',
+          dirTag: failDirTag,
+          readinessTimeoutMs: 1_200,
+          onSpawnedPid: (pid) => { spawnedPid = pid; },
+          sessions: [{
+            name: failSessionName,
+            projectName: `fail_${tag}`,
+            projectDir: join(failDaemonDir, 'workspaces', `fail_${tag}`),
+            agentType: 'claude-code',
+            role: 'brain',
+            state: 'idle',
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            sessionInstanceId: `inst-${failSessionName}`,
+            runtimeEpoch: `ep-${failSessionName}`,
+            hookCredential: `cred-${failSessionName}-${hex(4)}`,
+          }],
+        }),
+      ).rejects.toThrow(/Timed out waiting for real host daemon startup/);
+
+      // Child OS daemon process MUST have been terminated and reaped by rollback
+      expect(spawnedPid).toBeGreaterThan(0);
+      expect(() => process.kill(spawnedPid, 0)).toThrow();
+      // Scoped tmux server/sessions created before readiness failure MUST be gone
+      expect(listTmuxSessionsInDir(failTmuxDir, failHomeDir)).toBe('');
+      expect(activeDaemonCleanupHooks.has(`${failServerId}:${failDirTag}`)).toBe(false);
+    } finally {
+      rmSync(failDaemonDir, { recursive: true, force: true });
+    }
+
+    const badNodeId = `ctl-fail-${tag}`;
+    const nodeCountBefore = activeControlledNodes.size;
+    try {
+      await expect(
+        startRealControlledNode(badNodeId, generateControlledNodeId(), 'invalid-node-token', { connectTimeoutMs: 800 }),
+      ).rejects.toThrow(/Timed out waiting for real controlled node auth/);
+      expect(controlledNodes.has(badNodeId)).toBe(false);
+      expect(activeControlledNodes.size).toBe(nodeCountBefore);
+    } finally {
+      rmSync(join(sandbox.root, 'nodes', badNodeId), { recursive: true, force: true });
+      rmSync(join(sandbox.fsRoot, badNodeId), { recursive: true, force: true });
+    }
+  }, 30_000);
 });
