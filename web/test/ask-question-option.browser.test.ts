@@ -551,6 +551,45 @@ describe('ask.question option clickability & real computed styles in Chromium', 
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.waitForTimeout(30);
 
+      // 5b. Desktop right-click on .ask-custom-input (inside .chat-view) must preserve native contextmenu
+      //     (defaultPrevented === false, no .chat-sel-menu, no .chat-highlight), while normal history keeps custom contextmenu.
+      await page.evaluate(() => {
+        (window as unknown as { __ctxLogs?: Array<{ id: string; defaultPrevented: boolean }> }).__ctxLogs = [];
+        document.addEventListener('contextmenu', (ev) => {
+          const el = ev.target as HTMLElement | null;
+          const id = el?.classList.contains('ask-custom-input')
+            ? 'custom-input'
+            : (el?.closest('[data-event-id]')?.getAttribute('data-event-id') ?? 'other');
+          (window as unknown as { __ctxLogs: Array<{ id: string; defaultPrevented: boolean }> }).__ctxLogs.push({
+            id,
+            defaultPrevented: ev.defaultPrevented,
+          });
+        });
+      });
+
+      const desktopCustomInput = page.locator('.chat-pending-ask-dock input.ask-custom-input').first();
+      await desktopCustomInput.scrollIntoViewIfNeeded();
+      await desktopCustomInput.click({ button: 'right' });
+      await page.waitForTimeout(30);
+      expect(await page.locator('.chat-sel-menu').count()).toBe(0);
+      expect(await page.locator('.chat-highlight').count()).toBe(0);
+
+      const normalMsg = page.locator('[data-event-id="a-normal-msg"]');
+      await normalMsg.scrollIntoViewIfNeeded();
+      await normalMsg.click({ button: 'right' });
+      await expect.poll(() => page.locator('.chat-sel-menu').count()).toBe(1);
+      expect(await page.locator('.chat-highlight').count()).toBe(1);
+
+      const ctxLogs = await page.evaluate(() => (window as unknown as { __ctxLogs: Array<{ id: string; defaultPrevented: boolean }> }).__ctxLogs);
+      expect(ctxLogs).toEqual([
+        { id: 'custom-input', defaultPrevented: false },
+        { id: 'a-normal-msg', defaultPrevented: true },
+      ]);
+
+      await page.waitForTimeout(420);
+      await page.locator('.chat-view').click({ position: { x: 8, y: 8 } });
+      await expect.poll(() => page.locator('.chat-sel-menu').count()).toBe(0);
+
       // Submit inline answer and verify payload + instant transition into compact non-interactive answered card
       await inlineCard.locator('button.ask-btn-submit').click();
       await expect.poll(() => page.locator('.chat-pending-ask-dock').count()).toBe(0);

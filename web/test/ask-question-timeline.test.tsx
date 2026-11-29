@@ -700,6 +700,49 @@ describe('ask.question timeline card in ChatView', () => {
     expect(chatEnd.defaultPrevented).toBe(true);
   });
 
+  it('preserves native contextmenu on interactive ask card inputs while keeping custom contextmenu for normal messages', () => {
+    const hadTouchStart = 'ontouchstart' in window;
+    const originalTouchStart = (window as Window & { ontouchstart?: unknown }).ontouchstart;
+    if (hadTouchStart) delete (window as Window & { ontouchstart?: unknown }).ontouchstart;
+    try {
+      const events: TimelineEvent[] = [
+        makeTextEvent('u-prev', 'user.message', 'Earlier message', false, 1_700_000_000_000),
+        makeAskEvent('ask-ctx', [
+          {
+            header: 'Scope',
+            question: 'Pick scope',
+            options: [{ label: 'Web' }, { label: 'Daemon' }],
+          },
+        ], 'tu-ctx', 1_700_000_001_000),
+      ];
+
+      const { container } = render(
+        <ChatView
+          events={events}
+          loading={false}
+          onAskAnswer={vi.fn(() => true)}
+        />,
+      );
+
+      const customInput = container.querySelector('.chat-pending-ask-dock input.ask-custom-input') as HTMLInputElement;
+      const normalMsg = container.querySelector('.chat-view [data-event-id="u-prev"]') as HTMLElement;
+      expect(customInput).not.toBeNull();
+      expect(normalMsg).not.toBeNull();
+
+      const inputCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      expect(customInput.dispatchEvent(inputCtx)).toBe(true);
+      expect(inputCtx.defaultPrevented).toBe(false);
+      expect(container.querySelector('.chat-sel-menu')).toBeNull();
+      expect(container.querySelector('.chat-highlight')).toBeNull();
+
+      const msgCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      expect(normalMsg.dispatchEvent(msgCtx)).toBe(false);
+      expect(msgCtx.defaultPrevented).toBe(true);
+    } finally {
+      if (hadTouchStart) (window as Window & { ontouchstart?: unknown }).ontouchstart = originalTouchStart;
+    }
+  });
+
   it('never mounts the bottom ask dock in preview mode or read-only shared view without onAskAnswer', () => {
     const events = [
       makeAskEvent('ask-ro', [{ question: 'Pick?', options: [{ label: 'A' }] }], 'tu-ro', 1_700_000_001_000),

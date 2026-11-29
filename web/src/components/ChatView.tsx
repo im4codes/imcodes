@@ -6025,8 +6025,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Desktop: right-click → contextmenu event → custom menu
   const handleContextMenu = useCallback((e: Event) => {
     if (preview) return;
+    const rawTarget = e.target as HTMLElement | null;
+    if (rawTarget?.closest?.('.ask-question-timeline-card-interactive, input, textarea, select, [contenteditable="true"], [contenteditable=""]')) {
+      return;
+    }
     e.preventDefault();
-    const target = (e.target as HTMLElement)?.closest?.('.chat-event') as HTMLElement | null;
+    const target = rawTarget?.closest?.('.chat-event') as HTMLElement | null;
     if (!target) return;
     const me = e as MouseEvent;
     openCtxMenu(target, me.clientX ?? 0, me.clientY ?? 0);
