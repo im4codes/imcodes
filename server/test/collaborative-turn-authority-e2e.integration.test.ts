@@ -712,6 +712,35 @@ function listTmuxSessionsInDir(tmuxTmpdir: string, homeDir: string): string {
   }
 }
 
+const terminatedChildProcesses = new WeakSet<ChildProcess>();
+
+function trackChildProcessExit(proc: ChildProcess): void {
+  proc.once('exit', () => terminatedChildProcesses.add(proc));
+  proc.once('close', () => terminatedChildProcesses.add(proc));
+  proc.once('error', () => {
+    if (proc.pid === undefined) terminatedChildProcesses.add(proc);
+  });
+}
+
+function hasChildProcessExited(proc: ChildProcess): boolean {
+  return proc.exitCode !== null || proc.signalCode !== null || terminatedChildProcesses.has(proc);
+}
+
+async function runIndependentTeardownSteps(
+  steps: Array<{ label: string; run: () => Promise<string[] | void> | string[] | void }>,
+): Promise<string[]> {
+  const failures: string[] = [];
+  for (const step of steps) {
+    try {
+      const res = await step.run();
+      if (Array.isArray(res) && res.length > 0) failures.push(...res);
+    } catch (err) {
+      failures.push(`${step.label}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return failures;
+}
+
 async function stopHostResources(params: {
   serverId: string;
   proc: ChildProcess | null;
@@ -721,7 +750,10 @@ async function stopHostResources(params: {
 }): Promise<string[]> {
   const residuals: string[] = [];
   const { proc, controlSockPath, tmuxTmpdir, homeDir, serverId } = params;
-  if (proc && proc.exitCode === null) {
+  if (proc) {
+    trackChildProcessExit(proc);
+  }
+  if (proc && !hasChildProcessExited(proc)) {
     if (existsSync(controlSockPath)) {
       await controlSocketRpc(controlSockPath, 'shutdown').catch(() => {
         try { proc.kill('SIGTERM'); } catch { /* ignore */ }
@@ -729,17 +761,17 @@ async function stopHostResources(params: {
     } else {
       try { proc.kill('SIGTERM'); } catch { /* ignore */ }
     }
-    const gracefulExited = await waitFor(() => proc.exitCode !== null, 6_000, `daemon shutdown ${serverId}`)
+    const gracefulExited = await waitFor(() => hasChildProcessExited(proc), 6_000, `daemon shutdown ${serverId}`)
       .then(() => true)
       .catch(() => false);
-    if (!gracefulExited && proc.exitCode === null) {
+    if (!gracefulExited && !hasChildProcessExited(proc)) {
       try { proc.kill('SIGTERM'); } catch { /* ignore */ }
-      const sigtermExited = await waitFor(() => proc.exitCode !== null, 2_000, `daemon SIGTERM ${serverId}`)
+      const sigtermExited = await waitFor(() => hasChildProcessExited(proc), 2_000, `daemon SIGTERM ${serverId}`)
         .then(() => true)
         .catch(() => false);
-      if (!sigtermExited && proc.exitCode === null) {
+      if (!sigtermExited && !hasChildProcessExited(proc)) {
         try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-        await waitFor(() => proc.exitCode !== null, 2_000, `daemon SIGKILL ${serverId}`).catch(() => {
+        await waitFor(() => hasChildProcessExited(proc), 2_000, `daemon SIGKILL ${serverId}`).catch(() => {
           residuals.push(`daemon ${serverId} pid=${String(proc.pid)} failed to exit`);
         });
       }
@@ -849,6 +881,7 @@ async function startRealHostDaemonProcess(params: {
     } finally {
       closeSync(logFd);
     }
+    trackChildProcessExit(proc);
     if (typeof proc.pid === 'number') {
       params.onSpawnedPid?.(proc.pid);
     }
@@ -1512,37 +1545,71 @@ beforeAll(async () => {
 }, 180_000);
 
 afterAll(async () => {
+  const teardownFailures: string[] = [];
   try {
     console.info('[E2E-16-SCENARIO-MATRIX]', JSON.stringify(scenarioResults.sort((a, b) => a.scenario - b.scenario)));
     clearTurnAuthorityGrantsForTests();
 
-    for (const n of new Set([...controlledNodes.values(), ...activeControlledNodes])) {
-      try { n.stop(); } catch { /* ignore */ }
-    }
-    controlledNodes.clear();
-    activeControlledNodes.clear();
-    const daemonCleanupResults = await Promise.all([...activeDaemonCleanupHooks.values()].map((cleanup) => cleanup().catch((e) => [String(e)])));
-    const cleanupResiduals = daemonCleanupResults.flat();
-    expect(cleanupResiduals).toEqual([]);
-
-    if (echoServer) {
-      await new Promise<void>((resolve) => echoServer.close(() => resolve()));
-    }
-
-    WsBridge.getAll().clear();
-    await defaultPortForwardRouter.stopCluster().catch(() => {});
-    if (httpServer) {
-      httpServer.closeAllConnections?.();
-      await Promise.race([
-        new Promise<void>((resolve) => httpServer.close(() => resolve())),
-        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-      ]);
-    }
-    await new Promise((r) => setTimeout(r, 150));
-    await Promise.race([
-      db?.close().catch(() => {}),
-      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
-    ]);
+    const uniqueNodes = [...new Set([...controlledNodes.values(), ...activeControlledNodes])];
+    teardownFailures.push(
+      ...(await runIndependentTeardownSteps([
+        ...uniqueNodes.map((n, idx) => ({
+          label: `controlledNode-${idx}`,
+          run: () => { n.stop(); },
+        })),
+        {
+          label: 'clearControlledNodes',
+          run: () => {
+            controlledNodes.clear();
+            activeControlledNodes.clear();
+          },
+        },
+        {
+          label: 'daemons',
+          run: async () => (await Promise.all([...activeDaemonCleanupHooks.values()].map((cleanup) => cleanup().catch((e) => [String(e)])))).flat(),
+        },
+        {
+          label: 'echoServer',
+          run: async () => {
+            if (!echoServer) return;
+            await Promise.race([
+              new Promise<void>((resolve) => echoServer.close(() => resolve())),
+              new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+            ]);
+          },
+        },
+        {
+          label: 'wsAndRouter',
+          run: async () => {
+            WsBridge.getAll().clear();
+            await defaultPortForwardRouter.stopCluster();
+          },
+        },
+        {
+          label: 'httpServer',
+          run: async () => {
+            if (!httpServer) return;
+            httpServer.closeAllConnections?.();
+            await Promise.race([
+              new Promise<void>((resolve) => httpServer.close(() => resolve())),
+              new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+            ]);
+          },
+        },
+        {
+          label: 'db',
+          run: async () => {
+            await new Promise((r) => setTimeout(r, 150));
+            if (db) {
+              await Promise.race([
+                db.close(),
+                new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+              ]);
+            }
+          },
+        },
+      ])),
+    );
   } finally {
     try {
       if (pgContainer) {
@@ -1550,7 +1617,9 @@ afterAll(async () => {
         if (pgContainerId) {
           try { execFileSync('docker', ['rm', '-f', pgContainerId], { stdio: 'ignore' }); } catch { /* auto-removed */ }
           const remaining = execFileSync('docker', ['ps', '-a', '-q', '--filter', `id=${pgContainerId}`], { encoding: 'utf8' }).trim();
-          expect(remaining).toBe('');
+          if (remaining !== '') {
+            teardownFailures.push(`pgContainer ${pgContainerId} still remaining: ${remaining}`);
+          }
         }
       }
     } finally {
@@ -1563,11 +1632,11 @@ afterAll(async () => {
         else process.env[key] = prev;
       }
       process.argv[1] = sandbox.prevEnv.argv1;
-
-      // Verify ONLY the brief's protected default files (`server.json` & `sessions.db`) hashes remain unchanged (zero host SQLite reads)
-      expect(snapshotDefaultImcodesHashes()).toEqual(sandbox.initialHashes);
     }
   }
+  expect(teardownFailures).toEqual([]);
+  // Verify ONLY the brief's protected default files (`server.json` & `sessions.db`) hashes remain unchanged (zero host SQLite reads)
+  expect(snapshotDefaultImcodesHashes()).toEqual(sandbox.initialHashes);
 }, 120_000);
 
 describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation (Real Runtimes)', () => {
@@ -2683,4 +2752,79 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
       rmSync(join(sandbox.fsRoot, badNodeId), { recursive: true, force: true });
     }
   }, 30_000);
+
+  it('Signal-terminated child cleanup & teardown continuation: accepts signalCode exits with zero false residuals and runs all subsequent teardown steps', async () => {
+    const sigDir = sandbox.assertScoped(join(sandbox.root, `sig-cleanup-${tag}`), sandbox.root, 'sigDir');
+    const sigTmuxDir = join(sigDir, 'tmux-tmp');
+    const sigHomeDir = join(sigDir, 'home');
+    const sigWorkDir = join(sigDir, 'work');
+    mkdirSync(sigTmuxDir, { recursive: true });
+    mkdirSync(sigHomeDir, { recursive: true });
+    mkdirSync(sigWorkDir, { recursive: true });
+
+    let preExitedChild: ChildProcess | null = null;
+    let stopSignalChild: ChildProcess | null = null;
+    try {
+      // Case 1: Child already terminated by SIGTERM before stopHostResources runs (exitCode === null, signalCode === 'SIGTERM')
+      preExitedChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: sigDir, stdio: 'ignore' });
+      trackChildProcessExit(preExitedChild);
+      const exitedPromise = new Promise<void>((resolve) => preExitedChild!.once('exit', () => resolve()));
+      preExitedChild.kill('SIGTERM');
+      await exitedPromise;
+      expect(preExitedChild.exitCode).toBeNull();
+      expect(preExitedChild.signalCode).toBe('SIGTERM');
+      expect(hasChildProcessExited(preExitedChild)).toBe(true);
+      await expect(stopHostResources({
+        serverId: `sig-pre-${tag}`,
+        proc: preExitedChild,
+        controlSockPath: join(sigDir, 'missing.sock'),
+        tmuxTmpdir: sigTmuxDir,
+        homeDir: sigHomeDir,
+      })).resolves.toEqual([]);
+
+      // Case 2: Active child without control socket terminated by stopHostResources via SIGTERM + scoped tmux cleanup
+      spawnTmuxBashSessionInDir(sigTmuxDir, sigHomeDir, `deck_sig_${tag}`, sigWorkDir);
+      stopSignalChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: sigDir, stdio: 'ignore' });
+      trackChildProcessExit(stopSignalChild);
+      const pid = stopSignalChild.pid!;
+      const t0 = Date.now();
+      const residuals = await stopHostResources({
+        serverId: `sig-live-${tag}`,
+        proc: stopSignalChild,
+        controlSockPath: join(sigDir, 'missing.sock'),
+        tmuxTmpdir: sigTmuxDir,
+        homeDir: sigHomeDir,
+      });
+      expect(residuals).toEqual([]);
+      expect(Date.now() - t0).toBeLessThan(3_000);
+      expect(stopSignalChild.exitCode).toBeNull();
+      expect(stopSignalChild.signalCode).toBe('SIGTERM');
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(listTmuxSessionsInDir(sigTmuxDir, sigHomeDir)).toBe('');
+
+      // Case 3: Subsequent teardown steps (echo / HTTP / DB close) continue even when an earlier daemon cleanup fails or returns residuals
+      let echoClosed = false;
+      let httpClosed = false;
+      let dbClosed = false;
+      const failures = await runIndependentTeardownSteps([
+        { label: 'daemons', run: () => ['simulated daemon residual'] },
+        { label: 'throwsStep', run: () => { throw new Error('simulated step error'); } },
+        { label: 'echoServer', run: () => { echoClosed = true; } },
+        { label: 'httpServer', run: () => { httpClosed = true; } },
+        { label: 'db', run: () => { dbClosed = true; } },
+      ]);
+      expect(echoClosed).toBe(true);
+      expect(httpClosed).toBe(true);
+      expect(dbClosed).toBe(true);
+      expect(failures).toEqual(['simulated daemon residual', 'throwsStep: simulated step error']);
+    } finally {
+      for (const child of [preExitedChild, stopSignalChild]) {
+        if (child && !hasChildProcessExited(child)) {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        }
+      }
+      killTmuxInDir(sigTmuxDir, sigHomeDir);
+      rmSync(sigDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
