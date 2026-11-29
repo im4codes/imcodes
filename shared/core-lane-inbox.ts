@@ -235,23 +235,26 @@ export class CoreLaneInboundInbox {
     }
     const buf = Buffer.from(`${JSON.stringify(record)}\n`, 'utf8');
     const fd = openSync(this.filePath, 'a+');
-    let priorSize = 0;
     try {
-      priorSize = fstatSync(fd).size;
-      let offset = 0;
-      while (offset < buf.length) {
-        offset += writeSync(fd, buf, offset, buf.length - offset);
-      }
-      fsyncSync(fd);
-    } catch (error) {
-      // Roll back partial writes in the same generation back to the known line boundary.
+      // Read the trusted prior boundary first; if stat fails before any write
+      // occurs, close and rethrow without touching existing disk contents.
+      const priorSize = fstatSync(fd).size;
       try {
-        ftruncateSync(fd, priorSize);
+        let offset = 0;
+        while (offset < buf.length) {
+          offset += writeSync(fd, buf, offset, buf.length - offset);
+        }
         fsyncSync(fd);
-      } catch {
-        this.needsRewrite = true;
+      } catch (error) {
+        // Roll back partial writes in the same generation back to the known boundary.
+        try {
+          ftruncateSync(fd, priorSize);
+          fsyncSync(fd);
+        } catch {
+          this.needsRewrite = true;
+        }
+        throw error;
       }
-      throw error;
     } finally {
       closeSync(fd);
     }

@@ -145,11 +145,14 @@ function emit(event: Record<string, unknown>, transfer?: ArrayBuffer[], force = 
   try { port!.postMessage(event, transfer ?? []); } catch { /* parent exited */ }
 }
 
-function stopTimers(): void {
+function stopSocketTimers(): void {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = undefined;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = undefined;
+}
+
+function stopInboxTimers(): void {
   if (rewriteRetryTimer) clearTimeout(rewriteRetryTimer);
   rewriteRetryTimer = undefined;
   for (const state of pendingCommitRetries.values()) {
@@ -232,7 +235,7 @@ function connect(): void {
     if (socket !== current) return;
     clearTimeout(connectTimeout);
     socket = null;
-    stopTimers();
+    stopSocketTimers();
     const wasOpen = opened;
     opened = false;
     emit({ event: 'close', code, reason, transient: !stopping && !closing }, undefined, true);
@@ -257,6 +260,7 @@ function connect(): void {
     // This covers a crash after the receipt left the socket but before the
     // parent committed the handoff. Duplicate commandIds are idempotent.
     replayPendingInbound();
+    if (inboundInbox.hasPendingRewrite()) scheduleRewriteRetry();
   });
   current.on('message', (data: WebSocket.RawData, binary: boolean) => {
     lastInboundAt = Date.now();
@@ -377,11 +381,13 @@ port.on('message', (command: { type: string; payload?: string | Uint8Array; code
     } else if (command.type === 'close') {
       closing = true;
       stopping = true;
-      stopTimers();
+      stopSocketTimers();
+      stopInboxTimers();
       socket?.close(command.code, command.reason);
     } else if (command.type === 'terminate') {
       stopping = true;
-      stopTimers();
+      stopSocketTimers();
+      stopInboxTimers();
       socket?.terminate();
       port.close();
     }

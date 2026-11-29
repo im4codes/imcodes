@@ -73,6 +73,7 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
   });
 
   afterEach(() => {
+    try { h.onParentMessage?.({ type: 'terminate' }); } catch { /* noop */ }
     rmSync(h.dir, { recursive: true, force: true });
   });
 
@@ -312,6 +313,16 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     current().emit('open');
     expect(readFileSync(inboxFile, 'utf8')).toContain('trg_legacy_idle_leak');
 
+    // Simulate transient network drop + same-worker reconnect while disk rewrite
+    // is still blocked: handleClose must NOT cancel rewriteRetryTimer.
+    const countBeforeDropA = h.FakeSocket.instances.length;
+    current().emit('close', 1006, Buffer.from('transient_drop'));
+    await vi.waitFor(() => {
+      expect(h.FakeSocket.instances.length).toBeGreaterThan(countBeforeDropA);
+    }, { timeout: 2_000, interval: 20 });
+    current().emit('open');
+    expect(readFileSync(inboxFile, 'utf8')).toContain('trg_legacy_idle_leak');
+
     // Clear compaction fault without sending any new messages; bounded worker timer cleans disk.
     rmSync(tmpBlock, { recursive: true, force: true });
     await vi.waitFor(() => {
@@ -319,7 +330,8 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     }, { timeout: 2_000, interval: 20 });
 
     // Part B: Single inbound_commit during EISDIR fault -> worker schedules bounded auto-retry
-    // (no WebSocket 'error' emitted) and commits + returns bytes automatically once disk recovers.
+    // (no WebSocket 'error' emitted), survives transient reconnect, and commits + returns
+    // bytes automatically once disk recovers without a second external commit.
     const raw = JSON.stringify({
       type: 'session.send',
       commandId: 'cmd-auto-commit-retry',
@@ -343,6 +355,14 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
       event: 'worker_diagnostic',
       code: 'inbound_commit_retry_scheduled',
     }));
+
+    // Simulate transient network drop + reconnect before disk recovers.
+    const countBeforeDropB = h.FakeSocket.instances.length;
+    current().emit('close', 1006, Buffer.from('transient_drop'));
+    await vi.waitFor(() => {
+      expect(h.FakeSocket.instances.length).toBeGreaterThan(countBeforeDropB);
+    }, { timeout: 2_000, interval: 20 });
+    current().emit('open');
 
     // Restore file on disk without issuing a second sendCommit.
     rmSync(inboxFile, { recursive: true, force: true });
