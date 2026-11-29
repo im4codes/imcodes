@@ -737,4 +737,121 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
   });
+
+  it('binds legacy job-only receipt to the actually sent executionId on settlement DB failure and cancellation (0 rows), never falling back to older A', async () => {
+    const now = Date.now();
+    const jobId = 'job-pg-settle-fail-cancel';
+    await db.execute(
+      `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, status, next_run_at, completion_policy, created_at, updated_at)
+       VALUES ($1,$2,$3,'settle-edge','0 9 * * *',$4,'brain','{"type":"command","command":"/se"}','active',$5,'recurring',$6,$6)`,
+      [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, now + 60_000, now],
+    );
+    await db.execute(
+      `INSERT INTO cron_executions (id, job_id, status, detail, created_at, trigger_kind)
+       VALUES ('exec-edge-a', $1, 'dispatched', 'A-result', $2, 'manual')`,
+      [jobId, now - 10_000],
+    );
+
+    const bridge = WsBridge.get(SERVER_ID);
+    const fakeWs = new FakeDaemonWs();
+    bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+    fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+    await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+
+    // Case 1: Settle UPDATE throws after WS send -> legacy job-only receipt still binds B (in 'sending'), NOT older A!
+    fakeWs.sent.length = 0;
+    let settleEntered1!: () => void;
+    const settleEntered1Promise = new Promise<void>((r) => { settleEntered1 = r; });
+    let rejectSettle1!: () => void;
+    const rejectSettle1Promise = new Promise<void>((r) => { rejectSettle1 = r; });
+    const failingSettleDb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      exec: db.exec.bind(db),
+      close: db.close.bind(db),
+      transaction: db.transaction.bind(db),
+      execute: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE cron_executions SET status = $1, detail = CASE') && params?.[0] === 'dispatched') {
+          settleEntered1();
+          await rejectSettle1Promise;
+          throw new Error('pg_settle_temp_failure');
+        }
+        return db.execute(sql, params);
+      },
+    } as Database;
+
+    const jobRow = await db.queryOne('SELECT * FROM cron_jobs WHERE id = $1', [jobId]);
+    const dispatch1 = dispatchJobNow({ DB: failingSettleDb, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never);
+    await settleEntered1Promise;
+    const sent1 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch');
+    expect(sent1).toHaveLength(1);
+    const execB1 = sent1[0]!.executionId!;
+
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      status: 'error',
+      detail: 'B1-result',
+    }));
+    await new Promise((r) => setTimeout(r, 40));
+    rejectSettle1();
+    await expect(dispatch1).rejects.toThrow('pg_settle_temp_failure');
+
+    const rowB1 = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execB1]);
+      return r?.detail === 'B1-result' ? r : null;
+    });
+    expect(rowB1).toEqual({ status: 'error', detail: 'B1-result' });
+    const rowAAfterCase1 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-edge-a']);
+    expect(rowAAfterCase1).toEqual({ status: 'dispatched', detail: 'A-result' });
+
+    // Case 2: B is cancelled while settle UPDATE is waiting (so settle UPDATE updates 0 rows) ->
+    // bound receipt target B has status='cancelled', writes 0 rows, and NEVER falls back to A!
+    fakeWs.sent.length = 0;
+    let settleEntered2!: () => void;
+    const settleEntered2Promise = new Promise<void>((r) => { settleEntered2 = r; });
+    let allowSettle2!: () => void;
+    const allowSettle2Promise = new Promise<void>((r) => { allowSettle2 = r; });
+    const cancelRaceDb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      exec: db.exec.bind(db),
+      close: db.close.bind(db),
+      transaction: db.transaction.bind(db),
+      execute: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE cron_executions SET status = $1, detail = CASE') && params?.[0] === 'dispatched') {
+          settleEntered2();
+          await allowSettle2Promise;
+        }
+        return db.execute(sql, params);
+      },
+    } as Database;
+
+    const dispatch2 = dispatchJobNow({ DB: cancelRaceDb, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never);
+    await settleEntered2Promise;
+    const sent2 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch');
+    expect(sent2).toHaveLength(1);
+    const execB2 = sent2[0]!.executionId!;
+
+    await db.execute('UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2', ['cancelled', execB2]);
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      status: 'error',
+      detail: 'B2-cancelled-result',
+    }));
+    await new Promise((r) => setTimeout(r, 40));
+    allowSettle2();
+    await dispatch2;
+    await new Promise((r) => setTimeout(r, 80));
+
+    const rowB2 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execB2]);
+    expect(rowB2?.status).toBe('cancelled');
+    expect(rowB2?.detail).not.toBe('B2-cancelled-result');
+    const rowAAfterCase2 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-edge-a']);
+    expect(rowAAfterCase2).toEqual({ status: 'dispatched', detail: 'A-result' });
+
+    fakeWs.close();
+    await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+  });
 });

@@ -14545,31 +14545,38 @@ export class WsBridge {
     }
   }
 
-  private readonly pendingCronSettlements = new Map<string, Set<Promise<void>>>();
+  private readonly pendingCronSettlements = new Map<string, Set<{
+    executionId: string;
+    wsSent: boolean;
+    promise: Promise<void>;
+    resolve: () => void;
+  }>>();
 
   /**
    * Track an in-flight cron dispatch whose DB settlement (`sending -> dispatched` or rollback)
-   * has not finished yet, so fast legacy job-only daemon receipts wait for settlement before querying PG.
+   * has not finished yet, binding `executionId` when the WS frame actually went out so a fast
+   * legacy job-only daemon receipt never falls back onto an older execution on settle failure or cancel.
    */
-  beginCronDispatchSettlement(jobId: string): () => void {
+  beginCronDispatchSettlement(jobId: string, executionId = ''): () => void {
     if (!jobId) return () => {};
     let resolve!: () => void;
     const promise = new Promise<void>((r) => {
       resolve = r;
     });
+    const entry = { executionId, wsSent: false, promise, resolve };
     let set = this.pendingCronSettlements.get(jobId);
     if (!set) {
       set = new Set();
       this.pendingCronSettlements.set(jobId, set);
     }
-    set.add(promise);
+    set.add(entry);
     let done = false;
     return () => {
       if (done) return;
       done = true;
       const current = this.pendingCronSettlements.get(jobId);
       if (current) {
-        current.delete(promise);
+        current.delete(entry);
         if (current.size === 0) {
           this.pendingCronSettlements.delete(jobId);
         }
@@ -14578,32 +14585,48 @@ export class WsBridge {
     };
   }
 
-  private async awaitPendingCronSettlements(jobId: string): Promise<void> {
-    while (true) {
-      const current = this.pendingCronSettlements.get(jobId);
-      if (!current || current.size === 0) return;
-      await Promise.all([...current]);
+  private markCronDispatchWsSent(jobId: string, executionId: string, sent: boolean): void {
+    const current = this.pendingCronSettlements.get(jobId);
+    if (!current || !executionId) return;
+    for (const entry of current) {
+      if (entry.executionId === executionId) {
+        entry.wsSent = sent;
+      }
     }
+  }
+
+  private parseCronDispatchMeta(message: string): { jobId: string; executionId: string } | null {
+    const parsed = this.parseJsonObject(message);
+    if (!parsed || parsed.type !== CRON_MSG.DISPATCH) return null;
+    if (typeof parsed.jobId !== 'string' || !parsed.jobId) return null;
+    if (typeof parsed.executionId !== 'string' || !parsed.executionId) return null;
+    return { jobId: parsed.jobId, executionId: parsed.executionId };
   }
 
   private dispatchCronReceiptUpdate(input: { jobId: string; executionId?: string; status?: string; detail: string }): void {
     const execId = typeof input.executionId === 'string' && input.executionId ? input.executionId : undefined;
-    const run = () => {
+    const executeUpdate = (resolvedExecutionId?: string) => {
       if (!this.db) return;
       const update = buildCronExecutionResultUpdate({
         authenticatedServerId: this.serverId,
         jobId: input.jobId,
-        ...(execId ? { executionId: execId } : {}),
+        ...(resolvedExecutionId ? { executionId: resolvedExecutionId } : {}),
         ...(input.status ? { status: input.status } : {}),
         detail: input.detail,
       });
       if (update) void this.db.execute(update.sql, update.params).catch(() => {});
     };
-    if (!execId && (this.pendingCronSettlements.get(input.jobId)?.size ?? 0) > 0) {
-      void this.awaitPendingCronSettlements(input.jobId).then(run).catch(() => {});
+    const active = this.pendingCronSettlements.get(input.jobId);
+    if (!execId && active && active.size > 0) {
+      // Snapshot ONLY the candidates present at receipt arrival time; never block on later dispatches.
+      const snapshot = [...active];
+      void Promise.allSettled(snapshot.map((entry) => entry.promise)).then(() => {
+        const sentTarget = [...snapshot].reverse().find((entry) => entry.wsSent && entry.executionId);
+        executeUpdate(sentTarget?.executionId);
+      }).catch(() => {});
       return;
     }
-    run();
+    executeUpdate(execId);
   }
 
   /**
@@ -14613,11 +14636,17 @@ export class WsBridge {
    * the reconnect queue, so the PG outbox can roll back to `pending_dispatch`.
    */
   sendCronDispatchNow(message: string, expectedGeneration?: number): boolean {
+    const meta = this.parseCronDispatchMeta(message);
     if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, true);
       try {
         const res = this.sendToDaemon(message) as unknown;
+        if (res === false && meta) {
+          this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
+        }
         return res !== false;
       } catch {
+        if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
         return false;
       }
     }
@@ -14625,10 +14654,12 @@ export class WsBridge {
     if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
       return false;
     }
+    if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, true);
     try {
       this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
       return true;
     } catch (err) {
+      if (meta) this.markCronDispatchWsSent(meta.jobId, meta.executionId, false);
       logger.warn({ serverId: this.serverId, err }, 'Failed to send immediate cron dispatch to daemon');
       return false;
     }

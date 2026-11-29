@@ -1015,8 +1015,8 @@ export async function dispatchJobNow(
     ...authorityFields,
     action,
   };
-  const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string) => () => void }).beginCronDispatchSettlement === 'function'
-    ? (bridge as { beginCronDispatchSettlement: (jobId: string) => () => void }).beginCronDispatchSettlement(job.id)
+  const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement === 'function'
+    ? (bridge as { beginCronDispatchSettlement: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement(job.id, executionId)
     : () => {};
   try {
     const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
@@ -1420,8 +1420,8 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...authorityFields,
         action,
       };
-      const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string) => () => void }).beginCronDispatchSettlement === 'function'
-        ? (bridge as { beginCronDispatchSettlement: (jobId: string) => () => void }).beginCronDispatchSettlement(job.id)
+      const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement === 'function'
+        ? (bridge as { beginCronDispatchSettlement: (jobId: string, executionId?: string) => () => void }).beginCronDispatchSettlement(job.id, executionId)
         : () => {};
       try {
         const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
