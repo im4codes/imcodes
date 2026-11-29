@@ -464,7 +464,8 @@ describe('Qwen3-ASR mobile assets', () => {
     // Apple-Hosted Background Assets integration (iOS 26+) + App Store Extension configuration
     expect(iosDownloader).toContain('@available(iOS 26');
     expect(iosDownloader).toContain('AssetPackManager');
-    expect(iosDownloader).toContain('com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit');
+    expect(iosDownloader).toContain('appleAssetPackID = "imcodes-speech-qwen3-asr-0-6b-mlx-4bit"');
+    expect(iosDownloader).toMatch(/public static let appleAssetPackID = "[A-Za-z0-9-]+"/);
     expect(iosDownloader).toContain('collectVerifiedFingerprints');
     expect(sharedStoreSrc).toContain('downloader.verifiedModelRoot');
     expect(sharedStoreSrc).toContain('downloader.verifyAssetsOnDisk(at: root)');
@@ -479,7 +480,10 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(baExtSwift).toContain('import Network');
     expect(baExtSwift).toContain('StoreDownloaderExtension');
     expect(baExtSwift).toContain('shouldDownload(_ assetPack: AssetPack)');
-    expect(baExtSwift).toContain('com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit');
+    expect(baExtSwift).toContain('speechAssetPackID = "imcodes-speech-qwen3-asr-0-6b-mlx-4bit"');
+    expect(baExtSwift).toMatch(/static let speechAssetPackID = "[A-Za-z0-9-]+"/);
+    expect(IOS_SPEECH_ASSET_PACK_ID).toBe('imcodes-speech-qwen3-asr-0-6b-mlx-4bit');
+    expect(IOS_SPEECH_ASSET_PACK_ID).toMatch(/^[A-Za-z0-9-]+$/);
     expect(baExtSwift).toContain('NWPathMonitor');
     expect(baExtSwift).toContain('.usesInterfaceType(.wifi)');
     expect(baExtSwift).toContain('!path.isExpensive');
@@ -595,6 +599,8 @@ print("BA_PROBE_TESTS:PASS")
   });
 
   it('builds valid Wi-Fi prefetch Apple-Hosted asset pack manifests, validates inputs, and invokes ba-package with expected args', async () => {
+    expect(IOS_SPEECH_ASSET_PACK_ID).toBe('imcodes-speech-qwen3-asr-0-6b-mlx-4bit');
+    expect(IOS_SPEECH_ASSET_PACK_ID).toMatch(/^[A-Za-z0-9-]+$/);
     const manifest = buildIosSpeechAssetPackManifest();
     expect(manifest).toEqual({
       assetPackID: IOS_SPEECH_ASSET_PACK_ID,
@@ -607,6 +613,15 @@ print("BA_PROBE_TESTS:PASS")
       platforms: ['iOS'],
     });
     expect('userInfo' in manifest).toBe(false);
+
+    for (const invalidId of ['', '   ', 'com.im.codes.bad', 'bad_id', 'bad id', 'bad/id', 'bad-id-中文']) {
+      expect(() => buildIosSpeechAssetPackManifest({ assetPackID: invalidId })).toThrow(
+        /Invalid Apple-Hosted assetPackID/,
+      );
+      expect(() => packageIosSpeechAssetPack({ assetPackID: invalidId })).toThrow(
+        /Invalid Apple-Hosted assetPackID/,
+      );
+    }
 
     const linuxExecRunner = vi.fn();
     expect(isBaPackageAvailable({ platform: 'linux', execRunner: linuxExecRunner })).toBe(false);

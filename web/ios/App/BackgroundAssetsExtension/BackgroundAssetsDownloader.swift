@@ -6,7 +6,7 @@ import StoreKit
 
 @main
 struct BackgroundAssetsDownloader: StoreDownloaderExtension {
-    static let speechAssetPackID = "com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit"
+    static let speechAssetPackID = "imcodes-speech-qwen3-asr-0-6b-mlx-4bit"
     static let minimumAvailableDiskBytes: Int64 = 1_500_000_000
     static let networkProbeTimeout: DispatchTimeInterval = .milliseconds(1500)
 

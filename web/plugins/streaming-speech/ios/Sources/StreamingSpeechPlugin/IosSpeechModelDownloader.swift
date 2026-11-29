@@ -262,7 +262,7 @@ final class AppleHostedAssetPackBackend: IosSpeechAssetPackBackend {
 /// using Apple-Hosted Background Assets on iOS 26+ when available, with automatic fallback to
 /// a background URLSession using HuggingFace / hf-mirror.
 public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegate {
-    public static let appleAssetPackID = "com.im.codes.speech.qwen3-asr-0.6b-mlx-4bit"
+    public static let appleAssetPackID = "imcodes-speech-qwen3-asr-0-6b-mlx-4bit"
     public static let backgroundSessionIdentifier = "com.im.codes.qwen3asr-model-download"
     public static let cellularBackgroundSessionIdentifier = "com.im.codes.qwen3asr-model-download.cellular"
     public static let repoId = "aufklarer/Qwen3-ASR-0.6B-MLX-4bit"
