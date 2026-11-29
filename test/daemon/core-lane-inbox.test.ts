@@ -1,8 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CoreLaneInboundInbox, replayCoreLaneInbound, scrubCoreLaneInboundPayload } from '../../shared/core-lane-inbox.js';
+import {
+  CoreLaneInboundInbox,
+  CoreLaneInboundScrubError,
+  replayCoreLaneInbound,
+  scrubCoreLaneInboundPayload,
+  tryScrubCoreLaneInboundPayload,
+} from '../../shared/core-lane-inbox.js';
+
+function makeDeepPayload(depth: number, authorityToken: string): string {
+  let obj: Record<string, unknown> = { sharedMachineAuthority: authorityToken };
+  for (let i = 0; i < depth; i += 1) {
+    obj = { nested: obj };
+  }
+  return JSON.stringify({
+    type: 'session.send',
+    commandId: 'c-deep',
+    sessionName: 'deck-a',
+    text: 'hello',
+    extra: obj,
+  });
+}
 
 describe('core-lane durable inbound inbox', () => {
   it('replays pending entries without recursion after a worker restart', () => {
@@ -90,6 +110,100 @@ describe('core-lane durable inbound inbox', () => {
       });
       expect(directReplayed[0]).toBe(scrubCoreLaneInboundPayload(legacyPayload));
       expect(directReplayed[0]).not.toContain('trg_legacy_shared');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed on excessive nesting without falling back to raw authority tokens and preserves other safe records', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'core-lane-inbox-depth-'));
+    try {
+      const deep = makeDeepPayload(140, 'trg_deep_secret_leak');
+      const scrubResult = tryScrubCoreLaneInboundPayload(deep);
+      expect(scrubResult).toEqual({ ok: false, reason: 'depth_exceeded' });
+      expect(() => scrubCoreLaneInboundPayload(deep)).toThrow(CoreLaneInboundScrubError);
+
+      const file = join(dir, 'inbound.jsonl');
+      const inbox = new CoreLaneInboundInbox(file);
+      expect(() => inbox.append({ id: 'bad-1', commandId: 'c-bad', session: 'deck-a', payload: deep, ts: 1 })).toThrow(CoreLaneInboundScrubError);
+      expect(inbox.pending()).toEqual([]);
+
+      // Legacy file containing both an unscrubbable record and a recoverable safe record:
+      // load() must drop the blocked record while preserving the safe record.
+      const safePayload = JSON.stringify({ type: 'session.send', commandId: 'c-safe', sessionName: 'deck-a', text: 'safe', sharedMachineAuthority: 'trg_legacy' });
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ kind: 'entry', entry: { id: 'bad-legacy', commandId: 'c-bad', session: 'deck-a', payload: deep, ts: 1 } }),
+          JSON.stringify({ kind: 'entry', entry: { id: 'safe-legacy', commandId: 'c-safe', session: 'deck-a', payload: safePayload, ts: 2 } }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const loaded = new CoreLaneInboundInbox(file);
+      expect(loaded.pending().map((e) => e.id)).toEqual(['safe-legacy']);
+      const disk = readFileSync(file, 'utf8');
+      expect(disk).not.toContain('trg_deep_secret_leak');
+      expect(disk).not.toContain('trg_legacy');
+
+      const replayedIds: string[] = [];
+      replayCoreLaneInbound(
+        [
+          { id: 'bad-replay', commandId: 'c-bad', session: 'deck-a', payload: deep, ts: 1 },
+          { id: 'safe-replay', commandId: 'c-safe', session: 'deck-a', payload: safePayload, ts: 2 },
+        ],
+        (entry) => replayedIds.push(entry.id),
+      );
+      expect(replayedIds).toEqual(['safe-replay']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps in-memory index consistent across EISDIR failures on append, acknowledge, and compact', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'core-lane-inbox-eisdir-'));
+    const file = join(dir, 'inbound.jsonl');
+    const tmpBlock = `${file}.tmp-${process.pid}`;
+    try {
+      const inbox = new CoreLaneInboundInbox(file);
+      const entry = {
+        id: 'eisdir-1',
+        commandId: 'c-eisdir',
+        session: 'deck-a',
+        payload: JSON.stringify({ type: 'session.send', commandId: 'c-eisdir', sessionName: 'deck-a', text: 'ok' }),
+        ts: 1,
+      };
+
+      // 1. append EISDIR must NOT leave entry in memory index
+      mkdirSync(file);
+      expect(() => inbox.append(entry)).toThrow();
+      expect(inbox.pending()).toEqual([]);
+
+      // Restore path and retry append -> succeeds cleanly
+      rmSync(file, { recursive: true, force: true });
+      inbox.append(entry);
+      expect(inbox.pending()).toEqual([entry]);
+
+      // 2. acknowledge EISDIR must keep entry in memory index for retry
+      const persisted = readFileSync(file, 'utf8');
+      rmSync(file, { force: true });
+      mkdirSync(file);
+      expect(() => inbox.acknowledge(entry.id)).toThrow();
+      expect(inbox.pending()).toEqual([entry]);
+
+      // Restore file and retry acknowledge -> succeeds and drains to empty
+      rmSync(file, { recursive: true, force: true });
+      writeFileSync(file, persisted, 'utf8');
+      inbox.acknowledge(entry.id);
+      expect(inbox.pending()).toEqual([]);
+      expect(new CoreLaneInboundInbox(file).pending()).toEqual([]);
+
+      // 3. compact EISDIR after durable ACK must still remove in-memory entry and survive restart
+      const entry2 = { ...entry, id: 'eisdir-2', commandId: 'c-eisdir-2', ts: 2 };
+      inbox.append(entry2);
+      mkdirSync(tmpBlock);
+      expect(() => inbox.acknowledge(entry2.id)).not.toThrow();
+      expect(inbox.pending()).toEqual([]);
+      expect(new CoreLaneInboundInbox(file).pending()).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

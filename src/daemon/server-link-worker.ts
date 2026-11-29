@@ -2,7 +2,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import WebSocket from 'ws';
 import { CLOCK_SYNC_FIELD } from '../../shared/clock-sync.js';
 import { coreLaneReceiptFrame, coreLaneSessionAuthorized, coreLaneSessionSendReceipt } from '../../shared/core-lane-receipt.js';
-import { CoreLaneInboundInbox, replayCoreLaneInbound, scrubCoreLaneInboundPayload, type CoreLaneInboundRecord } from '../../shared/core-lane-inbox.js';
+import { CoreLaneInboundInbox, replayCoreLaneInbound, tryScrubCoreLaneInboundPayload, type CoreLaneInboundRecord } from '../../shared/core-lane-inbox.js';
 import {
   CORE_LANE_BUSY_THRESHOLD_MS,
   CORE_LANE_STALL_RESTART_DEFAULT_MS,
@@ -185,24 +185,49 @@ function connect(): void {
     }
     if (!binary) {
       const text = data.toString();
-      let inboundId: string | undefined;
+      let message: Record<string, unknown> | null = null;
       try {
-        const message = JSON.parse(text) as Record<string, unknown>;
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          message = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON payloads remain the main thread's responsibility.
+      }
+      let inboundId: string | undefined;
+      if (message) {
         const receipt = coreLaneSessionSendReceipt(message);
         if (receipt) {
           if (!coreLaneSessionAuthorized(receipt.session, authorizedSessions, authorizedSessionsReady)) {
             current.send(coreLaneReceiptFrame(receipt, 'error', 'session_not_found'));
             return;
           }
-          const persistedPayload = scrubCoreLaneInboundPayload(text);
-          const bytes = Buffer.byteLength(persistedPayload);
+          const scrubbed = tryScrubCoreLaneInboundPayload(text);
+          if (!scrubbed.ok) {
+            emit({ event: 'error', message: `inbound scrub failed: ${scrubbed.reason}` });
+            try { current.send(coreLaneReceiptFrame(receipt, 'error', 'invalid_payload')); } catch { /* socket closed */ }
+            return;
+          }
+          const bytes = Buffer.byteLength(scrubbed.payload);
           const existing = inboundInbox.pending().find((entry) => entry.commandId === receipt.commandId);
           if (existing) {
             inboundId = existing.id;
             current.send(coreLaneReceiptFrame(receipt, 'accepted'));
           } else if (inboundHandoffBytes + bytes <= INBOUND_HANDOFF_MAX_BYTES) {
             const nextInboundId = `${receipt.commandId}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-            inboundInbox.append({ id: nextInboundId, commandId: receipt.commandId, session: receipt.session, payload: persistedPayload, ts: Date.now() });
+            try {
+              inboundInbox.append({
+                id: nextInboundId,
+                commandId: receipt.commandId,
+                session: receipt.session,
+                payload: scrubbed.payload,
+                ts: Date.now(),
+              });
+            } catch (error) {
+              emit({ event: 'error', message: error instanceof Error ? error.message : String(error) });
+              try { current.send(coreLaneReceiptFrame(receipt, 'error', 'daemon_busy')); } catch { /* socket closed */ }
+              return;
+            }
             inboundId = nextInboundId;
             inboundHandoffBytes += bytes;
             // ACK only after the command is fsynced to the crash-safe inbox.
@@ -222,8 +247,6 @@ function connect(): void {
             pendingHeartbeats.shift();
           }
         }
-      } catch {
-        // Protocol parsing remains the main thread's responsibility.
       }
       emit({ event: 'message', data: text, ...(inboundId ? { inboundId } : {}) });
       return;

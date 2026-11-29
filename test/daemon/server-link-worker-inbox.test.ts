@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -235,5 +235,116 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     const otherEvents = h.posted.slice(beforeOther).filter((event) => event.event === 'message');
     expect(otherEvents).toHaveLength(3);
     for (const evt of otherEvents) expect(evt.inboundId).toBeUndefined();
+  });
+
+  it('rejects session.send whose authority scrubbing fails without disk persistence or parent passthrough', async () => {
+    await loadWorker(['deck_a']);
+    current().emit('open');
+
+    let nested: Record<string, unknown> = { sharedMachineAuthority: 'trg_deep_worker_leak' };
+    for (let i = 0; i < 140; i += 1) {
+      nested = { child: nested };
+    }
+    const raw = JSON.stringify({
+      type: 'session.send',
+      commandId: 'cmd-scrub-fail',
+      sessionName: 'deck_a',
+      text: 'deep payload',
+      extra: nested,
+    });
+
+    const beforeMsg = h.posted.length;
+    current().emit('message', Buffer.from(raw), false);
+
+    // Must NOT emit parent passthrough message or mark accepted.
+    const emittedMsgs = h.posted.slice(beforeMsg).filter((event) => event.event === 'message');
+    expect(emittedMsgs).toHaveLength(0);
+    expect(h.posted.slice(beforeMsg)).toContainEqual(expect.objectContaining({
+      event: 'error',
+      message: expect.stringContaining('depth_exceeded'),
+    }));
+    const ack = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+    expect(ack).toMatchObject({ commandId: 'cmd-scrub-fail', status: 'error', error: 'invalid_payload' });
+  });
+
+  it('recovers cleanly across EISDIR failures on append, inbound_commit ACK, and compaction with full 4 MiB budget restoration', async () => {
+    const inboxFile = join(h.dir, 'core-lane-inbound.jsonl');
+    const tmpBlock = `${inboxFile}.tmp-${process.pid}`;
+    await loadWorker(['deck_a']);
+    current().emit('open');
+
+    // 1. Inject EISDIR on append: worker must return error receipt, emit no passthrough,
+    //    and NOT pollute in-memory pending index so retry with same commandId succeeds.
+    mkdirSync(inboxFile);
+    const cmd1 = JSON.stringify({
+      type: 'session.send',
+      commandId: 'cmd-fault-retry',
+      sessionName: 'deck_a',
+      text: 'x'.repeat(512 * 1024),
+      sharedMachineAuthority: 'trg_fault_secret',
+    });
+    const beforeFault = h.posted.length;
+    current().emit('message', Buffer.from(cmd1), false);
+    expect(h.posted.slice(beforeFault).filter((e) => e.event === 'message')).toHaveLength(0);
+    const errAck = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+    expect(errAck).toMatchObject({ commandId: 'cmd-fault-retry', status: 'error', error: 'daemon_busy' });
+
+    // Remove EISDIR fault and resend same commandId: must persist, emit inboundId, and ACK accepted.
+    rmSync(inboxFile, { recursive: true, force: true });
+    const beforeRetry = h.posted.length;
+    current().emit('message', Buffer.from(cmd1), false);
+    const retryAck = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+    expect(retryAck).toMatchObject({ commandId: 'cmd-fault-retry', status: 'accepted' });
+    const retryMsg = h.posted.slice(beforeRetry).find((e) => e.event === 'message');
+    expect(typeof retryMsg?.inboundId).toBe('string');
+
+    // 2. Inject EISDIR on ACK write: inbound_commit must fail without losing entry/budget,
+    //    then succeed cleanly once file is restored.
+    const saved = readFileSync(inboxFile, 'utf8');
+    rmSync(inboxFile, { force: true });
+    mkdirSync(inboxFile);
+    const beforeAckFail = h.posted.length;
+    sendCommit(String(retryMsg!.inboundId));
+    expect(h.posted.slice(beforeAckFail).filter((e) => e.event === 'inbound_committed')).toHaveLength(0);
+    expect(h.posted.slice(beforeAckFail).some((e) => e.event === 'error')).toBe(true);
+
+    rmSync(inboxFile, { recursive: true, force: true });
+    writeFileSync(inboxFile, saved, 'utf8');
+
+    // 3. Inject EISDIR on compaction (.tmp-*): durable ACK succeeds, so worker MUST
+    //    decrement inboundHandoffBytes and emit inbound_committed.
+    mkdirSync(tmpBlock);
+    const beforeAckRecover = h.posted.length;
+    sendCommit(String(retryMsg!.inboundId));
+    expect(h.posted.slice(beforeAckRecover)).toContainEqual({
+      event: 'inbound_committed',
+      inboundId: retryMsg!.inboundId,
+    });
+    rmSync(tmpBlock, { recursive: true, force: true });
+
+    // 4. Verify full 4 MiB budget was returned: 16 x 256 KiB sequential committed sends pass cleanly.
+    const chunk = 'y'.repeat(256 * 1024);
+    for (let i = 0; i < 16; i += 1) {
+      const cmdId = `cmd-post-fault-${i}`;
+      const beforeChunk = h.posted.length;
+      current().emit('message', Buffer.from(JSON.stringify({
+        type: 'session.send',
+        commandId: cmdId,
+        sessionName: 'deck_a',
+        text: chunk,
+      })), false);
+      const ack = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+      expect(ack).toMatchObject({ commandId: cmdId, status: 'accepted' });
+      const emitted = h.posted.slice(beforeChunk).find((e) => e.event === 'message');
+      sendCommit(String(emitted!.inboundId));
+    }
+
+    // Restart worker to confirm zero pending items remain in durable log.
+    vi.resetModules();
+    h.posted.length = 0;
+    h.FakeSocket.instances.length = 0;
+    h.onParentMessage = null;
+    await loadWorker(['deck_a']);
+    expect(h.posted.filter((e) => e.event === 'message')).toHaveLength(0);
   });
 });

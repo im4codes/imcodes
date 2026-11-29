@@ -3,52 +3,102 @@ import { join } from 'node:path';
 import { OWNER_MACHINE_AUTHORITY_FIELD, SHARED_MACHINE_AUTHORITY_FIELD } from './shared-machine-authority.js';
 
 const AUTHORITY_ISSUE_SEQ_FIELD = 'authorityIssueSeq' as const;
+const MAX_INBOUND_SCRUB_DEPTH = 128;
 const EPHEMERAL_INBOUND_AUTHORITY_FIELDS: ReadonlySet<string> = new Set([
   SHARED_MACHINE_AUTHORITY_FIELD,
   OWNER_MACHINE_AUTHORITY_FIELD,
   AUTHORITY_ISSUE_SEQ_FIELD,
 ]);
 
-function stripAuthorityFields(value: unknown): { value: unknown; changed: boolean } {
-  if (!value || typeof value !== 'object') return { value, changed: false };
-  if (Array.isArray(value)) {
-    let changed = false;
-    const next = value.map((item) => {
-      const stripped = stripAuthorityFields(item);
-      if (stripped.changed) changed = true;
-      return stripped.value;
-    });
-    return changed ? { value: next, changed: true } : { value, changed: false };
+export type CoreLaneScrubResult =
+  | { ok: true; payload: string }
+  | { ok: false; reason: 'depth_exceeded' | 'serialize_failed' };
+
+export class CoreLaneInboundScrubError extends Error {
+  constructor(readonly reason: 'depth_exceeded' | 'serialize_failed') {
+    super(`core-lane inbound payload scrub failed: ${reason}`);
+    this.name = 'CoreLaneInboundScrubError';
   }
-  const obj = value as Record<string, unknown>;
+}
+
+/**
+ * Depth-bounded iterative sanitizer so arbitrarily nested JSON cannot overflow
+ * the call stack and fall back to persisting/replaying raw authority tokens.
+ */
+export function tryScrubCoreLaneInboundPayload(payload: string): CoreLaneScrubResult {
+  if (!payload) return { ok: true, payload };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload) as unknown;
+  } catch {
+    // Non-JSON payloads cannot carry structured turn-authority fields.
+    return { ok: true, payload };
+  }
+  if (!parsed || typeof parsed !== 'object') return { ok: true, payload };
+
   let changed = false;
-  const next: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(obj)) {
-    if (EPHEMERAL_INBOUND_AUTHORITY_FIELDS.has(key)) {
-      changed = true;
+  let rootCopy: unknown;
+  const stack: Array<{ src: unknown; depth: number; assign: (val: unknown) => void }> = [
+    { src: parsed, depth: 0, assign: (val) => { rootCopy = val; } },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.depth > MAX_INBOUND_SCRUB_DEPTH) {
+      return { ok: false, reason: 'depth_exceeded' };
+    }
+    const { src, depth, assign } = frame;
+    if (!src || typeof src !== 'object') {
+      assign(src);
       continue;
     }
-    const stripped = stripAuthorityFields(child);
-    if (stripped.changed) changed = true;
-    next[key] = stripped.value;
+    if (Array.isArray(src)) {
+      const nextArr = new Array<unknown>(src.length);
+      assign(nextArr);
+      for (let i = src.length - 1; i >= 0; i -= 1) {
+        const idx = i;
+        stack.push({
+          src: src[idx],
+          depth: depth + 1,
+          assign: (val) => { nextArr[idx] = val; },
+        });
+      }
+      continue;
+    }
+    const obj = src as Record<string, unknown>;
+    const nextObj: Record<string, unknown> = {};
+    assign(nextObj);
+    const entries = Object.entries(obj);
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const [key, child] = entries[i]!;
+      if (EPHEMERAL_INBOUND_AUTHORITY_FIELDS.has(key)) {
+        changed = true;
+        continue;
+      }
+      stack.push({
+        src: child,
+        depth: depth + 1,
+        assign: (val) => { nextObj[key] = val; },
+      });
+    }
   }
-  return changed ? { value: next, changed: true } : { value, changed: false };
+
+  if (!changed) return { ok: true, payload };
+  try {
+    return { ok: true, payload: JSON.stringify(rootCopy) };
+  } catch {
+    return { ok: false, reason: 'serialize_failed' };
+  }
 }
 
 /**
  * Strip pure-RAM turn-authority fields from a serialized inbound frame before
- * disk persistence or startup replay so opaque `trg_*` grants never touch disk
- * and legacy pre-fix files cannot replay stale authority tokens.
+ * disk persistence or startup replay. Fails closed on scrub/serialization error.
  */
 export function scrubCoreLaneInboundPayload(payload: string): string {
-  if (!payload) return payload;
-  try {
-    const parsed = JSON.parse(payload) as unknown;
-    const stripped = stripAuthorityFields(parsed);
-    return stripped.changed ? JSON.stringify(stripped.value) : payload;
-  } catch {
-    return payload;
-  }
+  const result = tryScrubCoreLaneInboundPayload(payload);
+  if (!result.ok) throw new CoreLaneInboundScrubError(result.reason);
+  return result.payload;
 }
 
 export type CoreLaneInboundRecord = {
@@ -82,14 +132,26 @@ export class CoreLaneInboundInbox {
   append(entry: CoreLaneInboundRecord): void {
     const payload = scrubCoreLaneInboundPayload(entry.payload);
     const sanitized = payload === entry.payload ? entry : { ...entry, payload };
-    this.entries.set(sanitized.id, sanitized);
+    // Persist & fsync before publishing into the in-memory index so a failed
+    // disk write never leaves an unpersisted record matching duplicate checks.
     this.appendDurable({ kind: 'entry', entry: sanitized });
+    this.entries.set(sanitized.id, sanitized);
   }
 
   acknowledge(id: string): void {
-    if (!this.entries.delete(id)) return;
+    if (!this.entries.has(id)) return;
+    // Persist & fsync the durable ACK before removing from memory so a write
+    // failure keeps the entry pending for retry and preserves byte accounting.
     this.appendDurable({ kind: 'ack', id });
-    if (this.entries.size === 0) this.compact();
+    this.entries.delete(id);
+    if (this.entries.size === 0) {
+      try {
+        this.compact();
+      } catch {
+        // The ACK record is already fsynced above; defer best-effort compaction
+        // so the caller still decrements bytes and confirms commit.
+      }
+    }
   }
 
   private load(): void {
@@ -104,15 +166,25 @@ export class CoreLaneInboundInbox {
       try {
         const record = JSON.parse(line) as DiskRecord;
         if (record.kind === 'entry' && record.entry?.id) {
-          const payload = scrubCoreLaneInboundPayload(record.entry.payload);
-          if (payload !== record.entry.payload) dirtyLegacy = true;
-          this.entries.set(record.entry.id, payload === record.entry.payload ? record.entry : { ...record.entry, payload });
+          const scrubbed = tryScrubCoreLaneInboundPayload(record.entry.payload);
+          if (!scrubbed.ok) {
+            this.entries.delete(record.entry.id);
+            dirtyLegacy = true;
+            continue;
+          }
+          if (scrubbed.payload !== record.entry.payload) dirtyLegacy = true;
+          this.entries.set(
+            record.entry.id,
+            scrubbed.payload === record.entry.payload ? record.entry : { ...record.entry, payload: scrubbed.payload },
+          );
         } else if (record.kind === 'ack' && record.id) {
           this.entries.delete(record.id);
         }
       } catch { /* ignore a torn final line; entries are retried from the last fsync */ }
     }
-    if (dirtyLegacy) this.compact();
+    if (dirtyLegacy) {
+      try { this.compact(); } catch { /* scrubbed/blocked entries remain excluded in memory */ }
+    }
   }
 
   private appendDurable(record: DiskRecord): void {
@@ -139,7 +211,8 @@ export class CoreLaneInboundInbox {
 
 export function replayCoreLaneInbound(entries: readonly CoreLaneInboundRecord[], emit: (entry: CoreLaneInboundRecord) => void): void {
   for (const entry of entries) {
-    const payload = scrubCoreLaneInboundPayload(entry.payload);
-    emit(payload === entry.payload ? entry : { ...entry, payload });
+    const scrubbed = tryScrubCoreLaneInboundPayload(entry.payload);
+    if (!scrubbed.ok) continue;
+    emit(scrubbed.payload === entry.payload ? entry : { ...entry, payload: scrubbed.payload });
   }
 }
