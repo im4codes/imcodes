@@ -628,6 +628,45 @@ async function lockSharedAuthorizationRowsForClaim(
     'SELECT id FROM sub_session_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
     [serverId, userIds],
   );
+  // Lock machine_groups first, then team_members, matching the global claim lock order after *_shares.
+  const groupRows = await tx.query<{ team_id?: string }>(
+    'SELECT team_id FROM machine_groups WHERE server_id = $1 FOR SHARE',
+    [serverId],
+  );
+  const teamIds = Array.isArray(groupRows)
+    ? [...new Set(groupRows.map((row) => row.team_id).filter((id): id is string => typeof id === 'string' && id.length > 0))]
+    : [];
+  if (teamIds.length > 0) {
+    await tx.query(
+      'SELECT team_id, user_id FROM team_members WHERE team_id = ANY($1::text[]) AND user_id = ANY($2::text[]) FOR SHARE',
+      [teamIds, userIds],
+    );
+  }
+}
+
+function shareTargetEquals(a: ShareTarget | undefined, b: ShareTarget | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b || a.kind !== b.kind || a.serverId !== b.serverId) return false;
+  if (a.kind === 'main' && b.kind === 'main') return a.sessionName === b.sessionName;
+  if (a.kind === 'subsession' && b.kind === 'subsession') return a.subSessionId === b.subSessionId;
+  return true;
+}
+
+function cronAuthEnvelopeMatches(expected: SharedCronDispatchAuth, actual: SharedCronDispatchAuth): boolean {
+  if (!expected.authorized || !actual.authorized) return expected.authorized === actual.authorized;
+  if ((expected.exactTargetSessionName ?? null) !== (actual.exactTargetSessionName ?? null)) return false;
+  if ((expected.participantActorUserId ?? null) !== (actual.participantActorUserId ?? null)) return false;
+  const expSnap = expected.participantSnapshot;
+  const actSnap = actual.participantSnapshot;
+  if (!expSnap && !actSnap) return true;
+  if (!expSnap || !actSnap) return false;
+  if (expSnap.effectiveRole !== actSnap.effectiveRole) return false;
+  if ((expSnap.primaryShareId ?? null) !== (actSnap.primaryShareId ?? null)) return false;
+  if (expSnap.historyCutoffAt !== actSnap.historyCutoffAt) return false;
+  if (!shareTargetEquals(expSnap.target, actSnap.target)) return false;
+  const expIds = [...expSnap.coveringShareIds].sort();
+  const actIds = [...actSnap.coveringShareIds].sort();
+  return expIds.length === actIds.length && expIds.every((id, idx) => id === actIds[idx]);
 }
 
 async function claimExecutionForSend(
@@ -637,16 +676,18 @@ async function claimExecutionForSend(
     job: DbCronJob;
     persistentProv: CronProvenanceRow | null;
     triggerActorUserId?: string;
+    expectedAuth?: SharedCronDispatchAuth;
+    expectedPersistentAuth?: SharedCronDispatchAuth;
     acceptedMigratedFromAction?: string;
     leaseExpiresAt: number;
     requireActiveJob: boolean;
     now: number;
   },
-): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean }> {
-  const { executionId, job, persistentProv, triggerActorUserId, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob, now } = params;
+): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> {
+  const { executionId, job, persistentProv, triggerActorUserId, expectedAuth, expectedPersistentAuth, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob, now } = params;
   const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
   const inTransaction = typeof txFn === 'function';
-  const runClaim = async (tx: Database): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean }> => {
+  const runClaim = async (tx: Database): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> => {
     let freshJob = job;
     let freshProv = persistentProv;
     const hasQueryOne = typeof (tx as { queryOne?: unknown })?.queryOne === 'function';
@@ -735,8 +776,9 @@ async function claimExecutionForSend(
       ).catch(() => {});
       return { claimed: false, shareRevoked: true };
     }
+    let persistentAuth: SharedCronDispatchAuth | null = null;
     if (freshProv?.shared && freshProv.creator_user_id && freshProv.creator_user_id !== effectiveProv?.creator_user_id) {
-      const persistentAuth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, now, freshProv);
+      persistentAuth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, now, freshProv);
       if (!persistentAuth.authorized) {
         await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, freshJob.id]).catch(() => {});
         await tx.execute(
@@ -745,6 +787,26 @@ async function claimExecutionForSend(
         ).catch(() => {});
         return { claimed: false, shareRevoked: true };
       }
+    }
+
+    if (
+      (expectedAuth && !cronAuthEnvelopeMatches(expectedAuth, auth))
+      || (expectedPersistentAuth && persistentAuth && !cronAuthEnvelopeMatches(expectedPersistentAuth, persistentAuth))
+    ) {
+      // Authorization scope or target envelope shifted (e.g. group membership removed -> narrowed tab share):
+      // discard the stale pre-lock payload so scheduled ticks retry cleanly with post-revoke scope.
+      if (requireActiveJob) {
+        await tx.execute(
+          'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status IN ($3, $4)',
+          ['pending_dispatch', executionId, 'pending_dispatch', 'dispatching'],
+        ).catch(() => {});
+      } else {
+        await tx.execute(
+          'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
+          ['cancelled', 'auth_scope_changed', executionId, 'pending_dispatch', 'dispatching'],
+        ).catch(() => {});
+      }
+      return { claimed: false, scopeChanged: true };
     }
 
     const extraActiveUsers = [...new Set([
@@ -845,6 +907,15 @@ export async function dispatchJobNow(
     await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
     throw new Error('share_revoked');
   }
+  let persistentAuth: SharedCronDispatchAuth | undefined;
+  if (provenance.row?.shared && provenance.row.creator_user_id && provenance.row.creator_user_id !== effectiveAuthProv?.creator_user_id) {
+    persistentAuth = await verifySharedCronCreatorStillAuthorized(env.DB, job, now, provenance.row);
+    if (!persistentAuth.authorized) {
+      await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
+      await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
+      throw new Error('share_revoked');
+    }
+  }
   const prepared = await prepareCronAction(env, job, effectiveAuthProv);
   if (!prepared.ok) {
     await logExecution(env, randomHex(12), job.id, 'error', prepared.reason);
@@ -894,6 +965,8 @@ export async function dispatchJobNow(
     executionId,
     job,
     persistentProv: provenance.row,
+    expectedAuth: auth,
+    ...(persistentAuth ? { expectedPersistentAuth: persistentAuth } : {}),
     ...(triggerActorUserId ? { triggerActorUserId } : {}),
     ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
     leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
@@ -1292,6 +1365,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         executionId,
         job,
         persistentProv: provenance.row,
+        expectedAuth: auth,
         ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
         leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
         requireActiveJob: true,

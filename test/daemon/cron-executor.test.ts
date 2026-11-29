@@ -864,6 +864,52 @@ describe('executeCronJob', () => {
     }));
   });
 
+  it('includes executionId in cron.p2p_linked when present and omits it when absent', async () => {
+    const brainSession = makeSession();
+    const w1Session = makeSession({ name: 'deck_myapp_w1' });
+    (getSession as ReturnType<typeof vi.fn>).mockImplementation((name: string) => {
+      if (name === 'deck_myapp_brain') return brainSession;
+      if (name === 'deck_myapp_w1') return w1Session;
+      return null;
+    });
+    (detectStatusAsync as ReturnType<typeof vi.fn>).mockResolvedValue('idle');
+    (startP2pRun as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'run-p2p-1', discussionId: 'disc-p2p-1' });
+
+    await executeCronJob(makeMsg({
+      executionId: 'exec-p2p-123',
+      action: { type: 'p2p', topic: 'review', mode: 'audit', participants: ['w1'], rounds: 1 },
+    }), mockServerLink);
+
+    expect(mockServerLink.send).toHaveBeenCalledWith({
+      type: 'cron.p2p_linked',
+      jobId: 'job-1',
+      executionId: 'exec-p2p-123',
+      discussionId: 'disc-p2p-1',
+      runId: 'run-p2p-1',
+    });
+
+    vi.clearAllMocks();
+    (getSession as ReturnType<typeof vi.fn>).mockImplementation((name: string) => {
+      if (name === 'deck_myapp_brain') return brainSession;
+      if (name === 'deck_myapp_w1') return w1Session;
+      return null;
+    });
+    (detectStatusAsync as ReturnType<typeof vi.fn>).mockResolvedValue('idle');
+    (startP2pRun as ReturnType<typeof vi.fn>).mockResolvedValue({ id: 'run-p2p-2', discussionId: 'disc-p2p-2' });
+
+    await executeCronJob(makeMsg({
+      action: { type: 'p2p', topic: 'review', mode: 'audit', participants: ['w1'], rounds: 1 },
+    }), mockServerLink);
+
+    expect(mockServerLink.send).toHaveBeenCalledWith({
+      type: 'cron.p2p_linked',
+      jobId: 'job-1',
+      discussionId: 'disc-p2p-2',
+      runId: 'run-p2p-2',
+    });
+    expect((mockServerLink.send as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).not.toHaveProperty('executionId');
+  });
+
   // 14. P2P with no valid participants — skips
   it('skips P2P when no valid participants exist', async () => {
     (getSession as ReturnType<typeof vi.fn>).mockImplementation((name: string) => {

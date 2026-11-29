@@ -10720,10 +10720,13 @@ export class WsBridge {
 
     // ── Cron→P2P linking: update execution detail with discussion ID ──────
     if (type === 'cron.p2p_linked' && this.db) {
-      const { jobId, discussionId } = msg as { jobId: string; discussionId: string };
+      const { jobId, executionId, discussionId } = msg as { jobId: string; executionId?: string; discussionId: string };
       if (jobId && discussionId) {
         const update = buildCronExecutionResultUpdate({
-          authenticatedServerId: this.serverId, jobId, detail: `p2p:${discussionId}`,
+          authenticatedServerId: this.serverId,
+          jobId,
+          ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
+          detail: `p2p:${discussionId}`,
         });
         if (update) void this.db.execute(update.sql, update.params).catch(() => {});
       }

@@ -15,7 +15,9 @@ export interface CronExecutionResultUpdate {
 
 const OWN_JOB = 'job_id IN (SELECT id FROM cron_jobs WHERE server_id = $SERVER)';
 const TARGETABLE_WITH_ID_PREDICATE = "status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')";
-const LEGACY_SENT_STATUS_PREDICATE = "status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy', 'error')";
+// Legacy job-only receipts (no executionId) must match only statuses that prove the execution
+// actually left the server (excluding pre-send/local failures such as 'error': manual_dispatch_expired / share_revoked).
+const LEGACY_SENT_STATUS_PREDICATE = "status IN ('dispatched', 'manual_trigger', 'partial', 'skipped_busy')";
 
 /** Update of the execution a daemon reports on, or null when nothing may be written. */
 export function buildCronExecutionResultUpdate(input: {

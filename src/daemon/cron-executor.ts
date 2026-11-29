@@ -927,7 +927,13 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         }
         // Link cron execution to P2P discussion so frontend can navigate
         try {
-          serverLink.send({ type: 'cron.p2p_linked', jobId, discussionId: run.discussionId, runId: run.id });
+          serverLink.send({
+            type: 'cron.p2p_linked',
+            jobId,
+            ...(executionId ? { executionId } : {}),
+            discussionId: run.discussionId,
+            runId: run.id,
+          });
         } catch { /* not critical */ }
         return;
       } catch (err) {

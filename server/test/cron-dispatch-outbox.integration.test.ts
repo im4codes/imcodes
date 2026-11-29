@@ -19,7 +19,7 @@ import { signJwt } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { cronApiRoutes } from '../src/routes/cron-api.js';
 import { dispatchJobNow, jobDispatchCron } from '../src/cron/job-dispatch.js';
-import { CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR } from '../../shared/cron-types.js';
+import { CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR, CRON_EXACT_SEND_CAPABILITY_V1 } from '../../shared/cron-types.js';
 import type { Env } from '../src/env.js';
 
 const JWT_KEY = 'test-pg-cron-outbox-key-32chars!!';
@@ -369,6 +369,215 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     await new Promise((r) => setTimeout(r, 80));
     const rowC = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-c-cancelled']);
     expect(rowC).toEqual({ status: 'cancelled', detail: null });
+
+    fakeWs.close();
+    await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+  });
+
+  it('blocks concurrent team_members delete & machine_groups unlink races, and drops wide payload on downgrade to narrow tab share', async () => {
+    const now = Date.now();
+    const teamId = 'team-outbox-pg-1';
+    const grpUserId = 'usr-outbox-grp-member';
+    const jobId = 'job-pg-grp-race';
+    await createUser(db, grpUserId);
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, created_at) VALUES ($1, 'Outbox PG Team', $2, $3) ON CONFLICT DO NOTHING`,
+      [teamId, OWNER_ID, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'member', $3) ON CONFLICT DO NOTHING`,
+      [teamId, grpUserId, now],
+    );
+    await db.execute(
+      `INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+      [SERVER_ID, teamId, now],
+    );
+    await db.execute(
+      `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, status, next_run_at, completion_policy, created_at, updated_at)
+       VALUES ($1,$2,$3,'grp-race-job','0 9 * * *',$4,'brain','{"type":"send","target":"brain","message":"hi"}','active',$5,'recurring',$6,$6)`,
+      [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, now + 60_000, now],
+    );
+    await db.execute(
+      `INSERT INTO cron_job_provenance (job_id, creator_user_id, server_id, project_name, shared, created_at)
+       VALUES ($1,$2,$3,$4,TRUE,$5)`,
+      [jobId, grpUserId, SERVER_ID, PROJECT_NAME, now],
+    );
+
+    const bridge = WsBridge.get(SERVER_ID);
+    vi.spyOn(bridge, 'isDaemonConnected').mockReturnValue(true);
+    vi.spyOn(bridge, 'hasDaemonCapability').mockImplementation((cap) => cap === CRON_EXACT_SEND_CAPABILITY_V1 || cap === 'turn_authority_revoke_v1');
+    const sendSpy = vi.spyOn(bridge, 'sendToDaemon').mockImplementation(() => {});
+
+    // Case A: Concurrent team_members DELETE while dispatchJobNow waits on FOR SHARE -> rejects share_revoked, 0 WS sends
+    const jobRow = await db.queryOne('SELECT * FROM cron_jobs WHERE id = $1', [jobId]);
+    let lockHeld!: () => void;
+    let lockHeldPromise = new Promise<void>((r) => { lockHeld = r; });
+    let releaseCommit!: () => void;
+    let releaseCommitPromise = new Promise<void>((r) => { releaseCommit = r; });
+
+    const delMemberTx = db2.transaction(async (tx2) => {
+      await tx2.execute('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [teamId, grpUserId]);
+      lockHeld();
+      await releaseCommitPromise;
+    });
+    await lockHeldPromise;
+    const p1 = dispatchJobNow({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never, {
+      skipReload: true,
+      verifiedProvenance: { ok: true, row: { creator_user_id: grpUserId, shared: true } },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    releaseCommit();
+    await delMemberTx;
+    await expect(p1).rejects.toThrow('share_revoked');
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Restore team_members & active status, test Case B: machine_groups unlink race
+    await db.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [teamId, grpUserId, 'member', now]);
+    await db.execute('UPDATE cron_jobs SET status = $1 WHERE id = $2', ['active', jobId]);
+
+    lockHeldPromise = new Promise<void>((r) => { lockHeld = r; });
+    releaseCommitPromise = new Promise<void>((r) => { releaseCommit = r; });
+    const unlinkTx = db2.transaction(async (tx2) => {
+      await tx2.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [SERVER_ID, teamId]);
+      lockHeld();
+      await releaseCommitPromise;
+    });
+    await lockHeldPromise;
+    const p2 = dispatchJobNow({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env, { ...(jobRow as Record<string, unknown>), status: 'active' } as never, {
+      skipReload: true,
+      verifiedProvenance: { ok: true, row: { creator_user_id: grpUserId, shared: true } },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    releaseCommit();
+    await unlinkTx;
+    await expect(p2).rejects.toThrow('share_revoked');
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Case C: Full-node group permission downgrades to a narrow session_share during scheduled dispatch ->
+    // pre-lock wide payload MUST be discarded (0 sends on downgrade tick), and next tick sends ONLY narrow shared-tab payload!
+    await db.execute('INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [SERVER_ID, teamId, now]);
+    await createOrUpdateShare(db, {
+      id: 'share-outbox-narrow-grp',
+      target: { kind: 'main', serverId: SERVER_ID, sessionName: MAIN_SESSION },
+      targetUserId: grpUserId,
+      role: 'participant',
+      createdBy: OWNER_ID,
+      now,
+    });
+    await db.execute('DELETE FROM cron_executions WHERE job_id = $1', [jobId]);
+    await db.execute('UPDATE cron_jobs SET status = $1, next_run_at = $2, last_run_at = NULL WHERE id = $3', ['active', now - 1000, jobId]);
+
+    lockHeldPromise = new Promise<void>((r) => { lockHeld = r; });
+    releaseCommitPromise = new Promise<void>((r) => { releaseCommit = r; });
+    const downgradeTx = db2.transaction(async (tx2) => {
+      await tx2.execute('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [teamId, grpUserId]);
+      lockHeld();
+      await releaseCommitPromise;
+    });
+    await lockHeldPromise;
+
+    const schedPromise = jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+    await new Promise((r) => setTimeout(r, 80));
+    releaseCommit();
+    await downgradeTx;
+    await schedPromise;
+
+    // Crucial invariant: NO old wide-scope payload was dispatched on the downgrade tick!
+    expect(sendSpy).not.toHaveBeenCalled();
+    const execAfterDowngrade = await db.queryOne<{ id: string; status: string }>(
+      'SELECT id, status FROM cron_executions WHERE job_id = $1 ORDER BY created_at DESC LIMIT 1',
+      [jobId],
+    );
+    expect(execAfterDowngrade?.status).toBe('pending_dispatch');
+
+    // Retry tick now dispatches ONLY the narrowed shared-tab envelope & exactTargetSessionName!
+    await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const dispatchedMsg = JSON.parse(sendSpy.mock.calls[0]![0] as string) as {
+      exactTargetSessionName?: string;
+      sharedActor?: { origin?: string; snapshot?: { target?: { kind?: string; sessionName?: string } } };
+      action?: { target?: string };
+    };
+    expect(dispatchedMsg.exactTargetSessionName).toBe(MAIN_SESSION);
+    expect(dispatchedMsg.action?.target).toBe(MAIN_SESSION);
+    expect(dispatchedMsg.sharedActor?.origin).toBe('shared-tab');
+    expect(dispatchedMsg.sharedActor?.snapshot?.target).toEqual({
+      kind: 'main',
+      serverId: SERVER_ID,
+      sessionName: MAIN_SESSION,
+    });
+
+    await db.execute('DELETE FROM session_shares WHERE id = $1', ['share-outbox-narrow-grp']);
+    await db.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [SERVER_ID, teamId]);
+    await db.execute('DELETE FROM teams WHERE id = $1', [teamId]);
+    await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+    await db.execute('DELETE FROM users WHERE id = $1', [grpUserId]);
+  });
+
+  it('excludes never-sent error manual_dispatch_expired B from legacy job-only cron.p2p_linked and accepts fast executionId P2P receipts', async () => {
+    const now = Date.now();
+    const jobId = 'job-pg-p2p-causality';
+    await db.execute(
+      `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, status, next_run_at, completion_policy, created_at, updated_at)
+       VALUES ($1,$2,$3,'p2p-causal','0 9 * * *',$4,'brain','{"type":"p2p","topic":"audit","mode":"audit","participants":["w1"],"rounds":1}','active',$5,'recurring',$6,$6)`,
+      [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, now + 60_000, now],
+    );
+
+    const bridge = WsBridge.get(SERVER_ID);
+    const fakeWs = new FakeDaemonWs();
+    bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+    fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+    await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+    fakeWs.sent.length = 0;
+
+    // Seed dispatched A (older) + never-sent manual_dispatch_expired error B (newer)
+    await db.execute(
+      `INSERT INTO cron_executions (id, job_id, status, detail, created_at, trigger_kind)
+       VALUES ('exec-p2p-a', $1, 'dispatched', NULL, $2, 'manual'),
+              ('exec-p2p-b-never', $1, 'error', 'manual_dispatch_expired', $3, 'manual')`,
+      [jobId, now - 10_000, now - 5_000],
+    );
+
+    // 1. Legacy job-only cron.p2p_linked (no executionId) must update A, NEVER hijack B!
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.p2p_linked',
+      jobId,
+      discussionId: 'disc-a',
+      runId: 'run-a',
+    }));
+    const updatedA = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-p2p-a']);
+      return r?.detail === 'p2p:disc-a' ? r : null;
+    });
+    expect(updatedA).toEqual({ status: 'dispatched', detail: 'p2p:disc-a' });
+    const untouchedB = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-p2p-b-never']);
+    expect(untouchedB).toEqual({ status: 'error', detail: 'manual_dispatch_expired' });
+
+    // 2. Fast executionId-bound cron.p2p_linked arriving while row is still 'sending' updates that exact row and settles cleanly
+    const outboxDetail = JSON.stringify({ triggerKind: 'manual' });
+    await db.execute(
+      `INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind)
+       VALUES ('exec-p2p-fast', $1, 'sending', $2, $3, $4, 'manual')`,
+      [jobId, outboxDetail, now, now + 30_000],
+    );
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.p2p_linked',
+      jobId,
+      executionId: 'exec-p2p-fast',
+      discussionId: 'disc-fast',
+      runId: 'run-fast',
+    }));
+    await waitFor(async () => {
+      const r = await db.queryOne<{ detail: string | null }>('SELECT detail FROM cron_executions WHERE id = $1', ['exec-p2p-fast']);
+      return r?.detail === 'p2p:disc-fast' ? r : null;
+    });
+    // Settle sending -> dispatched must preserve fast P2P link detail!
+    await db.execute(
+      'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+      ['dispatched', outboxDetail, 'exec-p2p-fast', 'sending'],
+    );
+    const settledFast = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-p2p-fast']);
+    expect(settledFast).toEqual({ status: 'dispatched', detail: 'p2p:disc-fast' });
 
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
