@@ -73,17 +73,66 @@ function matchDollarTag(sql: string, pos: number): string | null {
   return sql.slice(pos, end + 1);
 }
 
-function scanUescapeClause(sql: string, pos: number): { escapeChar: string; endPos: number } | null {
+/**
+ * If `pos` starts a `--` line comment or nested `/* ... *\/` block comment,
+ * return the index immediately after the comment; otherwise return `-1`.
+ */
+function skipSqlComment(sql: string, pos: number): number {
+  if (sql[pos] === '-' && sql[pos + 1] === '-') {
+    let k = pos + 2;
+    while (k < sql.length && sql[k] !== '\n') k += 1;
+    return k;
+  }
+  if (sql[pos] === '/' && sql[pos + 1] === '*') {
+    let depth = 1;
+    let k = pos + 2;
+    while (k < sql.length && depth > 0) {
+      if (sql[k] === '/' && sql[k + 1] === '*') {
+        depth += 1;
+        k += 2;
+      } else if (sql[k] === '*' && sql[k + 1] === '/') {
+        depth -= 1;
+        k += 2;
+      } else {
+        k += 1;
+      }
+    }
+    return k;
+  }
+  return -1;
+}
+
+function skipSqlTrivia(sql: string, pos: number): number {
   let k = pos;
-  while (k < sql.length && /\s/.test(sql[k])) k += 1;
+  while (k < sql.length) {
+    if (/\s/.test(sql[k])) {
+      k += 1;
+      continue;
+    }
+    const commentEnd = skipSqlComment(sql, k);
+    if (commentEnd >= 0) {
+      k = commentEnd;
+      continue;
+    }
+    break;
+  }
+  return k;
+}
+
+function isValidPgUescapeChar(esc: string): boolean {
+  return esc.length === 1 && !/^[0-9a-fA-F+\s'"]$/.test(esc);
+}
+
+function scanUescapeClause(sql: string, pos: number): { escapeChar: string | null; endPos: number } | null {
+  let k = skipSqlTrivia(sql, pos);
   if (!/^UESCAPE(?![A-Za-z0-9_$\u0080-\uFFFF])/i.test(sql.slice(k))) {
     return null;
   }
-  k += 7;
-  while (k < sql.length && /\s/.test(sql[k])) k += 1;
+  k = skipSqlTrivia(sql, k + 7);
   if (sql[k] !== "'") return null;
   k += 1;
   let esc = '';
+  let terminated = false;
   while (k < sql.length) {
     if (sql[k] === "'") {
       if (sql[k + 1] === "'") {
@@ -92,12 +141,13 @@ function scanUescapeClause(sql: string, pos: number): { escapeChar: string; endP
         continue;
       }
       k += 1;
+      terminated = true;
       break;
     }
     esc += sql[k];
     k += 1;
   }
-  return { escapeChar: esc.length === 1 ? esc : '\\', endPos: k };
+  return { escapeChar: terminated && isValidPgUescapeChar(esc) ? esc : null, endPos: k };
 }
 
 function decodePgUnicodeEscapes(rawBody: string, escapeChar: string): string | null {
@@ -188,30 +238,11 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
     const ch = sql[i];
     const next = sql[i + 1];
 
-    // Single-line comment
-    if (ch === '-' && next === '-') {
-      i += 2;
-      while (i < sql.length && sql[i] !== '\n') i += 1;
+    // Comments (`-- ...` and nested `/* ... */`)
+    const commentEnd = skipSqlComment(sql, i);
+    if (commentEnd >= 0) {
       strippedBuf += ' ';
-      continue;
-    }
-
-    // Block comment (supports PostgreSQL nesting)
-    if (ch === '/' && next === '*') {
-      let depth = 1;
-      i += 2;
-      while (i < sql.length && depth > 0) {
-        if (sql[i] === '/' && sql[i + 1] === '*') {
-          depth += 1;
-          i += 2;
-        } else if (sql[i] === '*' && sql[i + 1] === '/') {
-          depth -= 1;
-          i += 2;
-        } else {
-          i += 1;
-        }
-      }
-      strippedBuf += ' ';
+      i = commentEnd;
       continue;
     }
 
@@ -308,8 +339,10 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
         const uescape = scanUescapeClause(sql, i);
         if (uescape) {
           i = uescape.endPos;
+          resolvedValue = uescape.escapeChar ? decodePgUnicodeEscapes(rawBody, uescape.escapeChar) : null;
+        } else {
+          resolvedValue = decodePgUnicodeEscapes(rawBody, '\\');
         }
-        resolvedValue = decodePgUnicodeEscapes(rawBody, uescape?.escapeChar ?? '\\');
       }
       const rawIdent = sql.slice(start, i);
       strippedBuf += rawIdent;

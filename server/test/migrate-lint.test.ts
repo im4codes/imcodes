@@ -477,6 +477,29 @@ describe('migration zero-downtime lint & engine unit guards', () => {
 
     expect(
       lintMigrationSql(
+        '124_unicode_uescape_comment_before.sql',
+        `ALTER TABLE U&"!0061udit_live" /* /* nested comment */ */ UESCAPE '!' DROP COLUMN old_value;`,
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      lintMigrationSql(
+        '124_unicode_uescape_comment_after.sql',
+        `ALTER TABLE U&"!0061udit_live" -- line comment\n UESCAPE /* block */ '!' DROP COLUMN old_value;`,
+      ).violations.map((v) => v.rule),
+    ).toEqual(['forbid-destructive-ddl']);
+
+    expect(
+      lintMigrationSql(
+        '124_unicode_uescape_comment_safe.sql',
+        `ALTER TABLE U&"!0061udit_live" /* c1 */ UESCAPE /* c2 */ '!' ADD COLUMN role text NOT NULL DEFAULT 'member';
+         CREATE TABLE U&"!0061udit_new" /* c1 */ UESCAPE /* c2 */ '!' (id INT PRIMARY KEY);
+         CREATE INDEX idx_u_new_comment ON audit_new (id);`,
+      ).violations,
+    ).toEqual([]);
+
+    expect(
+      lintMigrationSql(
         '124_unicode_indeterminate_no_exemption.sql',
         'CREATE TABLE U&"bad\\z" (id INT PRIMARY KEY);\nCREATE INDEX idx_indet ON U&"bad\\z" (id);',
       ).violations.map((v) => v.rule),
