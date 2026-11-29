@@ -2364,6 +2364,7 @@ export class WsBridge {
   /** The authenticated controlled node's public ID (from `servers.node_id`), sent back in its heartbeat acks. */
   private daemonControlledNodeId: ControlledNodeId | null = null;
   private daemonOwnerUserId: string | null = null;
+  private lastUserIdentityBroadcastSeqPushed = 0;
   private serverName: string | null = null;
   private lastCapabilityRevisionSent = 0;
   private capabilitySyncInitialized = false;
@@ -6530,6 +6531,7 @@ export class WsBridge {
         // presence/heartbeat + MACHINE_EXEC_RESULT surface.
         this.daemonNodeRole = server.node_role === NODE_ROLE.CONTROLLED ? NODE_ROLE.CONTROLLED : NODE_ROLE.FULL;
         this.daemonOwnerUserId = typeof server.user_id === 'string' ? server.user_id : null;
+        this.lastUserIdentityBroadcastSeqPushed = 0;
         this.serverName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
         this.daemonControlledOs = this.daemonNodeRole === NODE_ROLE.CONTROLLED
           && typeof server.os === 'string'
@@ -6732,27 +6734,23 @@ export class WsBridge {
           })());
           // USER-scope identity content lives on the server; push it now
           // instead of the daemon polling for it (owner rule,
-          // tsk_cd_identity_daemon_storage). Unconditional: this event is
-          // rare (one per connect) and the content is capped at 100k chars,
-          // so no need for hash comparison here -- a reconnecting daemon
-          // with a stale copy gets the current one either way.
-          postAuthTasks.push((async () => {
-            try {
-              const effective = await WsBridge.resolveEffectiveUserIdentity(db, authUserId);
-              if (!isCurrentAuthConnection()) return;
-              if (effective && effective.content) {
-                this.sendSessionIdentityUserPush(effective);
-              } else if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
-                this.sendToDaemon(JSON.stringify({
-                  type: SESSION_IDENTITY_WS.PUSH,
-                  scope: 'user',
-                  deleted: true,
-                }));
+          // tsk_cd_identity_daemon_storage). When no enterprise compose hook
+          // is active, read the fast personal DB row inside postAuthTasks;
+          // when an enterprise compose hook is active, run it detached after
+          // finishLocalAuth() so a slow/hanging plugin hook never blocks auth.
+          if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function') {
+            postAuthTasks.push((async () => {
+              try {
+                const userProfile = await getServerSessionIdentityProfile(db, authUserId, 'user', '');
+                if (!isCurrentAuthConnection()) return;
+                if (userProfile && userProfile.content) {
+                  this.sendSessionIdentityUserPush(userProfile);
+                }
+              } catch (err) {
+                logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
               }
-            } catch (err) {
-              logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
-            }
-          })());
+            })());
+          }
         }
         if (this.daemonNodeRole === NODE_ROLE.FULL) {
           postAuthTasks.push((async () => {
@@ -6877,6 +6875,14 @@ export class WsBridge {
         // will resume past their `await this.authPromise` and observe
         // `this.authenticated === true`.
         finishLocalAuth();
+        if (
+          this.daemonNodeRole === NODE_ROLE.FULL
+          && typeof server.user_id === 'string'
+          && server.user_id.trim()
+          && typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
+        ) {
+          void this.syncEffectiveUserIdentityOnConnect(db, server.user_id, ws, connectionGeneration);
+        }
         // Do not arm an auto-upgrade timer until the auth turn has fully
         // yielded. daemon.upgrade_blocked is sent immediately after auth by a
         // reconnecting daemon, and its handler was waiting on authPromise. A
@@ -15561,6 +15567,52 @@ export class WsBridge {
    * right now gets the current content on its next connect instead (see
    * handleDaemonConnection).
    */
+  private static userIdentityStates = new Map<string, {
+    mutationSeq: number;
+    broadcastSeq: number;
+    inFlightBroadcastSeqs: Set<number>;
+    dbQueue: Promise<void>;
+  }>();
+
+  private static getUserIdentityState(userId: string) {
+    let state = WsBridge.userIdentityStates.get(userId);
+    if (!state) {
+      state = {
+        mutationSeq: 0,
+        broadcastSeq: 0,
+        inFlightBroadcastSeqs: new Set(),
+        dbQueue: Promise.resolve(),
+      };
+      WsBridge.userIdentityStates.set(userId, state);
+    }
+    return state;
+  }
+
+  /** Advance per-user mutation epoch synchronously before any async normalize/write/delete starts. */
+  static beginUserIdentityMutation(userId: string): number {
+    const state = WsBridge.getUserIdentityState(userId);
+    state.mutationSeq += 1;
+    return state.mutationSeq;
+  }
+
+  static isCurrentUserIdentityMutation(userId: string, seq: number): boolean {
+    return WsBridge.getUserIdentityState(userId).mutationSeq === seq;
+  }
+
+  /** Serialize fast DB mutations for one user without holding the queue across slow plugin hooks. */
+  static async withUserIdentityDbMutation<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+    const state = WsBridge.getUserIdentityState(userId);
+    const prev = state.dbQueue;
+    let release!: () => void;
+    state.dbQueue = new Promise<void>((resolve) => { release = resolve; });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   static async resolveEffectiveUserIdentity(
     db: Database,
     userId: string,
@@ -15588,14 +15640,34 @@ export class WsBridge {
   static async pushEffectiveUserIdentityToOnlineDaemons(
     db: Database,
     userId: string,
-    opts?: { preloadedPersonal?: EffectiveUserIdentityPayload | null; excludeServerId?: string },
+    opts?: {
+      preloadedPersonal?: EffectiveUserIdentityPayload | null;
+      excludeServerId?: string;
+      expectedMutationSeq?: number;
+      resolveExcludeServerId?: (effective: EffectiveUserIdentityPayload | null) => string | undefined;
+    },
   ): Promise<void> {
-    const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId, opts?.preloadedPersonal);
-    if (effective && effective.content) {
-      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, effective, opts?.excludeServerId);
-      return;
+    const state = WsBridge.getUserIdentityState(userId);
+    const myBroadcastSeq = ++state.broadcastSeq;
+    state.inFlightBroadcastSeqs.add(myBroadcastSeq);
+    try {
+      if (opts?.expectedMutationSeq !== undefined && state.mutationSeq !== opts.expectedMutationSeq) {
+        return;
+      }
+      const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId, opts?.preloadedPersonal);
+      if (state.broadcastSeq !== myBroadcastSeq) {
+        return;
+      }
+      if (opts?.expectedMutationSeq !== undefined && state.mutationSeq !== opts.expectedMutationSeq) {
+        return;
+      }
+      const excludeServerId = opts?.resolveExcludeServerId
+        ? opts.resolveExcludeServerId(effective)
+        : opts?.excludeServerId;
+      await WsBridge.broadcastEffectiveUserIdentity(userId, effective, myBroadcastSeq, excludeServerId);
+    } finally {
+      state.inFlightBroadcastSeqs.delete(myBroadcastSeq);
     }
-    await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId, opts?.excludeServerId);
   }
 
   static async pushSessionIdentityUserToOnlineDaemonsForUser(
@@ -15603,13 +15675,39 @@ export class WsBridge {
     profile: { content: string; contentHash: string; revision: number; updatedAt: number },
     excludeServerId?: string,
   ): Promise<void> {
-    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendSessionIdentityUserPush(profile), excludeServerId);
+    const myBroadcastSeq = ++WsBridge.getUserIdentityState(userId).broadcastSeq;
+    await WsBridge.broadcastEffectiveUserIdentity(userId, profile, myBroadcastSeq, excludeServerId);
   }
 
   static async pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId: string, excludeServerId?: string): Promise<void> {
-    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendToDaemon(JSON.stringify({
-      type: SESSION_IDENTITY_WS.PUSH, scope: 'user', deleted: true,
-    })), excludeServerId);
+    const myBroadcastSeq = ++WsBridge.getUserIdentityState(userId).broadcastSeq;
+    await WsBridge.broadcastEffectiveUserIdentity(userId, null, myBroadcastSeq, excludeServerId);
+  }
+
+  private static async broadcastEffectiveUserIdentity(
+    userId: string,
+    effective: EffectiveUserIdentityPayload | null,
+    broadcastSeq: number,
+    excludeServerId?: string,
+  ): Promise<void> {
+    const send = (bridge: WsBridge) => {
+      if (effective && effective.content) {
+        bridge.sendSessionIdentityUserPush(effective);
+      } else {
+        bridge.sendToDaemon(JSON.stringify({
+          type: SESSION_IDENTITY_WS.PUSH,
+          scope: 'user',
+          deleted: true,
+        }));
+      }
+    };
+    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => {
+      if (broadcastSeq > 0) {
+        if (bridge.lastUserIdentityBroadcastSeqPushed > broadcastSeq) return;
+        bridge.lastUserIdentityBroadcastSeqPushed = broadcastSeq;
+      }
+      send(bridge);
+    }, excludeServerId);
   }
 
   private static async broadcastSessionIdentityUserPush(
@@ -15621,6 +15719,7 @@ export class WsBridge {
     await Promise.all(entries.map(async (bridge) => {
       if (bridge.serverId === excludeServerId) return;
       if (!bridge.authenticated || !bridge.daemonWs || !bridge.db) return;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) return;
       if (bridge.daemonOwnerUserId !== userId) return;
       try {
         send(bridge);
@@ -15628,6 +15727,54 @@ export class WsBridge {
         logger.warn({ err: error, serverId: bridge.serverId }, 'failed to push user identity to daemon');
       }
     }));
+  }
+
+  private async syncEffectiveUserIdentityOnConnect(
+    db: Database,
+    userId: string,
+    ws: WebSocket,
+    connectionGeneration: number,
+  ): Promise<void> {
+    const isStillActive = () =>
+      this.daemonWs === ws
+      && this.daemonGeneration === connectionGeneration
+      && this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && this.db === db;
+
+    if (!isStillActive()) return;
+    const state = WsBridge.getUserIdentityState(userId);
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const startBroadcastSeq = state.broadcastSeq;
+        const startMutationSeq = state.mutationSeq;
+        const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId);
+        if (!isStillActive()) return;
+
+        if (state.broadcastSeq !== startBroadcastSeq || state.mutationSeq !== startMutationSeq) {
+          if (
+            this.lastUserIdentityBroadcastSeqPushed >= state.broadcastSeq
+            || state.inFlightBroadcastSeqs.has(state.broadcastSeq)
+          ) {
+            return;
+          }
+          continue;
+        }
+
+        if (effective && effective.content) {
+          this.sendSessionIdentityUserPush(effective);
+        } else if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
+          this.sendToDaemon(JSON.stringify({
+            type: SESSION_IDENTITY_WS.PUSH,
+            scope: 'user',
+            deleted: true,
+          }));
+        }
+        return;
+      }
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
+    }
   }
 
   /**
@@ -15673,62 +15820,82 @@ export class WsBridge {
       const hasCompose = typeof plugin?.composeEffectiveUserIdentity === 'function';
       const hasNormalize = typeof plugin?.normalizeReportedUserIdentity === 'function';
       if (msg.deleted === true) {
-        await deleteServerSessionIdentityProfile(this.db, userId, 'user', '');
+        const myMutationSeq = WsBridge.beginUserIdentityMutation(userId);
+        const proceeded = await WsBridge.withUserIdentityDbMutation(userId, async () => {
+          if (!WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq)) return false;
+          await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
+          return WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq);
+        });
+        if (!proceeded) return;
         if (hasCompose) {
-          const effective = await WsBridge.resolveEffectiveUserIdentity(this.db, userId, null);
-          if (effective && effective.content) {
+          await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+            preloadedPersonal: null,
+            expectedMutationSeq: myMutationSeq,
             // Do not exclude the reporting daemon so remaining org identity is restored immediately.
-            await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, effective);
-            return;
-          }
+            resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
+          });
+          return;
         }
-        await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId, this.serverId);
+        await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+          preloadedPersonal: null,
+          expectedMutationSeq: myMutationSeq,
+          excludeServerId: this.serverId,
+        });
         return;
       }
       if (typeof msg.content !== 'string') return;
-      const rawHash = createHash('sha256').update(msg.content, 'utf8').digest('hex');
+      const myMutationSeq = WsBridge.beginUserIdentityMutation(userId);
+      const rawContent = msg.content;
+      const rawHash = createHash('sha256').update(rawContent, 'utf8').digest('hex');
       const normalizedInput = hasNormalize
-        ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, msg.content)
-        : msg.content;
+        ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, rawContent)
+        : rawContent;
+      if (!WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq)) return;
       const content = normalizeSessionIdentityContent(normalizedInput);
       const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined;
       const source = msg.source === 'web' ? 'web' : 'mcp';
 
       if (hasCompose || hasNormalize) {
-        let personalPayload: EffectiveUserIdentityPayload | null = null;
-        if (content.length === 0) {
-          await deleteServerSessionIdentityProfile(this.db, userId, 'user', '');
-        } else {
+        const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
+          if (!WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq)) {
+            return { aborted: true as const };
+          }
+          if (content.length === 0) {
+            await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
+            return { aborted: false as const, personalPayload: null as EffectiveUserIdentityPayload | null };
+          }
           const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-          const result = await upsertServerSessionIdentityProfile(this.db, {
+          const result = await upsertServerSessionIdentityProfile(this.db!, {
             userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
           });
-          if (result === 'revision_conflict') return;
-          personalPayload = result;
-        }
-        const effective = await WsBridge.resolveEffectiveUserIdentity(this.db, userId, personalPayload);
-        const senderMatches = Boolean(effective && effective.content === msg.content && effective.contentHash === rawHash);
-        if (effective && effective.content) {
-          await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(
-            userId,
-            effective,
-            senderMatches ? this.serverId : undefined,
-          );
-        } else {
-          await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(
-            userId,
-            msg.content.length === 0 ? this.serverId : undefined,
-          );
-        }
+          if (result === 'revision_conflict') return { aborted: true as const };
+          return { aborted: false as const, personalPayload: result as EffectiveUserIdentityPayload };
+        });
+        if (dbResult.aborted || !WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq)) return;
+        await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+          preloadedPersonal: dbResult.personalPayload,
+          expectedMutationSeq: myMutationSeq,
+          resolveExcludeServerId: (effective) => {
+            if (effective && effective.content) {
+              const senderMatches = effective.content === rawContent && effective.contentHash === rawHash;
+              return senderMatches ? this.serverId : undefined;
+            }
+            return rawContent.length === 0 ? this.serverId : undefined;
+          },
+        });
         return;
       }
 
-      const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
-      const result = await upsertServerSessionIdentityProfile(this.db, {
-        userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
+      const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
+        if (!WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq)) return null;
+        const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+        const result = await upsertServerSessionIdentityProfile(this.db!, {
+          userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
+        });
+        return result === 'revision_conflict' ? null : result;
       });
-      if (result === 'revision_conflict') return;
-      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, result, this.serverId);
+      if (!dbResult || !WsBridge.isCurrentUserIdentityMutation(userId, myMutationSeq)) return;
+      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, dbResult, this.serverId);
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
     }

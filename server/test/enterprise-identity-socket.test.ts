@@ -10,6 +10,7 @@ import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import { CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NODE_ABI_PROFILE_FIELD } from '../../shared/controlled-node-abi.js';
 
 const JWT_KEY = 'test-signing-key-32chars-padding!!';
 const DAEMON_TOKEN = 'daemon-token';
@@ -26,7 +27,10 @@ interface Row {
   source: 'web' | 'mcp';
 }
 
-function makeMemDb(serverOwners: Record<string, string> = {}): Database {
+function makeMemDb(
+  serverOwners: Record<string, string> = {},
+  controlledServers: Set<string> = new Set(),
+): Database {
   const rows = new Map<string, Row>();
   const key = (userId: string, scope: string, scopeKey: string) => `${userId}\0${scope}\0${scopeKey}`;
   return {
@@ -40,14 +44,17 @@ function makeMemDb(serverOwners: Record<string, string> = {}): Database {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
       if (normalized.includes('from servers where id')) {
         const serverId = String(params[0] ?? '');
+        const isControlled = controlledServers.has(serverId);
         return {
           token_hash: DAEMON_TOKEN_HASH,
           owner_status: 'active',
           actor_status: 'active',
           user_id: serverOwners[serverId] ?? 'user-1',
-          node_role: null,
+          node_role: isControlled ? 'controlled' : null,
+          abi_profile: isControlled ? CONTROLLED_NODE_ABI_MODERN : null,
+          node_id: isControlled ? '1000000001' : null,
           revoked_at: null,
-          os: null,
+          os: isControlled ? 'linux' : null,
         } as T;
       }
       if (normalized.includes('insert into session_identity_profiles')) {
@@ -88,6 +95,7 @@ function makeMemDb(serverOwners: Record<string, string> = {}): Database {
     },
     exec: async () => undefined,
     close: async () => undefined,
+    transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(makeMemDb(serverOwners, controlledServers)),
   } as unknown as Database;
 }
 
@@ -151,7 +159,7 @@ async function flushAsync() {
   await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
-async function connectDaemon(serverId: string, db: Database): Promise<MockDaemonWs> {
+async function connectDaemon(serverId: string, db: Database, extraAuth: Record<string, unknown> = {}): Promise<MockDaemonWs> {
   const bridge = WsBridge.get(serverId);
   const daemon = new MockDaemonWs();
   bridge.handleDaemonConnection(daemon as never, db, {} as never);
@@ -159,9 +167,20 @@ async function connectDaemon(serverId: string, db: Database): Promise<MockDaemon
     type: 'auth',
     serverId,
     token: DAEMON_TOKEN,
+    ...extraAuth,
   })));
   await flushAsync();
   return daemon;
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (err?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function makePayload(content: string, revision = 1, updatedAt = 100): EffectiveUserIdentityPayload {
@@ -523,5 +542,265 @@ describe('enterprise user identity plugin socket', () => {
     expect(u1a.userPushes().at(-1)).toMatchObject({ scope: 'user', deleted: true });
     expect(u1b.userPushes().at(-1)).toMatchObject({ scope: 'user', deleted: true });
     expect(u2.userPushes()).toHaveLength(u2Before);
+  });
+
+  it('discards stale delayed PUT compose when a newer DELETE completes first', async () => {
+    const deferredPut = createDeferred<EffectiveUserIdentityPayload | null>();
+    let composeCalls = 0;
+    const plugin: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async (_db, _userId, personal) => {
+        composeCalls += 1;
+        // Call 1 (after connect or explicit PUT) defers; Call 2 (DELETE) returns null immediately.
+        if (composeCalls === 2) {
+          return deferredPut.promise;
+        }
+        return personal ? makePayload(personal.content, personal.revision, personal.updatedAt) : null;
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const srv1 = await connectDaemon('srv-1', db);
+    const baselineCount = srv1.userPushes().length;
+
+    // Older PUT compose stalls on deferredPut
+    const oldPutPromise = WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, 'user-1', {
+      preloadedPersonal: makePayload('old-put', 1, 100),
+    });
+    await flushAsync();
+
+    // Newer DELETE completes immediately -> pushes deleted: true
+    await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, 'user-1', {
+      preloadedPersonal: null,
+    });
+    await flushAsync();
+
+    expect(srv1.userPushes().slice(baselineCount)).toEqual([
+      expect.objectContaining({ scope: 'user', deleted: true }),
+    ]);
+
+    // Resolving the delayed old PUT must NOT emit "old-put" after "deleted"
+    deferredPut.resolve(makePayload('old-put', 1, 100));
+    await oldPutPromise;
+    await flushAsync();
+
+    expect(srv1.userPushes().slice(baselineCount)).toEqual([
+      expect.objectContaining({ scope: 'user', deleted: true }),
+    ]);
+  });
+
+  it('prevents slow MCP normalize from writing or pushing over a subsequent clear', async () => {
+    const deferredNormalize = createDeferred<string>();
+    const normalizeStarted = createDeferred<void>();
+    const plugin: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      normalizeReportedUserIdentity: async () => {
+        normalizeStarted.resolve();
+        return deferredNormalize.promise;
+      },
+      composeEffectiveUserIdentity: async (_db, _userId, personal) => {
+        return personal ? makePayload(`ORG\n${personal.content}`, personal.revision, personal.updatedAt) : makePayload('ORG', 1, 10);
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const srv1 = await connectDaemon('srv-1', db);
+    const baseline = srv1.userPushes().length;
+
+    // 1. Slow MCP write enters normalizeReportedUserIdentity and stalls
+    srv1.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'Stale MCP write',
+    })));
+    await normalizeStarted.promise;
+
+    // 2. Subsequent MCP clear completes while normalize is still pending
+    srv1.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      deleted: true,
+    })));
+    await flushAsync();
+    const afterClearCount = srv1.userPushes().length;
+    expect(afterClearCount).toBe(baseline + 1);
+    expect(srv1.userPushes().at(-1)).toMatchObject({ scope: 'user', content: 'ORG' });
+
+    // 3. Stale normalize finally resolves -> DB remains cleared and no stale push is sent
+    deferredNormalize.resolve('Stale MCP write');
+    await flushAsync();
+
+    const getRes = await app.request('/api/session-identities?scope=user', {
+      headers: { Authorization: bearer() },
+    });
+    expect(await getRes.json()).toMatchObject({ profile: null });
+    expect(srv1.userPushes()).toHaveLength(afterClearCount);
+  });
+
+  it('does not block daemon auth or follow-up frames on a hanging compose hook, and drops stale connect compose after newer broadcast or reconnect', async () => {
+    // 1. Never-settling compose hook must not stall auth or subsequent heartbeat frames
+    const hangingPlugin: EnterpriseServerPlugin = {
+      id: 'test-hanging-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: () => new Promise(() => {}),
+    };
+    __setLoadedEnterpriseServerPluginForTests(hangingPlugin);
+
+    const bridgeHang = WsBridge.get('srv-hang');
+    const daemonHang = new MockDaemonWs();
+    bridgeHang.handleDaemonConnection(daemonHang as never, db, {} as never);
+    daemonHang.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: 'srv-hang',
+      token: DAEMON_TOKEN,
+    })));
+    // Send normal follow-up frame immediately behind auth (waits on authPromise)
+    daemonHang.emit('message', Buffer.from(JSON.stringify({
+      type: 'heartbeat',
+      ts: 12345,
+    })));
+    await flushAsync();
+
+    expect(daemonHang.parsedSent().some((m) => m.type === 'heartbeat_ack')).toBe(true);
+    expect(daemonHang.userPushes()).toEqual([]);
+
+    // 2. Slow connect compose superseded by newer host broadcast must discard stale connect result
+    const deferredConnect = createDeferred<EffectiveUserIdentityPayload | null>();
+    const connectStarted = createDeferred<void>();
+    let callNum = 0;
+    const racePlugin: EnterpriseServerPlugin = {
+      id: 'test-race-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          connectStarted.resolve();
+          return deferredConnect.promise;
+        }
+        return makePayload('NEW BROADCAST', 2, 200);
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(racePlugin);
+
+    const srv1 = await connectDaemon('srv-1', db);
+    await connectStarted.promise;
+
+    await buildEnterpriseHostDeps().pushEffectiveUserIdentityToOnlineDaemons(db, 'user-1');
+    await flushAsync();
+    expect(srv1.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'NEW BROADCAST' }),
+    ]);
+
+    deferredConnect.resolve(makePayload('OLD CONNECT', 1, 100));
+    await flushAsync();
+    expect(srv1.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'NEW BROADCAST' }),
+    ]);
+
+    // 3. Reconnect generation replacement drops old connection's late compose result
+    callNum = 0;
+    const oldConnect = createDeferred<EffectiveUserIdentityPayload | null>();
+    const oldStarted = createDeferred<void>();
+    const reconnectPlugin: EnterpriseServerPlugin = {
+      id: 'test-reconnect-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          oldStarted.resolve();
+          return oldConnect.promise;
+        }
+        return makePayload('FRESH SOCKET', 3, 300);
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(reconnectPlugin);
+
+    const ws1 = await connectDaemon('srv-reconn', db);
+    await oldStarted.promise;
+    const ws2 = await connectDaemon('srv-reconn', db);
+    expect(ws2.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'FRESH SOCKET' }),
+    ]);
+
+    oldConnect.resolve(makePayload('STALE SOCKET', 1, 100));
+    await flushAsync();
+    expect(ws1.userPushes()).toEqual([]);
+    expect(ws2.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'FRESH SOCKET' }),
+    ]);
+  });
+
+  it('delivers plugin effective user identity and delete frames only to same-account FULL daemons, never CONTROLLED nodes', async () => {
+    const controlledDb = makeMemDb(
+      { 'srv-other': 'user-2' },
+      new Set(['srv-ctrl']),
+    );
+    const controlledApp = buildApp(makeEnv(controlledDb));
+
+    let orgContent: string | null = 'Org Scope Policy';
+    const plugin: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async (_db, userId, personal) => {
+        if (userId !== 'user-1') return personal;
+        if (!orgContent && !personal) return null;
+        return makePayload([orgContent, personal?.content].filter(Boolean).join('\n\n'), 1, 100);
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const full = await connectDaemon('srv-full', controlledDb);
+    const ctrl = await connectDaemon('srv-ctrl', controlledDb, {
+      [CONTROLLED_NODE_ABI_PROFILE_FIELD]: CONTROLLED_NODE_ABI_MODERN,
+    });
+    const other = await connectDaemon('srv-other', controlledDb);
+
+    expect(full.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'Org Scope Policy' }),
+    ]);
+    expect(ctrl.userPushes()).toEqual([]);
+    expect(other.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', deleted: true }),
+    ]);
+    const otherAfterConnect = other.userPushes().length;
+
+    // Host broadcast with content
+    orgContent = 'Org Scope Policy v2';
+    await buildEnterpriseHostDeps().pushEffectiveUserIdentityToOnlineDaemons(controlledDb, 'user-1');
+    await flushAsync();
+    expect(full.userPushes().at(-1)).toMatchObject({ scope: 'user', content: 'Org Scope Policy v2' });
+    expect(ctrl.userPushes()).toEqual([]);
+    expect(other.userPushes()).toHaveLength(otherAfterConnect);
+
+    // HTTP PUT + DELETE push only to FULL
+    const putRes = await controlledApp.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer('user-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'user', content: 'Personal' }),
+    });
+    expect(putRes.status).toBe(200);
+    await flushAsync();
+    expect(full.userPushes().at(-1)).toMatchObject({ scope: 'user', content: 'Org Scope Policy v2\n\nPersonal' });
+    expect(ctrl.userPushes()).toEqual([]);
+    expect(other.userPushes()).toHaveLength(otherAfterConnect);
+
+    // Host broadcast with deleted: true (orgContent = null and no personal profile)
+    await controlledApp.request('/api/session-identities?scope=user', {
+      method: 'DELETE',
+      headers: { Authorization: bearer('user-1') },
+    });
+    await flushAsync();
+    orgContent = null;
+    await buildEnterpriseHostDeps().pushEffectiveUserIdentityToOnlineDaemons(controlledDb, 'user-1');
+    await flushAsync();
+    expect(full.userPushes().at(-1)).toMatchObject({ scope: 'user', deleted: true });
+    expect(ctrl.userPushes()).toEqual([]);
+    expect(other.userPushes()).toHaveLength(otherAfterConnect);
   });
 });

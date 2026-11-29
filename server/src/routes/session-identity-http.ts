@@ -239,14 +239,19 @@ export async function handleSessionIdentityPut<
     return c.json({ error: 'identity_source_file_invalid' }, 400);
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
-    const result = await upsertSessionIdentityProfile(c.env.DB, {
-      userId: ownerUserId,
-      scope,
-      scopeKey,
-      content,
-      contentHash: createHash('sha256').update(content).digest('hex'),
-      source: 'web',
-      sourceFile: sourceFile || undefined,
+    const resolvedScopeKey = scopeKey;
+    const { result, mutationSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
+      const seq = WsBridge.beginUserIdentityMutation(ownerUserId);
+      const row = await upsertSessionIdentityProfile(c.env.DB, {
+        userId: ownerUserId,
+        scope,
+        scopeKey: resolvedScopeKey,
+        content,
+        contentHash: createHash('sha256').update(content).digest('hex'),
+        source: 'web',
+        sourceFile: sourceFile || undefined,
+      });
+      return { result: row, mutationSeq: seq };
     });
     // No expected revision is supplied: identity edits are explicit
     // last-write-wins operations. Keep the impossible defensive branch from
@@ -256,6 +261,7 @@ export async function handleSessionIdentityPut<
     // daemon-initiated HTTP poll (owner rule, tsk_cd_identity_daemon_storage).
     void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
       preloadedPersonal: result,
+      expectedMutationSeq: mutationSeq,
     }).catch(() => {});
     return c.json({ profile: result });
   }
@@ -324,10 +330,16 @@ export async function handleSessionIdentityDelete<
     }
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
-    const result = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, scopeKey);
+    const resolvedScopeKey = scopeKey;
+    const { result, mutationSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
+      const seq = WsBridge.beginUserIdentityMutation(ownerUserId);
+      const outcome = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, resolvedScopeKey);
+      return { result: outcome, mutationSeq: seq };
+    });
     if (result === 'deleted') {
       void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
         preloadedPersonal: null,
+        expectedMutationSeq: mutationSeq,
       }).catch(() => {});
     }
     return c.json({ deleted: result === 'deleted' });
