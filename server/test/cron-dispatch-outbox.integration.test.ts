@@ -920,6 +920,57 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     const rowAAfterCase4 = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-edge-a']);
     expect(rowAAfterCase4).toEqual({ status: 'dispatched', detail: 'A-result' });
 
+    // Case 5 (overlapping A/B dispatches): A writes WS first and stays blocked in PG settle;
+    // B writes WS second and settles to 'dispatched' first; B's job-only receipt arrives while A is still pending ->
+    // MUST target B immediately and leave A untouched once A settles!
+    fakeWs.sent.length = 0;
+    let settleAEntered!: () => void;
+    const settleAEnteredPromise = new Promise<void>((r) => { settleAEntered = r; });
+    let releaseA!: () => void;
+    const releaseAPromise = new Promise<void>((r) => { releaseA = r; });
+    const stalledADb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      exec: db.exec.bind(db),
+      close: db.close.bind(db),
+      transaction: db.transaction.bind(db),
+      execute: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE cron_executions SET status = $1, detail = CASE') && params?.[0] === 'dispatched') {
+          settleAEntered();
+          await releaseAPromise;
+        }
+        return db.execute(sql, params);
+      },
+    } as Database;
+
+    const dispatchAPromise = dispatchJobNow({ DB: stalledADb, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never);
+    await settleAEnteredPromise;
+    await dispatchJobNow({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never);
+
+    const overlapFrames = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch');
+    expect(overlapFrames).toHaveLength(2);
+    const execOverlapA = overlapFrames[0]!.executionId!;
+    const execOverlapB = overlapFrames[1]!.executionId!;
+
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      status: 'error',
+      detail: 'B-busy-result',
+    }));
+
+    // Even BEFORE A's settle completes, B receives its receipt!
+    const rowOverlapB = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execOverlapB]);
+      return r?.status === 'error' ? r : null;
+    });
+    expect(rowOverlapB).toEqual({ status: 'error', detail: 'B-busy-result' });
+
+    releaseA();
+    await dispatchAPromise;
+    const rowOverlapA = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execOverlapA]);
+    expect(rowOverlapA).toEqual({ status: 'dispatched', detail: null });
+
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
   });

@@ -14648,16 +14648,30 @@ export class WsBridge {
       ? arrivalRecord.executionId
       : undefined;
     const active = this.pendingCronSettlements.get(input.jobId);
+    if (arrivalExecutionId) {
+      // Target the latest actually-sent executionId on this connection generation exclusively;
+      // wait ONLY if that exact executionId still has an in-flight DB settlement (never an older A).
+      const ownPending = active
+        ? [...active].filter((entry) => entry.executionId === arrivalExecutionId)
+        : [];
+      if (ownPending.length > 0) {
+        void Promise.allSettled(ownPending.map((entry) => entry.promise)).then(() => {
+          executeUpdate(arrivalExecutionId);
+        }).catch(() => {});
+        return;
+      }
+      executeUpdate(arrivalExecutionId);
+      return;
+    }
     if (active && active.size > 0) {
-      // Snapshot ONLY the candidates present at receipt arrival time; never block on later dispatches.
       const snapshot = [...active];
       void Promise.allSettled(snapshot.map((entry) => entry.promise)).then(() => {
         const sentInSnapshot = [...snapshot].reverse().find((entry) => entry.wsSent && entry.executionId)?.executionId;
-        executeUpdate(sentInSnapshot ?? arrivalExecutionId);
+        executeUpdate(sentInSnapshot);
       }).catch(() => {});
       return;
     }
-    executeUpdate(arrivalExecutionId);
+    executeUpdate(undefined);
   }
 
   /**
