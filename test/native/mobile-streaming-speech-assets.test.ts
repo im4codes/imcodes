@@ -536,7 +536,7 @@ check(callbackFiredSem.wait(timeout: .now() + 2) == .success, "late eligible cal
 
 // 2. Race invariant: even if completeIfFirst(eligible: true) wins the lock right as wait hits .timedOut,
 // wait != .success forces markTimedOut() -> result == false and return false.
-let racedState = BackgroundAssetsDownloader.ProbeState()
+fileprivate let racedState = BackgroundAssetsDownloader.ProbeState()
 check(racedState.completeIfFirst(eligible: true) == true, "first completion succeeds")
 check(racedState.completeIfFirst(eligible: false) == false, "duplicate completion ignored")
 racedState.markTimedOut()
