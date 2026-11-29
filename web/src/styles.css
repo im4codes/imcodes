@@ -3790,6 +3790,7 @@ html.native-ios-mac .chat-dl-btn {
 .voice-overlay-header {
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; width: 100%; padding: 16px 0 0; z-index: 1;
+  min-width: 0; max-width: 100%; box-sizing: border-box;
 }
 .voice-overlay-close {
   background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
@@ -3799,13 +3800,14 @@ html.native-ios-mac .chat-dl-btn {
   transition: all 0.2s;
 }
 .voice-overlay-close:hover { background: rgba(255,255,255,0.12); color: #e2e8f0; }
-.voice-overlay-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-width: 0; }
+.voice-overlay-actions { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .voice-engine-select {
   background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
   color: #94a3b8; font-size: 13px; font-family: inherit; cursor: pointer;
   height: 36px; padding: 0 10px; border-radius: 18px;
   max-width: 112px; min-width: 0; flex-shrink: 1;
   text-overflow: ellipsis; transition: all 0.2s;
+  box-sizing: border-box;
 }
 .voice-engine-select:hover { background: rgba(255,255,255,0.12); color: #e2e8f0; }
 .voice-engine-select:focus { outline: none; border-color: rgba(56,189,248,0.45); color: #e2e8f0; }
@@ -3813,6 +3815,8 @@ html.native-ios-mac .chat-dl-btn {
   background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1);
   color: #94a3b8; font-size: 13px; font-family: inherit; cursor: pointer;
   height: 36px; padding: 0 12px; border-radius: 18px; white-space: nowrap;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  box-sizing: border-box;
   transition: all 0.2s;
 }
 .voice-notepad-toggle:hover { background: rgba(255,255,255,0.12); color: #e2e8f0; }
@@ -3826,6 +3830,33 @@ html.native-ios-mac .chat-dl-btn {
 }
 .voice-overlay-status > span[role="status"] {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .voice-overlay {
+    padding-left: max(12px, var(--sal, 0px), env(safe-area-inset-left, 0px));
+    padding-right: max(12px, var(--sar, 0px), env(safe-area-inset-right, 0px));
+  }
+  .voice-overlay-header {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .voice-overlay-status {
+    order: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .voice-overlay-close {
+    order: 2;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+  .voice-overlay-actions {
+    order: 3;
+    flex: 1 0 100%;
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
 }
 .voice-overlay-service-row {
   display: flex; align-items: center;

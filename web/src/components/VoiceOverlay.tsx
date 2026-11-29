@@ -1359,8 +1359,15 @@ export function VoiceOverlay({
           >
             📝 {t('voice.notepad')}
           </button>
-          <button class="voice-overlay-close" onClick={handleClose} aria-label={t('common.close')}>✕</button>
         </div>
+        <button
+          type="button"
+          class="voice-overlay-close"
+          onClick={handleClose}
+          aria-label={t('common.close')}
+        >
+          ✕
+        </button>
       </div>
 
       {(starting || listening) && activeServiceLabel && (
