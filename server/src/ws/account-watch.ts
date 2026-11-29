@@ -306,29 +306,29 @@ export async function closeConnectionsOfInactiveUsers(
     }
 
     if (daemonUsers.length > 0) {
-      // Single shared absolute deadline across all batches so safety eviction never accumulates across >8 users.
+      // Shared worker pool (up to 8) + single absolute sweep deadline so a single slow user
+      // never blocks idle slots from stripping and closing remaining users.
       const deadlineAt = Date.now() + IDENTITY_STRIP_PUSH_TIMEOUT_MS;
       const closedDaemonUsers = new Set<string>();
-      for (let i = 0; i < daemonUsers.length; i += IDENTITY_STRIP_CONCURRENCY) {
-        const remainingBatchMs = deadlineAt - Date.now();
-        if (remainingBatchMs <= 0) break;
-        const batch = daemonUsers.slice(i, i + IDENTITY_STRIP_CONCURRENCY);
-        await Promise.allSettled(
-          batch.map(async (uid) => {
-            const budgetMs = Math.max(0, deadlineAt - Date.now());
+      let nextIndex = 0;
+      const workerCount = Math.min(IDENTITY_STRIP_CONCURRENCY, daemonUsers.length);
+      await Promise.allSettled(
+        Array.from({ length: workerCount }, async () => {
+          while (nextIndex < daemonUsers.length) {
+            const budgetMs = deadlineAt - Date.now();
+            if (budgetMs <= 0) break;
+            const uid = daemonUsers[nextIndex++]!;
             try {
-              if (budgetMs > 0) {
-                await stripComposedUserIdentityBeforeDisconnect(db, uid, all, budgetMs);
-              }
+              await stripComposedUserIdentityBeforeDisconnect(db, uid, all, budgetMs);
             } finally {
               closedDaemonUsers.add(uid);
               const closed = closeInactiveUserConnectionsForSet(new Set([uid]), all, reason);
               result.browserSockets += closed.browserSockets;
               result.daemons += closed.daemons;
             }
-          }),
-        );
-      }
+          }
+        }),
+      );
       const unclosed = new Set(daemonUsers.filter((uid) => !closedDaemonUsers.has(uid)));
       if (unclosed.size > 0) {
         const closed = closeInactiveUserConnectionsForSet(unclosed, all, reason);

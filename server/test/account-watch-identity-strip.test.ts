@@ -684,4 +684,59 @@ describe('account-watch enterprise user identity strip before disconnect', () =>
       expect.objectContaining({ scope: 'user', content: 'CURRENT' }),
     ]);
   });
+
+  it('uses an async worker pool so 1 hanging user does not starve the 9th user from being stripped before the deadline', async () => {
+    const nineUsers: SimUser[] = [];
+    const serverOwners: Record<string, string> = {};
+    for (let i = 0; i < 9; i += 1) {
+      const uid = i === 0 ? 'u-slow-0' : `u-fast-${i}`;
+      nineUsers.push({ id: uid, username: uid, is_admin: false, status: 'active', sessions_valid_after: 0, password_must_change: false });
+      serverOwners[`srv-${i}`] = uid;
+    }
+    const { db, users } = makeMemDb({ users: nineUsers, serverOwners });
+
+    let hangFirst = false;
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-worker-pool',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: (_db, userId) => {
+        if (hangFirst && userId === 'u-slow-0') {
+          return new Promise(() => {});
+        }
+        return Promise.resolve(hangFirst ? null : makePayload('ORG', 1, 100));
+      },
+    });
+
+    const daemons: MockSocket[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      daemons.push(await connectDaemon(`srv-${i}`, db));
+    }
+
+    hangFirst = true;
+    for (const u of users.values()) u.status = 'disabled';
+    const timelines = daemons.map(() => [] as string[]);
+    daemons.forEach((d, idx) => {
+      d.onEvent = (ev) => timelines[idx]!.push(ev);
+    });
+
+    vi.useFakeTimers();
+    const sweepPromise = closeConnectionsOfInactiveUsers(db);
+    // Advance only 10ms (well before 2000ms deadline): users 1..8 (including 9th user!) all receive strip + close!
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(daemons[0]!.closed).toBeNull();
+    for (let i = 1; i < 9; i += 1) {
+      expect(timelines[i]).toEqual(['push:deleted', `close:${ACCOUNT_WS_CLOSE_CODE}`]);
+      expect(daemons[i]!.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    }
+
+    // Advance remaining 1990ms -> hanging user 0 closes at 2000ms deadline
+    await vi.advanceTimersByTimeAsync(1_990);
+    const res = await sweepPromise;
+    expect(daemons[0]!.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    expect(res).toEqual({ inactiveUsers: 9, browserSockets: 0, daemons: 9 });
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
 });
