@@ -419,16 +419,20 @@ export interface DiscoveredMigration {
   directives: MigrationDirectives;
 }
 
+/**
+ * Trims, drops empty entries, and deduplicates exact identical migration directory strings
+ * while preserving first-seen order. Path alias canonicalization is intentionally deferred
+ * to `discoverMigrations` after `stat()`/`realpath()` so lexical `..` segments over missing
+ * or symlinked directories cannot bypass filesystem checks.
+ */
 export function dedupeMigrationDirs(dirs: ReadonlyArray<string | undefined | null>): string[] {
-  const seenResolved = new Set<string>();
+  const seen = new Set<string>();
   const result: string[] = [];
   for (const raw of dirs) {
     if (typeof raw !== 'string') continue;
     const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const resolved = resolve(trimmed);
-    if (seenResolved.has(resolved)) continue;
-    seenResolved.add(resolved);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
     result.push(trimmed);
   }
   return result;
@@ -457,22 +461,20 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
   const enterpriseMeta: Array<{ file: string; dir: string }> = [];
   for (const dir of extraDirs) {
     let dirStat;
+    let canonicalDir: string;
     try {
       dirStat = await stat(dir);
+      if (!dirStat.isDirectory()) {
+        throw new Error(`[migrate] Enterprise migrations path is not a directory: "${dir}"`);
+      }
+      canonicalDir = await realpath(dir);
     } catch (err) {
+      if (err instanceof Error && err.message.startsWith('[migrate] ')) {
+        throw err;
+      }
       throw new Error(
         `[migrate] Enterprise migrations directory unavailable "${dir}": ${errorMessageOf(err)}`,
       );
-    }
-    if (!dirStat.isDirectory()) {
-      throw new Error(`[migrate] Enterprise migrations path is not a directory: "${dir}"`);
-    }
-
-    let canonicalDir: string;
-    try {
-      canonicalDir = await realpath(dir);
-    } catch {
-      canonicalDir = resolve(dir);
     }
     if (seenExtraDirs.has(canonicalDir)) {
       continue;

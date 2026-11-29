@@ -2,7 +2,7 @@
  * Static zero-downtime DDL linter tests and migration engine guard tests (unit + CI gate).
  */
 
-import { mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -23,7 +23,7 @@ import {
   runMigrations,
   sortMigrations,
 } from '../src/db/migrate.js';
-import { parseMigrateCliArgs } from '../src/db/migrate-cli.js';
+import { buildCliMigrationOptions, parseMigrateCliArgs } from '../src/db/migrate-cli.js';
 import {
   PUBLIC_HISTORICAL_FREEZE_NUMBER,
   lintMigrationFiles,
@@ -662,8 +662,12 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       expect(discovered.map((m) => m.file)).toEqual(['001_init.sql', 'ee_001_enterprise_core.sql']);
     }
 
-    // 2. Helper deduplicates matching paths while keeping distinct/symlink strings for canonical realpath handling
-    expect(dedupeMigrationDirs(['', '  ', eeDir, `${eeDir}/`, relEeDir])).toEqual([eeDir]);
+    // 2. Helper deduplicates exact trimmed strings only (leaving non-exact aliases to stat+realpath in discoverMigrations)
+    expect(dedupeMigrationDirs(['', '  ', eeDir, ` ${eeDir} `, `${eeDir}/`, relEeDir])).toEqual([
+      eeDir,
+      `${eeDir}/`,
+      relEeDir,
+    ]);
 
     // 3. Two genuinely distinct directories containing the same filename still fail closed
     const otherEeDir = makeTempDir('imcodes-ee-distinct-');
@@ -675,6 +679,102 @@ describe('migration zero-downtime lint & engine unit guards', () => {
         requireEnterpriseMigrations: true,
       }),
     ).rejects.toThrow(/Duplicate migration filename "ee_001_enterprise_core\.sql"/);
+
+    // 4. Lexical `..` bypass counterexamples through startup & CLI option assembly:
+    //    (a) `<root>/missing/../migrations` must fail with unavailable dir (never silently collapse to `<root>/migrations`).
+    //    (b) `<root>/link/../migrations` where `link -> <root>/second/child` and `<root>/second/migrations`
+    //        holds duplicate `ee_001_enterprise_core.sql` must fail with Duplicate migration filename.
+    const layoutRoot = makeTempDir('imcodes-ee-dotdot-');
+    const primaryEeDir = join(layoutRoot, 'migrations');
+    const secondRoot = join(layoutRoot, 'second');
+    const secondChild = join(secondRoot, 'child');
+    const secondEeDir = join(secondRoot, 'migrations');
+    mkdirSync(primaryEeDir, { recursive: true });
+    mkdirSync(secondChild, { recursive: true });
+    mkdirSync(secondEeDir, { recursive: true });
+    writeFileSync(join(primaryEeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE ee_primary(id INT);');
+    writeFileSync(join(secondEeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE ee_second(id INT);');
+    symlinkSync(secondChild, join(layoutRoot, 'link'));
+
+    const missingDotDot = join(layoutRoot, 'missing', '..', 'migrations');
+    const symlinkDotDot = join(layoutRoot, 'link', '..', 'migrations');
+
+    const primaryPlugin: EnterpriseServerPlugin = {
+      name: 'imcodes-enterprise',
+      migrationsDir: primaryEeDir,
+      schemaCompat: [1, 1],
+      registerRoutes() {},
+    };
+
+    const noopDb = {
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        return fn({
+          async queryOne() { return { acquired: true }; },
+          async query() { return []; },
+          async exec() {},
+          async execute() { return { changes: 0 }; },
+        } as unknown as Database);
+      },
+    } as unknown as Database;
+
+    // Through startup option builder -> applyOrVerifyStartupMigrations:
+    const missingStartupOpts = buildStartupMigrationOptions(
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: missingDotDot },
+      primaryPlugin,
+    );
+    expect(missingStartupOpts.extraDirs).toEqual([missingDotDot, primaryEeDir]);
+    await expect(
+      applyOrVerifyStartupMigrations(
+        noopDb,
+        { IMCODES_AUTO_MIGRATE: 'true' },
+        { ...missingStartupOpts, publicDir: pubDir },
+        primaryPlugin,
+      ),
+    ).rejects.toThrow(/Enterprise migrations directory unavailable/);
+
+    const symlinkCollisionStartupOpts = buildStartupMigrationOptions(
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: symlinkDotDot },
+      primaryPlugin,
+    );
+    expect(symlinkCollisionStartupOpts.extraDirs).toEqual([symlinkDotDot, primaryEeDir]);
+    await expect(
+      applyOrVerifyStartupMigrations(
+        noopDb,
+        { IMCODES_AUTO_MIGRATE: 'true' },
+        { ...symlinkCollisionStartupOpts, publicDir: pubDir },
+        primaryPlugin,
+      ),
+    ).rejects.toThrow(/Duplicate migration filename "ee_001_enterprise_core\.sql"/);
+
+    // Through CLI option builder -> discoverMigrations:
+    const missingCliOpts = buildCliMigrationOptions(
+      parseMigrateCliArgs(['up']),
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: missingDotDot },
+      primaryPlugin,
+    );
+    await expect(discoverMigrations({ ...missingCliOpts, publicDir: pubDir })).rejects.toThrow(
+      /Enterprise migrations directory unavailable/,
+    );
+    const symlinkCliOpts = buildCliMigrationOptions(
+      parseMigrateCliArgs(['up']),
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: symlinkDotDot },
+      primaryPlugin,
+    );
+    await expect(discoverMigrations({ ...symlinkCliOpts, publicDir: pubDir })).rejects.toThrow(
+      /Duplicate migration filename "ee_001_enterprise_core\.sql"/,
+    );
+
+    // Startup & CLI trailing-slash / exact duplicates still succeed cleanly:
+    const trailingSlashStartupOpts = buildStartupMigrationOptions(
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: `${eeDir}/` },
+      { ...primaryPlugin, migrationsDir: eeDir },
+    );
+    expect(trailingSlashStartupOpts.extraDirs).toEqual([`${eeDir}/`, eeDir]);
+    const exactDupStartupOpts = buildStartupMigrationOptions(
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: eeDir },
+      { ...primaryPlugin, migrationsDir: eeDir },
+    );
+    expect(exactDupStartupOpts.extraDirs).toEqual([eeDir]);
 
     // 4. Missing, repeated missing, non-directory, empty valid dir, and empty-list errors still fail closed
     const missingDir = join(symlinkParent, 'missing-migrations');
@@ -711,7 +811,7 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       fakePlugin,
     );
     expect(startupOpts).toEqual({
-      extraDirs: [`${eeDir}/`],
+      extraDirs: [`${eeDir}/`, eeDir],
       requireEnterpriseMigrations: true,
     });
 

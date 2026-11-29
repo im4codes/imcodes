@@ -83,6 +83,29 @@ function writeOutput(json: boolean, payload: unknown, lines: string[]): void {
   }
 }
 
+export function buildCliMigrationOptions(
+  parsed: ParsedCliArgs,
+  env: NodeJS.ProcessEnv,
+  enterprisePlugin: Awaited<ReturnType<typeof loadEnterpriseServerPlugin>>,
+): RunMigrationsOptions {
+  const extraDirs = dedupeMigrationDirs([
+    ...parsed.extraDirs,
+    env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
+    enterprisePlugin?.migrationsDir,
+  ]);
+  const requireEnterpriseMigrations = parsed.requireEnterpriseMigrations ?? Boolean(
+    enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
+  );
+
+  return {
+    ...(parsed.publicDir ? { publicDir: parsed.publicDir } : {}),
+    ...(extraDirs.length > 0 ? { extraDirs } : {}),
+    ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
+    ...(parsed.appliedBy ? { appliedBy: parsed.appliedBy } : {}),
+    ...(parsed.json ? { quiet: true } : {}),
+  };
+}
+
 export async function runMigrateCli(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -103,22 +126,7 @@ export async function runMigrateCli(
   }
 
   const enterprisePlugin = await loadEnterpriseServerPlugin(env.IMCODES_ENTERPRISE_SERVER_ENTRY);
-  const extraDirs = dedupeMigrationDirs([
-    ...parsed.extraDirs,
-    env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
-    enterprisePlugin?.migrationsDir,
-  ]);
-  const requireEnterpriseMigrations = parsed.requireEnterpriseMigrations ?? Boolean(
-    enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
-  );
-
-  const options: RunMigrationsOptions = {
-    ...(parsed.publicDir ? { publicDir: parsed.publicDir } : {}),
-    ...(extraDirs.length > 0 ? { extraDirs } : {}),
-    ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
-    ...(parsed.appliedBy ? { appliedBy: parsed.appliedBy } : {}),
-    ...(parsed.json ? { quiet: true } : {}),
-  };
+  const options = buildCliMigrationOptions(parsed, env, enterprisePlugin);
 
   const db = createDatabase(databaseUrl);
   try {
