@@ -803,4 +803,174 @@ describe('enterprise user identity plugin socket', () => {
     expect(ctrl.userPushes()).toEqual([]);
     expect(other.userPushes()).toHaveLength(otherAfterConnect);
   });
+
+  it('does not let a no-op DELETE (not_found) or subsequent failed write invalidate an in-flight committed DELETE compose', async () => {
+    const deferredDelete1 = createDeferred<EffectiveUserIdentityPayload | null>();
+    const deleteComposeStarted = createDeferred<void>();
+    let deferNextCompose = false;
+
+    const plugin: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async (_db, _userId, personal) => {
+        if (deferNextCompose) {
+          deferNextCompose = false;
+          deleteComposeStarted.resolve();
+          return deferredDelete1.promise;
+        }
+        return makePayload(['ORG ONLY', personal?.content].filter(Boolean).join('\n\n'), 1, 100);
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const srv1 = await connectDaemon('srv-1', db);
+    const seedPut = await app.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'user', content: 'Personal to delete' }),
+    });
+    expect(seedPut.status).toBe(200);
+    await flushAsync();
+    const countBeforeDelete = srv1.userPushes().length;
+
+    // 1. Real DELETE commits and enters deferred compose
+    deferNextCompose = true;
+    const del1 = await app.request('/api/session-identities?scope=user', {
+      method: 'DELETE',
+      headers: { Authorization: bearer() },
+    });
+    expect(del1.status).toBe(200);
+    expect(await del1.json()).toEqual({ deleted: true });
+    await deleteComposeStarted.promise;
+
+    // 2. Second identical DELETE sees not_found -> must NOT invalidate first DELETE's pending compose
+    const del2 = await app.request('/api/session-identities?scope=user', {
+      method: 'DELETE',
+      headers: { Authorization: bearer() },
+    });
+    expect(del2.status).toBe(200);
+    expect(await del2.json()).toEqual({ deleted: false });
+
+    // 3. Releasing first DELETE's compose still pushes ORG ONLY to online daemons
+    deferredDelete1.resolve(makePayload('ORG ONLY', 2, 200));
+    await flushAsync();
+    expect(srv1.userPushes().slice(countBeforeDelete)).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'ORG ONLY' }),
+    ]);
+
+    // Case B: Subsequent failed write (revision_conflict / rejected normalize) also leaves pending committed compose intact
+    const deferredPut1 = createDeferred<EffectiveUserIdentityPayload | null>();
+    const put1Started = createDeferred<void>();
+    let failDbWrites = false;
+    const baseDb = db;
+    const failableDb = {
+      ...baseDb,
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (failDbWrites && sql.toLowerCase().includes('insert into session_identity_profiles')) {
+          return null as T | null; // Triggers 'revision_conflict' in upsertSessionIdentityProfile
+        }
+        return baseDb.queryOne<T>(sql, params);
+      },
+    } as unknown as Database;
+    const failableApp = buildApp(makeEnv(failableDb));
+
+    let normalizeShouldReject = false;
+    const plugin2: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin-2',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      normalizeReportedUserIdentity: async (_db, _userId, raw) => {
+        if (normalizeShouldReject) throw new Error('normalize failed');
+        return raw;
+      },
+      composeEffectiveUserIdentity: async (_db, _userId, personal) => {
+        if (deferNextCompose) {
+          deferNextCompose = false;
+          put1Started.resolve();
+          return deferredPut1.promise;
+        }
+        return personal ? makePayload(`ORG\n${personal.content}`, personal.revision, personal.updatedAt) : null;
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin2);
+
+    const srv2 = await connectDaemon('srv-2', failableDb);
+    const beforePut1 = srv2.userPushes().length;
+
+    deferNextCompose = true;
+    const putOk = await failableApp.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'user', content: 'Committed V1' }),
+    });
+    expect(putOk.status).toBe(200);
+    await put1Started.promise;
+
+    // Subsequent HTTP PUT fails ('revision_conflict' -> 500) and MCP normalize rejects
+    failDbWrites = true;
+    const putFail = await failableApp.request('/api/session-identities', {
+      method: 'PUT',
+      headers: { Authorization: bearer(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'user', content: 'Failed V2' }),
+    });
+    expect(putFail.status).toBe(500);
+
+    normalizeShouldReject = true;
+    srv2.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'Failed normalize',
+    })));
+    await flushAsync();
+
+    // Releasing Committed V1 compose must still deliver ORG\nCommitted V1
+    deferredPut1.resolve(makePayload('ORG\nCommitted V1', 10, 500));
+    await flushAsync();
+    expect(srv2.userPushes().slice(beforePut1)).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'ORG\nCommitted V1' }),
+    ]);
+  });
+
+  it('does not prematurely drop connect compose when a no-op DELETE or failing broadcast runs concurrently', async () => {
+    const deferredConnect = createDeferred<EffectiveUserIdentityPayload | null>();
+    const connectStarted = createDeferred<void>();
+    let callCount = 0;
+
+    const plugin: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          connectStarted.resolve();
+          return deferredConnect.promise;
+        }
+        throw new Error('transient broadcast failure');
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(plugin);
+
+    const srvConn = await connectDaemon('srv-conn', db);
+    await connectStarted.promise;
+
+    // While connect compose is awaiting:
+    // 1) HTTP DELETE on empty row returns not_found
+    const noopDel = await app.request('/api/session-identities?scope=user', {
+      method: 'DELETE',
+      headers: { Authorization: bearer() },
+    });
+    expect(noopDel.status).toBe(200);
+    expect(await noopDel.json()).toEqual({ deleted: false });
+
+    // 2) Host broadcast throws in compose (does NOT deliver anything to srvConn)
+    await expect(buildEnterpriseHostDeps().pushEffectiveUserIdentityToOnlineDaemons(db, 'user-1')).rejects.toThrow('transient broadcast failure');
+
+    // 3) Connect compose resolves -> srvConn STILL receives the valid connect push!
+    deferredConnect.resolve(makePayload('CONNECT ORG', 1, 100));
+    await flushAsync();
+    expect(srvConn.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'CONNECT ORG' }),
+    ]);
+  });
 });
