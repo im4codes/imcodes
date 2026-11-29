@@ -486,9 +486,98 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(baExtSwift).toContain('!path.isConstrained');
     expect(baExtSwift).toContain('volumeAvailableCapacityForImportantUsageKey');
     expect(baExtSwift).toContain('1_500_000_000');
+    expect(baExtSwift).toContain('defer { cancel() }');
+    expect(baExtSwift).toContain("wait(timeout: .now() + timeout) == .success");
     expect(baExtSwift).toContain('monitor.cancel()');
     expect(baExtSwift).toContain('return true');
     expect(baExtSwift).toContain('return false');
+
+    if (swiftCompiler) {
+      await setup();
+      const probeSlice = baExtSwift.slice(
+        baExtSwift.indexOf('    fileprivate final class ProbeState'),
+        baExtSwift.indexOf('    static func isTargetAssetPack'),
+      );
+      expect(probeSlice).toContain('static func awaitNetworkProbe(');
+      const probeSwift = join(root, 'BackgroundAssetsProbeTests.swift');
+      const probeBin = join(root, 'ba-probe-tests');
+      await writeFile(
+        probeSwift,
+        `import Foundation
+
+enum BackgroundAssetsDownloader {
+    static let networkProbeTimeout: DispatchTimeInterval = .milliseconds(1500)
+${probeSlice}
+}
+
+func check(_ cond: Bool, _ msg: String) {
+    if !cond {
+        fputs("FAIL: \\(msg)\\n", stderr)
+        exit(1)
+    }
+}
+
+// 1. Timeout must fail closed EVEN if an eligible callback fires after wait returns .timedOut.
+var cancelledTimeout = 0
+let callbackFiredSem = DispatchSemaphore(value: 0)
+let lateResult = BackgroundAssetsDownloader.awaitNetworkProbe(
+    timeout: .milliseconds(20),
+    start: { complete in
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(70)) {
+            complete(true)
+            callbackFiredSem.signal()
+        }
+    },
+    cancel: { cancelledTimeout += 1 }
+)
+check(lateResult == false, "timed-out probe must return false before late eligible callback")
+check(cancelledTimeout == 1, "cancel must run exactly once in defer on timeout")
+check(callbackFiredSem.wait(timeout: .now() + 2) == .success, "late eligible callback should complete cleanly without crashing")
+
+// 2. Race invariant: even if completeIfFirst(eligible: true) wins the lock right as wait hits .timedOut,
+// wait != .success forces markTimedOut() -> result == false and return false.
+let racedState = BackgroundAssetsDownloader.ProbeState()
+check(racedState.completeIfFirst(eligible: true) == true, "first completion succeeds")
+check(racedState.completeIfFirst(eligible: false) == false, "duplicate completion ignored")
+racedState.markTimedOut()
+check(racedState.result == false, "markTimedOut must override eligible state unconditionally")
+
+// 3. Eligible callback before timeout returns true and cancels once.
+var eligibleCancelled = 0
+let okResult = BackgroundAssetsDownloader.awaitNetworkProbe(
+    timeout: .milliseconds(500),
+    start: { complete in
+        DispatchQueue.global().async {
+            complete(true)
+            complete(false)
+        }
+    },
+    cancel: { eligibleCancelled += 1 }
+)
+check(okResult == true, "eligible wifi callback before timeout must return true")
+check(eligibleCancelled == 1, "cancel must run once on eligible result")
+
+// 4. Ineligible callback before timeout returns false and ignores duplicate completion.
+var deniedCancelled = 0
+let deniedResult = BackgroundAssetsDownloader.awaitNetworkProbe(
+    timeout: .milliseconds(500),
+    start: { complete in
+        DispatchQueue.global().async {
+            complete(false)
+            complete(true)
+        }
+    },
+    cancel: { deniedCancelled += 1 }
+)
+check(deniedResult == false, "ineligible callback before timeout must return false")
+check(deniedCancelled == 1, "cancel must run once on ineligible result")
+
+print("BA_PROBE_TESTS:PASS")
+`,
+      );
+      await runNativeOrThrow(swiftCompiler, ['-swift-version', '5', probeSwift, '-o', probeBin], { timeout: 60000 });
+      expect((await runNativeOrThrow(probeBin, [], { timeout: 30000 })).trim()).toBe('BA_PROBE_TESTS:PASS');
+    }
 
     const baExtPlist = await readFile(new URL('../../web/ios/App/BackgroundAssetsExtension/Info.plist', import.meta.url), 'utf8');
     expect(baExtPlist).toContain('com.apple.background-asset-downloader-extension');

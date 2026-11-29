@@ -10,7 +10,7 @@ struct BackgroundAssetsDownloader: StoreDownloaderExtension {
     static let minimumAvailableDiskBytes: Int64 = 1_500_000_000
     static let networkProbeTimeout: DispatchTimeInterval = .milliseconds(1500)
 
-    private final class ProbeState: @unchecked Sendable {
+    fileprivate final class ProbeState: @unchecked Sendable {
         private let lock = NSLock()
         private var finished = false
         private var eligible = false
@@ -26,8 +26,11 @@ struct BackgroundAssetsDownloader: StoreDownloaderExtension {
             return true
         }
 
-        func timeoutIfPending() {
-            _ = completeIfFirst(eligible: false)
+        func markTimedOut() {
+            lock.lock()
+            defer { lock.unlock() }
+            finished = true
+            eligible = false
         }
 
         var result: Bool {
@@ -35,6 +38,25 @@ struct BackgroundAssetsDownloader: StoreDownloaderExtension {
             defer { lock.unlock() }
             return eligible
         }
+    }
+
+    static func awaitNetworkProbe(
+        timeout: DispatchTimeInterval = networkProbeTimeout,
+        start: (@Sendable @escaping (_ eligible: Bool) -> Void) -> Void,
+        cancel: () -> Void
+    ) -> Bool {
+        let state = ProbeState()
+        defer { cancel() }
+
+        start { eligible in
+            _ = state.completeIfFirst(eligible: eligible)
+        }
+
+        guard state.semaphore.wait(timeout: .now() + timeout) == .success else {
+            state.markTimedOut()
+            return false
+        }
+        return state.result
     }
 
     static func isTargetAssetPack(_ assetPackID: String) -> Bool {
@@ -63,19 +85,18 @@ struct BackgroundAssetsDownloader: StoreDownloaderExtension {
     static func isUnmeteredWifiConnected(timeout: DispatchTimeInterval = networkProbeTimeout) -> Bool {
         let monitor = NWPathMonitor()
         let queue = DispatchQueue(label: "com.im.codes.ba.wifi-probe")
-        let state = ProbeState()
-
-        monitor.pathUpdateHandler = { path in
-            if state.completeIfFirst(eligible: Self.isNetworkPathEligible(path)) {
+        return awaitNetworkProbe(
+            timeout: timeout,
+            start: { complete in
+                monitor.pathUpdateHandler = { path in
+                    complete(Self.isNetworkPathEligible(path))
+                }
+                monitor.start(queue: queue)
+            },
+            cancel: {
                 monitor.cancel()
             }
-        }
-        monitor.start(queue: queue)
-
-        _ = state.semaphore.wait(timeout: .now() + timeout)
-        state.timeoutIfPending()
-        monitor.cancel()
-        return state.result
+        )
     }
 
     func shouldDownload(_ assetPack: AssetPack) -> Bool {
