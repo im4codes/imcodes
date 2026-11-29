@@ -1029,7 +1029,7 @@ describe('ChatView tool payload formatting', () => {
         payload: {
           tool: 'Bash',
           input: {
-            command: 'fetch //server/share/a.pdf file://server/share/a.pdf ftp://example.com/report.pdf 192.168.1.1:8080/report.pdf [::1]:8080/report.pdf [2001:db8::1]/report.pdf localhost:8080/report.pdf',
+            command: 'fetch //server/share/a.pdf file://server/share/a.pdf ftp://example.com/report.pdf 192.168.1.1:8080/report.pdf [::1]:8080/report.pdf [2001:db8::1]/report.pdf [::ffff:192.0.2.1]:8080/report.pdf localhost:8080/report.pdf',
           },
         },
       }),
@@ -1038,7 +1038,7 @@ describe('ChatView tool payload formatting', () => {
         type: 'tool.result',
         payload: {
           toolCallId: 'nl-tool-res',
-          output: '//server/share/a.pdf file://server/share/a.pdf ftp://example.com/report.pdf 192.168.1.1:8080/report.pdf [::1]:8080/report.pdf [2001:db8::1]/report.pdf localhost:8080/report.pdf domain.photography/report.pdf ./local/ok.ts',
+          output: '//server/share/a.pdf file://server/share/a.pdf ftp://example.com/report.pdf 192.168.1.1:8080/report.pdf [::1]:8080/report.pdf [2001:db8::1]/report.pdf [::ffff:192.0.2.1]:8080/report.pdf localhost:8080/report.pdf domain.photography/report.pdf ./local/ok.ts',
         },
       }),
     ];

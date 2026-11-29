@@ -53,7 +53,13 @@ export function hasExplicitLocalPathPrefix(value: string): boolean {
 }
 
 function isValidBracketedIpv6Host(inner: string): boolean {
-  return inner.includes(':') && /^[0-9a-f:]+$/i.test(inner);
+  if (!inner.includes(':') || !/^[0-9a-f:.]+$/i.test(inner)) return false;
+  try {
+    const parsed = new URL(`http://[${inner}]`);
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+  } catch {
+    return false;
+  }
 }
 
 function parseDomainAuthority(value: string): { tld: string; hasPath: boolean; isRemoteHostTarget: boolean } | null {
@@ -593,8 +599,8 @@ const NON_LOCAL_REFERENCE_RE = new RegExp(
     String.raw`(?<email>[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,24}(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
     // IPv4 host with explicit port/path (`192.168.1.1:8080/report.pdf` or `192.168.1.1/a`).
     String.raw`(?<ipv4>(?<![\d.:/\\~@#A-Za-z0-9_-])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
-    // Bracketed IPv6 host with target (`[::1]:8080/report.pdf`, `[2001:db8::1]/report.pdf`).
-    String.raw`(?<ipv6>(?<![:/\\~@#A-Za-z0-9_-])\[[0-9a-f:]*:[0-9a-f:]*\](?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
+    // Bracketed IPv6 host with target (`[::1]:8080/report.pdf`, `[2001:db8::1]/report.pdf`, `[::ffff:192.0.2.1]:8080/report.pdf`).
+    String.raw`(?<ipv6>(?<![:/\\~@#A-Za-z0-9_-])\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)`,
     // `localhost:port` with optional path (`localhost:8080/report.pdf`).
     String.raw`(?<localhost>(?<![:/\\~@.#A-Za-z0-9_-])localhost:\d{1,5}(?:[/?#][^\s\x60<>"'|：，。；！？、'"”’）】》」』]*)?)`,
     // Bare web domains & unknown-TLD `domain.tld/path` remote spans (not preceded by a local path prefix or identifier).
@@ -602,6 +608,8 @@ const NON_LOCAL_REFERENCE_RE = new RegExp(
   ].join('|'),
   'giu',
 );
+
+const HARD_NON_LOCAL_GROUPS = new Set(['explicit', 'share', 'email', 'ipv4', 'ipv6', 'localhost']);
 
 /**
  * Find non-overlapping character ranges `[start, end)` for remote URLs, UNC/protocol-relative shares,
@@ -619,14 +627,13 @@ export function findNonLocalReferenceRanges(text: string): Array<[number, number
     const raw = match[0];
     const trimmed = stripUnmatchedClosingWrappers(raw.replace(TRAILING_REFERENCE_PUNCTUATION_RE, ''));
     if (!trimmed) continue;
-    const isDomainOnly = Boolean(match.groups?.domain)
+    const needsAuthorityCheck = Boolean(match.groups?.domain || match.groups?.ipv6)
       && !match.groups?.explicit
       && !match.groups?.share
       && !match.groups?.email
       && !match.groups?.ipv4
-      && !match.groups?.ipv6
       && !match.groups?.localhost;
-    if (isDomainOnly && !isLikelyDomainPath(trimmed)) continue;
+    if (needsAuthorityCheck && !isLikelyDomainPath(trimmed)) continue;
     const start = match.index;
     const end = start + trimmed.length;
     if (ranges.length > 0 && start < ranges[ranges.length - 1][1]) continue;
@@ -635,24 +642,61 @@ export function findNonLocalReferenceRanges(text: string): Array<[number, number
   return ranges;
 }
 
+function containsHardNonLocalReference(text: string): boolean {
+  if (!text.includes('://') && !text.includes('\\\\') && !text.includes('//') && !text.includes('@') && !text.includes(':') && !text.includes('[')) {
+    return false;
+  }
+  NON_LOCAL_REFERENCE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NON_LOCAL_REFERENCE_RE.exec(text)) !== null) {
+    if (!match.groups) continue;
+    for (const name of HARD_NON_LOCAL_GROUPS) {
+      if (!match.groups[name]) continue;
+      if (name === 'ipv6') {
+        const trimmed = stripUnmatchedClosingWrappers(match[0].replace(TRAILING_REFERENCE_PUNCTUATION_RE, ''));
+        if (!isLikelyDomainPath(trimmed)) continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate a pre-delimited candidate (backtick codespan or whole standalone line) consistently across
+ * Markdown rendering, plain-text standalone detection, and daemon read-grant extraction.
+ * Explicit remote URLs/UNC/IP/localhost references inside the candidate prevent local takeover.
+ */
+export function resolveDelimitedChatFileReference(
+  rawInput: string,
+  options: ChatFileReferenceValidationOptions = {},
+): string | null {
+  const trimmed = rawInput.trim().replace(/^`+|`+$/g, '').trim();
+  if (!trimmed || /[\r\n`]/.test(trimmed)) return null;
+  if (containsHardNonLocalReference(trimmed)) return null;
+  const normalized = normalizeChatFileReference(trimmed);
+  if (!normalized || !isValidChatFileReference(normalized, options)) return null;
+  if (hasExplicitLocalPathPrefix(trimmed) && (/[/\\]\s/.test(trimmed) || trimmed.includes('：'))) {
+    return null;
+  }
+  const basename = normalized.split(/[/\\]/).pop() ?? '';
+  const lastBasenameToken = basename.split(/\s+/).pop() ?? '';
+  if (lastBasenameToken && isLikelyDomainPath(lastBasenameToken)) return null;
+  return normalized;
+}
+
 /**
  * Match a complete standalone explicit local file path (`/...`, `./...`, `~/...`, `C:\...`, `file:///...`)
  * containing spaces or domain-like directory names (e.g. `/home/user/Copy of example.com/report.pdf`)
- * without accepting `/opt/mimic/ see domain.com` directory-prose lines.
+ * without accepting `/opt/mimic/ see domain.com` directory-prose lines or embedded remote URLs.
  */
 function tryMatchStandaloneExplicitLocalPath(text: string): ChatFileReferenceMatch | null {
-  if (!text || /[\r\n]/.test(text) || !hasExplicitLocalPathPrefix(text)) return null;
-  if (/[/\\]\s/.test(text) || text.includes('：') || /[`<>"|]/.test(text)) return null;
-  const afterFilePrefix = /^file:\/\//i.test(text) ? text.slice('file://'.length) : text;
-  if (afterFilePrefix.includes('://')) return null;
+  if (!text || !hasExplicitLocalPathPrefix(text) || /[<>"|]/.test(text)) return null;
+  const path = resolveDelimitedChatFileReference(text);
+  if (!path) return null;
   ROOTED_FILE_REFERENCE_RE.lastIndex = 0;
   const match = ROOTED_FILE_REFERENCE_RE.exec(text);
   if (!match || match.index !== 0 || match[0].length !== text.length) return null;
-  const path = normalizeChatFileReference(match[0]);
-  if (!path || !chatPathHasFileExtension(path)) return null;
-  const basename = path.split(/[/\\]/).pop() ?? '';
-  const lastBasenameToken = basename.split(/\s+/).pop() ?? '';
-  if (lastBasenameToken && isLikelyDomainPath(lastBasenameToken)) return null;
   return { raw: match[0], path, start: 0, end: match[0].length };
 }
 
@@ -820,8 +864,8 @@ function processInlineBacktickFileReferences(source: string): {
             while (source[closeEnd] === '`') closeEnd += 1;
             if (closeEnd - search === runLen) {
               const rawCode = source.slice(openEnd, search);
-              const candidate = normalizeChatFileReference(rawCode);
-              if (candidate && isValidChatFileReference(candidate, { allowSpaces: true })) {
+              const candidate = resolveDelimitedChatFileReference(rawCode, { allowSpaces: true });
+              if (candidate) {
                 refs.push({ path: candidate, start: cursor });
               }
               if (cursor > copyFrom) maskedParts.push(source.slice(copyFrom, cursor));

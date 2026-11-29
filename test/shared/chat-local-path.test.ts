@@ -144,7 +144,9 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       '192.168.1.1/report.pdf',
       '[::1]:8080/report.pdf',
       '[2001:db8::1]/report.pdf',
+      '[::ffff:192.0.2.1]:8080/report.pdf',
       'localhost:8080/report.pdf',
+      '/usr/bin/curl https://example.com/report.pdf',
       'speed.cloudflare.com',
       'slardar-Cd.feishu.cn',
       '`domain.photography/report.pdf`',
@@ -153,11 +155,15 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       '`192.168.1.1:8080/report.pdf`',
       '`[::1]:8080/report.pdf`',
       '`[2001:db8::1]/report.pdf`',
+      '`[::ffff:192.0.2.1]:8080/report.pdf`',
       '`localhost:8080/report.pdf`',
+      '`/usr/bin/curl https://example.com/report.pdf`',
     ];
     for (const sample of remoteSamples) {
-      expect(normalizeChatFileReference(sample)).toBeNull();
-      expect(isValidChatFileReference(sample, { allowSpaces: true })).toBe(false);
+      if (!sample.includes('/usr/bin/curl')) {
+        expect(normalizeChatFileReference(sample)).toBeNull();
+        expect(isValidChatFileReference(sample, { allowSpaces: true })).toBe(false);
+      }
       expect(findChatFileReferencesInText(sample)).toEqual([]);
       expect(extractChatFileReferences(sample)).toEqual([]);
     }
@@ -165,9 +171,11 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(isLikelyDomainPath('192.168.1.1:8080/report.pdf')).toBe(true);
     expect(isLikelyDomainPath('[::1]:8080/report.pdf')).toBe(true);
     expect(isLikelyDomainPath('[2001:db8::1]/report.pdf')).toBe(true);
+    expect(isLikelyDomainPath('[::ffff:192.0.2.1]:8080/report.pdf')).toBe(true);
     expect(isLikelyDomainPath('localhost:8080/report.pdf')).toBe(true);
     expect(isBareWebDomain('192.168.1.1:8080/report.pdf')).toBe(false);
     expect(isBareWebDomain('[::1]:8080/report.pdf')).toBe(false);
+    expect(isBareWebDomain('[::ffff:192.0.2.1]:8080/report.pdf')).toBe(false);
     expect(isBareWebDomain('localhost:8080/report.pdf')).toBe(false);
     expect(isBareWebDomain('domain.photography/report.pdf')).toBe(false);
 
@@ -177,6 +185,7 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       '192.168.1.1:8080/report.pdf、',
       '[::1]:8080/report.pdf、',
       '[2001:db8::1]/report.pdf、',
+      '[::ffff:192.0.2.1]:8080/report.pdf、',
       'localhost:8080/report.pdf、',
       'domain.photography/report.pdf、',
       'example.com/report.pdf、',

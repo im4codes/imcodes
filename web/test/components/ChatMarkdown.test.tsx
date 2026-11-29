@@ -1082,5 +1082,22 @@ describe('streaming render mode', () => {
       { text: 'slardar-Cd.feishu.cn', href: 'https://slardar-Cd.feishu.cn' },
       { text: 'store.steampowered.com', href: 'https://store.steampowered.com' },
     ]);
+
+    const curlRendered = render(
+      <ChatMarkdown
+        text="`/usr/bin/curl https://example.com/report.pdf`"
+        onPathClick={vi.fn()}
+        onDownload={vi.fn()}
+        onUrlClick={onUrlClick}
+      />,
+    );
+    expect(curlRendered.container.querySelectorAll('.chat-path-link')).toHaveLength(0);
+    expect(curlRendered.container.querySelectorAll('.chat-dl-btn')).toHaveLength(0);
+    const curlLinks = Array.from(curlRendered.container.querySelectorAll('.chat-external-link')) as HTMLAnchorElement[];
+    expect(curlLinks.map((a) => ({ text: a.textContent, href: a.getAttribute('href') }))).toEqual([
+      { text: 'https://example.com/report.pdf', href: 'https://example.com/report.pdf' },
+    ]);
+    fireEvent.click(curlLinks[0]!);
+    expect(onUrlClick).toHaveBeenCalledWith('https://example.com/report.pdf');
   });
 });
