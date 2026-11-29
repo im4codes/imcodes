@@ -22,6 +22,7 @@ export interface NativeTtsSpeakOptions {
 export interface NativeTtsStateEvent {
   status: StreamingSpeechTtsStatus;
   message?: string;
+  reason?: string;
 }
 
 export interface NativeTtsVoiceQualityInfo {
@@ -54,6 +55,7 @@ export function getNativeTtsVoiceQualityLabelKey(info?: NativeTtsVoiceQualityInf
 
 export interface NativeSystemTts {
   speak: (options: NativeTtsSpeakOptions) => Promise<void>;
+  playAudio?: (options: { data: string; mimeType?: string }) => Promise<void>;
   stopSpeaking: () => Promise<void>;
   isSpeaking?: () => Promise<{ speaking: boolean }>;
   getTtsVoiceQuality?: (options?: { lang?: string }) => Promise<NativeTtsVoiceQualityInfo>;
@@ -112,6 +114,7 @@ export type NativeSpeechRecognition = Omit<
   startRawPcmCapture?: () => Promise<void>;
   stopRawPcmCapture?: () => Promise<void>;
   speak?: (options: NativeTtsSpeakOptions) => Promise<void>;
+  playAudio?: (options: { data: string; mimeType?: string }) => Promise<void>;
   stopSpeaking?: () => Promise<void>;
   isSpeaking?: () => Promise<{ speaking: boolean }>;
   getTtsVoiceQuality?: (options?: { lang?: string }) => Promise<NativeTtsVoiceQualityInfo>;

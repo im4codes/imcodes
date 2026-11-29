@@ -108,7 +108,10 @@ let inFlightVoicesFetch: Promise<TtsVoicesResponse | null> | null = null;
 let activeServerAbortController: AbortController | null = null;
 let activeAudioElement: HTMLAudioElement | null = null;
 let activeAudioObjectUrl: string | null = null;
-let activeAudioWaiter: ((result: { ok: boolean; error?: string }) => void) | null = null;
+let activeAudioWaiter: ((result: { ok: boolean; error?: string; interrupted?: boolean }) => void) | null = null;
+let activeServerNativeAudioPlugin: NativeSystemTts | null = null;
+let activeServerNativeAudioGen: number | null = null;
+let nativePlayAudioUnsupportedPlugin: NativeSystemTts | null = null;
 const pendingQueue: QueuedTtsItem[] = [];
 let voiceCaptureSuppressed = false;
 
@@ -1131,16 +1134,17 @@ function speakWithWebSpeech(
 
 function waitForNativeSegmentCompletion(gen: number): Promise<NativeTtsStateEvent> {
   return new Promise((resolve) => {
-    nativeStateWaiter = (event) => {
+    const waiter = (event: NativeTtsStateEvent): void => {
       if (playbackGeneration !== gen) {
-        nativeStateWaiter = null;
+        if (nativeStateWaiter === waiter) nativeStateWaiter = null;
         resolve({ status: STREAMING_SPEECH_TTS_STATUS.STOPPED });
         return;
       }
       if (event.status === STREAMING_SPEECH_TTS_STATUS.STARTED) return;
-      nativeStateWaiter = null;
+      if (nativeStateWaiter === waiter) nativeStateWaiter = null;
       resolve(event);
     };
+    nativeStateWaiter = waiter;
   });
 }
 
@@ -1190,7 +1194,14 @@ async function runNativeSegments(
       try {
         let result = await completionPromise!;
         for (let i = 1; i < segments.length; i++) {
-          if (playbackGeneration !== gen || voiceCaptureSuppressed || result.status === STREAMING_SPEECH_TTS_STATUS.ERROR) break;
+          if (
+            playbackGeneration !== gen
+            || voiceCaptureSuppressed
+            || result.status === STREAMING_SPEECH_TTS_STATUS.ERROR
+            || result.reason === 'interrupted'
+          ) {
+            break;
+          }
           completionPromise = waitForNativeSegmentCompletion(gen);
           await nativeTts.speak({ text: segments[i].text, lang: segments[i].lang, rate });
           result = await completionPromise;
@@ -1203,6 +1214,9 @@ async function runNativeSegments(
               activeMessageId: null,
               error: result.message ?? 'System TTS playback failed',
             });
+          } else if (result.reason === 'interrupted') {
+            pendingQueue.length = 0;
+            setState({ status: 'idle', activeMessageId: null, error: null });
           } else if (!voiceCaptureSuppressed && pendingQueue.length > 0) {
             const next = pendingQueue.shift()!;
             void startQueuedPlayback(next);
@@ -1232,7 +1246,7 @@ function revokeActiveAudioObjectUrl(): void {
   }
 }
 
-function cleanupActiveServerPlayback(): void {
+function cleanupActiveServerPlayback(options?: { stopNative?: boolean }): void {
   if (activeServerAbortController) {
     try {
       activeServerAbortController.abort();
@@ -1241,6 +1255,9 @@ function cleanupActiveServerPlayback(): void {
   }
   const waiter = activeAudioWaiter;
   activeAudioWaiter = null;
+  const nativePlugin = activeServerNativeAudioPlugin;
+  activeServerNativeAudioPlugin = null;
+  activeServerNativeAudioGen = null;
   if (activeAudioElement) {
     activeAudioElement.onended = null;
     activeAudioElement.onerror = null;
@@ -1253,9 +1270,50 @@ function cleanupActiveServerPlayback(): void {
     activeAudioElement = null;
   }
   revokeActiveAudioObjectUrl();
+  if (nativePlugin && options?.stopNative !== false) {
+    try {
+      void nativePlugin.stopSpeaking().catch(() => { /* ignore */ });
+    } catch { /* ignore */ }
+  }
   if (waiter) {
     waiter({ ok: false });
   }
+}
+
+const BASE64_ENCODE_CHUNK_BYTES = 0x4000; // 16 KiB keeps String.fromCharCode spread safely below JSC stack limits
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  if (typeof blob.arrayBuffer === 'function') {
+    const buffer = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length === 0) return '';
+    if (typeof btoa === 'function') {
+      const parts: string[] = [];
+      for (let offset = 0; offset < bytes.length; offset += BASE64_ENCODE_CHUNK_BYTES) {
+        parts.push(String.fromCharCode(...bytes.subarray(offset, offset + BASE64_ENCODE_CHUNK_BYTES)));
+      }
+      return btoa(parts.join(''));
+    }
+    return Buffer.from(bytes).toString('base64');
+  }
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read audio blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function shouldUseNativeServerAudioPlayback(plugin: NativeSystemTts | null): plugin is NativeSystemTts {
+  if (!plugin || typeof plugin.playAudio !== 'function') return false;
+  if (nativePlayAudioUnsupportedPlugin === plugin) return false;
+  const capacitor = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+  if (capacitor?.getPlatform?.() === 'android') return false;
+  return true;
 }
 
 function extractServerTtsErrorMessage(err: unknown): string {
@@ -1270,11 +1328,11 @@ function extractServerTtsErrorMessage(err: unknown): string {
   return raw;
 }
 
-async function beginAudioBlobPlayback(
+async function beginHtmlAudioBlobPlayback(
   blob: Blob,
   gen: number,
   abortController: AbortController,
-): Promise<{ completion: Promise<{ ok: boolean; error?: string }> }> {
+): Promise<{ completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> }> {
   const objectUrl = URL.createObjectURL(blob);
   let urlRevoked = false;
   const revokeUrl = () => {
@@ -1296,8 +1354,8 @@ async function beginAudioBlobPlayback(
   activeAudioElement = audio;
 
   let settled = false;
-  let resolveCompletion!: (result: { ok: boolean; error?: string }) => void;
-  const completion = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+  let resolveCompletion!: (result: { ok: boolean; error?: string; interrupted?: boolean }) => void;
+  const completion = new Promise<{ ok: boolean; error?: string; interrupted?: boolean }>((resolve) => {
     resolveCompletion = (result) => {
       if (settled) return;
       settled = true;
@@ -1309,7 +1367,7 @@ async function beginAudioBlobPlayback(
       resolve(result);
     };
   });
-  const settleFromExternal = (result: { ok: boolean; error?: string }) => {
+  const settleFromExternal = (result: { ok: boolean; error?: string; interrupted?: boolean }) => {
     resolveCompletion(result);
   };
   activeAudioWaiter = settleFromExternal;
@@ -1331,6 +1389,105 @@ async function beginAudioBlobPlayback(
   }
 
   return { completion };
+}
+
+async function beginNativeAudioBlobPlayback(
+  nativeTts: NativeSystemTts,
+  blob: Blob,
+  gen: number,
+  abortController: AbortController,
+): Promise<{ completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> }> {
+  const base64 = await blobToBase64(blob);
+  if (playbackGeneration !== gen || abortController.signal.aborted || voiceCaptureSuppressed) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+  await ensureNativeTtsListener(nativeTts);
+  if (playbackGeneration !== gen || abortController.signal.aborted || voiceCaptureSuppressed) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  let settled = false;
+  let resolveCompletion!: (result: { ok: boolean; error?: string; interrupted?: boolean }) => void;
+  let myNativeWaiter!: (event: NativeTtsStateEvent) => void;
+  const completion = new Promise<{ ok: boolean; error?: string; interrupted?: boolean }>((resolve) => {
+    resolveCompletion = (result) => {
+      if (settled) return;
+      settled = true;
+      if (activeAudioWaiter === settleFromExternal) activeAudioWaiter = null;
+      if (nativeStateWaiter === myNativeWaiter) nativeStateWaiter = null;
+      if (activeServerNativeAudioGen === gen) {
+        activeServerNativeAudioPlugin = null;
+        activeServerNativeAudioGen = null;
+      }
+      resolve(result);
+    };
+  });
+
+  const settleFromExternal = (result: { ok: boolean; error?: string; interrupted?: boolean }) => {
+    resolveCompletion(result);
+  };
+
+  myNativeWaiter = (event) => {
+    if (playbackGeneration !== gen || abortController.signal.aborted) {
+      resolveCompletion({ ok: false });
+      return;
+    }
+    if (event.status === STREAMING_SPEECH_TTS_STATUS.STARTED) return;
+    if (event.status === STREAMING_SPEECH_TTS_STATUS.ERROR) {
+      resolveCompletion({ ok: false, error: event.message ?? 'Server TTS audio playback failed' });
+      return;
+    }
+    if (event.reason === 'interrupted') {
+      resolveCompletion({ ok: false, interrupted: true });
+      return;
+    }
+    resolveCompletion({ ok: true });
+  };
+
+  activeServerNativeAudioPlugin = nativeTts;
+  activeServerNativeAudioGen = gen;
+  activeAudioWaiter = settleFromExternal;
+  if (typeof nativeTts.addListener === 'function') {
+    nativeStateWaiter = myNativeWaiter;
+  }
+
+  try {
+    await nativeTts.playAudio!({
+      data: base64,
+      mimeType: blob.type || 'audio/mpeg',
+    });
+  } catch (err) {
+    if (isNativeUnimplementedError(err) && playbackGeneration === gen && !abortController.signal.aborted) {
+      nativePlayAudioUnsupportedPlugin = nativeTts;
+      resolveCompletion({ ok: false });
+      return beginHtmlAudioBlobPlayback(blob, gen, abortController);
+    }
+    resolveCompletion({ ok: false, error: extractServerTtsErrorMessage(err) });
+    throw err;
+  }
+
+  if (playbackGeneration !== gen || abortController.signal.aborted || voiceCaptureSuppressed) {
+    resolveCompletion({ ok: false });
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  if (typeof nativeTts.addListener !== 'function') {
+    resolveCompletion({ ok: true });
+  }
+
+  return { completion };
+}
+
+async function beginAudioBlobPlayback(
+  blob: Blob,
+  gen: number,
+  abortController: AbortController,
+): Promise<{ completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> }> {
+  const nativeTts = isNative() ? getNativeSystemTts() : null;
+  if (shouldUseNativeServerAudioPlayback(nativeTts)) {
+    return beginNativeAudioBlobPlayback(nativeTts, blob, gen, abortController);
+  }
+  return beginHtmlAudioBlobPlayback(blob, gen, abortController);
 }
 
 export function resolveTtsPreviewSample(params: {
@@ -1437,7 +1594,7 @@ async function runServerSpeechPlayback(
     return { started: false, reason: 'superseded' };
   }
 
-  let firstPlayback: { completion: Promise<{ ok: boolean; error?: string }> };
+  let firstPlayback: { completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> };
   try {
     firstPlayback = await beginAudioBlobPlayback(firstBlob, gen, abortController);
   } catch (err) {
@@ -1505,7 +1662,7 @@ async function runServerSpeechPlayback(
           setState({
             status: 'idle',
             activeMessageId: null,
-            error: result.error ?? 'Server TTS playback failed',
+            error: result.interrupted ? null : (result.error ?? 'Server TTS playback failed'),
           });
         } else if (!voiceCaptureSuppressed && pendingQueue.length > 0) {
           const next = pendingQueue.shift()!;
@@ -1646,12 +1803,21 @@ function startPlayback(
     return Promise.resolve({ started: false, reason: 'suppressed' });
   }
   cleanupActiveServerPlayback();
+  const hadPendingNativeWaiter = nativeStateWaiter !== null;
   const gen = ++playbackGeneration;
   nativeStateWaiter = null;
   clearActiveWebUtterance();
   cancelWebSpeechSynthesis();
 
   if (getTtsMode() === 'server') {
+    if (hadPendingNativeWaiter) {
+      const nativeTts = isNative() ? getNativeSystemTts() : null;
+      if (nativeTts) {
+        try {
+          void nativeTts.stopSpeaking().catch(() => { /* ignore */ });
+        } catch { /* ignore */ }
+      }
+    }
     return speakWithServerTts(segments, rate, gen, messageId);
   }
 
@@ -1715,7 +1881,7 @@ function clearActiveWebUtterance(): void {
 export async function stopSpeaking(): Promise<void> {
   pendingQueue.length = 0;
   playbackGeneration += 1;
-  cleanupActiveServerPlayback();
+  cleanupActiveServerPlayback({ stopNative: false });
   clearActiveWebUtterance();
   const pendingWaiter = nativeStateWaiter;
   nativeStateWaiter = null;
@@ -1736,7 +1902,8 @@ export async function __resetTtsForTests(): Promise<void> {
   voiceCaptureSuppressed = false;
   pendingQueue.length = 0;
   playbackGeneration += 1;
-  cleanupActiveServerPlayback();
+  cleanupActiveServerPlayback({ stopNative: false });
+  nativePlayAudioUnsupportedPlugin = null;
   clearActiveWebUtterance();
   cachedServerTtsConfig = null;
   cachedServerTtsVoices = null;

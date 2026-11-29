@@ -1,0 +1,124 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+let scratchDir = '';
+afterEach(async () => {
+  if (scratchDir) {
+    await rm(scratchDir, { recursive: true, force: true });
+    scratchDir = '';
+  }
+});
+
+describe('iOS background & lock-screen TTS contract', () => {
+  it('declares UIBackgroundModes audio alongside remote-notification in Info.plist', async () => {
+    const infoPlistUrl = new URL('../../web/ios/App/App/Info.plist', import.meta.url);
+    const plist = await readFile(infoPlistUrl, 'utf8');
+    expect(plist).toContain('<key>UIBackgroundModes</key>');
+    expect(plist).toContain('<string>remote-notification</string>');
+    expect(plist).toContain('<string>audio</string>');
+
+    if (process.platform === 'darwin') {
+      const { stdout } = await execFileAsync('plutil', ['-lint', infoPlistUrl.pathname]);
+      expect(stdout).toContain('OK');
+    }
+  });
+
+  it('implements AVAudioPlayerDelegate, playAudio, and unified stop/isSpeaking in StreamingSpeechPlugin.swift', async () => {
+    const swiftUrl = new URL(
+      '../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift',
+      import.meta.url,
+    );
+    const source = await readFile(swiftUrl, 'utf8');
+
+    expect(source).toContain('AVAudioPlayerDelegate');
+    expect(source).toContain('CAPPluginMethod(name: "playAudio", returnType: CAPPluginReturnPromise)');
+    expect(source).toContain('@objc public func playAudio(_ call: CAPPluginCall)');
+    expect(source).toContain('audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool)');
+    expect(source).toContain('audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?)');
+    expect(source).toContain('(audioPlayer?.isPlaying ?? false)');
+  });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'executes Swift TtsBackgroundLifecyclePolicy, TtsAudioSessionReleasePolicy, and TtsAudioPayloadValidator',
+    async () => {
+      const swiftUrl = new URL(
+        '../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift',
+        import.meta.url,
+      );
+      const source = await readFile(swiftUrl, 'utf8');
+      const start = source.indexOf('enum TtsLifecycleEvent: Equatable {');
+      const end = source.indexOf('/// Pure Foundation/Dispatch session coordinator');
+      expect(start).toBeGreaterThan(0);
+      expect(end).toBeGreaterThan(start);
+      const slice = source.slice(start, end);
+
+      scratchDir = await mkdtemp(join(tmpdir(), 'imcodes-ios-bg-tts-'));
+      const swiftFile = join(scratchDir, 'TtsPolicyCheck.swift');
+      const binFile = join(scratchDir, 'tts-policy-check');
+
+      await writeFile(
+        swiftFile,
+        `import Foundation
+
+${slice}
+
+func require(_ cond: @autoclosure () -> Bool, _ msg: String) {
+    if !cond() {
+        FileHandle.standardError.write(Data(("FAIL: " + msg + "\\n").utf8))
+        exit(1)
+    }
+}
+
+// 1. Inter-segment natural finish defers session release briefly; explicit stop/error/interruption/preempt release immediately.
+require(
+    TtsAudioSessionReleasePolicy.decide(reason: .naturalFinish)
+        == .deferRelease(delaySeconds: TtsAudioSessionReleasePolicy.interSegmentGraceSeconds),
+    "naturalFinish must defer session release"
+)
+require(
+    TtsAudioSessionReleasePolicy.interSegmentGraceSeconds > 0
+        && TtsAudioSessionReleasePolicy.interSegmentGraceSeconds <= 2.0,
+    "interSegmentGraceSeconds must be bounded within (0, 2.0]"
+)
+for reason in [TtsPlaybackStopReason.explicitStop, .cancelled, .audioSessionInterruption, .playbackError, .capturePreempted] {
+    require(
+        TtsAudioSessionReleasePolicy.decide(reason: reason) == .releaseImmediately,
+        "reason \\(reason) must release AVAudioSession immediately"
+    )
+}
+
+// 2. Route change oldDeviceUnavailable stops active TTS only.
+require(TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(reasonRawValue: 2, isTtsActive: true), "headphone unplug must stop active TTS")
+require(!TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(reasonRawValue: 2, isTtsActive: false), "headphone unplug when idle must not trigger TTS stop")
+require(!TtsBackgroundLifecyclePolicy.shouldStopTtsOnRouteChange(reasonRawValue: 1, isTtsActive: true), "new device available must not stop TTS")
+
+// 3. Payload validator rejects empty/invalid/oversized payloads and accepts valid base64 bytes.
+require(TtsAudioPayloadValidator.decodeBase64Audio(nil) == .failure(.empty), "nil must fail with empty")
+require(TtsAudioPayloadValidator.decodeBase64Audio("   ") == .failure(.empty), "whitespace must fail with empty")
+require(TtsAudioPayloadValidator.decodeBase64Audio("not!valid!base64") == .failure(.invalidBase64), "invalid base64 must fail")
+let overChars = ((TtsAudioPayloadValidator.maxDecodedBytes + 2) / 3) * 4 + 1028
+require(
+    TtsAudioPayloadValidator.decodeBase64Audio(String(repeating: "A", count: overChars))
+        == .failure(.tooLarge(maxBytes: TtsAudioPayloadValidator.maxDecodedBytes)),
+    "oversized payload must fail cleanly"
+)
+let sample = Data([0x49, 0x44, 0x33, 0x03])
+require(TtsAudioPayloadValidator.decodeBase64Audio(sample.base64EncodedString()) == .success(sample), "valid base64 must decode")
+
+print("IOS_BACKGROUND_TTS_SWIFT:PASS")
+`,
+      );
+
+      await execFileAsync('swiftc', ['-swift-version', '5', swiftFile, '-o', binFile], { timeout: 120_000 });
+      const { stdout } = await execFileAsync(binFile, [], { timeout: 30_000 });
+      expect(stdout.trim()).toBe('IOS_BACKGROUND_TTS_SWIFT:PASS');
+    },
+    180_000,
+  );
+});

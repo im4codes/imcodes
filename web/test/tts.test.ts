@@ -496,6 +496,9 @@ describe('server TTS playback', () => {
   afterEach(async () => {
     const tts = await import('../src/tts.js');
     await tts.__resetTtsForTests();
+    mocks.nativePlatform = false;
+    mocks.pluginAvailable = false;
+    mocks.streamingPlugin = {};
     globalThis.fetch = realFetch;
     URL.createObjectURL = realCreateObjectURL;
     URL.revokeObjectURL = realRevokeObjectURL;
@@ -1215,5 +1218,150 @@ describe('server TTS playback', () => {
     const result = await speakPromise;
     expect(result.started).toBe(false);
     expect(tts.getTtsState().status).toBe('idle');
+  });
+
+  it('routes server TTS audio through native playAudio on iOS across segments, large blobs, preemption, interruption, and errors, while falling back to Audio on Android/UNIMPLEMENTED', async () => {
+    mocks.nativePlatform = true;
+    mocks.pluginAvailable = true;
+    let platform = 'ios';
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => mocks.nativePlatform,
+      isPluginAvailable: () => mocks.pluginAvailable,
+      getPlatform: () => platform,
+    });
+    let ttsListener: ((event: { status: string; message?: string; reason?: string }) => void) | null = null;
+    const playAudioSpy = vi.fn().mockResolvedValue(undefined);
+    const nativeStopSpeaking = vi.fn().mockResolvedValue(undefined);
+    mocks.streamingPlugin = {
+      speak: vi.fn().mockResolvedValue(undefined),
+      playAudio: playAudioSpy,
+      stopSpeaking: nativeStopSpeaking,
+      addListener: vi.fn(async (_event: string, cb: (event: { status: string; message?: string; reason?: string }) => void) => {
+        ttsListener = cb;
+        return { remove: vi.fn().mockResolvedValue(undefined) };
+      }),
+    };
+
+    const createObjectUrlSpy = vi.fn(() => 'blob:mock/should-not-be-used');
+    URL.createObjectURL = createObjectUrlSpy;
+    const htmlAudioCtor = vi.fn();
+    vi.stubGlobal('Audio', htmlAudioCtor);
+
+    // Include a >200 KiB payload with .arrayBuffer() to exercise chunked Uint8Array base64 encoding
+    // without overflowing the JS call stack, alongside standard Response/Blob objects.
+    const largeBytes = new Uint8Array(200 * 1024);
+    for (let i = 0; i < largeBytes.length; i++) largeBytes[i] = i & 0xff;
+    let fetchCount = 0;
+    globalThis.fetch = vi.fn(async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          blob: async () => ({
+            type: 'audio/mpeg',
+            size: largeBytes.byteLength,
+            arrayBuffer: async () => largeBytes.buffer.slice(0),
+          } as unknown as Blob),
+        } as unknown as Response;
+      }
+      const body = new Uint8Array([0x49, 0x44, 0x33, fetchCount]);
+      return new Response(new Blob([body], { type: 'audio/mpeg' }), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    }) as typeof fetch;
+
+    const tts = await import('../src/tts.js');
+    tts.setTtsMode('server');
+
+    // 1. Multi-segment server playback uses native playAudio and advances sequentially.
+    const res = await tts.speakText('第一句中文。 Second sentence in English.', { messageId: 'ios-srv-1' });
+    expect(res).toEqual({ started: true });
+    expect(tts.getTtsState()).toEqual({ status: 'speaking', activeMessageId: 'ios-srv-1', error: null });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(1));
+    expect(createObjectUrlSpy).not.toHaveBeenCalled();
+    expect(htmlAudioCtor).not.toHaveBeenCalled();
+    const firstArg = playAudioSpy.mock.calls[0]![0] as { data: string; mimeType?: string };
+    expect(firstArg.mimeType).toBe('audio/mpeg');
+    expect(Buffer.from(firstArg.data, 'base64').byteLength).toBe(largeBytes.byteLength);
+
+    ttsListener?.({ status: 'started' });
+    expect(tts.getTtsState().status).toBe('speaking');
+    ttsListener?.({ status: 'stopped' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(2));
+    ttsListener?.({ status: 'stopped' });
+    await vi.waitFor(() => expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null }));
+
+    // 2. Interrupting active message with a new message stops old native playback and drains cleanly.
+    await tts.speakText('First interrupting. Second part.', { messageId: 'ios-srv-2' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(3));
+    const preemptRes = await tts.speakText('Replacement message.', { messageId: 'ios-srv-3' });
+    expect(preemptRes).toEqual({ started: true });
+    expect(nativeStopSpeaking).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(4));
+    expect(tts.getTtsState()).toEqual({ status: 'speaking', activeMessageId: 'ios-srv-3', error: null });
+
+    // 3. stopSpeaking() stops native audio and resets to idle without duplicate stopSpeaking call.
+    await tts.stopSpeaking();
+    expect(nativeStopSpeaking).toHaveBeenCalledTimes(2);
+    expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null });
+
+    // 4. setTtsVoiceCaptureActive(true) stops active native server audio immediately.
+    await tts.speakText('Stop when mic starts.', { messageId: 'ios-srv-mic' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(5));
+    tts.setTtsVoiceCaptureActive(true);
+    await vi.waitFor(() => expect(nativeStopSpeaking).toHaveBeenCalledTimes(3));
+    expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null });
+    tts.setTtsVoiceCaptureActive(false);
+
+    // 5. Audio interruption (reason: 'interrupted') stops remaining segments and resets to idle cleanly without error.
+    await tts.speakText('Segment one. Segment two.', { messageId: 'ios-srv-int' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(6));
+    ttsListener?.({ status: 'stopped', reason: 'interrupted' });
+    await vi.waitFor(() => expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null }));
+    expect(playAudioSpy).toHaveBeenCalledTimes(6);
+
+    // 6. Native error event surfaces error and settles idle.
+    await tts.speakText('Broken audio.', { messageId: 'ios-srv-err' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(7));
+    ttsListener?.({ status: 'error', message: 'Audio decode failed' });
+    await vi.waitFor(() => expect(tts.getTtsState()).toEqual({
+      status: 'idle',
+      activeMessageId: null,
+      error: 'Audio decode failed',
+    }));
+
+    // 7. UNIMPLEMENTED playAudio (older shell) AND Android platform fall back transparently to HTMLAudioElement.
+    const audioInstances: Array<{ onended: (() => void) | null }> = [];
+    vi.stubGlobal('Audio', class {
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      play = vi.fn(async () => {});
+      pause = vi.fn();
+      src = '';
+      constructor(src = '') {
+        this.src = src;
+        audioInstances.push(this);
+      }
+    });
+    URL.createObjectURL = vi.fn(() => 'blob:mock/fallback-1');
+    URL.revokeObjectURL = vi.fn();
+    playAudioSpy.mockRejectedValueOnce(Object.assign(new Error('not implemented'), { code: 'UNIMPLEMENTED' }));
+
+    const fallbackRes = await tts.speakText('Older iOS fallback.', { messageId: 'ios-old-1' });
+    expect(fallbackRes).toEqual({ started: true });
+    await vi.waitFor(() => expect(audioInstances).toHaveLength(1));
+    audioInstances[0]!.onended?.();
+    await vi.waitFor(() => expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null }));
+
+    platform = 'android';
+    playAudioSpy.mockClear();
+    const androidRes = await tts.speakText('Android direct HTMLAudio.', { messageId: 'android-srv-1' });
+    expect(androidRes).toEqual({ started: true });
+    await vi.waitFor(() => expect(audioInstances).toHaveLength(2));
+    expect(playAudioSpy).not.toHaveBeenCalled();
+    audioInstances[1]!.onended?.();
+    await vi.waitFor(() => expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null }));
   });
 });
