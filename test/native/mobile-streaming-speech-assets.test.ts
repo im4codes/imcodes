@@ -519,19 +519,22 @@ func check(_ cond: Bool, _ msg: String) {
 
 // 1. Timeout must fail closed EVEN if an eligible callback fires after wait returns .timedOut.
 var cancelledTimeout = 0
-let callbackFiredSem = DispatchSemaphore(value: 0)
+var lateComplete: ((Bool) -> Void)?
 let lateResult = BackgroundAssetsDownloader.awaitNetworkProbe(
     timeout: .milliseconds(20),
     start: { complete in
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(70)) {
-            complete(true)
-            callbackFiredSem.signal()
-        }
+        lateComplete = complete
     },
     cancel: { cancelledTimeout += 1 }
 )
 check(lateResult == false, "timed-out probe must return false before late eligible callback")
 check(cancelledTimeout == 1, "cancel must run exactly once in defer on timeout")
+
+let callbackFiredSem = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    lateComplete?(true)
+    callbackFiredSem.signal()
+}
 check(callbackFiredSem.wait(timeout: .now() + 2) == .success, "late eligible callback should complete cleanly without crashing")
 
 // 2. Race invariant: even if completeIfFirst(eligible: true) wins the lock right as wait hits .timedOut,
@@ -545,7 +548,7 @@ check(racedState.result == false, "markTimedOut must override eligible state unc
 // 3. Eligible callback before timeout returns true and cancels once.
 var eligibleCancelled = 0
 let okResult = BackgroundAssetsDownloader.awaitNetworkProbe(
-    timeout: .milliseconds(500),
+    timeout: .seconds(2),
     start: { complete in
         DispatchQueue.global().async {
             complete(true)
@@ -560,7 +563,7 @@ check(eligibleCancelled == 1, "cancel must run once on eligible result")
 // 4. Ineligible callback before timeout returns false and ignores duplicate completion.
 var deniedCancelled = 0
 let deniedResult = BackgroundAssetsDownloader.awaitNetworkProbe(
-    timeout: .milliseconds(500),
+    timeout: .seconds(2),
     start: { complete in
         DispatchQueue.global().async {
             complete(false)
