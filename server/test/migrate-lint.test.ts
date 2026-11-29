@@ -692,8 +692,9 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     mkdirSync(primaryEeDir, { recursive: true });
     mkdirSync(secondChild, { recursive: true });
     mkdirSync(secondEeDir, { recursive: true });
-    writeFileSync(join(primaryEeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE ee_primary(id INT);');
-    writeFileSync(join(secondEeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE ee_second(id INT);');
+    writeFileSync(join(primaryEeDir, 'ee_001_enterprise_core.sql'), 'SELECT 2;');
+    const secondSql = 'SELECT 3;';
+    writeFileSync(join(secondEeDir, 'ee_001_enterprise_core.sql'), secondSql);
     symlinkSync(secondChild, join(layoutRoot, 'link'));
 
     const missingDotDot = `${layoutRoot}/missing/../migrations`;
@@ -705,6 +706,24 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       schemaCompat: [1, 1],
       registerRoutes() {},
     };
+
+    // (c) Same physical directory (`secondEeDir`) configured via two aliases (`symlinkDotDot` vs `secondEeDir`)
+    //     in BOTH orders must deduplicate to 1 migration and read SQL/checksum from canonical `secondEeDir` (SELECT 3;),
+    //     NEVER lexically folding `link/..` to outer `primaryEeDir` (SELECT 2;).
+    for (const samePhysicalPair of [
+      [symlinkDotDot, secondEeDir],
+      [secondEeDir, symlinkDotDot],
+    ]) {
+      const startupSameOpts = buildStartupMigrationOptions(
+        { IMCODES_ENTERPRISE_MIGRATIONS_DIR: samePhysicalPair[0] },
+        { ...primaryPlugin, migrationsDir: samePhysicalPair[1] },
+      );
+      const discovered = await discoverMigrations({ ...startupSameOpts, publicDir: pubDir });
+      expect(discovered.map((m) => m.file)).toEqual(['001_init.sql', 'ee_001_enterprise_core.sql']);
+      const eeEntry = discovered.find((m) => m.file === 'ee_001_enterprise_core.sql')!;
+      expect(eeEntry.sql).toBe(secondSql);
+      expect(eeEntry.checksum).toBe(computeMigrationChecksum(secondSql));
+    }
 
     const noopDb = {
       async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {

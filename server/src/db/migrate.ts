@@ -445,6 +445,7 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
   const seenExtraDirs = new Set<string>();
 
   const publicFiles = sortMigrations((await readdir(publicDir)).filter(isMigrationFile));
+  const canonicalPublicDir = await realpath(publicDir);
   for (const file of publicFiles) {
     if (parsePublicMigrationNumber(file) === null) {
       throw new Error(
@@ -458,7 +459,7 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
     throw new DuplicateMigrationPrefixError('public', pubDups[0].prefixNumber, pubDups[0].files);
   }
 
-  const enterpriseMeta: Array<{ file: string; dir: string }> = [];
+  const enterpriseMeta: Array<{ file: string; dir: string; readDir: string }> = [];
   for (const dir of extraDirs) {
     let dirStat;
     let canonicalDir: string;
@@ -481,8 +482,8 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
     }
     seenExtraDirs.add(canonicalDir);
 
-    const entries = await readdir(dir);
-    const dirEntries: Array<{ file: string; dir: string }> = [];
+    const entries = await readdir(canonicalDir);
+    const dirEntries: Array<{ file: string; dir: string; readDir: string }> = [];
     for (const file of entries) {
       if (!isEnterpriseMigrationFile(file)) continue;
       if (parseEnterpriseMigrationNumber(file) === null) {
@@ -496,7 +497,7 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
         );
       }
       seenFiles.set(file, dir);
-      dirEntries.push({ file, dir });
+      dirEntries.push({ file, dir, readDir: canonicalDir });
     }
     if (options?.requireEnterpriseMigrations && dirEntries.length === 0) {
       throw new Error(
@@ -518,14 +519,19 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
     throw new DuplicateMigrationPrefixError('enterprise', eeDups[0].prefixNumber, eeDups[0].files);
   }
 
-  const orderedMeta: Array<{ file: string; dir: string; source: 'public' | 'enterprise' }> = [
-    ...publicFiles.map((file) => ({ file, dir: publicDir, source: 'public' as const })),
+  const orderedMeta: Array<{ file: string; dir: string; readDir: string; source: 'public' | 'enterprise' }> = [
+    ...publicFiles.map((file) => ({
+      file,
+      dir: publicDir,
+      readDir: canonicalPublicDir,
+      source: 'public' as const,
+    })),
     ...sortedEnterprise.map((e) => ({ ...e, source: 'enterprise' as const })),
   ];
 
   const discovered: DiscoveredMigration[] = [];
   for (const item of orderedMeta) {
-    const sql = await readFile(join(item.dir, item.file), 'utf-8');
+    const sql = await readFile(join(item.readDir, item.file), 'utf-8');
     discovered.push({
       file: item.file,
       dir: item.dir,
