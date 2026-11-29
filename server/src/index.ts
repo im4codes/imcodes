@@ -52,14 +52,14 @@ import { gzip as gzipCallback } from 'node:zlib';
 const gzipAsync = promisify(gzipCallback);
 import { STATUS_CODES, type IncomingMessage } from 'node:http';
 
-import { loadEnv, type Env, type EnvConfig } from './env.js';
+import { loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
 import {
   disableUserEndingSessions,
   disableUserEndingSessionsTx,
   flushAllSessionTextTailCacheWrites,
 } from './db/queries.js';
-import { runMigrations } from './db/migrate.js';
+import { runMigrations, verifyMigrationsUpToDate } from './db/migrate.js';
 import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
 import { randomHex, hashPassword } from './security/crypto.js';
 import { authRoutes, initializeAuthNonceCleanup } from './routes/auth.js';
@@ -1637,10 +1637,15 @@ async function main() {
   const requireEnterpriseMigrations = Boolean(
     enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
   );
-  await runMigrations(db, {
+  const migrationOptions = {
     ...(extraMigrationDirs.length > 0 ? { extraDirs: extraMigrationDirs } : {}),
     ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
-  });
+  };
+  if (isAutoMigrateEnabled(env)) {
+    await runMigrations(db, migrationOptions);
+  } else {
+    await verifyMigrationsUpToDate(db, migrationOptions);
+  }
   await checkEnterpriseSchemaAtStartup(db, enterprisePlugin);
   if (env.BOT_ENCRYPTION_KEY?.trim()) {
     const aliasMigration = await migratePlaintextAliasesToEncrypted(db, env.BOT_ENCRYPTION_KEY);

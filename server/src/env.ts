@@ -179,6 +179,13 @@ export interface EnvConfig {
   IMCODES_ENTERPRISE_SERVER_ENTRY?: string;
   IMCODES_ENTERPRISE_MIGRATIONS_DIR?: string;
 
+  /**
+   * Controls whether the server runs pending SQL migrations on startup.
+   * Default: enabled (`true`). Set to `false` or `0` to require out-of-band CLI
+   * migrations (`migrate up`) and verify schema state fail-closed at startup.
+   */
+  IMCODES_AUTO_MIGRATE?: string;
+
   // Runtime
   NODE_ENV?: string;
   ENVIRONMENT?: string;
@@ -285,9 +292,18 @@ export function loadEnv(): EnvConfig {
     DB_STATEMENT_TIMEOUT_MS: process.env.DB_STATEMENT_TIMEOUT_MS,
     IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
     IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
+    IMCODES_AUTO_MIGRATE: process.env.IMCODES_AUTO_MIGRATE,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,
   };
+}
+
+/**
+ * True unless `IMCODES_AUTO_MIGRATE` is explicitly disabled (`false` or `0`).
+ */
+export function isAutoMigrateEnabled(env: Partial<EnvConfig>): boolean {
+  const raw = env.IMCODES_AUTO_MIGRATE?.trim().toLowerCase();
+  return raw !== 'false' && raw !== '0';
 }
 
 /**
