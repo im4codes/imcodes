@@ -445,7 +445,6 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
   const seenExtraDirs = new Set<string>();
 
   const publicFiles = sortMigrations((await readdir(publicDir)).filter(isMigrationFile));
-  const canonicalPublicDir = await realpath(publicDir);
   for (const file of publicFiles) {
     if (parsePublicMigrationNumber(file) === null) {
       throw new Error(
@@ -523,7 +522,7 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
     ...publicFiles.map((file) => ({
       file,
       dir: publicDir,
-      readDir: canonicalPublicDir,
+      readDir: publicDir,
       source: 'public' as const,
     })),
     ...sortedEnterprise.map((e) => ({ ...e, source: 'enterprise' as const })),

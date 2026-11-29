@@ -725,6 +725,21 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       expect(eeEntry.checksum).toBe(computeMigrationChecksum(secondSql));
     }
 
+    // (d) Standalone public core mode (no extraDirs) preserves exact legacy publicDir behavior (no realpath rewrite).
+    const standalonePubOuter = join(layoutRoot, 'public-migrations');
+    const standalonePubInner = join(secondRoot, 'public-migrations');
+    mkdirSync(standalonePubOuter, { recursive: true });
+    mkdirSync(standalonePubInner, { recursive: true });
+    const legacyPubSql = 'SELECT 2;';
+    writeFileSync(join(standalonePubOuter, '001_core.sql'), legacyPubSql);
+    writeFileSync(join(standalonePubInner, '001_core.sql'), 'SELECT 3;');
+    const pubStandalone = await discoverMigrations({
+      publicDir: `${layoutRoot}/link/../public-migrations`,
+    });
+    expect(pubStandalone.map((m) => m.file)).toEqual(['001_core.sql']);
+    expect(pubStandalone[0].sql).toBe(legacyPubSql);
+    expect(pubStandalone[0].checksum).toBe(computeMigrationChecksum(legacyPubSql));
+
     const noopDb = {
       async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
         return fn({
