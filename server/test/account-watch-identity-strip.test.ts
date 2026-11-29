@@ -561,4 +561,127 @@ describe('account-watch enterprise user identity strip before disconnect', () =>
     expect(bOnly.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
     expect(res).toMatchObject({ inactiveUsers: 3, daemons: 2, browserSockets: 1 });
   });
+
+  it('closes browser-only and fast daemon users before a hanging user times out, and enforces one shared sweep deadline across >8 daemon users', async () => {
+    const extraUsers: SimUser[] = [];
+    const serverOwners: Record<string, string> = {
+      'srv-browser': 'u-browser',
+      'srv-fast': 'u-fast',
+    };
+    extraUsers.push(
+      { id: 'u-browser', username: 'br', is_admin: false, status: 'active', sessions_valid_after: 0, password_must_change: false },
+      { id: 'u-fast', username: 'fast', is_admin: false, status: 'active', sessions_valid_after: 0, password_must_change: false },
+    );
+    // 9 additional hanging daemon users (> IDENTITY_STRIP_CONCURRENCY=8) to verify shared sweep deadline
+    for (let i = 0; i < 9; i += 1) {
+      const uid = `u-hang-${i}`;
+      extraUsers.push({ id: uid, username: uid, is_admin: false, status: 'active', sessions_valid_after: 0, password_must_change: false });
+      serverOwners[`srv-hang-${i}`] = uid;
+    }
+
+    const { db, users } = makeMemDb({ users: extraUsers, serverOwners });
+
+    let hangMode = false;
+    const composedFor: string[] = [];
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-sweep-deadline',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: async (_db, userId) => {
+        if (!hangMode) return makePayload('ORG', 1, 100);
+        composedFor.push(userId);
+        if (userId === 'u-fast') return null;
+        return new Promise(() => {}); // Hang for u-hang-*
+      },
+    });
+
+    const bOnly = new MockSocket();
+    WsBridge.get('srv-browser').handleBrowserConnection(bOnly as never, 'u-browser', db, false);
+    const dFast = await connectDaemon('srv-fast', db);
+    const hangDaemons: MockSocket[] = [];
+    for (let i = 0; i < 9; i += 1) {
+      hangDaemons.push(await connectDaemon(`srv-hang-${i}`, db));
+    }
+
+    hangMode = true;
+    for (const u of users.values()) u.status = 'disabled';
+    const fastTimeline: string[] = [];
+    dFast.onEvent = (ev) => fastTimeline.push(ev);
+
+    vi.useFakeTimers();
+    const sweepPromise = closeConnectionsOfInactiveUsers(db);
+    // Browser-only closes immediately on microtasks (0ms elapsed)
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(bOnly.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+
+    // Fast daemon closes as soon as its push completes (well before 2000ms hanging timeout)
+    await vi.advanceTimersByTimeAsync(10);
+    expect(dFast.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    expect(fastTimeline).toEqual(['push:deleted', `close:${ACCOUNT_WS_CLOSE_CODE}`]);
+    expect(hangDaemons.every((d) => d.closed === null)).toBe(true);
+
+    // Hanging daemons stay open until the shared 2000ms deadline, then ALL >8 users close at 2000ms
+    await vi.advanceTimersByTimeAsync(1_989);
+    expect(hangDaemons.every((d) => d.closed === null)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    const res = await sweepPromise;
+    expect(hangDaemons.every((d) => d.closed?.code === ACCOUNT_WS_CLOSE_CODE)).toBe(true);
+    expect(res).toEqual({ inactiveUsers: 11, browserSockets: 1, daemons: 10 });
+    // Batch 2 (9th hanging user) did not wait an extra 2000ms; budget expired at 2000ms.
+    expect(composedFor.length).toBeLessThanOrEqual(9);
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  it('aborts late broadcast from a timed-out strip so a reconnected daemon never receives a stale deleted frame', async () => {
+    const { db, users } = makeMemDb({
+      users: [{ id: 'target-1', username: 't1', is_admin: false, status: 'active', sessions_valid_after: 0, password_must_change: false }],
+      serverOwners: { 'srv-1': 'target-1' },
+    });
+
+    let resolveLateDisableCompose!: (v: EffectiveUserIdentityPayload | null) => void;
+    let mode: 'initial' | 'hang_disable' | 'restored' = 'initial';
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-late-abort',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      composeEffectiveUserIdentity: () => {
+        if (mode === 'hang_disable') {
+          return new Promise<EffectiveUserIdentityPayload | null>((resolve) => {
+            resolveLateDisableCompose = resolve;
+          });
+        }
+        return Promise.resolve(makePayload('CURRENT', 2, 200));
+      },
+    });
+
+    const oldDaemon = await connectDaemon('srv-1', db);
+    expect(oldDaemon.userPushes().at(-1)).toMatchObject({ scope: 'user', content: 'CURRENT' });
+
+    // Disable triggers strip that hangs past the 2000ms timeout
+    mode = 'hang_disable';
+    users.get('target-1')!.status = 'disabled';
+    vi.useFakeTimers();
+    const revokePromise = revokeAccountEverywhere(db, 'target-1', { kind: 'disable', notifyPg: false });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await revokePromise;
+    expect(oldDaemon.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    vi.clearAllTimers();
+    vi.useRealTimers();
+
+    // Account is restored and new daemon connects on the same serverId, receiving CURRENT
+    mode = 'restored';
+    users.get('target-1')!.status = 'active';
+    const newDaemon = await connectDaemon('srv-1', db);
+    expect(newDaemon.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'CURRENT' }),
+    ]);
+
+    // Now the old timed-out compose resolves with null -> MUST abort before broadcast!
+    resolveLateDisableCompose(null);
+    await flushAsync();
+    expect(newDaemon.userPushes()).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'CURRENT' }),
+    ]);
+  });
 });

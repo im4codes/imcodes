@@ -44,21 +44,39 @@ function hasOnlineFullDaemonForUser(
   return false;
 }
 
+class IdentityStripTimeoutAbortError extends Error {
+  constructor() {
+    super('identity strip aborted after timeout');
+    this.name = 'IdentityStripTimeoutAbortError';
+  }
+}
+
 async function stripComposedUserIdentityBeforeDisconnect(
   db: Database,
   userId: string,
   bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
   timeoutMs: number = IDENTITY_STRIP_PUSH_TIMEOUT_MS,
 ): Promise<void> {
-  if (!userId) return;
+  if (!userId || timeoutMs <= 0) return;
   if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity !== 'function') return;
   if (!hasOnlineFullDaemonForUser(userId, bridges)) return;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let expired = false;
   try {
-    const pushPromise = WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId);
+    const pushPromise = WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId, {
+      resolveExcludeServerId: () => {
+        if (expired) {
+          throw new IdentityStripTimeoutAbortError();
+        }
+        return undefined;
+      },
+    });
     const timeoutPromise = new Promise<'timed_out'>((resolve) => {
-      timer = setTimeout(() => resolve('timed_out'), timeoutMs);
+      timer = setTimeout(() => {
+        expired = true;
+        resolve('timed_out');
+      }, timeoutMs);
       timer.unref?.();
     });
     const outcome = await Promise.race([
@@ -66,12 +84,15 @@ async function stripComposedUserIdentityBeforeDisconnect(
       timeoutPromise,
     ]);
     if (outcome === 'timed_out') {
-      // Prevent late unhandled rejection if the underlying push rejects after timeout.
+      expired = true;
+      // Prevent late unhandled rejection when pushPromise throws IdentityStripTimeoutAbortError or rejects later.
       void pushPromise.catch(() => {});
       logger.warn({ userId, timeoutMs }, 'timed out pushing stripped user identity before disconnect');
     }
   } catch (err) {
-    logger.warn({ err, userId }, 'failed to push stripped user identity before disconnect');
+    if (!(err instanceof IdentityStripTimeoutAbortError)) {
+      logger.warn({ err, userId }, 'failed to push stripped user identity before disconnect');
+    }
   } finally {
     if (timer) {
       clearTimeout(timer);
@@ -95,23 +116,33 @@ export interface RevokeAccountEverywhereOptions {
   notifyPg?: boolean;
 }
 
+function closeInactiveUserConnectionsForSet(
+  targets: ReadonlySet<string>,
+  bridges: readonly WsBridge[],
+  reason: string,
+): { browserSockets: number; daemons: number } {
+  if (targets.size === 0) return { browserSockets: 0, daemons: 0 };
+  let browserSockets = 0;
+  let daemons = 0;
+  browserSockets += globalTaskHub.closeInactiveUserSockets(targets);
+  browserSockets += pushStreamHub.closeInactiveUsers(targets);
+  browserSockets += remoteVoiceHub.closeInactiveUserSockets(targets);
+  for (const bridge of bridges) {
+    const closed = bridge.closeConnectionsOfUsers(targets, reason);
+    browserSockets += closed.browserSockets;
+    if (closed.daemon) daemons += 1;
+  }
+  return { browserSockets, daemons };
+}
+
 function closeAllUserConnectionsLocally(
   userId: string,
   bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
   reason: string = userStatusDenialCode(USER_STATUS.DISABLED),
 ): AccountWatchResult {
   if (!userId) return { inactiveUsers: 0, browserSockets: 0, daemons: 0 };
-  const inactive = new Set([userId]);
-  const result: AccountWatchResult = { inactiveUsers: 1, browserSockets: 0, daemons: 0 };
-  result.browserSockets += globalTaskHub.closeInactiveUserSockets(inactive);
-  result.browserSockets += pushStreamHub.closeInactiveUsers(inactive);
-  result.browserSockets += remoteVoiceHub.closeInactiveUserSockets(inactive);
-  for (const bridge of bridges) {
-    const closed = bridge.closeConnectionsOfUsers(inactive, reason);
-    result.browserSockets += closed.browserSockets;
-    if (closed.daemon) result.daemons += 1;
-  }
-  return result;
+  const closed = closeInactiveUserConnectionsForSet(new Set([userId]), [...bridges], reason);
+  return { inactiveUsers: 1, ...closed };
 }
 
 /**
@@ -261,22 +292,49 @@ export async function closeConnectionsOfInactiveUsers(
   const inactive = await findInactiveUsers(db, liveIds);
   const result: AccountWatchResult = { inactiveUsers: inactive.size, browserSockets: 0, daemons: 0 };
   if (inactive.size > 0) {
-    if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
-      const daemonUsers = [...inactive].filter((uid) => hasOnlineFullDaemonForUser(uid, all));
+    const reason = userStatusDenialCode(USER_STATUS.DISABLED);
+    const hasCompose = typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function';
+    const daemonUsers = hasCompose
+      ? [...inactive].filter((uid) => hasOnlineFullDaemonForUser(uid, all))
+      : [];
+    const daemonUserSet = new Set(daemonUsers);
+    const immediateCloseUsers = new Set([...inactive].filter((uid) => !daemonUserSet.has(uid)));
+    if (immediateCloseUsers.size > 0) {
+      const closed = closeInactiveUserConnectionsForSet(immediateCloseUsers, all, reason);
+      result.browserSockets += closed.browserSockets;
+      result.daemons += closed.daemons;
+    }
+
+    if (daemonUsers.length > 0) {
+      // Single shared absolute deadline across all batches so safety eviction never accumulates across >8 users.
+      const deadlineAt = Date.now() + IDENTITY_STRIP_PUSH_TIMEOUT_MS;
+      const closedDaemonUsers = new Set<string>();
       for (let i = 0; i < daemonUsers.length; i += IDENTITY_STRIP_CONCURRENCY) {
+        const remainingBatchMs = deadlineAt - Date.now();
+        if (remainingBatchMs <= 0) break;
         const batch = daemonUsers.slice(i, i + IDENTITY_STRIP_CONCURRENCY);
         await Promise.allSettled(
-          batch.map((uid) => stripComposedUserIdentityBeforeDisconnect(db, uid, all)),
+          batch.map(async (uid) => {
+            const budgetMs = Math.max(0, deadlineAt - Date.now());
+            try {
+              if (budgetMs > 0) {
+                await stripComposedUserIdentityBeforeDisconnect(db, uid, all, budgetMs);
+              }
+            } finally {
+              closedDaemonUsers.add(uid);
+              const closed = closeInactiveUserConnectionsForSet(new Set([uid]), all, reason);
+              result.browserSockets += closed.browserSockets;
+              result.daemons += closed.daemons;
+            }
+          }),
         );
       }
-    }
-    result.browserSockets += globalTaskHub.closeInactiveUserSockets(inactive);
-    result.browserSockets += pushStreamHub.closeInactiveUsers(inactive);
-    result.browserSockets += remoteVoiceHub.closeInactiveUserSockets(inactive);
-    for (const bridge of all) {
-      const closed = bridge.closeConnectionsOfUsers(inactive, userStatusDenialCode(USER_STATUS.DISABLED));
-      result.browserSockets += closed.browserSockets;
-      if (closed.daemon) result.daemons += 1;
+      const unclosed = new Set(daemonUsers.filter((uid) => !closedDaemonUsers.has(uid)));
+      if (unclosed.size > 0) {
+        const closed = closeInactiveUserConnectionsForSet(unclosed, all, reason);
+        result.browserSockets += closed.browserSockets;
+        result.daemons += closed.daemons;
+      }
     }
     logger.warn({ ...result }, 'closed live connections of accounts that may no longer act');
   }
