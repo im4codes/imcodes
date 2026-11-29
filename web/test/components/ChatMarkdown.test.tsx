@@ -1099,5 +1099,23 @@ describe('streaming render mode', () => {
     ]);
     fireEvent.click(curlLinks[0]!);
     expect(onUrlClick).toHaveBeenCalledWith('https://example.com/report.pdf');
+
+    const cjkColonPath = render(
+      <ChatMarkdown
+        text="查看 `/home/user/报告：最终稿.pdf`"
+        onPathClick={onPathClick}
+        onDownload={onDownload}
+      />,
+    );
+    const cjkColonLinks = Array.from(cjkColonPath.container.querySelectorAll('.chat-path-link'));
+    const cjkColonDls = Array.from(cjkColonPath.container.querySelectorAll('.chat-dl-btn'));
+    expect(cjkColonLinks.map((el) => el.textContent)).toEqual(['/home/user/报告：最终稿.pdf']);
+    expect(cjkColonDls).toHaveLength(1);
+    onPathClick.mockClear();
+    onDownload.mockClear();
+    fireEvent.click(cjkColonLinks[0]!);
+    fireEvent.click(cjkColonDls[0]!);
+    expect(onPathClick).toHaveBeenCalledWith('/home/user/报告：最终稿.pdf');
+    expect(onDownload).toHaveBeenCalledWith('/home/user/报告：最终稿.pdf');
   });
 });

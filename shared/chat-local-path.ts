@@ -676,11 +676,8 @@ export function resolveDelimitedChatFileReference(
   if (containsHardNonLocalReference(trimmed)) return null;
   const normalized = normalizeChatFileReference(trimmed);
   if (!normalized || !isValidChatFileReference(normalized, options)) return null;
-  if (hasExplicitLocalPathPrefix(trimmed) && (/[/\\]\s/.test(trimmed) || trimmed.includes('：'))) {
-    return null;
-  }
   const basename = normalized.split(/[/\\]/).pop() ?? '';
-  const lastBasenameToken = basename.split(/\s+/).pop() ?? '';
+  const lastBasenameToken = basename.split(/[\s：]+/).pop() ?? '';
   if (lastBasenameToken && isLikelyDomainPath(lastBasenameToken)) return null;
   return normalized;
 }
@@ -692,6 +689,7 @@ export function resolveDelimitedChatFileReference(
  */
 function tryMatchStandaloneExplicitLocalPath(text: string): ChatFileReferenceMatch | null {
   if (!text || !hasExplicitLocalPathPrefix(text) || /[<>"|]/.test(text)) return null;
+  if (/[/\\]\s/.test(text) || text.includes('：')) return null;
   const path = resolveDelimitedChatFileReference(text);
   if (!path) return null;
   ROOTED_FILE_REFERENCE_RE.lastIndex = 0;

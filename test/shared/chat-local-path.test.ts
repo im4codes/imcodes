@@ -10,6 +10,7 @@ import {
   isLikelyDomainPath,
   isValidChatFileReference,
   normalizeChatFileReference,
+  resolveDelimitedChatFileReference,
 } from '../../shared/chat-local-path.js';
 
 const USER_REPORT_DOMAINS = [
@@ -252,5 +253,15 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(extractChatFileReferences(
       '/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn、store.steampowered.com',
     )).toEqual([]);
+    expect(extractChatFileReferences(
+      '`/opt/mimic/ 伪装白名单 Host：slardar-Cd.feishu.cn`',
+    )).toEqual([]);
+    expect(resolveDelimitedChatFileReference('/home/user/报告：最终稿.pdf', { allowSpaces: true })).toBe(
+      '/home/user/报告：最终稿.pdf',
+    );
+    expect(extractChatFileReferences('`/home/user/报告：最终稿.pdf`')).toEqual([
+      '/home/user/报告：最终稿.pdf',
+    ]);
+    expect(resolveDelimitedChatFileReference('/usr/bin/curl https://example.com/report.pdf', { allowSpaces: true })).toBeNull();
   });
 });
