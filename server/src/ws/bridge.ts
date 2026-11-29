@@ -289,6 +289,8 @@ import {
   isMemoryManagementResponseType,
 } from '../../../shared/memory-ws.js';
 import { SESSION_IDENTITY_WS, SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS } from '../../../shared/session-identity-ws.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import type { EffectiveUserIdentityPayload } from '../enterprise-contract.js';
 import {
   getSessionIdentityProfile as getServerSessionIdentityProfile,
   upsertSessionIdentityProfile as upsertServerSessionIdentityProfile,
@@ -6736,9 +6738,17 @@ export class WsBridge {
           // with a stale copy gets the current one either way.
           postAuthTasks.push((async () => {
             try {
-              const userProfile = await getServerSessionIdentityProfile(db, authUserId, 'user', '');
+              const effective = await WsBridge.resolveEffectiveUserIdentity(db, authUserId);
               if (!isCurrentAuthConnection()) return;
-              if (userProfile && userProfile.content) this.sendSessionIdentityUserPush(userProfile);
+              if (effective && effective.content) {
+                this.sendSessionIdentityUserPush(effective);
+              } else if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
+                this.sendToDaemon(JSON.stringify({
+                  type: SESSION_IDENTITY_WS.PUSH,
+                  scope: 'user',
+                  deleted: true,
+                }));
+              }
             } catch (err) {
               logger.warn({ err, serverId: this.serverId }, 'failed to push user identity on daemon auth');
             }
@@ -15551,6 +15561,43 @@ export class WsBridge {
    * right now gets the current content on its next connect instead (see
    * handleDaemonConnection).
    */
+  static async resolveEffectiveUserIdentity(
+    db: Database,
+    userId: string,
+    preloadedPersonal?: EffectiveUserIdentityPayload | null,
+  ): Promise<EffectiveUserIdentityPayload | null> {
+    const personal = preloadedPersonal !== undefined
+      ? preloadedPersonal
+      : await getServerSessionIdentityProfile(db, userId, 'user', '');
+    const personalPayload: EffectiveUserIdentityPayload | null = personal && personal.content
+      ? {
+          content: personal.content,
+          contentHash: personal.contentHash,
+          revision: personal.revision,
+          updatedAt: personal.updatedAt,
+        }
+      : null;
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (typeof plugin?.composeEffectiveUserIdentity === 'function') {
+      const composed = await plugin.composeEffectiveUserIdentity(db, userId, personalPayload);
+      return composed && composed.content ? composed : null;
+    }
+    return personalPayload;
+  }
+
+  static async pushEffectiveUserIdentityToOnlineDaemons(
+    db: Database,
+    userId: string,
+    opts?: { preloadedPersonal?: EffectiveUserIdentityPayload | null; excludeServerId?: string },
+  ): Promise<void> {
+    const effective = await WsBridge.resolveEffectiveUserIdentity(db, userId, opts?.preloadedPersonal);
+    if (effective && effective.content) {
+      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, effective, opts?.excludeServerId);
+      return;
+    }
+    await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId, opts?.excludeServerId);
+  }
+
   static async pushSessionIdentityUserToOnlineDaemonsForUser(
     userId: string,
     profile: { content: string; contentHash: string; revision: number; updatedAt: number },
@@ -15622,18 +15669,63 @@ export class WsBridge {
     const userId = this.daemonOwnerUserId;
     if (!userId || !this.db) return;
     try {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      const hasCompose = typeof plugin?.composeEffectiveUserIdentity === 'function';
+      const hasNormalize = typeof plugin?.normalizeReportedUserIdentity === 'function';
       if (msg.deleted === true) {
         await deleteServerSessionIdentityProfile(this.db, userId, 'user', '');
+        if (hasCompose) {
+          const effective = await WsBridge.resolveEffectiveUserIdentity(this.db, userId, null);
+          if (effective && effective.content) {
+            // Do not exclude the reporting daemon so remaining org identity is restored immediately.
+            await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, effective);
+            return;
+          }
+        }
         await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(userId, this.serverId);
         return;
       }
       if (typeof msg.content !== 'string') return;
-      const content = normalizeSessionIdentityContent(msg.content);
+      const rawHash = createHash('sha256').update(msg.content, 'utf8').digest('hex');
+      const normalizedInput = hasNormalize
+        ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, msg.content)
+        : msg.content;
+      const content = normalizeSessionIdentityContent(normalizedInput);
+      const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined;
+      const source = msg.source === 'web' ? 'web' : 'mcp';
+
+      if (hasCompose || hasNormalize) {
+        let personalPayload: EffectiveUserIdentityPayload | null = null;
+        if (content.length === 0) {
+          await deleteServerSessionIdentityProfile(this.db, userId, 'user', '');
+        } else {
+          const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+          const result = await upsertServerSessionIdentityProfile(this.db, {
+            userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
+          });
+          if (result === 'revision_conflict') return;
+          personalPayload = result;
+        }
+        const effective = await WsBridge.resolveEffectiveUserIdentity(this.db, userId, personalPayload);
+        const senderMatches = Boolean(effective && effective.content === msg.content && effective.contentHash === rawHash);
+        if (effective && effective.content) {
+          await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(
+            userId,
+            effective,
+            senderMatches ? this.serverId : undefined,
+          );
+        } else {
+          await WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(
+            userId,
+            msg.content.length === 0 ? this.serverId : undefined,
+          );
+        }
+        return;
+      }
+
       const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
       const result = await upsertServerSessionIdentityProfile(this.db, {
-        userId, scope: 'user', scopeKey: '', content, contentHash,
-        source: msg.source === 'web' ? 'web' : 'mcp',
-        sourceFile: typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined,
+        userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
       });
       if (result === 'revision_conflict') return;
       await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, result, this.serverId);

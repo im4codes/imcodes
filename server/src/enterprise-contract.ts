@@ -51,6 +51,13 @@ export type EnterpriseMutationDispatchResult =
   | { outcome: 'handled'; status: number; body: Record<string, unknown> }
   | { outcome: 'deny'; status: 403 | 409 | 503; error: string };
 
+export interface EffectiveUserIdentityPayload {
+  content: string;
+  contentHash: string;
+  revision: number;
+  updatedAt: number;
+}
+
 export interface EnterpriseSchemaCompat {
   minRequiredEeMigration: number;
   maxSupportedEeMigration: number;
@@ -77,6 +84,7 @@ export interface EnterpriseHostDeps {
     userId: string,
     opts: { kind: 'disable' | 'session_reset'; sessionsValidAfter?: number },
   ) => Promise<void>;
+  pushEffectiveUserIdentityToOnlineDaemons: (db: Database, userId: string) => Promise<void>;
 }
 
 export interface EnterpriseServerPlugin {
@@ -85,6 +93,16 @@ export interface EnterpriseServerPlugin {
   readonly migrationsDir?: string;
   resolveLoginUser?: (db: Database, normalizedIdentifier: string) => Promise<DbUser | null>;
   getUserEnterpriseInfo?: (db: Database, userId: string) => Promise<EnterpriseUserSummary | null>;
+  composeEffectiveUserIdentity?: (
+    db: Database,
+    userId: string,
+    personalProfile: EffectiveUserIdentityPayload | null,
+  ) => Promise<EffectiveUserIdentityPayload | null>;
+  normalizeReportedUserIdentity?: (
+    db: Database,
+    userId: string,
+    rawContent: string,
+  ) => Promise<string>;
   handleTeamMutation?: (tx: Database, ctx: EnterpriseTeamMutationContext) => Promise<EnterpriseMutationDispatchResult>;
   handleAdminUserAction?: (db: Database, ctx: EnterpriseAdminUserActionContext) => Promise<EnterpriseMutationDispatchResult>;
   applyMachineDeskBindingInTx?: (

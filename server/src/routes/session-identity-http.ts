@@ -254,7 +254,9 @@ export async function handleSessionIdentityPut<
     if (result === 'revision_conflict') return c.json({ error: 'identity_write_failed' }, 500);
     // Deliver to every online daemon of this account over WS -- never a
     // daemon-initiated HTTP poll (owner rule, tsk_cd_identity_daemon_storage).
-    void WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(ownerUserId, result).catch(() => {});
+    void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
+      preloadedPersonal: result,
+    }).catch(() => {});
     return c.json({ profile: result });
   }
   const daemon = await callDaemonLocal(c, serverId, {
@@ -323,7 +325,11 @@ export async function handleSessionIdentityDelete<
   }
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
     const result = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, scopeKey);
-    if (result === 'deleted') void WsBridge.pushSessionIdentityUserDeleteToOnlineDaemonsForUser(ownerUserId).catch(() => {});
+    if (result === 'deleted') {
+      void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {
+        preloadedPersonal: null,
+      }).catch(() => {});
+    }
     return c.json({ deleted: result === 'deleted' });
   }
   const daemon = await callDaemonLocal(c, serverId, {

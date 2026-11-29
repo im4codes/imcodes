@@ -221,6 +221,8 @@ export function buildEnterpriseHostDeps(): EnterpriseHostDeps {
     pauseRevokedSharedCronJobs,
     revokeAllGuestLinksForOwnerTx,
     revokeAccountEverywhere,
+    pushEffectiveUserIdentityToOnlineDaemons: (db, userId) =>
+      WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId),
   };
 }
 
