@@ -582,4 +582,157 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
   });
+
+  it('refuses dispatch when a timed main share expires during claim lock wait (post-lock timestamp refresh)', async () => {
+    const startNow = Date.now();
+    const shareId = 'share-outbox-timed-main';
+    const timedUserId = 'usr-outbox-timed-part';
+    const jobId = 'job-pg-timed-main';
+    const expiresAt = startNow + 180;
+
+    await createUser(db, timedUserId);
+    await createOrUpdateShare(db, {
+      id: shareId,
+      target: { kind: 'main', serverId: SERVER_ID, sessionName: MAIN_SESSION },
+      targetUserId: timedUserId,
+      role: 'participant',
+      createdBy: OWNER_ID,
+      expiresAt,
+      now: startNow,
+    });
+    await db.execute(
+      `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, status, next_run_at, completion_policy, created_at, updated_at)
+       VALUES ($1,$2,$3,'timed-main-job','0 9 * * *',$4,'brain','{"type":"command","command":"/timed"}','active',$5,'recurring',$6,$6)`,
+      [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, startNow + 60_000, startNow],
+    );
+    await db.execute(
+      `INSERT INTO cron_job_provenance (job_id, creator_user_id, server_id, project_name, shared, created_at)
+       VALUES ($1,$2,$3,$4,TRUE,$5)`,
+      [jobId, timedUserId, SERVER_ID, PROJECT_NAME, startNow],
+    );
+
+    const bridge = WsBridge.get(SERVER_ID);
+    vi.spyOn(bridge, 'isDaemonConnected').mockReturnValue(true);
+    const sendSpy = vi.spyOn(bridge, 'sendToDaemon').mockImplementation(() => {});
+
+    const jobRow = await db.queryOne('SELECT * FROM cron_jobs WHERE id = $1', [jobId]);
+    let lockHeld!: () => void;
+    const lockHeldPromise = new Promise<void>((r) => { lockHeld = r; });
+    let releaseCommit!: () => void;
+    const releaseCommitPromise = new Promise<void>((r) => { releaseCommit = r; });
+
+    // Hold row lock on session_shares while expiresAt passes, without changing expires_at
+    const holderTx = db2.transaction(async (tx2) => {
+      await tx2.execute('UPDATE session_shares SET updated_at = updated_at WHERE id = $1', [shareId]);
+      lockHeld();
+      await releaseCommitPromise;
+    });
+    await lockHeldPromise;
+
+    // Pre-lock read sees share still active (Date.now() < expiresAt), then waits on FOR SHARE
+    const dispatchPromise = dispatchJobNow({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never, {
+      skipReload: true,
+      verifiedProvenance: { ok: true, row: { creator_user_id: timedUserId, shared: true } },
+    });
+
+    // Wait strictly past expiresAt before releasing the lock holder
+    while (Date.now() <= expiresAt + 30) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    releaseCommit();
+    await holderTx;
+
+    await expect(dispatchPromise).rejects.toThrow('share_revoked');
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    const pausedJob = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [jobId]);
+    expect(pausedJob?.status).toBe('paused');
+
+    await db.execute('DELETE FROM session_shares WHERE id = $1', [shareId]);
+    await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+    await db.execute('DELETE FROM users WHERE id = $1', [timedUserId]);
+  });
+
+  it('waits for in-flight sending -> dispatched settlement before applying fast legacy job-only receipt so older A stays intact and B gets the receipt', async () => {
+    const now = Date.now();
+    const jobId = 'job-pg-settle-barrier';
+    await db.execute(
+      `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, status, next_run_at, completion_policy, created_at, updated_at)
+       VALUES ($1,$2,$3,'settle-barrier','0 9 * * *',$4,'brain','{"type":"command","command":"/sb"}','active',$5,'recurring',$6,$6)`,
+      [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, now + 60_000, now],
+    );
+    await db.execute(
+      `INSERT INTO cron_executions (id, job_id, status, detail, created_at, trigger_kind)
+       VALUES ('exec-a-settled', $1, 'dispatched', NULL, $2, 'manual')`,
+      [jobId, now - 10_000],
+    );
+
+    const bridge = WsBridge.get(SERVER_ID);
+    const fakeWs = new FakeDaemonWs();
+    bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+    fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+    await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+    fakeWs.sent.length = 0;
+
+    let settleEntered!: () => void;
+    const settleEnteredPromise = new Promise<void>((r) => { settleEntered = r; });
+    let allowSettle!: () => void;
+    const allowSettlePromise = new Promise<void>((r) => { allowSettle = r; });
+
+    // Proxy db so ONLY B's sending -> dispatched settle UPDATE pauses artificially at allowSettlePromise
+    const stalledDb: Database = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      exec: db.exec.bind(db),
+      close: db.close.bind(db),
+      transaction: db.transaction.bind(db),
+      execute: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('UPDATE cron_executions SET status = $1, detail = CASE') && params?.[0] === 'dispatched') {
+          settleEntered();
+          await allowSettlePromise;
+        }
+        return db.execute(sql, params);
+      },
+    } as Database;
+
+    const jobRow = await db.queryOne('SELECT * FROM cron_jobs WHERE id = $1', [jobId]);
+    const dispatchPromise = dispatchJobNow({ DB: stalledDb, JWT_SIGNING_KEY: JWT_KEY } as Env, jobRow as never);
+    await settleEnteredPromise;
+
+    // B's frame has been written on WS, and PG still holds B in 'sending'
+    expect(fakeWs.sent).toHaveLength(1);
+    const sentFrame = JSON.parse(fakeWs.sent[0]!) as { executionId: string };
+    const execBId = sentFrame.executionId;
+    expect(execBId).toBeTruthy();
+
+    // Legacy daemon emits fast job-only receipt (NO executionId) BEFORE PG settle finishes
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      status: 'error',
+      detail: 'fast-no-id-B',
+    }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Must NOT corrupt older dispatched A while B's settlement is in progress
+    const rowAWhileBlocked = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-a-settled']);
+    const rowBWhileBlocked = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [execBId]);
+    expect(rowAWhileBlocked).toEqual({ status: 'dispatched', detail: null });
+    expect(rowBWhileBlocked?.status).toBe('sending');
+
+    // Release settlement -> B becomes dispatched -> waiting legacy receipt runs and lands on B, leaving A intact!
+    allowSettle();
+    await dispatchPromise;
+
+    const rowBUpdated = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', [execBId]);
+      return r?.status === 'error' ? r : null;
+    });
+    const rowAFinal = await db.queryOne<{ status: string; detail: string | null }>('SELECT status, detail FROM cron_executions WHERE id = $1', ['exec-a-settled']);
+    expect(rowAFinal).toEqual({ status: 'dispatched', detail: null });
+    expect(rowBUpdated).toEqual({ status: 'error', detail: 'fast-no-id-B' });
+
+    fakeWs.close();
+    await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+  });
 });

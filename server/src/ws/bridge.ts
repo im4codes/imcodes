@@ -10721,16 +10721,14 @@ export class WsBridge {
     // ── Cron→P2P linking: update execution detail with discussion ID ──────
     if (type === 'cron.p2p_linked' && this.db) {
       const { jobId, executionId, discussionId } = msg as { jobId: string; executionId?: string; discussionId: string };
+      this.broadcastToBrowsers(JSON.stringify({ type: 'cron.p2p_linked', jobId, discussionId }));
       if (jobId && discussionId) {
-        const update = buildCronExecutionResultUpdate({
-          authenticatedServerId: this.serverId,
+        this.dispatchCronReceiptUpdate({
           jobId,
           ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
           detail: `p2p:${discussionId}`,
         });
-        if (update) void this.db.execute(update.sql, update.params).catch(() => {});
       }
-      this.broadcastToBrowsers(JSON.stringify({ type: 'cron.p2p_linked', jobId, discussionId }));
       return;
     }
 
@@ -10740,14 +10738,12 @@ export class WsBridge {
       if (jobId && detail) {
         // Accept results from independently-upgraded older daemons without
         // persisting their newline-joined cumulative streaming snapshots.
-        const update = buildCronExecutionResultUpdate({
-          authenticatedServerId: this.serverId,
+        this.dispatchCronReceiptUpdate({
           jobId,
-          ...(executionId ? { executionId } : {}),
+          ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
           ...(status ? { status } : {}),
           detail: normalizeCronExecutionDetail(detail.slice(0, 4000)),
         });
-        if (update) void this.db.execute(update.sql, update.params).catch(() => {});
       }
       return;
     }
@@ -14547,6 +14543,67 @@ export class WsBridge {
         this.queue.push({ message, queuedAt: Date.now() });
       }
     }
+  }
+
+  private readonly pendingCronSettlements = new Map<string, Set<Promise<void>>>();
+
+  /**
+   * Track an in-flight cron dispatch whose DB settlement (`sending -> dispatched` or rollback)
+   * has not finished yet, so fast legacy job-only daemon receipts wait for settlement before querying PG.
+   */
+  beginCronDispatchSettlement(jobId: string): () => void {
+    if (!jobId) return () => {};
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    let set = this.pendingCronSettlements.get(jobId);
+    if (!set) {
+      set = new Set();
+      this.pendingCronSettlements.set(jobId, set);
+    }
+    set.add(promise);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const current = this.pendingCronSettlements.get(jobId);
+      if (current) {
+        current.delete(promise);
+        if (current.size === 0) {
+          this.pendingCronSettlements.delete(jobId);
+        }
+      }
+      resolve();
+    };
+  }
+
+  private async awaitPendingCronSettlements(jobId: string): Promise<void> {
+    while (true) {
+      const current = this.pendingCronSettlements.get(jobId);
+      if (!current || current.size === 0) return;
+      await Promise.all([...current]);
+    }
+  }
+
+  private dispatchCronReceiptUpdate(input: { jobId: string; executionId?: string; status?: string; detail: string }): void {
+    const execId = typeof input.executionId === 'string' && input.executionId ? input.executionId : undefined;
+    const run = () => {
+      if (!this.db) return;
+      const update = buildCronExecutionResultUpdate({
+        authenticatedServerId: this.serverId,
+        jobId: input.jobId,
+        ...(execId ? { executionId: execId } : {}),
+        ...(input.status ? { status: input.status } : {}),
+        detail: input.detail,
+      });
+      if (update) void this.db.execute(update.sql, update.params).catch(() => {});
+    };
+    if (!execId && (this.pendingCronSettlements.get(input.jobId)?.size ?? 0) > 0) {
+      void this.awaitPendingCronSettlements(input.jobId).then(run).catch(() => {});
+      return;
+    }
+    run();
   }
 
   /**

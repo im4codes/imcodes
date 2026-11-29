@@ -103,7 +103,7 @@ export async function resolveServerMemberAccessOrShareDeny(
   db: Database,
   params: { serverId: string; userId: string; now?: number },
 ): Promise<ServerMemberAccessOrShareDeny> {
-  const role = await resolveServerRole(db, params.serverId, params.userId);
+  const role = await resolveServerRole(db, params.serverId, params.userId, params.now);
   if (role !== 'none') return { ok: true, role };
 
   const shares = await listActiveSharesForUser(db, params.userId, params.now ?? Date.now());

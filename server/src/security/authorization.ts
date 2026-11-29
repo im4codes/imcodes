@@ -540,13 +540,14 @@ export async function resolveServerRole(
   db: Database,
   serverId: string,
   userId: string,
+  now?: number,
 ): Promise<ServerRole> {
   const membership = await resolveServerMembershipRole(db, serverId, userId);
   if (membership !== 'none') return membership;
   const coverage = await resolveEffectiveShareCoverage(db, {
     userId,
     target: { kind: 'server', serverId },
-    now: Date.now(),
+    now: now ?? Date.now(),
   });
   return coverage?.effectiveRole === 'participant' ? 'owner' : 'none';
 }

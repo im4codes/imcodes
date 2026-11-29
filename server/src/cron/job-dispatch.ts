@@ -252,6 +252,7 @@ async function verifySharedCronCreatorStillAuthorized(
   const member = await resolveServerMemberAccessOrShareDeny(db, {
     serverId: job.server_id,
     userId: prov.creator_user_id,
+    now,
   });
   if (member.ok) {
     if (await isWholeServerShareUser(db, job.server_id, prov.creator_user_id, now)) {
@@ -327,6 +328,7 @@ async function verifySharedCronCreatorStillAuthorized(
       serverId: job.server_id,
       userId: prov.creator_user_id,
       target: coveredTarget,
+      now,
     });
     if (access.actor.kind === 'share' && access.actor.effectiveActorRole === 'participant') {
       return canonical;
@@ -362,6 +364,7 @@ async function verifySharedCronCreatorStillAuthorized(
       serverId: job.server_id,
       userId: prov.creator_user_id,
       target,
+      now,
     });
     if (access.actor.kind !== 'share' || access.actor.effectiveActorRole !== 'participant') {
       return { authorized: false };
@@ -414,6 +417,7 @@ async function verifySharedCronCreatorStillAuthorized(
           serverId: job.server_id,
           userId: prov.creator_user_id,
           target: entryTarget,
+          now,
         });
         if (access.actor.kind !== 'share' || access.actor.effectiveActorRole !== 'participant') {
           return { authorized: false };
@@ -740,6 +744,9 @@ async function claimExecutionForSend(
       await lockSharedAuthorizationRowsForClaim(tx, freshJob.server_id, sharedUsersToLock);
     }
 
+    // Refresh wall-clock time AFTER acquiring row locks so timed share expirations
+    // that crossed while blocked on locks or earlier work fail closed before CAS.
+    const claimNow = Date.now();
     const enterpriseBlock = await checkEnterpriseCronBlocked(tx, {
       actorUserId: triggerActorUserId,
       jobOwnerUserId: freshJob.user_id,
@@ -747,7 +754,7 @@ async function claimExecutionForSend(
       serverId: freshJob.server_id,
     });
     if (enterpriseBlock.blocked) {
-      await pauseEnterpriseJobAndCancelExecutions(tx, freshJob.id, now);
+      await pauseEnterpriseJobAndCancelExecutions(tx, freshJob.id, claimNow);
       return { claimed: false, enterpriseDisabled: true };
     }
     const principalsActive = await areJobPrincipalsActive(tx, freshJob, freshProv, triggerActorUserId);
@@ -767,9 +774,9 @@ async function claimExecutionForSend(
       ? { creator_user_id: triggerActorUserId, shared: true }
       : freshProv;
 
-    const auth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, now, effectiveProv);
+    const auth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, claimNow, effectiveProv);
     if (!auth.authorized) {
-      await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, freshJob.id]).catch(() => {});
+      await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, claimNow, freshJob.id]).catch(() => {});
       await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
         ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
@@ -778,15 +785,27 @@ async function claimExecutionForSend(
     }
     let persistentAuth: SharedCronDispatchAuth | null = null;
     if (freshProv?.shared && freshProv.creator_user_id && freshProv.creator_user_id !== effectiveProv?.creator_user_id) {
-      persistentAuth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, now, freshProv);
+      persistentAuth = await verifySharedCronCreatorStillAuthorized(tx, freshJob, claimNow, freshProv);
       if (!persistentAuth.authorized) {
-        await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, freshJob.id]).catch(() => {});
+        await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, claimNow, freshJob.id]).catch(() => {});
         await tx.execute(
           'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
           ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
         ).catch(() => {});
         return { claimed: false, shareRevoked: true };
       }
+    }
+
+    const casNow = Date.now();
+    const snapshotExpiredAtCas = (snap?: ShareAuthorizationSnapshot | null): boolean =>
+      snap?.nextCoverageRecheckAt != null && snap.nextCoverageRecheckAt <= casNow;
+    if (snapshotExpiredAtCas(auth.participantSnapshot) || snapshotExpiredAtCas(persistentAuth?.participantSnapshot)) {
+      await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, casNow, freshJob.id]).catch(() => {});
+      await tx.execute(
+        'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
+        ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
+      ).catch(() => {});
+      return { claimed: false, shareRevoked: true };
     }
 
     if (
@@ -998,20 +1017,27 @@ export async function dispatchJobNow(
     ...authorityFields,
     action,
   };
-  const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
-  if (!sendResult.sent) {
-    revokeCronDispatchAuthority(job.server_id, authorityFields);
-    await env.DB.execute(
-      'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
-      ['pending_dispatch', executionId, 'sending'],
-    ).catch(() => {});
-    throw (sendResult.error instanceof Error ? sendResult.error : new Error('daemon_send_failed'));
-  }
+  const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string) => () => void }).beginCronDispatchSettlement === 'function'
+    ? (bridge as { beginCronDispatchSettlement: (jobId: string) => () => void }).beginCronDispatchSettlement(job.id)
+    : () => {};
+  try {
+    const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
+    if (!sendResult.sent) {
+      revokeCronDispatchAuthority(job.server_id, authorityFields);
+      await env.DB.execute(
+        'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
+        ['pending_dispatch', executionId, 'sending'],
+      ).catch(() => {});
+      throw (sendResult.error instanceof Error ? sendResult.error : new Error('daemon_send_failed'));
+    }
 
-  await env.DB.execute(
-    'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
-    ['dispatched', outboxDetail, executionId, 'sending'],
-  );
+    await env.DB.execute(
+      'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+      ['dispatched', outboxDetail, executionId, 'sending'],
+    );
+  } finally {
+    finishSettlement();
+  }
   logger.info({ jobId: job.id, jobName: job.name }, 'Cron job manually triggered');
 }
 
@@ -1267,10 +1293,11 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         await pauseEnterpriseJobAndCancelExecutions(env.DB, job.id, now);
         continue;
       }
-      const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, now, provenance.row);
+      const jobNow = Date.now();
+      const auth = await verifySharedCronCreatorStillAuthorized(env.DB, job, jobNow, provenance.row);
       if (!auth.authorized) {
         logger.info({ jobId: job.id }, 'Pausing shared cron job because creator access was revoked');
-        await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
+        await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, jobNow, job.id]).catch(() => {});
         if (job.execution_id) {
           await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
             'error', 'share_revoked', job.execution_id, 'dispatching',
@@ -1369,7 +1396,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
         leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
         requireActiveJob: true,
-        now,
+        now: Date.now(),
       });
       if (!claim.claimed) {
         revokeCronDispatchAuthority(job.server_id, authorityFields);
@@ -1396,25 +1423,32 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...authorityFields,
         action,
       };
-      const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
-      if (!sendResult.sent) {
-        revokeCronDispatchAuthority(job.server_id, authorityFields);
-        await env.DB.execute(
-          'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
-          ['pending_dispatch', executionId, 'sending'],
-        ).catch(() => {});
-        logger.warn({ jobId: job.id, executionId, err: sendResult.error }, 'Cron dispatch WS send rejected; reverted to pending_dispatch');
-        continue;
-      }
+      const finishSettlement = typeof (bridge as { beginCronDispatchSettlement?: (jobId: string) => () => void }).beginCronDispatchSettlement === 'function'
+        ? (bridge as { beginCronDispatchSettlement: (jobId: string) => () => void }).beginCronDispatchSettlement(job.id)
+        : () => {};
+      try {
+        const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
+        if (!sendResult.sent) {
+          revokeCronDispatchAuthority(job.server_id, authorityFields);
+          await env.DB.execute(
+            'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
+            ['pending_dispatch', executionId, 'sending'],
+          ).catch(() => {});
+          logger.warn({ jobId: job.id, executionId, err: sendResult.error }, 'Cron dispatch WS send rejected; reverted to pending_dispatch');
+          continue;
+        }
 
-      // Settle sending -> dispatched (preserving any faster receipt detail) BEFORE expiry & audit writes.
-      if (job.execution_id) {
-        await env.DB.execute(
-          'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
-          ['dispatched', job.execution_outbox_detail ?? null, job.execution_id, 'sending'],
-        );
-      } else {
-        await logExecution(env, msg.executionId!, job.id, 'dispatched');
+        // Settle sending -> dispatched (preserving any faster receipt detail) BEFORE expiry & audit writes.
+        if (job.execution_id) {
+          await env.DB.execute(
+            'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+            ['dispatched', job.execution_outbox_detail ?? null, job.execution_id, 'sending'],
+          );
+        } else {
+          await logExecution(env, msg.executionId!, job.id, 'dispatched');
+        }
+      } finally {
+        finishSettlement();
       }
 
       // Auto-expire if next run is past expiration
