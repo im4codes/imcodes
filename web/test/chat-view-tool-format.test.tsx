@@ -674,7 +674,7 @@ describe('ChatView tool payload formatting', () => {
     await waitFor(() => {
       // No save picker in this browser: the HTTP download is the fallback, now
       // cancellable from the download center.
-      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-win-path', undefined, expect.any(AbortSignal));
+      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-win-path', undefined, expect.any(AbortSignal), { skipR2Fallback: true });
     });
   });
 
@@ -735,7 +735,7 @@ describe('ChatView tool payload formatting', () => {
     await waitFor(() => {
       // No save picker in this browser: the HTTP download is the fallback, now
       // cancellable from the download center.
-      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-cn-ppt', undefined, expect.any(AbortSignal));
+      expect(downloadAttachment).toHaveBeenCalledWith('server-1', 'dl-cn-ppt', undefined, expect.any(AbortSignal), { skipR2Fallback: true });
     });
     // A chat download now shows up in the download center like the file
     // browser's, which is where its Show in folder button lives.
