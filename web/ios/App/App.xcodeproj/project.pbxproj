@@ -40,6 +40,8 @@
 		A90100030000000000000001 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = A90100050000000000000001 /* InfoPlist.strings */; };
 		BA0100010000000000000001 /* BackgroundAssetsDownloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0100040000000000000001 /* BackgroundAssetsDownloader.swift */; };
 		BA0100020000000000000001 /* BackgroundAssetsExtension.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = BA0100040000000000000004 /* BackgroundAssetsExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AA1000011FED79650016851F /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = AA1000021FED79650016851F /* InfoPlist.strings */; };
+		AB1000011FED79650016851F /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = AB1000021FED79650016851F /* InfoPlist.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -149,6 +151,12 @@
 		BA0100040000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BA0100040000000000000003 /* BackgroundAssetsExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = BackgroundAssetsExtension.entitlements; sourceTree = "<group>"; };
 		BA0100040000000000000004 /* BackgroundAssetsExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.extensionkit-extension"; includeInIndex = 0; path = BackgroundAssetsExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA1000031FED79650016851F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		AA1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		AA1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		AB1000031FED79650016851F /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		AB1000041FED79650016851F /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		AB1000051FED79650016851F /* zh-Hant */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -208,6 +216,7 @@
 				C653EF149F3AED223982F83D /* Info.plist */,
 				2BBCF5C44E927F58C34F853F /* IMCodesWatch.entitlements */,
 				F3FE2DC6CAB79EBA96FA243D /* Assets.xcassets */,
+				AB1000021FED79650016851F /* InfoPlist.strings */,
 			);
 			path = IMCodesWatch;
 			sourceTree = "<group>";
@@ -256,6 +265,7 @@
 				50B271D01FEDC1A000F3C39B /* public */,
 				BB0000001FED79650016851F /* PrivacyInfo.xcprivacy */,
 				CC0000001FED79650016851F /* App.entitlements */,
+				AA1000021FED79650016851F /* InfoPlist.strings */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -430,6 +440,7 @@
 				504EC30D1FED79650016851F /* Main.storyboard in Resources */,
 				2FAD9763203C412B000D30F8 /* config.xml in Resources */,
 				BB0000011FED79650016851F /* PrivacyInfo.xcprivacy in Resources */,
+				AA1000011FED79650016851F /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -438,6 +449,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0FB8C34DBCAEE93E6B7FFACD /* Assets.xcassets in Resources */,
+				AB1000011FED79650016851F /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -557,6 +569,26 @@
 				A90100040000000000000015 /* ko */,
 				A90100040000000000000016 /* es */,
 				A90100040000000000000017 /* ru */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		AA1000021FED79650016851F /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				AA1000031FED79650016851F /* en */,
+				AA1000041FED79650016851F /* zh-Hans */,
+				AA1000051FED79650016851F /* zh-Hant */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		AB1000021FED79650016851F /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				AB1000031FED79650016851F /* en */,
+				AB1000041FED79650016851F /* zh-Hans */,
+				AB1000051FED79650016851F /* zh-Hant */,
 			);
 			name = InfoPlist.strings;
 			sourceTree = "<group>";

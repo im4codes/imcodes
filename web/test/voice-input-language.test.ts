@@ -264,7 +264,7 @@ function plist(relative: string): any {
 }
 
 describe('iOS localized Action extension and shared Inbox handoff', () => {
-  const localizations = { en:'Send to IM.codes', 'zh-Hans':'发送到 IM.codes', 'zh-Hant':'傳送到 IM.codes', ja:'IM.codes に送信', ko:'IM.codes로 보내기', es:'Enviar a IM.codes', ru:'Отправить в IM.codes' };
+  const localizations = { en:'Send to IM.codes', 'zh-Hans':'发送到 IM.codes爱码', 'zh-Hant':'傳送到 IM.codes愛碼', ja:'IM.codes に送信', ko:'IM.codes로 보내기', es:'Enviar a IM.codes', ru:'Отправить в IM.codes' };
   it('declares a vertical Action extension with bounded file/image/movie/URL activation and the correct App Group', () => {
     const info = plist('../ios/App/ShareActionExtension/Info.plist');
     expect(info.CFBundleDisplayName).toBe('Send to IM.codes');
