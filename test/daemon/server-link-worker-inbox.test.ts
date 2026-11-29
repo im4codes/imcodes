@@ -1,0 +1,239 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const h = vi.hoisted(() => {
+  class FakeSocket {
+    static OPEN = 1;
+    static instances: FakeSocket[] = [];
+    readyState = 1;
+    bufferedAmount = 0;
+    readonly sent: string[] = [];
+    private readonly listeners = new Map<string, ((...args: any[]) => void)[]>();
+    constructor(readonly url: string) { FakeSocket.instances.push(this); }
+    on(name: string, listener: (...args: any[]) => void): this {
+      this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]);
+      return this;
+    }
+    emit(name: string, ...args: any[]): void {
+      for (const listener of this.listeners.get(name) ?? []) listener(...args);
+    }
+    send(payload: string): void {
+      this.sent.push(payload);
+    }
+    close(): void { /* noop */ }
+    terminate(): void { /* noop */ }
+  }
+  return {
+    FakeSocket,
+    posted: [] as Array<Record<string, unknown>>,
+    dir: '',
+    onParentMessage: null as ((command: Record<string, unknown>) => void) | null,
+  };
+});
+
+vi.mock('ws', () => ({ default: h.FakeSocket }));
+vi.mock('node:worker_threads', () => ({
+  parentPort: {
+    postMessage: (event: Record<string, unknown>) => { h.posted.push(event); },
+    on: (name: string, handler: (command: Record<string, unknown>) => void) => {
+      if (name === 'message') h.onParentMessage = handler;
+    },
+    close: () => {},
+  },
+  workerData: { url: 'wss://test.invalid/ws', auth: '{}', inboundInboxPath: '' },
+}));
+
+async function loadWorker(authorizedSessions?: string[]): Promise<void> {
+  const workerThreads = await import('node:worker_threads');
+  const data = workerThreads.workerData as { inboundInboxPath: string; authorizedSessions?: string[] };
+  data.inboundInboxPath = join(h.dir, 'core-lane-inbound.jsonl');
+  if (authorizedSessions) data.authorizedSessions = authorizedSessions;
+  else delete data.authorizedSessions;
+  await import('../../src/daemon/server-link-worker.js');
+}
+
+function current(): InstanceType<typeof h.FakeSocket> {
+  return h.FakeSocket.instances[h.FakeSocket.instances.length - 1]!;
+}
+
+function sendCommit(inboundId: string): void {
+  if (!h.onParentMessage) throw new Error('parentPort message listener not registered');
+  h.onParentMessage({ type: 'inbound_commit', inboundId });
+}
+
+describe('server-link-worker durable inbound inbox & authority hygiene', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    h.posted.length = 0;
+    h.FakeSocket.instances.length = 0;
+    h.onParentMessage = null;
+    h.dir = mkdtempSync(join(tmpdir(), 'imc-link-inbox-'));
+  });
+
+  afterEach(() => {
+    rmSync(h.dir, { recursive: true, force: true });
+  });
+
+  it('strips sharedMachineAuthority and ownerMachineAuthority on disk before commit while keeping them intact in memory', async () => {
+    await loadWorker(['deck_a']);
+    current().emit('open');
+
+    const raw = JSON.stringify({
+      type: 'session.send',
+      commandId: 'cmd-auth-1',
+      sessionName: 'deck_a',
+      text: 'run status check',
+      sharedMachineAuthority: 'trg_shared_ram_only_secret',
+      ownerMachineAuthority: 'trg_owner_ram_only_secret',
+      authorityIssueSeq: 12,
+    });
+
+    current().emit('message', Buffer.from(raw), false);
+
+    // 1. Worker must ACK accepted and emit inboundId + full live in-memory payload.
+    expect(current().sent.some((frame) => {
+      const ack = JSON.parse(frame) as Record<string, unknown>;
+      return ack.commandId === 'cmd-auth-1' && ack.status === 'accepted';
+    })).toBe(true);
+
+    const emitted = h.posted.find((event) => event.event === 'message');
+    expect(emitted).toBeDefined();
+    expect(typeof emitted?.inboundId).toBe('string');
+    const livePayload = JSON.parse(String(emitted?.data)) as Record<string, unknown>;
+    expect(livePayload.sharedMachineAuthority).toBe('trg_shared_ram_only_secret');
+    expect(livePayload.ownerMachineAuthority).toBe('trg_owner_ram_only_secret');
+    expect(livePayload.authorityIssueSeq).toBe(12);
+
+    // 2. Even BEFORE inbound_commit (simulating crash after accepted ACK),
+    //    the fsynced JSONL file on disk MUST NOT contain any trg_* or authority fields.
+    const diskBeforeCommit = readFileSync(join(h.dir, 'core-lane-inbound.jsonl'), 'utf8');
+    expect(diskBeforeCommit).toContain('"commandId":"cmd-auth-1"');
+    expect(diskBeforeCommit).not.toContain('trg_');
+    expect(diskBeforeCommit).not.toContain('sharedMachineAuthority');
+    expect(diskBeforeCommit).not.toContain('ownerMachineAuthority');
+    expect(diskBeforeCommit).not.toContain('authorityIssueSeq');
+
+    // 3. Replaying across a worker restart must emit valid JSON without stale trg_* tokens,
+    //    using the same inboundId so commitInbound still cleans it up.
+    vi.resetModules();
+    h.posted.length = 0;
+    h.FakeSocket.instances.length = 0;
+    h.onParentMessage = null;
+    await loadWorker(['deck_a']);
+
+    const replayed = h.posted.find((event) => event.event === 'message' && event.inboundId === emitted!.inboundId);
+    expect(replayed).toBeDefined();
+    const replayedPayload = JSON.parse(String(replayed?.data)) as Record<string, unknown>;
+    expect(replayedPayload.type).toBe('session.send');
+    expect(replayedPayload.text).toBe('run status check');
+    expect(replayedPayload.sharedMachineAuthority).toBeUndefined();
+    expect(replayedPayload.ownerMachineAuthority).toBeUndefined();
+    expect(replayedPayload.authorityIssueSeq).toBeUndefined();
+
+    sendCommit(String(emitted!.inboundId));
+    expect(h.posted).toContainEqual({ event: 'inbound_committed', inboundId: emitted!.inboundId });
+    expect(readFileSync(join(h.dir, 'core-lane-inbound.jsonl'), 'utf8')).toBe('');
+  });
+
+  it('emits inboundId for every live session.send so >4 MiB cumulative sends drain back to 0 without hitting daemon_busy', async () => {
+    await loadWorker(['deck_a']);
+    current().emit('open');
+
+    // Counterexample guard: uncommitted sends exceeding 4 MiB trigger daemon_busy,
+    // and live sends WITH inboundId + inbound_commit drain bytes back to 0 so
+    // cumulative volume far above 4 MiB succeeds without daemon_busy.
+    const bigText = 'x'.repeat(256 * 1024);
+    for (let i = 0; i < 24; i += 1) {
+      const cmdId = `cmd-stream-${i}`;
+      const raw = JSON.stringify({
+        type: 'session.send',
+        commandId: cmdId,
+        sessionName: 'deck_a',
+        text: bigText,
+        sharedMachineAuthority: `trg_turn_${i}`,
+      });
+      const beforeMsgCount = h.posted.length;
+      current().emit('message', Buffer.from(raw), false);
+
+      const ack = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+      expect(ack).toMatchObject({ commandId: cmdId, status: 'accepted' });
+
+      const emitted = h.posted.slice(beforeMsgCount).find((event) => event.event === 'message');
+      expect(typeof emitted?.inboundId).toBe('string');
+      sendCommit(String(emitted!.inboundId));
+      expect(h.posted).toContainEqual({ event: 'inbound_committed', inboundId: emitted!.inboundId });
+    }
+    expect(readFileSync(join(h.dir, 'core-lane-inbound.jsonl'), 'utf8')).toBe('');
+
+    // Now simulate parent stall (no commits): >4 MiB pending triggers daemon_busy,
+    // and committing frees the exact persisted byte budget so sending resumes cleanly.
+    const leakedIds: string[] = [];
+    let busySeen = false;
+    for (let i = 0; i < 20; i += 1) {
+      const cmdId = `cmd-stall-${i}`;
+      const raw = JSON.stringify({
+        type: 'session.send',
+        commandId: cmdId,
+        sessionName: 'deck_a',
+        text: bigText,
+        sharedMachineAuthority: `trg_stall_${i}`,
+      });
+      const beforeMsgCount = h.posted.length;
+      current().emit('message', Buffer.from(raw), false);
+      const ack = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+      if (ack.status === 'error') {
+        expect(ack.error).toBe('daemon_busy');
+        busySeen = true;
+        break;
+      }
+      const emitted = h.posted.slice(beforeMsgCount).find((event) => event.event === 'message');
+      leakedIds.push(String(emitted!.inboundId));
+    }
+    expect(busySeen).toBe(true);
+    for (const id of leakedIds) sendCommit(id);
+    expect(readFileSync(join(h.dir, 'core-lane-inbound.jsonl'), 'utf8')).toBe('');
+
+    const recoveredRaw = JSON.stringify({ type: 'session.send', commandId: 'cmd-recovered', sessionName: 'deck_a', text: 'ok' });
+    current().emit('message', Buffer.from(recoveredRaw), false);
+    const recoveredAck = JSON.parse(current().sent[current().sent.length - 1]!) as Record<string, unknown>;
+    expect(recoveredAck).toMatchObject({ commandId: 'cmd-recovered', status: 'accepted' });
+  });
+
+  it('handles duplicate commandIds idempotently and passes non-session.send frames without inboundId', async () => {
+    const inboxFile = join(h.dir, 'core-lane-inbound.jsonl');
+    writeFileSync(inboxFile, '', 'utf8');
+    await loadWorker(['deck_a']);
+    current().emit('open');
+
+    const raw = JSON.stringify({
+      type: 'session.send',
+      commandId: 'cmd-dup',
+      sessionName: 'deck_a',
+      text: 'dup test',
+      sharedMachineAuthority: 'trg_dup_secret',
+    });
+
+    current().emit('message', Buffer.from(raw), false);
+    current().emit('message', Buffer.from(raw), false);
+
+    const dupEvents = h.posted.filter((event) => event.event === 'message' && String(event.data).includes('cmd-dup'));
+    expect(dupEvents).toHaveLength(2);
+    expect(typeof dupEvents[0]?.inboundId).toBe('string');
+    expect(dupEvents[1]?.inboundId).toBe(dupEvents[0]?.inboundId);
+
+    // Committing once clears the inbox cleanly without negative byte drift.
+    sendCommit(String(dupEvents[0]!.inboundId));
+    expect(readFileSync(inboxFile, 'utf8')).toBe('');
+
+    // Non-session.send, malformed JSON, and binary frames emit cleanly without inboundId.
+    const beforeOther = h.posted.length;
+    current().emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat_ack', sentAt: Date.now() })), false);
+    current().emit('message', Buffer.from('{not-json'), false);
+    current().emit('message', Buffer.from([1, 2, 3]), true);
+    const otherEvents = h.posted.slice(beforeOther).filter((event) => event.event === 'message');
+    expect(otherEvents).toHaveLength(3);
+    for (const evt of otherEvents) expect(evt.inboundId).toBeUndefined();
+  });
+});
