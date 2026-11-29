@@ -98,8 +98,9 @@ let state: TtsPlaybackState = {
 let playbackGeneration = 0;
 let nextNativeInvocationSeq = 0;
 let activeNativeUtteranceId: string | null = null;
+let activeNativeLastUtteranceId: string | null = null;
 let activeNativePlaybackGen: number | null = null;
-let activeNativePlaybackUtteranceId: string | null = null;
+let activeNativePlaybackId: string | null = null;
 let activeWebUtterance: SpeechSynthesisUtterance | null = null;
 let nativeTtsBoundPlugin: NativeSystemTts | null = null;
 let nativeTtsListenerHandle: { remove: () => Promise<void> } | null = null;
@@ -1039,9 +1040,21 @@ function extractErrorMessage(err: unknown): string {
   return 'System TTS playback failed';
 }
 
+const NATIVE_TTS_INTERRUPTED_ERROR = 'TTS playback interrupted';
+
+function createNativePlaybackId(gen: number): string {
+  nextNativeInvocationSeq += 1;
+  return `tts-msg-${gen}-${nextNativeInvocationSeq}`;
+}
+
 function createNativeUtteranceId(gen: number): string {
   nextNativeInvocationSeq += 1;
   return `tts-${gen}-${nextNativeInvocationSeq}`;
+}
+
+function isNativeTtsInterruptedError(err: unknown): boolean {
+  return extractErrorMessage(err) === NATIVE_TTS_INTERRUPTED_ERROR
+    || extractServerTtsErrorMessage(err) === NATIVE_TTS_INTERRUPTED_ERROR;
 }
 
 function isAndroidNativePlatform(): boolean {
@@ -1053,12 +1066,17 @@ function abortActiveNativePlayback(errorMessage?: string): void {
   pendingQueue.length = 0;
   playbackGeneration += 1;
   activeNativeUtteranceId = null;
+  activeNativeLastUtteranceId = null;
   activeNativePlaybackGen = null;
-  activeNativePlaybackUtteranceId = null;
+  activeNativePlaybackId = null;
+  const pendingWaiter = nativeStateWaiter;
   nativeStateWaiter = null;
   cleanupActiveServerPlayback({ stopNative: false });
   clearActiveWebUtterance();
   setState({ status: 'idle', activeMessageId: null, error: errorMessage ?? null });
+  if (pendingWaiter) {
+    pendingWaiter({ status: STREAMING_SPEECH_TTS_STATUS.STOPPED, reason: errorMessage ? undefined : 'interrupted' });
+  }
 }
 
 async function ensureNativeTtsListener(plugin: NativeSystemTts): Promise<void> {
@@ -1071,13 +1089,29 @@ async function ensureNativeTtsListener(plugin: NativeSystemTts): Promise<void> {
   if (typeof plugin.addListener !== 'function') return;
   try {
     nativeTtsListenerHandle = await plugin.addListener(STREAMING_SPEECH_TTS_STATE_EVENT, (event) => {
+      const currentPlaybackId = activeNativePlaybackId;
       const currentSegmentId = activeNativeUtteranceId;
-      const currentSessionId = activeNativePlaybackUtteranceId;
+      if (event.playbackId) {
+        if (!currentPlaybackId || event.playbackId !== currentPlaybackId) {
+          return;
+        }
+        // Whole-message interruption cancels the active/grace playback across segment handoffs
+        // even when JS has already generated and dispatched the next segment's utteranceId.
+        if (event.reason === 'interrupted' && event.status === STREAMING_SPEECH_TTS_STATUS.STOPPED) {
+          abortActiveNativePlayback();
+          return;
+        }
+      }
+
       if (event.utteranceId) {
-        const matchesSegment = currentSegmentId !== null && event.utteranceId === currentSegmentId;
-        const matchesGraceSession =
-          currentSegmentId === null && currentSessionId !== null && event.utteranceId === currentSessionId;
-        if (!matchesSegment && !matchesGraceSession) {
+        const matchesActive = currentSegmentId !== null && event.utteranceId === currentSegmentId;
+        const matchesLegacyGrace =
+          !event.playbackId
+          && currentSegmentId === null
+          && activeNativeLastUtteranceId !== null
+          && event.utteranceId === activeNativeLastUtteranceId
+          && event.reason === 'interrupted';
+        if (!matchesActive && !matchesLegacyGrace) {
           return;
         }
       }
@@ -1175,18 +1209,25 @@ function speakWithWebSpeech(
 
 function createNativeSegmentWaiter(
   gen: number,
+  expectedPlaybackId: string,
   expectedUtteranceId: string,
 ): { promise: Promise<NativeTtsStateEvent>; cleanup: () => void } {
   let waiter!: (event: NativeTtsStateEvent) => void;
   const cleanup = (): void => {
     if (nativeStateWaiter === waiter) nativeStateWaiter = null;
-    if (activeNativeUtteranceId === expectedUtteranceId) activeNativeUtteranceId = null;
+    if (activeNativeUtteranceId === expectedUtteranceId) {
+      activeNativeLastUtteranceId = expectedUtteranceId;
+      activeNativeUtteranceId = null;
+    }
   };
   const promise = new Promise<NativeTtsStateEvent>((resolve) => {
     waiter = (event) => {
       if (playbackGeneration !== gen) {
         cleanup();
         resolve({ status: STREAMING_SPEECH_TTS_STATUS.STOPPED });
+        return;
+      }
+      if (event.playbackId && event.playbackId !== expectedPlaybackId) {
         return;
       }
       if (event.utteranceId && event.utteranceId !== expectedUtteranceId) {
@@ -1213,7 +1254,7 @@ async function runNativeSegments(
     if (playbackGeneration === gen) {
       if (activeNativePlaybackGen === gen) {
         activeNativePlaybackGen = null;
-        activeNativePlaybackUtteranceId = null;
+        activeNativePlaybackId = null;
       }
       setState({ status: 'idle', activeMessageId: null, error: null });
     }
@@ -1224,19 +1265,21 @@ async function runNativeSegments(
   }
 
   const sendUtteranceId = !isAndroidNativePlatform();
+  const playbackId = createNativePlaybackId(gen);
   const buildSpeakOptions = (seg: TtsSegment, utteranceId: string) => (
     sendUtteranceId
-      ? { text: seg.text, lang: seg.lang, rate, utteranceId }
+      ? { text: seg.text, lang: seg.lang, rate, playbackId, utteranceId }
       : { text: seg.text, lang: seg.lang, rate }
   );
 
   const first = segments[0];
   const firstUtteranceId = createNativeUtteranceId(gen);
   activeNativeUtteranceId = firstUtteranceId;
+  activeNativeLastUtteranceId = null;
   activeNativePlaybackGen = gen;
-  activeNativePlaybackUtteranceId = firstUtteranceId;
+  activeNativePlaybackId = playbackId;
   let segmentWait = typeof nativeTts.addListener === 'function'
-    ? createNativeSegmentWaiter(gen, firstUtteranceId)
+    ? createNativeSegmentWaiter(gen, playbackId, firstUtteranceId)
     : null;
 
   try {
@@ -1246,9 +1289,13 @@ async function runNativeSegments(
     if (playbackGeneration !== gen) {
       return { started: false, reason: 'superseded' };
     }
+    if (isNativeTtsInterruptedError(err)) {
+      abortActiveNativePlayback();
+      return { started: false, reason: 'superseded' };
+    }
     if (activeNativePlaybackGen === gen) {
       activeNativePlaybackGen = null;
-      activeNativePlaybackUtteranceId = null;
+      activeNativePlaybackId = null;
     }
     if (isNativeUnimplementedError(err)) {
       return speakWithWebSpeech(segments, rate, gen, messageId);
@@ -1280,8 +1327,8 @@ async function runNativeSegments(
           }
           const nextUtteranceId = createNativeUtteranceId(gen);
           activeNativeUtteranceId = nextUtteranceId;
-          activeNativePlaybackUtteranceId = nextUtteranceId;
-          currentWait = createNativeSegmentWaiter(gen, nextUtteranceId);
+          activeNativeLastUtteranceId = null;
+          currentWait = createNativeSegmentWaiter(gen, playbackId, nextUtteranceId);
           await nativeTts.speak(buildSpeakOptions(segments[i], nextUtteranceId));
           if (playbackGeneration !== gen) {
             currentWait.cleanup();
@@ -1292,7 +1339,7 @@ async function runNativeSegments(
         if (playbackGeneration === gen) {
           if (activeNativePlaybackGen === gen) {
             activeNativePlaybackGen = null;
-            activeNativePlaybackUtteranceId = null;
+            activeNativePlaybackId = null;
           }
           if (result.status === STREAMING_SPEECH_TTS_STATUS.ERROR) {
             pendingQueue.length = 0;
@@ -1314,9 +1361,13 @@ async function runNativeSegments(
       } catch (err) {
         currentWait?.cleanup();
         if (playbackGeneration === gen) {
+          if (isNativeTtsInterruptedError(err)) {
+            abortActiveNativePlayback();
+            return;
+          }
           if (activeNativePlaybackGen === gen) {
             activeNativePlaybackGen = null;
-            activeNativePlaybackUtteranceId = null;
+            activeNativePlaybackId = null;
           }
           pendingQueue.length = 0;
           setState({ status: 'idle', activeMessageId: null, error: extractErrorMessage(err) });
@@ -1486,6 +1537,7 @@ async function beginNativeAudioBlobPlayback(
   nativeTts: NativeSystemTts,
   blob: Blob,
   gen: number,
+  playbackId: string,
   abortController: AbortController,
 ): Promise<{ completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> }> {
   const base64 = await blobToBase64(blob);
@@ -1507,7 +1559,10 @@ async function beginNativeAudioBlobPlayback(
       settled = true;
       if (activeAudioWaiter === settleFromExternal) activeAudioWaiter = null;
       if (nativeStateWaiter === myNativeWaiter) nativeStateWaiter = null;
-      if (activeNativeUtteranceId === utteranceId) activeNativeUtteranceId = null;
+      if (activeNativeUtteranceId === utteranceId) {
+        activeNativeLastUtteranceId = utteranceId;
+        activeNativeUtteranceId = null;
+      }
       if (activeServerNativeAudioGen === gen) {
         activeServerNativeAudioPlugin = null;
         activeServerNativeAudioGen = null;
@@ -1523,6 +1578,9 @@ async function beginNativeAudioBlobPlayback(
   myNativeWaiter = (event) => {
     if (playbackGeneration !== gen || abortController.signal.aborted) {
       resolveCompletion({ ok: false });
+      return;
+    }
+    if (event.playbackId && event.playbackId !== playbackId) {
       return;
     }
     if (event.utteranceId && event.utteranceId !== utteranceId) {
@@ -1544,8 +1602,9 @@ async function beginNativeAudioBlobPlayback(
   activeServerNativeAudioGen = gen;
   activeAudioWaiter = settleFromExternal;
   activeNativeUtteranceId = utteranceId;
+  activeNativeLastUtteranceId = null;
   activeNativePlaybackGen = gen;
-  activeNativePlaybackUtteranceId = utteranceId;
+  activeNativePlaybackId = playbackId;
   if (typeof nativeTts.addListener === 'function') {
     nativeStateWaiter = myNativeWaiter;
   }
@@ -1554,19 +1613,24 @@ async function beginNativeAudioBlobPlayback(
     await nativeTts.playAudio!({
       data: base64,
       mimeType: blob.type || 'audio/mpeg',
+      playbackId,
       utteranceId,
     });
   } catch (err) {
     if (isNativeUnimplementedError(err) && playbackGeneration === gen && !abortController.signal.aborted) {
       nativePlayAudioUnsupportedPlugin = nativeTts;
-      if (activeNativePlaybackUtteranceId === utteranceId) {
+      if (activeNativePlaybackGen === gen) {
         activeNativePlaybackGen = null;
-        activeNativePlaybackUtteranceId = null;
+        activeNativePlaybackId = null;
       }
       resolveCompletion({ ok: false });
       return beginHtmlAudioBlobPlayback(blob, gen, abortController);
     }
-    resolveCompletion({ ok: false, error: extractServerTtsErrorMessage(err) });
+    if (isNativeTtsInterruptedError(err)) {
+      resolveCompletion({ ok: false, interrupted: true });
+    } else {
+      resolveCompletion({ ok: false, error: extractServerTtsErrorMessage(err) });
+    }
     throw err;
   }
 
@@ -1585,11 +1649,12 @@ async function beginNativeAudioBlobPlayback(
 async function beginAudioBlobPlayback(
   blob: Blob,
   gen: number,
+  playbackId: string,
   abortController: AbortController,
 ): Promise<{ completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> }> {
   const nativeTts = isNative() ? getNativeSystemTts() : null;
   if (shouldUseNativeServerAudioPlayback(nativeTts)) {
-    return beginNativeAudioBlobPlayback(nativeTts, blob, gen, abortController);
+    return beginNativeAudioBlobPlayback(nativeTts, blob, gen, playbackId, abortController);
   }
   return beginHtmlAudioBlobPlayback(blob, gen, abortController);
 }
@@ -1698,9 +1763,10 @@ async function runServerSpeechPlayback(
     return { started: false, reason: 'superseded' };
   }
 
+  const playbackId = createNativePlaybackId(gen);
   let firstPlayback: { completion: Promise<{ ok: boolean; error?: string; interrupted?: boolean }> };
   try {
-    firstPlayback = await beginAudioBlobPlayback(firstBlob, gen, abortController);
+    firstPlayback = await beginAudioBlobPlayback(firstBlob, gen, playbackId, abortController);
   } catch (err) {
     if (activeServerAbortController === abortController) activeServerAbortController = null;
     if (voiceCaptureSuppressed) {
@@ -1708,6 +1774,10 @@ async function runServerSpeechPlayback(
       if (activeServerAbortController === abortController) activeServerAbortController = null;
       setState({ status: 'idle', activeMessageId: null, error: null });
       return { started: false, reason: 'suppressed' };
+    }
+    if (isNativeTtsInterruptedError(err)) {
+      abortActiveNativePlayback();
+      return { started: false, reason: 'superseded' };
     }
     if (playbackGeneration !== gen || abortController.signal.aborted) {
       return { started: false, reason: 'superseded' };
@@ -1754,7 +1824,7 @@ async function runServerSpeechPlayback(
         scheduleLookahead(i);
         const blob = await blobPromise;
         if (playbackGeneration !== gen || abortController.signal.aborted || voiceCaptureSuppressed) break;
-        const segPlayback = await beginAudioBlobPlayback(blob, gen, abortController);
+        const segPlayback = await beginAudioBlobPlayback(blob, gen, playbackId, abortController);
         result = await segPlayback.completion;
       }
 
@@ -1762,7 +1832,7 @@ async function runServerSpeechPlayback(
       if (playbackGeneration === gen && !abortController.signal.aborted) {
         if (activeNativePlaybackGen === gen) {
           activeNativePlaybackGen = null;
-          activeNativePlaybackUtteranceId = null;
+          activeNativePlaybackId = null;
         }
         if (!result.ok) {
           abortController.abort();
@@ -1784,9 +1854,13 @@ async function runServerSpeechPlayback(
       abortController.abort();
       if (activeServerAbortController === abortController) activeServerAbortController = null;
       if (playbackGeneration === gen && !wasAborted) {
+        if (isNativeTtsInterruptedError(err)) {
+          abortActiveNativePlayback();
+          return;
+        }
         if (activeNativePlaybackGen === gen) {
           activeNativePlaybackGen = null;
-          activeNativePlaybackUtteranceId = null;
+          activeNativePlaybackId = null;
         }
         pendingQueue.length = 0;
         setState({
@@ -1920,8 +1994,9 @@ function startPlayback(
   const gen = ++playbackGeneration;
   nativeStateWaiter = null;
   activeNativeUtteranceId = null;
+  activeNativeLastUtteranceId = null;
   activeNativePlaybackGen = null;
-  activeNativePlaybackUtteranceId = null;
+  activeNativePlaybackId = null;
   clearActiveWebUtterance();
   cancelWebSpeechSynthesis();
 
@@ -2002,8 +2077,9 @@ export async function stopSpeaking(): Promise<void> {
   const pendingWaiter = nativeStateWaiter;
   nativeStateWaiter = null;
   activeNativeUtteranceId = null;
+  activeNativeLastUtteranceId = null;
   activeNativePlaybackGen = null;
-  activeNativePlaybackUtteranceId = null;
+  activeNativePlaybackId = null;
   if (pendingWaiter) {
     pendingWaiter({ status: STREAMING_SPEECH_TTS_STATUS.STOPPED });
   }
@@ -2024,8 +2100,9 @@ export async function __resetTtsForTests(): Promise<void> {
   cleanupActiveServerPlayback({ stopNative: false });
   nativePlayAudioUnsupportedPlugin = null;
   activeNativeUtteranceId = null;
+  activeNativeLastUtteranceId = null;
   activeNativePlaybackGen = null;
-  activeNativePlaybackUtteranceId = null;
+  activeNativePlaybackId = null;
   nextNativeInvocationSeq = 0;
   clearActiveWebUtterance();
   cachedServerTtsConfig = null;

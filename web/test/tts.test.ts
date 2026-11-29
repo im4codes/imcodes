@@ -191,6 +191,7 @@ describe('tts service', () => {
       text: '你好。',
       lang: 'zh-CN',
       rate: 1.5,
+      playbackId: expect.any(String),
       utteranceId: expect.any(String),
     });
     expect(getTtsState()).toEqual({ status: 'speaking', activeMessageId: 'nat1', error: null });
@@ -202,6 +203,7 @@ describe('tts service', () => {
       text: 'Hello.',
       lang: 'en-US',
       rate: 1.5,
+      playbackId: expect.any(String),
       utteranceId: expect.any(String),
     });
     const secondUtteranceId = (nativeSpeak.mock.calls[1]![0] as { utteranceId: string }).utteranceId;
@@ -493,6 +495,7 @@ describe('tts service', () => {
       text: 'Native second.',
       lang: 'en-US',
       rate: 1.1,
+      playbackId: expect.any(String),
       utteranceId: expect.any(String),
     });
     nativeListener?.({ status: 'stopped' });
@@ -1525,5 +1528,105 @@ describe('server TTS playback', () => {
     await Promise.resolve();
     expect(playAudioSpy).toHaveBeenCalledTimes(1);
     expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null });
+  });
+
+  it('aborts pending segment 2 handoff via shared playbackId interruption and ignores stale playbackId interruptions on new messages', async () => {
+    mocks.nativePlatform = true;
+    mocks.pluginAvailable = true;
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => mocks.nativePlatform,
+      isPluginAvailable: () => mocks.pluginAvailable,
+      getPlatform: () => 'ios',
+    });
+
+    let ttsListener: ((event: { status: string; message?: string; reason?: string; playbackId?: string; utteranceId?: string }) => void) | null = null;
+    let resolvePendingPlay2: (() => void) | null = null;
+    let rejectPendingPlay2: ((err: Error) => void) | null = null;
+    let playCallCount = 0;
+    const playAudioSpy = vi.fn().mockImplementation(() => {
+      playCallCount += 1;
+      if (playCallCount === 2 || playCallCount === 4) {
+        return new Promise<void>((resolve, reject) => {
+          resolvePendingPlay2 = resolve;
+          rejectPendingPlay2 = reject;
+        });
+      }
+      return Promise.resolve();
+    });
+    mocks.streamingPlugin = {
+      speak: vi.fn().mockResolvedValue(undefined),
+      playAudio: playAudioSpy,
+      stopSpeaking: vi.fn().mockResolvedValue(undefined),
+      addListener: vi.fn(async (_event: string, cb: (event: { status: string; message?: string; reason?: string; playbackId?: string; utteranceId?: string }) => void) => {
+        ttsListener = cb;
+        return { remove: vi.fn().mockResolvedValue(undefined) };
+      }),
+    };
+
+    let fetchSeq = 0;
+    globalThis.fetch = vi.fn(async () => {
+      fetchSeq += 1;
+      return new Response(new Blob([new Uint8Array([0x49, 0x44, 0x33, fetchSeq])], { type: 'audio/mpeg' }), {
+        status: 200,
+        headers: { 'Content-Type': 'audio/mpeg' },
+      });
+    }) as typeof fetch;
+
+    const tts = await import('../src/tts.js');
+    tts.setTtsMode('server');
+
+    // Scenario 1: Segment 1 completes -> JS dispatches Segment 2 (playAudio pending, JS utteranceId already changed) ->
+    // Swift fires grace interruption carrying Segment 1's utteranceId + shared playbackId -> JS must settle idle.
+    await tts.speakText('Handoff one. Handoff two.', { messageId: 'msg-handoff-1' });
+    await tts.speakText('Queued follow-up.', { messageId: 'msg-handoff-q', queue: true });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(1));
+    const seg1Call = playAudioSpy.mock.calls[0]![0] as { playbackId: string; utteranceId: string };
+    expect(seg1Call.playbackId).toBeTruthy();
+
+    ttsListener?.({ status: 'stopped', playbackId: seg1Call.playbackId, utteranceId: seg1Call.utteranceId });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(2));
+    const seg2Call = playAudioSpy.mock.calls[1]![0] as { playbackId: string; utteranceId: string };
+    expect(seg2Call.playbackId).toBe(seg1Call.playbackId);
+    expect(seg2Call.utteranceId).not.toBe(seg1Call.utteranceId);
+
+    // Interruption arrives while segment 2 playAudio is still pending over the bridge, carrying seg1's utteranceId!
+    ttsListener?.({
+      status: 'stopped',
+      reason: 'interrupted',
+      playbackId: seg1Call.playbackId,
+      utteranceId: seg1Call.utteranceId,
+    });
+    expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null });
+    expect(tts.getTtsQueueLength()).toBe(0);
+
+    // Late rejection from Swift admission check or bridge resolution must leave state idle with no error.
+    rejectPendingPlay2?.(new Error('TTS playback interrupted'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null });
+
+    // Scenario 2: Swift admission guard rejects segment 2 BEFORE event arrives -> settles idle cleanly with error: null.
+    await tts.speakText('Reject first one. Reject second two.', { messageId: 'msg-handoff-2' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(3));
+    const seg3Call = playAudioSpy.mock.calls[2]![0] as { playbackId: string; utteranceId: string };
+    ttsListener?.({ status: 'stopped', playbackId: seg3Call.playbackId, utteranceId: seg3Call.utteranceId });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(4));
+    rejectPendingPlay2?.(new Error('TTS playback interrupted'));
+    await vi.waitFor(() => expect(tts.getTtsState()).toEqual({ status: 'idle', activeMessageId: null, error: null }));
+
+    // Scenario 3: A genuinely new message starts with a new playbackId; stale interruption from earlier playbackId is ignored.
+    await tts.speakText('Fresh message.', { messageId: 'msg-fresh' });
+    await vi.waitFor(() => expect(playAudioSpy).toHaveBeenCalledTimes(5));
+    const freshCall = playAudioSpy.mock.calls[4]![0] as { playbackId: string; utteranceId: string };
+    expect(freshCall.playbackId).not.toBe(seg1Call.playbackId);
+
+    ttsListener?.({
+      status: 'stopped',
+      reason: 'interrupted',
+      playbackId: seg1Call.playbackId,
+      utteranceId: seg1Call.utteranceId,
+    });
+    expect(tts.getTtsState()).toEqual({ status: 'speaking', activeMessageId: 'msg-fresh', error: null });
+    void resolvePendingPlay2;
   });
 });

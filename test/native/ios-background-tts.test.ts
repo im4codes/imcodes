@@ -42,6 +42,8 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(source).toContain('audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool)');
     expect(source).toContain('audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?)');
     expect(source).toContain('(audioPlayer?.isPlaying ?? false)');
+    expect(source).toContain('call.getString("playbackId")');
+    expect(source).toContain('ttsInterruptionGuard.admitStart');
   });
 
   it.skipIf(process.platform !== 'darwin')(
@@ -151,6 +153,12 @@ require(
     ),
     "idle capture error must deactivate leftover session"
 )
+
+// 6. Whole-message playbackId interruption guard rejects same-message next segment while admitting new messages.
+var guardState = TtsPlaybackInterruptionGuard()
+guardState.markInterrupted(playbackId: "tts-msg-1")
+require(!guardState.admitStart(playbackId: "tts-msg-1"), "same interrupted playbackId must be rejected")
+require(guardState.admitStart(playbackId: "tts-msg-2"), "genuinely new playbackId must be admitted")
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")
 `,

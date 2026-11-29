@@ -232,4 +232,32 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
             )
         )
     }
+
+    func testPlaybackInterruptionGuardRejectsReplayedInterruptedMessageAndAdmitsNewPlaybackId() {
+        var tracker = TtsInterSegmentGraceTracker()
+        let t0 = Date(timeIntervalSince1970: 3_000)
+        _ = tracker.arm(at: t0, externalPlaybackId: "tts-msg-1", externalUtteranceId: "tts-1-1")
+        XCTAssertEqual(tracker.externalPlaybackId, "tts-msg-1")
+        XCTAssertEqual(tracker.externalUtteranceId, "tts-1-1")
+
+        var guardState = TtsPlaybackInterruptionGuard()
+        XCTAssertTrue(guardState.admitStart(playbackId: "tts-msg-1"))
+
+        guardState.markInterrupted(playbackId: tracker.externalPlaybackId)
+        tracker.clear()
+        XCTAssertNil(tracker.externalPlaybackId)
+
+        // Subsequent segments of the already-interrupted playbackId must be rejected on admission.
+        XCTAssertFalse(guardState.admitStart(playbackId: "tts-msg-1"))
+        XCTAssertFalse(guardState.admitStart(playbackId: "tts-msg-1"))
+
+        // A genuinely new message playbackId must be admitted and clears the old block.
+        XCTAssertTrue(guardState.admitStart(playbackId: "tts-msg-2"))
+        XCTAssertTrue(guardState.admitStart(playbackId: "tts-msg-1"))
+
+        // Legacy calls without playbackId clear any prior block without deadlocking.
+        guardState.markInterrupted(playbackId: "tts-msg-2")
+        XCTAssertTrue(guardState.admitStart(playbackId: nil))
+        XCTAssertTrue(guardState.admitStart(playbackId: "tts-msg-2"))
+    }
 }
