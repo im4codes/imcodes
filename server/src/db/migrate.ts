@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Database } from './client.js';
@@ -419,10 +419,26 @@ export interface DiscoveredMigration {
   directives: MigrationDirectives;
 }
 
+export function dedupeMigrationDirs(dirs: ReadonlyArray<string | undefined | null>): string[] {
+  const seenResolved = new Set<string>();
+  const result: string[] = [];
+  for (const raw of dirs) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const resolved = resolve(trimmed);
+    if (seenResolved.has(resolved)) continue;
+    seenResolved.add(resolved);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 export async function discoverMigrations(options?: RunMigrationsOptions): Promise<DiscoveredMigration[]> {
   const publicDir = options?.publicDir ?? PUBLIC_MIGRATIONS_DIR;
   const extraDirs = (options?.extraDirs ?? []).map((dir) => dir.trim()).filter(Boolean);
   const seenFiles = new Map<string, string>();
+  const seenExtraDirs = new Set<string>();
 
   const publicFiles = sortMigrations((await readdir(publicDir)).filter(isMigrationFile));
   for (const file of publicFiles) {
@@ -451,6 +467,17 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
     if (!dirStat.isDirectory()) {
       throw new Error(`[migrate] Enterprise migrations path is not a directory: "${dir}"`);
     }
+
+    let canonicalDir: string;
+    try {
+      canonicalDir = await realpath(dir);
+    } catch {
+      canonicalDir = resolve(dir);
+    }
+    if (seenExtraDirs.has(canonicalDir)) {
+      continue;
+    }
+    seenExtraDirs.add(canonicalDir);
 
     const entries = await readdir(dir);
     const dirEntries: Array<{ file: string; dir: string }> = [];

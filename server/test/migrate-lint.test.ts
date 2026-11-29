@@ -2,9 +2,9 @@
  * Static zero-downtime DDL linter tests and migration engine guard tests (unit + CI gate).
  */
 
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Database } from '../src/db/client.js';
 import {
@@ -15,6 +15,7 @@ import {
   MigrationTransactionControlError,
   PUBLIC_MIGRATIONS_DIR,
   computeMigrationChecksum,
+  dedupeMigrationDirs,
   discoverMigrations,
   isMigrationFile,
   parseMigrationDirectives,
@@ -30,6 +31,8 @@ import {
 } from '../src/db/migration-lint.js';
 import { findTopLevelTransactionControlStatements, splitSqlStatements } from '../src/db/sql-lexer.js';
 import { isAutoMigrateEnabled } from '../src/env.js';
+import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import { applyOrVerifyStartupMigrations, buildStartupMigrationOptions } from '../src/index.js';
 
 describe('migration zero-downtime lint & engine unit guards', () => {
   const tempDirs: string[] = [];
@@ -628,5 +631,138 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       requireEnterpriseMigrations: undefined,
       appliedBy: 'ops@deploy',
     });
+  });
+
+  it('deduplicates equivalent enterprise migration dirs while still failing closed on distinct collisions and invalid dirs', async () => {
+    const pubDir = makeTempDir('imcodes-pub-dedup-');
+    writeFileSync(join(pubDir, '001_init.sql'), 'CREATE TABLE dummy_pub(id INT);');
+
+    const eeDir = makeTempDir('imcodes-ee-dedup-');
+    writeFileSync(join(eeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE dummy_ee(id INT);');
+
+    const symlinkParent = makeTempDir('imcodes-ee-link-');
+    const eeSymlink = join(symlinkParent, 'migrations-link');
+    symlinkSync(eeDir, eeSymlink);
+
+    const relEeDir = relative(process.cwd(), eeDir);
+
+    // 1. Exact duplicate, trailing slash, relative alias, and symlink alias all deduplicate cleanly
+    for (const extraDirs of [
+      [eeDir, eeDir],
+      [eeDir, `${eeDir}/`],
+      [relEeDir, eeDir],
+      [eeDir, eeSymlink],
+      ['  ', eeDir, `${eeDir}/`, eeSymlink, ''],
+    ]) {
+      const discovered = await discoverMigrations({
+        publicDir: pubDir,
+        extraDirs,
+        requireEnterpriseMigrations: true,
+      });
+      expect(discovered.map((m) => m.file)).toEqual(['001_init.sql', 'ee_001_enterprise_core.sql']);
+    }
+
+    // 2. Helper deduplicates matching paths while keeping distinct/symlink strings for canonical realpath handling
+    expect(dedupeMigrationDirs(['', '  ', eeDir, `${eeDir}/`, relEeDir])).toEqual([eeDir]);
+
+    // 3. Two genuinely distinct directories containing the same filename still fail closed
+    const otherEeDir = makeTempDir('imcodes-ee-distinct-');
+    writeFileSync(join(otherEeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE dummy_ee2(id INT);');
+    await expect(
+      discoverMigrations({
+        publicDir: pubDir,
+        extraDirs: [eeDir, otherEeDir],
+        requireEnterpriseMigrations: true,
+      }),
+    ).rejects.toThrow(/Duplicate migration filename "ee_001_enterprise_core\.sql"/);
+
+    // 4. Missing, repeated missing, non-directory, empty valid dir, and empty-list errors still fail closed
+    const missingDir = join(symlinkParent, 'missing-migrations');
+    await expect(
+      discoverMigrations({ publicDir: pubDir, extraDirs: [missingDir, missingDir] }),
+    ).rejects.toThrow(/Enterprise migrations directory unavailable/);
+    await expect(
+      discoverMigrations({ publicDir: pubDir, extraDirs: [eeDir, missingDir] }),
+    ).rejects.toThrow(/Enterprise migrations directory unavailable/);
+
+    const fileNotDir = join(symlinkParent, 'not-a-dir.txt');
+    writeFileSync(fileNotDir, 'nope');
+    await expect(
+      discoverMigrations({ publicDir: pubDir, extraDirs: [fileNotDir] }),
+    ).rejects.toThrow(/not a directory/);
+
+    const emptyEeDir = makeTempDir('imcodes-ee-empty-');
+    await expect(
+      discoverMigrations({ publicDir: pubDir, extraDirs: [emptyEeDir], requireEnterpriseMigrations: true }),
+    ).rejects.toThrow(/No ee_NNN_\*\.sql migrations found/);
+    await expect(
+      discoverMigrations({ publicDir: pubDir, extraDirs: ['', '   '], requireEnterpriseMigrations: true }),
+    ).rejects.toThrow(/No ee_NNN_\*\.sql migrations directories configured/);
+
+    // 5. buildStartupMigrationOptions + applyOrVerifyStartupMigrations deduplicate env + plugin paths
+    const fakePlugin: EnterpriseServerPlugin = {
+      name: 'imcodes-enterprise',
+      migrationsDir: eeDir,
+      schemaCompat: [1, 1],
+      registerRoutes() {},
+    };
+    const startupOpts = buildStartupMigrationOptions(
+      { IMCODES_ENTERPRISE_MIGRATIONS_DIR: `${eeDir}/` },
+      fakePlugin,
+    );
+    expect(startupOpts).toEqual({
+      extraDirs: [`${eeDir}/`],
+      requireEnterpriseMigrations: true,
+    });
+
+    const appliedRows: string[] = [];
+    const txConn = {
+      async queryOne(sql: string) {
+        if (sql.includes('pg_try_advisory')) return { acquired: true };
+        if (sql.includes('information_schema.columns')) return { column_name: 'status' };
+        if (sql.includes('AS max_ee')) {
+          const eeNums = appliedRows
+            .filter((name) => /^ee_\d{3}_/.test(name))
+            .map((name) => Number(name.slice(3, 6)));
+          return {
+            ee_count: eeNums.length,
+            dirty_ee_count: 0,
+            min_ee: eeNums.length > 0 ? Math.min(...eeNums) : null,
+            max_ee: eeNums.length > 0 ? Math.max(...eeNums) : 0,
+          };
+        }
+        return null;
+      },
+      async query<T = Record<string, unknown>>(sql: string): Promise<T[]> {
+        if (sql.includes('FROM _migrations')) {
+          return appliedRows.map((name) => ({ name, applied_at: 1, checksum: null, status: 'applied' })) as T[];
+        }
+        if (sql.includes("to_regclass('public._migrations')")) {
+          return [{ tbl: '_migrations' }] as T[];
+        }
+        return [] as T[];
+      },
+      async exec() {},
+      async execute(sql: string, params?: unknown[]) {
+        if (sql.includes('INSERT INTO _migrations') && typeof params?.[0] === 'string') {
+          appliedRows.push(params[0]);
+        }
+        return { changes: 1, lastInsertRowid: 0 };
+      },
+    };
+    const fakeDb = {
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        return fn(txConn as unknown as Database);
+      },
+    } as unknown as Database;
+
+    const maxEe = await applyOrVerifyStartupMigrations(
+      fakeDb,
+      { IMCODES_AUTO_MIGRATE: 'true', IMCODES_ENTERPRISE_MIGRATIONS_DIR: `${eeDir}/` },
+      { ...startupOpts, publicDir: pubDir },
+      fakePlugin,
+    );
+    expect(maxEe).toBe(1);
+    expect(appliedRows).toEqual(['001_init.sql', 'ee_001_enterprise_core.sql']);
   });
 });

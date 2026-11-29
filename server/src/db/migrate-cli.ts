@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDatabase } from './client.js';
 import {
+  dedupeMigrationDirs,
   inspectMigrations,
   markMigrationResolved,
   runMigrationsDetailed,
@@ -102,11 +103,11 @@ export async function runMigrateCli(
   }
 
   const enterprisePlugin = await loadEnterpriseServerPlugin(env.IMCODES_ENTERPRISE_SERVER_ENTRY);
-  const envExtraDirs = [
+  const extraDirs = dedupeMigrationDirs([
+    ...parsed.extraDirs,
     env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
     enterprisePlugin?.migrationsDir,
-  ].filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
-  const extraDirs = [...new Set([...parsed.extraDirs, ...envExtraDirs])];
+  ]);
   const requireEnterpriseMigrations = parsed.requireEnterpriseMigrations ?? Boolean(
     enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
   );

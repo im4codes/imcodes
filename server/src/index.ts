@@ -59,7 +59,7 @@ import {
   disableUserEndingSessionsTx,
   flushAllSessionTextTailCacheWrites,
 } from './db/queries.js';
-import { runMigrations, verifyMigrationsUpToDate } from './db/migrate.js';
+import { dedupeMigrationDirs, runMigrations, verifyMigrationsUpToDate } from './db/migrate.js';
 import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
 import { randomHex, hashPassword } from './security/crypto.js';
 import { authRoutes, initializeAuthNonceCleanup } from './routes/auth.js';
@@ -1630,17 +1630,7 @@ async function main() {
   }
 
   const enterprisePlugin = await loadEnterpriseServerPlugin();
-  const extraMigrationDirs = [
-    env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
-    enterprisePlugin?.migrationsDir,
-  ].filter((dir): dir is string => typeof dir === 'string' && dir.trim().length > 0);
-  const requireEnterpriseMigrations = Boolean(
-    enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
-  );
-  const migrationOptions = {
-    ...(extraMigrationDirs.length > 0 ? { extraDirs: extraMigrationDirs } : {}),
-    ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
-  };
+  const migrationOptions = buildStartupMigrationOptions(env, enterprisePlugin);
   await applyOrVerifyStartupMigrations(db, env, migrationOptions, enterprisePlugin);
   if (env.BOT_ENCRYPTION_KEY?.trim()) {
     const aliasMigration = await migratePlaintextAliasesToEncrypted(db, env.BOT_ENCRYPTION_KEY);
@@ -1785,6 +1775,26 @@ async function main() {
   };
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
   process.once('SIGINT', () => void shutdown('SIGINT'));
+}
+
+export function buildStartupMigrationOptions(
+  env: Partial<EnvConfig>,
+  enterprisePlugin: Awaited<ReturnType<typeof loadEnterpriseServerPlugin>>,
+): {
+  extraDirs?: string[];
+  requireEnterpriseMigrations?: boolean;
+} {
+  const extraMigrationDirs = dedupeMigrationDirs([
+    env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
+    enterprisePlugin?.migrationsDir,
+  ]);
+  const requireEnterpriseMigrations = Boolean(
+    enterprisePlugin || (env.IMCODES_ENTERPRISE_SERVER_ENTRY && env.IMCODES_ENTERPRISE_SERVER_ENTRY.trim().length > 0),
+  );
+  return {
+    ...(extraMigrationDirs.length > 0 ? { extraDirs: extraMigrationDirs } : {}),
+    ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
+  };
 }
 
 export async function applyOrVerifyStartupMigrations(
