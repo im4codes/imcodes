@@ -682,4 +682,37 @@ describe('LoginPage completionMode', () => {
     expect(logo?.getAttribute('aria-hidden')).toBe('true');
     expect(screen.getByRole('heading', { name: 'IM.codes' })).toBeTruthy();
   });
+
+  it('synchronously renders passkey buttons on initial render when WebAuthn or native is supported, avoiding flicker', () => {
+    try {
+      // 1. Web browser with window.PublicKeyCredential (non-native)
+      nativeState.value = false;
+      vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+      const webView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+      // Synchronous assert immediately after render() - no waitFor or await findBy*
+      expect(screen.getByRole('button', { name: 'login.passkey_signin' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'login.passkey_create' })).toBeTruthy();
+      webView.unmount();
+
+      // 2. Native app without window.PublicKeyCredential
+      nativeState.value = true;
+      vi.stubGlobal('PublicKeyCredential', undefined);
+      const nativeView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+      expect(screen.getByRole('button', { name: 'login.passkey_signin' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'login.passkey_create' })).toBeTruthy();
+      nativeView.unmount();
+
+      // 3. Web browser without WebAuthn and not native
+      nativeState.value = false;
+      vi.stubGlobal('PublicKeyCredential', undefined);
+      const unsupportedView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
+      expect(screen.queryByRole('button', { name: 'login.passkey_signin' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'login.passkey_create' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeTruthy();
+      unsupportedView.unmount();
+    } finally {
+      vi.unstubAllGlobals();
+      nativeState.value = true;
+    }
+  });
 });

@@ -151,7 +151,9 @@ export function LoginPage({
     if (sessionNotStuck) setError(t('login.session_not_stuck'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionNotStuck]);
-  const [passkeySupported, setPasskeySupported] = useState(false);
+  const [passkeySupported] = useState(
+    () => isNative() || (typeof window !== 'undefined' && !!window.PublicKeyCredential),
+  );
   const [rememberPassword, setRememberPassword] = useState(readRememberPreference);
   const authErrorMessage = (err: unknown, options?: { mapOldPasswordError?: boolean }): string => {
     const { code, retryAfterMs, apiError } = extractAuthErrorDetails(err);
@@ -215,12 +217,6 @@ export function LoginPage({
       },
     };
   };
-
-  useEffect(() => {
-    // Native apps always support passkey (WebAuthn runs in Custom Tab / ASWebAuthSession, not WebView).
-    // On web, show passkey buttons whenever the browser supports WebAuthn.
-    setPasskeySupported(isNative() || (typeof window !== 'undefined' && !!window.PublicKeyCredential));
-  }, []);
 
   useEffect(() => {
     if (emailAuthEnabledProp !== undefined) {
