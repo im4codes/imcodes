@@ -483,4 +483,98 @@ describe.runIf(Boolean(PG_BIN_DIR))('Enterprise PG real LISTEN/NOTIFY, transacti
     await waitFor(async () => migrationsReads >= readsBeforeKill2 + 2 && isEnterpriseDrainRequested(), 6_000);
     expect((await app.request('/readyz')).status).toBe(503);
   });
+
+  it('does not drop an enterprise activation NOTIFY that arrives while an earlier compatible schema check is in flight', async () => {
+    await db.execute(
+      `INSERT INTO _migrations (name, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      ['ee_001_enterprise_init.sql', Date.now()],
+    );
+    await db.execute("DELETE FROM _migrations WHERE name LIKE 'ee\\_004%' ESCAPE '\\'");
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'ee-pg-compat',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 3 },
+      registerRoutes: () => {},
+    });
+
+    let latchTriggered = false;
+    let releaseLatchedCheck!: () => void;
+    let resolveStarted!: () => void;
+    const latchedCheckStarted = new Promise<void>((r) => { resolveStarted = r; });
+    const latchedCheckRelease = new Promise<void>((r) => { releaseLatchedCheck = r; });
+    let readCount = 0;
+
+    const interceptMigrationsRead = async <T>(
+      fn: () => Promise<T>,
+      sql: string,
+    ): Promise<T> => {
+      const res = await fn();
+      if (sql.includes('FROM _migrations')) {
+        readCount += 1;
+        // Latch the 2nd read (the first live NOTIFY after startup catch-up) AFTER reading compatible ee_001
+        if (readCount === 2 && !latchTriggered) {
+          latchTriggered = true;
+          resolveStarted();
+          await latchedCheckRelease;
+        }
+      }
+      return res;
+    };
+
+    const latchedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === 'queryOne') {
+          return async <T = unknown>(sql: string, params?: unknown[]) => (
+            interceptMigrationsRead(() => target.queryOne<T>(sql, params), sql)
+          );
+        }
+        if (prop === 'transaction') {
+          return async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+            return target.transaction(async (realTx) => {
+              const txProxy = new Proxy(realTx, {
+                get(tTarget, tProp, tReceiver) {
+                  if (tProp === 'queryOne') {
+                    return async <R = unknown>(sql: string, params?: unknown[]) => (
+                      interceptMigrationsRead(() => tTarget.queryOne<R>(sql, params), sql)
+                    );
+                  }
+                  return Reflect.get(tTarget, tProp, tReceiver);
+                },
+              });
+              return fn(txProxy);
+            });
+          };
+        }
+        return Reflect.get(target, tProp, receiver);
+      },
+    });
+
+    const app = buildApp(makeEnv({ DB: latchedDb }));
+    stopWatch = startAccountConnectionWatch(latchedDb, 60_000, { DATABASE_URL: databaseUrl });
+
+    await waitFor(async () => {
+      const row = await db.queryOne<{ cnt: string | number }>(
+        "SELECT COUNT(*) AS cnt FROM pg_stat_activity WHERE application_name = 'imcodes-account-watch'",
+      );
+      return Number(row?.cnt ?? 0) >= 1 && readCount >= 1;
+    });
+
+    // Trigger check #2 (reads ee_001 compatible, then latches BEFORE resolving)
+    await db.execute('SELECT pg_notify($1, $2)', [ENTERPRISE_ACTIVATED_CHANNEL, 'compat-in-flight']);
+    await latchedCheckStarted;
+
+    // While check #2 is in-flight with a compatible read, commit ee_004 & fire new NOTIFY
+    await db.execute(
+      `INSERT INTO _migrations (name, applied_at) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+      ['ee_004_incompatible.sql', Date.now()],
+    );
+    await db.execute('SELECT pg_notify($1, $2)', [ENTERPRISE_ACTIVATED_CHANNEL, 'incompat-during-check']);
+    await new Promise((r) => setTimeout(r, 120));
+    expect(isEnterpriseDrainRequested()).toBe(false);
+
+    // Release stale compatible result; queued rerun MUST execute without a 3rd NOTIFY and drain to 503
+    releaseLatchedCheck();
+    await waitFor(async () => isEnterpriseDrainRequested(), 5_000);
+    expect(readCount).toBeGreaterThanOrEqual(3);
+    expect((await app.request('/readyz')).status).toBe(503);
+  });
 });

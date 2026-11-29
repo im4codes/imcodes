@@ -317,14 +317,25 @@ export function startAccountConnectionWatch(
     }
     schemaCheckInFlight = true;
     try {
-      const status = await checkEnterpriseSchemaStatus(db);
-      if (status === 'error') {
-        pendingEnterpriseSchemaCheck = true;
-        scheduleSchemaRetry();
-      } else {
+      while (!stopped) {
         pendingEnterpriseSchemaCheck = false;
+        const status = await checkEnterpriseSchemaStatus(db);
+        if (status === 'drained') {
+          pendingEnterpriseSchemaCheck = false;
+          schemaRetryAttempts = 0;
+          clearSchemaRetryTimer();
+          return;
+        }
+        if (status === 'error') {
+          pendingEnterpriseSchemaCheck = true;
+          scheduleSchemaRetry();
+          return;
+        }
         schemaRetryAttempts = 0;
         clearSchemaRetryTimer();
+        if (!pendingEnterpriseSchemaCheck) {
+          return;
+        }
       }
     } finally {
       schemaCheckInFlight = false;
