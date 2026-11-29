@@ -241,7 +241,6 @@ export async function handleSessionIdentityPut<
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
     const resolvedScopeKey = scopeKey;
     const { result, committedSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
-      WsBridge.advanceUserIdentityNormalizeGate(ownerUserId);
       const row = await upsertSessionIdentityProfile(c.env.DB, {
         userId: ownerUserId,
         scope,
@@ -336,10 +335,13 @@ export async function handleSessionIdentityDelete<
   if (scope === SESSION_IDENTITY_SCOPES.USER) {
     const resolvedScopeKey = scopeKey;
     const { result, committedSeq } = await WsBridge.withUserIdentityDbMutation(ownerUserId, async () => {
-      WsBridge.advanceUserIdentityNormalizeGate(ownerUserId);
       const outcome = await deleteSessionIdentityProfile(c.env.DB, ownerUserId, scope, resolvedScopeKey);
-      const committedSeq = outcome === 'deleted' ? WsBridge.commitUserIdentityMutation(ownerUserId) : null;
-      return { result: outcome, committedSeq };
+      if (outcome === 'deleted') {
+        const committedSeq = WsBridge.commitUserIdentityMutation(ownerUserId);
+        return { result: outcome, committedSeq };
+      }
+      WsBridge.advanceUserIdentityValidOpSeq(ownerUserId);
+      return { result: outcome, committedSeq: null as number | null };
     });
     if (result === 'deleted' && committedSeq !== null) {
       void WsBridge.pushEffectiveUserIdentityToOnlineDaemons(c.env.DB, ownerUserId, {

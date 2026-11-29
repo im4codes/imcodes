@@ -15568,7 +15568,7 @@ export class WsBridge {
    * handleDaemonConnection).
    */
   private static userIdentityStates = new Map<string, {
-    normalizeGateSeq: number;
+    validOpSeq: number;
     committedStateSeq: number;
     publishAttemptSeq: number;
     latestSucceededPublishAttemptSeq: number;
@@ -15579,7 +15579,7 @@ export class WsBridge {
     let state = WsBridge.userIdentityStates.get(userId);
     if (!state) {
       state = {
-        normalizeGateSeq: 0,
+        validOpSeq: 0,
         committedStateSeq: 0,
         publishAttemptSeq: 0,
         latestSucceededPublishAttemptSeq: 0,
@@ -15590,20 +15590,25 @@ export class WsBridge {
     return state;
   }
 
-  /** Advance per-user request gate so older pre-DB async normalizers cannot write over newer requests. */
-  static advanceUserIdentityNormalizeGate(userId: string): number {
+  static getUserIdentityValidOpSeq(userId: string): number {
+    return WsBridge.getUserIdentityState(userId).validOpSeq;
+  }
+
+  static getUserIdentityCommittedSeq(userId: string): number {
+    return WsBridge.getUserIdentityState(userId).committedStateSeq;
+  }
+
+  /** Advance valid-operation sequence (without invalidating already-committed publishes) so older pre-DB normalizers skip DB. */
+  static advanceUserIdentityValidOpSeq(userId: string): number {
     const state = WsBridge.getUserIdentityState(userId);
-    state.normalizeGateSeq += 1;
-    return state.normalizeGateSeq;
+    state.validOpSeq += 1;
+    return state.validOpSeq;
   }
 
-  static isCurrentUserIdentityNormalizeGate(userId: string, seq: number): boolean {
-    return WsBridge.getUserIdentityState(userId).normalizeGateSeq === seq;
-  }
-
-  /** Advance committed state sequence ONLY after a DB mutation actually changed persisted user identity state. */
+  /** Advance both valid-operation and committed-state sequences ONLY after a real DB mutation succeeded. */
   static commitUserIdentityMutation(userId: string): number {
     const state = WsBridge.getUserIdentityState(userId);
+    state.validOpSeq += 1;
     state.committedStateSeq += 1;
     return state.committedStateSeq;
   }
@@ -15836,62 +15841,78 @@ export class WsBridge {
       const hasCompose = typeof plugin?.composeEffectiveUserIdentity === 'function';
       const hasNormalize = typeof plugin?.normalizeReportedUserIdentity === 'function';
       if (msg.deleted === true) {
-        const myGateSeq = WsBridge.advanceUserIdentityNormalizeGate(userId);
-        const committedSeq = await WsBridge.withUserIdentityDbMutation(userId, async () => {
-          if (!WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) return null;
+        const { committedSeq, seqAfterLock } = await WsBridge.withUserIdentityDbMutation(userId, async () => {
           const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
-          if (!WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) return null;
-          return outcome === 'deleted' ? WsBridge.commitUserIdentityMutation(userId) : 'not_found' as const;
+          if (outcome === 'deleted') {
+            const seq = WsBridge.commitUserIdentityMutation(userId);
+            return { committedSeq: seq, seqAfterLock: seq };
+          }
+          WsBridge.advanceUserIdentityValidOpSeq(userId);
+          return { committedSeq: null as number | null, seqAfterLock: WsBridge.getUserIdentityCommittedSeq(userId) };
         });
-        if (committedSeq === null) return;
-        const expectedCommittedSeq = committedSeq === 'not_found' ? undefined : committedSeq;
         if (hasCompose) {
           await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
             preloadedPersonal: null,
-            expectedCommittedSeq,
+            expectedCommittedSeq: committedSeq ?? seqAfterLock,
             // Do not exclude the reporting daemon so remaining org identity is restored immediately.
             resolveExcludeServerId: (effective) => (effective && effective.content ? undefined : this.serverId),
           });
           return;
         }
-        if (committedSeq === 'not_found') return;
-        await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
-          preloadedPersonal: null,
-          expectedCommittedSeq: committedSeq,
-          excludeServerId: this.serverId,
-        });
+        if (committedSeq !== null) {
+          await WsBridge.pushEffectiveUserIdentityToOnlineDaemons(this.db, userId, {
+            preloadedPersonal: null,
+            expectedCommittedSeq: committedSeq,
+            excludeServerId: this.serverId,
+          });
+          return;
+        }
+        // No-plugin MCP clear when DB row is already absent: restore open-source broadcast
+        // (excluding sender) so siblings drop local cache, without displacing any newer commit.
+        if (WsBridge.getUserIdentityCommittedSeq(userId) === seqAfterLock) {
+          await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => bridge.sendToDaemon(JSON.stringify({
+            type: SESSION_IDENTITY_WS.PUSH,
+            scope: 'user',
+            deleted: true,
+          })), this.serverId);
+        }
         return;
       }
       if (typeof msg.content !== 'string') return;
-      const myGateSeq = WsBridge.advanceUserIdentityNormalizeGate(userId);
+      const startValidOpSeq = WsBridge.getUserIdentityValidOpSeq(userId);
       const rawContent = msg.content;
       const rawHash = createHash('sha256').update(rawContent, 'utf8').digest('hex');
       const normalizedInput = hasNormalize
         ? await plugin!.normalizeReportedUserIdentity!(this.db, userId, rawContent)
         : rawContent;
-      if (!WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) return;
+      if (WsBridge.getUserIdentityValidOpSeq(userId) !== startValidOpSeq) return;
       const content = normalizeSessionIdentityContent(normalizedInput);
       const sourceFile = typeof msg.sourceFile === 'string' ? msg.sourceFile : undefined;
       const source = msg.source === 'web' ? 'web' : 'mcp';
 
       if (hasCompose || hasNormalize) {
         const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
-          if (!WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) {
+          if (WsBridge.getUserIdentityValidOpSeq(userId) !== startValidOpSeq) {
             return { aborted: true as const };
           }
           if (content.length === 0) {
             const outcome = await deleteServerSessionIdentityProfile(this.db!, userId, 'user', '');
-            if (!WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) {
-              return { aborted: true as const };
+            if (outcome === 'deleted') {
+              const committedSeq = WsBridge.commitUserIdentityMutation(userId);
+              return { aborted: false as const, personalPayload: null as EffectiveUserIdentityPayload | null, committedSeq };
             }
-            const committedSeq = outcome === 'deleted' ? WsBridge.commitUserIdentityMutation(userId) : undefined;
-            return { aborted: false as const, personalPayload: null as EffectiveUserIdentityPayload | null, committedSeq };
+            WsBridge.advanceUserIdentityValidOpSeq(userId);
+            return {
+              aborted: false as const,
+              personalPayload: null as EffectiveUserIdentityPayload | null,
+              committedSeq: WsBridge.getUserIdentityCommittedSeq(userId),
+            };
           }
           const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
           const result = await upsertServerSessionIdentityProfile(this.db!, {
             userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
           });
-          if (result === 'revision_conflict' || !WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) {
+          if (result === 'revision_conflict') {
             return { aborted: true as const };
           }
           const committedSeq = WsBridge.commitUserIdentityMutation(userId);
@@ -15913,17 +15934,17 @@ export class WsBridge {
       }
 
       const dbResult = await WsBridge.withUserIdentityDbMutation(userId, async () => {
-        if (!WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) return null;
+        if (WsBridge.getUserIdentityValidOpSeq(userId) !== startValidOpSeq) return null;
         const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
         const result = await upsertServerSessionIdentityProfile(this.db!, {
           userId, scope: 'user', scopeKey: '', content, contentHash, source, sourceFile,
         });
-        if (result === 'revision_conflict' || !WsBridge.isCurrentUserIdentityNormalizeGate(userId, myGateSeq)) return null;
-        WsBridge.commitUserIdentityMutation(userId);
-        return result;
+        if (result === 'revision_conflict') return null;
+        const committedSeq = WsBridge.commitUserIdentityMutation(userId);
+        return { row: result, committedSeq };
       });
-      if (!dbResult) return;
-      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, dbResult, this.serverId);
+      if (!dbResult || WsBridge.getUserIdentityCommittedSeq(userId) !== dbResult.committedSeq) return;
+      await WsBridge.pushSessionIdentityUserToOnlineDaemonsForUser(userId, dbResult.row, this.serverId);
     } catch (error) {
       logger.warn({ err: error, serverId: this.serverId }, 'session identity user report failed');
     }

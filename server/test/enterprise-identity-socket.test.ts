@@ -973,4 +973,180 @@ describe('enterprise user identity plugin socket', () => {
       expect.objectContaining({ scope: 'user', content: 'CONNECT ORG' }),
     ]);
   });
+
+  it('delivers first valid MCP USER_REPORT even when a later report is rejected during normalize or while DAO is pending', async () => {
+    // Case A: First report stalls in normalizeReportedUserIdentity; second report's normalize rejects.
+    const deferredNorm1 = createDeferred<string>();
+    const norm1Started = createDeferred<void>();
+    let normCall = 0;
+    const pluginNorm: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      normalizeReportedUserIdentity: async (_db, _userId, raw) => {
+        normCall += 1;
+        if (normCall === 1) {
+          norm1Started.resolve();
+          return deferredNorm1.promise;
+        }
+        if (raw === 'REJECT_ME') {
+          throw new Error('rejected second normalize');
+        }
+        return raw;
+      },
+      composeEffectiveUserIdentity: async (_db, _userId, personal) => {
+        return personal ? makePayload(`ORG\n${personal.content}`, personal.revision, personal.updatedAt) : null;
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(pluginNorm);
+
+    const srvA = await connectDaemon('srv-a', db);
+    const beforeA = srvA.userPushes().length;
+
+    srvA.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'RAW_FIRST',
+    })));
+    await norm1Started.promise;
+
+    srvA.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'REJECT_ME',
+    })));
+    await flushAsync();
+
+    deferredNorm1.resolve('Valid After Reject Norm');
+    await flushAsync();
+
+    const getA = await app.request('/api/session-identities?scope=user', {
+      headers: { Authorization: bearer() },
+    });
+    expect(await getA.json()).toMatchObject({ profile: { content: 'Valid After Reject Norm' } });
+    expect(srvA.userPushes().slice(beforeA)).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'ORG\nValid After Reject Norm' }),
+    ]);
+
+    // Case B: First valid report holds DAO write (upsertSessionIdentityProfile) while second report rejects in normalize.
+    const baseDb = db;
+    const deferredDao = createDeferred<void>();
+    const daoStarted = createDeferred<void>();
+    let delayNextUpsert = false;
+    const slowDaoDb = {
+      ...baseDb,
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (delayNextUpsert && sql.toLowerCase().includes('insert into session_identity_profiles')) {
+          delayNextUpsert = false;
+          daoStarted.resolve();
+          await deferredDao.promise;
+        }
+        return baseDb.queryOne<T>(sql, params);
+      },
+    } as unknown as Database;
+    const slowDaoApp = buildApp(makeEnv(slowDaoDb));
+
+    const pluginDao: EnterpriseServerPlugin = {
+      id: 'test-enterprise-plugin-dao',
+      apiVersion: 1,
+      registerRoutes: () => {},
+      normalizeReportedUserIdentity: async (_db, _userId, raw) => {
+        if (raw === 'REJECT_SECOND') throw new Error('rejected while dao pending');
+        return raw;
+      },
+      composeEffectiveUserIdentity: async (_db, _userId, personal) => {
+        return personal ? makePayload(`ORG\n${personal.content}`, personal.revision, personal.updatedAt) : makePayload('ORG', 1, 100);
+      },
+    };
+    __setLoadedEnterpriseServerPluginForTests(pluginDao);
+
+    const srvB = await connectDaemon('srv-b', slowDaoDb);
+    const beforeB = srvB.userPushes().length;
+
+    delayNextUpsert = true;
+    srvB.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'First Valid Slow DAO',
+    })));
+    await daoStarted.promise;
+
+    srvB.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'REJECT_SECOND',
+    })));
+    await flushAsync();
+
+    deferredDao.resolve();
+    await flushAsync();
+
+    const getB = await slowDaoApp.request('/api/session-identities?scope=user', {
+      headers: { Authorization: bearer() },
+    });
+    expect(await getB.json()).toMatchObject({ profile: { content: 'First Valid Slow DAO' } });
+    expect(srvB.userPushes().slice(beforeB)).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'ORG\nFirst Valid Slow DAO' }),
+    ]);
+
+    // Case C: Slow DAO delete (msg.deleted: true) interleaved with rejected normalize still delivers org-only push.
+    const deferredDeleteDao = createDeferred<void>();
+    const deleteDaoStarted = createDeferred<void>();
+    let delayNextDelete = false;
+    const slowDeleteDb = {
+      ...slowDaoDb,
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (delayNextDelete && sql.toLowerCase().includes('delete from session_identity_profiles')) {
+          delayNextDelete = false;
+          deleteDaoStarted.resolve();
+          await deferredDeleteDao.promise;
+        }
+        return slowDaoDb.execute(sql, params);
+      },
+    } as unknown as Database;
+
+    const srvC = await connectDaemon('srv-c', slowDeleteDb);
+    const beforeC = srvC.userPushes().length;
+
+    delayNextDelete = true;
+    srvC.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      deleted: true,
+    })));
+    await deleteDaoStarted.promise;
+
+    srvC.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      content: 'REJECT_SECOND',
+    })));
+    await flushAsync();
+
+    deferredDeleteDao.resolve();
+    await flushAsync();
+
+    expect(srvC.userPushes().slice(beforeC)).toEqual([
+      expect.objectContaining({ scope: 'user', content: 'ORG' }),
+    ]);
+  });
+
+  it('still broadcasts deleted to sibling daemons on no-plugin MCP clear even when server DB has no personal row', async () => {
+    __setLoadedEnterpriseServerPluginForTests(null);
+
+    const sender = await connectDaemon('srv-sender', db);
+    const sibling = await connectDaemon('srv-sibling', db);
+    expect(sender.userPushes()).toEqual([]);
+    expect(sibling.userPushes()).toEqual([]);
+
+    // Server DB has no personal row (changes: 0 / not_found), while sender cleared its local cache
+    sender.emit('message', Buffer.from(JSON.stringify({
+      type: SESSION_IDENTITY_WS.USER_REPORT,
+      deleted: true,
+    })));
+    await flushAsync();
+
+    expect(sender.userPushes()).toEqual([]);
+    expect(sibling.userPushes()).toEqual([
+      {
+        type: SESSION_IDENTITY_WS.PUSH,
+        scope: 'user',
+        deleted: true,
+      },
+    ]);
+  });
 });
