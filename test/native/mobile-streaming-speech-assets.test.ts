@@ -34,8 +34,20 @@ import {
   selectSpeechAssets,
 } from '../../web/scripts/prepare-streaming-speech.mjs';
 let root: string;
-afterEach(async () => { if (root) await rm(root, { recursive: true, force: true }); });
-async function setup() { root = await mkdtemp(join(tmpdir(), 'imcodes-test-speech-')); return pathToFileURL(root + '/'); }
+const createdRoots = new Set<string>();
+afterEach(async () => {
+  const dirs = [...createdRoots];
+  createdRoots.clear();
+  root = '';
+  for (const dir of dirs) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+async function setup() {
+  root = await mkdtemp(join(tmpdir(), 'imcodes-test-speech-'));
+  createdRoots.add(root);
+  return pathToFileURL(root + '/');
+}
 const bytes = Buffer.from('offline-model');
 const digest = createHash('sha256').update(bytes).digest('hex');
 const asset = ['models/test.onnx', 'https://example.invalid/pinned/model', digest, bytes.length];
@@ -4506,10 +4518,10 @@ it('verifies mobile-speech workflow App.app gate allows large non-model artifact
     .map((line) => line.replace(/^ {10}/, ''))
     .join('\n');
 
+  await setup();
   const pluginResourcesDir = fileURLToPath(new URL('../../web/plugins/streaming-speech/ios/Resources', import.meta.url));
 
   const createFixtureApp = async (name: string) => {
-    await setup();
     const appDir = join(root, name, 'App.app');
     const bundleDir = join(appDir, 'ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle');
     await mkdir(bundleDir, { recursive: true });
