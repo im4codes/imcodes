@@ -696,8 +696,8 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     writeFileSync(join(secondEeDir, 'ee_001_enterprise_core.sql'), 'CREATE TABLE ee_second(id INT);');
     symlinkSync(secondChild, join(layoutRoot, 'link'));
 
-    const missingDotDot = join(layoutRoot, 'missing', '..', 'migrations');
-    const symlinkDotDot = join(layoutRoot, 'link', '..', 'migrations');
+    const missingDotDot = `${layoutRoot}/missing/../migrations`;
+    const symlinkDotDot = `${layoutRoot}/link/../migrations`;
 
     const primaryPlugin: EnterpriseServerPlugin = {
       name: 'imcodes-enterprise',
