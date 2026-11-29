@@ -66,6 +66,7 @@ import { isInternalUploadTempFilePath, isMarkdownFilePath } from '@shared/cloud-
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { FS_SESSION_ROOT_PATH, FS_WRITE_ERROR } from '../../../src/shared/transport/fs.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
+import { isPreviewHandleRefreshableFailure } from '../../../shared/direct-file-transfer.js';
 import { FileEditor, FileEditorContent } from './file-editor-lazy.js';
 const FilePreviewPane = lazy(() => import('./FilePreviewPane.js'));
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
@@ -2640,8 +2641,7 @@ export function FileBrowser({
         } catch (error) {
           let failure = error;
           let msg = failure instanceof Error ? failure.message : String(failure);
-          const staleHandle = isDirectFileTransferStaleHandleError(failure)
-            || msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
+          const staleHandle = isPreviewHandleRefreshableFailure(failure, isDirectFileTransferStaleHandleError);
           if (staleHandle && authorizedHandle) {
             let refreshed = false;
             try {

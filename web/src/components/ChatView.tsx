@@ -41,6 +41,7 @@ import {
   triggerHaptic,
 } from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
+import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -3699,11 +3700,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         throw error;
       }
     };
-    const isStaleHandle = (err: unknown) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      return isDirectFileTransferStaleHandleError(err)
-        || msg.includes('410') || msg.includes('expired') || msg.includes('not_found') || msg.includes('404');
-    };
+    const isStaleHandle = (err: unknown) => isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError);
     // A retry requests a fresh path handle, but keeps the same destination and
     // the direct/HTTP resume prefix owned by the transfer operation.
     setDownloadTransferRetry(transfer.id, async (signal) => {
@@ -7780,8 +7777,7 @@ function AttachmentDownloadButton({
     const msg = err instanceof Error ? err.message : String(err);
     if (isInsufficientCapacityError(msg)) setError(t('upload.insufficient_capacity'));
     else if (msg.includes('daemon_offline') || msg.includes('503')) setError(t('upload.daemon_offline'));
-    else if (msg.includes('410') || msg.includes('expired')) setError(t('upload.download_expired'));
-    else if (msg.includes('404')) setError(t('upload.download_expired'));
+    else if (isPreviewHandleRefreshableFailure(err, isDirectFileTransferStaleHandleError)) setError(t('upload.download_expired'));
     else setError(t('upload.upload_failed'));
     setTimeout(() => setError(null), 5000);
   };

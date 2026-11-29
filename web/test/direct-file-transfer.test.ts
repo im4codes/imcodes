@@ -4590,4 +4590,185 @@ describe('direct file transfer v2 browser broker', () => {
       setFileRelayUser(null);
     }
   });
+
+  it('treats AUTHORITY_EXPIRED (including older-daemon retryable=false) as recoverable with lease clearing and HTTP fallback while keeping permission denials terminal', async () => {
+    const { isPreviewHandleRefreshableFailure } = await import('../../shared/direct-file-transfer.js');
+    const {
+      probeDirectConnectivity,
+      downloadPreviewWithDirectFallback,
+      DirectFileTransferFailure,
+      isDirectFileTransferStaleHandleError,
+    } = await import('../src/direct-file-transfer.js');
+
+    // 0. Non-handle DirectFileTransferFailure errors must NOT trigger stale-handle refreshes via "expired" substring
+    expect(isPreviewHandleRefreshableFailure(new DirectFileTransferFailure(DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED, false), isDirectFileTransferStaleHandleError)).toBe(false);
+    expect(isPreviewHandleRefreshableFailure(new DirectFileTransferFailure(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED, true), isDirectFileTransferStaleHandleError)).toBe(false);
+    expect(isPreviewHandleRefreshableFailure(new Error('authority_expired'), isDirectFileTransferStaleHandleError)).toBe(false);
+    expect(isPreviewHandleRefreshableFailure(new DirectFileTransferFailure(DIRECT_FILE_TRANSFER_ERROR.PREVIEW_HANDLE_INVALID, false), isDirectFileTransferStaleHandleError)).toBe(true);
+    expect(isPreviewHandleRefreshableFailure(new Error('handle_expired'), isDirectFileTransferStaleHandleError)).toBe(true);
+
+    // 1. Single AUTHORITY_EXPIRED (retryable: false from older daemon) clears stale lease, acquires fresh lease, and succeeds directly
+    {
+      const { ws, sent, emit } = createWs(directCapabilities);
+      await probeDirectConnectivity(ws, undefined, 'server-1');
+
+      const originalSendUrgent = ws.sendUrgent.bind(ws);
+      let expiredOnce = false;
+      ws.sendUrgent = ((message: Record<string, unknown>) => {
+        if (message.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT && !expiredOnce) {
+          expiredOnce = true;
+          sent.push(message);
+          queueMicrotask(() => emit({
+            type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+            protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+            scope: DIRECT_FILE_TRANSFER_ERROR_SCOPE.OPERATION,
+            serverId: message.serverId,
+            browserTabId: message.browserTabId,
+            leaseId: message.leaseId,
+            leaseGeneration: message.leaseGeneration,
+            daemonGeneration: message.daemonGeneration,
+            requestId: message.requestId,
+            attemptId: message.attemptId,
+            attempt: message.attempt,
+            direction: message.direction,
+            operationId: message.operationId,
+            error: DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED,
+            retryable: false,
+          }));
+          return;
+        }
+        originalSendUrgent(message as never);
+      }) as typeof ws.sendUrgent;
+
+      const writers = [
+        { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) },
+        { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) },
+      ];
+      let wIdx = 0;
+      const httpFallback = vi.fn().mockResolvedValue(undefined);
+      await downloadPreviewWithDirectFallback({
+        ws,
+        serverId: 'server-1',
+        previewHandle: 'preview-auth-expired-1',
+        suggestedName: 'report.pdf',
+        sessionName: 'deck_shared_main',
+        destination: { handle: { createWritable: vi.fn().mockImplementation(async () => writers[wIdx++]!) } },
+        httpFallback,
+      });
+
+      expect(expiredOnce).toBe(true);
+      expect(httpFallback).not.toHaveBeenCalled();
+      expect(writers[1]!.write).toHaveBeenCalledOnce();
+      const opInits = sent.filter((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT);
+      expect(opInits).toHaveLength(2);
+      expect(opInits[1]!.leaseId).not.toBe(opInits[0]!.leaseId);
+    }
+
+    // 2. Repeated AUTHORITY_EXPIRED (retryable: false across MAX_ATTEMPTS) negotiates fresh leases and falls back to HTTP cleanly
+    {
+      const { ws, sent, emit } = createWs(directCapabilities);
+      await probeDirectConnectivity(ws, undefined, 'server-1');
+      const originalSendUrgent = ws.sendUrgent.bind(ws);
+      ws.sendUrgent = ((message: Record<string, unknown>) => {
+        if (message.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT) {
+          sent.push(message);
+          queueMicrotask(() => emit({
+            type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+            protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+            scope: DIRECT_FILE_TRANSFER_ERROR_SCOPE.OPERATION,
+            serverId: message.serverId,
+            browserTabId: message.browserTabId,
+            leaseId: message.leaseId,
+            leaseGeneration: message.leaseGeneration,
+            daemonGeneration: message.daemonGeneration,
+            requestId: message.requestId,
+            attemptId: message.attemptId,
+            attempt: message.attempt,
+            direction: message.direction,
+            operationId: message.operationId,
+            error: DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED,
+            retryable: false,
+          }));
+          return;
+        }
+        originalSendUrgent(message as never);
+      }) as typeof ws.sendUrgent;
+
+      apiMocks.streamAttachmentDownloadToWritable.mockClear();
+      apiMocks.streamAttachmentDownloadToWritable.mockResolvedValueOnce(undefined);
+      const writers: Array<{ write: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn>; abort: ReturnType<typeof vi.fn> }> = [];
+      await downloadPreviewWithDirectFallback({
+        ws,
+        serverId: 'server-1',
+        previewHandle: 'preview-auth-expired-exhausted',
+        suggestedName: 'report.pdf',
+        sessionName: 'deck_shared_main',
+        destination: {
+          handle: {
+            createWritable: vi.fn().mockImplementation(async () => {
+              const w = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+              writers.push(w);
+              return w;
+            }),
+          },
+        },
+      });
+      expect(sent.filter((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toHaveLength(DIRECT_FILE_TRANSFER_LIMITS.MAX_ATTEMPTS);
+      expect(apiMocks.streamAttachmentDownloadToWritable).toHaveBeenCalledOnce();
+      expect(apiMocks.streamAttachmentDownloadToWritable.mock.calls[0]?.slice(0, 2)).toEqual([
+        'server-1',
+        'preview-auth-expired-exhausted',
+      ]);
+      expect(apiMocks.streamAttachmentDownloadToWritable.mock.calls[0]?.[3]).toBe('deck_shared_main');
+    }
+
+    // 3. Genuine permission denials remain TERMINAL with NO direct retry and NO HTTP fallback
+    for (const terminalErr of [
+      DIRECT_FILE_TRANSFER_ERROR.INVALID_AUTHORITY,
+      DIRECT_FILE_TRANSFER_ERROR.PREVIEW_POLICY_DENIED,
+    ]) {
+      const { ws, sent, emit } = createWs(directCapabilities);
+      await probeDirectConnectivity(ws, undefined, 'server-1');
+      const originalSendUrgent = ws.sendUrgent.bind(ws);
+      ws.sendUrgent = ((message: Record<string, unknown>) => {
+        if (message.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT) {
+          sent.push(message);
+          queueMicrotask(() => emit({
+            type: DIRECT_FILE_TRANSFER_MSG.ERROR,
+            protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+            scope: DIRECT_FILE_TRANSFER_ERROR_SCOPE.OPERATION,
+            serverId: message.serverId,
+            browserTabId: message.browserTabId,
+            leaseId: message.leaseId,
+            leaseGeneration: message.leaseGeneration,
+            daemonGeneration: message.daemonGeneration,
+            requestId: message.requestId,
+            attemptId: message.attemptId,
+            attempt: message.attempt,
+            direction: message.direction,
+            operationId: message.operationId,
+            error: terminalErr,
+            retryable: false,
+          }));
+          return;
+        }
+        originalSendUrgent(message as never);
+      }) as typeof ws.sendUrgent;
+
+      apiMocks.streamAttachmentDownloadToWritable.mockClear();
+      const httpFallback = vi.fn().mockResolvedValue(undefined);
+      const writer = { write: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), abort: vi.fn().mockResolvedValue(undefined) };
+      await expect(downloadPreviewWithDirectFallback({
+        ws,
+        serverId: 'server-1',
+        previewHandle: `preview-terminal-${terminalErr}`,
+        suggestedName: 'secret.txt',
+        destination: { handle: { createWritable: vi.fn().mockResolvedValue(writer) } },
+        httpFallback,
+      })).rejects.toMatchObject({ code: terminalErr });
+      expect(sent.filter((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toHaveLength(1);
+      expect(apiMocks.streamAttachmentDownloadToWritable).not.toHaveBeenCalled();
+      expect(httpFallback).not.toHaveBeenCalled();
+    }
+  });
 });

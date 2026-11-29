@@ -2616,9 +2616,14 @@ function failureDisposition(error: unknown, attemptsUsed: number) {
   const directCode = Object.values(DIRECT_FILE_TRANSFER_ERROR).find((value) => value === error.code);
   if (!directCode) return DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.TERMINAL;
   // Server sends LEASE_REBIND_FAILED with retryable=false to reject retrying the
-  // stale resumeTicket itself; once clearLeaseBinding retires that dead ticket,
+  // stale resumeTicket itself, and older daemons may send AUTHORITY_EXPIRED with
+  // retryable=false; once clearLeaseBinding retires that dead lease/ticket,
   // retryDirect negotiates a fresh LEASE_INIT and falls back to HTTP if exhausted.
-  if (!error.retryable && directCode !== DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED) {
+  if (
+    !error.retryable
+    && directCode !== DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED
+    && directCode !== DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED
+  ) {
     return DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.TERMINAL;
   }
   return classifyDirectFileTransferFailure(directCode, attemptsUsed);
@@ -2678,7 +2683,8 @@ async function retryDirect<T>(
       const disposition = failureDisposition(error, attempt);
       const leaseInvalidated = error instanceof DirectFileTransferFailure
         && (error.code === DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED
-          || error.code === DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED);
+          || error.code === DIRECT_FILE_TRANSFER_ERROR.LEASE_REBIND_FAILED
+          || error.code === DIRECT_FILE_TRANSFER_ERROR.AUTHORITY_EXPIRED);
       if (leaseInvalidated && lease.active.size === 0) {
         clearLeaseBinding(lease);
       } else if (disposition !== DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.TERMINAL

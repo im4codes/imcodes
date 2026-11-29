@@ -479,6 +479,7 @@ export class DirectFileTransferRouter {
       // prove preparation again before exposing the route as reusable.
       existing.prepared = false;
       existing.needsRebind = true;
+      existing.authorityExpiresAt = now + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
       this.touchLease(existing);
       this.observeLease('reused');
       if (!this.sendLeasePrepare(existing, init.requestId, 'init')) {
@@ -675,6 +676,14 @@ export class DirectFileTransferRouter {
       this.sendOperationError(socket, init, DIRECT_FILE_TRANSFER_ERROR.CAPABILITY_UNAVAILABLE, true);
       return;
     }
+    const now = this.now();
+    if (lease.authorityExpiresAt <= now) {
+      if (!this.hasActiveAttempt(lease.leaseId)) {
+        this.deleteLease(lease);
+      }
+      this.sendOperationError(socket, init, DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED, true);
+      return;
+    }
     const key = operationKey(lease.leaseId, init.operationId);
     const descriptor = operationDescriptor(init);
     const existing = this.operations.get(key);
@@ -714,7 +723,7 @@ export class DirectFileTransferRouter {
     this.operations.set(key, operation);
 
     const authority = mintOpaque();
-    const authorityExpiresAt = Math.min(lease.authorityExpiresAt, this.now() + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS);
+    const authorityExpiresAt = Math.min(lease.authorityExpiresAt, now + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS);
     const attempt = this.newAttemptRoute({
       requestId: init.requestId,
       attemptId: init.attemptId,
@@ -1413,17 +1422,19 @@ export class DirectFileTransferRouter {
       if (!current || current !== lease) return;
       current.renewTimer = undefined;
       if (!current.socket || !current.prepared || current.needsRebind || this.hasActiveAttempt(current.leaseId)) return;
+      const renewNow = this.now();
       const renewed = this.mintResumeTicket({
         userId: current.userId,
         browserTabId: current.browserTabId,
         leaseId: current.leaseId,
         leaseGeneration: current.leaseGeneration,
-      }, this.now());
+      }, renewNow);
       if (!renewed) return;
       const requestId = `server-renew-${mintOpaque(12)}`;
       if (!this.sendLeasePrepare(current, requestId, 'keepalive', renewed.ticketExpiresAt)) return;
       current.resumeTicket = renewed.resumeTicket;
       current.ticketExpiresAt = renewed.ticketExpiresAt;
+      current.authorityExpiresAt = renewNow + DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS;
       this.touchLease(current);
       this.observeLease('renew_requested');
     }, Math.max(0, deadline - DIRECT_FILE_TRANSFER_LIMITS.LEASE_RENEW_LEAD_MS - now));
