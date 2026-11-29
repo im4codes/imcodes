@@ -14,6 +14,7 @@ import { deleteTokenUsageFactsForServer } from './token-usage-queries.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
 import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
 import { nextSessionValidAfter } from '../security/user-status.js';
+import { publishAccountRevocationTx } from '../ws/account-watch.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -346,10 +347,7 @@ export async function disableUserEndingSessionsTx(
 
   const guestRevoked = await revokeAllGuestLinksForOwnerTx(tx, userId, now);
 
-  await tx.execute(
-    'SELECT pg_notify($1, $2)',
-    ['imcodes_account_revocation', JSON.stringify({ userId, kind: 'disable', sessionsValidAfter: nextValidAfter })],
-  );
+  await publishAccountRevocationTx(tx, userId, 'disable', nextValidAfter);
 
   return {
     apiKeysRevoked: keys.changes,
@@ -382,6 +380,7 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
     await tx.execute('UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL', [Date.now(), userId]);
     await tx.execute('DELETE FROM passkey_credentials WHERE user_id = $1', [userId]);
     await tx.execute('DELETE FROM users WHERE id = $1', [userId]);
+    await publishAccountRevocationTx(tx, userId, 'delete');
   });
 }
 

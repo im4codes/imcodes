@@ -5,7 +5,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
-import { requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
+import { authFailureResponse, requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { createUser, getUserByPlatformId, upsertPlatformIdentity } from '../db/queries.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
@@ -406,7 +406,11 @@ documentSharingRoutes.post('/doc-shares/external/:token/verify', async (c): Prom
     // Allow empty body when no access code is needed
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   const existingDeviceToken =
     (typeof body.deviceToken === 'string' && body.deviceToken.trim()) ||
     extractDeviceToken(c);
@@ -475,7 +479,11 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     return c.json({ error: 'share_expired' }, 410);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   if (share.shareMode === 'magic_invite') {
     if (!share.redeemedByUserId) {
       return c.json({ error: 'magic_invite_requires_redemption' }, 403);
@@ -517,6 +525,8 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
     externalShareToken: rawToken,
     deviceToken,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed || !access.role) {
@@ -589,6 +599,8 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
         externalShareToken: rawToken,
         deviceToken,
         filePath: entryPath,
+        userSva: auth?.sva ?? null,
+        userIssuedAt: auth?.issuedAt ?? null,
       });
       if (!entryAccess.allowed) continue;
       annotatedEntries.push({
@@ -905,7 +917,11 @@ documentSharingRoutes.post('/doc-shares/magic-invite/:token/redeem', async (c): 
 
   const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
   const accessCode = typeof body.accessCode === 'string' ? body.accessCode : null;
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
 
   const result = await redeemMagicInviteShare(c.env.DB, {
     rawToken,
@@ -951,7 +967,11 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
     return c.json({ error: 'invalid_path' }, 400);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   const shareToken = extractShareToken(c);
   const deviceToken = extractDeviceToken(c);
 
@@ -961,6 +981,8 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
     externalShareToken: shareToken,
     deviceToken,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed || !access.role) {
@@ -1009,6 +1031,8 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
         externalShareToken: shareToken,
         deviceToken,
         filePath: entryPath,
+        userSva: auth?.sva ?? null,
+        userIssuedAt: auth?.issuedAt ?? null,
       });
       if (!entryAccess.allowed) continue;
       entries.push({
@@ -1064,7 +1088,11 @@ documentSharingRoutes.post('/server/:id/doc-shares/create-item', async (c): Prom
     return c.json({ error: 'invalid_path' }, 400);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const authOutcome = await resolveAuthOutcome(c);
+  if (authOutcome.denied) {
+    return authFailureResponse(c, authOutcome);
+  }
+  const auth = authOutcome.auth;
   const shareToken =
     (typeof body.shareToken === 'string' && body.shareToken.trim()) ||
     extractShareToken(c);
@@ -1079,6 +1107,8 @@ documentSharingRoutes.post('/server/:id/doc-shares/create-item', async (c): Prom
     externalShareToken: shareToken,
     deviceToken,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed) {

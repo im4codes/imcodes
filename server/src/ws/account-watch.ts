@@ -10,7 +10,12 @@
 import type pg from 'pg';
 import type { Database } from '../db/client.js';
 import type { EnvConfig } from '../env.js';
-import { markEnterpriseDrainRequested } from '../enterprise-host.js';
+import {
+  checkEnterpriseSchemaAtStartup,
+  EnterpriseSchemaGuardError,
+  getLoadedEnterpriseServerPlugin,
+  markEnterpriseDrainRequested,
+} from '../enterprise-host.js';
 import { ACCOUNT_CONNECTION_WATCH_INTERVAL_MS, USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { findInactiveUsers, loadUserSessionValidAfters } from '../security/user-status.js';
 import logger from '../util/logger.js';
@@ -81,6 +86,41 @@ export function evictStaleUserBrowserSockets(
   return closed;
 }
 
+/** Emit an account revocation PG NOTIFY within an active DB statement or transaction. */
+export async function publishAccountRevocationTx(
+  dbOrTx: Database,
+  userId: string,
+  kind: AccountRevocationKind,
+  sessionsValidAfter = 0,
+): Promise<void> {
+  if (!userId) return;
+  const payload = JSON.stringify({
+    userId,
+    kind,
+    sessionsValidAfter,
+  });
+  await dbOrTx.execute('SELECT pg_notify($1, $2)', [ACCOUNT_REVOCATION_CHANNEL, payload]);
+}
+
+/**
+ * Re-check enterprise schema compatibility against the DB and trigger readiness drain
+ * ONLY when this pod lacks the required plugin or falls outside DB `max_ee` bounds.
+ */
+export async function checkEnterpriseSchemaOrDrain(db: Database): Promise<boolean> {
+  try {
+    await checkEnterpriseSchemaAtStartup(db, getLoadedEnterpriseServerPlugin());
+    return true;
+  } catch (err) {
+    if (err instanceof EnterpriseSchemaGuardError) {
+      logger.warn({ code: err.code, message: err.message }, 'Enterprise schema compatibility check failed; requesting pod readiness drain');
+      markEnterpriseDrainRequested();
+      return false;
+    }
+    logger.warn({ err }, 'Enterprise schema compatibility check failed transiently; will retry on reconnect');
+    return true;
+  }
+}
+
 /**
  * Revoke live connections for `userId` on this replica immediately and emit a cross-replica PG NOTIFY
  * (disable/delete closes browser, voice, task, SSE, and daemon connections; session_reset evicts browser & SSE sessions only).
@@ -103,12 +143,7 @@ export async function revokeAccountEverywhere(
   }
 
   if (options.notifyPg === false) return;
-  const payload = JSON.stringify({
-    userId,
-    kind: options.kind,
-    sessionsValidAfter: options.sessionsValidAfter ?? 0,
-  });
-  await db.execute('SELECT pg_notify($1, $2)', [ACCOUNT_REVOCATION_CHANNEL, payload]).catch((err) => {
+  await publishAccountRevocationTx(db, userId, options.kind, options.sessionsValidAfter ?? 0).catch((err) => {
     logger.warn({ err, userId, kind: options.kind }, 'failed to publish pg_notify account revocation');
   });
 }
@@ -282,8 +317,7 @@ export function startAccountConnectionWatch(
         if (msg.channel === ACCOUNT_REVOCATION_CHANNEL) {
           handleAccountNotifyPayload(db, msg.payload);
         } else if (msg.channel === ENTERPRISE_ACTIVATED_CHANNEL) {
-          logger.warn({}, 'Received enterprise activation PG NOTIFY; requesting pod readiness drain');
-          markEnterpriseDrainRequested();
+          void checkEnterpriseSchemaOrDrain(db);
         }
       });
       client.on('error', scheduleReconnect);
@@ -298,7 +332,10 @@ export function startAccountConnectionWatch(
       await client.query(`LISTEN ${ENTERPRISE_ACTIVATED_CHANNEL}`);
       if (!isCurrent() || listener !== client) return;
       reconnectAttempts = 0;
-      void closeConnectionsOfInactiveUsers(db).catch((err) => {
+      void Promise.all([
+        closeConnectionsOfInactiveUsers(db),
+        checkEnterpriseSchemaOrDrain(db),
+      ]).catch((err) => {
         logger.warn({ err }, 'account connection watch catch-up sweep failed');
       });
     } catch (err) {

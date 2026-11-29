@@ -33,6 +33,8 @@ export interface AuthContext {
   keyId?: string;
   /** Set when authenticated from a login JWT; carries its integer-second `iat`. */
   issuedAt?: number;
+  /** Account `sessions_valid_after` epoch (ms) verified when this credential resolved. */
+  sva?: number;
   /** Set when the credential is a restricted document-only collaborator session. */
   scope?: 'doc_collaborator';
   /** Set when the credential is a daemon server-token; the machine's node role. */
@@ -202,6 +204,7 @@ async function resolveLoginTokenUser(
     userId: payload.sub,
     role: (payload.role as Role) ?? 'member',
     ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
+    sva: access?.sessionsValidAfter ?? 0,
     ...(scope ? { scope } : {}),
   };
   if (access?.passwordMustChange) {
@@ -266,11 +269,12 @@ export async function resolveBearerOutcome(
     const keyHash = sha256Hex(token);
     const now = Date.now();
     const row = await c.env.DB.queryOne<{
-      id: string; user_id: string; user_status: string | null; password_must_change?: boolean | null;
+      id: string; user_id: string; user_status: string | null; password_must_change?: boolean | null; sessions_valid_after?: string | number | null;
     }>(
       `SELECT id, user_id,
               (SELECT u.status FROM users u WHERE u.id = api_keys.user_id) AS user_status,
-              (SELECT u.password_must_change FROM users u WHERE u.id = api_keys.user_id) AS password_must_change
+              (SELECT u.password_must_change FROM users u WHERE u.id = api_keys.user_id) AS password_must_change,
+              (SELECT u.sessions_valid_after FROM users u WHERE u.id = api_keys.user_id) AS sessions_valid_after
          FROM api_keys
         WHERE key_hash = $1
           AND revoked_at IS NULL
@@ -279,7 +283,12 @@ export async function resolveBearerOutcome(
     );
     if (!row) return { auth: null };
     if (!isUserStatusActive(row.user_status)) return { auth: null, denied: userStatusDenialCode(row.user_status ?? USER_STATUS.DISABLED) };
-    const auth: AuthContext = { userId: row.user_id, role: 'member', keyId: row.id }; // API keys default to member
+    const auth: AuthContext = {
+      userId: row.user_id,
+      role: 'member',
+      keyId: row.id,
+      sva: Number(row.sessions_valid_after ?? 0) || 0,
+    }; // API keys default to member
     if (row.password_must_change) {
       if (!isAllowedPasswordMustChangeRoute(c.req.method, c.req.path)) {
         return { auth: null, denied: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED, passwordMustChangeAuth: auth };

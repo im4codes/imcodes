@@ -1345,6 +1345,7 @@ export async function resolveLiveOnlyOfficeAccess(
     sessionName?: string | null;
     filePath: string;
     userSva?: number | null;
+    userIssuedAt?: number | null;
   },
 ): Promise<EffectiveDocumentAccess> {
   const access = await resolveEffectiveDocumentAccess(db, {
@@ -1354,6 +1355,7 @@ export async function resolveLiveOnlyOfficeAccess(
     deviceToken: params.deviceToken ?? null,
     filePath: params.filePath,
     userSva: params.userSva ?? null,
+    userIssuedAt: params.userIssuedAt ?? null,
   });
 
   if (access.allowed) {
@@ -1517,7 +1519,11 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     return c.json({ error: 'unsupported_document_type' }, 400);
   }
 
-  const { auth } = await resolveAuthOutcome(c);
+  const outcome = await resolveAuthOutcome(c);
+  if (outcome.denied) {
+    return authFailureResponse(c, outcome);
+  }
+  const auth = outcome.auth;
   const shareToken = extractShareToken(c);
   const rawSuppliedDeviceToken = extractDeviceToken(c);
   const clientCred = resolveClientDeviceCredential(rawSuppliedDeviceToken, auth?.userId ?? null);
@@ -1532,6 +1538,8 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
     deviceToken,
     sessionName,
     filePath: normPath,
+    userSva: auth?.sva ?? null,
+    userIssuedAt: auth?.issuedAt ?? null,
   });
 
   if (!access.allowed || !access.role) {
@@ -1565,14 +1573,37 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
 
   let actorSva: number | undefined;
   if (auth?.userId) {
-    const userRow = await c.env.DB.queryOne<{ username: string | null; display_name: string | null; sessions_valid_after?: string | number | null }>(
-      'SELECT username, display_name, sessions_valid_after FROM users WHERE id = $1',
+    const userRow = await c.env.DB.queryOne<{
+      username: string | null;
+      display_name: string | null;
+      status?: string | null;
+      password_must_change?: boolean | null;
+      sessions_valid_after?: string | number | null;
+    }>(
+      'SELECT username, display_name, status, password_must_change, sessions_valid_after FROM users WHERE id = $1',
       [auth.userId],
     );
+    if (userRow?.status !== undefined && userRow.status !== 'active') {
+      return c.json({ error: 'forbidden', reason: 'user_inactive' }, 403);
+    }
+    if (userRow?.password_must_change) {
+      return c.json({ error: 'password_change_required' }, 403);
+    }
+    const liveSva = Number(userRow?.sessions_valid_after ?? 0) || 0;
+    const verifiedSva = typeof auth.sva === 'number' ? auth.sva : 0;
+    if (
+      liveSva > 0
+      && (
+        (typeof auth.sva === 'number' ? liveSva > auth.sva : true)
+        || (typeof auth.issuedAt === 'number' && auth.issuedAt * 1000 < liveSva)
+      )
+    ) {
+      return c.json({ error: 'forbidden', reason: 'session_revoked' }, 403);
+    }
     if (!actorName) {
       actorName = userRow?.display_name || userRow?.username || auth.userId;
     }
-    actorSva = Number(userRow?.sessions_valid_after ?? 0) || 0;
+    actorSva = verifiedSva;
   }
   if (!actorName) {
     actorName = 'External Collaborator';
@@ -1777,7 +1808,9 @@ async function verifyLiveClaimsAccess(
       userAccess.sessionsValidAfter > 0 &&
       (typeof claims.sva === 'number'
         ? userAccess.sessionsValidAfter > claims.sva
-        : typeof claims.iat === 'number' && claims.iat * 1000 < userAccess.sessionsValidAfter)
+        : typeof claims.iat === 'number'
+          ? claims.iat * 1000 < userAccess.sessionsValidAfter
+          : true)
     ) {
       return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
     }
@@ -1795,6 +1828,7 @@ async function verifyLiveClaimsAccess(
       sessionName: claims.sessionName ?? null,
       filePath: claims.path,
       userSva: claims.sva ?? null,
+      userIssuedAt: claims.iat ?? null,
     });
     if (!live.allowed || !live.role) {
       return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
@@ -1823,7 +1857,9 @@ async function verifyLiveClaimsAccess(
         redeemedAccess.sessionsValidAfter > 0 &&
         (typeof claims.sva === 'number'
           ? redeemedAccess.sessionsValidAfter > claims.sva
-          : typeof claims.iat === 'number' && claims.iat * 1000 < redeemedAccess.sessionsValidAfter)
+          : typeof claims.iat === 'number'
+            ? claims.iat * 1000 < redeemedAccess.sessionsValidAfter
+            : true)
       ) {
         return { allowed: false, role: null, allowDownload: false, allowedRoot: null };
       }

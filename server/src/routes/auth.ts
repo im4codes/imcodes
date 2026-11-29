@@ -24,7 +24,7 @@ import {
 } from '../../../shared/desktop-setup-auth.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, isUserActive, loadUserAccess, nextSessionValidAfter } from '../security/user-status.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
-import { revokeAccountEverywhere } from '../ws/account-watch.js';
+import { publishAccountRevocationTx, revokeAccountEverywhere } from '../ws/account-watch.js';
 import { WsBridge } from '../ws/bridge.js';
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '../../../shared/cookie-names.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
@@ -1503,6 +1503,7 @@ authRoutes.post('/password/reset', async (c) => {
       'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
       [txNow, lockedUser.id],
     );
+    await publishAccountRevocationTx(tx, lockedUser.id, 'session_reset', newValidAfter);
 
     return { ok: true as const, userId: lockedUser.id, newValidAfter };
   });
@@ -1517,6 +1518,7 @@ authRoutes.post('/password/reset', async (c) => {
   await revokeAccountEverywhere(c.env.DB, resetTx.userId, {
     kind: 'session_reset',
     sessionsValidAfter: resetTx.newValidAfter,
+    notifyPg: false,
   });
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAuthAudit(c, { userId: resetTx.userId, action: 'auth.password_reset', ip }, c.env.DB);
@@ -1627,6 +1629,7 @@ authRoutes.post('/password/change', async (c) => {
 
     const prevValidAfter = Number(lockedUser.sessions_valid_after ?? 0) || 0;
     const newValidAfter = nextSessionValidAfter(prevValidAfter, txNow);
+    const wasForcedPasswordChange = Boolean(lockedUser.password_must_change);
 
     await tx.execute(
       'UPDATE users SET password_hash = $1, password_must_change = false, sessions_valid_after = GREATEST(sessions_valid_after, $3) WHERE id = $2',
@@ -1636,6 +1639,13 @@ authRoutes.post('/password/change', async (c) => {
       'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
       [txNow, userId],
     );
+    if (wasForcedPasswordChange) {
+      await tx.execute(
+        'UPDATE api_keys SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL',
+        [txNow, userId],
+      );
+    }
+    await publishAccountRevocationTx(tx, userId, 'session_reset', newValidAfter);
 
     let nativeKey: { apiKey: string; keyId: string } | null = null;
     if (native) {
@@ -1671,6 +1681,7 @@ authRoutes.post('/password/change', async (c) => {
   await revokeAccountEverywhere(c.env.DB, userId, {
     kind: 'session_reset',
     sessionsValidAfter: changeTx.newValidAfter,
+    notifyPg: false,
   });
 
   if (changeTx.accessToken && changeTx.refreshRaw) {

@@ -25,6 +25,7 @@ import { revokeAllGuestLinksForOwnerTx } from '../src/services/remote-desktop-gu
 import { PushStreamHub, pushStreamHub } from '../src/services/push-stream-hub.js';
 import {
   ACCOUNT_REVOCATION_CHANNEL,
+  checkEnterpriseSchemaOrDrain,
   closeConnectionsOfInactiveUsers,
   evictStaleUserBrowserSockets,
   revokeAccountEverywhere,
@@ -38,7 +39,15 @@ import {
   signOnlyOfficeDocToken,
   verifyOnlyOfficeDocToken,
 } from '../src/routes/onlyoffice.js';
+import { documentSharingRoutes } from '../src/routes/document-sharing.js';
 import { resolveEffectiveDocumentAccess } from '../src/db/document-sharing.js';
+import { remoteDesktopAccountAuthRoutes } from '../src/routes/remote-desktop-account-auth.js';
+import {
+  REMOTE_DESKTOP_NATIVE_CLIENT,
+  resolveBrowserAccountSession,
+  resolveNativeShellSession,
+} from '../src/services/remote-desktop-account-auth.js';
+import { mutateMachineGroupAccess } from '../src/services/machine-group-invalidation.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 const SIGNING_KEY = 'enterprise-seams-test-signing-key-32-bytes!';
@@ -97,7 +106,16 @@ function createEnterpriseTestDb(opts?: {
   const machineGroups = new Map<string, { server_id: string; team_id: string; added_at: number }>();
   const cronJobs = new Map<string, { id: string; user_id: string; server_id: string; status: string; updated_at: number }>();
   const cronExecutions = new Map<string, { id: string; job_id: string; status: string; error: string | null; completed_at: number | null }>();
-  const nativeRdSessions = new Map<string, { id: string; user_id: string; revoked_at: number | null }>();
+  const nativeRdSessions = new Map<string, {
+    id: string;
+    session_hash?: string;
+    user_id: string;
+    client_id?: string;
+    issuer?: string;
+    audience?: string;
+    expires_at?: number;
+    revoked_at: number | null;
+  }>();
   const guestLinks = new Map<string, SimGuestLink>();
   const guestSessions = new Map<string, SimGuestSession>();
   const guestOutbox: Array<Record<string, unknown>> = [];
@@ -170,15 +188,26 @@ function createEnterpriseTestDb(opts?: {
         }
         return null;
       }
+      if (s.includes('from users where id = $1 or lower(username) = lower($1)')) {
+        const raw = String(params[0]);
+        const byId = state.users.get(raw);
+        if (byId) return { ...byId } as T;
+        const lower = raw.toLowerCase();
+        for (const u of state.users.values()) {
+          if (u.username?.toLowerCase() === lower) return { ...u } as T;
+        }
+        return null;
+      }
       if (s.includes('from users where lower(username) = $1') || s.includes('from users where username = $1')) {
         const uname = String(params[0]).toLowerCase();
         for (const u of state.users.values()) {
-          if (u.username?.toLowerCase() === uname) return u as T;
+          if (u.username?.toLowerCase() === uname) return { ...u } as T;
         }
         return null;
       }
       if (s.includes('from users where id = $1')) {
-        return (state.users.get(String(params[0])) ?? null) as T | null;
+        const u = state.users.get(String(params[0]));
+        return (u ? { ...u } : null) as T | null;
       }
       if (s.includes('select count(*)') && s.includes('from users') && s.includes('is_admin = true')) {
         let count = 0;
@@ -197,10 +226,42 @@ function createEnterpriseTestDb(opts?: {
               user_id: k.user_id,
               user_status: owner?.status ?? null,
               password_must_change: owner?.password_must_change ?? false,
+              sessions_valid_after: owner?.sessions_valid_after ?? 0,
             } as T;
           }
         }
         return null;
+      }
+      if (s.includes('from remote_desktop_native_sessions as session') && s.includes('session.session_hash = $1')) {
+        const hash = String(params[0]);
+        const now = Number(params[4] ?? Date.now());
+        for (const sess of state.nativeRdSessions.values()) {
+          const owner = state.users.get(sess.user_id);
+          if (
+            sess.session_hash === hash
+            && sess.client_id === params[1]
+            && sess.issuer === params[2]
+            && sess.audience === params[3]
+            && sess.revoked_at === null
+            && (sess.expires_at ?? 0) > now
+            && owner?.status === 'active'
+          ) {
+            return {
+              id: sess.id,
+              user_id: sess.user_id,
+              password_must_change: owner.password_must_change,
+            } as T;
+          }
+        }
+        return null;
+      }
+      if (s.includes('from users as account') && s.includes('remote_desktop_web_session_revocations')) {
+        const u = state.users.get(String(params[0]));
+        const iat = params[3] as number | null | undefined;
+        if (!u || u.status !== 'active') return null;
+        if (typeof iat === 'number' && iat * 1000 < u.sessions_valid_after) return null;
+        if (s.includes('not coalesce(account.password_must_change, false)') && u.password_must_change) return null;
+        return { id: u.id, password_must_change: u.password_must_change } as T;
       }
       if (s.includes('from refresh_tokens where token_hash = $1') && s.includes('update refresh_tokens')) {
         return null;
@@ -266,6 +327,12 @@ function createEnterpriseTestDb(opts?: {
       if (s.includes('from document_shares where server_id = $1 and share_token_hash = $2')) {
         for (const row of state.docShares.values()) {
           if (row.server_id === params[0] && row.share_token_hash === params[1]) return row as T;
+        }
+        return null;
+      }
+      if (s.includes('where ds.share_token_hash = $1') || s.includes('from document_shares where share_token_hash = $1')) {
+        for (const row of state.docShares.values()) {
+          if (row.share_token_hash === params[0]) return row as T;
         }
         return null;
       }
@@ -1091,5 +1158,473 @@ describe('Enterprise Server Seams, Password Gate & Cross-Replica Revocation', ()
     expect(dropOk).toBe(true);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(String(fetchSpy.mock.calls[0]?.[0])).toBe('http://onlyoffice.internal:80/coauthoring/CommandService.ashx');
+  });
+
+  it('allows CORS preflight for X-IMCodes-Client-Capabilities and checks checkEnterpriseSchemaOrDrain compat vs incompat', async () => {
+    const store = createEnterpriseTestDb({ migrations: ['ee_002_enterprise_roles.sql'] });
+    const app = buildApp(makeEnv(store.db));
+
+    // P0-3: native preflight with X-IMCodes-Client-Capabilities must be explicitly allowed
+    const preflight = await app.request('/api/auth/password/login', {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://localhost',
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type, x-imcodes-client-capabilities',
+      },
+    });
+    expect([200, 204]).toContain(preflight.status);
+    expect(preflight.headers.get('access-control-allow-origin')).toBe('http://localhost');
+    const allowHeaders = (preflight.headers.get('access-control-allow-headers') ?? '').toLowerCase();
+    expect(allowHeaders).toContain(CLIENT_CAPABILITIES_HEADER.toLowerCase());
+
+    // P0-1: compatible loaded plugin does NOT trigger readiness drain
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'enterprise-compat',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 5 },
+      registerRoutes: () => {},
+    });
+    expect(await checkEnterpriseSchemaOrDrain(store.db)).toBe(true);
+    expect((await app.request('/readyz')).status).toBe(200);
+
+    // P0-1: incompatible / bumped max_ee DOES trigger readiness drain
+    store.migrations.add('ee_006_future_schema.sql');
+    expect(await checkEnterpriseSchemaOrDrain(store.db)).toBe(false);
+    expect((await app.request('/readyz')).status).toBe(503);
+  });
+
+  it('revokes pre-existing API keys on forced password/change and emits session_reset NOTIFY inside the transaction', async () => {
+    const store = createEnterpriseTestDb();
+    const passHash = await hashPassword('TempPass1!');
+    store.users.set('u-forced', {
+      id: 'u-forced',
+      username: 'forceduser',
+      password_hash: passHash,
+      display_name: 'Forced User',
+      email: null,
+      email_verified_at: null,
+      password_must_change: true,
+      is_admin: false,
+      status: 'active',
+      sessions_valid_after: 0,
+      created_at: Date.now(),
+    });
+    store.users.set('u-other', {
+      id: 'u-other',
+      username: 'otheruser',
+      password_hash: passHash,
+      display_name: 'Other User',
+      email: null,
+      email_verified_at: null,
+      password_must_change: false,
+      is_admin: false,
+      status: 'active',
+      sessions_valid_after: 0,
+      created_at: Date.now(),
+    });
+    store.apiKeys.set('old-key', {
+      id: 'old-key',
+      user_id: 'u-forced',
+      key_hash: sha256Hex('deck_old_forced_key'),
+      label: 'legacy',
+      revoked_at: null,
+      grace_expires_at: null,
+      created_at: 1000,
+    });
+    store.apiKeys.set('other-key', {
+      id: 'other-key',
+      user_id: 'u-other',
+      key_hash: sha256Hex('deck_other_active_key'),
+      label: 'other',
+      revoked_at: null,
+      grace_expires_at: null,
+      created_at: 1000,
+    });
+    store.servers.set('srv-other', {
+      id: 'srv-other',
+      user_id: 'u-other',
+      name: 'other',
+      node_role: NODE_ROLE.FULL,
+      revoked_at: null,
+      token_hash: 'th',
+      team_id: null,
+    });
+
+    const app = buildApp(makeEnv(store.db));
+
+    // Before forced password change: old API key gets 403 password_change_required on general route
+    const beforeOld = await app.request('/api/server', {
+      headers: { Authorization: 'Bearer deck_old_forced_key' },
+    });
+    expect(beforeOld.status).toBe(403);
+    expect(await beforeOld.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    // Capture notifications written INSIDE tx before transaction finishes
+    const txOrig = store.db.transaction.bind(store.db);
+    let txSawSessionResetNotify = false;
+    (store.db as unknown as { transaction: Database['transaction'] }).transaction = async (fn) => {
+      return txOrig(async (tx) => {
+        const res = await fn(tx);
+        if (store.pgNotifies.some((n) => n.channel === ACCOUNT_REVOCATION_CHANNEL && n.payload.includes('"session_reset"'))) {
+          txSawSessionResetNotify = true;
+        }
+        return res;
+      });
+    };
+
+    // Log in with native handover capability to obtain temporary restricted JWT, then change password with native=true
+    const loginRes = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        [CLIENT_CAPABILITIES_HEADER]: DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY,
+      },
+      body: JSON.stringify({ username: 'forceduser', password: 'TempPass1!', native: true }),
+    });
+    const loginJson = await loginRes.json() as { accessToken: string };
+    expect(loginRes.status).toBe(200);
+
+    const changeRes = await app.request('/api/auth/password/change', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${loginJson.accessToken}`,
+      },
+      body: JSON.stringify({ oldPassword: 'TempPass1!', newPassword: 'NewStrongPass9!', native: true }),
+    });
+    expect(changeRes.status).toBe(200);
+    const changeJson = await changeRes.json() as { ok: boolean; apiKey: string };
+    expect(txSawSessionResetNotify).toBe(true);
+    expect(store.users.get('u-forced')?.password_must_change).toBe(false);
+
+    // P0-4: pre-change API key MUST stay dead (401), never resurrect once password_must_change clears
+    const afterOld = await app.request('/api/server', {
+      headers: { Authorization: 'Bearer deck_old_forced_key' },
+    });
+    expect(afterOld.status).toBe(401);
+
+    // Newly minted key works and unrelated user's key remains untouched (200)
+    const afterNew = await app.request('/api/server', {
+      headers: { Authorization: `Bearer ${changeJson.apiKey}` },
+    });
+    expect(afterNew.status).toBe(200);
+    const otherRes = await app.request('/api/server', {
+      headers: { Authorization: 'Bearer deck_other_active_key' },
+    });
+    expect(otherRes.status).toBe(200);
+  });
+
+  it('enforces password_must_change in RD account-auth & optional-auth doc/onlyoffice routes and prevents epoch bypass / TOCTOU', async () => {
+    const store = createEnterpriseTestDb();
+    const issuer = new URL(ORIGIN).origin;
+    store.users.set('owner-1', {
+      id: 'owner-1', username: 'owner', password_hash: 'h', display_name: 'Owner',
+      email: null, email_verified_at: null, password_must_change: false, is_admin: false,
+      status: 'active', sessions_valid_after: 0, created_at: 1,
+    });
+    store.users.set('u-gate', {
+      id: 'u-gate', username: 'ugate', password_hash: 'h', display_name: 'Gate User',
+      email: null, email_verified_at: null, password_must_change: true, is_admin: false,
+      status: 'active', sessions_valid_after: 0, created_at: 1,
+    });
+    store.servers.set('srv-1', {
+      id: 'srv-1', user_id: 'owner-1', name: 'host', node_role: NODE_ROLE.FULL, revoked_at: null, token_hash: 'th', team_id: null,
+    });
+    const nativeToken = 'rdsn_forced_native_token_123';
+    store.nativeRdSessions.set('rds-1', {
+      id: 'rds-1',
+      session_hash: sha256Hex(`imcodes.remote-desktop.native-session.v1:${nativeToken}`),
+      user_id: 'u-gate',
+      client_id: REMOTE_DESKTOP_NATIVE_CLIENT.clientId,
+      issuer,
+      audience: REMOTE_DESKTOP_NATIVE_CLIENT.audience,
+      expires_at: Date.now() + 60_000,
+      revoked_at: null,
+    });
+    const rawExtToken = 'ext-public-doc-token';
+    store.docShares.set('sh-ext', {
+      id: 'sh-ext',
+      server_id: 'srv-1',
+      share_token_hash: sha256Hex(rawExtToken),
+      share_mode: 'external_link',
+      redeemed_at: null,
+      redeemed_by_user_id: null,
+      revoked_at: null,
+      expires_at: null,
+      target_kind: 'file',
+      target_path: '/docs/a.docx',
+      role: 'viewer',
+      allow_download: true,
+      device_lock_enabled: false,
+      bound_device_hash: null,
+      access_code_hash: null,
+      target_user_id: 'external:sh-ext',
+      participant_label: null,
+      label: null,
+      created_by: 'owner-1',
+      created_at: 1,
+      updated_at: 1,
+    });
+
+    const gateJwt = signJwt({ sub: 'u-gate', type: ACCOUNT_SESSION_JWT_TYPE, iat: Math.floor(Date.now() / 1000) }, SIGNING_KEY, 3600);
+    const cookieHeader = `${COOKIE_SESSION}=${gateJwt}`;
+
+    // P0-5: Direct account session resolvers reject password_must_change users
+    expect(await resolveBrowserAccountSession(store.db, SIGNING_KEY, cookieHeader)).toBeNull();
+    expect(await resolveNativeShellSession(store.db, `Bearer ${nativeToken}`, issuer)).toBeNull();
+
+    const rdApp = new Hono<{ Bindings: Env }>();
+    rdApp.route('/api/remote-desktop-account', remoteDesktopAccountAuthRoutes);
+    const authzRes = await rdApp.request(
+      `/api/remote-desktop-account/native/authorize?client_id=${REMOTE_DESKTOP_NATIVE_CLIENT.clientId}&redirect_uri=${encodeURIComponent(REMOTE_DESKTOP_NATIVE_CLIENT.redirectUris[0]!)}&code_challenge=${'A'.repeat(43)}&code_challenge_method=S256&state=${'B'.repeat(43)}`,
+      { headers: { Cookie: cookieHeader } },
+      makeEnv(store.db),
+    );
+    expect(authzRes.status).toBe(403);
+    expect(await authzRes.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    // P0-5: Optional-auth ONLYOFFICE config & doc-share browse must NEVER downgrade password_must_change cookie to anonymous share viewer
+    const docApp = new Hono<{ Bindings: Env }>();
+    docApp.route('/api', onlyofficeRoutes);
+    docApp.route('/api', documentSharingRoutes);
+    const ooGateRes = await docApp.request(
+      `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/docs/a.docx')}&shareToken=${rawExtToken}`,
+      { headers: { Cookie: cookieHeader } },
+      makeEnv(store.db),
+    );
+    expect(ooGateRes.status).toBe(403);
+    expect(await ooGateRes.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    const docBrowseGateRes = await docApp.request(
+      `/api/doc-shares/external/${rawExtToken}/browse?path=${encodeURIComponent('/docs/a.docx')}`,
+      { headers: { Cookie: cookieHeader } },
+      makeEnv(store.db),
+    );
+    expect(docBrowseGateRes.status).toBe(403);
+    expect(await docBrowseGateRes.json()).toEqual({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+
+    // Genuine unauthenticated external link visitor passes auth + access (reaches daemon read, not 401/403)
+    const anonOoRes = await docApp.request(
+      `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/docs/a.docx')}&shareToken=${rawExtToken}`,
+      {},
+      makeEnv(store.db),
+    );
+    expect(anonOoRes.status).toBe(500);
+    expect(await anonOoRes.json()).toEqual({ error: 1, message: 'durable_room_state_failed' });
+
+    // P0-6: Redeemed magic_invite fail-closed on missing/stale epoch + mid-config ONLYOFFICE TOCTOU race
+    const resetEpoch = Date.now() + 10_000;
+    store.users.set('u-magic', {
+      id: 'u-magic', username: 'umagic', password_hash: 'h', display_name: 'Magic User',
+      email: null, email_verified_at: null, password_must_change: false, is_admin: false,
+      status: 'active', sessions_valid_after: resetEpoch, created_at: 1,
+    });
+    const rawMagic = 'raw-magic-epoch-token';
+    store.docShares.set('sh-magic-epoch', {
+      id: 'sh-magic-epoch',
+      server_id: 'srv-1',
+      share_token_hash: sha256Hex(rawMagic),
+      share_mode: 'magic_invite',
+      redeemed_at: 100,
+      redeemed_by_user_id: 'u-magic',
+      revoked_at: null,
+      expires_at: null,
+      target_kind: 'file',
+      target_path: '/docs/a.docx',
+      role: 'editor',
+      allow_download: true,
+      device_lock_enabled: false,
+      access_code_hash: null,
+      target_user_id: 'u-magic',
+    });
+
+    // Direct resolveEffectiveDocumentAccess with stale or omitted epoch rejects session_revoked
+    expect((await resolveEffectiveDocumentAccess(store.db, {
+      serverId: 'srv-1',
+      userId: 'u-magic',
+      externalShareToken: rawMagic,
+      filePath: '/docs/a.docx',
+    })).reason).toBe('session_revoked');
+
+    // Epoch-less ONLYOFFICE docToken rejected when user sessions_valid_after > 0
+    const noSvaHeader = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const noSvaPayload = Buffer.from(JSON.stringify({
+      type: 'onlyoffice-doc',
+      serverId: 'srv-1',
+      path: '/docs/a.docx',
+      actorId: 'u-magic',
+      actorName: 'Magic',
+      role: 'viewer',
+      allowDownload: true,
+      shareId: null,
+      userId: 'u-magic',
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    })).toString('base64url');
+    const { createHmac } = await import('node:crypto');
+    const noSvaSig = createHmac('sha256', SIGNING_KEY).update(`${noSvaHeader}.${noSvaPayload}`).digest('base64url');
+    const forgedEpochlessToken = `${noSvaHeader}.${noSvaPayload}.${noSvaSig}`;
+    expect((await docApp.request(`/api/onlyoffice/file/${forgedEpochlessToken}`, {}, makeEnv(store.db))).status).toBe(403);
+
+    // Pre-reset cookie hitting redeemed magic_invite route is denied
+    const staleMagicJwt = signJwt({ sub: 'u-magic', type: ACCOUNT_SESSION_JWT_TYPE, iat: Math.floor(Date.now() / 1000) - 60 }, SIGNING_KEY, 3600);
+    const staleMagicBrowseRes = await docApp.request(
+      `/api/doc-shares/external/${rawMagic}/browse?path=${encodeURIComponent('/docs/a.docx')}`,
+      { headers: { Cookie: `${COOKIE_SESSION}=${staleMagicJwt}` } },
+      makeEnv(store.db),
+    );
+    expect([401, 403]).toContain(staleMagicBrowseRes.status);
+
+    // Mid-request TOCTOU on /onlyoffice/config: owner starts request valid at epoch 0, DB advances sessions_valid_after before token signing
+    const ownerJwt = signJwt({ sub: 'owner-1', type: ACCOUNT_SESSION_JWT_TYPE, iat: Math.floor(Date.now() / 1000) }, SIGNING_KEY, 3600);
+    const raceDb = {
+      ...store.db,
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
+        const res = await store.db.queryOne<T>(sql, params);
+        if (sql.toLowerCase().includes('from document_shares where server_id = $1')) {
+          store.users.get('owner-1')!.sessions_valid_after = Date.now() + 20_000;
+        }
+        return res;
+      },
+    } as unknown as Database;
+    const toctouRes = await docApp.request(
+      `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/docs/a.docx')}&shareToken=${rawExtToken}`,
+      { headers: { Cookie: `${COOKIE_SESSION}=${ownerJwt}` } },
+      makeEnv(raceDb),
+    );
+    expect(toctouRes.status).toBe(403);
+    expect(await toctouRes.json()).toEqual({ error: 'forbidden', reason: 'session_revoked' });
+  });
+
+  it('enforces P0-7 transaction rollback without runtime, in-tx /desk-binding checks, and team add/role/remove precondition ordering', async () => {
+    const store = createEnterpriseTestDb({ migrations: ['ee_001_core.sql'], teamsHasEnterpriseIdColumn: true });
+    store.users.set('u-owner', {
+      id: 'u-owner', username: 'uowner', password_hash: 'h', display_name: 'Owner',
+      email: null, email_verified_at: null, password_must_change: false, is_admin: false,
+      status: 'active', sessions_valid_after: 0, created_at: 1,
+    });
+    store.users.set('u-other', {
+      id: 'u-other', username: 'uother', password_hash: 'h', display_name: 'Other',
+      email: null, email_verified_at: null, password_must_change: false, is_admin: false,
+      status: 'active', sessions_valid_after: 0, created_at: 1,
+    });
+    store.users.set('u-target', {
+      id: 'u-target', username: 'utarget', password_hash: 'h', display_name: 'Target',
+      email: null, email_verified_at: null, password_must_change: false, is_admin: false,
+      status: 'active', sessions_valid_after: 0, created_at: 1,
+    });
+    store.teams.set('t-1', { id: 't-1', name: 'Desk', owner_id: 'u-owner', plan: 'free', enterprise_id: 'ent-1', created_at: 1 });
+    store.teamMembers.set('t-1:u-owner', { team_id: 't-1', user_id: 'u-owner', role: 'owner', joined_at: 1 });
+    store.servers.set('srv-ctrl', {
+      id: 'srv-ctrl', user_id: 'u-owner', name: 'node1', node_role: NODE_ROLE.CONTROLLED, revoked_at: null, token_hash: 'th', team_id: null,
+    });
+
+    // 1. mutateMachineGroupAccess without registered runtime wraps mutation in db.transaction and rolls back on failure
+    const applyLocal = vi.fn(async () => {});
+    await expect(mutateMachineGroupAccess(
+      store.db,
+      { serverId: 'srv-ctrl' },
+      async (tx) => {
+        await tx.execute('INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3)', ['srv-ctrl', 't-1', Date.now()]);
+        throw new Error('simulated_plugin_abort');
+      },
+      applyLocal,
+    )).rejects.toThrow('simulated_plugin_abort');
+    expect(store.machineGroups.has('srv-ctrl:t-1')).toBe(false);
+    expect(applyLocal).not.toHaveBeenCalled();
+
+    // 2. team.ts add_member preconditions NEVER call plugin on invalid/unauthorized calls, roll back on deny, and commit on handled
+    let pluginCalls = 0;
+    let nextOutcome: 'deny' | 'handled' = 'deny';
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'team-tx-test',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 5 },
+      registerRoutes: () => {},
+      handleTeamMutation: async (tx, ctx) => {
+        pluginCalls += 1;
+        // Write inside tx to prove rollback on deny
+        await tx.execute('INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, $3, $4)', [
+          ctx.teamId, 'u-canary', 'member', Date.now(),
+        ]);
+        if (nextOutcome === 'deny') {
+          return { outcome: 'deny', status: 403, error: 'enterprise_seat_limit' };
+        }
+        return { outcome: 'handled', status: 202, body: { pendingApproval: true } };
+      },
+    });
+
+    const app = buildApp(makeEnv(store.db));
+    const otherJwt = signJwt({ sub: 'u-other', type: ACCOUNT_SESSION_JWT_TYPE, iat: Math.floor(Date.now() / 1000) }, SIGNING_KEY, 3600);
+    const ownerJwt = signJwt({ sub: 'u-owner', type: ACCOUNT_SESSION_JWT_TYPE, iat: Math.floor(Date.now() / 1000) }, SIGNING_KEY, 3600);
+
+    // Non-manager caller -> 403 without calling plugin
+    const nonMgrRes = await app.request('/api/team/t-1/member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${otherJwt}` },
+      body: JSON.stringify({ user: 'utarget', role: 'member' }),
+    });
+    expect(nonMgrRes.status).toBe(403);
+    expect(pluginCalls).toBe(0);
+
+    // Missing target -> 404 without calling plugin
+    const missingTargetRes = await app.request('/api/team/t-1/member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ user: 'nobody', role: 'member' }),
+    });
+    expect(missingTargetRes.status).toBe(404);
+    expect(pluginCalls).toBe(0);
+
+    // Self-add -> 400 without calling plugin
+    const selfRes = await app.request('/api/team/t-1/member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ user: 'uowner', role: 'member' }),
+    });
+    expect(selfRes.status).toBe(400);
+    expect(pluginCalls).toBe(0);
+
+    // Valid preconditions + plugin deny -> 403 + rollback of tx writes
+    nextOutcome = 'deny';
+    const denyRes = await app.request('/api/team/t-1/member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ user: 'utarget', role: 'member' }),
+    });
+    expect(denyRes.status).toBe(403);
+    expect(await denyRes.json()).toEqual({ error: 'enterprise_seat_limit' });
+    expect(pluginCalls).toBe(1);
+    expect(store.teamMembers.has('t-1:u-canary')).toBe(false);
+    expect(store.teamMembers.has('t-1:u-target')).toBe(false);
+
+    // Valid preconditions + plugin handled -> 202 + commit of plugin side effect
+    nextOutcome = 'handled';
+    const handledRes = await app.request('/api/team/t-1/member', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ user: 'utarget', role: 'member' }),
+    });
+    expect(handledRes.status).toBe(202);
+    expect(await handledRes.json()).toEqual({ pendingApproval: true });
+    expect(store.teamMembers.has('t-1:u-canary')).toBe(true);
+
+    // 3. machines.ts /desk-binding re-checks server ownership inside tx
+    __setLoadedEnterpriseServerPluginForTests(null);
+    store.migrations.clear();
+    // Simulate concurrent transfer of srv-ctrl ownership right when tx reads servers
+    const ownerSwapDb = {
+      ...store.db,
+      transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+        store.servers.get('srv-ctrl')!.user_id = 'u-other';
+        return store.db.transaction(fn);
+      },
+    } as unknown as Database;
+    const swapApp = buildApp(makeEnv(ownerSwapDb));
+    const deskBindRaceRes = await swapApp.request('/api/machines/desk-binding?serverId=srv-ctrl', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerJwt}` },
+      body: JSON.stringify({ teamId: 't-1', member: true }),
+    });
+    expect(deskBindRaceRes.status).toBe(404);
+    expect(store.machineGroups.has('srv-ctrl:t-1')).toBe(false);
   });
 });

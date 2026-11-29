@@ -1062,6 +1062,7 @@ export interface ResolveDocumentAccessInput {
   deviceToken?: string | null;
   filePath: string;
   userSva?: number | null;
+  userIssuedAt?: number | null;
   now?: number;
 }
 
@@ -1169,8 +1170,16 @@ export async function resolveEffectiveDocumentAccess(
         return denied('user_inactive');
       }
       const sva = Number(redeemedActor.sessions_valid_after ?? 0) || 0;
-      if (sva > 0 && typeof input.userSva === 'number' && sva > input.userSva) {
-        return denied('session_revoked');
+      if (sva > 0) {
+        const epochCurrent =
+          typeof input.userSva === 'number'
+            ? sva <= input.userSva
+            : typeof input.userIssuedAt === 'number'
+              ? input.userIssuedAt * 1000 >= sva
+              : false;
+        if (!epochCurrent) {
+          return denied('session_revoked');
+        }
       }
     }
 

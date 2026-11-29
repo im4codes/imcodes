@@ -43,7 +43,9 @@ export async function mutateMachineGroupAccess(
 ): Promise<void> {
   const runtime = runtimes.get(db);
   if (!runtime) { // Explicit embedded/test mode: all its sockets are in this process.
-    await mutate(db);
+    await (typeof db.transaction === 'function'
+      ? db.transaction(async (tx) => mutate(tx))
+      : mutate(db));
     await applyLocal(scope);
     return;
   }

@@ -120,4 +120,52 @@ describe('Native deferred password_must_change handover', () => {
     expect(storeAuthKeyIdMock).toHaveBeenCalledWith('key-final-1', 'https://example.test');
     expect(apiMod.getApiKey()).toBe('deck_final_native_key');
   });
+
+  it('keeps concurrent requests isolated from the temporary password-change JWT without mutating global _apiKey', async () => {
+    let resolveChangeFetch!: (res: Response) => void;
+    const changeFetchPromise = new Promise<Response>((resolve) => {
+      resolveChangeFetch = resolve;
+    });
+    const concurrentAuthHeaders: Array<string | null> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url.endsWith('/api/auth/password/change')) {
+        expect(headers.get('Authorization')).toBe('Bearer temp-handover-jwt');
+        expect(init?.credentials).toBe('omit');
+        return changeFetchPromise;
+      }
+      if (url.endsWith('/api/server')) {
+        concurrentAuthHeaders.push(headers.get('Authorization'));
+        return new Response(JSON.stringify({ servers: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const apiMod = await import('../../src/api.js');
+    apiMod.clearApiKey();
+    apiMod.configure('https://example.test');
+
+    // Start handover without persisting or mutating module-global _apiKey
+    const handoverPromise = apiMod.passwordChangeNativeHandover('OldPassword1!', 'NewPassword2!', 'temp-handover-jwt');
+
+    // While handover is in flight, global _apiKey remains null and concurrent apiFetch does NOT inherit temp-handover-jwt
+    expect(apiMod.getApiKey()).toBeNull();
+    await apiMod.apiFetch('/api/server');
+    expect(concurrentAuthHeaders).toEqual([null]);
+    expect(apiMod.getApiKey()).toBeNull();
+
+    // Handover finishes cleanly and leaves global _apiKey intact even with an active prior key
+    resolveChangeFetch(new Response(JSON.stringify({
+      ok: true,
+      apiKey: 'deck_new_native_key',
+      keyId: 'key-new-1',
+      userId: 'u-native',
+    }), { status: 200 }));
+    const res = await handoverPromise;
+    expect(res.apiKey).toBe('deck_new_native_key');
+    expect(apiMod.getApiKey()).toBeNull();
+  });
 });

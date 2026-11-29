@@ -42,8 +42,9 @@ import { assertEnterpriseSchemaGuardInTx, EnterpriseSchemaGuardError, getLoadedE
 
 class DeskBindingRouteAbortError extends Error {
   constructor(
-    public readonly status: 403 | 409,
+    public readonly status: 403 | 404 | 409 | 503,
     public readonly code: string,
+    public readonly reason?: string,
   ) {
     super(code);
   }
@@ -492,31 +493,38 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body', reason: 'desk_required' }, 400);
   const { teamId, member } = parsed.data;
 
-  // Only the machine's own owner may file it, and only while it is live.
-  const machine = await c.env.DB.queryOne<{ id: string }>(
-    `SELECT id FROM servers
-      WHERE id = $1 AND user_id = $2 AND node_role = $3 AND revoked_at IS NULL`,
-    [serverId, userId, NODE_ROLE.CONTROLLED],
-  );
-  if (!machine) return c.json({ error: 'not_found' }, 404);
-
-  // Putting a machine INTO a group requires managing that group. Taking it out
-  // requires nothing beyond owning the machine, which is checked above --
-  // otherwise an owner removed from the group could never get their own machine
-  // back out of it.
-  if (member) {
-    const membership = await c.env.DB.queryOne<{ role: string }>(
-      `SELECT tm.role FROM team_members tm
-         JOIN teams t ON t.id = tm.team_id
-        WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')`,
-      [teamId, userId],
-    );
-    if (!membership) return c.json({ error: 'forbidden', reason: 'desk_membership_required' }, 403);
-  }
   const plugin = getLoadedEnterpriseServerPlugin();
   try {
     await mutateAndRevalidateMachineGroupAccess(c.env.DB, { serverId }, async (tx) => {
       await assertEnterpriseSchemaGuardInTx(tx, plugin);
+
+      // Only the machine's own owner may file it, and only while it is live.
+      const machine = await tx.queryOne<{ id: string; user_id: string }>(
+        `SELECT id, user_id FROM servers
+          WHERE id = $1 AND user_id = $2 AND node_role = $3 AND revoked_at IS NULL
+          FOR UPDATE`,
+        [serverId, userId, NODE_ROLE.CONTROLLED],
+      );
+      if (!machine) {
+        throw new DeskBindingRouteAbortError(404, 'not_found');
+      }
+
+      // Putting a machine INTO a group requires managing that group. Taking it out
+      // requires nothing beyond owning the machine, which is checked above --
+      // otherwise an owner removed from the group could never get their own machine
+      // back out of it.
+      if (member) {
+        const membership = await tx.queryOne<{ role: string }>(
+          `SELECT tm.role FROM team_members tm
+             JOIN teams t ON t.id = tm.team_id
+            WHERE tm.team_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')`,
+          [teamId, userId],
+        );
+        if (!membership) {
+          throw new DeskBindingRouteAbortError(403, 'forbidden', 'desk_membership_required');
+        }
+      }
+
       let teamEnterpriseId: string | null = null;
       const colRow = await tx.queryOne<{ exists?: boolean }>(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'teams' AND column_name = 'enterprise_id') AS exists",
@@ -533,7 +541,7 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
           teamId,
           serverId,
           actorUserId: userId,
-          machineOwnerUserId: userId,
+          machineOwnerUserId: machine.user_id,
           teamEnterpriseId,
           member,
         });
@@ -551,7 +559,7 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
       return c.json({ error: err.code }, 503);
     }
     if (err instanceof DeskBindingRouteAbortError) {
-      return c.json({ error: err.code }, err.status);
+      return c.json(err.reason ? { error: err.code, reason: err.reason } : { error: err.code }, err.status);
     }
     throw err;
   }

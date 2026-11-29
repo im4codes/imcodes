@@ -682,11 +682,15 @@ function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void>
   });
 }
 
-async function rawFetch(path: string, opts: RequestInit = {}, baseUrl = _baseUrl): Promise<Response> {
-  const signal = opts.signal;
+type ApiRequestInit = RequestInit & { bearerToken?: string };
+
+async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl): Promise<Response> {
+  const { bearerToken, ...fetchOpts } = opts;
+  const effectiveBearer = bearerToken?.trim() || _apiKey;
+  const signal = fetchOpts.signal;
   throwIfAborted(signal);
-  const headers = new Headers(opts.headers);
-  if (!headers.has('Content-Type') && opts.body && !(opts.body instanceof FormData)) {
+  const headers = new Headers(fetchOpts.headers);
+  if (!headers.has('Content-Type') && fetchOpts.body && !(fetchOpts.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
   if (!headers.has(CLIENT_TIMEZONE_HEADER)) {
@@ -710,22 +714,22 @@ async function rawFetch(path: string, opts: RequestInit = {}, baseUrl = _baseUrl
     }
     throwIfAborted(signal);
   }
-  if (_apiKey) {
-    // Native: Bearer token auth (CSRF middleware skips Bearer auth requests)
-    headers.set('Authorization', `Bearer ${_apiKey}`);
+  if (effectiveBearer) {
+    // Native / explicit bearer token auth (CSRF middleware skips Bearer auth requests)
+    headers.set('Authorization', `Bearer ${effectiveBearer}`);
   } else {
     // Web: cookie auth + CSRF token
-    const method = (opts.method ?? 'GET').toUpperCase();
+    const method = (fetchOpts.method ?? 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
       const csrf = getCsrfToken();
       if (csrf) headers.set(HEADER_CSRF, csrf);
     }
   }
   throwIfAborted(signal);
-  // Native (Bearer auth): omit credentials — no cookies needed, and 'include' would
+  // Native / explicit Bearer auth: omit credentials — no cookies needed, and 'include' would
   // require Access-Control-Allow-Credentials from the server (cross-origin from capacitor://).
   // Web (cookie auth): include credentials so HttpOnly cookies are sent.
-  const fetchPromise = fetch(`${baseUrl}${path}`, { ...opts, headers, credentials: _apiKey ? 'omit' : 'include' });
+  const fetchPromise = fetch(`${baseUrl}${path}`, { ...fetchOpts, headers, credentials: effectiveBearer ? 'omit' : 'include' });
   return waitForPromiseWithSignal(fetchPromise, signal);
 }
 
@@ -1003,7 +1007,7 @@ function assertSameRequestBinding(
 
 export async function apiFetch<T = unknown>(
   path: string,
-  opts: RequestInit = {},
+  opts: ApiRequestInit = {},
 ): Promise<T> {
   const startBaseUrl = _baseUrl;
   const startExpectedUserId = _expectedUserId;
@@ -1029,6 +1033,12 @@ export async function apiFetch<T = unknown>(
       if (body !== null && errorCode !== null && CREDENTIAL_VERIFICATION_401_ERRORS.has(errorCode)) {
         throw new ApiError(res.status, body);
       }
+    }
+    // Request-scoped bearer token (such as temporary forced password-change handover) must fail
+    // closed without mutating global API key state or falling back to cookie refresh.
+    if (opts.bearerToken?.trim()) {
+      const body = await readResponseTextWithSignal(res, opts.signal);
+      throw new ApiError(res.status, body);
     }
     // Native mobile auth is a long-lived Bearer API key, not a refresh-cookie
     // session. An endpoint-specific 401 (for example, a newly added route that
@@ -2481,10 +2491,11 @@ export async function passwordChangeNativeHandover(
     newPassword,
     native: true,
   };
-  return withTemporaryApiKey(accessToken, () => apiFetch<PasswordChangeResponse>('/api/auth/password/change', {
+  return apiFetch<PasswordChangeResponse>('/api/auth/password/change', {
     method: 'POST',
     body: JSON.stringify(body),
-  }));
+    bearerToken: accessToken,
+  });
 }
 
 export {
