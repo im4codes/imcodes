@@ -2,7 +2,7 @@
  * Static zero-downtime DDL linter tests and migration engine guard tests (unit + CI gate).
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,14 +12,23 @@ import {
   DEFAULT_MIGRATION_STATEMENT_TIMEOUT_MS,
   DuplicateMigrationPrefixError,
   MigrationDirectiveError,
+  MigrationTransactionControlError,
   PUBLIC_MIGRATIONS_DIR,
   computeMigrationChecksum,
   discoverMigrations,
+  isMigrationFile,
   parseMigrationDirectives,
+  parsePublicMigrationNumber,
+  runMigrations,
   sortMigrations,
 } from '../src/db/migrate.js';
 import { parseMigrateCliArgs } from '../src/db/migrate-cli.js';
-import { lintMigrationFiles, lintMigrationSql } from '../src/db/migration-lint.js';
+import {
+  PUBLIC_HISTORICAL_FREEZE_NUMBER,
+  lintMigrationFiles,
+  lintMigrationSql,
+} from '../src/db/migration-lint.js';
+import { findTopLevelTransactionControlStatements, splitSqlStatements } from '../src/db/sql-lexer.js';
 import { isAutoMigrateEnabled } from '../src/env.js';
 
 describe('migration zero-downtime lint & engine unit guards', () => {
@@ -37,11 +46,24 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     return dir;
   }
 
-  it('passes zero-downtime lint across all shipped public migrations (preserving historical 100_ allowlist)', async () => {
+  it('passes zero-downtime lint across all shipped public migrations and computes enforced count dynamically', async () => {
+    const diskFiles = readdirSync(PUBLIC_MIGRATIONS_DIR).filter(isMigrationFile);
+    const expectedEnforced = diskFiles.filter(
+      (f) => (parsePublicMigrationNumber(f) ?? 0) > PUBLIC_HISTORICAL_FREEZE_NUMBER,
+    ).length;
+
     const res = await lintMigrationFiles([{ dir: PUBLIC_MIGRATIONS_DIR, kind: 'public' }]);
     expect(res.violations).toEqual([]);
-    expect(res.checkedFiles).toBeGreaterThanOrEqual(123);
-    expect(res.enforcedFiles).toBe(0);
+    expect(res.checkedFiles).toBe(diskFiles.length);
+    expect(res.enforcedFiles).toBe(expectedEnforced);
+
+    // Enforces new >= 124 files when added alongside historical files
+    const mixedDir = makeTempDir('imcodes-pub-124-');
+    writeFileSync(join(mixedDir, '123_legacy.sql'), 'CREATE INDEX idx_old ON users(id);');
+    writeFileSync(join(mixedDir, '124_new_bad.sql'), 'CREATE INDEX idx_new ON users(id);');
+    const mixedLint = await lintMigrationFiles([{ dir: mixedDir, kind: 'public' }]);
+    expect(mixedLint.enforcedFiles).toBe(1);
+    expect(mixedLint.violations.map((v) => v.rule)).toEqual(['require-concurrent-index']);
   });
 
   it('sorts migrations deterministically even when prefixes collide', () => {
@@ -52,11 +74,18 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     ]);
   });
 
-  it('rejects any newly added duplicate numeric prefixes in public and enterprise migrations', async () => {
+  it('rejects 000_* and any newly added duplicate numeric prefixes (including cross-dir enterprise) identically across runner and lint', async () => {
+    // 000_* must fail consistently in both runner and linter
+    const zeroPubDir = makeTempDir('imcodes-pub-zero-');
+    writeFileSync(join(zeroPubDir, '000_a.sql'), 'SELECT 1;');
+    await expect(discoverMigrations({ publicDir: zeroPubDir })).rejects.toThrow(/000_\*/);
+    const zeroLint = await lintMigrationFiles([{ dir: zeroPubDir, kind: 'public' }]);
+    expect(zeroLint.violations.some((v) => v.rule === 'valid-filename-and-directives' && v.file === '000_a.sql')).toBe(true);
+
+    // Public duplicate prefix > 100
     const pubDupDir = makeTempDir('imcodes-pub-dup-');
     writeFileSync(join(pubDupDir, '124_first.sql'), 'SELECT 1;');
     writeFileSync(join(pubDupDir, '124_second.sql'), 'SELECT 2;');
-
     await expect(discoverMigrations({ publicDir: pubDupDir })).rejects.toThrowError(
       DuplicateMigrationPrefixError,
     );
@@ -75,18 +104,22 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       DuplicateMigrationPrefixError,
     );
 
-    // Enterprise ee_NNN collisions fail even across separate filenames
+    // Duplicate across two different enterprise directories MUST fail in both runner AND lintMigrationFiles
     const cleanPub = makeTempDir('imcodes-pub-clean-');
     writeFileSync(join(cleanPub, '001_init.sql'), 'SELECT 1;');
-    const eeDupDir = makeTempDir('imcodes-ee-dup-');
-    writeFileSync(join(eeDupDir, 'ee_002_first.sql'), 'SELECT 1;');
-    writeFileSync(join(eeDupDir, 'ee_002_second.sql'), 'SELECT 2;');
+    const eeDirA = makeTempDir('imcodes-ee-dup-a-');
+    const eeDirB = makeTempDir('imcodes-ee-dup-b-');
+    writeFileSync(join(eeDirA, 'ee_002_first.sql'), 'SELECT 1;');
+    writeFileSync(join(eeDirB, 'ee_002_second.sql'), 'SELECT 2;');
 
     await expect(
-      discoverMigrations({ publicDir: cleanPub, extraDirs: [eeDupDir] }),
+      discoverMigrations({ publicDir: cleanPub, extraDirs: [eeDirA, eeDirB] }),
     ).rejects.toThrowError(DuplicateMigrationPrefixError);
-    const eeLint = await lintMigrationFiles([{ dir: eeDupDir, kind: 'enterprise' }]);
-    expect(eeLint.violations.some((v) => v.rule === 'unique-numeric-prefix')).toBe(true);
+    const eeCrossLint = await lintMigrationFiles([
+      { dir: eeDirA, kind: 'enterprise' },
+      { dir: eeDirB, kind: 'enterprise' },
+    ]);
+    expect(eeCrossLint.violations.some((v) => v.rule === 'unique-numeric-prefix')).toBe(true);
   });
 
   it('parses metadata directives and normalizes CRLF/LF checksums identically', () => {
@@ -124,12 +157,18 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     ).toThrowError(MigrationDirectiveError);
   });
 
-  it('enforces all zero-downtime DDL rules on new migrations and supports audited exemptions', () => {
-    // 1. require-concurrent-index on existing table
+  it('enforces all zero-downtime DDL rules including PG grammar variants and IF NOT EXISTS tables', () => {
+    // 1. require-concurrent-index on existing table AND CREATE TABLE IF NOT EXISTS must NOT waive existing table
     const idxBad = lintMigrationSql('124_idx.sql', 'CREATE INDEX idx_users_foo ON users(status);');
     expect(idxBad.violations.map((v) => v.rule)).toEqual(['require-concurrent-index']);
 
-    // Same-file CREATE TABLE allows non-CONCURRENTLY CREATE INDEX cleanly
+    const ifNotExistsBad = lintMigrationSql(
+      '124_ifne.sql',
+      'CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY);\nCREATE INDEX idx_users_existing ON users(id);',
+    );
+    expect(ifNotExistsBad.violations.map((v) => v.rule)).toEqual(['require-concurrent-index']);
+
+    // Unqualified CREATE TABLE (definitely new) allows non-CONCURRENTLY CREATE INDEX cleanly
     const newTblOk = lintMigrationSql(
       '124_new_tbl.sql',
       `CREATE TABLE widget_items (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL);
@@ -151,31 +190,45 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     );
     expect(validConc.violations).toEqual([]);
 
-    // 3. no-tx-control-in-tx
-    const txControl = lintMigrationSql('124_tx.sql', 'BEGIN;\nCREATE TABLE a(id INT);\nCOMMIT;');
+    // 3. no-tx-control-in-tx (rejected for BOTH tx and no-tx files, without breaking PL/pgSQL $$ bodies)
+    const txControl = lintMigrationSql(
+      '124_tx.sql',
+      'BEGIN;\nCREATE TABLE a(id INT);\nCOMMIT;',
+    );
     expect(txControl.violations.map((v) => v.rule)).toEqual(['no-tx-control-in-tx', 'no-tx-control-in-tx']);
 
-    // 4. require-default-for-not-null
+    const noTxControl = lintMigrationSql(
+      '124_notx_begin.sql',
+      '-- imcodes:no-transaction\nBEGIN;\nCREATE TABLE a(id INT);',
+    );
+    expect(noTxControl.violations.map((v) => v.rule)).toEqual(['no-tx-control-in-tx']);
+
+    // 4. require-default-for-not-null (including without COLUMN keyword; ignores CHECK constraints containing NOT NULL)
     const notNullNoDefault = lintMigrationSql(
       '124_notnull.sql',
-      'ALTER TABLE users ADD COLUMN role TEXT NOT NULL;',
+      'ALTER TABLE users ADD role TEXT NOT NULL;',
     );
     expect(notNullNoDefault.violations.map((v) => v.rule)).toEqual(['require-default-for-not-null']);
 
-    const notNullWithDefault = lintMigrationSql(
+    const safeCheckAndDefault = lintMigrationSql(
       '124_notnull_ok.sql',
-      "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';",
+      `ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member';
+       ALTER TABLE users ADD CONSTRAINT chk_email CHECK (email IS NOT NULL);`,
     );
-    expect(notNullWithDefault.violations).toEqual([]);
+    expect(safeCheckAndDefault.violations).toEqual([]);
 
-    // 5. forbid-destructive-ddl
+    // 5. forbid-destructive-ddl including RENAME old TO new, ALTER TABLE tbl * DROP, and DROP without COLUMN
     const destructive = lintMigrationSql(
       '124_drop.sql',
       `DROP TABLE legacy_tmp;
-       ALTER TABLE users DROP COLUMN old_col, RENAME COLUMN a TO b;
+       ALTER TABLE users DROP COLUMN old_col, RENAME old_col TO new_col;
+       ALTER TABLE users * DROP COLUMN inh_col;
+       ALTER TABLE users DROP short_col;
        ALTER TABLE users ALTER COLUMN status TYPE INT;`,
     );
     expect(destructive.violations.map((v) => v.rule)).toEqual([
+      'forbid-destructive-ddl',
+      'forbid-destructive-ddl',
       'forbid-destructive-ddl',
       'forbid-destructive-ddl',
       'forbid-destructive-ddl',
@@ -198,7 +251,16 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     ]);
   });
 
-  it('ignores SQL comments and single-quoted/dollar-quoted string literals cleanly', () => {
+  it('handles dollar identifiers, DO/function bodies, SQL comments, and string literals without false positives or missed DDL', async () => {
+    // Identifier containing `$tag$` must NOT be tokenized as a dollar-quoted string
+    const idWithDollar = 'SELECT a$tag$b FROM tbl; DROP TABLE bad_tbl;';
+    const split = splitSqlStatements(idWithDollar);
+    expect(split).toHaveLength(2);
+    expect(lintMigrationSql('124_dollar_ident.sql', idWithDollar).violations.map((v) => v.rule)).toEqual([
+      'forbid-destructive-ddl',
+    ]);
+
+    // Comments, strings, DO blocks, BEGIN ATOMIC, and SAVEPOINT stay allowed cleanly
     const trickySafeSql = `
       -- DROP TABLE users; CREATE INDEX idx ON users(id);
       /*
@@ -209,10 +271,37 @@ describe('migration zero-downtime lint & engine unit guards', () => {
         'DROP TABLE fake',
         $msg$ALTER TABLE users ADD COLUMN bogus TEXT NOT NULL; CREATE INDEX idx_fake ON users(id);$msg$
       );
+      DO $$ BEGIN
+        PERFORM 1;
+      END $$;
+      SAVEPOINT sp_a;
+      ROLLBACK TO SAVEPOINT sp_a;
+      RELEASE SAVEPOINT sp_a;
       ALTER TABLE users DROP CONSTRAINT IF EXISTS chk_old;
     `;
-    const res = lintMigrationSql('124_safe_literals.sql', trickySafeSql);
-    expect(res.violations).toEqual([]);
+    expect(findTopLevelTransactionControlStatements(trickySafeSql)).toEqual([]);
+    expect(lintMigrationSql('124_safe_literals.sql', trickySafeSql).violations).toEqual([]);
+
+    // Mock runtime runner blocks outer BEGIN/COMMIT before executing anything
+    const badPubDir = makeTempDir('imcodes-runtime-txctl-');
+    writeFileSync(join(badPubDir, '001_bad.sql'), 'CREATE TABLE x(id INT); COMMIT;');
+    let executed = false;
+    const mockDb = {
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        return fn({
+          async queryOne() { return null; },
+          async query() { return []; },
+          async exec(sql: string) {
+            if (!sql.includes('_migrations')) executed = true;
+          },
+          async execute() { return { changes: 0 }; },
+        } as unknown as Database);
+      },
+    } as unknown as Database;
+    await expect(runMigrations(mockDb, { publicDir: badPubDir })).rejects.toThrowError(
+      MigrationTransactionControlError,
+    );
+    expect(executed).toBe(false);
   });
 
   it('supports unpooled Database.withConnection fallback, IMCODES_AUTO_MIGRATE toggle, and CLI arg parsing', async () => {
@@ -222,6 +311,7 @@ describe('migration zero-downtime lint & engine unit guards', () => {
       },
     });
     expect(db.hasPool()).toBe(false);
+    expect(db.isDedicatedConnection()).toBe(false);
     const out = await db.withConnection((conn) => conn.queryOne('SELECT 1'));
     expect(out).toEqual({ ok: 1 });
 

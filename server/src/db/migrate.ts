@@ -3,6 +3,7 @@
  * Tracks applied migrations in `_migrations` with SHA-256 checksums,
  * per-file isolated transactions, opt-out non-transactional execution
  * (`-- imcodes:no-transaction` for CONCURRENTLY DDL), timeout GUCs,
+ * non-blocking advisory lock polling (preventing CIC snapshot deadlocks),
  * dirty-state fail-closed blocking, and explicit recovery.
  */
 
@@ -12,7 +13,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Database } from './client.js';
-import { splitSqlStatements } from './sql-lexer.js';
+import { findTopLevelTransactionControlStatements, splitSqlStatements } from './sql-lexer.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const PUBLIC_MIGRATIONS_DIR = existsSync(join(__dirname, 'migrations'))
@@ -27,11 +28,17 @@ export const MIGRATIONS_ADVISORY_SHARED_LOCK_SQL =
 export const MIGRATIONS_SESSION_ADVISORY_LOCK_SQL =
   `SELECT pg_advisory_lock(${ADVISORY_LOCK_KEY_EXPR})`;
 export const MIGRATIONS_SESSION_ADVISORY_UNLOCK_SQL =
-  `SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY_EXPR})`;
+  `SELECT pg_advisory_unlock(${ADVISORY_LOCK_KEY_EXPR}) AS unlocked`;
 export const MIGRATIONS_SESSION_ADVISORY_SHARED_LOCK_SQL =
   `SELECT pg_advisory_lock_shared(${ADVISORY_LOCK_KEY_EXPR})`;
 export const MIGRATIONS_SESSION_ADVISORY_SHARED_UNLOCK_SQL =
-  `SELECT pg_advisory_unlock_shared(${ADVISORY_LOCK_KEY_EXPR})`;
+  `SELECT pg_advisory_unlock_shared(${ADVISORY_LOCK_KEY_EXPR}) AS unlocked`;
+export const MIGRATIONS_TRY_LOCK_SQL =
+  `SELECT pg_try_advisory_lock(${ADVISORY_LOCK_KEY_EXPR}) AS acquired`;
+export const MIGRATIONS_TRY_SHARED_LOCK_SQL =
+  `SELECT pg_try_advisory_lock_shared(${ADVISORY_LOCK_KEY_EXPR}) AS acquired`;
+export const MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL =
+  `SELECT pg_try_advisory_xact_lock_shared(${ADVISORY_LOCK_KEY_EXPR}) AS acquired`;
 
 export const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS = 5_000;
 export const MIN_MIGRATION_LOCK_TIMEOUT_MS = 100;
@@ -40,6 +47,8 @@ export const MAX_MIGRATION_LOCK_TIMEOUT_MS = 600_000;
 export const DEFAULT_MIGRATION_STATEMENT_TIMEOUT_MS = 300_000;
 export const MIN_MIGRATION_STATEMENT_TIMEOUT_MS = 1_000;
 export const MAX_MIGRATION_STATEMENT_TIMEOUT_MS = 3_600_000;
+
+export const DEFAULT_MIGRATION_LOCK_ACQUIRE_TIMEOUT_MS = 120_000;
 
 /**
  * Historical already-shipped migrations that share numeric prefix `100`.
@@ -61,6 +70,8 @@ export interface RunMigrationsOptions {
   appliedBy?: string;
   /** Suppress `[migrate] ...` console progress logs (useful for `--json` CLI output). */
   quiet?: boolean;
+  /** Maximum time in ms to wait polling for the migrations advisory lock. */
+  lockAcquireTimeoutMs?: number;
 }
 
 export interface MigrationDirectives {
@@ -74,7 +85,7 @@ export interface MigrationRecordRow {
   name: string;
   applied_at: number;
   checksum?: string | null;
-  status?: MigrationStatus;
+  status?: string | null;
   execution_ms?: number | null;
   applied_by?: string | null;
   error_message?: string | null;
@@ -86,7 +97,8 @@ export interface MigrationEntryStatus {
   dir: string;
   checksum: string;
   directives: MigrationDirectives;
-  status: 'pending' | MigrationStatus;
+  status: 'pending' | MigrationStatus | 'unknown';
+  rawStatus?: string | null;
   appliedAt: number | null;
   executionMs: number | null;
   appliedBy: string | null;
@@ -132,6 +144,27 @@ export class MigrationDirectiveError extends Error {
   }
 }
 
+export class MigrationTransactionControlError extends Error {
+  readonly code = 'MIGRATION_TRANSACTION_CONTROL';
+  constructor(
+    public readonly file: string,
+    public readonly statements: string[],
+  ) {
+    super(
+      `[migrate] Refusing to execute "${file}": top-level SQL transaction control is forbidden (${statements.join('; ')})`,
+    );
+    this.name = 'MigrationTransactionControlError';
+  }
+}
+
+export class MigrationLockTimeoutError extends Error {
+  readonly code = 'MIGRATION_LOCK_TIMEOUT';
+  constructor(mode: 'exclusive' | 'shared', timeoutMs: number) {
+    super(`[migrate] Timed out after ${timeoutMs}ms waiting for ${mode} migrations advisory lock`);
+    this.name = 'MigrationLockTimeoutError';
+  }
+}
+
 export class MigrationDirtyStateError extends Error {
   readonly code = 'MIGRATION_DIRTY_STATE';
   constructor(public readonly dirtyMigrations: Array<{ name: string; status: string; errorMessage: string | null }>) {
@@ -152,7 +185,7 @@ export class MigrationChecksumMismatchError extends Error {
     public readonly mismatches: Array<{ name: string; expectedChecksum: string; actualChecksum: string }>,
   ) {
     const details = mismatches
-      .map((m) => `${m.name} (db=${m.expectedChecksum.slice(0, 12)}..., disk=${m.actualChecksum.slice(0, 12)}...)`)
+      .map((m) => `${m.name} (db=${JSON.stringify(m.expectedChecksum).slice(0, 18)}, disk=${m.actualChecksum.slice(0, 12)}...)`)
       .join('; ');
     super(`[migrate] Refusing to proceed due to migration checksum drift: ${details}`);
     this.name = 'MigrationChecksumMismatchError';
@@ -167,6 +200,10 @@ export class MigrationPendingError extends Error {
     );
     this.name = 'MigrationPendingError';
   }
+}
+
+function errorMessageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** Normalize CRLF line endings before hashing so Windows/macOS/Linux produce identical checksums. */
@@ -217,6 +254,41 @@ function sortEnterpriseMigrations<T extends { file: string }>(entries: T[]): T[]
     if (numA !== null && numB !== null && numA !== numB) return numA - numB;
     return a.file.localeCompare(b.file);
   });
+}
+
+/**
+ * Shared prefix validation across runner and static linter.
+ * Returns any duplicate prefix violations within a namespace (public or enterprise)
+ * while allowing only the exact 2-file historical `100_` pair once each.
+ */
+export function findDuplicateMigrationPrefixes(
+  scope: 'public' | 'enterprise',
+  files: string[],
+): Array<{ prefixNumber: number; files: string[] }> {
+  const byNum = new Map<number, string[]>();
+  const parseFn = scope === 'public' ? parsePublicMigrationNumber : parseEnterpriseMigrationNumber;
+  for (const file of files) {
+    const num = parseFn(file);
+    if (num === null) continue;
+    const list = byNum.get(num) ?? [];
+    list.push(file);
+    byNum.set(num, list);
+  }
+  const duplicates: Array<{ prefixNumber: number; files: string[] }> = [];
+  for (const [prefixNumber, group] of byNum.entries()) {
+    if (group.length <= 1) continue;
+    if (
+      scope === 'public'
+      && prefixNumber === 100
+      && group.length === 2
+      && group[0] !== group[1]
+      && group.every((f) => HISTORICAL_DUPLICATE_MIGRATION_ALLOWLIST.has(f))
+    ) {
+      continue;
+    }
+    duplicates.push({ prefixNumber, files: sortMigrations(group) });
+  }
+  return duplicates;
 }
 
 function parseTimeoutDurationMs(
@@ -347,49 +419,23 @@ export interface DiscoveredMigration {
   directives: MigrationDirectives;
 }
 
-function assertNoDuplicatePublicPrefixes(files: string[]): void {
-  const byNum = new Map<number, string[]>();
-  for (const file of files) {
-    const num = parsePublicMigrationNumber(file);
-    if (num === null) continue;
-    const list = byNum.get(num) ?? [];
-    list.push(file);
-    byNum.set(num, list);
-  }
-  for (const [num, group] of byNum.entries()) {
-    if (group.length <= 1) continue;
-    if (num === 100 && group.every((f) => HISTORICAL_DUPLICATE_MIGRATION_ALLOWLIST.has(f))) {
-      continue;
-    }
-    throw new DuplicateMigrationPrefixError('public', num, sortMigrations(group));
-  }
-}
-
-function assertNoDuplicateEnterprisePrefixes(files: string[]): void {
-  const byNum = new Map<number, string[]>();
-  for (const file of files) {
-    const num = parseEnterpriseMigrationNumber(file);
-    if (num === null) continue;
-    const list = byNum.get(num) ?? [];
-    list.push(file);
-    byNum.set(num, list);
-  }
-  for (const [num, group] of byNum.entries()) {
-    if (group.length > 1) {
-      throw new DuplicateMigrationPrefixError('enterprise', num, group.sort((a, b) => a.localeCompare(b)));
-    }
-  }
-}
-
 export async function discoverMigrations(options?: RunMigrationsOptions): Promise<DiscoveredMigration[]> {
   const publicDir = options?.publicDir ?? PUBLIC_MIGRATIONS_DIR;
   const extraDirs = (options?.extraDirs ?? []).map((dir) => dir.trim()).filter(Boolean);
   const seenFiles = new Map<string, string>();
 
   const publicFiles = sortMigrations((await readdir(publicDir)).filter(isMigrationFile));
-  assertNoDuplicatePublicPrefixes(publicFiles);
   for (const file of publicFiles) {
+    if (parsePublicMigrationNumber(file) === null) {
+      throw new Error(
+        `[migrate] Invalid migration number "${file}" in "${publicDir}": 000_* is reserved; public migrations must start at 001`,
+      );
+    }
     seenFiles.set(file, publicDir);
+  }
+  const pubDups = findDuplicateMigrationPrefixes('public', publicFiles);
+  if (pubDups.length > 0) {
+    throw new DuplicateMigrationPrefixError('public', pubDups[0].prefixNumber, pubDups[0].files);
   }
 
   const enterpriseMeta: Array<{ file: string; dir: string }> = [];
@@ -399,7 +445,7 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
       dirStat = await stat(dir);
     } catch (err) {
       throw new Error(
-        `[migrate] Enterprise migrations directory unavailable "${dir}": ${err instanceof Error ? err.message : String(err)}`,
+        `[migrate] Enterprise migrations directory unavailable "${dir}": ${errorMessageOf(err)}`,
       );
     }
     if (!dirStat.isDirectory()) {
@@ -438,7 +484,10 @@ export async function discoverMigrations(options?: RunMigrationsOptions): Promis
   }
 
   const sortedEnterprise = sortEnterpriseMigrations(enterpriseMeta);
-  assertNoDuplicateEnterprisePrefixes(sortedEnterprise.map((e) => e.file));
+  const eeDups = findDuplicateMigrationPrefixes('enterprise', sortedEnterprise.map((e) => e.file));
+  if (eeDups.length > 0) {
+    throw new DuplicateMigrationPrefixError('enterprise', eeDups[0].prefixNumber, eeDups[0].files);
+  }
 
   const orderedMeta: Array<{ file: string; dir: string; source: 'public' | 'enterprise' }> = [
     ...publicFiles.map((file) => ({ file, dir: publicDir, source: 'public' as const })),
@@ -483,10 +532,35 @@ function supportsPooledConnection(db: Database): boolean {
     && db.hasPool();
 }
 
-async function withMigrationsSessionLock<T>(
+/**
+ * Poll a non-blocking `pg_try_advisory_*` query, sleeping in Node outside any PostgreSQL
+ * statement or transaction so waiters never retain a PostgreSQL snapshot (`backend_xmin`)
+ * that would deadlock `CREATE INDEX CONCURRENTLY`.
+ */
+export async function acquireAdvisoryLockWithPolling(
+  db: Database,
+  tryLockSql: string,
+  mode: 'exclusive' | 'shared',
+  timeoutMs = DEFAULT_MIGRATION_LOCK_ACQUIRE_TIMEOUT_MS,
+  pollIntervalMs = 25,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const row = await db.queryOne<{ acquired?: boolean }>(tryLockSql);
+    if (row?.acquired) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new MigrationLockTimeoutError(mode, timeoutMs);
+    }
+    await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
+  }
+}
+
+export async function withSessionAdvisoryLock<T>(
   db: Database,
   mode: 'exclusive' | 'shared',
   fn: (conn: Database) => Promise<T>,
+  timeoutMs = DEFAULT_MIGRATION_LOCK_ACQUIRE_TIMEOUT_MS,
 ): Promise<T> {
   if (!supportsPooledConnection(db)) {
     return db.transaction(async (tx) => {
@@ -494,54 +568,94 @@ async function withMigrationsSessionLock<T>(
       return fn(tx);
     });
   }
-  const lockSql = mode === 'exclusive'
-    ? MIGRATIONS_SESSION_ADVISORY_LOCK_SQL
-    : MIGRATIONS_SESSION_ADVISORY_SHARED_LOCK_SQL;
+  const tryLockSql = mode === 'exclusive'
+    ? MIGRATIONS_TRY_LOCK_SQL
+    : MIGRATIONS_TRY_SHARED_LOCK_SQL;
   const unlockSql = mode === 'exclusive'
     ? MIGRATIONS_SESSION_ADVISORY_UNLOCK_SQL
     : MIGRATIONS_SESSION_ADVISORY_SHARED_UNLOCK_SQL;
   return db.withConnection(async (conn) => {
-    await conn.queryOne(lockSql);
+    await acquireAdvisoryLockWithPolling(conn, tryLockSql, mode, timeoutMs);
+    let primaryError: unknown;
+    let hasPrimaryError = false;
+    let result!: T;
     try {
-      return await fn(conn);
-    } finally {
-      await conn.queryOne(unlockSql);
+      result = await fn(conn);
+    } catch (err) {
+      hasPrimaryError = true;
+      primaryError = err;
     }
+
+    let unlockError: unknown;
+    try {
+      const row = await conn.queryOne<{ unlocked?: boolean }>(unlockSql);
+      if (!row?.unlocked) {
+        unlockError = new Error(
+          `[migrate] Failed to release session advisory ${mode} lock (unlocked=${String(row?.unlocked)})`,
+        );
+      }
+    } catch (err) {
+      unlockError = err;
+    }
+
+    if (hasPrimaryError && unlockError) {
+      throw new AggregateError(
+        [primaryError, unlockError],
+        `[migrate] Operation failed (${errorMessageOf(primaryError)}) and session advisory unlock failed (${errorMessageOf(unlockError)})`,
+      );
+    }
+    if (hasPrimaryError) throw primaryError;
+    if (unlockError) throw unlockError;
+    return result;
   }, { destroyOnError: true });
 }
 
 async function readMigrationRowsReadOnly(conn: Database): Promise<{
   tableExists: boolean;
+  hasStatusCol: boolean;
   hasChecksumCol: boolean;
   rows: MigrationRecordRow[];
 }> {
   if (typeof conn.queryOne === 'function') {
-    const reg = await conn.queryOne<{ rel: string | null }>("SELECT to_regclass('_migrations') AS rel");
+    const reg = await conn.queryOne<{ rel?: string | null; oid?: string | number | null }>(
+      "SELECT to_regclass('_migrations') AS rel, to_regclass('_migrations')::oid AS oid",
+    );
     if (reg && 'rel' in reg && reg.rel === null) {
-      return { tableExists: false, hasChecksumCol: false, rows: [] };
+      return { tableExists: false, hasStatusCol: false, hasChecksumCol: false, rows: [] };
+    }
+    if (reg && reg.oid !== null && reg.oid !== undefined) {
+      // Introspect pg_attribute by the resolved relation OID so non-public search_path schemas work cleanly.
+      const attrRows = await conn.query<{ attname: string }>(
+        'SELECT attname FROM pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped',
+        [reg.oid],
+      );
+      if (attrRows.length > 0) {
+        const available = new Set(attrRows.map((a) => a.attname));
+        const hasStatusCol = available.has('status');
+        const hasChecksumCol = available.has('checksum');
+        const wanted = ['name', 'applied_at', 'checksum', 'status', 'execution_ms', 'applied_by', 'error_message'];
+        const selectCols = wanted.filter((col) => available.has(col)).join(', ');
+        const rows = await conn.query<MigrationRecordRow>(`SELECT ${selectCols} FROM _migrations ORDER BY name`);
+        return { tableExists: true, hasStatusCol, hasChecksumCol, rows };
+      }
     }
   }
 
-  // Detect columns on real PG so read-only inspection works cleanly on legacy 2-column tables too.
-  let selectCols = 'name, applied_at, checksum, status, execution_ms, applied_by, error_message';
-  let hasChecksumCol = true;
-  const colRows = await conn.query<{ column_name: string }>(
-    `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '_migrations'`,
-  );
-  if (colRows.length > 0) {
-    const available = new Set(colRows.map((c) => c.column_name));
-    hasChecksumCol = available.has('checksum');
-    const wanted = ['name', 'applied_at', 'checksum', 'status', 'execution_ms', 'applied_by', 'error_message'];
-    selectCols = wanted.filter((col) => available.has(col)).join(', ');
-  }
-
-  const rows = await conn.query<MigrationRecordRow>(`SELECT ${selectCols} FROM _migrations ORDER BY name`);
-  return { tableExists: true, hasChecksumCol, rows };
+  // Fallback for minimal non-PG test mocks returning only `{ name }` from `FROM _migrations`.
+  const rows = await conn.query<MigrationRecordRow>('SELECT name FROM _migrations ORDER BY name');
+  const firstRow = rows[0];
+  return {
+    tableExists: true,
+    hasStatusCol: Boolean(firstRow && 'status' in firstRow),
+    hasChecksumCol: Boolean(firstRow && 'checksum' in firstRow),
+    rows,
+  };
 }
 
 function buildInspectionReport(
   discovered: DiscoveredMigration[],
   tableExists: boolean,
+  hasStatusCol: boolean,
   rows: MigrationRecordRow[],
 ): MigrationInspectionResult {
   const byName = new Map<string, MigrationRecordRow>();
@@ -549,22 +663,36 @@ function buildInspectionReport(
     byName.set(row.name, row);
   }
 
+  const classifyRowStatus = (row: MigrationRecordRow): { status: MigrationEntryStatus['status']; rawStatus?: string | null } => {
+    if (!hasStatusCol && !('status' in row)) {
+      return { status: 'applied' };
+    }
+    if (row.status === 'applied') return { status: 'applied', rawStatus: 'applied' };
+    if (row.status === 'running') return { status: 'running', rawStatus: 'running' };
+    if (row.status === 'failed') return { status: 'failed', rawStatus: 'failed' };
+    return { status: 'unknown', rawStatus: row.status };
+  };
+
   const entries: MigrationEntryStatus[] = [];
   const seenNames = new Set<string>();
 
   for (const mig of discovered) {
     seenNames.add(mig.file);
     const row = byName.get(mig.file);
-    const status: MigrationEntryStatus['status'] = row ? (row.status ?? 'applied') : 'pending';
-    const dbChecksum = row?.checksum ?? null;
-    const drifted = Boolean(row && status === 'applied' && dbChecksum && dbChecksum !== mig.checksum);
+    const classified = row ? classifyRowStatus(row) : { status: 'pending' as const };
+    const hasStoredChecksum = row ? row.checksum !== null && row.checksum !== undefined : false;
+    const dbChecksum = hasStoredChecksum ? (row!.checksum ?? '') : null;
+    const drifted = Boolean(
+      row && classified.status === 'applied' && hasStoredChecksum && dbChecksum !== mig.checksum,
+    );
     entries.push({
       name: mig.file,
       source: mig.source,
       dir: mig.dir,
       checksum: mig.checksum,
       directives: mig.directives,
-      status,
+      status: classified.status,
+      ...(classified.rawStatus !== undefined ? { rawStatus: classified.rawStatus } : {}),
       appliedAt: row?.applied_at ?? null,
       executionMs: row?.execution_ms ?? null,
       appliedBy: row?.applied_by ?? null,
@@ -574,18 +702,19 @@ function buildInspectionReport(
     });
   }
 
-  // Preserve orphan DB rows in dirty checks if they have a non-applied status.
+  // Any row in `_migrations` not on disk whose status is not `'applied'` is still dirty and fail-closed.
   for (const row of rows) {
     if (seenNames.has(row.name)) continue;
-    const status: MigrationEntryStatus['status'] = row.status ?? 'applied';
-    if (status !== 'applied') {
+    const classified = classifyRowStatus(row);
+    if (classified.status !== 'applied') {
       entries.push({
         name: row.name,
         source: isEnterpriseMigrationFile(row.name) ? 'enterprise' : 'public',
         dir: '',
         checksum: row.checksum ?? '',
         directives: parseMigrationDirectives('', row.name),
-        status,
+        status: classified.status,
+        rawStatus: classified.rawStatus,
         appliedAt: row.applied_at ?? null,
         executionMs: row.execution_ms ?? null,
         appliedBy: row.applied_by ?? null,
@@ -601,7 +730,7 @@ function buildInspectionReport(
     entries,
     applied: entries.filter((e) => e.status === 'applied'),
     pending: entries.filter((e) => e.status === 'pending'),
-    dirty: entries.filter((e) => e.status === 'running' || e.status === 'failed'),
+    dirty: entries.filter((e) => e.status !== 'applied' && e.status !== 'pending'),
     drifted: entries.filter((e) => e.drifted),
   };
 }
@@ -611,7 +740,7 @@ function assertCleanInspection(report: MigrationInspectionResult): void {
     throw new MigrationDirtyStateError(
       report.dirty.map((d) => ({
         name: d.name,
-        status: d.status,
+        status: d.rawStatus !== undefined && d.rawStatus !== d.status ? String(d.rawStatus) : d.status,
         errorMessage: d.errorMessage,
       })),
     );
@@ -635,10 +764,10 @@ export async function inspectMigrations(
   options?: RunMigrationsOptions,
 ): Promise<MigrationInspectionResult> {
   const discovered = await discoverMigrations(options);
-  return withMigrationsSessionLock(db, 'shared', async (conn) => {
-    const { tableExists, rows } = await readMigrationRowsReadOnly(conn);
-    return buildInspectionReport(discovered, tableExists, rows);
-  });
+  return withSessionAdvisoryLock(db, 'shared', async (conn) => {
+    const { tableExists, hasStatusCol, rows } = await readMigrationRowsReadOnly(conn);
+    return buildInspectionReport(discovered, tableExists, hasStatusCol, rows);
+  }, options?.lockAcquireTimeoutMs);
 }
 
 /**
@@ -658,8 +787,8 @@ export async function verifyMigrationsUpToDate(
 }
 
 /**
- * Explicitly recover a dirty (`failed` or `running`) non-transactional migration entry after an
- * operator verifies/repairs database DDL state, storing the current file's SHA-256 checksum.
+ * Explicitly recover a dirty (`failed` or `running`) migration entry after an operator
+ * verifies/repairs database DDL state, storing the current file's SHA-256 checksum.
  */
 export async function markMigrationResolved(
   db: Database,
@@ -673,7 +802,7 @@ export async function markMigrationResolved(
   }
   const actor = options?.appliedBy ?? process.env.IMCODES_MIGRATION_ACTOR ?? 'manual:mark-resolved';
 
-  return withMigrationsSessionLock(db, 'exclusive', async (conn) => {
+  return withSessionAdvisoryLock(db, 'exclusive', async (conn) => {
     await conn.exec(ENSURE_MIGRATIONS_TABLE_SQL);
     const existing = await conn.queryOne<MigrationRecordRow>(
       'SELECT name, applied_at, checksum, status FROM _migrations WHERE name = $1',
@@ -682,22 +811,26 @@ export async function markMigrationResolved(
     if (!existing) {
       throw new Error(`[migrate] Cannot mark "${name}" resolved: no row exists in _migrations`);
     }
-    const status = existing.status ?? 'applied';
-    if (status === 'applied') {
-      throw new Error(`[migrate] Migration "${name}" is already marked applied`);
+    if (existing.status !== 'failed' && existing.status !== 'running') {
+      throw new Error(
+        `[migrate] Cannot mark "${name}" resolved: only "failed" or "running" migrations can be resolved (got "${String(existing.status)}")`,
+      );
     }
-    await conn.execute(
+    const updated = await conn.execute(
       `UPDATE _migrations
        SET status = 'applied',
            checksum = $2,
            applied_at = $3,
            applied_by = $4,
            error_message = NULL
-       WHERE name = $1`,
+       WHERE name = $1 AND status IN ('failed', 'running')`,
       [name, target.checksum, Date.now(), actor],
     );
+    if (updated.changes !== 1) {
+      throw new Error(`[migrate] Concurrent or invalid state change while marking "${name}" resolved`);
+    }
     return { name, checksum: target.checksum };
-  });
+  }, options?.lockAcquireTimeoutMs);
 }
 
 async function applyMigrationTransactional(
@@ -754,6 +887,13 @@ async function applyMigrationNonTransactional(
   const prev = await conn.queryOne<{ lock_timeout: string; statement_timeout: string }>(
     "SELECT current_setting('lock_timeout') AS lock_timeout, current_setting('statement_timeout') AS statement_timeout",
   );
+  if (!prev) {
+    throw new Error(`[migrate] Unable to read baseline session timeout settings before running "${mig.file}"`);
+  }
+
+  let primaryError: unknown;
+  let hasPrimaryError = false;
+  let executionMs = 0;
 
   try {
     await conn.queryOne(
@@ -766,7 +906,7 @@ async function applyMigrationNonTransactional(
     for (const stmt of statements) {
       await conn.exec(stmt.raw);
     }
-    const executionMs = Math.max(0, Date.now() - startMs);
+    executionMs = Math.max(0, Date.now() - startMs);
     await conn.execute(
       `UPDATE _migrations
        SET status = 'applied',
@@ -778,10 +918,11 @@ async function applyMigrationNonTransactional(
        WHERE name = $1`,
       [mig.file, Date.now(), mig.checksum, executionMs, actor],
     );
-    return executionMs;
   } catch (err) {
-    const executionMs = Math.max(0, Date.now() - startMs);
-    const errorMessage = (err instanceof Error ? err.message : String(err)).slice(0, 2000);
+    hasPrimaryError = true;
+    primaryError = err;
+    const failedMs = Math.max(0, Date.now() - startMs);
+    const errorMessage = errorMessageOf(err).slice(0, 2000);
     try {
       await conn.execute(
         `UPDATE _migrations
@@ -789,24 +930,33 @@ async function applyMigrationNonTransactional(
              execution_ms = $2,
              error_message = $3
          WHERE name = $1`,
-        [mig.file, executionMs, errorMessage],
+        [mig.file, failedMs, errorMessage],
       );
     } catch {
-      // Preserve original DDL/timeout error if connection was terminated.
-    }
-    throw err;
-  } finally {
-    if (prev) {
-      try {
-        await conn.queryOne(
-          "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
-          [prev.lock_timeout, prev.statement_timeout],
-        );
-      } catch {
-        // withConnection({ destroyOnError: true }) will evict broken clients if cleanup fails.
-      }
+      // Preserve primary DDL failure while withSessionAdvisoryLock evicts broken clients.
     }
   }
+
+  let restoreError: unknown;
+  try {
+    await conn.queryOne(
+      "SELECT set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false)",
+      [prev.lock_timeout, prev.statement_timeout],
+    );
+  } catch (err) {
+    restoreError = err;
+  }
+
+  if (hasPrimaryError && restoreError) {
+    throw new AggregateError(
+      [primaryError, restoreError],
+      `[migrate] Non-transactional migration "${mig.file}" failed (${errorMessageOf(primaryError)}) and timeout restore failed (${errorMessageOf(restoreError)})`,
+    );
+  }
+  if (hasPrimaryError) throw primaryError;
+  if (restoreError) throw restoreError;
+
+  return executionMs;
 }
 
 /**
@@ -821,21 +971,30 @@ export async function runMigrationsDetailed(
   const pooled = supportsPooledConnection(db);
   const actor = options?.appliedBy ?? process.env.IMCODES_MIGRATION_ACTOR ?? null;
 
-  const result = await withMigrationsSessionLock(db, 'exclusive', async (conn) => {
+  const result = await withSessionAdvisoryLock(db, 'exclusive', async (conn) => {
     await conn.exec(ENSURE_MIGRATIONS_TABLE_SQL);
 
-    const rows = await conn.query<MigrationRecordRow>(
-      'SELECT name, applied_at, checksum, status, execution_ms, applied_by, error_message FROM _migrations ORDER BY name',
-    );
-    const report = buildInspectionReport(discovered, true, rows);
+    const { rows, hasStatusCol } = await readMigrationRowsReadOnly(conn);
+    const report = buildInspectionReport(discovered, true, hasStatusCol || rows.some((r) => 'status' in r), rows);
     assertCleanInspection(report);
 
     const discoveredByName = new Map(discovered.map((m) => [m.file, m]));
-    const backfilledChecksums: string[] = [];
 
+    // Validate pending SQL files BEFORE any DDL or tracking writes so invalid tx-control
+    // in either mode aborts cleanly with zero side effects or connection pollution.
+    for (const pendingEntry of report.pending) {
+      const mig = discoveredByName.get(pendingEntry.name);
+      if (!mig) continue;
+      const txControl = findTopLevelTransactionControlStatements(mig.sql);
+      if (txControl.length > 0) {
+        throw new MigrationTransactionControlError(mig.file, txControl);
+      }
+    }
+
+    const backfilledChecksums: string[] = [];
     for (const row of rows) {
       if ((row.status ?? 'applied') !== 'applied') continue;
-      if (row.checksum) continue;
+      if (row.checksum !== null && row.checksum !== undefined) continue;
       const mig = discoveredByName.get(row.name);
       if (!mig) continue;
       await conn.execute(
@@ -875,7 +1034,7 @@ export async function runMigrationsDetailed(
       backfilledChecksums,
       totalDiscovered: discovered.length,
     };
-  });
+  }, options?.lockAcquireTimeoutMs);
 
   if (!options?.quiet) console.log('[migrate] All migrations up to date');
   return result;

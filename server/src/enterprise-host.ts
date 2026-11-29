@@ -1,7 +1,12 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Database } from './db/client.js';
-import { MIGRATIONS_ADVISORY_SHARED_LOCK_SQL } from './db/migrate.js';
+import {
+  MIGRATIONS_ADVISORY_SHARED_LOCK_SQL,
+  MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL,
+  acquireAdvisoryLockWithPolling,
+  withSessionAdvisoryLock,
+} from './db/migrate.js';
 import type { CreateEnterprisePlugin, EnterpriseServerPlugin } from './enterprise-contract.js';
 
 export const ENTERPRISE_SCHEMA_GUARD_ERRORS = {
@@ -106,6 +111,7 @@ export async function loadEnterpriseServerPlugin(entryPath?: string): Promise<En
 export interface AppliedEeMigrationState {
   hasAnyEeRows: boolean;
   hasInvalidOrZeroEeRow: boolean;
+  hasDirtyEeRows?: boolean;
   maxEe: number;
 }
 
@@ -119,11 +125,35 @@ function isMissingMigrationsTableError(err: unknown): boolean {
 
 export async function readAppliedEeMigrationState(dbOrTx: Database): Promise<AppliedEeMigrationState> {
   try {
-    const reg = await dbOrTx.queryOne<{ rel?: string | null }>(
-      "SELECT to_regclass('_migrations') AS rel",
+    const reg = await dbOrTx.queryOne<{ rel?: string | null; has_status?: boolean }>(
+      "SELECT to_regclass('_migrations') AS rel, EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('_migrations')::oid AND attname = 'status' AND attnum > 0 AND NOT attisdropped) AS has_status",
     );
     if (reg && 'rel' in reg && reg.rel === null) {
-      return { hasAnyEeRows: false, hasInvalidOrZeroEeRow: false, maxEe: 0 };
+      return { hasAnyEeRows: false, hasInvalidOrZeroEeRow: false, hasDirtyEeRows: false, maxEe: 0 };
+    }
+
+    if (reg?.has_status) {
+      const row = await dbOrTx.queryOne<{
+        ee_count?: string | number | null;
+        dirty_ee_count?: string | number | null;
+        min_ee?: string | number | null;
+        max_ee?: string | number | null;
+      }>(
+        "SELECT COUNT(*) FILTER (WHERE status = 'applied')::int AS ee_count, COUNT(*) FILTER (WHERE status IS DISTINCT FROM 'applied')::int AS dirty_ee_count, MIN(CASE WHEN status = 'applied' AND name ~ '^ee_[0-9]{3}_' THEN CAST(substring(name FROM 4 FOR 3) AS INT) WHEN status = 'applied' THEN 0 ELSE NULL END) AS min_ee, COALESCE(MAX(CASE WHEN status = 'applied' AND name ~ '^ee_[0-9]{3}_' THEN CAST(substring(name FROM 4 FOR 3) AS INT) ELSE 0 END), 0) AS max_ee FROM _migrations WHERE name LIKE 'ee\\_%' ESCAPE '\\'",
+      );
+      if (!row) {
+        return { hasAnyEeRows: false, hasInvalidOrZeroEeRow: false, hasDirtyEeRows: false, maxEe: 0 };
+      }
+      const eeCount = Number(row.ee_count ?? 0);
+      const dirtyEeCount = Number(row.dirty_ee_count ?? 0);
+      const maxRaw = Number(row.max_ee ?? 0);
+      const maxEe = Number.isFinite(maxRaw) && maxRaw >= 0 ? maxRaw : 0;
+      const hasAnyEeRows = (Number.isFinite(eeCount) && eeCount > 0) || (Number.isFinite(dirtyEeCount) && dirtyEeCount > 0);
+      const hasDirtyEeRows = Number.isFinite(dirtyEeCount) && dirtyEeCount > 0;
+      const minEe = row.min_ee !== null && row.min_ee !== undefined ? Number(row.min_ee) : null;
+      const hasAppliedEe = Number.isFinite(eeCount) && eeCount > 0;
+      const hasInvalidOrZeroEeRow = hasAppliedEe && (minEe === null || !Number.isFinite(minEe) || minEe <= 0);
+      return { hasAnyEeRows, hasInvalidOrZeroEeRow, hasDirtyEeRows, maxEe };
     }
 
     const row = await dbOrTx.queryOne<{
@@ -173,6 +203,13 @@ export function assertEnterpriseSchemaCompat(
     ? { hasAnyEeRows: maxEeOrState > 0, hasInvalidOrZeroEeRow: false, maxEe: maxEeOrState }
     : maxEeOrState;
 
+  if (state.hasDirtyEeRows) {
+    throw new EnterpriseSchemaGuardError(
+      ENTERPRISE_SCHEMA_GUARD_ERRORS.SCHEMA_MISMATCH,
+      'Enterprise schema contains an incomplete or dirty (failed/running/unknown) ee_* migration entry.',
+    );
+  }
+
   if (plugin === null) {
     if (state.hasInvalidOrZeroEeRow) {
       throw new EnterpriseSchemaGuardError(
@@ -207,14 +244,18 @@ export function assertEnterpriseSchemaCompat(
 
 /**
  * Synchronous fail-closed schema compatibility check bound to the same advisory lock key as
- * `runMigrations` (`pg_advisory_xact_lock_shared`), preventing concurrent/in-flight migrations
- * from drifting past an active transaction's view of applied `ee_*` migrations.
+ * `runMigrations`, polling `pg_try_advisory_xact_lock_shared` in Node between attempts on live
+ * PostgreSQL connections so concurrent `CREATE INDEX CONCURRENTLY` runs never snapshot-deadlock.
  */
 export async function assertEnterpriseSchemaGuardInTx(
   tx: Database,
   plugin: EnterpriseServerPlugin | null = loadedEnterprisePlugin,
 ): Promise<number> {
-  await tx.queryOne(MIGRATIONS_ADVISORY_SHARED_LOCK_SQL);
+  if (typeof (tx as Partial<Database>).isDedicatedConnection === 'function' && tx.isDedicatedConnection()) {
+    await acquireAdvisoryLockWithPolling(tx, MIGRATIONS_TRY_XACT_SHARED_LOCK_SQL, 'shared');
+  } else {
+    await tx.queryOne(MIGRATIONS_ADVISORY_SHARED_LOCK_SQL);
+  }
   const state = await readAppliedEeMigrationState(tx);
   assertEnterpriseSchemaCompat(state, plugin);
   return state.maxEe;
@@ -224,6 +265,19 @@ export async function checkEnterpriseSchemaAtStartup(
   db: Database,
   plugin: EnterpriseServerPlugin | null = loadedEnterprisePlugin,
 ): Promise<number> {
+  if (
+    typeof (db as Partial<Database>).withConnection === 'function'
+    && typeof (db as Partial<Database>).hasPool === 'function'
+    && db.hasPool()
+  ) {
+    return withSessionAdvisoryLock(db, 'shared', (conn) =>
+      conn.transaction(async (tx) => {
+        const state = await readAppliedEeMigrationState(tx);
+        assertEnterpriseSchemaCompat(state, plugin);
+        return state.maxEe;
+      }),
+    );
+  }
   if (typeof db.transaction === 'function') {
     return db.transaction((tx) => assertEnterpriseSchemaGuardInTx(tx, plugin));
   }

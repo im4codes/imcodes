@@ -1641,12 +1641,7 @@ async function main() {
     ...(extraMigrationDirs.length > 0 ? { extraDirs: extraMigrationDirs } : {}),
     ...(requireEnterpriseMigrations ? { requireEnterpriseMigrations: true } : {}),
   };
-  if (isAutoMigrateEnabled(env)) {
-    await runMigrations(db, migrationOptions);
-  } else {
-    await verifyMigrationsUpToDate(db, migrationOptions);
-  }
-  await checkEnterpriseSchemaAtStartup(db, enterprisePlugin);
+  await applyOrVerifyStartupMigrations(db, env, migrationOptions, enterprisePlugin);
   if (env.BOT_ENCRYPTION_KEY?.trim()) {
     const aliasMigration = await migratePlaintextAliasesToEncrypted(db, env.BOT_ENCRYPTION_KEY);
     if (aliasMigration.migrated > 0 || aliasMigration.skipped > 0) {
@@ -1790,6 +1785,24 @@ async function main() {
   };
   process.once('SIGTERM', () => void shutdown('SIGTERM'));
   process.once('SIGINT', () => void shutdown('SIGINT'));
+}
+
+export async function applyOrVerifyStartupMigrations(
+  db: Database,
+  env: Partial<EnvConfig>,
+  migrationOptions: {
+    extraDirs?: string[];
+    requireEnterpriseMigrations?: boolean;
+    publicDir?: string;
+  },
+  enterprisePlugin: Awaited<ReturnType<typeof loadEnterpriseServerPlugin>>,
+): Promise<number> {
+  if (isAutoMigrateEnabled(env)) {
+    await runMigrations(db, migrationOptions);
+  } else {
+    await verifyMigrationsUpToDate(db, migrationOptions);
+  }
+  return checkEnterpriseSchemaAtStartup(db, enterprisePlugin);
 }
 
 // Only start the server when run directly (not when imported by tests)

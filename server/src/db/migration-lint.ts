@@ -1,14 +1,15 @@
 /**
  * Static zero-downtime DDL linter for PostgreSQL migration files.
  *
- * Designed with zero external dependencies and shared tokenization (`splitSqlStatements`)
- * so comments and string/dollar-quoted literals never trigger false positives.
+ * Uses shared SQL tokenization (`splitSqlStatements`, `findTopLevelTransactionControlStatements`)
+ * and shared prefix validation (`findDuplicateMigrationPrefixes`) so runtime runner
+ * and CI lint enforce identical numbering and safety semantics.
  */
 
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
-  HISTORICAL_DUPLICATE_MIGRATION_ALLOWLIST,
+  findDuplicateMigrationPrefixes,
   isEnterpriseMigrationFile,
   isMigrationFile,
   parseEnterpriseMigrationNumber,
@@ -16,7 +17,7 @@ import {
   parsePublicMigrationNumber,
   sortMigrations,
 } from './migrate.js';
-import { splitSqlStatements } from './sql-lexer.js';
+import { findTopLevelTransactionControlStatements, splitSqlStatements } from './sql-lexer.js';
 
 export type MigrationLintRule =
   | 'require-concurrent-index'
@@ -65,9 +66,15 @@ function normalizeIdent(raw: string): string {
     .toLowerCase();
 }
 
-/** Extract table name normalized (keeping optional schema qualifier if specified) from CREATE TABLE. */
-function extractCreatedTableName(strippedSql: string): string | null {
-  const m = /^\s*CREATE\s+(?:UNLOGGED\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)/i.exec(strippedSql);
+/**
+ * Only unqualified `CREATE [UNLOGGED | TEMP | TEMPORARY] TABLE <name>` (WITHOUT `IF NOT EXISTS`)
+ * guarantees the table is brand new inside this migration.
+ */
+function extractNewlyCreatedTableName(strippedSql: string): string | null {
+  const m =
+    /^\s*CREATE\s+(?:UNLOGGED\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?!IF\s+NOT\s+EXISTS\b)((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)/i.exec(
+      strippedSql,
+    );
   return m ? normalizeIdent(m[1]) : null;
 }
 
@@ -88,6 +95,8 @@ function splitTopLevelCommas(text: string): string[] {
   parts.push(text.slice(start));
   return parts;
 }
+
+const TX_EXEMPTABLE_CONCURRENT_CHECK = /^(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b/i;
 
 /**
  * Lint a single migration file's SQL contents.
@@ -132,27 +141,27 @@ export function lintMigrationSql(
     violations.push({ file, rule, message, statement });
   };
 
+  // Top-level transaction control is always rejected in enforced migrations (and blocked at runtime too).
+  for (const txStmt of findTopLevelTransactionControlStatements(sql)) {
+    recordViolation(
+      'no-tx-control-in-tx',
+      'Migrations must not contain outer BEGIN/START TRANSACTION/COMMIT/END/ROLLBACK/ABORT blocks',
+      txStmt,
+    );
+  }
+
   const statements = splitSqlStatements(sql);
   const createdTablesInFile = new Set<string>();
 
   for (const stmt of statements) {
     const s = stmt.stripped.replace(/\s+/g, ' ').trim();
-    const created = extractCreatedTableName(s);
+    const created = extractNewlyCreatedTableName(s);
     if (created) {
       createdTablesInFile.add(created);
     }
 
-    // Rule: no-tx-control-in-tx
-    if (!directives.noTransaction && /^(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK)(?:\s|$)/i.test(s)) {
-      recordViolation(
-        'no-tx-control-in-tx',
-        'Transactional migrations must not manage explicit BEGIN/COMMIT/ROLLBACK control blocks',
-        s,
-      );
-    }
-
     // Rule: concurrent-requires-no-tx
-    if (/^(?:CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\s+CONCURRENTLY\b/i.test(s)) {
+    if (TX_EXEMPTABLE_CONCURRENT_CHECK.test(s)) {
       if (!directives.noTransaction) {
         recordViolation(
           'concurrent-requires-no-tx',
@@ -164,7 +173,10 @@ export function lintMigrationSql(
     }
 
     // Rule: require-concurrent-index
-    const createIdxMatch = /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?ON\s+(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)/i.exec(s);
+    const createIdxMatch =
+      /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!CONCURRENTLY\b)(?:IF\s+NOT\s+EXISTS\s+)?(?:(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+)?ON\s+(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)/i.exec(
+        s,
+      );
     if (createIdxMatch) {
       const targetTable = normalizeIdent(createIdxMatch[1]);
       if (!createdTablesInFile.has(targetTable)) {
@@ -186,8 +198,11 @@ export function lintMigrationSql(
       continue;
     }
 
-    // Rules for ALTER TABLE
-    const alterMatch = /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)\s+([\s\S]+)$/i.exec(s);
+    // Rules for ALTER TABLE (supports IF EXISTS, ONLY, qualified name, inheritance `*`)
+    const alterMatch =
+      /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*))?)(?:\s*\*)?\s+([\s\S]+)$/i.exec(
+        s,
+      );
     if (alterMatch) {
       const targetTable = normalizeIdent(alterMatch[1]);
       const actions = splitTopLevelCommas(alterMatch[2]);
@@ -198,8 +213,8 @@ export function lintMigrationSql(
         if (!action) continue;
 
         if (
-          /^DROP\s+(?:COLUMN\s+)?(?!CONSTRAINT\b)/i.test(action)
-          || /^RENAME\s+(?:COLUMN\b|TO\b)/i.test(action)
+          /^DROP\s+(?:COLUMN\s+(?:IF\s+EXISTS\s+)?|(?!CONSTRAINT\b)(?:IF\s+EXISTS\s+)?)/i.test(action)
+          || /^RENAME\s+(?:TO\b|(?:COLUMN\s+)?(?!(?:CONSTRAINT)\b)(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+TO\b)/i.test(action)
           || /^ALTER\s+(?:COLUMN\s+)?(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)\s+(?:SET\s+DATA\s+)?TYPE\b/i.test(action)
         ) {
           recordViolation(
@@ -211,8 +226,7 @@ export function lintMigrationSql(
 
         if (
           !tableCreatedHere
-          && /^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?/i.test(action)
-          && !/^ADD\s+CONSTRAINT\b/i.test(action)
+          && /^ADD\s+(?:COLUMN\s+)?(?!CONSTRAINT\b|PRIMARY\s+KEY\b|UNIQUE\b|FOREIGN\s+KEY\b|CHECK\b|EXCLUDE\b)/i.test(action)
           && /\bNOT\s+NULL\b/i.test(action)
           && !/\bDEFAULT\b/i.test(action)
           && !/\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\b/i.test(action)
@@ -232,14 +246,18 @@ export function lintMigrationSql(
 
 /**
  * Lint all migration files across one or more migration directories.
- * Enforces unique numeric prefixes across every file (preserving `100_` historical allowlist)
- * and zero-downtime DDL rules on migrations newer than `enforcedAfterNumber`.
+ * Aggregates numeric prefixes across all dirs per namespace (`public` vs `enterprise`),
+ * rejects `000_*` / `ee_000_*` consistently with `discoverMigrations`, and enforces
+ * zero-downtime DDL rules on migrations newer than `enforcedAfterNumber`.
  */
 export async function lintMigrationFiles(targets: MigrationLintTarget[]): Promise<MigrationLintResult> {
   const violations: MigrationLintViolation[] = [];
   const exempted: MigrationLintExempted[] = [];
   let checkedFiles = 0;
   let enforcedFiles = 0;
+
+  const publicFilesAll: string[] = [];
+  const enterpriseFilesAll: string[] = [];
 
   for (const target of targets) {
     const entries = await readdir(target.dir);
@@ -248,7 +266,6 @@ export async function lintMigrationFiles(targets: MigrationLintTarget[]): Promis
 
     if (target.kind === 'public') {
       const sqlFiles = sortMigrations(entries.filter((f) => f.endsWith('.sql') && !f.startsWith('._')));
-      const byNum = new Map<number, string[]>();
       for (const file of sqlFiles) {
         if (!isMigrationFile(file)) {
           violations.push({
@@ -258,25 +275,17 @@ export async function lintMigrationFiles(targets: MigrationLintTarget[]): Promis
           });
           continue;
         }
-        const num = parsePublicMigrationNumber(file)!;
-        const group = byNum.get(num) ?? [];
-        group.push(file);
-        byNum.set(num, group);
-      }
-
-      for (const [num, group] of byNum.entries()) {
-        if (group.length <= 1) continue;
-        if (num === 100 && group.every((f) => HISTORICAL_DUPLICATE_MIGRATION_ALLOWLIST.has(f))) continue;
-        violations.push({
-          file: group.join(', '),
-          rule: 'unique-numeric-prefix',
-          message: `Duplicate public migration numeric prefix ${num}: ${group.join(', ')}`,
-        });
-      }
-
-      for (const file of sqlFiles.filter(isMigrationFile)) {
+        const num = parsePublicMigrationNumber(file);
+        if (num === null) {
+          violations.push({
+            file,
+            rule: 'valid-filename-and-directives',
+            message: `Invalid public migration number "${file}": 000_* is reserved; public migrations must start at 001`,
+          });
+          continue;
+        }
+        publicFilesAll.push(file);
         checkedFiles += 1;
-        const num = parsePublicMigrationNumber(file)!;
         const enforceZeroDowntime = num > enforcedAfter;
         if (enforceZeroDowntime) enforcedFiles += 1;
         const sql = await readFile(join(target.dir, file), 'utf-8');
@@ -286,7 +295,6 @@ export async function lintMigrationFiles(targets: MigrationLintTarget[]): Promis
       }
     } else {
       const eeFiles = entries.filter((f) => f.endsWith('.sql') && !f.startsWith('._'));
-      const byNum = new Map<number, string[]>();
       for (const file of eeFiles) {
         if (!isEnterpriseMigrationFile(file)) {
           violations.push({
@@ -301,28 +309,12 @@ export async function lintMigrationFiles(targets: MigrationLintTarget[]): Promis
           violations.push({
             file,
             rule: 'valid-filename-and-directives',
-            message: `Invalid enterprise migration number "${file}": ee_000_* is reserved`,
+            message: `Invalid enterprise migration number "${file}": ee_000_* is reserved; enterprise migrations must start at ee_001`,
           });
           continue;
         }
-        const group = byNum.get(num) ?? [];
-        group.push(file);
-        byNum.set(num, group);
-      }
-
-      for (const [num, group] of byNum.entries()) {
-        if (group.length > 1) {
-          violations.push({
-            file: group.join(', '),
-            rule: 'unique-numeric-prefix',
-            message: `Duplicate enterprise migration numeric prefix ${num}: ${group.join(', ')}`,
-          });
-        }
-      }
-
-      for (const file of eeFiles.filter((f) => isEnterpriseMigrationFile(f) && parseEnterpriseMigrationNumber(f) !== null)) {
+        enterpriseFilesAll.push(file);
         checkedFiles += 1;
-        const num = parseEnterpriseMigrationNumber(file)!;
         const enforceZeroDowntime = num > enforcedAfter;
         if (enforceZeroDowntime) enforcedFiles += 1;
         const sql = await readFile(join(target.dir, file), 'utf-8');
@@ -331,6 +323,21 @@ export async function lintMigrationFiles(targets: MigrationLintTarget[]): Promis
         exempted.push(...res.exempted);
       }
     }
+  }
+
+  for (const dup of findDuplicateMigrationPrefixes('public', publicFilesAll)) {
+    violations.push({
+      file: dup.files.join(', '),
+      rule: 'unique-numeric-prefix',
+      message: `Duplicate public migration numeric prefix ${dup.prefixNumber}: ${dup.files.join(', ')}`,
+    });
+  }
+  for (const dup of findDuplicateMigrationPrefixes('enterprise', enterpriseFilesAll)) {
+    violations.push({
+      file: dup.files.join(', '),
+      rule: 'unique-numeric-prefix',
+      message: `Duplicate enterprise migration numeric prefix ${dup.prefixNumber}: ${dup.files.join(', ')}`,
+    });
   }
 
   return { violations, exempted, checkedFiles, enforcedFiles };

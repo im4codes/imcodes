@@ -1,6 +1,6 @@
 /**
- * Real PostgreSQL 18 fault-injection, concurrency, timeout, and CLI integration tests
- * for the hardened migration engine.
+ * Real PostgreSQL 18 fault-injection, CIC deadlock prevention, connection eviction,
+ * schema/OID introspection, startup switch, and CLI integration tests.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,6 +14,7 @@ import {
   MigrationChecksumMismatchError,
   MigrationDirtyStateError,
   MigrationPendingError,
+  MigrationTransactionControlError,
   PUBLIC_MIGRATIONS_DIR,
   computeMigrationChecksum,
   inspectMigrations,
@@ -23,9 +24,15 @@ import {
   runMigrationsDetailed,
   sortMigrations,
   verifyMigrationsUpToDate,
+  withSessionAdvisoryLock,
 } from '../src/db/migrate.js';
 import { runMigrateCli } from '../src/db/migrate-cli.js';
-import { checkEnterpriseSchemaAtStartup } from '../src/enterprise-host.js';
+import {
+  EnterpriseSchemaGuardError,
+  assertEnterpriseSchemaGuardInTx,
+  checkEnterpriseSchemaAtStartup,
+} from '../src/enterprise-host.js';
+import { applyOrVerifyStartupMigrations } from '../src/index.js';
 
 let adminDb: Database;
 const tempDirs: string[] = [];
@@ -66,8 +73,9 @@ afterAll(async () => {
 });
 
 describe('migration engine PG18 hardening integration', () => {
-  it('upgrades legacy 2-column _migrations, backfills checksums cleanly with CRLF parity, and detects drift', async () => {
-    const { db } = await createIsolatedDatabase('legacy');
+  it('upgrades legacy 2-column _migrations (including non-public search_path schema), handles empty/tampered checksums, and preserves CRLF parity', async () => {
+    const { db, dbUrl } = await createIsolatedDatabase('legacy');
+    const schemaDb = createDatabase(`${dbUrl}?options=-csearch_path%3Dmig_custom`);
     const pubDir = makeTempDir('imcodes-mig-legacy-');
     const sql001 = 'CREATE TABLE legacy_items (id TEXT PRIMARY KEY, tag TEXT NOT NULL);\n';
     const sql002Lf = 'ALTER TABLE legacy_items ADD COLUMN note TEXT;\n';
@@ -75,20 +83,28 @@ describe('migration engine PG18 hardening integration', () => {
     writeFileSync(join(pubDir, '002_note.sql'), sql002Lf);
 
     try {
-      // Simulate pre-hardening 2-column _migrations table and executed 001 + 002
-      await db.exec('CREATE TABLE _migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)');
-      await db.exec(sql001);
-      await db.exec(sql002Lf);
+      // Simulate legacy 2-column table resolved via non-default search_path schema (`mig_custom`)
+      await db.exec('CREATE SCHEMA mig_custom');
+      await schemaDb.exec('CREATE TABLE _migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)');
+      await schemaDb.exec(sql001);
+      await schemaDb.exec(sql002Lf);
       const t0 = Date.now();
-      await db.execute('INSERT INTO _migrations (name, applied_at) VALUES ($1, $2)', ['001_init.sql', t0]);
-      await db.execute('INSERT INTO _migrations (name, applied_at) VALUES ($1, $2)', ['002_note.sql', t0]);
+      await schemaDb.execute('INSERT INTO _migrations (name, applied_at) VALUES ($1, $2)', ['001_init.sql', t0]);
+      await schemaDb.execute('INSERT INTO _migrations (name, applied_at) VALUES ($1, $2)', ['002_note.sql', t0]);
 
-      // Run new engine: upgrades columns and backfills checksums without re-executing SQL
-      const res = await runMigrationsDetailed(db, { publicDir: pubDir, appliedBy: 'test-runner' });
+      // Read-only verify/inspect against legacy 2-column table in custom schema must NOT mutate `_migrations`
+      await expect(verifyMigrationsUpToDate(schemaDb, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 2 });
+      const colsBeforeUp = await schemaDb.query<{ attname: string }>(
+        "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass('_migrations')::oid AND attnum > 0 AND NOT attisdropped",
+      );
+      expect(colsBeforeUp.map((c) => c.attname).sort()).toEqual(['applied_at', 'name']);
+
+      // Run new engine: upgrades columns and backfills NULL checksums
+      const res = await runMigrationsDetailed(schemaDb, { publicDir: pubDir, appliedBy: 'test-runner' });
       expect(res.applied).toEqual([]);
       expect(res.backfilledChecksums).toEqual(['001_init.sql', '002_note.sql']);
 
-      const rows = await db.query<{ name: string; checksum: string; status: string }>(
+      const rows = await schemaDb.query<{ name: string; checksum: string; status: string }>(
         'SELECT name, checksum, status FROM _migrations ORDER BY name',
       );
       expect(rows).toEqual([
@@ -98,68 +114,138 @@ describe('migration engine PG18 hardening integration', () => {
 
       // Converting LF -> CRLF on disk must NOT trigger checksum drift
       writeFileSync(join(pubDir, '002_note.sql'), sql002Lf.replace(/\n/g, '\r\n'));
-      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 2 });
+      await expect(verifyMigrationsUpToDate(schemaDb, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 2 });
+
+      // Empty-string checksum `""` MUST trigger drift error (not silently ignored/backfilled)
+      await schemaDb.execute("UPDATE _migrations SET checksum = '' WHERE name = '001_init.sql'");
+      await expect(verifyMigrationsUpToDate(schemaDb, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationChecksumMismatchError,
+      );
+      await schemaDb.execute('UPDATE _migrations SET checksum = $1 WHERE name = $2', [
+        computeMigrationChecksum(sql001),
+        '001_init.sql',
+      ]);
 
       // Tampering with an applied file MUST fail closed on both runMigrations and verify
       writeFileSync(join(pubDir, '002_note.sql'), 'ALTER TABLE legacy_items ADD COLUMN note TEXT; -- tampered\n');
-      await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(
+      await expect(runMigrations(schemaDb, { publicDir: pubDir })).rejects.toThrowError(
         MigrationChecksumMismatchError,
       );
-      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).rejects.toThrowError(
+      await expect(verifyMigrationsUpToDate(schemaDb, { publicDir: pubDir })).rejects.toThrowError(
         MigrationChecksumMismatchError,
       );
     } finally {
+      await schemaDb.close();
       await db.close();
     }
   });
 
-  it('executes -- imcodes:no-transaction CREATE INDEX CONCURRENTLY (multi-statement) and restores connection timeouts', async () => {
-    const { db } = await createIsolatedDatabase('conc');
-    const pubDir = makeTempDir('imcodes-mig-conc-');
+  it('executes -- imcodes:no-transaction CREATE INDEX CONCURRENTLY and handles 3-way write-tx + enterprise guard without deadlock', async () => {
+    const { db, dbUrl } = await createIsolatedDatabase('cic_deadlock');
+    const writerDb = createDatabase(dbUrl);
+    const migConnB = createDatabase(dbUrl);
+    const guardConn = createDatabase(dbUrl);
+    const routeConn = createDatabase(dbUrl);
+    const pubDir = makeTempDir('imcodes-mig-cic-');
     writeFileSync(
       join(pubDir, '001_base.sql'),
-      'CREATE TABLE conc_items (id TEXT PRIMARY KEY, email TEXT, org TEXT);',
-    );
-    writeFileSync(
-      join(pubDir, '002_concurrent_idx.sql'),
       [
-        '-- imcodes:no-transaction',
-        '-- imcodes:statement-timeout=45s',
-        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_conc_items_email ON conc_items (email);',
-        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_conc_items_org ON conc_items (org);',
+        'CREATE TABLE cic_items (id INT PRIMARY KEY, email TEXT, org TEXT);',
+        "INSERT INTO cic_items VALUES (1, 'a@example.com', 'org1');",
       ].join('\n'),
     );
+
+    const eePlugin = {
+      name: 'ee-cic-test',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 3 },
+      registerRoutes: () => {},
+    };
 
     try {
       await runMigrations(db, { publicDir: pubDir });
 
-      // Verify both indexes exist and are valid in PG
+      writeFileSync(
+        join(pubDir, '002_concurrent_idx.sql'),
+        [
+          '-- imcodes:no-transaction',
+          '-- imcodes:statement-timeout=45s',
+          'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cic_items_email ON cic_items (email);',
+          'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cic_items_org ON cic_items (org);',
+        ].join('\n'),
+      );
+
+      // Hold a real write txn on `cic_items` so CIC phase 1 blocks waiting for writers, then commit so CIC enters
+      // waiting-for-old-snapshots while second migrator, startup guard, and route guard contend concurrently.
+      let releaseWriter!: () => void;
+      let markWriterLocked!: () => void;
+      const writerLocked = new Promise<void>((r) => {
+        markWriterLocked = r;
+      });
+      const writerDone = writerDb.transaction(async (tx) => {
+        await tx.execute("UPDATE cic_items SET org = 'org2' WHERE id = 1");
+        markWriterLocked();
+        await new Promise<void>((r) => {
+          releaseWriter = r;
+        });
+      });
+
+      await writerLocked;
+
+      const migAPromise = runMigrationsDetailed(db, { publicDir: pubDir });
+      // Schedule second migrator, read-only verify, enterprise startup check, and tx route guard while CIC runs
+      await new Promise((r) => setTimeout(r, 50));
+      const migBPromise = runMigrationsDetailed(migConnB, { publicDir: pubDir });
+      const startupGuardPromise = checkEnterpriseSchemaAtStartup(guardConn, eePlugin);
+      const routeGuardPromise = routeConn.transaction(async (tx) => {
+        const ee = await assertEnterpriseSchemaGuardInTx(tx, eePlugin);
+        await tx.execute("INSERT INTO cic_items VALUES (2, 'b@example.com', 'org2')");
+        return ee;
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+      releaseWriter();
+
+      const [resA, resB, startupEe, routeEe] = await Promise.all([
+        migAPromise,
+        migBPromise,
+        startupGuardPromise,
+        routeGuardPromise,
+        writerDone,
+      ]);
+
+      // Exact once execution: one applied 002, the other observed 0 pending
+      expect([resA.applied.length, resB.applied.length].sort()).toEqual([0, 1]);
+      expect(startupEe).toBe(0);
+      expect(routeEe).toBe(0);
+
       const idxs = await db.query<{ indexrelid: string; indisvalid: boolean }>(
         `SELECT indexrelid::regclass::text AS indexrelid, indisvalid
          FROM pg_index
          JOIN pg_class c ON c.oid = indexrelid
-         WHERE c.relname IN ('idx_conc_items_email', 'idx_conc_items_org')
+         WHERE c.relname IN ('idx_cic_items_email', 'idx_cic_items_org')
          ORDER BY 1`,
       );
       expect(idxs).toEqual([
-        { indexrelid: 'idx_conc_items_email', indisvalid: true },
-        { indexrelid: 'idx_conc_items_org', indisvalid: true },
+        { indexrelid: 'idx_cic_items_email', indisvalid: true },
+        { indexrelid: 'idx_cic_items_org', indisvalid: true },
       ]);
 
-      // Verify connection pool statement_timeout returned cleanly to pool default (15s)
       const gucs = await db.withConnection((conn) =>
         conn.queryOne<{ lock_timeout: string; statement_timeout: string }>(
           "SELECT current_setting('lock_timeout') AS lock_timeout, current_setting('statement_timeout') AS statement_timeout",
         ),
       );
-      expect(gucs?.lock_timeout).toBe('0');
-      expect(gucs?.statement_timeout).toBe('15s');
+      expect(gucs).toEqual({ lock_timeout: '0', statement_timeout: '15s' });
     } finally {
+      await writerDb.close();
+      await migConnB.close();
+      await guardConn.close();
+      await routeConn.close();
       await db.close();
     }
   });
 
-  it('records dirty state on non-tx failure, blocks further runs fail-closed, and recovers via markMigrationResolved; rolls back tx failures cleanly', async () => {
+  it('blocks dirty/unexpected ledger states fail-closed, rejects unknown status in mark-resolved, and rejects dirty ee_* rows in enterprise guard', async () => {
     const { db } = await createIsolatedDatabase('dirty');
     const pubDir = makeTempDir('imcodes-mig-dirty-');
     writeFileSync(join(pubDir, '001_ok.sql'), 'CREATE TABLE dirty_demo (id TEXT PRIMARY KEY);');
@@ -168,18 +254,21 @@ describe('migration engine PG18 hardening integration', () => {
       'ALTER TABLE dirty_demo ADD COLUMN a TEXT; SELECT * FROM nonexistent_table_xyz;',
     );
 
+    const compatPlugin = {
+      name: 'ee-dirty-test',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 3 },
+      registerRoutes: () => {},
+    };
+
     try {
-      // Transactional failure rolls back cleanly without marking failed row
       await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrow(/nonexistent_table_xyz/);
       const inspectAfterTxFail = await inspectMigrations(db, { publicDir: pubDir });
       expect(inspectAfterTxFail.dirty).toEqual([]);
       expect(inspectAfterTxFail.applied.map((e) => e.name)).toEqual(['001_ok.sql']);
 
-      // Fixing 002_bad_tx.sql retries cleanly
       writeFileSync(join(pubDir, '002_bad_tx.sql'), 'ALTER TABLE dirty_demo ADD COLUMN a TEXT;');
       await runMigrations(db, { publicDir: pubDir });
 
-      // Non-transactional failure leaves dirty state (`failed`) and blocks future runs including 004
       writeFileSync(
         join(pubDir, '003_bad_nontx.sql'),
         [
@@ -191,20 +280,21 @@ describe('migration engine PG18 hardening integration', () => {
       writeFileSync(join(pubDir, '004_after.sql'), 'CREATE TABLE after_dirty (id INT);');
 
       await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrow();
-
-      // Fail-closed on restart / verify
       await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(MigrationDirtyStateError);
       await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).rejects.toThrowError(
         MigrationDirtyStateError,
       );
 
-      const dirtyRow = await db.queryOne<{ status: string; error_message: string }>(
-        "SELECT status, error_message FROM _migrations WHERE name = '003_bad_nontx.sql'",
+      // Unexpected status (`bogus`) MUST also block preflight & CANNOT pass markMigrationResolved
+      await db.execute("UPDATE _migrations SET status = 'bogus' WHERE name = '003_bad_nontx.sql'");
+      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationDirtyStateError,
       );
-      expect(dirtyRow?.status).toBe('failed');
-      expect(dirtyRow?.error_message).toBeTruthy();
+      await expect(markMigrationResolved(db, '003_bad_nontx.sql', { publicDir: pubDir })).rejects.toThrow(
+        /only "failed" or "running"/,
+      );
 
-      // Recover manually and mark resolved -> 004_after applies automatically on next run
+      await db.execute("UPDATE _migrations SET status = 'failed' WHERE name = '003_bad_nontx.sql'");
       writeFileSync(
         join(pubDir, '003_bad_nontx.sql'),
         '-- imcodes:no-transaction\nALTER TABLE dirty_demo ADD COLUMN IF NOT EXISTS b TEXT;\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_dirty_b ON dirty_demo (b);',
@@ -214,8 +304,162 @@ describe('migration engine PG18 hardening integration', () => {
 
       const finalRes = await runMigrationsDetailed(db, { publicDir: pubDir });
       expect(finalRes.applied).toEqual(['004_after.sql']);
-      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 4 });
+
+      // Enterprise guard MUST reject dirty ee_* rows even when ee_001 is already applied
+      await db.execute(
+        "INSERT INTO _migrations (name, applied_at, status) VALUES ('ee_001_ok.sql', $1, 'applied'), ('ee_002_fail.sql', $1, 'failed')",
+        [Date.now()],
+      );
+      await expect(checkEnterpriseSchemaAtStartup(db, compatPlugin)).rejects.toThrowError(
+        EnterpriseSchemaGuardError,
+      );
+      await expect(
+        db.transaction((tx) => assertEnterpriseSchemaGuardInTx(tx, compatPlugin)),
+      ).rejects.toThrowError(EnterpriseSchemaGuardError);
     } finally {
+      await db.close();
+    }
+  });
+
+  it('rejects top-level BEGIN/COMMIT in both tx and no-tx migrations before any DDL writes or connection contamination', async () => {
+    const { db } = await createIsolatedDatabase('txctl');
+    const pubDir = makeTempDir('imcodes-mig-txctl-');
+    writeFileSync(
+      join(pubDir, '001_tx_commit.sql'),
+      'CREATE TABLE leaked_tx_tbl (id INT); COMMIT; SELECT * FROM nonexistent_table_abc;',
+    );
+
+    try {
+      await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationTransactionControlError,
+      );
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('leaked_tx_tbl') AS rel")).toEqual({
+        rel: null,
+      });
+
+      writeFileSync(
+        join(pubDir, '001_tx_commit.sql'),
+        '-- imcodes:no-transaction\nBEGIN;\nCREATE TABLE leaked_nontx_tbl (id INT);',
+      );
+      await expect(runMigrations(db, { publicDir: pubDir })).rejects.toThrowError(
+        MigrationTransactionControlError,
+      );
+      expect(await db.queryOne<{ rel: string | null }>("SELECT to_regclass('leaked_nontx_tbl') AS rel")).toEqual({
+        rel: null,
+      });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('evicts PoolClient on set_config restore error and on pg_advisory_unlock=false so subsequent runs get a clean backend PID', async () => {
+    const { db, dbUrl } = await createIsolatedDatabase('evict');
+    const probeDb = createDatabase(dbUrl);
+    const pubDir = makeTempDir('imcodes-mig-evict-');
+    writeFileSync(
+      join(pubDir, '001_nontx.sql'),
+      '-- imcodes:no-transaction\nCREATE TABLE evict_a (id INT PRIMARY KEY);',
+    );
+    writeFileSync(join(pubDir, '002_after.sql'), 'CREATE TABLE evict_b (id INT PRIMARY KEY);');
+
+    try {
+      let poisonedPid = -1;
+      let failRestore = true;
+      const restorePoisonProxy = new Proxy(db, {
+        get(target, prop) {
+          if (prop === 'withConnection') {
+            return async <T>(fn: (conn: Database) => Promise<T>, opts?: { destroyOnError?: boolean }): Promise<T> =>
+              target.withConnection(async (realConn) => {
+                const pidRow = await realConn.queryOne<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+                poisonedPid = pidRow?.pid ?? -1;
+                const connProxy = new Proxy(realConn, {
+                  get(cTarget, cProp) {
+                    if (cProp === 'queryOne') {
+                      return async <R = unknown>(sql: string, params?: unknown[]): Promise<R | null> => {
+                        if (failRestore && sql.includes("set_config('lock_timeout'") && params?.[1] === '15s') {
+                          failRestore = false;
+                          throw new Error('injected_restore_timeout_failure');
+                        }
+                        return cTarget.queryOne<R>(sql, params);
+                      };
+                    }
+                    const val = Reflect.get(cTarget, cProp, cTarget);
+                    return typeof val === 'function' ? val.bind(cTarget) : val;
+                  },
+                });
+                return fn(connProxy);
+              }, opts);
+          }
+          const val = Reflect.get(target, prop, target);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+
+      await expect(runMigrations(restorePoisonProxy, { publicDir: pubDir })).rejects.toThrow(
+        'injected_restore_timeout_failure',
+      );
+      // Must NOT have executed 002_after on the poisoned connection
+      expect(await probeDb.queryOne<{ rel: string | null }>("SELECT to_regclass('evict_b') AS rel")).toEqual({
+        rel: null,
+      });
+
+      // Next borrow gets a brand new PG backend PID (old client destroyed)
+      const nextPid = await db.withConnection(async (conn) => {
+        const r = await conn.queryOne<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        return r?.pid ?? -1;
+      });
+      expect(poisonedPid).toBeGreaterThan(0);
+      expect(nextPid).not.toBe(poisonedPid);
+
+      // Inject pg_advisory_unlock returning false -> must throw and destroy client
+      let unlockPid = -1;
+      const unlockFalseProxy = new Proxy(db, {
+        get(target, prop) {
+          if (prop === 'withConnection') {
+            return async <T>(fn: (conn: Database) => Promise<T>, opts?: { destroyOnError?: boolean }): Promise<T> =>
+              target.withConnection(async (realConn) => {
+                const pidRow = await realConn.queryOne<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+                unlockPid = pidRow?.pid ?? -1;
+                const connProxy = new Proxy(realConn, {
+                  get(cTarget, cProp) {
+                    if (cProp === 'queryOne') {
+                      return async <R = unknown>(sql: string, params?: unknown[]): Promise<R | null> => {
+                        if (sql.includes('pg_advisory_unlock')) {
+                          return { unlocked: false } as unknown as R;
+                        }
+                        return cTarget.queryOne<R>(sql, params);
+                      };
+                    }
+                    const val = Reflect.get(cTarget, cProp, cTarget);
+                    return typeof val === 'function' ? val.bind(cTarget) : val;
+                  },
+                });
+                return fn(connProxy);
+              }, opts);
+          }
+          const val = Reflect.get(target, prop, target);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+
+      await expect(
+        withSessionAdvisoryLock(unlockFalseProxy, 'exclusive', async () => 'ok'),
+      ).rejects.toThrow(/Failed to release session advisory exclusive lock/);
+
+      const afterUnlockPid = await db.withConnection(async (conn) => {
+        const r = await conn.queryOne<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+        return r?.pid ?? -1;
+      });
+      expect(unlockPid).toBeGreaterThan(0);
+      expect(afterUnlockPid).not.toBe(unlockPid);
+      // Lock was released when PG terminated the destroyed backend
+      const reacquired = await probeDb.queryOne<{ acquired: boolean }>(
+        "SELECT pg_try_advisory_lock(hashtextextended('imcodes:_migrations', 0)) AS acquired",
+      );
+      expect(reacquired?.acquired).toBe(true);
+      await probeDb.queryOne("SELECT pg_advisory_unlock(hashtextextended('imcodes:_migrations', 0))");
+    } finally {
+      await probeDb.close();
       await db.close();
     }
   });
@@ -253,7 +497,6 @@ describe('migration engine PG18 hardening integration', () => {
       expect(elapsedMs).toBeLessThan(3_000);
       releaseHolder();
 
-      // Subsequent migration run and pool queries recover immediately
       await runMigrations(db, { publicDir: pubDir });
       expect(await db.queryOne<{ ok: number }>('SELECT 1 AS ok')).toEqual({ ok: 1 });
     } finally {
@@ -262,72 +505,21 @@ describe('migration engine PG18 hardening integration', () => {
     }
   });
 
-  it('destroys poisoned PoolClient when session unlock fails inside withConnection so advisory lock never leaks', async () => {
-    const { db, dbUrl } = await createIsolatedDatabase('destroy');
-    const probeDb = createDatabase(dbUrl);
-
-    try {
-      let backendPid = -1;
-      await expect(
-        db.withConnection(async (conn) => {
-          const pidRow = await conn.queryOne<{ pid: number }>('SELECT pg_backend_pid() AS pid');
-          backendPid = pidRow?.pid ?? -1;
-          await conn.queryOne("SELECT pg_advisory_lock(hashtextextended('imcodes:leak_test', 0))");
-          throw new Error('simulated_session_failure');
-        }, { destroyOnError: true }),
-      ).rejects.toThrow('simulated_session_failure');
-
-      expect(backendPid).toBeGreaterThan(0);
-
-      // Because destroyOnError=true evicted the PoolClient, the old backend died and lock is immediately free
-      const acquired = await probeDb.queryOne<{ acquired: boolean }>(
-        "SELECT pg_try_advisory_lock(hashtextextended('imcodes:leak_test', 0)) AS acquired",
-      );
-      expect(acquired?.acquired).toBe(true);
-      await probeDb.queryOne("SELECT pg_advisory_unlock(hashtextextended('imcodes:leak_test', 0))");
-    } finally {
-      await probeDb.close();
-      await db.close();
-    }
-  });
-
-  it('serializes concurrent non-tx slow migration with second migrator and enterprise shared guard without deadlock', async () => {
-    const { db, dbUrl } = await createIsolatedDatabase('conc_lock');
-    const connB = createDatabase(dbUrl);
-    const connGuard = createDatabase(dbUrl);
-    const pubDir = makeTempDir('imcodes-mig-se-');
-    writeFileSync(
-      join(pubDir, '001_slow.sql'),
-      '-- imcodes:no-transaction\nCREATE TABLE slow_tbl (id INT PRIMARY KEY);\nSELECT pg_sleep(0.35);',
-    );
-    writeFileSync(
-      join(pubDir, 'ee_seed.sql'),
-      'SELECT 1;',
-    );
-
-    try {
-      await Promise.all([
-        runMigrations(db, { publicDir: pubDir }),
-        new Promise((r) => setTimeout(r, 60)).then(() => runMigrations(connB, { publicDir: pubDir })),
-        new Promise((r) => setTimeout(r, 90)).then(() => checkEnterpriseSchemaAtStartup(connGuard, null)),
-      ]);
-      await expect(verifyMigrationsUpToDate(db, { publicDir: pubDir })).resolves.toEqual({ appliedCount: 1 });
-    } finally {
-      await connB.close();
-      await connGuard.close();
-      await db.close();
-    }
-  });
-
-  it('supports IMCODES_AUTO_MIGRATE=false verify gate and standalone CLI status/plan/up/verify with dual public + ee dirs', async () => {
-    const { db, dbUrl } = await createIsolatedDatabase('cli');
+  it('drives actual startup applyOrVerifyStartupMigrations selector (false/0, zero-write verify, pending/dirty/drift/ee guard) and CLI mark-resolved on dual public+ee repos', async () => {
+    const { db, dbUrl } = await createIsolatedDatabase('startup_cli');
     const eeDir = makeTempDir('imcodes-mig-cli-ee-');
     writeFileSync(join(eeDir, 'ee_001_ent_core.sql'), 'CREATE TABLE ent_core (id TEXT PRIMARY KEY);');
     writeFileSync(
       join(eeDir, 'ee_002_ent_idx.sql'),
       '-- imcodes:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ent_core_id ON ent_core (id);',
     );
-
+    const eePlugin = {
+      name: 'ee-startup-test',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 2 },
+      migrationsDir: eeDir,
+      registerRoutes: () => {},
+    };
+    const migOpts = { extraDirs: [eeDir], requireEnterpriseMigrations: true };
     const cliEnv: NodeJS.ProcessEnv = {
       ...process.env,
       DATABASE_URL: dbUrl,
@@ -335,31 +527,40 @@ describe('migration engine PG18 hardening integration', () => {
     };
 
     try {
-      // IMCODES_AUTO_MIGRATE=false preflight fails closed before CLI up
+      // Both IMCODES_AUTO_MIGRATE=false and 0 refuse pending migrations through actual startup selector
       await expect(
-        verifyMigrationsUpToDate(db, { extraDirs: [eeDir], requireEnterpriseMigrations: true }),
+        applyOrVerifyStartupMigrations(db, { IMCODES_AUTO_MIGRATE: 'false' }, migOpts, eePlugin),
+      ).rejects.toThrowError(MigrationPendingError);
+      await expect(
+        applyOrVerifyStartupMigrations(db, { IMCODES_AUTO_MIGRATE: '0' }, migOpts, eePlugin),
       ).rejects.toThrowError(MigrationPendingError);
 
       expect(await runMigrateCli(['status', '--json', '--require-enterprise'], cliEnv)).toBe(0);
       expect(await runMigrateCli(['plan', '--json', '--require-enterprise'], cliEnv)).toBe(0);
       expect(await runMigrateCli(['verify', '--json', '--require-enterprise'], cliEnv)).toBe(1);
 
-      // Apply all public (001..123) + enterprise (ee_001, ee_002) via CLI `up`
       expect(await runMigrateCli(['up', '--json', '--require-enterprise', '--applied-by=ci-cli'], cliEnv)).toBe(0);
-
-      // Verify succeeds cleanly
       expect(await runMigrateCli(['verify', '--json', '--require-enterprise'], cliEnv)).toBe(0);
-      await expect(
-        verifyMigrationsUpToDate(db, { extraDirs: [eeDir], requireEnterpriseMigrations: true }),
-      ).resolves.toBeTruthy();
 
-      const eeRows = await db.query<{ name: string; status: string; applied_by: string | null }>(
-        "SELECT name, status, applied_by FROM _migrations WHERE name LIKE 'ee\\_%' ORDER BY name",
-      );
-      expect(eeRows).toEqual([
-        { name: 'ee_001_ent_core.sql', status: 'applied', applied_by: 'ci-cli' },
-        { name: 'ee_002_ent_idx.sql', status: 'applied', applied_by: 'ci-cli' },
-      ]);
+      // Actual startup selector succeeds under IMCODES_AUTO_MIGRATE=false and enforces enterprise schema guard
+      await expect(
+        applyOrVerifyStartupMigrations(db, { IMCODES_AUTO_MIGRATE: 'false' }, migOpts, eePlugin),
+      ).resolves.toBe(2);
+
+      // CLI mark-resolved refuses an already-applied row, succeeds ONLY on failed/running dirty row
+      expect(
+        await runMigrateCli(['mark-resolved', 'ee_002_ent_idx.sql', '--json', '--require-enterprise'], cliEnv),
+      ).toBe(1);
+
+      await db.execute("UPDATE _migrations SET status = 'failed', error_message = 'sim_fail' WHERE name = 'ee_002_ent_idx.sql'");
+      await expect(
+        applyOrVerifyStartupMigrations(db, { IMCODES_AUTO_MIGRATE: 'false' }, migOpts, eePlugin),
+      ).rejects.toThrowError(MigrationDirtyStateError);
+
+      expect(
+        await runMigrateCli(['mark-resolved', 'ee_002_ent_idx.sql', '--json', '--require-enterprise', '--applied-by=ops-fix'], cliEnv),
+      ).toBe(0);
+      expect(await runMigrateCli(['verify', '--json', '--require-enterprise'], cliEnv)).toBe(0);
     } finally {
       await db.close();
     }
@@ -370,7 +571,6 @@ describe('migration engine PG18 hardening integration', () => {
     try {
       await db.exec('CREATE TABLE _migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)');
       const files = sortMigrations((await readdir(PUBLIC_MIGRATIONS_DIR)).filter(isMigrationFile));
-      // Apply first 50 migrations manually in legacy style, let runMigrations finish 051..123 and backfill 001..050
       const now = Date.now();
       for (const file of files.slice(0, 50)) {
         const sql = await readFile(join(PUBLIC_MIGRATIONS_DIR, file), 'utf8');

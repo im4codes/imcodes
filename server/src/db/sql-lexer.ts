@@ -1,8 +1,9 @@
 /**
  * Lightweight PostgreSQL SQL lexer and top-level statement splitter.
  * Strips `--` line comments, nested `/* ... *\/` block comments, single-quoted strings
- * (including `E'...'` escapes), and `$tag$...$tag$` dollar-quoted blocks so neither
- * multi-statement non-tx execution nor static DDL lint gets confused by comments/strings.
+ * (including `E'...'` escapes), and `$tag$...$tag$` dollar-quoted blocks while preserving
+ * identifiers containing `$` (e.g. `a$tag$b`) so neither non-tx execution nor static DDL
+ * lint gets confused by comments, strings, or dollar-containing identifiers.
  */
 
 export interface SqlStatement {
@@ -14,6 +15,8 @@ export interface SqlStatement {
 
 function matchDollarTag(sql: string, pos: number): string | null {
   if (sql[pos] !== '$') return null;
+  // Identifiers like `a$tag$b` can contain `$`; a dollar-quoted string tag cannot follow an identifier char.
+  if (pos > 0 && /[A-Za-z0-9_$]/.test(sql[pos - 1])) return null;
   const end = sql.indexOf('$', pos + 1);
   if (end < 0) return null;
   const body = sql.slice(pos + 1, end);
@@ -88,7 +91,7 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
     }
 
     // Single-quoted string literal ('...' or E'...')
-    if (ch === "'" || ((ch === 'e' || ch === 'E') && next === "'")) {
+    if (ch === "'" || ((ch === 'e' || ch === 'E') && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1])))) {
       const isEscaped = ch !== "'";
       i += isEscaped ? 2 : 1;
       while (i < sql.length) {
@@ -145,4 +148,22 @@ export function splitSqlStatements(sql: string): SqlStatement[] {
   }
 
   return statements;
+}
+
+const TOP_LEVEL_TX_CONTROL_RE =
+  /^(?:BEGIN(?!\s+ATOMIC\b)(?:\s|$)|START\s+TRANSACTION\b|COMMIT(?:\s+(?:WORK|TRANSACTION|AND|PREPARED)\b|\s*$)|END(?:\s+(?:WORK|TRANSACTION)\b|\s*$)|ROLLBACK(?!\s+TO\b)(?:\s+(?:WORK|TRANSACTION|AND|PREPARED)\b|\s*$)|ABORT(?:\s+(?:WORK|TRANSACTION)\b|\s*$)|PREPARE\s+TRANSACTION\b)/i;
+
+/**
+ * Return normalized top-level transaction-control statements (`BEGIN`, `COMMIT`,
+ * `ROLLBACK`, `END`, `ABORT`, `START TRANSACTION`, etc.) outside function/DO bodies.
+ */
+export function findTopLevelTransactionControlStatements(sql: string): string[] {
+  const found: string[] = [];
+  for (const stmt of splitSqlStatements(sql)) {
+    const normalized = stmt.stripped.replace(/\s+/g, ' ').trim();
+    if (TOP_LEVEL_TX_CONTROL_RE.test(normalized)) {
+      found.push(normalized);
+    }
+  }
+  return found;
 }

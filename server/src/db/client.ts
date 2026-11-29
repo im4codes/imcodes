@@ -71,6 +71,8 @@ export interface DatabaseConnectionOptions {
  * All SQL uses native PostgreSQL $1,$2,... placeholders.
  */
 export class Database {
+  private inTransaction = false;
+
   constructor(
     private queryable: Queryable,
     private pool?: pg.Pool,
@@ -80,6 +82,11 @@ export class Database {
   /** True when this wrapper owns a pg.Pool capable of lending dedicated physical clients. */
   hasPool(): boolean {
     return Boolean(this.pool);
+  }
+
+  /** True when this wrapper is pinned to a single dedicated physical PoolClient. */
+  isDedicatedConnection(): boolean {
+    return this.singleConnection;
   }
 
   /** Query returning all matching rows. */
@@ -135,10 +142,11 @@ export class Database {
 
   /** Execute multiple statements atomically on a single connection. */
   async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
-    if (!this.pool && !this.singleConnection) return fn(this);
+    if (this.inTransaction || (!this.pool && !this.singleConnection)) return fn(this);
     if (this.pool) {
       return this.withConnection((conn) => conn.transaction(fn));
     }
+    this.inTransaction = true;
     try {
       await this.queryable.query('BEGIN');
       const result = await fn(this);
@@ -151,6 +159,8 @@ export class Database {
         // ignore rollback errors and rethrow original failure
       }
       throw err;
+    } finally {
+      this.inTransaction = false;
     }
   }
 

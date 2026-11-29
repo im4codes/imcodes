@@ -412,7 +412,7 @@ describe.runIf(Boolean(PG_BIN_DIR))('Enterprise PG real LISTEN/NOTIFY, transacti
           return async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
             return target.transaction(async (realTx) => {
               const txProxy = new Proxy(realTx, {
-                get(tTarget, tProp, tReceiver) {
+                get(tTarget, tProp) {
                   if (tProp === 'queryOne') {
                     return async <R = unknown>(sql: string, params?: unknown[]): Promise<R | null> => {
                       if (failNextMigrationsRead && sql.includes('FROM _migrations')) {
@@ -424,11 +424,45 @@ describe.runIf(Boolean(PG_BIN_DIR))('Enterprise PG real LISTEN/NOTIFY, transacti
                       return tTarget.queryOne<R>(sql, params);
                     };
                   }
-                  return Reflect.get(tTarget, tProp, tReceiver);
+                  const val = Reflect.get(tTarget, tProp, tTarget);
+                  return typeof val === 'function' ? val.bind(tTarget) : val;
                 },
               });
               return fn(txProxy);
             });
+          };
+        }
+        if (prop === 'withConnection') {
+          return async <T>(fn: (conn: Database) => Promise<T>, opts?: { destroyOnError?: boolean }): Promise<T> => {
+            return target.withConnection(async (realConn) => {
+              const connProxy = new Proxy(realConn, {
+                get(cTarget, cProp) {
+                  if (cProp === 'transaction') {
+                    return async <R>(txFn: (tx: Database) => Promise<R>): Promise<R> =>
+                      cTarget.transaction((realTx) => txFn(new Proxy(realTx, {
+                        get(tTarget, tProp) {
+                          if (tProp === 'queryOne') {
+                            return async <Q = unknown>(sql: string, params?: unknown[]): Promise<Q | null> => {
+                              if (failNextMigrationsRead && sql.includes('FROM _migrations')) {
+                                failNextMigrationsRead = false;
+                                migrationsReads += 1;
+                                throw new Error('transient_pool_timeout');
+                              }
+                              if (sql.includes('FROM _migrations')) migrationsReads += 1;
+                              return tTarget.queryOne<Q>(sql, params);
+                            };
+                          }
+                          const val = Reflect.get(tTarget, tProp, tTarget);
+                          return typeof val === 'function' ? val.bind(tTarget) : val;
+                        },
+                      })));
+                  }
+                  const val = Reflect.get(cTarget, cProp, cTarget);
+                  return typeof val === 'function' ? val.bind(cTarget) : val;
+                },
+              });
+              return fn(connProxy);
+            }, opts);
           };
         }
         return Reflect.get(target, prop, receiver);
@@ -531,20 +565,48 @@ describe.runIf(Boolean(PG_BIN_DIR))('Enterprise PG real LISTEN/NOTIFY, transacti
           return async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
             return target.transaction(async (realTx) => {
               const txProxy = new Proxy(realTx, {
-                get(tTarget, tProp, tReceiver) {
+                get(tTarget, tProp) {
                   if (tProp === 'queryOne') {
                     return async <R = unknown>(sql: string, params?: unknown[]) => (
                       interceptMigrationsRead(() => tTarget.queryOne<R>(sql, params), sql)
                     );
                   }
-                  return Reflect.get(tTarget, tProp, tReceiver);
+                  const val = Reflect.get(tTarget, tProp, tTarget);
+                  return typeof val === 'function' ? val.bind(tTarget) : val;
                 },
               });
               return fn(txProxy);
             });
           };
         }
-        return Reflect.get(target, tProp, receiver);
+        if (prop === 'withConnection') {
+          return async <T>(fn: (conn: Database) => Promise<T>, opts?: { destroyOnError?: boolean }): Promise<T> => {
+            return target.withConnection(async (realConn) => {
+              const connProxy = new Proxy(realConn, {
+                get(cTarget, cProp) {
+                  if (cProp === 'transaction') {
+                    return async <R>(txFn: (tx: Database) => Promise<R>): Promise<R> =>
+                      cTarget.transaction((realTx) => txFn(new Proxy(realTx, {
+                        get(tTarget, tProp) {
+                          if (tProp === 'queryOne') {
+                            return async <Q = unknown>(sql: string, params?: unknown[]) => (
+                              interceptMigrationsRead(() => tTarget.queryOne<Q>(sql, params), sql)
+                            );
+                          }
+                          const val = Reflect.get(tTarget, tProp, tTarget);
+                          return typeof val === 'function' ? val.bind(tTarget) : val;
+                        },
+                      })));
+                  }
+                  const val = Reflect.get(cTarget, cProp, cTarget);
+                  return typeof val === 'function' ? val.bind(cTarget) : val;
+                },
+              });
+              return fn(connProxy);
+            }, opts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
       },
     });
 
