@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile, readdir } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { cp, mkdir, mkdtemp, open, readFile, rm, stat, writeFile, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
 import { runNativeOrThrow } from '../spec/support/native-exec.js';
 import {
   STREAMING_SPEECH_PLUGIN_NAME,
@@ -94,6 +97,8 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(workflow).toContain('ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle');
     expect(workflow).toContain('model.safetensors');
     expect(workflow).toContain('-lt 1024');
+    expect(workflow).toContain('LARGE_WEIGHT_CANDIDATES');
+    expect(workflow).not.toMatch(/find "\$APP_PATH" -type f -size \+52428800c -print\b/);
     const pluginPkg = await readFile(new URL('../../web/plugins/streaming-speech/Package.swift', import.meta.url), 'utf8');
     expect(pluginPkg).toContain('.iOS(.v17)');
     expect(pluginPkg).toContain('mlx-swift.git');
@@ -4491,3 +4496,78 @@ for entry in entries {
   },
   90_000,
 );
+
+it('verifies mobile-speech workflow App.app gate allows large non-model artifacts while rejecting leaked weights', async () => {
+  const workflowRaw = await readFile(new URL('../../.github/workflows/mobile-speech.yml', import.meta.url), 'utf8');
+  const stepMatch = workflowRaw.match(/- name: Verify iOS app bundle excludes speech weights\s+run:\s*\|\r?\n([\s\S]*)$/);
+  expect(stepMatch).not.toBeNull();
+  const gateScript = stepMatch![1]
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^ {10}/, ''))
+    .join('\n');
+
+  const pluginResourcesDir = fileURLToPath(new URL('../../web/plugins/streaming-speech/ios/Resources', import.meta.url));
+
+  const createFixtureApp = async (name: string) => {
+    await setup();
+    const appDir = join(root, name, 'App.app');
+    const bundleDir = join(appDir, 'ImcodesStreamingSpeech_StreamingSpeechPlugin.bundle');
+    await mkdir(bundleDir, { recursive: true });
+    await cp(pluginResourcesDir, bundleDir, { recursive: true });
+    await writeFile(join(appDir, 'App'), 'macho-stub');
+    return { appDir, bundleDir };
+  };
+
+  const runGate = async (appDir: string) => {
+    try {
+      const res = await execFileAsync('bash', ['-c', gateScript], {
+        env: { ...process.env, APP_PATH: appDir },
+        timeout: 15_000,
+      });
+      return { code: 0, stdout: res.stdout, stderr: res.stderr };
+    } catch (err: any) {
+      return { code: typeof err?.code === 'number' ? err.code : 1, stdout: String(err?.stdout ?? ''), stderr: String(err?.stderr ?? '') };
+    }
+  };
+
+  // 1. Clean App.app passes
+  const cleanApp = await createFixtureApp('clean');
+  const cleanRes = await runGate(cleanApp.appDir);
+  expect(cleanRes.code).toBe(0);
+
+  // 2. Clean App.app + >50 MiB non-model artifact (52,428,801-byte App.debug.dylib) passes
+  const largeDylibApp = await createFixtureApp('large-dylib');
+  const dylibHandle = await open(join(largeDylibApp.appDir, 'App.debug.dylib'), 'w');
+  try {
+    await dylibHandle.truncate(52_428_801);
+  } finally {
+    await dylibHandle.close();
+  }
+  const dylibRes = await runGate(largeDylibApp.appDir);
+  expect(dylibRes.code).toBe(0);
+
+  // 3. App.app containing leaked model.safetensors fails
+  const leakedApp = await createFixtureApp('leaked-weight');
+  await writeFile(join(leakedApp.bundleDir, 'model.safetensors'), 'leaked-weights');
+  const leakedRes = await runGate(leakedApp.appDir);
+  expect(leakedRes.code).not.toBe(0);
+  expect(leakedRes.stdout + leakedRes.stderr).toContain('model.safetensors');
+
+  // 4. App.app containing oversized (>= 1 MB) unnamed file inside plugin bundle fails
+  const oversizedBundleApp = await createFixtureApp('oversized-bundle');
+  await writeFile(join(oversizedBundleApp.bundleDir, 'weights.bin'), Buffer.alloc(2 * 1024 * 1024));
+  const oversizedRes = await runGate(oversizedBundleApp.appDir);
+  expect(oversizedRes.code).not.toBe(0);
+
+  // 5. App.app containing >50 MiB speech-named weight candidate outside plugin bundle fails
+  const largeSpeechCandidateApp = await createFixtureApp('large-speech-candidate');
+  const speechBlobHandle = await open(join(largeSpeechCandidateApp.appDir, 'qwen3-custom.bin'), 'w');
+  try {
+    await speechBlobHandle.truncate(52_428_801);
+  } finally {
+    await speechBlobHandle.close();
+  }
+  const speechCandidateRes = await runGate(largeSpeechCandidateApp.appDir);
+  expect(speechCandidateRes.code).not.toBe(0);
+  expect(speechCandidateRes.stdout + speechCandidateRes.stderr).toContain('qwen3-custom.bin');
+});
