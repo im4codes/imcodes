@@ -758,6 +758,9 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
       env: {
         ...process.env,
         XDG_DATA_HOME: xdg,
+        XDG_CONFIG_HOME: join(root, 'xdg-cfg'),
+        XDG_STATE_HOME: join(root, 'xdg-state'),
+        XDG_CACHE_HOME: join(root, 'xdg-cache'),
         OPENCODE_API_KEY: '',
       },
     });
@@ -775,7 +778,11 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
       });
       await provider.send(routeId, 'hello real heal');
 
-      await vi.waitFor(() => expect(completes).toEqual(['REAL_V1_HEALED']), { timeout: 25_000 });
+      try {
+        await vi.waitFor(() => expect(completes).toEqual(['REAL_V1_HEALED']), { timeout: 25_000 });
+      } catch {
+        throw new Error(`REAL_V1_HEAL timeout: completes=${JSON.stringify(completes)} errors=${JSON.stringify(errors)} seenReqs=${JSON.stringify(seenReqs)}`);
+      }
       expect(errors).toEqual([]);
       expect(seenReqs.some((r) => r.auth === 'Bearer sk-expired-real-test-key')).toBe(true);
       expect(seenReqs.at(-1)?.auth).toBe('Bearer public');
@@ -907,7 +914,13 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
 
       const realProvider = new OpenCodeV1CliProvider({
         binaryPath: realBin,
-        env: { ...process.env, XDG_DATA_HOME: xdg },
+        env: {
+          ...process.env,
+          XDG_DATA_HOME: xdg,
+          XDG_CONFIG_HOME: join(root, 'xdg-cfg'),
+          XDG_STATE_HOME: join(root, 'xdg-state'),
+          XDG_CACHE_HOME: join(root, 'xdg-cache'),
+        },
       });
       const completes: string[] = [];
       const errors: any[] = [];
@@ -1386,5 +1399,174 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
       errorSpy.mockRestore();
       await provider.disconnect();
     }
+  });
+
+  it('Round3-P0-1 counterexample: bounded idle reconciliation coalesces duplicate idles, fails safely when empty, and succeeds on delayed persistence', async () => {
+    const root = mkTemp('oc-v1-r3-idle-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-r3-idle-1' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ withInstanceDispose: false });
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    const errors: any[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+    provider.onError((_s, e) => errors.push(e));
+    await provider.connect({ binaryPath: v1Bin });
+
+    // 1. Idle-only with permanently empty messages & duplicate idle -> coalesces into bounded check, clears busy, emits 1 safe error, 0 3rd prompts
+    const r1 = await provider.createSession({ sessionKey: 'v1-r3-idle-empty', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    const q1 = h.getQueueForSession('oc-v1-heal-ses-1');
+    await provider.send(r1, 'trigger idle empty');
+    q1.push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
+    const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+    const state = (provider as any).sessions.get(r1);
+
+    // Emit duplicate idle signals (session.status idle + session.idle) with empty messages permanently
+    q2.push({ type: 'session.status', properties: { sessionID: 'oc-v1-heal-ses-1', status: { type: 'idle' } } });
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+
+    await vi.waitFor(() => expect(errors).toHaveLength(1), { timeout: 2_000 });
+    expect(errors[0].code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(state.busy).toBe(false);
+    expect(h.client.session.messages).toHaveBeenCalledTimes(3);
+    expect(h.promptCalls).toHaveLength(2);
+    expect(h.recoveryPromptCalls).toEqual([]);
+
+    // 2. Delayed persistence: 1st messages() returns [], 2nd returns correlated terminal assistant -> succeeds cleanly
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-r3-idle-2' } });
+    await provider.send(r1, 'trigger idle delayed persist');
+    const q3 = h.getQueueForSession('oc-v1-heal-ses-1');
+    q3.push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(4));
+    const retryMsgId2 = h.promptCalls[3]!.body.messageID as string;
+    let pollIdx = 0;
+    h.client.session.messages.mockImplementation(async () => {
+      pollIdx += 1;
+      if (pollIdx === 1) return { data: [] };
+      return {
+        data: [
+          {
+            info: {
+              id: 'msg-delayed-persist',
+              sessionID: 'oc-v1-heal-ses-1',
+              parentID: retryMsgId2,
+              role: 'assistant',
+              finish: 'stop',
+            },
+            parts: [
+              { id: 'p-delayed', sessionID: 'oc-v1-heal-ses-1', messageID: 'msg-delayed-persist', type: 'text', text: 'DELAYED_PERSIST_OK' },
+            ],
+          },
+        ],
+      };
+    });
+    const q4 = h.getQueueForSession('oc-v1-heal-ses-1');
+    q4.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['DELAYED_PERSIST_OK']), { timeout: 2_000 });
+    expect(errors).toHaveLength(1);
+    expect(state.busy).toBe(false);
+    expect(pollIdx).toBe(2);
+
+    await provider.disconnect();
+  });
+
+  it('Round3-P0-2 counterexample: old SSE EOF during pending pre-turn auth sync neither fails turn nor causes orphan prompt, and failed sync with dead SSE forces reconnect', async () => {
+    const root = mkTemp('oc-v1-r3-eof-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-eof-v1' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ withInstanceDispose: false });
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    const errors: any[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+    provider.onError((_s, e) => errors.push(e));
+    await provider.connect({ binaryPath: v1Bin });
+
+    const r1 = await provider.createSession({ sessionKey: 'v1-r3-eof', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    const q1 = h.getQueueForSession('oc-v1-heal-ses-1');
+    await provider.send(r1, 'turn 1 ok');
+    q1.push({ type: 'message.updated', properties: { info: { id: 'm-r3-1', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[0]!.body.messageID, role: 'assistant' } } });
+    q1.push({ type: 'message.part.updated', properties: { part: { id: 'p-r3-1', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-r3-1', type: 'text', text: 'TURN1_OK' } } });
+    q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['TURN1_OK']));
+
+    // 1. Hold replacement start, close old SSE q1 while preTurnSync is pending, then release replacement start -> 1 prompt, 1 normal completion, 0 errors
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-eof-v2' } });
+    const baseStart = openCodeV1RuntimeHooks.start;
+    const startEntered = deferred<void>();
+    const releaseStart = deferred<void>();
+    let interceptedOnce = false;
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      if (!interceptedOnce) {
+        interceptedOnce = true;
+        startEntered.resolve();
+        await releaseStart.promise;
+      }
+      return baseStart(opts);
+    });
+
+    const send2Promise = provider.send(r1, 'turn 2 during old sse eof');
+    await startEntered.promise;
+    // Kill old SSE stream while replacement runtime is still booting!
+    q1.close();
+    await new Promise((r) => setTimeout(r, 20));
+    const state = (provider as any).sessions.get(r1);
+    expect(errors).toEqual([]);
+    expect(state.terminalErrorEmitted).toBe(false);
+    expect(state.busy).toBe(true);
+
+    releaseStart.resolve();
+    await send2Promise;
+    openCodeV1RuntimeHooks.start = baseStart;
+    expect(h.promptCalls).toHaveLength(2);
+    expect(errors).toEqual([]);
+
+    const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+    q2.push({ type: 'message.updated', properties: { info: { id: 'm-r3-2', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[1]!.body.messageID, role: 'assistant' } } });
+    q2.push({ type: 'message.part.updated', properties: { part: { id: 'p-r3-2', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-r3-2', type: 'text', text: 'TURN2_AFTER_EOF' } } });
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['TURN1_OK', 'TURN2_AFTER_EOF']));
+
+    // 2. If replacement fails AND old SSE died during sync, streamDisconnected triggers reconnect on next send even if auth reverted
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-eof-v3' } });
+    const startEntered2 = deferred<void>();
+    const failStart2 = deferred<void>();
+    openCodeV1RuntimeHooks.start = vi.fn(async () => {
+      startEntered2.resolve();
+      await failStart2.promise;
+      throw new Error('replacement failed after old EOF');
+    });
+    const send3Promise = provider.send(r1, 'turn 3 fails after eof');
+    await startEntered2.promise;
+    q2.close();
+    await new Promise((r) => setTimeout(r, 15));
+    failStart2.reject(new Error('replacement failed after old EOF'));
+    await expect(send3Promise).rejects.toThrow();
+    openCodeV1RuntimeHooks.start = baseStart;
+    expect(state.streamDisconnected).toBe(true);
+    expect(h.promptCalls).toHaveLength(2);
+
+    // Revert auth.json back to v2 and send turn 4 -> streamDisconnected MUST reconnect onto fresh q3 and succeed!
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-eof-v2' } });
+    const prevStarts = h.getStartCalls();
+    await provider.send(r1, 'turn 4 reconnects dead stream');
+    expect(h.getStartCalls()).toBeGreaterThan(prevStarts);
+    expect(state.streamDisconnected).toBe(false);
+    const q3 = h.getQueueForSession('oc-v1-heal-ses-1');
+    q3.push({ type: 'message.updated', properties: { info: { id: 'm-r3-4', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[2]!.body.messageID, role: 'assistant' } } });
+    q3.push({ type: 'message.part.updated', properties: { part: { id: 'p-r3-4', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-r3-4', type: 'text', text: 'TURN4_RECONNECTED' } } });
+    q3.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['TURN1_OK', 'TURN2_AFTER_EOF', 'TURN4_RECONNECTED']));
+
+    await provider.disconnect();
   });
 });
