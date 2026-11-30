@@ -3587,26 +3587,11 @@ function InternalMainApp() {
     [sharedEntries],
   );
   const groupParticipantServers = useMemo<GroupParticipantServerSummary[]>(() => {
-    const participantShareServerMap = new Map<string, SharedEntrySummary>();
-    const viewerOnlyServerIds = new Set<string>();
-
-    for (const entry of sharedEntries) {
-      if (entry.status !== 'active') continue;
-      if (entry.role === 'participant') {
-        if (!participantShareServerMap.has(entry.serverId)) {
-          participantShareServerMap.set(entry.serverId, entry);
-        }
-      } else if (entry.role === 'viewer') {
-        viewerOnlyServerIds.add(entry.serverId);
-      }
-    }
-
     const byServer = new Map<string, GroupParticipantServerSummary>();
+
+    // 1. Group machines: from authoritative /api/server inventory where isOwner === false
     for (const srv of servers) {
-      if (srv.isOwner === false) {
-        if (viewerOnlyServerIds.has(srv.id) && !participantShareServerMap.has(srv.id)) {
-          continue;
-        }
+      if (ownedServerIdsRef.current.has(srv.id) && srv.isOwner === false) {
         byServer.set(srv.id, {
           id: srv.id,
           name: srv.name || srv.id,
@@ -3615,21 +3600,27 @@ function InternalMainApp() {
         });
       }
     }
-    for (const [serverId, entry] of participantShareServerMap.entries()) {
-      const isTrulyOwned = ownedServerIdsRef.current.has(serverId) &&
-        servers.find((s) => s.id === serverId)?.isOwner !== false;
+
+    // 2. Direct participant shares: from active participant sharedEntries
+    for (const entry of sharedEntries) {
+      if (entry.status !== 'active') continue;
+      if (entry.role !== 'participant') continue;
+      const serverInfo = servers.find((s) => s.id === entry.serverId);
+      const isTrulyOwned = ownedServerIdsRef.current.has(entry.serverId) &&
+        serverInfo?.isOwner !== false;
       if (isTrulyOwned) {
         continue;
       }
-      if (!byServer.has(serverId)) {
-        byServer.set(serverId, {
-          id: serverId,
-          name: entry.serverName || serverId,
+      if (!byServer.has(entry.serverId)) {
+        byServer.set(entry.serverId, {
+          id: entry.serverId,
+          name: entry.serverName || entry.serverId,
           isOwner: false,
           blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
         });
       }
     }
+
     return [...byServer.values()];
   }, [servers, sharedEntries]);
   const hasActiveServerPrivatePolicy = useMemo(() => {
@@ -5876,8 +5867,6 @@ function InternalMainApp() {
         lastHeartbeatAt: openedHeartbeat,
         statusObservedAt: openedObservedAt,
         createdAt: Date.now(),
-        isOwner: false,
-        blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
       };
       const mappedSessions: SessionInfo[] = opened.sessions.map((session) => {
         const parsed = parseMainSessionName(session.sessionName);
@@ -5956,8 +5945,6 @@ function InternalMainApp() {
               return {
                 ...server,
                 ...nextServer,
-                isOwner: server.isOwner === true ? true : false,
-                blockMyPrivateDevices: nextServer.blockMyPrivateDevices ?? server.blockMyPrivateDevices,
                 status: nextServer.status !== 'active' ? nextServer.status : (server.status ?? 'active'),
                 lastHeartbeatAt: nextServer.lastHeartbeatAt ?? server.lastHeartbeatAt,
                 statusObservedAt: nextServer.statusObservedAt ?? server.statusObservedAt,

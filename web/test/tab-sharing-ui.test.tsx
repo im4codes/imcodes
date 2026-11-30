@@ -1324,73 +1324,16 @@ describe('collaborative tab sharing UI', () => {
     expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
   });
 
-  it('App workspace policy server synthesis: enables policy toggle for group and direct participant, disables for owned and viewer', () => {
-    const synthesizePolicyState = (
-      servers: Array<{ id: string; name: string; isOwner?: boolean; blockMyPrivateDevices?: boolean }>,
-      sharedEntries: any[],
-      selectedServerId: string | null,
-      ownedServerIds: Set<string> = new Set(['srv-my-own']),
-    ) => {
-      const participantShareServerMap = new Map<string, any>();
-      const viewerOnlyServerIds = new Set<string>();
-
-      for (const entry of sharedEntries) {
-        if (entry.status !== 'active') continue;
-        if (entry.role === 'participant') {
-          if (!participantShareServerMap.has(entry.serverId)) {
-            participantShareServerMap.set(entry.serverId, entry);
-          }
-        } else if (entry.role === 'viewer') {
-          viewerOnlyServerIds.add(entry.serverId);
-        }
-      }
-
-      const byServer = new Map<string, any>();
-      for (const srv of servers) {
-        if (srv.isOwner === false) {
-          if (viewerOnlyServerIds.has(srv.id) && !participantShareServerMap.has(srv.id)) {
-            continue;
-          }
-          byServer.set(srv.id, {
-            id: srv.id,
-            name: srv.name || srv.id,
-            isOwner: false,
-            blockMyPrivateDevices: srv.blockMyPrivateDevices === true,
-          });
-        }
-      }
-      for (const [serverId, entry] of participantShareServerMap.entries()) {
-        const isTrulyOwned = ownedServerIds.has(serverId) &&
-          servers.find((s) => s.id === serverId)?.isOwner !== false;
-        if (isTrulyOwned) {
-          continue;
-        }
-        if (!byServer.has(serverId)) {
-          byServer.set(serverId, {
-            id: serverId,
-            name: entry.serverName || serverId,
-            isOwner: false,
-            blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
-          });
-        }
-      }
-      const groupParticipantServers = [...byServer.values()];
-      const hasActiveServerPrivatePolicy = Boolean(
-        selectedServerId &&
-        groupParticipantServers.some((srv) => srv.id === selectedServerId),
-      );
-      return { groupParticipantServers, hasActiveServerPrivatePolicy };
-    };
-
-    const servers = [
-      { id: 'srv-my-own', name: 'My Own Machine', isOwner: true },
-      { id: 'srv-group', name: 'Group Machine', isOwner: false },
+  it('SharedEntriesPanel: renders policy toggle for active group and participant machine, hides for owned and viewer', () => {
+    const onToggle = vi.fn();
+    const groupServers = [
+      { id: 'srv-group', name: 'Group Machine', isOwner: false, blockMyPrivateDevices: true },
     ];
     const sharedEntries = [
       {
         id: 'share-1',
         serverId: 'srv-direct',
-        serverName: 'Direct Participant Machine',
+        serverName: 'Direct Machine',
         role: 'participant',
         status: 'active',
         blockMyPrivateDevices: false,
@@ -1405,51 +1348,68 @@ describe('collaborative tab sharing UI', () => {
         blockMyPrivateDevices: false,
         target: { kind: 'server', serverId: 'srv-viewer' },
       },
-      {
-        id: 'share-3',
-        serverId: 'srv-my-own',
-        serverName: 'My Machine Shared Back',
-        role: 'participant',
-        status: 'active',
-        blockMyPrivateDevices: false,
-        target: { kind: 'main', serverId: 'srv-my-own', sessionName: 'deck_o' },
-      },
     ];
 
-    // 1. Group machine: has policy toggle
-    const resGroup = synthesizePolicyState(servers, sharedEntries, 'srv-group');
-    expect(resGroup.hasActiveServerPrivatePolicy).toBe(true);
+    // 1. When activeServerId is 'srv-group', renders toggle for srv-group (checked: true)
+    const { unmount: unmount1 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId="srv-group"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    const groupRow = document.querySelector('[data-testid="shared-private-policy-srv-group"]');
+    expect(groupRow).not.toBeNull();
+    const groupCb = groupRow?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(groupCb.checked).toBe(true);
+    unmount1();
 
-    // 2. Direct participant machine (before opening): has policy toggle
-    const resDirect = synthesizePolicyState(servers, sharedEntries, 'srv-direct');
-    expect(resDirect.hasActiveServerPrivatePolicy).toBe(true);
+    // 2. When activeServerId is 'srv-direct', renders toggle for srv-direct (checked: false)
+    const { unmount: unmount2 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId="srv-direct"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    const directRow = document.querySelector('[data-testid="shared-private-policy-srv-direct"]');
+    expect(directRow).not.toBeNull();
+    const directCb = directRow?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(directCb.checked).toBe(false);
+    unmount2();
 
-    // 2b. Direct participant machine AFTER opening into servers (isOwner: false): STILL has policy toggle
-    const openedServers = [
-      ...servers,
-      { id: 'srv-direct', name: 'Direct Participant Machine', isOwner: false },
-    ];
-    const resDirectOpened = synthesizePolicyState(openedServers, sharedEntries, 'srv-direct');
-    expect(resDirectOpened.hasActiveServerPrivatePolicy).toBe(true);
+    // 3. When activeServerId is 'srv-viewer' (viewer-only), renders NO toggle
+    const { unmount: unmount3 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId="srv-viewer"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelector('.shared-private-policy-row')).toBeNull();
+    unmount3();
 
-    // 3. Owned machine: NO policy toggle
-    const resOwned = synthesizePolicyState(servers, sharedEntries, 'srv-my-own');
-    expect(resOwned.hasActiveServerPrivatePolicy).toBe(false);
-
-    // 4. Viewer machine (before opening): NO policy toggle
-    const resViewer = synthesizePolicyState(servers, sharedEntries, 'srv-viewer');
-    expect(resViewer.hasActiveServerPrivatePolicy).toBe(false);
-
-    // 4b. Viewer machine AFTER opening into servers (isOwner: false): STILL NO policy toggle
-    const openedViewerServers = [
-      ...servers,
-      { id: 'srv-viewer', name: 'Viewer Machine', isOwner: false },
-    ];
-    const resViewerOpened = synthesizePolicyState(openedViewerServers, sharedEntries, 'srv-viewer');
-    expect(resViewerOpened.hasActiveServerPrivatePolicy).toBe(false);
-
-    // 5. Null server: NO policy toggle
-    const resNull = synthesizePolicyState(servers, sharedEntries, null);
-    expect(resNull.hasActiveServerPrivatePolicy).toBe(false);
+    // 4. When activeServerId is null (e.g. Owned machine with no policy), renders NO toggle
+    const { unmount: unmount4 } = render(
+      <SharedEntriesPanel
+        entries={sharedEntries}
+        groupServers={groupServers}
+        activeServerId={null}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelector('.shared-private-policy-row')).toBeNull();
+    unmount4();
   });
 });

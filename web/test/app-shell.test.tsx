@@ -13596,6 +13596,127 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(previewFb.getAttribute('data-can-share')).toBe('false');
   }, 20_000);
 
+  it('audit: retains group policy for group machine with overlapping viewer share and maintains direct participant policy after refresh', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    history.replaceState(null, '', '/#/srv-group');
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'My Server', status: 'online', lastHeartbeatAt: Date.now(), isOwner: true, blockMyPrivateDevices: false },
+            { id: 'srv-group', name: 'Group Server', status: 'online', lastHeartbeatAt: Date.now(), isOwner: false, blockMyPrivateDevices: true },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-group/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_group_main',
+            project: 'group-proj',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            label: 'Group Main',
+          }],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') return { sessions: [] };
+      if (path === '/api/server/srv-direct/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_direct_main',
+            project: 'direct-proj',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            label: 'Direct Main',
+          }],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    let directBlockPolicy = false;
+    discoverSharedEntriesMock.mockImplementation(async () => [
+      {
+        id: 'share-viewer-tab',
+        serverId: 'srv-group',
+        serverName: 'Group Server',
+        role: 'viewer',
+        status: 'active',
+        targetLabel: 'Group Viewer Tab',
+        target: { kind: 'main', serverId: 'srv-group', sessionName: 'deck_group_viewer' },
+      },
+      {
+        id: 'share-direct-part',
+        serverId: 'srv-direct',
+        serverName: 'Direct Server',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: directBlockPolicy,
+        targetLabel: 'Direct Server',
+        target: { kind: 'server', serverId: 'srv-direct' },
+      },
+    ]);
+
+    openSharedEntryMock.mockImplementation(async (target: any) => ({
+      server: { id: target.serverId, name: 'Direct Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-direct-part'],
+        primaryShareId: 'share-direct-part',
+        authorizedAt: Date.now(),
+      },
+      sessions: [{
+        sessionName: 'deck_direct_main',
+        title: 'Direct Main',
+        state: 'idle',
+        agentType: 'codex-sdk',
+      }],
+      subSessions: [],
+    }));
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await screen.findByTestId('session-pane-deck_group_main');
+
+    // 1. Group server has policy toggle despite overlapping viewer tab, and it is checked
+    const groupToggle = await screen.findByTestId('shared-private-policy-srv-group');
+    expect(groupToggle).toBeDefined();
+    const groupCheckbox = groupToggle.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(groupCheckbox.checked).toBe(true);
+
+    // 2. Open direct whole-server share
+    const directShareItem = await screen.findByTestId('server-icon-srv-direct');
+    fireEvent.click(directShareItem);
+    await screen.findByTestId('session-pane-deck_direct_main');
+
+    // Direct participant toggle is displayed, and initially unchecked
+    const directToggle = await screen.findByTestId('shared-private-policy-srv-direct');
+    expect(directToggle).toBeDefined();
+    const directCheckbox = directToggle.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(directCheckbox.checked).toBe(false);
+
+    // 3. Refresh shared entries where directBlockPolicy is updated to true
+    directBlockPolicy = true;
+    const refreshBtn = document.querySelector('.shared-entries-refresh') as HTMLButtonElement;
+    expect(refreshBtn).not.toBeNull();
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      const updatedToggle = screen.getByTestId('shared-private-policy-srv-direct');
+      const updatedCheckbox = updatedToggle.querySelector('input[type="checkbox"]') as HTMLInputElement;
+      expect(updatedCheckbox.checked).toBe(true);
+    });
+  }, 20_000);
+
   it('keeps tab-share viewer file-preview scoped, readOnly, and without Share', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-tab-view');
