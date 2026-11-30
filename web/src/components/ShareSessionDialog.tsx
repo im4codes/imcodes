@@ -36,6 +36,8 @@ interface Props {
   /** Owner-only public remote-desktop access lives inside the machine share dialog. */
   remoteDesktopAccess?: RemoteDesktopShareAccess;
   initialMachineSection?: 'account' | 'remote-desktop';
+  /** Existing shares for the source server, used to preselect active scope and show cross-scope counts. */
+  existingServerShares?: readonly ShareGrantSummary[];
 }
 
 type TargetChoice = 'current-tab' | 'server';
@@ -51,6 +53,39 @@ function getGrantDisplayName(grant: ShareGrantSummary): string {
   return grant.targetUserDisplayName?.trim() || grant.targetUserId;
 }
 
+function countActiveShares(shares: readonly ShareGrantSummary[]): number {
+  let count = 0;
+  for (const share of shares) {
+    if (share.status === 'active') count += 1;
+  }
+  return count;
+}
+
+function countActiveSharesForTarget(
+  shares: readonly ShareGrantSummary[] | undefined,
+  targetKey: string | null,
+): number {
+  if (!shares || !targetKey) return 0;
+  let count = 0;
+  for (const share of shares) {
+    if (share.status === 'active' && shareTargetKey(share.target) === targetKey) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function resolveInitialTargetChoice(
+  fixedTarget: ShareTarget | undefined,
+  existingServerShares: readonly ShareGrantSummary[] | undefined,
+  currentTabKey: string | null,
+  serverKey: string | null,
+): TargetChoice {
+  if (fixedTarget || !existingServerShares) return 'current-tab';
+  if (countActiveSharesForTarget(existingServerShares, currentTabKey) > 0) return 'current-tab';
+  return countActiveSharesForTarget(existingServerShares, serverKey) > 0 ? 'server' : 'current-tab';
+}
+
 export function ShareSessionDialog({
   target,
   onClose,
@@ -59,15 +94,31 @@ export function ShareSessionDialog({
   variant = 'session',
   remoteDesktopAccess,
   initialMachineSection = 'account',
+  existingServerShares,
 }: Props) {
   const { t } = useTranslation();
-  const [targetChoice, setTargetChoice] = useState<TargetChoice>('current-tab');
+  const fixedTargetKey = shareTargetKey(fixedTarget);
+  const currentTabTarget = useMemo<ShareTarget>(() => buildCurrentTabShareTarget(target), [
+    target.serverId,
+    target.sessionName,
+    target.subSessionDisplayName,
+    target.subSessionId,
+  ]);
+  const currentTabKey = shareTargetKey(currentTabTarget);
+  const serverTarget = useMemo<ShareTarget>(() => ({ kind: 'server', serverId: target.serverId }), [target.serverId]);
+  const serverKey = shareTargetKey(serverTarget);
+  const dialogScopeIdentity = `${fixedTargetKey ?? ''}|${currentTabKey ?? ''}|${serverKey ?? ''}`;
+
+  const [targetChoice, setTargetChoice] = useState<TargetChoice>(() => (
+    resolveInitialTargetChoice(fixedTarget, existingServerShares, currentTabKey, serverKey)
+  ));
   const [machineSection, setMachineSection] = useState<MachineShareSection>(initialMachineSection);
   const [role, setRole] = useState<ShareRole>('viewer');
   const [targetUser, setTargetUser] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [shares, setShares] = useState<ShareGrantSummary[]>([]);
+  const [syncedActiveCounts, setSyncedActiveCounts] = useState<Record<string, number>>({});
   const [sharesLoading, setSharesLoading] = useState(false);
   const [updatingShareId, setUpdatingShareId] = useState<string | null>(null);
   const [blockPrivateDevices, setBlockPrivateDevices] = useState(false);
@@ -75,26 +126,46 @@ export function ShareSessionDialog({
   const [policySaving, setPolicySaving] = useState(false);
   const accountTabRef = useRef<HTMLButtonElement>(null);
   const remoteDesktopTabRef = useRef<HTMLButtonElement>(null);
+  const loadGenerationRef = useRef(0);
+  const sharesRef = useRef<ShareGrantSummary[]>(shares);
+  sharesRef.current = shares;
+  const prevDialogScopeRef = useRef(dialogScopeIdentity);
   const hasRemoteDesktopSection = variant === 'machine' && remoteDesktopAccess !== undefined;
 
-  // ControlledNodesPanel refreshes presence in the background and recreates
-  // its inline target objects on every render. Depend on the target identity,
-  // not object identity, or the dialog continuously reloads and can overwrite
-  // a role mutation with a stale list response.
-  const fixedTargetKey = shareTargetKey(fixedTarget);
-
   const selectedTarget = useMemo<ShareTarget>(() => (
-    fixedTarget ?? (targetChoice === 'server'
-      ? { kind: 'server', serverId: target.serverId }
-      : buildCurrentTabShareTarget(target))
-  ), [
-    fixedTargetKey,
-    target.serverId,
-    target.sessionName,
-    target.subSessionDisplayName,
-    target.subSessionId,
-    targetChoice,
-  ]);
+    fixedTarget ?? (targetChoice === 'server' ? serverTarget : currentTabTarget)
+  ), [fixedTarget, fixedTargetKey, targetChoice, serverTarget, currentTabTarget]);
+  const selectedTargetKey = shareTargetKey(selectedTarget);
+
+  useEffect(() => {
+    if (prevDialogScopeRef.current === dialogScopeIdentity) return;
+    prevDialogScopeRef.current = dialogScopeIdentity;
+    loadGenerationRef.current += 1;
+    sharesRef.current = [];
+    setShares([]);
+    setSyncedActiveCounts({});
+    setError(null);
+    setTargetChoice(resolveInitialTargetChoice(fixedTarget, existingServerShares, currentTabKey, serverKey));
+  }, [dialogScopeIdentity, fixedTarget, existingServerShares, currentTabKey, serverKey]);
+
+  useEffect(() => {
+    setSyncedActiveCounts({});
+  }, [existingServerShares]);
+
+  const commitSharesForTarget = useCallback((nextShares: ShareGrantSummary[], targetKey: string | null) => {
+    sharesRef.current = nextShares;
+    setShares(nextShares);
+    if (!targetKey) return;
+    const activeCount = countActiveShares(nextShares);
+    setSyncedActiveCounts((prev) => (prev[targetKey] === activeCount ? prev : { ...prev, [targetKey]: activeCount }));
+  }, []);
+
+  const currentTabActiveCount = currentTabKey
+    ? (syncedActiveCounts[currentTabKey] ?? countActiveSharesForTarget(existingServerShares, currentTabKey))
+    : 0;
+  const serverActiveCount = serverKey
+    ? (syncedActiveCounts[serverKey] ?? countActiveSharesForTarget(existingServerShares, serverKey))
+    : 0;
 
   const targetLabel = fixedTarget
     ? target.tabLabel
@@ -109,17 +180,25 @@ export function ShareSessionDialog({
       : `share.roleHelp.${role}`);
 
   const loadShares = useCallback(async () => {
+    const generation = ++loadGenerationRef.current;
+    const requestedKey = selectedTargetKey;
     setSharesLoading(true);
     setError(null);
     try {
-      setShares(await listSharesForTarget(target.serverId, selectedTarget));
+      const fetched = await listSharesForTarget(target.serverId, selectedTarget);
+      if (generation !== loadGenerationRef.current) return;
+      commitSharesForTarget(fetched, requestedKey);
     } catch (err) {
+      if (generation !== loadGenerationRef.current) return;
+      sharesRef.current = [];
       setShares([]);
       setError(formatShareError(err));
     } finally {
-      setSharesLoading(false);
+      if (generation === loadGenerationRef.current) {
+        setSharesLoading(false);
+      }
     }
-  }, [selectedTarget, target.serverId]);
+  }, [commitSharesForTarget, selectedTarget, selectedTargetKey, target.serverId]);
 
   useEffect(() => {
     void loadShares();
@@ -177,18 +256,20 @@ export function ShareSessionDialog({
         role,
       });
       setTargetUser('');
-      setShares((current) => [share, ...current.filter((item) => item.id !== share.id)]);
+      const nextShares = [share, ...sharesRef.current.filter((item) => item.id !== share.id)];
+      commitSharesForTarget(nextShares, selectedTargetKey);
       onSharesChanged?.();
     } catch (err) {
       setError(formatShareError(err));
     } finally {
       setSubmitting(false);
     }
-  }, [onSharesChanged, role, selectedTarget, submitting, target.serverId, targetUser]);
+  }, [commitSharesForTarget, onSharesChanged, role, selectedTarget, selectedTargetKey, submitting, target.serverId, targetUser]);
 
   const replaceShare = useCallback((nextShare: ShareGrantSummary) => {
-    setShares((current) => current.map((item) => item.id === nextShare.id ? nextShare : item));
-  }, []);
+    const nextShares = sharesRef.current.map((item) => (item.id === nextShare.id ? nextShare : item));
+    commitSharesForTarget(nextShares, selectedTargetKey);
+  }, [commitSharesForTarget, selectedTargetKey]);
 
   const handleRoleChange = useCallback(async (share: ShareGrantSummary, nextRole: ShareRole) => {
     if (share.role === nextRole || updatingShareId) return;
@@ -297,6 +378,9 @@ export function ShareSessionDialog({
                     onChange={() => setTargetChoice('current-tab')}
                   />
                   <span>{t('share.target.currentTab')}</span>
+                  {currentTabActiveCount > 0 && (
+                    <span class="share-choice-count" data-testid="share-target-count-current-tab">({currentTabActiveCount})</span>
+                  )}
                 </label>
                 <label class="share-choice">
                   <input
@@ -305,6 +389,9 @@ export function ShareSessionDialog({
                     onChange={() => setTargetChoice('server')}
                   />
                   <span>{t('share.target.server')}</span>
+                  {serverActiveCount > 0 && (
+                    <span class="share-choice-count" data-testid="share-target-count-server">({serverActiveCount})</span>
+                  )}
                 </label>
               </div>
             </div>}
@@ -346,18 +433,34 @@ export function ShareSessionDialog({
 
             <div class="share-list" aria-label={t('share.list.label')}>
               <div class="share-list-title">{t('share.list.title')}</div>
+              {!fixedTarget && variant !== 'machine' && targetChoice === 'current-tab' && serverActiveCount > 0 && (
+                <button
+                  type="button"
+                  class="share-scope-hint"
+                  data-testid="share-covered-by-server-hint"
+                  onClick={() => setTargetChoice('server')}
+                >
+                  {t('share.list.coveredByServer', { count: serverActiveCount })}
+                </button>
+              )}
               {sharesLoading ? (
                 <div class="share-list-empty">{t('common.loading')}</div>
               ) : shares.length === 0 ? (
                 <div class="share-list-empty">{t('share.list.empty')}</div>
               ) : (
-                shares.map((share) => (
+                shares.map((share) => {
+                  const scopeKind = share.target?.kind ?? selectedTarget.kind;
+                  const scopeLabel = share.targetLabel?.trim()
+                    || (variant !== 'machine'
+                      ? t(scopeKind === 'server' ? 'share.target.server' : 'share.target.currentTab')
+                      : '');
+                  return (
                   <div class="share-list-row" key={share.id}>
                     <div class="share-list-main">
                       <div class="share-list-name">{getGrantDisplayName(share)}</div>
                       <div class="share-list-meta">
                         <span>{t(`share.status.${share.status}`)}</span>
-                        {share.targetLabel && <span>{share.targetLabel}</span>}
+                        {scopeLabel && <span class="share-list-scope" data-testid="share-list-scope">{scopeLabel}</span>}
                       </div>
                     </div>
                     <div class="share-list-actions">
@@ -381,7 +484,8 @@ export function ShareSessionDialog({
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
 

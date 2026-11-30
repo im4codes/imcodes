@@ -212,7 +212,8 @@
     "list": {
       "label": "協作者",
       "title": "協作者",
-      "empty": "尚無協作者"
+      "empty": "尚無協作者",
+      "coveredByServer": "整台來源伺服器已共享（{{count}} 位協作者）— 點擊切換檢視/管理"
     },
     "manage": {
       "roleFor": "{{user}} 的角色",

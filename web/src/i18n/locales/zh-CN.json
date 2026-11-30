@@ -212,7 +212,8 @@
     "list": {
       "label": "协作者",
       "title": "协作者",
-      "empty": "暂无协作者"
+      "empty": "暂无协作者",
+      "coveredByServer": "整台源服务器已共享（{{count}} 位协作者）— 点击切换查看/管理"
     },
     "manage": {
       "roleFor": "{{user}} 的角色",

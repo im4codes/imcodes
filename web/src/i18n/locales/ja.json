@@ -212,7 +212,8 @@
     "list": {
       "label": "共同作業者",
       "title": "共同作業者",
-      "empty": "共同作業者はまだいません"
+      "empty": "共同作業者はまだいません",
+      "coveredByServer": "ソースサーバー全体が既に共有中です（{{count}}件）— クリックして管理"
     },
     "manage": {
       "roleFor": "{{user}} のロール",

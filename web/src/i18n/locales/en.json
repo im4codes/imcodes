@@ -212,7 +212,8 @@
     "list": {
       "label": "Collaborators",
       "title": "Collaborators",
-      "empty": "No collaborators yet"
+      "empty": "No collaborators yet",
+      "coveredByServer": "Whole source server is already shared ({{count}} active) — click to view/manage"
     },
     "manage": {
       "roleFor": "Role for {{user}}",

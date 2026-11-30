@@ -212,7 +212,8 @@
     "list": {
       "label": "협업자",
       "title": "협업자",
-      "empty": "아직 협업자가 없습니다"
+      "empty": "아직 협업자가 없습니다",
+      "coveredByServer": "전체 원본 서버가 이미 공유 중입니다({{count}}명) — 클릭하여 보기/관리"
     },
     "manage": {
       "roleFor": "{{user}}의 역할",

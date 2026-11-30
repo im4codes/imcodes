@@ -212,7 +212,8 @@
     "list": {
       "label": "Colaboradores",
       "title": "Colaboradores",
-      "empty": "Aún no hay colaboradores"
+      "empty": "Aún no hay colaboradores",
+      "coveredByServer": "El servidor de origen completo ya está compartido ({{count}} activos) — haz clic para ver o gestionar"
     },
     "manage": {
       "roleFor": "Rol para {{user}}",

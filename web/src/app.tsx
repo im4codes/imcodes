@@ -13756,6 +13756,7 @@ function InternalMainApp() {
       {shareDialogTarget && (
         <ShareSessionDialog
           target={shareDialogTarget}
+          existingServerShares={managedShares}
           onClose={() => setShareDialogTarget(null)}
           onSharesChanged={() => void refreshManagedShares()}
         />

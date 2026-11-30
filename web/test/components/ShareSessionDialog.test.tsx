@@ -57,7 +57,7 @@ vi.mock('../../src/api.js', () => ({
 }));
 
 import { ShareSessionDialog } from '../../src/components/ShareSessionDialog.js';
-import type { ShareDialogTarget } from '../../src/tab-sharing-ui.js';
+import type { ShareDialogTarget, ShareGrantSummary } from '../../src/tab-sharing-ui.js';
 
 describe('ShareSessionDialog security warnings', () => {
   const defaultTarget: ShareDialogTarget = {
@@ -278,5 +278,228 @@ describe('ShareSessionDialog security warnings', () => {
       />
     );
     expect(screen.queryByTestId('share-private-device-toggle')).toBeNull();
+  });
+
+  it('defaults to whole-server scope when active server grants exist and current tab has none, ignoring revoked/expired grants', async () => {
+    const serverGrant: ShareGrantSummary = {
+      id: 'srv-share-1',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'participant',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+      targetLabel: null,
+    };
+    const revokedTabGrant: ShareGrantSummary = {
+      id: 'tab-revoked',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'revoked',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const expiredTabGrant: ShareGrantSummary = {
+      id: 'tab-expired',
+      targetUserId: 'carol',
+      targetUserDisplayName: 'Carol',
+      role: 'viewer',
+      status: 'expired',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+
+    apiMocks.listSharesForTarget.mockImplementation(async (_serverId, reqTarget) => (
+      reqTarget.kind === 'server' ? [serverGrant] : []
+    ));
+
+    render(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        existingServerShares={[revokedTabGrant, expiredTabGrant, serverGrant]}
+        onClose={vi.fn()}
+      />
+    );
+
+    const serverRadio = screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement;
+    const tabRadio = screen.getByRole('radio', { name: 'Current session tab' }) as HTMLInputElement;
+    expect(serverRadio.checked).toBe(true);
+    expect(tabRadio.checked).toBe(false);
+    expect(screen.getByTestId('share-target-count-server').textContent).toBe('(1)');
+    expect(screen.queryByTestId('share-target-count-current-tab')).toBeNull();
+    expect(screen.queryByTestId('share-covered-by-server-hint')).toBeNull();
+
+    await waitFor(() => {
+      expect(apiMocks.listSharesForTarget).toHaveBeenCalledWith('srv-1', { kind: 'server', serverId: 'srv-1' });
+    });
+    expect(await screen.findByText('Alice')).toBeTruthy();
+    // Missing targetLabel falls back to explicit Whole server scope badge.
+    expect(screen.getByTestId('share-list-scope').textContent).toBe('Whole server');
+  });
+
+  it('shows counts on both radios, renders row scope badges, and jumps from current-tab cross-scope hint to server', async () => {
+    const serverGrant: ShareGrantSummary = {
+      id: 'srv-share-1',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'participant',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+      targetLabel: null,
+    };
+    const tabGrant: ShareGrantSummary = {
+      id: 'tab-share-1',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+      targetLabel: null,
+    };
+
+    apiMocks.listSharesForTarget.mockImplementation(async (_serverId, reqTarget) => (
+      reqTarget.kind === 'server' ? [serverGrant] : [tabGrant]
+    ));
+
+    render(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        existingServerShares={[serverGrant, tabGrant]}
+        onClose={vi.fn()}
+      />
+    );
+
+    const tabRadio = screen.getByRole('radio', { name: /Current session tab/ }) as HTMLInputElement;
+    const serverRadio = screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement;
+    expect(tabRadio.checked).toBe(true);
+    expect(serverRadio.checked).toBe(false);
+    expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
+    expect(screen.getByTestId('share-target-count-server').textContent).toBe('(1)');
+
+    expect(await screen.findByText('Bob')).toBeTruthy();
+    expect(screen.getByTestId('share-list-scope').textContent).toBe('Current session tab');
+
+    const hintBtn = screen.getByTestId('share-covered-by-server-hint');
+    expect(hintBtn.textContent).toContain('share.list.coveredByServer(count=1)');
+    fireEvent.click(hintBtn);
+
+    expect(serverRadio.checked).toBe(true);
+    expect(screen.queryByTestId('share-covered-by-server-hint')).toBeNull();
+    expect(await screen.findByText('Alice')).toBeTruthy();
+    expect(screen.getByTestId('share-list-scope').textContent).toBe('Whole server');
+  });
+
+  it('updates live scope counts immediately on create and revoke without leaking counts across server/tab switches', async () => {
+    const serverGrant: ShareGrantSummary = {
+      id: 'srv-share-1',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const createdTabGrant: ShareGrantSummary = {
+      id: 'tab-created-1',
+      targetUserId: 'dan',
+      targetUserDisplayName: 'Dan',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+
+    apiMocks.listSharesForTarget.mockResolvedValue([]);
+    apiMocks.createShare.mockResolvedValue(createdTabGrant);
+    apiMocks.revokeShare.mockResolvedValue({ ...createdTabGrant, status: 'revoked' });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    try {
+      const view = render(
+        <ShareSessionDialog
+          variant="session"
+          target={defaultTarget}
+          existingServerShares={[
+            // Revoked server grant must NOT count as active or auto-switch to server.
+            { ...serverGrant, status: 'revoked' },
+          ]}
+          onClose={vi.fn()}
+        />
+      );
+
+      expect((screen.getByRole('radio', { name: 'Current session tab' }) as HTMLInputElement).checked).toBe(true);
+      await waitFor(() => expect(apiMocks.listSharesForTarget).toHaveBeenCalledTimes(1));
+
+      // Creating a tab share updates current-tab count immediately (0 -> 1).
+      fireEvent.input(screen.getByLabelText('share.recipient.label'), { target: { value: 'dan' } });
+      fireEvent.click(screen.getByRole('button', { name: 'share.create' }));
+      await waitFor(() => expect(apiMocks.createShare).toHaveBeenCalledTimes(1));
+      expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
+      expect(screen.getByTestId('share-list-scope').textContent).toBe('Current session tab');
+
+      // Revoking it drops current-tab count immediately back to 0.
+      fireEvent.click(screen.getByRole('button', { name: 'share.manage.revoke' }));
+      await waitFor(() => expect(apiMocks.revokeShare).toHaveBeenCalledWith('srv-1', 'tab-created-1'));
+      expect(screen.queryByTestId('share-target-count-current-tab')).toBeNull();
+
+      // Re-rendering with a server-level share for srv-1 while switching target to srv-2 must NOT leak srv-1's counts.
+      view.rerender(
+        <ShareSessionDialog
+          variant="session"
+          target={{ ...defaultTarget, serverId: 'srv-2', sessionName: 'other-session', tabLabel: 'Other tab' }}
+          existingServerShares={[serverGrant]}
+          onClose={vi.fn()}
+        />
+      );
+
+      await waitFor(() => {
+        expect(apiMocks.listSharesForTarget).toHaveBeenCalledWith('srv-2', {
+          kind: 'main',
+          serverId: 'srv-2',
+          sessionName: 'other-session',
+        });
+      });
+      expect((screen.getByRole('radio', { name: 'Current session tab' }) as HTMLInputElement).checked).toBe(true);
+      expect(screen.queryByTestId('share-target-count-server')).toBeNull();
+      expect(screen.queryByTestId('share-covered-by-server-hint')).toBeNull();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('keeps fixedTarget and machine variant unaffected (no target radios, no cross-scope hint, no session scope fallback)', async () => {
+    apiMocks.listSharesForTarget.mockResolvedValue([
+      {
+        id: 'ctl-share-1',
+        targetUserId: 'eve',
+        targetUserDisplayName: 'Eve',
+        role: 'participant',
+        status: 'active',
+        target: { kind: 'server', serverId: 'ctl-1' },
+      },
+    ]);
+
+    render(
+      <ShareSessionDialog
+        variant="machine"
+        fixedTarget={{ kind: 'server', serverId: 'ctl-1' }}
+        target={{ ...defaultTarget, serverId: 'ctl-1' }}
+        existingServerShares={[
+          {
+            id: 'ctl-share-1',
+            targetUserId: 'eve',
+            targetUserDisplayName: 'Eve',
+            role: 'participant',
+            status: 'active',
+            target: { kind: 'server', serverId: 'ctl-1' },
+          },
+        ]}
+        onClose={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText('Eve')).toBeTruthy();
+    expect(screen.queryByRole('radio', { name: /Whole server/ })).toBeNull();
+    expect(screen.queryByRole('radio', { name: /Current session tab/ })).toBeNull();
+    expect(screen.queryByTestId('share-covered-by-server-hint')).toBeNull();
+    expect(screen.queryByTestId('share-list-scope')).toBeNull();
   });
 });
