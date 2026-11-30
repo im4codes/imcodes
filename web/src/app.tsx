@@ -3587,9 +3587,26 @@ function InternalMainApp() {
     [sharedEntries],
   );
   const groupParticipantServers = useMemo<GroupParticipantServerSummary[]>(() => {
+    const participantShareServerMap = new Map<string, SharedEntrySummary>();
+    const viewerOnlyServerIds = new Set<string>();
+
+    for (const entry of sharedEntries) {
+      if (entry.status !== 'active') continue;
+      if (entry.role === 'participant') {
+        if (!participantShareServerMap.has(entry.serverId)) {
+          participantShareServerMap.set(entry.serverId, entry);
+        }
+      } else if (entry.role === 'viewer') {
+        viewerOnlyServerIds.add(entry.serverId);
+      }
+    }
+
     const byServer = new Map<string, GroupParticipantServerSummary>();
     for (const srv of servers) {
       if (srv.isOwner === false) {
+        if (viewerOnlyServerIds.has(srv.id) && !participantShareServerMap.has(srv.id)) {
+          continue;
+        }
         byServer.set(srv.id, {
           id: srv.id,
           name: srv.name || srv.id,
@@ -3598,17 +3615,16 @@ function InternalMainApp() {
         });
       }
     }
-    for (const entry of sharedEntries) {
-      if (entry.status !== 'active') continue;
-      if (entry.role !== 'participant') continue;
-      const serverInfo = servers.find((s) => s.id === entry.serverId);
-      if (serverInfo && serverInfo.isOwner !== false) {
+    for (const [serverId, entry] of participantShareServerMap.entries()) {
+      const isTrulyOwned = ownedServerIdsRef.current.has(serverId) &&
+        servers.find((s) => s.id === serverId)?.isOwner !== false;
+      if (isTrulyOwned) {
         continue;
       }
-      if (!byServer.has(entry.serverId)) {
-        byServer.set(entry.serverId, {
-          id: entry.serverId,
-          name: entry.serverName || entry.serverId,
+      if (!byServer.has(serverId)) {
+        byServer.set(serverId, {
+          id: serverId,
+          name: entry.serverName || serverId,
           isOwner: false,
           blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
         });
@@ -3620,12 +3636,8 @@ function InternalMainApp() {
     if (!selectedServerId) {
       return false;
     }
-    const serverInfo = servers.find((s) => s.id === selectedServerId);
-    if (serverInfo && serverInfo.isOwner !== false) {
-      return false;
-    }
     return groupParticipantServers.some((srv) => srv.id === selectedServerId);
-  }, [selectedServerId, servers, groupParticipantServers]);
+  }, [selectedServerId, groupParticipantServers]);
   useEffect(() => {
     if (!serversSynced || !serversLoaded || !serverOrderHydrated || !serverPinnedHydrated || servers.length === 0) return;
     const nextOrder = appendMissingServerOrder(servers, serverOrder);
@@ -5864,6 +5876,8 @@ function InternalMainApp() {
         lastHeartbeatAt: openedHeartbeat,
         statusObservedAt: openedObservedAt,
         createdAt: Date.now(),
+        isOwner: false,
+        blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
       };
       const mappedSessions: SessionInfo[] = opened.sessions.map((session) => {
         const parsed = parseMainSessionName(session.sessionName);
@@ -5942,6 +5956,8 @@ function InternalMainApp() {
               return {
                 ...server,
                 ...nextServer,
+                isOwner: server.isOwner === true ? true : false,
+                blockMyPrivateDevices: nextServer.blockMyPrivateDevices ?? server.blockMyPrivateDevices,
                 status: nextServer.status !== 'active' ? nextServer.status : (server.status ?? 'active'),
                 lastHeartbeatAt: nextServer.lastHeartbeatAt ?? server.lastHeartbeatAt,
                 statusObservedAt: nextServer.statusObservedAt ?? server.statusObservedAt,
