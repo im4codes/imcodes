@@ -24,6 +24,12 @@ export const GLOBAL_TASK_STATS_WINDOW_MS = {
 export const GLOBAL_TASK_STATS_MAX_WINDOW_MS = GLOBAL_TASK_STATS_WINDOW_MS.m1;
 export const GLOBAL_TASK_STATS_FUTURE_SKEW_MS = 60 * 1000;
 
+export const GLOBAL_TASK_ACCESS_SCOPES = ['owner', 'server_share', 'session_share', 'org_oversight'] as const;
+export type GlobalTaskAccessScope = (typeof GLOBAL_TASK_ACCESS_SCOPES)[number];
+
+export const GLOBAL_TASK_SHARE_ROLES = ['owner', 'participant', 'viewer'] as const;
+export type GlobalTaskShareRole = (typeof GLOBAL_TASK_SHARE_ROLES)[number];
+
 export interface GlobalTaskWindowStats {
   completedCount: number;
   avgDurationMs: number | null;
@@ -116,6 +122,10 @@ export interface GlobalTaskSummaryRow {
   updatedAt: number;
   isTerminal: boolean;
   needsAttention: boolean;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
+  groupId?: string;
+  groupName?: string;
 }
 
 export interface GlobalTaskBrainSummary {
@@ -127,12 +137,20 @@ export interface GlobalTaskBrainSummary {
   label: string;
   state: string;
   agentType: string;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
+  groupId?: string;
+  groupName?: string;
 }
 
 export interface GlobalTaskServerSummary {
   id: string;
   name: string;
   online: boolean;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
+  groupId?: string;
+  groupName?: string;
 }
 
 export interface GlobalTaskBrainTextEvent {

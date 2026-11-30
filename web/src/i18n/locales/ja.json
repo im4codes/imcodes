@@ -6060,7 +6060,14 @@
     "audit_label_evidence": "根拠",
     "audit_label_proposal": "修正案",
     "audit_label_tradeoffs": "トレードオフ",
-    "audit_label_raw_notice": "監査全文"
+    "audit_label_raw_notice": "監査全文",
+    "group_filter_heading": "グループ",
+    "project_filter_heading": "表示プロジェクト",
+    "scope_shared_server": "共有",
+    "scope_shared_project": "共有プロジェクト",
+    "role_participant": "参加者",
+    "role_viewer": "読み取り専用",
+    "viewer_readonly_hint": "読み取り専用アクセス"
   },
   "client_downloads": {
     "button_title": "クライアントをダウンロード",

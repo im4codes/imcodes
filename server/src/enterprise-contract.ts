@@ -83,6 +83,17 @@ export interface EnrichedTeamItem {
   displayPath?: string;
 }
 
+export interface GlobalTaskExtraAccessEntry {
+  serverId: string;
+  scope: 'full' | 'sessions';
+  /** Main session names allowed when scope is `'sessions'`. */
+  allowedBrainSessions?: readonly string[];
+  /** Extra organizational oversight is strictly read-only (`viewer`). */
+  role?: 'viewer';
+  groupId?: string;
+  groupName?: string;
+}
+
 export interface EnterpriseHostDeps {
   requireAuth: typeof import('./security/authorization.js').requireAuth;
   requireUserStatusChecks: {
@@ -142,6 +153,11 @@ export interface EnterpriseServerPlugin {
     userId: string,
     teams: Array<{ id: string; name: string; role: string }>,
   ) => Promise<EnrichedTeamItem[]>;
+  resolveGlobalTaskExtraAccess?: (
+    db: Database,
+    userId: string,
+    now: number,
+  ) => Promise<GlobalTaskExtraAccessEntry[]>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

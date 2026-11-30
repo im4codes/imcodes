@@ -9,6 +9,7 @@ import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
+import { globalTaskHub } from '../services/global-task-hub.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
   createOrUpdateShare,
@@ -549,6 +550,7 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
     createdAt: now,
   });
   void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
+  void globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId }).catch(() => {});
   return c.json({ share: managedShareView(share, targetUser, wantsExecGrant) }, share.createdAt === now ? 201 : 200);
 });
 
@@ -583,6 +585,7 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
     createdAt: now,
   });
   void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
+  void globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId }).catch(() => {});
   return c.json({ share: managedShareView(share, await resolveUserByIdentifier(c.env.DB as Database, share.targetUserId), execGranted) });
 });
 
@@ -604,6 +607,7 @@ tabSharingRoutes.delete('/server/:serverId/shares/:shareId', requireAuth(), asyn
     createdAt: now,
   });
   void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
+  void globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId }).catch(() => {});
   await pauseRevokedSharedCronJobs(c.env.DB, { serverId, userId: share.targetUserId, now });
   return c.json({ share: managedShareView(share, await resolveUserByIdentifier(c.env.DB as Database, share.targetUserId)) });
 });

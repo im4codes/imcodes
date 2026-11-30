@@ -3736,4 +3736,193 @@ describe('GlobalTaskModeView', () => {
     expect(screen.getByTestId('task-mode-card-tsk_dep_needs_input').querySelector('.global-task-status-badge')?.textContent).toBe('Working');
     expect(screen.queryByTestId('task-mode-scheduling-tsk_dep_needs_input')).toBeNull();
   });
+
+  it('renders shared server/project/group filters, persists hidden projects, and enforces viewer read-only vs participant vs owner controls', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const onJumpToSession = vi.fn();
+
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={onJumpToSession}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+    });
+
+    const now = Date.now();
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-view',
+            name: 'Oversight Node',
+            online: true,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+          {
+            id: 'srv-part',
+            name: 'Shared Project Host',
+            online: true,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-view',
+            serverName: 'Oversight Node',
+            serverOnline: true,
+            sessionName: 'deck_ops_brain',
+            projectName: 'ops-repo',
+            label: 'Ops Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Shared Project Host',
+            serverOnline: true,
+            sessionName: 'deck_proj_part_brain',
+            projectName: 'shared-app',
+            label: 'Shared App Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-view',
+            serverName: 'Oversight Node',
+            serverOnline: true,
+            projectName: 'ops-repo',
+            brainSession: 'deck_ops_brain',
+            brainLabel: 'Ops Brain',
+            taskId: 'tsk_viewer_1',
+            title: 'Read-only oversight task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 10_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Shared Project Host',
+            serverOnline: true,
+            projectName: 'shared-app',
+            brainSession: 'deck_proj_part_brain',
+            brainLabel: 'Shared App Brain',
+            taskId: 'tsk_part_1',
+            title: 'Participant shared task',
+            status: 'passed',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 2, audited: 2 },
+            createdAt: now - 20_000,
+            updatedAt: now - 500,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        mutedServerIds: [],
+      });
+    });
+
+    // Viewer card shows scope/group + Read-only chip and NEVER renders reply button
+    expect(screen.getByTestId('task-mode-share-scope-tsk_viewer_1').textContent).toBe('Ops Dept');
+    expect(screen.getByTestId('task-mode-viewer-tsk_viewer_1').textContent).toBe('Read-only');
+    expect(screen.queryByTestId('task-mode-reply-tsk_viewer_1')).toBeNull();
+
+    // Participant card shows shared project badge AND allows Reply, while withholding Close/Cancel in context menu
+    expect(screen.getByTestId('task-mode-share-scope-tsk_part_1').textContent).toBe('Shared project');
+    expect(screen.getByTestId('task-mode-reply-tsk_part_1')).toBeTruthy();
+
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_viewer_1'), { clientX: 50, clientY: 50 });
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_viewer_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-reply-tsk_viewer_1')).toBeNull();
+    expect(screen.getByTestId('task-mode-ctx-brief-tsk_viewer_1')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-ctx-open-tsk_viewer_1')).toBeTruthy();
+
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_part_1'), { clientX: 60, clientY: 60 });
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_part_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-done-tsk_part_1')).toBeNull();
+    expect(screen.getByTestId('task-mode-ctx-reply-tsk_part_1')).toBeTruthy();
+
+    // Filter menu exposes Server, Group, and Project toggles; unchecking a project hides its tasks while keeping checkbox toggleable
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect(screen.getByTestId('task-mode-group-toggle-grp-ops')).toBeTruthy();
+    const projToggle = screen.getByTestId('task-mode-project-toggle-srv-part-deck_proj_part_brain') as HTMLInputElement;
+    expect(projToggle.checked).toBe(true);
+    fireEvent.click(projToggle);
+    expect(projToggle.checked).toBe(false);
+    expect(screen.queryByTestId('task-mode-card-tsk_part_1')).toBeNull();
+    expect(screen.getByTestId('task-mode-card-tsk_viewer_1')).toBeTruthy();
+
+    // Re-checking project restores task immediately
+    fireEvent.click(screen.getByTestId('task-mode-project-toggle-srv-part-deck_proj_part_brain'));
+    expect(screen.getByTestId('task-mode-card-tsk_part_1')).toBeTruthy();
+
+    // Pure viewer-only state hides + Add / Dispatch button completely
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 1000,
+        servers: [
+          {
+            id: 'srv-view',
+            name: 'Oversight Node',
+            online: true,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-view',
+            serverName: 'Oversight Node',
+            serverOnline: true,
+            sessionName: 'deck_ops_brain',
+            projectName: 'ops-repo',
+            label: 'Ops Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            groupId: 'grp-ops',
+            groupName: 'Ops Dept',
+          },
+        ],
+        tasks: [],
+        mutedServerIds: [],
+      });
+    });
+    expect(screen.queryByTestId('task-mode-add-brain-btn')).toBeNull();
+  });
 });

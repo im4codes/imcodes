@@ -13,11 +13,13 @@ import {
 import { SESSION_SEND_DELIVERY_MODES } from '@shared/session-send-delivery.js';
 import { configure as configureApi, configureApiKey, clearApiKey } from '../src/api.js';
 import {
+  brainKey,
   clearGlobalTaskModeSessionState,
   clearTaskModeOpenPersistence,
   computeDefaultMutedServerIds,
   formatTaskJumpQuote,
   formatTaskReplyMessage,
+  GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY,
   GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY,
   GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY,
   GlobalTaskModeStore,
@@ -1092,5 +1094,97 @@ describe('task mode open-state persistence', () => {
     expect(matchesPendingTaskQuoteTarget(pending, 'srv-2', 'deck_sub_brain2')).toBe(true);
     expect(matchesPendingTaskQuoteTarget(pending, 'srv-2', 'deck_sub_other', 'brain2')).toBe(true);
     expect(matchesPendingTaskQuoteTarget(pending, 'srv-2', 'deck_other')).toBe(false);
+  });
+
+  it('persists mutedProjectKeys, toggles department groups, clears on logout, and respects muted projects & share roles in quick dispatch', () => {
+    const store = new GlobalTaskModeStore();
+    const s1: GlobalTaskServerSummary = {
+      id: 'srv-grp-1',
+      name: 'Eng Node 1',
+      online: true,
+      accessScope: 'org_oversight',
+      shareRole: 'viewer',
+      groupId: 'grp-eng',
+      groupName: 'Engineering',
+    };
+    const s2: GlobalTaskServerSummary = {
+      id: 'srv-grp-2',
+      name: 'Eng Node 2',
+      online: true,
+      accessScope: 'server_share',
+      shareRole: 'participant',
+      groupId: 'grp-eng',
+      groupName: 'Engineering',
+    };
+    // Exercise public store snapshot path cleanly
+    (store as any).applySnapshot({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 5_000,
+      servers: [s1, s2],
+      brains: [
+        {
+          serverId: 'srv-grp-1',
+          serverName: 'Eng Node 1',
+          serverOnline: true,
+          sessionName: 'deck_a_brain',
+          projectName: 'alpha',
+          label: 'Alpha',
+          state: 'idle',
+          agentType: 'claude-code',
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-eng',
+          groupName: 'Engineering',
+        },
+        {
+          serverId: 'srv-grp-2',
+          serverName: 'Eng Node 2',
+          serverOnline: true,
+          sessionName: 'deck_b_brain',
+          projectName: 'beta',
+          label: 'Beta',
+          state: 'idle',
+          agentType: 'claude-code',
+          accessScope: 'server_share',
+          shareRole: 'participant',
+          groupId: 'grp-eng',
+          groupName: 'Engineering',
+        },
+      ],
+      tasks: [],
+    });
+
+    const mutedProjKey = brainKey('srv-grp-1', 'deck_a_brain');
+    store.toggleMutedProject(mutedProjKey);
+    expect(store.getState().mutedProjectKeys).toEqual([mutedProjKey]);
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)!)).toEqual([mutedProjKey]);
+
+    const reloaded = new GlobalTaskModeStore();
+    expect(reloaded.getState().mutedProjectKeys).toEqual([mutedProjKey]);
+
+    const quick = resolveQuickDispatchBrains(
+      [
+        { serverId: 'srv-grp-1', sessionName: 'deck_a_brain', label: 'Alpha', projectName: 'alpha' },
+        { serverId: 'srv-grp-2', sessionName: 'deck_b_brain', label: 'Beta', projectName: 'beta' },
+      ],
+      [],
+      store.getState().brains,
+      [],
+      undefined,
+      store.getState().mutedProjectKeys,
+    );
+    expect(quick.map((b) => b.sessionName)).toEqual(['deck_b_brain']);
+    expect(quick[0]?.shareRole).toBe('participant');
+    expect(quick[0]?.groupId).toBe('grp-eng');
+
+    // Toggle entire department group off then on
+    store.toggleMutedGroup('grp-eng');
+    expect(store.getState().mutedServerIds.sort()).toEqual(['srv-grp-1', 'srv-grp-2']);
+    store.toggleMutedGroup('grp-eng');
+    expect(store.getState().mutedServerIds).toEqual([]);
+
+    store.clearSessionState();
+    expect(store.getState().mutedProjectKeys).toEqual([]);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBeNull();
   });
 });

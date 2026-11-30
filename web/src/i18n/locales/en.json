@@ -6060,7 +6060,14 @@
     "audit_label_evidence": "Evidence",
     "audit_label_proposal": "Fix proposal",
     "audit_label_tradeoffs": "Trade-offs",
-    "audit_label_raw_notice": "Full audit reply"
+    "audit_label_raw_notice": "Full audit reply",
+    "group_filter_heading": "Groups",
+    "project_filter_heading": "Visible projects",
+    "scope_shared_server": "Shared",
+    "scope_shared_project": "Shared project",
+    "role_participant": "Participant",
+    "role_viewer": "Read-only",
+    "viewer_readonly_hint": "Read-only access"
   },
   "client_downloads": {
     "button_title": "Download clients",

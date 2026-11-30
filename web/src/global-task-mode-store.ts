@@ -8,12 +8,14 @@ import {
   isGlobalTaskWithinSyncWindow,
   type CloudDocLiveOpEvent,
   type CloudDocUpdatedEvent,
+  type GlobalTaskAccessScope,
   type GlobalTaskBrainSummary,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskCompletionStats,
   type GlobalTaskNotificationEvent,
   type GlobalTaskServerFrame,
   type GlobalTaskServerSummary,
+  type GlobalTaskShareRole,
   type GlobalTaskSnapshotResponse,
   type GlobalTaskSummaryRow,
 } from '@shared/global-task-mode.js';
@@ -27,6 +29,7 @@ import { isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
 
 export const GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY = 'imcodes.global-task-mode.muted-servers';
+export const GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY = 'imcodes.global-task-mode.muted-projects';
 export const GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY = 'imcodes.global-task-mode.pinned-brains';
 export const GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY = 'imcodes.global-task-mode.recent-brains';
 export const TASK_MODE_OPEN_STORAGE_KEY = 'imcodes:task-mode-open';
@@ -64,6 +67,10 @@ export interface GlobalTaskQuickDispatchBrain {
   lastUsedAt?: number;
   serverPinned?: boolean;
   sessionPinned?: boolean;
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
+  groupId?: string;
+  groupName?: string;
 }
 
 export interface GlobalTaskQuickDispatchPinContext {
@@ -84,6 +91,7 @@ export interface GlobalTaskModeState {
   servers: GlobalTaskServerSummary[];
   stats: GlobalTaskCompletionStats | null;
   mutedServerIds: string[];
+  mutedProjectKeys: string[];
   pinnedBrains: GlobalTaskPinnedBrain[];
   recentBrains: GlobalTaskRecentBrain[];
   latestBrainTexts: Record<string, GlobalTaskBrainTextEvent>;
@@ -160,6 +168,12 @@ function hasStoredMutedServerFilter(): boolean {
 
 function loadMutedServerIds(): string[] {
   const raw = readStorageJson<unknown>(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY, []);
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim()))];
+}
+
+function loadMutedProjectKeys(): string[] {
+  const raw = readStorageJson<unknown>(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY, []);
   if (!Array.isArray(raw)) return [];
   return [...new Set(raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim()))];
 }
@@ -426,18 +440,22 @@ export function resolveQuickDispatchBrains(
   brainsFromSnapshot: readonly GlobalTaskBrainSummary[],
   mutedServerIds: readonly string[],
   pinCtx?: GlobalTaskQuickDispatchPinContext,
+  mutedProjectKeys?: readonly string[],
 ): GlobalTaskQuickDispatchBrain[] {
   const mutedSet = new Set(mutedServerIds);
+  const mutedProjects = new Set(mutedProjectKeys ?? []);
   const liveByKey = new Map<string, GlobalTaskBrainSummary>();
   for (const b of brainsFromSnapshot) {
-    if (mutedSet.has(b.serverId)) continue;
-    liveByKey.set(brainKey(b.serverId, b.sessionName), b);
+    const key = brainKey(b.serverId, b.sessionName);
+    if (mutedSet.has(b.serverId) || mutedProjects.has(key)) continue;
+    liveByKey.set(key, b);
   }
 
   const recentByKey = new Map<string, GlobalTaskRecentBrain>();
   for (const r of recent) {
-    if (mutedSet.has(r.serverId)) continue;
-    recentByKey.set(brainKey(r.serverId, r.sessionName), r);
+    const key = brainKey(r.serverId, r.sessionName);
+    if (mutedSet.has(r.serverId) || mutedProjects.has(key)) continue;
+    recentByKey.set(key, r);
   }
 
   const pinnedIndexByKey = new Map<string, number>();
@@ -449,8 +467,8 @@ export function resolveQuickDispatchBrains(
     pinnedFlag: boolean,
     recentFlag: boolean,
   ) => {
-    if (mutedSet.has(entry.serverId)) return;
     const key = brainKey(entry.serverId, entry.sessionName);
+    if (mutedSet.has(entry.serverId) || mutedProjects.has(key)) return;
     if (seen.has(key)) return;
     const isServerPinned = Boolean(pinCtx?.pinnedServerIds?.has(entry.serverId));
     const isSessionPinned = pinnedFlag || Boolean(pinCtx?.pinnedSessionNames?.has(entry.sessionName));
@@ -475,6 +493,10 @@ export function resolveQuickDispatchBrains(
       recent: recentFlag || recentByKey.has(key),
       serverPinned: isServerPinned,
       sessionPinned: isSessionPinned,
+      ...(live?.accessScope ? { accessScope: live.accessScope } : {}),
+      ...(live?.shareRole ? { shareRole: live.shareRole } : {}),
+      ...(live?.groupId ? { groupId: live.groupId } : {}),
+      ...(live?.groupName ? { groupName: live.groupName } : {}),
       ...(entry.lastUsedAt ?? recentEntry?.lastUsedAt ? { lastUsedAt: entry.lastUsedAt ?? recentEntry?.lastUsedAt } : {}),
     });
   };
@@ -588,6 +610,7 @@ export class GlobalTaskModeStore {
       servers: [],
       stats: null,
       mutedServerIds: loadMutedServerIds(),
+      mutedProjectKeys: loadMutedProjectKeys(),
       pinnedBrains: this.pinnedBrainsPayload?.v ?? [],
       recentBrains: loadRecentBrains(),
       latestBrainTexts: {},
@@ -1098,6 +1121,39 @@ export class GlobalTaskModeStore {
     this.setMutedServerIds(next);
   }
 
+  setMutedProjectKeys(projectKeys: readonly string[]): void {
+    const nextMuted = [...new Set(projectKeys.map((key) => key.trim()).filter(Boolean))];
+    writeStorageJson(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY, nextMuted);
+    this.setState({ mutedProjectKeys: nextMuted });
+  }
+
+  toggleMutedProject(projectKey: string): void {
+    const trimmed = projectKey.trim();
+    if (!trimmed) return;
+    const exists = this.state.mutedProjectKeys.includes(trimmed);
+    const next = exists
+      ? this.state.mutedProjectKeys.filter((k) => k !== trimmed)
+      : [...this.state.mutedProjectKeys, trimmed];
+    this.setMutedProjectKeys(next);
+  }
+
+  toggleMutedGroup(groupId: string): void {
+    const trimmed = groupId.trim();
+    if (!trimmed) return;
+    const groupServerIds = this.state.servers
+      .filter((s) => s.groupId === trimmed)
+      .map((s) => s.id);
+    if (groupServerIds.length === 0) return;
+    const mutedSet = new Set(this.state.mutedServerIds);
+    const allEnabled = groupServerIds.every((id) => !mutedSet.has(id));
+    if (allEnabled) {
+      for (const id of groupServerIds) mutedSet.add(id);
+    } else {
+      for (const id of groupServerIds) mutedSet.delete(id);
+    }
+    this.setMutedServerIds([...mutedSet]);
+  }
+
   togglePinnedBrain(entry: GlobalTaskPinnedBrain): void {
     const serverId = entry.serverId.trim();
     const sessionName = entry.sessionName.trim();
@@ -1241,6 +1297,7 @@ export class GlobalTaskModeStore {
     try {
       if (typeof localStorage !== 'undefined') {
         localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
+        localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
         localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
         localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);
       }
@@ -1258,6 +1315,7 @@ export class GlobalTaskModeStore {
       servers: [],
       stats: null,
       mutedServerIds: [],
+      mutedProjectKeys: [],
       pinnedBrains: [],
       recentBrains: [],
       latestBrainTexts: {},

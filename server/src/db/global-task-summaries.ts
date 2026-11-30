@@ -12,11 +12,13 @@ import {
   normalizeGlobalChecklist,
   normalizeGlobalTaskAuditSummary,
   normalizeGlobalTaskSchedulingSummary,
+  type GlobalTaskAccessScope,
   type GlobalTaskAuditSummary,
   type GlobalTaskBrainSummary,
   type GlobalTaskChecklistProgress,
   type GlobalTaskSchedulingSummary,
   type GlobalTaskServerSummary,
+  type GlobalTaskShareRole,
   type GlobalTaskSnapshotResponse,
   type GlobalTaskSummaryRow,
 } from '../../../shared/global-task-mode.js';
@@ -27,8 +29,11 @@ import {
   isInternalSessionDisplayValue,
   pickReadableSessionDisplay,
 } from '../../../shared/session-display.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import { filterActiveUsers, isUserActive } from '../security/user-status.js';
 import type { Database } from './client.js';
 import { getFullServersByUserId, type DbServer, type DbSession } from './queries.js';
+import { listActiveSharesForUser, shareTargetSessionName } from './tab-sharing.js';
 
 export interface GlobalTaskSummaryUpsertInput {
   serverId: string;
@@ -128,6 +133,90 @@ function cleanModelOptional(value: string | null | undefined): string | undefine
   return trimmed;
 }
 
+export interface ResolvedGlobalTaskServerAccess {
+  server: DbServer;
+  scope: 'full' | 'sessions';
+  accessScope: GlobalTaskAccessScope;
+  shareRole: GlobalTaskShareRole;
+  allowedBrainSessions?: Set<string>;
+  sessionRoles?: Map<string, GlobalTaskShareRole>;
+  groupId?: string;
+  groupName?: string;
+}
+
+function higherShareRole(a: GlobalTaskShareRole, b: GlobalTaskShareRole): GlobalTaskShareRole {
+  const rank: Record<GlobalTaskShareRole, number> = { owner: 3, participant: 2, viewer: 1 };
+  return rank[a] >= rank[b] ? a : b;
+}
+
+function isRowAllowedByAccess(
+  access: Pick<ResolvedGlobalTaskServerAccess, 'scope' | 'allowedBrainSessions'> | undefined,
+  brainSession: string | null | undefined,
+): boolean {
+  if (!access) return false;
+  if (access.scope === 'full') return true;
+  const trimmed = typeof brainSession === 'string' ? brainSession.trim() : '';
+  return Boolean(trimmed && access.allowedBrainSessions?.has(trimmed));
+}
+
+function buildMetaAccessFields(
+  access: ResolvedGlobalTaskServerAccess,
+  sessionName?: string,
+): {
+  accessScope?: GlobalTaskAccessScope;
+  shareRole?: GlobalTaskShareRole;
+  groupId?: string;
+  groupName?: string;
+} {
+  const effectiveRole = (sessionName ? access.sessionRoles?.get(sessionName) : undefined) ?? access.shareRole;
+  const includeScope = access.accessScope !== 'owner' || effectiveRole !== 'owner';
+  return {
+    ...(includeScope ? { accessScope: access.accessScope, shareRole: effectiveRole } : {}),
+    ...(access.groupId ? { groupId: access.groupId } : {}),
+    ...(access.groupName ? { groupName: access.groupName } : {}),
+  };
+}
+
+function buildScopedSummaryPredicate(
+  accesses: readonly ResolvedGlobalTaskServerAccess[],
+): { whereSql: string; params: unknown[] } {
+  const fullIds: string[] = [];
+  const scopedEntries: Array<{ serverId: string; sessions: string[] }> = [];
+  for (const access of accesses) {
+    if (access.scope === 'full') {
+      fullIds.push(access.server.id);
+    } else {
+      const sessions = [...(access.allowedBrainSessions ?? [])];
+      if (sessions.length > 0) {
+        scopedEntries.push({ serverId: access.server.id, sessions });
+      }
+    }
+  }
+  if (scopedEntries.length === 0) {
+    const placeholders = fullIds.map((_, idx) => `$${idx + 1}`).join(', ');
+    return { whereSql: `server_id IN (${placeholders})`, params: fullIds };
+  }
+  const params: unknown[] = [];
+  const clauses: string[] = [];
+  if (fullIds.length > 0) {
+    const ph = fullIds.map((id) => {
+      params.push(id);
+      return `$${params.length}`;
+    }).join(', ');
+    clauses.push(`server_id IN (${ph})`);
+  }
+  for (const entry of scopedEntries) {
+    params.push(entry.serverId);
+    const srvPh = `$${params.length}`;
+    const sesPh = entry.sessions.map((s) => {
+      params.push(s);
+      return `$${params.length}`;
+    }).join(', ');
+    clauses.push(`(server_id = ${srvPh} AND brain_session IN (${sesPh}))`);
+  }
+  return { whereSql: `(${clauses.join(' OR ')})`, params };
+}
+
 function mapRawSummaryRow(
   row: RawSummaryRow,
   serverMeta: { name: string; online: boolean },
@@ -207,6 +296,187 @@ export async function emitGlobalTaskPgNotify(db: Database | null | undefined, pa
 export async function resolveAuthorizedFullServersForUser(db: Database, userId: string): Promise<DbServer[]> {
   const servers = await getFullServersByUserId(db, userId);
   return servers.filter((server) => server.revoked_at == null && server.node_role !== NODE_ROLE.CONTROLLED);
+}
+
+/**
+ * Resolve ALL Global Task Mode server/session accesses for `userId`:
+ * - Owned & team-group FULL servers (`owner`)
+ * - Active `server_shares` (FULL server for `participant` / `viewer`)
+ * - Active `session_shares` (`scope: 'sessions'`, scoped strictly to shared main Brain sessions)
+ * - Optional plugin `resolveGlobalTaskExtraAccess` (strictly read-only `viewer` oversight unless direct share/owner grants more)
+ *
+ * Strictly excludes revoked/controlled servers, disabled actors, and disabled server owners.
+ * NEVER widen `resolveAuthorizedFullServersForUser` with shares (control routes in `task-pairs.ts` rely on owner/member-only semantics).
+ */
+export async function resolveGlobalTaskAccessForUser(
+  db: Database,
+  userId: string,
+  now: number = Date.now(),
+): Promise<ResolvedGlobalTaskServerAccess[]> {
+  if (!userId || !(await isUserActive(db, userId))) return [];
+
+  const byServer = new Map<string, ResolvedGlobalTaskServerAccess>();
+  const ownedOrTeamServers = await resolveAuthorizedFullServersForUser(db, userId);
+  const nonSelfOwnedOwnerIds = [...new Set(
+    ownedOrTeamServers.filter((s) => s.user_id !== userId).map((s) => s.user_id),
+  )];
+  const activeNonSelfOwners = nonSelfOwnedOwnerIds.length > 0
+    ? await filterActiveUsers(db, nonSelfOwnedOwnerIds)
+    : new Set<string>();
+
+  for (const s of ownedOrTeamServers) {
+    if (s.user_id !== userId && !activeNonSelfOwners.has(s.user_id)) continue;
+    byServer.set(s.id, {
+      server: s,
+      scope: 'full',
+      accessScope: 'owner',
+      shareRole: 'owner',
+    });
+  }
+
+  const activeShares = await listActiveSharesForUser(db, userId, now).catch(() => []);
+  const relevantShares = activeShares.filter((share) => {
+    if (share.target.kind === 'server') return true;
+    if (share.target.kind === 'main') {
+      const sessionName = shareTargetSessionName(share.target);
+      return Boolean(sessionName && !sessionName.startsWith('deck_sub_'));
+    }
+    return false;
+  });
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const extraEntries = plugin?.resolveGlobalTaskExtraAccess
+    ? await plugin.resolveGlobalTaskExtraAccess(db, userId, now).catch(() => [])
+    : [];
+
+  const missingServerIds = [...new Set([
+    ...relevantShares.map((s) => s.serverId),
+    ...extraEntries.map((e) => e.serverId),
+  ])].filter((id) => Boolean(id) && !byServer.has(id));
+
+  const extraServerMap = new Map<string, DbServer>();
+  if (missingServerIds.length > 0) {
+    const serverRows = await db.query<DbServer>(
+      'SELECT * FROM servers WHERE id = ANY($1::text[])',
+      [missingServerIds],
+    );
+    const validRows = serverRows.filter((s) => s.revoked_at == null && s.node_role !== NODE_ROLE.CONTROLLED);
+    const ownerIds = [...new Set(validRows.map((s) => s.user_id).filter((id) => id !== userId))];
+    const activeOwners = ownerIds.length > 0 ? await filterActiveUsers(db, ownerIds) : new Set<string>();
+    for (const s of validRows) {
+      if (s.user_id !== userId && !activeOwners.has(s.user_id)) continue;
+      extraServerMap.set(s.id, s);
+    }
+  }
+
+  for (const share of relevantShares) {
+    const existing = byServer.get(share.serverId);
+    if (existing?.accessScope === 'owner') continue;
+    const server = existing?.server ?? extraServerMap.get(share.serverId);
+    if (!server) continue;
+
+    if (share.target.kind === 'server') {
+      const role: GlobalTaskShareRole = share.role === 'participant' ? 'participant' : 'viewer';
+      byServer.set(share.serverId, {
+        server,
+        scope: 'full',
+        accessScope: 'server_share',
+        shareRole: existing ? higherShareRole(existing.shareRole, role) : role,
+      });
+      continue;
+    }
+
+    const sessionName = shareTargetSessionName(share.target);
+    if (!sessionName) continue;
+    const role: GlobalTaskShareRole = share.role === 'participant' ? 'participant' : 'viewer';
+
+    if (existing?.scope === 'full') {
+      const sessionRoles = existing.sessionRoles ?? new Map<string, GlobalTaskShareRole>();
+      const prevSessionRole = sessionRoles.get(sessionName) ?? existing.shareRole;
+      sessionRoles.set(sessionName, higherShareRole(prevSessionRole, role));
+      existing.sessionRoles = sessionRoles;
+      continue;
+    }
+
+    const entry: ResolvedGlobalTaskServerAccess = existing ?? {
+      server,
+      scope: 'sessions',
+      accessScope: 'session_share',
+      shareRole: role,
+      allowedBrainSessions: new Set<string>(),
+      sessionRoles: new Map<string, GlobalTaskShareRole>(),
+    };
+    entry.allowedBrainSessions ??= new Set<string>();
+    entry.allowedBrainSessions.add(sessionName);
+    entry.sessionRoles ??= new Map<string, GlobalTaskShareRole>();
+    const prevRole = entry.sessionRoles.get(sessionName);
+    entry.sessionRoles.set(sessionName, prevRole ? higherShareRole(prevRole, role) : role);
+    entry.shareRole = higherShareRole(entry.shareRole, role);
+    byServer.set(share.serverId, entry);
+  }
+
+  for (const extra of extraEntries) {
+    const serverId = cleanStr(extra.serverId);
+    if (!serverId) continue;
+    const existing = byServer.get(serverId);
+    const server = existing?.server ?? extraServerMap.get(serverId);
+    if (!server) continue;
+
+    const cleanSessions = [...new Set(
+      (extra.allowedBrainSessions ?? []).map((s) => cleanStr(s)).filter((s) => Boolean(s) && !s.startsWith('deck_sub_')),
+    )];
+    if (extra.scope === 'sessions' && cleanSessions.length === 0) continue;
+
+    const groupId = cleanOptionalStr(extra.groupId);
+    const groupName = cleanOptionalStr(extra.groupName);
+
+    if (!existing) {
+      byServer.set(serverId, {
+        server,
+        scope: extra.scope,
+        accessScope: 'org_oversight',
+        shareRole: 'viewer',
+        ...(extra.scope === 'sessions' ? { allowedBrainSessions: new Set(cleanSessions) } : {}),
+        ...(groupId ? { groupId } : {}),
+        ...(groupName ? { groupName } : {}),
+      });
+      continue;
+    }
+
+    if (groupId && !existing.groupId) existing.groupId = groupId;
+    if (groupName && !existing.groupName) existing.groupName = groupName;
+
+    if (existing.accessScope === 'owner' || (existing.scope === 'full' && existing.accessScope === 'server_share')) {
+      continue;
+    }
+
+    if (existing.scope === 'sessions' && extra.scope === 'full') {
+      // Preserve explicit participant role ONLY for directly shared sessions while expanding read-only oversight.
+      const prevSessions = existing.allowedBrainSessions ?? new Set<string>();
+      const preservedRoles = new Map<string, GlobalTaskShareRole>();
+      for (const ses of prevSessions) {
+        preservedRoles.set(ses, existing.sessionRoles?.get(ses) ?? existing.shareRole);
+      }
+      existing.scope = 'full';
+      existing.shareRole = 'viewer';
+      existing.allowedBrainSessions = undefined;
+      existing.sessionRoles = preservedRoles;
+      continue;
+    }
+
+    if (existing.scope === 'sessions' && extra.scope === 'sessions') {
+      existing.allowedBrainSessions ??= new Set<string>();
+      existing.sessionRoles ??= new Map<string, GlobalTaskShareRole>();
+      for (const ses of cleanSessions) {
+        existing.allowedBrainSessions.add(ses);
+        if (!existing.sessionRoles.has(ses)) {
+          existing.sessionRoles.set(ses, 'viewer');
+        }
+      }
+    }
+  }
+
+  return [...byServer.values()];
 }
 
 export async function getServerMetaForGlobalTask(
@@ -489,6 +759,7 @@ async function enrichSchedulingCompletedDeps(
   db: Database,
   tasks: GlobalTaskSummaryRow[],
   knownStatusByKey?: ReadonlyMap<string, string>,
+  accessByServerId?: ReadonlyMap<string, ResolvedGlobalTaskServerAccess>,
 ): Promise<void> {
   const waitingTasks = tasks.filter((task) => !task.isTerminal && task.scheduling?.dependsOn?.length);
   if (waitingTasks.length === 0) return;
@@ -533,8 +804,11 @@ async function enrichSchedulingCompletedDeps(
   const missingTaskIds = [...new Set([...missingDepsByServer.values()].flatMap((set) => [...set]))];
   const srvPlaceholders = missingServerIds.map((_, idx) => `$${idx + 1}`).join(', ');
   const tskPlaceholders = missingTaskIds.map((_, idx) => `$${missingServerIds.length + idx + 1}`).join(', ');
-  const depRows = await db.query<{ server_id: string; task_id: string; status: string }>(
-    `SELECT server_id, task_id, status
+  const needsSessionColumn = Boolean(
+    accessByServerId && missingServerIds.some((id) => accessByServerId.get(id)?.scope === 'sessions'),
+  );
+  const depRows = await db.query<{ server_id: string; task_id: string; status: string; brain_session?: string | null }>(
+    `SELECT server_id, task_id, status${needsSessionColumn ? ', brain_session' : ''}
        FROM global_task_pair_summaries
       WHERE server_id IN (${srvPlaceholders})
         AND task_id IN (${tskPlaceholders})`,
@@ -542,6 +816,12 @@ async function enrichSchedulingCompletedDeps(
   );
   const queriedStatusByKey = new Map<string, string>();
   for (const row of depRows) {
+    if (accessByServerId) {
+      const access = accessByServerId.get(row.server_id);
+      if (access && access.scope === 'sessions' && !isRowAllowedByAccess(access, row.brain_session)) {
+        continue;
+      }
+    }
     queriedStatusByKey.set(`${row.server_id}\u0000${row.task_id}`, String(row.status || ''));
   }
 
@@ -605,25 +885,31 @@ export async function getGlobalTaskSummaryForServerTask(
   return mapped;
 }
 
-export async function listGlobalTaskSnapshotForUser(
+export async function listGlobalTaskSnapshotWithAccessForUser(
   db: Database,
   userId: string,
   mutedServerIds?: readonly string[],
-): Promise<GlobalTaskSnapshotResponse> {
-  const authorizedServers = await resolveAuthorizedFullServersForUser(db, userId);
-  const servers: GlobalTaskServerSummary[] = authorizedServers.map((s) => ({
-    id: s.id,
-    name: s.name || s.id,
-    online: s.status === 'online',
+): Promise<{ snapshot: GlobalTaskSnapshotResponse; accesses: ResolvedGlobalTaskServerAccess[] }> {
+  const ts = Date.now();
+  const accesses = await resolveGlobalTaskAccessForUser(db, userId, ts);
+  const servers: GlobalTaskServerSummary[] = accesses.map((access) => ({
+    id: access.server.id,
+    name: access.server.name || access.server.id,
+    online: access.server.status === 'online',
+    ...buildMetaAccessFields(access),
   }));
+  const accessByServerId = new Map(accesses.map((a) => [a.server.id, a]));
   const serverMetaById = new Map(servers.map((s) => [s.id, { name: s.name, online: s.online }]));
 
   const mutedSet = new Set((mutedServerIds ?? []).map((id) => cleanStr(id)).filter(Boolean));
-  const activeServerIds = servers.filter((s) => !mutedSet.has(s.id)).map((s) => s.id);
-  const ts = Date.now();
+  const activeAccesses = accesses.filter((a) => !mutedSet.has(a.server.id));
+  const activeServerIds = activeAccesses.map((a) => a.server.id);
 
   if (activeServerIds.length === 0) {
-    return { tasks: [], brains: [], servers, stats: emptyGlobalTaskCompletionStats(), ts };
+    return {
+      snapshot: { tasks: [], brains: [], servers, stats: emptyGlobalTaskCompletionStats(), ts },
+      accesses,
+    };
   }
 
   const serverPlaceholders = activeServerIds.map((_, idx) => `$${idx + 1}`).join(', ');
@@ -640,6 +926,8 @@ export async function listGlobalTaskSnapshotForUser(
   const brains: GlobalTaskBrainSummary[] = [];
   for (const sess of sessionRows) {
     if (!sess.name || sess.name.startsWith('deck_sub_')) continue;
+    const access = accessByServerId.get(sess.server_id);
+    if (!access || !isRowAllowedByAccess(access, sess.name)) continue;
     const meta = serverMetaById.get(sess.server_id);
     if (!meta) continue;
     const key = `${sess.server_id}\u0000${sess.name}`;
@@ -658,35 +946,38 @@ export async function listGlobalTaskSnapshotForUser(
       label,
       state: sess.state || 'unknown',
       agentType: sess.agent_type || '',
+      ...buildMetaAccessFields(access, sess.name),
     });
   }
 
-  const activeTaskRows = await db.query<RawSummaryRow>(
+  const { whereSql, params: scopedParams } = buildScopedSummaryPredicate(activeAccesses);
+
+  const activeTaskRows = (await db.query<RawSummaryRow>(
     `SELECT * FROM global_task_pair_summaries
-      WHERE server_id IN (${serverPlaceholders})
+      WHERE ${whereSql}
         AND is_terminal = FALSE
       ORDER BY updated_at DESC`,
-    activeServerIds,
-  );
+    scopedParams,
+  )).filter((row) => isRowAllowedByAccess(accessByServerId.get(row.server_id), row.brain_session));
 
-  const recentTerminalRows = await db.query<RawSummaryRow>(
+  const recentTerminalRows = (await db.query<RawSummaryRow>(
     `SELECT * FROM global_task_pair_summaries
-      WHERE server_id IN (${serverPlaceholders})
+      WHERE ${whereSql}
         AND is_terminal = TRUE
-        AND updated_at >= $${activeServerIds.length + 1}
+        AND updated_at >= $${scopedParams.length + 1}
       ORDER BY updated_at DESC
-      LIMIT $${activeServerIds.length + 2}`,
-    [...activeServerIds, ts - GLOBAL_TASK_TERMINAL_WINDOW_MS, GLOBAL_TASK_RECENT_FINISHED_LIMIT],
-  );
+      LIMIT $${scopedParams.length + 2}`,
+    [...scopedParams, ts - GLOBAL_TASK_TERMINAL_WINDOW_MS, GLOBAL_TASK_RECENT_FINISHED_LIMIT],
+  )).filter((row) => isRowAllowedByAccess(accessByServerId.get(row.server_id), row.brain_session));
 
-  const statsRows = await db.query<Pick<RawSummaryRow, 'status' | 'started_at' | 'ended_at' | 'created_at' | 'updated_at'>>(
-    `SELECT status, started_at, ended_at, created_at, updated_at
+  const statsRows = (await db.query<Pick<RawSummaryRow, 'server_id' | 'brain_session' | 'status' | 'started_at' | 'ended_at' | 'created_at' | 'updated_at'>>(
+    `SELECT server_id, brain_session, status, started_at, ended_at, created_at, updated_at
        FROM global_task_pair_summaries
-      WHERE server_id IN (${serverPlaceholders})
+      WHERE ${whereSql}
         AND status = 'done'
-        AND updated_at >= $${activeServerIds.length + 1}`,
-    [...activeServerIds, ts - GLOBAL_TASK_STATS_MAX_WINDOW_MS],
-  );
+        AND updated_at >= $${scopedParams.length + 1}`,
+    [...scopedParams, ts - GLOBAL_TASK_STATS_MAX_WINDOW_MS],
+  )).filter((row) => !row.server_id || isRowAllowedByAccess(accessByServerId.get(row.server_id), row.brain_session));
   const stats = computeGlobalTaskCompletionStats(
     statsRows.map((row) => ({
       status: String(row.status || ''),
@@ -701,16 +992,30 @@ export async function listGlobalTaskSnapshotForUser(
   const tasks: GlobalTaskSummaryRow[] = [];
   const knownStatusByKey = new Map<string, string>();
   for (const row of [...activeTaskRows, ...recentTerminalRows]) {
+    const access = accessByServerId.get(row.server_id);
     const meta = serverMetaById.get(row.server_id);
-    if (!meta) continue;
+    if (!access || !meta || !isRowAllowedByAccess(access, row.brain_session)) continue;
     knownStatusByKey.set(`${row.server_id}\u0000${row.task_id}`, String(row.status || ''));
     const brainKey = row.brain_session ? `${row.server_id}\u0000${row.brain_session}` : '';
     const brainFallback = brainKey ? liveSessionLabelByKey.get(brainKey) : undefined;
     const projectFallback = brainKey ? liveSessionProjectByKey.get(brainKey) : undefined;
-    tasks.push(mapRawSummaryRow(row, meta, brainFallback, projectFallback));
+    const mapped = mapRawSummaryRow(row, meta, brainFallback, projectFallback);
+    tasks.push({
+      ...mapped,
+      ...buildMetaAccessFields(access, row.brain_session),
+    });
   }
 
-  await enrichSchedulingCompletedDeps(db, tasks, knownStatusByKey);
+  await enrichSchedulingCompletedDeps(db, tasks, knownStatusByKey, accessByServerId);
 
-  return { tasks, brains, servers, stats, ts };
+  return { snapshot: { tasks, brains, servers, stats, ts }, accesses };
+}
+
+export async function listGlobalTaskSnapshotForUser(
+  db: Database,
+  userId: string,
+  mutedServerIds?: readonly string[],
+): Promise<GlobalTaskSnapshotResponse> {
+  const { snapshot } = await listGlobalTaskSnapshotWithAccessForUser(db, userId, mutedServerIds);
+  return snapshot;
 }

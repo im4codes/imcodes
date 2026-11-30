@@ -6060,7 +6060,14 @@
     "audit_label_evidence": "证据",
     "audit_label_proposal": "修复建议",
     "audit_label_tradeoffs": "权衡",
-    "audit_label_raw_notice": "完整审计反馈"
+    "audit_label_raw_notice": "完整审计反馈",
+    "group_filter_heading": "分组 / 部门",
+    "project_filter_heading": "可见项目",
+    "scope_shared_server": "已共享",
+    "scope_shared_project": "共享项目",
+    "role_participant": "参与者",
+    "role_viewer": "只读",
+    "viewer_readonly_hint": "只读权限"
   },
   "client_downloads": {
     "button_title": "下载客户端",

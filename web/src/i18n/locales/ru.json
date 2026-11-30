@@ -6060,7 +6060,14 @@
     "audit_label_evidence": "Доказательство",
     "audit_label_proposal": "Предложение",
     "audit_label_tradeoffs": "Компромиссы",
-    "audit_label_raw_notice": "Полный текст проверки"
+    "audit_label_raw_notice": "Полный текст проверки",
+    "group_filter_heading": "Группы",
+    "project_filter_heading": "Видимые проекты",
+    "scope_shared_server": "Общий доступ",
+    "scope_shared_project": "Общий проект",
+    "role_participant": "Участник",
+    "role_viewer": "Только чтение",
+    "viewer_readonly_hint": "Доступ только для чтения"
   },
   "client_downloads": {
     "button_title": "Скачать клиенты",

@@ -231,6 +231,7 @@ export async function revokeAccountEverywhere(
       await stripComposedUserIdentityBeforeDisconnect(db, userId);
     }
     closeAllUserConnectionsLocally(userId, undefined, options.reason ?? userStatusDenialCode(USER_STATUS.DISABLED));
+    void globalTaskHub.notifyAccessChanged(db, {}).catch(() => {});
   } else if ((options.sessionsValidAfter ?? 0) > 0) {
     evictStaleUserBrowserSockets(
       userId,

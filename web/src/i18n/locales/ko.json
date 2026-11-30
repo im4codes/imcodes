@@ -6060,7 +6060,14 @@
     "audit_label_evidence": "근거",
     "audit_label_proposal": "수정 제안",
     "audit_label_tradeoffs": "트레이드오프",
-    "audit_label_raw_notice": "전체 감사 원문"
+    "audit_label_raw_notice": "전체 감사 원문",
+    "group_filter_heading": "그룹",
+    "project_filter_heading": "표시 프로젝트",
+    "scope_shared_server": "공유됨",
+    "scope_shared_project": "공유 프로젝트",
+    "role_participant": "참여자",
+    "role_viewer": "읽기 전용",
+    "viewer_readonly_hint": "읽기 전용 권한"
   },
   "client_downloads": {
     "button_title": "클라이언트 다운로드",

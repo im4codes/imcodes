@@ -3,8 +3,10 @@ import { useTranslation } from 'react-i18next';
 import {
   computeGlobalTaskCompletionStats,
   isNoAuditorSentinel,
+  type GlobalTaskAccessScope,
   type GlobalTaskBrainSummary,
   type GlobalTaskCompletionStats,
+  type GlobalTaskShareRole,
   type GlobalTaskSummaryRow,
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
@@ -139,6 +141,21 @@ export function formatTaskCardModels(
     label,
     ...(fullParts.length > 0 ? { title: fullParts.join(' / ') } : {}),
   };
+}
+
+function resolveEffectiveShareRole(
+  rowRole?: GlobalTaskShareRole,
+  fallbackRole?: GlobalTaskShareRole,
+): GlobalTaskShareRole {
+  return rowRole ?? fallbackRole ?? 'owner';
+}
+
+function canSendWithShareRole(role: GlobalTaskShareRole): boolean {
+  return role === 'owner' || role === 'participant';
+}
+
+function canCloseWithShareRole(role: GlobalTaskShareRole): boolean {
+  return role === 'owner';
 }
 
 /**
@@ -618,12 +635,14 @@ export function GlobalTaskModeView({
       }
 
       const now = Date.now();
+      const mutedProjectSet = new Set(next.mutedProjectKeys);
       const nextMap = new Map<string, GlobalTaskSummaryRow>();
       const candidates: QueuedTaskModeTtsItem[] = [];
       for (const row of next.tasks) {
         const key = taskKey(row.serverId, row.taskId);
         nextMap.set(key, row);
         if (mutedSet.has(row.serverId) || prevMutedSet.has(row.serverId)) continue;
+        if (mutedProjectSet.has(brainKey(row.serverId, row.brainSession))) continue;
         if (isSnapshot && pendingUnmuteServersRef.current.has(row.serverId)) continue;
 
         const prev = prevTasksRef.current.get(key);
@@ -682,6 +701,7 @@ export function GlobalTaskModeView({
     const unsubBrainText = globalTaskModeStore.subscribeBrainText((event) => {
       const current = globalTaskModeStore.getState();
       if (current.mutedServerIds.includes(event.serverId)) return;
+      if (current.mutedProjectKeys.includes(brainKey(event.serverId, event.sessionName))) return;
       if (!shouldAutoSpeakBrainText({ eventTs: event.ts, now: Date.now(), mountAt: mountAtRef.current })) return;
       const dedupKey = `brain:${event.eventId}`;
       if (seenTtsKeysRef.current.has(dedupKey)) return;
@@ -804,6 +824,11 @@ export function GlobalTaskModeView({
 
   // Derived data
   const mutedSet = useMemo(() => new Set(state.mutedServerIds), [state.mutedServerIds]);
+  const mutedProjectSet = useMemo(() => new Set(state.mutedProjectKeys), [state.mutedProjectKeys]);
+  const serversById = useMemo(
+    () => new Map(state.servers.map((s) => [s.id, s])),
+    [state.servers],
+  );
   const sortedServers = useMemo(
     () => sortGlobalTaskServers(state.servers, pinnedServerIds, serverOrder),
     [pinnedServerIds, serverOrder, state.servers],
@@ -812,6 +837,26 @@ export function GlobalTaskModeView({
     () => sortedServers.filter((s) => !mutedSet.has(s.id)),
     [sortedServers, mutedSet],
   );
+  const serverGroups = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; serverIds: string[]; enabledCount: number }>();
+    for (const s of sortedServers) {
+      if (!s.groupId) continue;
+      const existing = map.get(s.groupId);
+      const enabled = !mutedSet.has(s.id) ? 1 : 0;
+      if (existing) {
+        existing.serverIds.push(s.id);
+        existing.enabledCount += enabled;
+      } else {
+        map.set(s.groupId, {
+          id: s.groupId,
+          name: s.groupName?.trim() || s.groupId,
+          serverIds: [s.id],
+          enabledCount: enabled,
+        });
+      }
+    }
+    return [...map.values()];
+  }, [mutedSet, sortedServers]);
   const pinnedBrainKeys = useMemo(
     () => new Set(state.pinnedBrains.map((p) => brainKey(p.serverId, p.sessionName))),
     [state.pinnedBrains],
@@ -836,6 +881,32 @@ export function GlobalTaskModeView({
     );
   }, [brainsByKey]);
 
+  const visibleFilterProjects = useMemo(() => {
+    const serverRank = new Map<string, number>();
+    sortedServers.forEach((s, idx) => serverRank.set(s.id, idx));
+    return state.brains
+      .filter((b) => !mutedSet.has(b.serverId))
+      .slice()
+      .sort((a, b) => {
+        const ra = serverRank.get(a.serverId) ?? Number.MAX_SAFE_INTEGER;
+        const rb = serverRank.get(b.serverId) ?? Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        return resolveBrainLabel(a).localeCompare(resolveBrainLabel(b));
+      });
+  }, [mutedSet, resolveBrainLabel, sortedServers, state.brains]);
+
+  const sendableBrains = useMemo(
+    () => state.brains.filter((b) => canSendWithShareRole(resolveEffectiveShareRole(b.shareRole, serversById.get(b.serverId)?.shareRole))),
+    [serversById, state.brains],
+  );
+  const hasViewerOnlyScope = state.brains.length > 0 && sendableBrains.length === 0;
+  const sendableServers = useMemo(() => {
+    const base = unmutedServers.length > 0 ? unmutedServers : sortedServers;
+    if (state.brains.length === 0) return base;
+    const serverIdsWithSendable = new Set(sendableBrains.map((b) => b.serverId));
+    return base.filter((s) => s.shareRole !== 'viewer' && (serverIdsWithSendable.has(s.id) || !state.brains.some((b) => b.serverId === s.id)));
+  }, [sendableBrains, sortedServers, state.brains, unmutedServers]);
+
   const quickDispatchBrains = useMemo(
     () => resolveQuickDispatchBrains(
       state.pinnedBrains,
@@ -843,12 +914,14 @@ export function GlobalTaskModeView({
       state.brains,
       state.mutedServerIds,
       { pinnedServerIds, pinnedSessionNames, serverOrder, tabOrder },
+      state.mutedProjectKeys,
     ),
     [
       pinnedServerIds,
       pinnedSessionNames,
       serverOrder,
       state.brains,
+      state.mutedProjectKeys,
       state.mutedServerIds,
       state.pinnedBrains,
       state.recentBrains,
@@ -859,42 +932,52 @@ export function GlobalTaskModeView({
   // Sync add-modal defaults when opened or servers/brains change
   useEffect(() => {
     if (!addModalOpen) return;
-    const candidates = unmutedServers.length > 0 ? unmutedServers : sortedServers;
+    const candidates = sendableServers.length > 0
+      ? sendableServers
+      : (unmutedServers.length > 0 ? unmutedServers : sortedServers);
     const chosenServer = candidates.some((s) => s.id === addServerId)
       ? addServerId
       : (candidates[0]?.id ?? '');
     if (chosenServer !== addServerId) {
       setAddServerId(chosenServer);
     }
-    const brainsForServer = state.brains.filter((b) => b.serverId === chosenServer);
+    const serverMeta = serversById.get(chosenServer);
+    const brainsForServer = state.brains.filter(
+      (b) => b.serverId === chosenServer && canSendWithShareRole(resolveEffectiveShareRole(b.shareRole, serverMeta?.shareRole)),
+    );
     if (!brainsForServer.some((b) => b.sessionName === addSessionName)) {
       setAddSessionName(brainsForServer[0]?.sessionName ?? '');
     }
-  }, [addModalOpen, addServerId, addSessionName, sortedServers, state.brains, unmutedServers]);
+  }, [addModalOpen, addServerId, addSessionName, sendableServers, serversById, sortedServers, state.brains, unmutedServers]);
+
+  const visibleTasks = useMemo(
+    () => state.tasks.filter((row) => !mutedSet.has(row.serverId) && !mutedProjectSet.has(brainKey(row.serverId, row.brainSession))),
+    [mutedProjectSet, mutedSet, state.tasks],
+  );
 
   const counts = useMemo(() => {
     let attention = 0;
     let working = 0;
     let audit = 0;
     let done = 0;
-    for (const row of state.tasks) {
+    for (const row of visibleTasks) {
       if (matchesTaskFilter(row, 'attention')) attention += 1;
       else if (matchesTaskFilter(row, 'audit')) audit += 1;
       else if (matchesTaskFilter(row, 'working')) working += 1;
       else if (matchesTaskFilter(row, 'done')) done += 1;
     }
     return {
-      all: state.tasks.length,
+      all: visibleTasks.length,
       attention,
       working,
       audit,
       done,
     };
-  }, [state.tasks]);
+  }, [visibleTasks]);
 
   const filteredTasks = useMemo(
-    () => state.tasks.filter((task) => matchesTaskFilter(task, statusFilter)),
-    [state.tasks, statusFilter],
+    () => visibleTasks.filter((task) => matchesTaskFilter(task, statusFilter)),
+    [visibleTasks, statusFilter],
   );
 
   const activeTasks = useMemo(
@@ -949,8 +1032,10 @@ export function GlobalTaskModeView({
     [t],
   );
   const completionStats = useMemo<GlobalTaskCompletionStats>(
-    () => state.stats ?? computeGlobalTaskCompletionStats(terminalTasks, now),
-    [state.stats, terminalTasks, now],
+    () => (state.mutedProjectKeys.length === 0 && state.stats)
+      ? state.stats
+      : computeGlobalTaskCompletionStats(visibleTasks.filter((t) => t.isTerminal), now),
+    [state.mutedProjectKeys.length, state.stats, visibleTasks, now],
   );
   const statsItems = useMemo(
     () => STATS_WINDOW_LABELS.map(({ key, label }) => ({
@@ -1221,7 +1306,8 @@ export function GlobalTaskModeView({
     eventTarget: EventTarget | null,
     pointerId?: number,
   ) => {
-    if (task.isTerminal) return;
+    const role = resolveEffectiveShareRole(task.shareRole, serversById.get(task.serverId)?.shareRole);
+    if (task.isTerminal || !canCloseWithShareRole(role)) return;
     if (source === 'pointer' && swipeDragRef.current?.source === 'touch') return;
     const el = eventTarget as Element | null;
     if (el?.closest?.('button, a, input, textarea, select')) return;
@@ -1235,7 +1321,7 @@ export function GlobalTaskModeView({
       pointerId,
       baseOffset: revealedSwipeKey === key ? SWIPE_REVEAL_OFFSET_PX : 0,
     };
-  }, [revealedSwipeKey]);
+  }, [revealedSwipeKey, serversById]);
 
   const moveCardSwipe = useCallback((
     key: string,
@@ -1421,7 +1507,30 @@ export function GlobalTaskModeView({
       () => openVoiceInput(replySnapshot),
     );
 
-    const swipeOffset = !task.isTerminal
+    const cardServerMeta = serversById.get(task.serverId);
+    const cardBrainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
+    const effectiveRole = resolveEffectiveShareRole(task.shareRole ?? cardBrainMeta?.shareRole, cardServerMeta?.shareRole);
+    const effectiveScope: GlobalTaskAccessScope = task.accessScope ?? cardBrainMeta?.accessScope ?? cardServerMeta?.accessScope ?? 'owner';
+    const effectiveGroupName = task.groupName ?? cardBrainMeta?.groupName ?? cardServerMeta?.groupName;
+    const canSendTask = canSendWithShareRole(effectiveRole);
+    const canCloseTask = canCloseWithShareRole(effectiveRole);
+    const isSharedCard = effectiveScope !== 'owner' || effectiveRole !== 'owner';
+    const sharedScopeBadgeText = effectiveGroupName
+      ? effectiveGroupName
+      : effectiveScope === 'session_share'
+        ? t('taskMode.scope_shared_project', 'Shared project')
+        : t('taskMode.scope_shared_server', 'Shared');
+    const sharedScopeTitle = [
+      effectiveScope === 'session_share'
+        ? t('taskMode.scope_shared_project', 'Shared project')
+        : t('taskMode.scope_shared_server', 'Shared'),
+      effectiveGroupName,
+      effectiveRole === 'viewer'
+        ? t('taskMode.role_viewer', 'Read-only')
+        : t('taskMode.role_participant', 'Participant'),
+    ].filter(Boolean).join(' · ');
+
+    const swipeOffset = (!task.isTerminal && canCloseTask)
       ? (draggingSwipe?.key === key ? draggingSwipe.offset : (revealedSwipeKey === key ? SWIPE_REVEAL_OFFSET_PX : 0))
       : 0;
     const isSwipeDragging = draggingSwipe?.key === key;
@@ -1521,7 +1630,7 @@ export function GlobalTaskModeView({
           endCardSwipe(key, task, 'pointer', true, e.pointerId);
         }}
       >
-        {!task.isTerminal && swipeOffset < 0 && (
+        {!task.isTerminal && canCloseTask && swipeOffset < 0 && (
           <div class="global-task-swipe-action">
             <button
               type="button"
@@ -1561,6 +1670,15 @@ export function GlobalTaskModeView({
                   {modelDisplay.label}
                 </span>
               )}
+              {isSharedCard && (
+                <span
+                  class="global-task-share-badge"
+                  data-testid={`task-mode-share-scope-${task.taskId}`}
+                  title={sharedScopeTitle}
+                >
+                  {sharedScopeBadgeText}
+                </span>
+              )}
               <div class="global-task-card-quick-actions">
                 <button
                   type="button"
@@ -1578,17 +1696,27 @@ export function GlobalTaskModeView({
                     <path d="M8 8h8M8 12h8M8 16h5" />
                   </svg>
                 </button>
-                <button
-                  type="button"
-                  class="global-task-reply-btn"
-                  data-testid={`task-mode-reply-${task.taskId}`}
-                  title={t('taskMode.reply_hint', 'Tap to type, hold for voice')}
-                  aria-label={task.isTerminal ? t('taskMode.follow_up', 'Follow up') : t('taskMode.reply', 'Reply')}
-                  {...replyPressProps}
-                >
-                  <ReplyGlyph size={12} />
-                  <MicGlyph size={11} />
-                </button>
+                {canSendTask ? (
+                  <button
+                    type="button"
+                    class="global-task-reply-btn"
+                    data-testid={`task-mode-reply-${task.taskId}`}
+                    title={t('taskMode.reply_hint', 'Tap to type, hold for voice')}
+                    aria-label={task.isTerminal ? t('taskMode.follow_up', 'Follow up') : t('taskMode.reply', 'Reply')}
+                    {...replyPressProps}
+                  >
+                    <ReplyGlyph size={12} />
+                    <MicGlyph size={11} />
+                  </button>
+                ) : (
+                  <span
+                    class="global-task-viewer-chip"
+                    data-testid={`task-mode-viewer-${task.taskId}`}
+                    title={t('taskMode.viewer_readonly_hint', 'Read-only access')}
+                  >
+                    {t('taskMode.role_viewer', 'Read-only')}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1768,7 +1896,10 @@ export function GlobalTaskModeView({
     : state.connecting
       ? t('common.reconnecting', 'Reconnecting…')
       : t('common.disconnected', 'Disconnected');
-  const brainsForSelectedAddServer = state.brains.filter((b) => b.serverId === addServerId);
+  const addServerMeta = serversById.get(addServerId);
+  const brainsForSelectedAddServer = state.brains.filter(
+    (b) => b.serverId === addServerId && canSendWithShareRole(resolveEffectiveShareRole(b.shareRole, addServerMeta?.shareRole)),
+  );
   const isAddTargetPinned = Boolean(addServerId && addSessionName && pinnedBrainKeys.has(brainKey(addServerId, addSessionName)));
 
   const quickReplyChips = [
@@ -1912,28 +2043,93 @@ export function GlobalTaskModeView({
                 role="dialog"
                 style={serverMenuTop !== null ? ({ '--filter-menu-top': `${serverMenuTop}px` } as Record<string, string>) : undefined}
               >
-                <div class="global-task-server-filter-title">{t('taskMode.server_filter_heading', 'Visible Servers')}</div>
-                {sortedServers.length === 0 ? (
-                  <div class="global-task-server-filter-empty">{t('taskMode.no_servers', 'No servers')}</div>
-                ) : (
-                  <div class="global-task-server-filter-list" data-testid="task-mode-server-filter-list">
-                    {sortedServers.map((server) => {
-                      const enabled = !mutedSet.has(server.id);
-                      return (
-                        <label key={server.id} class="global-task-server-filter-item">
-                          <input
-                            type="checkbox"
-                            checked={enabled}
-                            data-testid={`task-mode-server-toggle-${server.id}`}
-                            onChange={() => globalTaskModeStore.toggleMutedServer(server.id)}
-                          />
-                          <span class={`global-task-dot${server.online ? ' is-online' : ' is-offline'}`} aria-hidden="true" />
-                          <span class="global-task-server-filter-name" title={server.name}>{server.name}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
+                <div class="global-task-filter-scroll">
+                  <div class="global-task-server-filter-title">{t('taskMode.server_filter_heading', 'Visible Servers')}</div>
+                  {sortedServers.length === 0 ? (
+                    <div class="global-task-server-filter-empty">{t('taskMode.no_servers', 'No servers')}</div>
+                  ) : (
+                    <div class="global-task-server-filter-list" data-testid="task-mode-server-filter-list">
+                      {sortedServers.map((server) => {
+                        const enabled = !mutedSet.has(server.id);
+                        const scopeTag = server.shareRole === 'viewer'
+                          ? t('taskMode.role_viewer', 'Read-only')
+                          : server.accessScope === 'session_share'
+                            ? t('taskMode.scope_shared_project', 'Shared project')
+                            : server.accessScope === 'server_share' || server.accessScope === 'org_oversight'
+                              ? t('taskMode.scope_shared_server', 'Shared')
+                              : null;
+                        return (
+                          <label key={server.id} class="global-task-server-filter-item">
+                            <input
+                              type="checkbox"
+                              checked={enabled}
+                              data-testid={`task-mode-server-toggle-${server.id}`}
+                              onChange={() => globalTaskModeStore.toggleMutedServer(server.id)}
+                            />
+                            <span class={`global-task-dot${server.online ? ' is-online' : ' is-offline'}`} aria-hidden="true" />
+                            <span class="global-task-server-filter-name" title={server.groupName ? `${server.name} (${server.groupName})` : server.name}>
+                              {server.name}
+                            </span>
+                            {scopeTag && (
+                              <span class="global-task-filter-tag">{scopeTag}</span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {serverGroups.length > 0 && (
+                    <div class="global-task-filter-section">
+                      <div class="global-task-server-filter-title">{t('taskMode.group_filter_heading', 'Groups')}</div>
+                      <div class="global-task-server-filter-list" data-testid="task-mode-group-filter-list">
+                        {serverGroups.map((group) => {
+                          const allEnabled = group.enabledCount === group.serverIds.length;
+                          return (
+                            <label key={group.id} class="global-task-server-filter-item">
+                              <input
+                                type="checkbox"
+                                checked={allEnabled}
+                                data-testid={`task-mode-group-toggle-${group.id}`}
+                                onChange={() => globalTaskModeStore.toggleMutedGroup(group.id)}
+                              />
+                              <span class="global-task-server-filter-name" title={group.name}>{group.name}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {visibleFilterProjects.length > 0 && (
+                    <div class="global-task-filter-section">
+                      <div class="global-task-server-filter-title">{t('taskMode.project_filter_heading', 'Visible projects')}</div>
+                      <div class="global-task-server-filter-list" data-testid="task-mode-project-filter-list">
+                        {visibleFilterProjects.map((brain) => {
+                          const pKey = brainKey(brain.serverId, brain.sessionName);
+                          const enabled = !mutedProjectSet.has(pKey);
+                          const displayLabel = resolveBrainLabel(brain);
+                          const fullLabel = `${brain.serverName} · ${displayLabel}`;
+                          const effectiveRole = resolveEffectiveShareRole(brain.shareRole, serversById.get(brain.serverId)?.shareRole);
+                          return (
+                            <label key={pKey} class="global-task-server-filter-item">
+                              <input
+                                type="checkbox"
+                                checked={enabled}
+                                data-testid={`task-mode-project-toggle-${brain.serverId}-${brain.sessionName}`}
+                                onChange={() => globalTaskModeStore.toggleMutedProject(pKey)}
+                              />
+                              <span class="global-task-server-filter-name" title={fullLabel}>{fullLabel}</span>
+                              {effectiveRole === 'viewer' && (
+                                <span class="global-task-filter-tag">{t('taskMode.role_viewer', 'Read-only')}</span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1946,24 +2142,28 @@ export function GlobalTaskModeView({
         <section class="global-task-quickbar" data-testid="task-mode-quickbar">
           <div class="global-task-quickbar-header">
             <span class="global-task-quickbar-label">{t('taskMode.quick_dispatch', 'Quick dispatch')}</span>
-            <button
-              type="button"
-              class="global-task-add-btn"
-              data-testid="task-mode-add-brain-btn"
-              title={t('taskMode.add_or_dispatch', '+ Add / Dispatch')}
-              aria-label={t('taskMode.add_or_dispatch', '+ Add / Dispatch')}
-              onClick={() => {
-                setAddError(null);
-                setAddModalOpen(true);
-              }}
-            >
-              +
-            </button>
+            {!hasViewerOnlyScope && (
+              <button
+                type="button"
+                class="global-task-add-btn"
+                data-testid="task-mode-add-brain-btn"
+                title={t('taskMode.add_or_dispatch', '+ Add / Dispatch')}
+                aria-label={t('taskMode.add_or_dispatch', '+ Add / Dispatch')}
+                onClick={() => {
+                  setAddError(null);
+                  setAddModalOpen(true);
+                }}
+              >
+                +
+              </button>
+            )}
           </div>
           {quickDispatchBrains.length > 0 && (
             <div class="global-task-quickbar-list" data-testid="task-mode-quickbar-list">
               {quickDispatchBrains.map((brain: GlobalTaskQuickDispatchBrain) => {
                 const displayLabel = resolveBrainLabel(brain);
+                const brainRole = resolveEffectiveShareRole(brain.shareRole, serversById.get(brain.serverId)?.shareRole);
+                const canSendBrain = canSendWithShareRole(brainRole);
                 const dispatchSnapshot: TaskModeTargetSnapshot = {
                   serverId: brain.serverId,
                   serverName: brain.serverName,
@@ -1973,23 +2173,28 @@ export function GlobalTaskModeView({
                   mode: 'dispatch',
                 };
                 const pillLabel = `${brain.serverName} · ${displayLabel}`;
-                const pressProps = bindDualActionButton(
-                  `brain:${brain.serverId}:${brain.sessionName}`,
-                  () => openQuickComposer(dispatchSnapshot),
-                  () => openVoiceInput(dispatchSnapshot),
-                );
+                const pressProps = canSendBrain
+                  ? bindDualActionButton(
+                      `brain:${brain.serverId}:${brain.sessionName}`,
+                      () => openQuickComposer(dispatchSnapshot),
+                      () => openVoiceInput(dispatchSnapshot),
+                    )
+                  : {
+                      onClick: () => onJumpToSession(brain.serverId, brain.sessionName),
+                    };
                 return (
                   <div
                     key={`${brain.serverId}:${brain.sessionName}`}
-                    class={`global-task-brain-pill${brain.pinned ? ' is-pinned' : ''}`}
+                    class={`global-task-brain-pill${brain.pinned ? ' is-pinned' : ''}${!canSendBrain ? ' is-readonly' : ''}`}
                     data-testid={`task-mode-brain-pill-${brain.serverId}-${brain.sessionName}`}
                     role="button"
                     tabIndex={0}
-                    title={pillLabel}
+                    title={canSendBrain ? pillLabel : `${pillLabel} (${t('taskMode.role_viewer', 'Read-only')})`}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        openQuickComposer(dispatchSnapshot);
+                        if (canSendBrain) openQuickComposer(dispatchSnapshot);
+                        else onJumpToSession(brain.serverId, brain.sessionName);
                       }
                     }}
                     {...pressProps}
@@ -2234,11 +2439,14 @@ export function GlobalTaskModeView({
                   onChange={(e) => {
                     const nextServer = (e.currentTarget as HTMLSelectElement).value;
                     setAddServerId(nextServer);
-                    const firstBrain = state.brains.find((b) => b.serverId === nextServer);
+                    const nextServerMeta = serversById.get(nextServer);
+                    const firstBrain = state.brains.find(
+                      (b) => b.serverId === nextServer && canSendWithShareRole(resolveEffectiveShareRole(b.shareRole, nextServerMeta?.shareRole)),
+                    );
                     setAddSessionName(firstBrain?.sessionName ?? '');
                   }}
                 >
-                  {(unmutedServers.length > 0 ? unmutedServers : sortedServers).map((s) => (
+                  {(sendableServers.length > 0 ? sendableServers : (unmutedServers.length > 0 ? unmutedServers : sortedServers)).map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.name}
                     </option>
@@ -2373,6 +2581,12 @@ export function GlobalTaskModeView({
       {cardContextMenu && (() => {
         const ctxTask = cardContextMenu.task;
         const ctxBrainLabel = resolveTaskBrainLabel(ctxTask);
+        const ctxRole = resolveEffectiveShareRole(
+          ctxTask.shareRole ?? brainsByKey.get(brainKey(ctxTask.serverId, ctxTask.brainSession))?.shareRole,
+          serversById.get(ctxTask.serverId)?.shareRole,
+        );
+        const ctxCanSend = canSendWithShareRole(ctxRole);
+        const ctxCanClose = canCloseWithShareRole(ctxRole);
         const ctxReplySnapshot: TaskModeTargetSnapshot = {
           serverId: ctxTask.serverId,
           serverName: ctxTask.serverName,
@@ -2385,7 +2599,7 @@ export function GlobalTaskModeView({
           mode: 'reply',
         };
         const items: TaskPairContextMenuItem[] = [];
-        if (!ctxTask.isTerminal) {
+        if (!ctxTask.isTerminal && ctxCanClose) {
           items.push({
             id: 'cancel',
             label: t('taskMode.cancel_task', 'Cancel task'),
@@ -2418,12 +2632,14 @@ export function GlobalTaskModeView({
             status: ctxTask.status,
           }),
         });
-        items.push({
-          id: 'reply',
-          label: ctxTask.isTerminal ? t('taskMode.follow_up', 'Follow up') : t('taskMode.reply', 'Reply'),
-          testId: `task-mode-ctx-reply-${ctxTask.taskId}`,
-          onSelect: () => openQuickComposer(ctxReplySnapshot),
-        });
+        if (ctxCanSend) {
+          items.push({
+            id: 'reply',
+            label: ctxTask.isTerminal ? t('taskMode.follow_up', 'Follow up') : t('taskMode.reply', 'Reply'),
+            testId: `task-mode-ctx-reply-${ctxTask.taskId}`,
+            onSelect: () => openQuickComposer(ctxReplySnapshot),
+          });
+        }
         return (
           <TaskPairContextMenu
             x={cardContextMenu.x}

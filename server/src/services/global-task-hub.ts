@@ -8,9 +8,11 @@ import {
   serializeBoundedPgNotifyPayload,
   truncateGlobalBrainText,
   type CloudDocUpdatedEvent,
+  type GlobalTaskAccessScope,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskNotificationEvent,
   type GlobalTaskServerFrame,
+  type GlobalTaskShareRole,
   type GlobalTaskSummaryRow,
   type ServerDocUpdatedEvent,
 } from '../../../shared/global-task-mode.js';
@@ -21,8 +23,9 @@ import {
   emitGlobalTaskPgNotify,
   getGlobalTaskSummaryForServerTask,
   getServerMetaForGlobalTask,
-  listGlobalTaskSnapshotForUser,
-  resolveAuthorizedFullServersForUser,
+  listGlobalTaskSnapshotWithAccessForUser,
+  resolveGlobalTaskAccessForUser,
+  type ResolvedGlobalTaskServerAccess,
 } from '../db/global-task-summaries.js';
 import {
   claimCloudDocLiveOpDispatchCas,
@@ -65,15 +68,125 @@ interface CloudDocSubMeta {
   mode: string | null;
 }
 
+interface ClientServerAccessEntry {
+  scope: 'full' | 'sessions';
+  accessScope: GlobalTaskAccessScope;
+  shareRole: GlobalTaskShareRole;
+  allowedBrainSessions?: Set<string>;
+  sessionRoles?: Map<string, GlobalTaskShareRole>;
+  groupId?: string;
+  groupName?: string;
+}
+
 interface ClientSubscription {
   ws: WebSocket;
   connId: string;
   userId: string;
   db: Database;
   sessionEpoch: number;
-  serverIds: Set<string>;
+  accessByServer: Map<string, ClientServerAccessEntry>;
   mutedServerIds: Set<string>;
   docSubs: Map<string, CloudDocSubMeta>;
+}
+
+function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]): Map<string, ClientServerAccessEntry> {
+  const out = new Map<string, ClientServerAccessEntry>();
+  for (const a of accesses) {
+    out.set(a.server.id, {
+      scope: a.scope,
+      accessScope: a.accessScope,
+      shareRole: a.shareRole,
+      ...(a.allowedBrainSessions ? { allowedBrainSessions: new Set(a.allowedBrainSessions) } : {}),
+      ...(a.sessionRoles ? { sessionRoles: new Map(a.sessionRoles) } : {}),
+      ...(a.groupId ? { groupId: a.groupId } : {}),
+      ...(a.groupName ? { groupName: a.groupName } : {}),
+    });
+  }
+  return out;
+}
+
+function cloneClientAccessMap(src: ReadonlyMap<string, ClientServerAccessEntry>): Map<string, ClientServerAccessEntry> {
+  const out = new Map<string, ClientServerAccessEntry>();
+  for (const [id, entry] of src) {
+    out.set(id, {
+      scope: entry.scope,
+      accessScope: entry.accessScope,
+      shareRole: entry.shareRole,
+      ...(entry.allowedBrainSessions ? { allowedBrainSessions: new Set(entry.allowedBrainSessions) } : {}),
+      ...(entry.sessionRoles ? { sessionRoles: new Map(entry.sessionRoles) } : {}),
+      ...(entry.groupId ? { groupId: entry.groupId } : {}),
+      ...(entry.groupName ? { groupName: entry.groupName } : {}),
+    });
+  }
+  return out;
+}
+
+function diffClientAccessMaps(
+  prev: ReadonlyMap<string, ClientServerAccessEntry>,
+  next: ReadonlyMap<string, ClientServerAccessEntry>,
+): { lost: boolean; gained: boolean } {
+  let lost = false;
+  let gained = false;
+  const roleRank: Record<GlobalTaskShareRole, number> = { owner: 3, participant: 2, viewer: 1 };
+
+  for (const [serverId, prevEntry] of prev) {
+    const nextEntry = next.get(serverId);
+    if (!nextEntry) {
+      lost = true;
+      continue;
+    }
+    if (roleRank[nextEntry.shareRole] < roleRank[prevEntry.shareRole]) lost = true;
+    else if (roleRank[nextEntry.shareRole] > roleRank[prevEntry.shareRole]) gained = true;
+
+    if (prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName) {
+      gained = true;
+    }
+
+    if (prevEntry.scope === 'full' && nextEntry.scope === 'sessions') {
+      lost = true;
+    } else if (prevEntry.scope === 'sessions' && nextEntry.scope === 'full') {
+      gained = true;
+    } else if (prevEntry.scope === 'sessions' && nextEntry.scope === 'sessions') {
+      const prevSessions = prevEntry.allowedBrainSessions ?? new Set<string>();
+      const nextSessions = nextEntry.allowedBrainSessions ?? new Set<string>();
+      for (const s of prevSessions) {
+        if (!nextSessions.has(s)) lost = true;
+        else {
+          const pRole = prevEntry.sessionRoles?.get(s) ?? prevEntry.shareRole;
+          const nRole = nextEntry.sessionRoles?.get(s) ?? nextEntry.shareRole;
+          if (roleRank[nRole] < roleRank[pRole]) lost = true;
+          else if (roleRank[nRole] > roleRank[pRole]) gained = true;
+        }
+      }
+      for (const s of nextSessions) {
+        if (!prevSessions.has(s)) gained = true;
+      }
+    }
+  }
+  for (const serverId of next.keys()) {
+    if (!prev.has(serverId)) gained = true;
+  }
+  return { lost, gained };
+}
+
+function isBrainSessionAllowed(entry: ClientServerAccessEntry | undefined, brainSession?: string): boolean {
+  if (!entry) return false;
+  if (entry.scope === 'full') return true;
+  const trimmed = typeof brainSession === 'string' ? brainSession.trim() : '';
+  return Boolean(trimmed && entry.allowedBrainSessions?.has(trimmed));
+}
+
+function decorateTaskForClientAccess(task: GlobalTaskSummaryRow, entry: ClientServerAccessEntry): GlobalTaskSummaryRow {
+  const effectiveRole = (task.brainSession ? entry.sessionRoles?.get(task.brainSession) : undefined) ?? entry.shareRole;
+  const needsMeta = entry.accessScope !== 'owner' || effectiveRole !== 'owner' || Boolean(entry.groupId) || Boolean(entry.groupName);
+  if (!needsMeta) return task;
+  return {
+    ...task,
+    accessScope: entry.accessScope,
+    shareRole: effectiveRole,
+    ...(entry.groupId ? { groupId: entry.groupId } : {}),
+    ...(entry.groupName ? { groupName: entry.groupName } : {}),
+  };
 }
 
 export interface DocWsSocketClaims {
@@ -442,7 +555,7 @@ export class GlobalTaskHub {
       userId,
       db,
       sessionEpoch,
-      serverIds: new Set<string>(),
+      accessByServer: new Map(),
       mutedServerIds: new Set<string>(),
       docSubs: new Map(),
     };
@@ -714,8 +827,8 @@ export class GlobalTaskHub {
 
   private async sendSnapshotToClient(sub: ClientSubscription): Promise<void> {
     if (sub.ws.readyState !== WebSocket.OPEN) return;
-    const snapshot = await listGlobalTaskSnapshotForUser(sub.db, sub.userId, [...sub.mutedServerIds]);
-    sub.serverIds = new Set(snapshot.servers.map((s) => s.id));
+    const { snapshot, accesses } = await listGlobalTaskSnapshotWithAccessForUser(sub.db, sub.userId, [...sub.mutedServerIds]);
+    sub.accessByServer = toClientAccessMap(accesses);
     if (sub.ws.readyState !== WebSocket.OPEN) return;
     safeSendWs(sub.ws, {
       type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
@@ -823,7 +936,7 @@ export class GlobalTaskHub {
     pushSnapshotOnLoss: boolean,
     pushSnapshotOnGain: boolean,
   ): Promise<void> {
-    const authCache = new Map<string, { allowed: boolean; serverIds: Set<string> }>();
+    const authCache = new Map<string, { allowed: boolean; accessMap: Map<string, ClientServerAccessEntry> }>();
     for (const sub of subs) {
       if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
       let resolved = authCache.get(sub.userId);
@@ -831,10 +944,10 @@ export class GlobalTaskHub {
         const userAccess = await loadUserAccess(sub.db, sub.userId);
         const decision = evaluateUserAccess(userAccess, undefined);
         if (!decision.ok) {
-          resolved = { allowed: false, serverIds: new Set<string>() };
+          resolved = { allowed: false, accessMap: new Map() };
         } else {
-          const servers = await resolveAuthorizedFullServersForUser(sub.db, sub.userId);
-          resolved = { allowed: true, serverIds: new Set(servers.map((s) => s.id)) };
+          const accesses = await resolveGlobalTaskAccessForUser(sub.db, sub.userId);
+          resolved = { allowed: true, accessMap: toClientAccessMap(accesses) };
         }
         authCache.set(sub.userId, resolved);
       }
@@ -845,10 +958,9 @@ export class GlobalTaskHub {
         continue;
       }
 
-      const lostAccess = [...sub.serverIds].some((id) => !resolved.serverIds.has(id));
-      const gainedAccess = [...resolved.serverIds].some((id) => !sub.serverIds.has(id));
-      sub.serverIds = new Set(resolved.serverIds);
-      if ((lostAccess && pushSnapshotOnLoss) || (gainedAccess && pushSnapshotOnGain)) {
+      const { lost, gained } = diffClientAccessMaps(sub.accessByServer, resolved.accessMap);
+      sub.accessByServer = cloneClientAccessMap(resolved.accessMap);
+      if ((lost && pushSnapshotOnLoss) || (gained && pushSnapshotOnGain)) {
         await this.sendSnapshotToClient(sub);
       }
     }
@@ -1654,41 +1766,51 @@ export class GlobalTaskHub {
   private async collectAuthorizedRecipients(
     serverId: string,
     respectMuted: boolean,
-  ): Promise<ClientSubscription[]> {
+    brainSession?: string,
+  ): Promise<Array<{ sub: ClientSubscription; entry: ClientServerAccessEntry }>> {
     const candidates = [...this.clients.values()].filter((sub) => {
       if (sub.ws.readyState !== WebSocket.OPEN) return false;
-      if (!sub.serverIds.has(serverId)) return false;
+      const entry = sub.accessByServer.get(serverId);
+      if (!entry) return false;
+      if (brainSession !== undefined && !isBrainSessionAllowed(entry, brainSession)) return false;
       return true;
     });
     if (candidates.length === 0) return [];
 
     // Re-verify live DB access for every candidate user before delivering any event
-    // so team_members removal, server revocation, or account disablement stops pushes
+    // so share/team revocation, disabled owner, or account disablement stops pushes
     // immediately even across pods or direct DB updates, and purges stale client caches.
     await this.syncSubscriptionsBatch(candidates, true, false);
 
-    return candidates.filter((sub) => (
-      this.clients.has(sub.ws)
-      && sub.ws.readyState === WebSocket.OPEN
-      && sub.serverIds.has(serverId)
-      && (!respectMuted || !sub.mutedServerIds.has(serverId))
-    ));
+    const out: Array<{ sub: ClientSubscription; entry: ClientServerAccessEntry }> = [];
+    for (const sub of candidates) {
+      if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) continue;
+      if (respectMuted && sub.mutedServerIds.has(serverId)) continue;
+      const entry = sub.accessByServer.get(serverId);
+      if (!entry) continue;
+      if (brainSession !== undefined && !isBrainSessionAllowed(entry, brainSession)) continue;
+      out.push({ sub, entry });
+    }
+    return out;
   }
 
   private async broadcastTaskUpsert(task: GlobalTaskSummaryRow): Promise<void> {
-    const recipients = await this.collectAuthorizedRecipients(task.serverId, true);
+    const recipients = await this.collectAuthorizedRecipients(task.serverId, true, task.brainSession);
     if (recipients.length === 0) return;
-    const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.UPSERT, task };
-    for (const sub of recipients) {
+    for (const { sub, entry } of recipients) {
+      const frame: GlobalTaskServerFrame = {
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: decorateTaskForClientAccess(task, entry),
+      };
       safeSendWs(sub.ws, frame);
     }
   }
 
   private async broadcastBrainText(event: GlobalTaskBrainTextEvent): Promise<void> {
-    const recipients = await this.collectAuthorizedRecipients(event.serverId, true);
+    const recipients = await this.collectAuthorizedRecipients(event.serverId, true, event.sessionName);
     if (recipients.length === 0) return;
     const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT, event };
-    for (const sub of recipients) {
+    for (const { sub } of recipients) {
       safeSendWs(sub.ws, frame);
     }
   }
@@ -1697,7 +1819,7 @@ export class GlobalTaskHub {
     const recipients = await this.collectAuthorizedRecipients(serverId, false);
     if (recipients.length === 0) return;
     const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.SERVER_STATE, serverId, online };
-    for (const sub of recipients) {
+    for (const { sub } of recipients) {
       safeSendWs(sub.ws, frame);
     }
   }
