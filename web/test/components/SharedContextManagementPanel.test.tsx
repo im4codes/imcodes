@@ -2759,7 +2759,24 @@ describe('SharedContextManagementPanel', () => {
     expect(resetButton).toBeDefined();
     fireEvent.click(resetButton);
 
-    // 5. Switching tabs to MCP and Skills renders content and allows scrolling through tab content
+    // 5. Verify query toolbar input and classification select allow shrink without overflow
+    const queryInput = screen.getByPlaceholderText('sharedContext.management.memoryQueryPlaceholder') as HTMLInputElement;
+    expect(queryInput.style.minWidth).toBe('0px');
+    const classSelect = queryInput.nextElementSibling as HTMLSelectElement;
+    expect(classSelect).toBeTruthy();
+    expect(classSelect.tagName.toLowerCase()).toBe('select');
+
+    // 6. Switching tabs to Processing renders LabeledValue with wrap-safe code elements
+    fireEvent.click(screen.getByText('sharedContext.management.tabs.processing'));
+    const savedModeLabel = await screen.findByText('sharedContext.management.processingSavedMode');
+    const labeledValueContainer = savedModeLabel.closest('div');
+    expect(labeledValueContainer).toBeTruthy();
+    const codeEl = labeledValueContainer?.querySelector('code') as HTMLElement;
+    expect(codeEl).toBeTruthy();
+    expect(codeEl.style.overflowWrap).toBe('anywhere');
+    expect(codeEl.style.maxWidth).toBe('100%');
+
+    // 7. Switching tabs to MCP and Skills renders content and allows scrolling through tab content
     fireEvent.click(screen.getByText('sharedContext.management.tabs.mcp'));
     expect(await screen.findByText('sharedContext.management.mcpTitle')).toBeDefined();
 

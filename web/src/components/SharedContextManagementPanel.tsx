@@ -379,7 +379,14 @@ const memorySoftPanelStyle = {
 
 const memoryToolbarStyle = {
   display: 'grid',
-  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'minmax(160px, 0.6fr) minmax(260px, 1.4fr) auto',
+  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'repeat(auto-fit, minmax(180px, 1fr))',
+  gap: DT.space.sm,
+  alignItems: 'stretch',
+} as const;
+
+const memoryQueryToolbarStyle = {
+  display: 'flex',
+  flexWrap: 'wrap' as const,
   gap: DT.space.sm,
   alignItems: 'stretch',
 } as const;
@@ -785,9 +792,19 @@ function InfoCard(props: { title: string; children: ComponentChildren }) {
 
 function LabeledValue({ label, value }: { label: string; value: string }) {
   return (
-    <div style={{ display: 'flex', justifyContent: 'space-between', gap: DT.space.md, flexWrap: 'wrap', alignItems: 'baseline' }}>
-      <span style={{ color: DT.text.muted }}>{label}</span>
-      <code style={{ color: DT.text.primary, fontSize: 12, fontFamily: 'ui-monospace, Menlo, monospace' }}>{value}</code>
+    <div style={{ display: 'flex', justifyContent: 'space-between', gap: DT.space.sm, flexWrap: 'wrap', alignItems: 'baseline', minWidth: 0 }}>
+      <span style={{ color: DT.text.muted, flexShrink: 0 }}>{label}</span>
+      <code style={{
+        color: DT.text.primary,
+        fontSize: 12,
+        fontFamily: 'ui-monospace, Menlo, monospace',
+        minWidth: 0,
+        maxWidth: '100%',
+        overflowWrap: 'anywhere',
+        wordBreak: 'break-word',
+      }}>
+        {value}
+      </code>
     </div>
   );
 }
@@ -3196,12 +3213,13 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
                 </div>
                 <div style={{
                   display: 'grid',
-                  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
                   gap: '4px 16px',
                   padding: '8px 10px',
                   borderRadius: DT.radius.sm,
                   background: DT.bg.input,
                   border: `1px solid ${DT.border.subtle}`,
+                  minWidth: 0,
                 }}>
                   <LabeledValue
                     label={t('sharedContext.management.processingSavedMode')}
@@ -3687,17 +3705,17 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
                 cloud: cloudPersonalMemory.stats.totalRecords,
               })}
             </div>
-            <div style={memoryToolbarStyle}>
+            <div style={memoryQueryToolbarStyle}>
               <input
                 value={memoryQuery}
                 onInput={(e) => setMemoryQuery((e.currentTarget as HTMLInputElement).value)}
                 placeholder={t('sharedContext.management.memoryQueryPlaceholder')}
-                style={{ ...inputStyle, gridColumn: SC_IS_MOBILE ? undefined : 'span 2' }}
+                style={{ ...inputStyle, flex: '1 1 180px', minWidth: 0 }}
               />
               <select
                 value={memoryProjectionClass}
                 onChange={(e) => setMemoryProjectionClass((e.currentTarget as HTMLSelectElement).value as '' | 'recent_summary' | 'durable_memory_candidate')}
-                style={inputStyle}
+                style={{ ...inputStyle, flex: '0 1 150px', minWidth: 120, width: 'auto' }}
               >
                 <option value="">{t('sharedContext.management.memoryAllClasses')}</option>
                 <option value="recent_summary">{t('sharedContext.management.memoryRecentSummary')}</option>
