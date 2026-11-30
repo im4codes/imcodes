@@ -1356,6 +1356,8 @@ function collectErrorExplicitProvider(error: unknown): string | undefined {
     const providerId = safeString(rec.providerID ?? rec.providerId);
     if (providerId) return providerId.toLowerCase();
     if (rec.data !== undefined) pending.push(rec.data);
+    if (rec.metadata !== undefined) pending.push(rec.metadata);
+    if (rec.error !== undefined) pending.push(rec.error);
     if (rec.cause !== undefined) pending.push(rec.cause);
   }
   return undefined;
@@ -1372,6 +1374,7 @@ function collectErrorCode(error: unknown): string | undefined {
     const code = safeString(rec.code);
     if (code) return code.toLowerCase();
     if (rec.data !== undefined) pending.push(rec.data);
+    if (rec.error !== undefined) pending.push(rec.error);
     if (rec.cause !== undefined) pending.push(rec.cause);
   }
   return undefined;
@@ -1409,6 +1412,7 @@ function collectErrorText(error: unknown): string {
     if (typeof rec.responseBody === 'string') parts.push(rec.responseBody);
     if (typeof rec.body === 'string') parts.push(rec.body);
     if (rec.data !== undefined) pending.push(rec.data);
+    if (rec.error !== undefined) pending.push(rec.error);
     if (rec.cause !== undefined) pending.push(rec.cause);
   }
   return parts.join('\n');
