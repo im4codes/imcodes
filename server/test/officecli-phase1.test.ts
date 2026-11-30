@@ -313,6 +313,7 @@ describe('Phase 1 OfficeCLI security, schema, concurrency & real binary suite', 
     tempDirs.push(dir);
     const fakeBin = join(dir, 'fake-officecli.sh');
     const modeFile = join(dir, 'mode.txt');
+    const nodeBin = `'${process.execPath.replace(/'/g, "'\\''")}'`;
     await writeFile(modeFile, 'fail', 'utf8');
     await writeFile(
       fakeBin,
@@ -327,14 +328,14 @@ describe('Phase 1 OfficeCLI security, schema, concurrency & real binary suite', 
         'fi',
         'if [ "$cmd" = "validate" ]; then',
         '  if [ "$MODE" = "big" ]; then',
-        '    node -e "process.stdout.write(JSON.stringify({success:true,data:{count:0,padding:\'x\'.repeat(600000)}}))"',
+        `    ${nodeBin} -e "process.stdout.write(JSON.stringify({success:true,data:{count:0,padding:'x'.repeat(600000)}}))"`,
         '    exit 0',
         '  fi',
         '  echo \'{"success":false,"data":{"count":1,"errors":[{"message":"broken schema"}]}}\'',
         '  exit 1',
         'fi',
         'if [ "$cmd" = "get" ] || [ "$cmd" = "query" ]; then',
-        '  node -e "process.stdout.write(JSON.stringify({success:true,data:{blob:\'y\'.repeat(600000)}}))"',
+        `  ${nodeBin} -e "process.stdout.write(JSON.stringify({success:true,data:{blob:'y'.repeat(600000)}}))"`,
         '  exit 0',
         'fi',
         'exit 1',

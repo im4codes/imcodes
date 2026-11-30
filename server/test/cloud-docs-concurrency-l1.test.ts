@@ -934,9 +934,16 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
 
     const app = buildApp(makeEnv(mem.db), { cloudDocStorage: storage });
     const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-oc-bounds-'));
+    const shellEscape = (arg: string) => `'${arg.replace(/'/g, "'\\''")}'`;
     const writeFakeBin = (filename: string, body: string) => {
+      const scriptPath = path.join(fakeDir, `impl-${filename}`);
+      fs.writeFileSync(scriptPath, `${body}\n`, { mode: 0o644 });
       const binPath = path.join(fakeDir, filename);
-      fs.writeFileSync(binPath, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+      fs.writeFileSync(
+        binPath,
+        `#!/bin/sh\nexec ${shellEscape(process.execPath)} ${shellEscape(scriptPath)} "$@"\n`,
+        { mode: 0o755 },
+      );
       return binPath;
     };
 
