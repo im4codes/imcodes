@@ -182,10 +182,10 @@ function parseUntruncatedTextAudit(rawText: string): {
     }
 
     if (!line) {
-      // Preserve paragraph boundaries inside active findings/fields instead of dropping subsequent paragraphs.
+      // Preserve paragraph boundaries and indented non-finding lead-in scope across blank lines;
+      // the next non-empty line exits indentedNonFindingParentSpaces when its indentation drops.
       pendingBlankLine = true;
-      indentedNonFindingParentSpaces = null;
-      if (!inNonFindingSection) topLevelSection = null;
+      if (!inNonFindingSection && indentedNonFindingParentSpaces === null) topLevelSection = null;
       continue;
     }
 

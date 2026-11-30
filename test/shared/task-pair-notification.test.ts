@@ -420,6 +420,21 @@ describe('multi-pair aggregate Brain digest notices', () => {
         summary: 'Top-level defect after indented item',
         proposal: 'Resolve top-level defect.',
       });
+
+      const blankSeparated = parseTaskPairAuditDetails([
+        leadIn,
+        '',
+        '  - (P0) Existing login smoke passed',
+        '',
+        '- [P0] Top-level defect after blank lines',
+        'Proposal: Resolve top-level defect.',
+      ].join('\n'));
+      expect(blankSeparated?.findings).toHaveLength(1);
+      expect(blankSeparated?.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'Top-level defect after blank lines',
+        proposal: 'Resolve top-level defect.',
+      });
     }
   });
 });

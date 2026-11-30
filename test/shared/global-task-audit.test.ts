@@ -752,6 +752,30 @@ describe('global task structured audit summary & extraction', () => {
         blocking: true,
         summary: 'Top-level blocking finding immediately after indented validation',
       });
+
+      const withBlankLines = [
+        leadIn,
+        '',
+        '  - (P0) Existing login smoke passed',
+        '',
+        '- [P0] Top-level blocking finding after blank lines',
+        'Proposal: Fix the top-level invariant.',
+      ].join('\n');
+      const blankSeparated = extractAuditFindingsFromVerdict({
+        verb: 'REWORK',
+        counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        noticeText: withBlankLines,
+        fullNoticeText: withBlankLines,
+        auditDetails: parseTaskPairAuditDetails(withBlankLines),
+      }, ['P0']);
+      expect(blankSeparated?.findings).toHaveLength(1);
+      expect(blankSeparated?.findings[0]).toMatchObject({
+        severity: 'P0',
+        blocking: true,
+        summary: 'Top-level blocking finding after blank lines',
+      });
     }
   });
 });

@@ -418,6 +418,37 @@ describe('pair prompt consistency regressions', () => {
     expect(evidenceOnlyText.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
     expect(hasAuditorProposal('Evidence: No proposed fix was provided.')).toBe(false);
     expect(hasAuditorProposal('Trade-offs: Requires a restart.')).toBe(false);
+
+    for (const boldField of [
+      '**Evidence**: No repair is specified.',
+      '**Evidence:** No repair is specified.',
+      '**Trade-offs**: Requires a restart.',
+      '**Trade-offs:** Requires a restart.',
+      'Evidence: No repair is specified.',
+    ]) {
+      const emptyBeforeBold = applyTaskPairMarker(pair, verdict, {
+        writer: pair.auditor!,
+        fallbackBrain: pair.brain,
+        now: 2,
+        source: 'marker',
+        turnText: `- [P0] Old timer survives\nProposal:\n${boldField}`,
+      });
+      expect(emptyBeforeBold.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
+    }
+
+    for (const validBoldProposal of [
+      '- [P0] Old timer survives\n**Proposal**:\n1. Add positive guard.',
+      '- [P0] Old timer survives\n**Proposal:** Guard timeout cleanly.',
+    ]) {
+      const withProposal = applyTaskPairMarker(pair, verdict, {
+        writer: pair.auditor!,
+        fallbackBrain: pair.brain,
+        now: 2,
+        source: 'marker',
+        turnText: validBoldProposal,
+      });
+      expect(withProposal.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(false);
+    }
   });
 
   it('preserves blocking Location and Proposal in buildReworkNoticeMessage even when Evidence is huge', () => {

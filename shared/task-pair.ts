@@ -2862,10 +2862,17 @@ function applyVerdict(
   }
 }
 
-const AUDITOR_PROPOSAL_LABEL_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation)?|suggest(?:ed\s+(?:solution|fix)|ion)|solution|fix|approach|建议(?:方案)?|修复(?:建议|方案|方向)|方案)(?:\*\*|__)?\s*[:：]\s*(.*)$/iu;
-const AUDITOR_NON_PROPOSAL_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:location|invariant|violat(?:es|ed|ion)|invariant\s+violated|evidence(?:\s*\/\s*repro(?:duction)?)?|repro(?:duction)?|trade[- ]?offs?|summary|audit\s+summary|reason|why|validation(?:\s+summary)?|tests?|suite|next\s+steps?|位置|文件(?:路径|位置)?|不变量|违反不变量|证据|复现|权衡|取舍|摘要|审计摘要|原因|返工原因|未通过原因|主要问题|审计意见|验证(?:摘要|结果)?|测试|下一步)(?:\*\*|__)?\s*[:：]/iu;
-const AUDITOR_PROPOSAL_BOUNDARY_RE = /^\s*(?:(?:#{1,6}\s+\S)|(?:[-*_]{3,}\s*$)|(?:[-*•]|\d+[.)、])?\s*(?:\*\*|__)?(?:location|invariant|evidence|repro(?:duction)?|trade[- ]?offs?|summary|reason|why|validation|tests?|next\s+steps?|位置|文件|不变量|证据|复现|权衡|取舍|摘要|原因|验证|测试|下一步)\s*[:：]|(?:[-*•]|\d+[.)、])?\s*(?:\[|【|\(|（)\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*(?:\]|】|\)|）)|(?:[-*•]|\d+[.)、])?\s*(?:\*\*|__)?P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*[:：\-—])/iu;
+const AUDITOR_PROPOSAL_LABEL_RE = /^\s*(?:[-*•]\s*)?(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation)?|suggest(?:ed\s+(?:solution|fix)|ion)|solution|fix|approach|建议(?:方案)?|修复(?:建议|方案|方向)|方案)\s*[:：]\s*(.*)$/iu;
+const AUDITOR_NON_PROPOSAL_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:location|invariant|violat(?:es|ed|ion)|invariant\s+violated|evidence(?:\s*\/\s*repro(?:duction)?)?|repro(?:duction)?|trade[- ]?offs?|summary|audit\s+summary|reason|why|validation(?:\s+summary)?|tests?|suite|next\s+steps?|位置|文件(?:路径|位置)?|不变量|违反不变量|证据|复现|权衡|取舍|摘要|审计摘要|原因|返工原因|未通过原因|主要问题|审计意见|验证(?:摘要|结果)?|测试|下一步)\s*[:：]/iu;
+const AUDITOR_STRUCTURAL_BOUNDARY_RE = /^(?:#{1,6}\s+\S|[-*_]{3,}$|(?:[-*•]|\d+[.)、])?\s*(?:\[|【|\(|（)\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*(?:\]|】|\)|）)|(?:[-*•]|\d+[.)、])?\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*[:：\-—])/iu;
 const AUDITOR_PROPOSAL_CUE_RE = /\b(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|修复方向)/iu;
+
+function stripAuditorEmphasis(line: string): string {
+  return line
+    .replace(/\*\*([^\n]*?)\*\*/gu, '$1')
+    .replace(/(?<![\w])__([^\n]*?)__(?![\w])/gu, '$1')
+    .trim();
+}
 
 /** Deliberately lightweight: require an explicit non-empty proposal field or proposal cue outside non-proposal fields. */
 export function hasAuditorProposal(text: string | undefined): boolean {
@@ -2874,7 +2881,7 @@ export function hasAuditorProposal(text: string | undefined): boolean {
   const lines = cleaned.replace(/\r\n?/gu, '\n').split('\n');
   let inNonProposalField = false;
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!.trim();
+    const line = stripAuditorEmphasis(lines[i]!);
     if (!line) {
       inNonProposalField = false;
       continue;
@@ -2882,12 +2889,18 @@ export function hasAuditorProposal(text: string | undefined): boolean {
     const labelMatch = line.match(AUDITOR_PROPOSAL_LABEL_RE);
     if (labelMatch) {
       inNonProposalField = false;
-      const inlineValue = (labelMatch[1] ?? '').replace(/\*\*|__/gu, '').trim();
+      const inlineValue = (labelMatch[1] ?? '').trim();
       if (inlineValue) return true;
       for (let j = i + 1; j < lines.length; j += 1) {
-        const nextLine = lines[j]!.trim();
+        const nextLine = stripAuditorEmphasis(lines[j]!);
         if (!nextLine) continue;
-        if (AUDITOR_PROPOSAL_BOUNDARY_RE.test(nextLine) || AUDITOR_PROPOSAL_LABEL_RE.test(nextLine)) break;
+        if (
+          AUDITOR_PROPOSAL_LABEL_RE.test(nextLine)
+          || AUDITOR_NON_PROPOSAL_FIELD_RE.test(nextLine)
+          || AUDITOR_STRUCTURAL_BOUNDARY_RE.test(nextLine)
+        ) {
+          break;
+        }
         return true;
       }
       continue;
@@ -2896,7 +2909,7 @@ export function hasAuditorProposal(text: string | undefined): boolean {
       inNonProposalField = true;
       continue;
     }
-    if (/^(?:#{1,6}\s+\S|[-*_]{3,}$|(?:[-*•]|\d+[.)、])?\s*(?:\[|【|\(|（)\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*(?:\]|】|\)|）)|(?:[-*•]|\d+[.)、])?\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*[:：\-—])/iu.test(line)) {
+    if (AUDITOR_STRUCTURAL_BOUNDARY_RE.test(line)) {
       inNonProposalField = false;
     }
     if (!inNonProposalField && AUDITOR_PROPOSAL_CUE_RE.test(line)) return true;

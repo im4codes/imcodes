@@ -213,8 +213,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
     const line = rawLine.trim();
     if (!line) {
       currentField = undefined;
-      indentedNonFindingParentSpaces = null;
-      if (!inNonFindingSection) topLevelSection = null;
+      if (!inNonFindingSection && indentedNonFindingParentSpaces === null) topLevelSection = null;
       continue;
     }
     const leadingSpaces = rawLine.match(/^([ \t]*)/u)?.[1].replace(/\t/gu, '  ').length ?? 0;
