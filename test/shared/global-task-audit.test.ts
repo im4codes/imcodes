@@ -502,4 +502,71 @@ describe('global task structured audit summary & extraction', () => {
     ]);
     expect(sameSummaryDiffSeverity?.noticeText).toContain('AMBIGUOUS_SHARED_PROPOSAL');
   });
+
+  it('extracts indexed, fullwidth, parenthesized, and bare P0-P4 findings while normalizing severity and guarding false positives', () => {
+    const reply = [
+      'Summary: Audit found multiple formatting styles in fallback output.',
+      '',
+      '1. [P0-1] Indexed bracketed defect',
+      'Location: shared/task-pair-brief.ts:100',
+      'Recommendation: Normalize indexed bracket tags.',
+      '',
+      '- [P1 #2] Hash-indexed finding',
+      'Fix: Support hash index suffixes.',
+      '',
+      '### 【P2】 Fullwidth bracket finding',
+      '文件: shared/task-pair-notification.ts:120',
+      '修复建议: 支持中文全角方括号与修复建议字段。',
+      '',
+      '- 【P3-4】 Fullwidth indexed finding',
+      'Proposal: Normalize fullwidth indexed severities.',
+      '',
+      '- (P4) Parenthesized severity finding',
+      'Proposal: Keep parenthesized P4 severity.',
+      '',
+      '- （P1） Fullwidth parenthesized finding',
+      'Proposal: Keep fullwidth parenthesized P1 severity.',
+      '',
+      'P0-1: Bare indexed colon finding',
+      'Location: src/daemon/task-pairs/messages.ts:500',
+      'Proposal: Parse bare P0-1 prefixes cleanly.',
+      '',
+      '2. Numbered inline finding （P0-2）',
+      'Proposal: Extract normalized P0 from inline indexed tag.',
+      '',
+      'Validation:',
+      '- Pass rate 100% across P0 budget checks and P5 hypothetical notes.',
+    ].join('\n');
+
+    const extracted = extractAuditFindingsFromVerdict({
+      verb: 'REWORK',
+      counts: { P0: 3, P1: 2, P2: 1, P3: 1, P4: 1 },
+      judgement: 'consistent',
+      round: 1,
+      fullNoticeText: reply,
+      noticeText: reply,
+    }, ['P0']);
+
+    expect(extracted?.findings).toHaveLength(8);
+    expect(extracted?.findings.map((f) => ({ severity: f.severity, blocking: f.blocking, summary: f.summary }))).toEqual([
+      { severity: 'P0', blocking: true, summary: 'Indexed bracketed defect' },
+      { severity: 'P1', blocking: false, summary: 'Hash-indexed finding' },
+      { severity: 'P2', blocking: false, summary: 'Fullwidth bracket finding' },
+      { severity: 'P3', blocking: false, summary: 'Fullwidth indexed finding' },
+      { severity: 'P4', blocking: false, summary: 'Parenthesized severity finding' },
+      { severity: 'P1', blocking: false, summary: 'Fullwidth parenthesized finding' },
+      { severity: 'P0', blocking: true, summary: 'Bare indexed colon finding' },
+      { severity: 'P0', blocking: true, summary: 'Numbered inline finding （P0-2）' },
+    ]);
+    expect(extracted?.findings[0]).toMatchObject({
+      location: 'shared/task-pair-brief.ts:100',
+      proposal: 'Normalize indexed bracket tags.',
+    });
+    expect(extracted?.findings[1]?.proposal).toBe('Support hash index suffixes.');
+    expect(extracted?.findings[2]).toMatchObject({
+      location: 'shared/task-pair-notification.ts:120',
+      proposal: '支持中文全角方括号与修复建议字段。',
+    });
+    expect(extracted?.findings.some((f) => /Pass rate 100%|P0 budget|P5/.test(f.summary))).toBe(false);
+  });
 });

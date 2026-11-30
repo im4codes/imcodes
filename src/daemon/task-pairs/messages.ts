@@ -7,6 +7,7 @@ import { AUDIT_CONVERGENCE_CONTRACT_ID, type AuditSeverity } from '../../../shar
 import {
   TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
   TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+  TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
   TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
   TASK_PAIR_INTERSESSION_SEND_RULE,
   TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -500,8 +501,9 @@ export { marker as formatTaskPairMarker };
 export function buildNudgeMessage(pair: TaskPairState, side: 'executor' | 'auditor', unresolvedHint?: string): string {
   const lines = [header(pair)];
   if (side === 'auditor') {
-    lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, reply to them with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`);
+    lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, notify them via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`);
     lines.push(TASK_PAIR_AUDITOR_PROPOSAL_RULE);
+    lines.push(TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE);
     lines.push(TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE);
     const where = materialLine(pair.material);
     if (where) lines.push(where);
@@ -534,8 +536,9 @@ export function buildAuditorHandoffMessage(pair: TaskPairState): string {
   return [
     header(pair),
     `You are now the auditor of this task for executor ${pair.executor} (round ${Math.max(1, pair.round)}; blocking=${pair.blocking.join(',')}).${previous}`,
-    `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, reply to the executor with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+    `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, notify the executor via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+    TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -576,8 +579,9 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
       `Audit request, round ${Math.max(1, pair.round)}, from executor ${pair.executor} (blocking=${pair.blocking.join(',')}).`,
       ...nonGitReviewLines(material),
       ...(warning ? [warning] : []),
-      `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, reply to the executor with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+      `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, notify the executor via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
       TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+      TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
       TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
       TASK_PAIR_VALIDATION_REPORT_RULE,
       TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -594,8 +598,9 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
     `Audit request, round ${Math.max(1, pair.round)}, from executor ${pair.executor} (blocking=${pair.blocking.join(',')}).`,
     `${where}${material.source === 'workspace' ? ' (resolved by the daemon from the executor session)' : ''}`,
     ...(warning ? [warning] : []),
-    `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, reply to the executor with every finding tagged [P0]..[P4], then write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+    `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, notify the executor via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+    TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,
@@ -914,6 +919,7 @@ export function buildAuditorAssignmentMessage(pair: TaskPairState): string {
       ? `You are the auditor of this task for executor ${pair.executor}. This pair has NO workspace (Brain chose workspace=none): there is no worktree, directory, HEAD or diff. On READY_FOR_AUDIT the material is the report and evidence the executor sends you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}), re-check what you can of the evidence it names, and write PASS or REWORK with severity counts.`
       : `You are the auditor of this task for executor ${pair.executor}. On READY_FOR_AUDIT the daemon relays their workspace (worktree and head, or task-directory path), and they send you their validation via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge that by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}) and write PASS or REWORK with severity counts.`,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
+    TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
     TASK_PAIR_VALIDATION_REPORT_RULE,
     TASK_PAIR_NO_INTERMEDIATE_BRAIN_UPDATES_RULE,

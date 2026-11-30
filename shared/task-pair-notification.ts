@@ -121,9 +121,9 @@ function inferStatus(verb: TaskPairVerb, status: TaskPairStatus | undefined): Ta
   }
 }
 
-const DETAIL_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?<label>invariant|violat(?:es|ed|ion)|violation\s+of\s+invariant|invariant\s+violated|违反不变量|不变量|location|位置|file(?:\s*\/\s*function)?|function|evidence(?:\s*\/\s*repro(?:duction)?)?|证据|repro(?:duction)?|复现|proposal|recommendation|auditor\s+proposal|suggest(?:ed)?\s+(?:solution|fix)|solution|fix|建议(?:方案)?|建议|trade[- ]?offs?|权衡|validation(?:\s+summary)?|验证(?:摘要)?|tests?|suite|next step|next steps|下一步|reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(?<value>.*)$/iu;
-const FINDING_RE = /^\s*(?:[-*•]\s*)?(?:.*?(?:REWORK|PASS|finding|发现|问题|audit|审计|第[0-9一二三四五六七八九十]+轮.*?)\s*[:：]\s*)?(?:\*\*|__)?(?:finding\s*)?\[\s*(P[0-4])\s*\](?:\*\*|__)?\s*[:：]?\s*(.*)$/iu;
-const BARE_FINDING_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?\b(P[0-4])\b(?:\*\*|__)?\s*[:：-]\s*(.*)$/iu;
+const DETAIL_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?<label>invariant|violat(?:es|ed|ion)|violation\s+of\s+invariant|invariant\s+violated|违反不变量|不变量|location|位置|file(?:\s*\/\s*function)?|function|文件(?:路径|位置)?|evidence(?:\s*\/\s*repro(?:duction)?)?|证据|repro(?:duction)?|复现|proposal|recommendation|auditor\s+proposal|suggest(?:ed)?\s+(?:solution|fix)|solution|fix|建议(?:方案)?|修复(?:建议|方案)?|建议|trade[- ]?offs?|权衡|validation(?:\s+summary)?|验证(?:摘要)?|tests?|suite|next step|next steps|下一步|reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(?<value>.*)$/iu;
+const FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:.*?(?:REWORK|PASS|finding|发现|问题|audit|审计|第[0-9一二三四五六七八九十]+轮.*?)\s*[:：]\s*)?(?:\*\*|__)?(?:finding\s*)?(?:(?:\[|【)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\)|）))(?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
+const BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])(?:\s*[-#.]\s*\d{1,3}|(?:\s+#\d{1,3}))?(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
 const FINDING_WORD_RE = /^\s*(?:[-*•]\s*)?(?:finding|发现|问题|主要问题)\s*[:：]?\s*(.*)$/iu;
 const SUMMARY_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:summary|audit summary|摘要|审计摘要|总体评价|评估|结论)(?:\*\*|__)?\s*[:：]\s*(.*)$/iu;
 const METADATA_LINE_RE = /^\s*(?:\[IM\.codes task\b|<!--|\s*Audited\s+pair\b|\b(?:status|round|executor|auditor|verdict|blocking)\s*[:=])/iu;
@@ -137,9 +137,9 @@ function cleanDetailText(value: unknown, max = 2000): string | undefined {
 function setFindingField(finding: TaskPairAuditFinding, label: string, value: string): void {
   const key = label.toLowerCase().replace(/[：:]/gu, '').trim();
   const field = key.includes('invariant') || key.includes('violat') || key.includes('不变量') ? 'invariant'
-    : key.includes('location') || key === 'file' || key === 'function' || key.includes('位置') ? 'location'
+    : key.includes('location') || key === 'file' || key === 'function' || key.includes('位置') || key.includes('文件') ? 'location'
       : key.includes('evidence') || key.includes('repro') || key.includes('证据') || key.includes('复现') ? 'evidence'
-          : key.includes('proposal') || key.includes('recommend') || key.includes('solution') || key === 'fix' || key.includes('建议') ? 'proposal'
+          : key.includes('proposal') || key.includes('recommend') || key.includes('solution') || key === 'fix' || key.includes('建议') || key.includes('修复') ? 'proposal'
           : key.includes('trade') || key.includes('权衡') ? 'tradeoffs' : undefined;
   if (!field) return;
   const normalized = cleanDetailText(value);
@@ -166,11 +166,14 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
       currentField = undefined;
       continue;
     }
-    const findingMatch = line.match(FINDING_RE) || line.match(BARE_FINDING_RE);
-    const findingWord = line.match(FINDING_WORD_RE);
-    if (findingMatch || findingWord) {
-      current = { ...(findingMatch?.[1] ? { severity: findingMatch[1].toUpperCase() } : {}) };
-      const initial = cleanDetailText(findingMatch?.[2] ?? findingWord?.[1]);
+    const findingMatch = line.match(FINDING_RE);
+    const bareMatch = findingMatch ? null : line.match(BARE_FINDING_RE);
+    const findingWord = (findingMatch || bareMatch) ? null : line.match(FINDING_WORD_RE);
+    if (findingMatch || bareMatch || findingWord) {
+      const severity = (findingMatch ? (findingMatch[1] ?? findingMatch[2]) : bareMatch?.[1])?.toUpperCase();
+      const rawSummary = findingMatch ? findingMatch[3] : (bareMatch?.[2] ?? findingWord?.[1]);
+      current = { ...(severity ? { severity } : {}) };
+      const initial = cleanDetailText(rawSummary);
       if (initial) current.summary = initial;
       findings.push(current);
       currentField = 'summary';
@@ -187,9 +190,9 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
       const label = labelled.groups?.label ?? '';
       const value = labelled.groups?.value ?? '';
       if (current && /invariant|violat|不变量/iu.test(label)) { setFindingField(current, 'invariant', value); currentField = 'invariant'; continue; }
-      if (current && /location|位置|file|function/iu.test(label)) { setFindingField(current, 'location', value); currentField = 'location'; continue; }
+      if (current && /location|位置|file|function|文件/iu.test(label)) { setFindingField(current, 'location', value); currentField = 'location'; continue; }
       if (current && /evidence|repro|证据|复现/iu.test(label)) { setFindingField(current, 'evidence', value); currentField = 'evidence'; continue; }
-      if (current && /proposal|solution|建议/iu.test(label)) { setFindingField(current, 'proposal', value); currentField = 'proposal'; continue; }
+      if (current && /proposal|recommend|solution|fix|建议|修复/iu.test(label)) { setFindingField(current, 'proposal', value); currentField = 'proposal'; continue; }
       if (current && /trade|权衡/iu.test(label)) { setFindingField(current, 'tradeoffs', value); currentField = 'tradeoffs'; continue; }
       if (/validation|验证|tests?|suite/iu.test(label)) validation.push(value);
       else if (/next step|下一步/iu.test(label)) nextSteps.push(value);

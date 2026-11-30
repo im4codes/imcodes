@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { applyTaskPairMarker, scanTaskPairMarkers, type TaskPairState } from '../../../shared/task-pair.js';
-import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildUntitledTaskTitleRequest } from '../../../src/daemon/task-pairs/messages.js';
+import { applyTaskPairMarker, buildTaskPairMarkerContract, scanTaskPairMarkers, type TaskPairState } from '../../../shared/task-pair.js';
+import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditorHandoffMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildUntitledTaskTitleRequest } from '../../../src/daemon/task-pairs/messages.js';
 
 function basePair(overrides: Partial<TaskPairState> = {}): TaskPairState {
   return {
@@ -215,5 +215,42 @@ describe('pair prompt consistency regressions', () => {
       expect(text).toContain(`file tools must use absolute paths under ${path}`);
       expect(text).toContain('resets to the main checkout');
     }
+  });
+
+  it('standardizes auditor verdict prompts on pair_verdict and explicit final-reply finding format without backticks', () => {
+    const pair = basePair({
+      material: {
+        worktree: '/Users/dev/.imcodes/worktrees/pair_tsk_x/repo',
+        base: 'base-sha',
+        head: 'head-sha',
+        at: 1,
+      },
+    });
+    const templates = [
+      buildNudgeMessage(pair, 'auditor'),
+      buildAuditorHandoffMessage(pair),
+      buildAuditRequestMessage(pair, { path: '/workspace', source: 'executor' }),
+      buildAuditRequestMessage(pair, { worktree: '/Users/dev/.imcodes/worktrees/pair_tsk_x/repo', base: 'base-sha', head: 'head-sha', source: 'executor' }),
+      buildAuditorAssignmentMessage(pair),
+    ];
+
+    for (const text of templates) {
+      expect(text).toContain('pair_verdict');
+      expect(text).toContain('findings');
+      expect(text).toContain('- [P0]');
+      expect(text).toContain('Location:');
+      expect(text).toContain('Invariant:');
+      expect(text).toContain('Evidence:');
+      expect(text).toContain('Proposal:');
+      expect(text).not.toContain('`');
+    }
+
+    const contract = buildTaskPairMarkerContract();
+    expect(contract).toContain('pair_verdict');
+    expect(contract).toContain('- [P0]');
+    expect(contract).toContain('Location:');
+    expect(contract).toContain('Invariant:');
+    expect(contract).toContain('Evidence:');
+    expect(contract).toContain('Proposal:');
   });
 });

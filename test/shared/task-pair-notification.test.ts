@@ -278,5 +278,38 @@ describe('multi-pair aggregate Brain digest notices', () => {
     expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'pause', toStatus: 'rework' })).toBeUndefined();
     expect(taskPairNotificationKey({ taskId: 'tsk_abc', verb: 'resume', toStatus: 'rework' })).toBeUndefined();
   });
+
+  it('parses numbered, heading, indexed, fullwidth, parenthesized, and bare findings while mapping Recommendation/Fix/修复建议 and guarding false positives', () => {
+    const details = parseTaskPairAuditDetails([
+      'Summary: Pass rate 100% under P0 budget constraint and P5 note.',
+      '1. [P0] Numbered bracketed defect',
+      'Location: shared/task-pair-notification.ts:110',
+      'Recommendation: Handle numbered list prefixes.',
+      '### [P1-2] Heading indexed issue',
+      'Fix: Strip heading and index suffix.',
+      '- 【P2】 Fullwidth bracket issue',
+      '修复建议: 兼容中文全角标签和修复建议字段。',
+      '- (P3) Parenthesized issue',
+      'Proposal: Normalize ASCII parentheses.',
+      '- （P4） Fullwidth parenthesized issue',
+      'Proposal: Normalize fullwidth parentheses.',
+      'P0-1: Bare indexed issue',
+      'Proposal: Parse bare P0-N prefixes.',
+    ].join('\n'));
+
+    expect(details?.findings).toHaveLength(6);
+    expect(details?.findings.map((f) => ({ severity: f.severity, summary: f.summary, proposal: f.proposal }))).toEqual([
+      { severity: 'P0', summary: 'Numbered bracketed defect', proposal: 'Handle numbered list prefixes.' },
+      { severity: 'P1', summary: 'Heading indexed issue', proposal: 'Strip heading and index suffix.' },
+      { severity: 'P2', summary: 'Fullwidth bracket issue', proposal: '兼容中文全角标签和修复建议字段。' },
+      { severity: 'P3', summary: 'Parenthesized issue', proposal: 'Normalize ASCII parentheses.' },
+      { severity: 'P4', summary: 'Fullwidth parenthesized issue', proposal: 'Normalize fullwidth parentheses.' },
+      { severity: 'P0', summary: 'Bare indexed issue', proposal: 'Parse bare P0-N prefixes.' },
+    ]);
+    expect(details?.findings[0]?.location).toBe('shared/task-pair-notification.ts:110');
+
+    const nonFindingOnly = parseTaskPairAuditDetails('Pass rate 100% under P0 budget constraint and P5 note.');
+    expect(nonFindingOnly?.findings ?? []).toEqual([]);
+  });
 });
 

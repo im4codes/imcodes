@@ -68,8 +68,8 @@ export interface TaskPairBriefResponse {
   error?: TaskPairBriefError | string;
 }
 
-const AUDIT_TAGGED_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:(?:REWORK|PASS|finding|发现|问题|audit|审计)\s*[:：]\s*)?(?:finding\s*)?\[\s*(P[0-4])\s*\](?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
-const AUDIT_BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])\b(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
+const AUDIT_TAGGED_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:(?:REWORK|PASS|finding|发现|问题|audit|审计)\s*[:：]\s*)?(?:finding\s*)?(?:(?:\[|【)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\)|）))(?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
+const AUDIT_BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])(?:\s*[-#.]\s*\d{1,3}|(?:\s+#\d{1,3}))?(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
 const AUDIT_NUMBERED_ITEM_RE = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(\d{1,3})[.)、](?:\*\*|__)?\s+(.+)$/u;
 const AUDIT_BULLET_ITEM_RE = /^\s*[-*•]\s+(.+)$/u;
 const AUDIT_HEADING_OR_RULE_RE = /^\s*(?:#{1,6}\s+\S|[-*_]{3,}\s*$)/u;
@@ -78,7 +78,7 @@ const AUDIT_FINDING_SECTION_RE = /^(?:findings?|issues?|problems?|defects?|bugs?
 const AUDIT_SUMMARY_LINE_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:summary|audit summary|摘要|审计摘要|总体评价|评估|结论)(?:\*\*|__)?\s*[:：]\s*(.*)$/iu;
 const AUDIT_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?<label>invariant|violat(?:es|ed|ion)|violation\s+of\s+invariant|invariant\s+violated|违反不变量|不变量|location|位置|file(?:\s*\/\s*function)?|function|文件(?:路径|位置)?|evidence(?:\s*\/\s*repro(?:duction)?)?|证据|repro(?:duction)?|复现|proposal|recommendation|auditor\s+proposal|suggest(?:ed)?\s+(?:solution|fix)|solution|fix|建议(?:方案)?|修复(?:建议|方案)|建议|trade[- ]?offs?|权衡|validation(?:\s+summary)?|验证(?:摘要)?|tests?|suite|next step|next steps|下一步|reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(?<value>.*)$/iu;
 const AUDIT_METADATA_LINE_RE = /^\s*(?:\[IM\.codes task\b|<!--|Audited\s+pair\b|(?:status|round|executor|auditor|verdict|blocking)\s*[:=])/iu;
-const AUDIT_INLINE_SEVERITY_RE = /(?:\[(P[0-4])\]|\((P[0-4])\)|\b(P[0-4])\b)/iu;
+const AUDIT_INLINE_SEVERITY_RE = /(?:(?:\[|【)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\)|）)|\b(P[0-4])(?=(?:\s*[-#.]?\s*\d{1,3})?\b))/iu;
 
 type AuditFindingFieldKey = keyof Omit<GlobalTaskAuditFindingItem, 'index' | 'blocking' | 'severity'>;
 type AuditDraftFinding = Omit<GlobalTaskAuditFindingItem, 'index' | 'blocking'> & { hasExplicitTag?: boolean };
@@ -185,10 +185,11 @@ function parseUntruncatedTextAudit(rawText: string): {
 
     const leadingSpaces = rawLine.match(/^([ \t]*)/u)?.[1].replace(/\t/gu, '  ').length ?? 0;
 
-    const taggedMatch = line.match(AUDIT_TAGGED_FINDING_RE) || line.match(AUDIT_BARE_FINDING_RE);
-    if (taggedMatch) {
-      const severity = taggedMatch[1]?.toUpperCase();
-      const body = cleanUntruncatedText(taggedMatch[2]) ?? '';
+    const taggedMatch = line.match(AUDIT_TAGGED_FINDING_RE);
+    const bareMatch = taggedMatch ? null : line.match(AUDIT_BARE_FINDING_RE);
+    if (taggedMatch || bareMatch) {
+      const severity = (taggedMatch ? (taggedMatch[1] ?? taggedMatch[2]) : bareMatch![1])?.toUpperCase();
+      const body = cleanUntruncatedText(taggedMatch ? taggedMatch[3] : bareMatch![2]) ?? '';
       current = { ...(severity ? { severity } : {}), summary: body, hasExplicitTag: true };
       findings.push(current);
       currentField = 'summary';
