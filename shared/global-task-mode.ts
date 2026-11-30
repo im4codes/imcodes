@@ -1,4 +1,5 @@
 import type { PushNotificationType } from './push-notifications.js';
+import { isUsableTaskPairTitle } from './supervision-task-identity.js';
 
 export const GLOBAL_TASK_WS_PATH = '/api/global-tasks/ws' as const;
 export const GLOBAL_TASK_SNAPSHOT_PATH = '/api/global-tasks' as const;
@@ -6,6 +7,9 @@ export const GLOBAL_TASK_TICKET_PATH = '/api/global-tasks/ws-ticket' as const;
 export const GLOBAL_TASK_FLEET_SNAPSHOT_MSG = 'task_pair.fleet_snapshot' as const;
 export const GLOBAL_TASK_BRAIN_TEXT_MAX_CHARS = 1200 as const;
 export const GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS = 160 as const;
+export const GLOBAL_TASK_SCHEDULING_MAX_DEPS = 32 as const;
+export const GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS = 80 as const;
+export const GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS = 160 as const;
 export const GLOBAL_TASK_NOTIFY_CHANNEL = 'global_task_pair_updates' as const;
 export const GLOBAL_TASK_WS_TICKET_TYPE = 'global-tasks-ws-ticket' as const;
 export const GLOBAL_TASK_PG_NOTIFY_MAX_BYTES = 4000 as const;
@@ -75,6 +79,14 @@ export interface GlobalTaskAuditSummary {
   summary?: string;
 }
 
+export interface GlobalTaskSchedulingSummary {
+  manual?: boolean;
+  dependsOn?: string[];
+  dependencyTitles?: Record<string, string>;
+  completedDepIds?: string[];
+  note?: string;
+}
+
 export interface GlobalTaskSummaryRow {
   serverId: string;
   serverName: string;
@@ -95,6 +107,7 @@ export interface GlobalTaskSummaryRow {
   auditor?: string;
   liveSummary?: string;
   lastAudit?: GlobalTaskAuditSummary;
+  scheduling?: GlobalTaskSchedulingSummary;
   startedAt?: number;
   endedAt?: number;
   createdAt: number;
@@ -166,6 +179,7 @@ export interface GlobalTaskFleetSnapshotPair {
   auditor?: string;
   liveSummary?: string;
   lastAudit?: GlobalTaskAuditSummary;
+  scheduling?: GlobalTaskSchedulingSummary;
   startedAt?: number;
   endedAt?: number;
   createdAt: number;
@@ -386,6 +400,64 @@ export function normalizeGlobalTaskAuditSummary(raw: unknown): GlobalTaskAuditSu
     blockingCount: rawBlockingCount,
     findingsCount: Math.max(rawFindingsCount, countSum > 0 && rawFindingsCount === 0 ? countSum : rawFindingsCount),
     ...(summary ? { summary } : {}),
+  };
+}
+
+export function normalizeGlobalTaskSchedulingSummary(raw: unknown): GlobalTaskSchedulingSummary | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const detailsObj = rec.details && typeof rec.details === 'object' ? (rec.details as Record<string, unknown>) : null;
+  const briefObj = detailsObj?.brief && typeof detailsObj.brief === 'object' ? (detailsObj.brief as Record<string, unknown>) : null;
+  const merged: Record<string, unknown> = briefObj ? { ...rec, ...briefObj } : rec;
+  const manual = merged.manual === true;
+  const dependsOn: string[] = [];
+  const seenDeps = new Set<string>();
+  if (Array.isArray(merged.dependsOn)) {
+    for (const item of merged.dependsOn) {
+      if (typeof item !== 'string') continue;
+      const cleanId = item.trim();
+      if (!cleanId || seenDeps.has(cleanId)) continue;
+      seenDeps.add(cleanId);
+      dependsOn.push(cleanId);
+      if (dependsOn.length >= GLOBAL_TASK_SCHEDULING_MAX_DEPS) break;
+    }
+  }
+  const dependencyTitles: Record<string, string> = {};
+  const rawTitles = merged.dependencyTitles && typeof merged.dependencyTitles === 'object'
+    ? (merged.dependencyTitles as Record<string, unknown>)
+    : null;
+  if (rawTitles && dependsOn.length > 0) {
+    for (const id of dependsOn) {
+      const candidate = rawTitles[id];
+      if (!isUsableTaskPairTitle(candidate, id)) continue;
+      const collapsed = candidate.replace(/\s+/gu, ' ').trim();
+      const bounded = truncateGlobalBrainText(collapsed, GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS);
+      if (bounded) dependencyTitles[id] = bounded;
+    }
+  }
+  const depSet = new Set(dependsOn);
+  const completedDepIds: string[] = [];
+  const seenCompleted = new Set<string>();
+  if (Array.isArray(merged.completedDepIds) && depSet.size > 0) {
+    for (const item of merged.completedDepIds) {
+      if (typeof item !== 'string') continue;
+      const cleanId = item.trim();
+      if (!cleanId || !depSet.has(cleanId) || seenCompleted.has(cleanId)) continue;
+      seenCompleted.add(cleanId);
+      completedDepIds.push(cleanId);
+    }
+  }
+  const note = typeof merged.note === 'string' && merged.note.trim()
+    ? truncateGlobalBrainText(merged.note.replace(/\s+/gu, ' ').trim(), GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS)
+    : '';
+  // An empty wait (`manual=false` and `dependsOn=[]`) must be cleared even if a stale note lingers.
+  if (!manual && dependsOn.length === 0) return undefined;
+  return {
+    ...(manual ? { manual: true } : {}),
+    ...(dependsOn.length > 0 ? { dependsOn } : {}),
+    ...(Object.keys(dependencyTitles).length > 0 ? { dependencyTitles } : {}),
+    ...(completedDepIds.length > 0 ? { completedDepIds } : {}),
+    ...(note ? { note } : {}),
   };
 }
 

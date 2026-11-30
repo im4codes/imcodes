@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   GLOBAL_TASK_AUDIT_SUMMARY_MAX_CHARS,
   GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
+  GLOBAL_TASK_SCHEDULING_MAX_DEPS,
+  GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS,
+  GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS,
   normalizeGlobalTaskAuditSummary,
+  normalizeGlobalTaskSchedulingSummary,
   serializeBoundedPgNotifyPayload,
   type GlobalTaskSummaryRow,
 } from '../../shared/global-task-mode.js';
@@ -777,5 +781,49 @@ describe('global task structured audit summary & extraction', () => {
         summary: 'Top-level blocking finding after blank lines',
       });
     }
+  });
+});
+
+describe('normalizeGlobalTaskSchedulingSummary', () => {
+  it('unwraps projected details.brief scheduling envelopes and bounds deps, titles, and note', () => {
+    const overlongTitle = 'T'.repeat(GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS + 25);
+    const overlongNote = 'N'.repeat(GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS + 30);
+    const manyDeps = Array.from({ length: GLOBAL_TASK_SCHEDULING_MAX_DEPS + 5 }, (_, idx) => `tsk_dep_${idx}`);
+    manyDeps[1] = '  tsk_dep_0 '; // duplicate should be dropped
+
+    const normalized = normalizeGlobalTaskSchedulingSummary({
+      manual: true,
+      dependsOn: [],
+      details: {
+        brief: {
+          dependsOn: manyDeps,
+          completedDepIds: ['tsk_dep_0', 'tsk_dep_0', 'tsk_dep_outside'],
+          note: `  wait   on \n  ${overlongNote} `,
+          dependencyTitles: {
+            tsk_dep_0: overlongTitle,
+            tsk_dep_2: 'tsk_dep_2', // raw ID placeholder dropped
+            tsk_dep_unused: 'Should be ignored because not in dependsOn',
+          },
+        },
+      },
+    });
+
+    expect(normalized).toBeDefined();
+    expect(normalized?.manual).toBe(true);
+    expect(normalized?.dependsOn).toHaveLength(GLOBAL_TASK_SCHEDULING_MAX_DEPS);
+    expect(normalized?.dependsOn?.[0]).toBe('tsk_dep_0');
+    expect(normalized?.dependsOn).not.toContain(`tsk_dep_${GLOBAL_TASK_SCHEDULING_MAX_DEPS + 4}`);
+    expect(normalized?.completedDepIds).toEqual(['tsk_dep_0']);
+    expect(normalized?.dependencyTitles?.tsk_dep_0).toHaveLength(GLOBAL_TASK_SCHEDULING_TITLE_MAX_CHARS);
+    expect(normalized?.dependencyTitles?.tsk_dep_2).toBeUndefined();
+    expect(normalized?.dependencyTitles?.tsk_dep_unused).toBeUndefined();
+    expect(normalized?.note?.length).toBeLessThanOrEqual(GLOBAL_TASK_SCHEDULING_NOTE_MAX_CHARS);
+  });
+
+  it('returns undefined when scheduling has no manual hold, dependencies, or note', () => {
+    expect(normalizeGlobalTaskSchedulingSummary(undefined)).toBeUndefined();
+    expect(normalizeGlobalTaskSchedulingSummary(null)).toBeUndefined();
+    expect(normalizeGlobalTaskSchedulingSummary({ manual: false, dependsOn: [], note: '   ' })).toBeUndefined();
+    expect(normalizeGlobalTaskSchedulingSummary({ manual: false, dependsOn: [], note: 'Leftover pause note after resume' })).toBeUndefined();
   });
 });

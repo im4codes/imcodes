@@ -22,9 +22,10 @@ export interface TaskPairScheduling {
   resumeRetryAt?: number;
   failureNotified?: boolean;
   dependencyTitles?: Record<string, string>;
+  completedDepIds?: string[];
   /** Wire-only count remains safe when an older server removes private details. */
   dependencyCount?: number;
-  details?: { brief: { dependsOn: string[]; note?: string; dependencyTitles?: Record<string, string> } };
+  details?: { brief: { dependsOn: string[]; note?: string; dependencyTitles?: Record<string, string>; completedDepIds?: string[] } };
 }
 export function isTaskPairSuspended(pair: { scheduling?: TaskPairScheduling; status?: TaskPairStatus }): boolean {
   if (pair.status && TASK_PAIR_TERMINAL_STATUSES.includes(pair.status)) return false;
@@ -50,22 +51,43 @@ function normalizeDependencyTitles(raw: Record<string, string> | undefined): Rec
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
+function normalizeCompletedDepIds(
+  dependsOn: readonly string[],
+  raw: readonly string[] | undefined,
+): string[] | undefined {
+  if (!dependsOn.length || !raw?.length) return undefined;
+  const depSet = new Set(dependsOn);
+  const done: string[] = [];
+  const seen = new Set<string>();
+  for (const id of raw) {
+    const cleanId = typeof id === 'string' ? id.trim() : '';
+    if (!cleanId || !depSet.has(cleanId) || seen.has(cleanId)) continue;
+    seen.add(cleanId);
+    done.push(cleanId);
+  }
+  return done.length > 0 ? done : undefined;
+}
+
 export function projectPairScheduling(
   s: TaskPairScheduling,
   dependencyTitles?: Record<string, string>,
+  completedDepIds?: readonly string[],
 ): TaskPairScheduling {
   const titles = normalizeDependencyTitles(dependencyTitles) ?? normalizeDependencyTitles(s.dependencyTitles);
+  const completed = normalizeCompletedDepIds(s.dependsOn, completedDepIds ?? s.completedDepIds);
   return {
     ...s,
     dependsOn: [],
     note: undefined,
     dependencyTitles: undefined,
+    completedDepIds: undefined,
     dependencyCount: s.dependsOn.length,
     details: {
       brief: {
         dependsOn: s.dependsOn,
         ...(s.note ? { note: s.note } : {}),
         ...(titles ? { dependencyTitles: titles } : {}),
+        ...(completed ? { completedDepIds: completed } : {}),
       },
     },
   };

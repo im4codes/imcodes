@@ -4,10 +4,13 @@ import {
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   isGlobalTaskTerminalStatus,
   isNoAuditorSentinel,
+  normalizeGlobalTaskSchedulingSummary,
   type GlobalTaskFleetSnapshotFrame,
   type GlobalTaskFleetSnapshotPair,
 } from '../../../shared/global-task-mode.js';
 import { buildGlobalTaskAuditSummary } from '../../../shared/task-pair-brief.js';
+import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
+import { projectPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isAppliedVerdict, TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
 import { isInternalSessionDisplayValue } from '../../../shared/session-display.js';
 import { taskPairChecklistCounts } from '../../../shared/task-pair-checklist.js';
@@ -59,6 +62,22 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const endedAt = typeof rawEndedAt === 'number' && Number.isFinite(rawEndedAt) && rawEndedAt > 0
     ? rawEndedAt
     : (isGlobalTaskTerminalStatus(state.status) ? (state.updatedAt || state.createdAt || undefined) : undefined);
+  const scheduling = !isGlobalTaskTerminalStatus(state.status) && state.scheduling
+    ? (() => {
+        const store = getTaskPairStore();
+        const lookup = (id: string) => store.getPair(project, id)?.state;
+        const liveTitles = state.scheduling.dependsOn.length > 0
+          ? buildDependencyTitleRecord(state.scheduling.dependsOn, lookup)
+          : undefined;
+        const completedDepIds = state.scheduling.dependsOn.length > 0
+          ? buildDependencyCompletedIds(state.scheduling.dependsOn, lookup)
+          : undefined;
+        const mergedTitles = state.scheduling.dependencyTitles || liveTitles
+          ? { ...state.scheduling.dependencyTitles, ...liveTitles }
+          : undefined;
+        return normalizeGlobalTaskSchedulingSummary(projectPairScheduling(state.scheduling, mergedTitles, completedDepIds));
+      })()
+    : undefined;
   return {
     taskId: state.taskId,
     brain: state.brain,
@@ -75,6 +94,7 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
     ...(state.auditor ? { auditor: state.auditor } : {}),
     ...(liveSummary ? { liveSummary: liveSummary.slice(0, 240) } : {}),
     ...(lastAudit ? { lastAudit } : {}),
+    ...(scheduling ? { scheduling } : {}),
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(endedAt !== undefined ? { endedAt } : {}),
     createdAt: state.createdAt,

@@ -9,7 +9,11 @@ import {
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
 import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
-import { taskPairDisplaySessionLabel } from '@shared/task-pair-display.js';
+import {
+  collectTaskPairTitles,
+  formatTaskPairDependencyTasks,
+  taskPairDisplaySessionLabel,
+} from '@shared/task-pair-display.js';
 import { formatLabel } from '../format-label.js';
 import { formatModelPresentation } from '../model-label.js';
 import {
@@ -369,7 +373,7 @@ function resolveStatusTone(task: GlobalTaskSummaryRow): string {
   if (task.status === 'in_audit' || task.status === 'awaiting_audit' || task.status === 'passed') {
     return 'audit';
   }
-  if (task.status === 'queued' || task.status === 'paused') {
+  if (task.status === 'queued' || task.status === 'paused' || task.scheduling?.manual || (task.scheduling?.dependsOn?.length ?? 0) > 0) {
     return 'queued';
   }
   return 'working';
@@ -903,6 +907,27 @@ export function GlobalTaskModeView({
     [filteredTasks],
   );
 
+  const tasksByServer = useMemo(() => {
+    const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
+    const titlesByServer = new Map<string, Map<string, string>>();
+    for (const task of state.tasks) {
+      let serverTasks = byServer.get(task.serverId);
+      if (!serverTasks) {
+        serverTasks = new Map<string, GlobalTaskSummaryRow>();
+        byServer.set(task.serverId, serverTasks);
+      }
+      serverTasks.set(task.taskId, task);
+
+      let serverTitles = titlesByServer.get(task.serverId);
+      if (!serverTitles) {
+        serverTitles = new Map<string, string>();
+        titlesByServer.set(task.serverId, serverTitles);
+      }
+      collectTaskPairTitles([task], serverTitles);
+    }
+    return { byServer, titlesByServer };
+  }, [state.tasks]);
+
   const hasLiveTimingTask = useMemo(
     () => activeTasks.some((task) => {
       const startTs = typeof task.startedAt === 'number' && Number.isFinite(task.startedAt) && task.startedAt > 0
@@ -1272,6 +1297,10 @@ export function GlobalTaskModeView({
   }, [openCloseConfirm]);
 
   const renderTaskStatusLabel = (task: GlobalTaskSummaryRow): string => {
+    if (!task.isTerminal) {
+      if (task.scheduling?.manual) return t('taskPair.status.paused');
+      if ((task.scheduling?.dependsOn?.length ?? 0) > 0) return t('taskPair.status.waiting_dependencies');
+    }
     if (task.flags.includes('blocked')) return t('taskPair.flag.blocked');
     if (task.flags.includes('needs_input')) return t('taskPair.flag.needs_input');
     if (task.status === 'rework' && task.round > 0) {
@@ -1348,6 +1377,31 @@ export function GlobalTaskModeView({
     const taskBrainLabel = resolveTaskBrainLabel(task);
     const modelDisplay = formatTaskCardModels(task.executorModel, task.auditorModel, task.auditor);
     const { executorDisplay, auditorDisplay } = resolveTaskDisplayLabels(task);
+    const waitScheduling = !task.isTerminal ? task.scheduling : undefined;
+    const depIds = waitScheduling?.dependsOn ?? [];
+    const serverTasks = tasksByServer.byServer.get(task.serverId);
+    const serverTitles = tasksByServer.titlesByServer.get(task.serverId);
+    const completedDepSet = new Set(waitScheduling?.completedDepIds ?? []);
+    const pendingDepIds: string[] = [];
+    const doneDepIds: string[] = [];
+    for (const depId of depIds) {
+      const depTask = serverTasks?.get(depId);
+      // Authoritative same-server row takes precedence; fall back to completedDepIds when aged out of snapshot window.
+      // Only Brain-accepted 'done' satisfies a dependency (never 'passed' or 'cancelled').
+      const isDone = depTask ? depTask.status === 'done' : completedDepSet.has(depId);
+      if (isDone) {
+        doneDepIds.push(depId);
+      } else {
+        pendingDepIds.push(depId);
+      }
+    }
+    const pendingDepTitlesText = pendingDepIds.length > 0
+      ? formatTaskPairDependencyTasks(pendingDepIds, serverTitles, waitScheduling?.dependencyTitles)
+      : '';
+    const doneDepTitlesText = doneDepIds.length > 0
+      ? formatTaskPairDependencyTasks(doneDepIds, serverTitles, waitScheduling?.dependencyTitles)
+      : '';
+    const waitNote = waitScheduling?.note?.trim() ?? '';
 
     const replySnapshot: TaskModeTargetSnapshot = {
       serverId: task.serverId,
@@ -1539,6 +1593,38 @@ export function GlobalTaskModeView({
             </div>
 
             <div class="global-task-card-title" title={task.title}>{task.title}</div>
+
+            {(pendingDepTitlesText || doneDepTitlesText || waitNote) && (
+              <div
+                class="global-task-scheduling-meta"
+                data-testid={`task-mode-scheduling-${task.taskId}`}
+                title={[
+                  pendingDepTitlesText ? t('taskPair.waiting_for_tasks', { tasks: pendingDepTitlesText }) : '',
+                  doneDepTitlesText ? `✓ ${doneDepTitlesText} (${t('taskPair.status.done')})` : '',
+                  waitNote,
+                ].filter(Boolean).join(' · ')}
+              >
+                {pendingDepTitlesText && (
+                  <span
+                    class="global-task-scheduling-deps"
+                    data-testid={`task-mode-scheduling-deps-${task.taskId}`}
+                  >
+                    {t('taskPair.waiting_for_tasks', { tasks: pendingDepTitlesText })}
+                  </span>
+                )}
+                {doneDepTitlesText && (
+                  <span
+                    class="global-task-scheduling-done"
+                    data-testid={`task-mode-scheduling-done-${task.taskId}`}
+                  >
+                    {`✓ ${doneDepTitlesText} (${t('taskPair.status.done')})`}
+                  </span>
+                )}
+                {waitNote && (
+                  <span class="global-task-scheduling-note">{waitNote}</span>
+                )}
+              </div>
+            )}
 
             {total > 0 && (
               <div

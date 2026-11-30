@@ -11,7 +11,7 @@ import {
   type TaskPairBriefResponse,
 } from '../../../shared/task-pair-brief.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
-import { buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
+import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_VERSION, taskPairTitleWireAccess, isTaskPairTitleAccess } from '../../../shared/task-pair-title-access.js';
 /**
  * Marker ingestion for the `pairs` supervision engine.
@@ -3343,16 +3343,18 @@ export function emitTaskPairTimelineEvent(
   const project = pair?.brain
     ? (brainPairs?.find((stored) => stored.state.taskId === pair.taskId)?.project ?? brainPairs?.[0]?.project ?? getSession(pair.brain)?.projectName)
     : undefined;
+  const lookupDepState = (id: string) =>
+    brainPairs?.find((stored) => stored.state.taskId === id)?.state ?? (project ? store.getPair(project, id)?.state : undefined);
   const dependencyTitles = pair?.scheduling?.dependsOn.length
-    ? buildDependencyTitleRecord(
-      pair.scheduling.dependsOn,
-      (id) => brainPairs?.find((stored) => stored.state.taskId === id)?.state ?? (project ? store.getPair(project, id)?.state : undefined),
-    )
+    ? buildDependencyTitleRecord(pair.scheduling.dependsOn, lookupDepState)
+    : undefined;
+  const completedDepIds = pair?.scheduling?.dependsOn.length
+    ? buildDependencyCompletedIds(pair.scheduling.dependsOn, lookupDepState)
     : undefined;
   const payload: TaskPairEventPayload = {
     ...base,
     ...(pair ? {
-      ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, dependencyTitles) } : {}),
+      ...(pair.scheduling ? { scheduling: projectPairScheduling(pair.scheduling, dependencyTitles, completedDepIds) } : {}),
       ...(pair.title ? { title: pair.title } : {}),
       ...(pair.titleAccess ? { titleAccess: taskPairTitleWireAccess(pair.titleAccess) } : {}),
       ...(pair.executor ? { executor: pair.executor } : {}),

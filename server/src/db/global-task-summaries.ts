@@ -11,9 +11,11 @@ import {
   isNoAuditorSentinel,
   normalizeGlobalChecklist,
   normalizeGlobalTaskAuditSummary,
+  normalizeGlobalTaskSchedulingSummary,
   type GlobalTaskAuditSummary,
   type GlobalTaskBrainSummary,
   type GlobalTaskChecklistProgress,
+  type GlobalTaskSchedulingSummary,
   type GlobalTaskServerSummary,
   type GlobalTaskSnapshotResponse,
   type GlobalTaskSummaryRow,
@@ -46,6 +48,7 @@ export interface GlobalTaskSummaryUpsertInput {
   auditor?: string;
   liveSummary?: string | null;
   lastAudit?: GlobalTaskAuditSummary | null;
+  scheduling?: GlobalTaskSchedulingSummary | null;
   startedAt?: number;
   endedAt?: number;
   createdAt?: number;
@@ -72,6 +75,7 @@ interface RawSummaryRow {
   auditor: string | null;
   live_summary: string | null;
   last_audit_json?: string | null;
+  scheduling_json?: string | null;
   is_terminal: boolean | number;
   needs_attention: boolean | number;
   started_at?: number | string | null;
@@ -84,6 +88,15 @@ function parseLastAuditJson(raw: string | null | undefined): GlobalTaskAuditSumm
   if (!raw) return undefined;
   try {
     return normalizeGlobalTaskAuditSummary(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseSchedulingJson(raw: string | null | undefined): GlobalTaskSchedulingSummary | undefined {
+  if (!raw) return undefined;
+  try {
+    return normalizeGlobalTaskSchedulingSummary(JSON.parse(raw));
   } catch {
     return undefined;
   }
@@ -146,6 +159,8 @@ function mapRawSummaryRow(
     ? (Number(row.ended_at) || 0)
     : 0;
   const lastAudit = parseLastAuditJson(row.last_audit_json);
+  const isTerminal = row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(status);
+  const scheduling = !isTerminal ? parseSchedulingJson(row.scheduling_json) : undefined;
   return {
     serverId: String(row.server_id),
     serverName: serverMeta.name,
@@ -170,11 +185,12 @@ function mapRawSummaryRow(
     ...(auditor ? { auditor } : {}),
     ...(cleanOptionalStr(row.live_summary) ? { liveSummary: cleanOptionalStr(row.live_summary) } : {}),
     ...(lastAudit ? { lastAudit } : {}),
+    ...(scheduling ? { scheduling } : {}),
     ...(startedAt > 0 ? { startedAt } : {}),
     ...(endedAt > 0 ? { endedAt } : {}),
     createdAt: Number(row.created_at ?? 0) || 0,
     updatedAt: Number(row.updated_at ?? 0) || 0,
-    isTerminal: row.is_terminal === true || row.is_terminal === 1 || isGlobalTaskTerminalStatus(status),
+    isTerminal,
     needsAttention: row.needs_attention === true || row.needs_attention === 1 || isGlobalTaskAttentionNeeded(status, flags),
   };
 }
@@ -236,6 +252,7 @@ export function hasGlobalTaskSummaryChanged(
     || prev.checklist.implemented !== next.checklist.implemented
     || prev.checklist.audited !== next.checklist.audited
     || JSON.stringify(prev.lastAudit ?? null) !== JSON.stringify(next.lastAudit ?? null)
+    || JSON.stringify(prev.scheduling ?? null) !== JSON.stringify(next.scheduling ?? null)
   ) {
     return true;
   }
@@ -287,6 +304,14 @@ export async function upsertGlobalTaskSummaryWithChange(
     ? ''
     : (normalizedLastAudit === null ? '__NULL__' : JSON.stringify(normalizedLastAudit));
   const isTerminal = isGlobalTaskTerminalStatus(status);
+  const normalizedScheduling = input.scheduling === undefined
+    ? undefined
+    : (input.scheduling === null ? null : (normalizeGlobalTaskSchedulingSummary(input.scheduling) ?? null));
+  const schedulingParam = isTerminal
+    ? '__NULL__'
+    : normalizedScheduling === undefined
+      ? ''
+      : (normalizedScheduling === null ? '__NULL__' : JSON.stringify(normalizedScheduling));
   const statusNeedsAttention = isGlobalTaskAttentionNeeded(status, cleanFlags);
   const now = Date.now();
   const createdAt = Math.max(0, Math.floor(Number(input.createdAt ?? 0) || 0));
@@ -316,7 +341,7 @@ export async function upsertGlobalTaskSummaryWithChange(
       checklist_total, checklist_implemented, checklist_audited,
       executor_label, auditor_label, auditor, live_summary,
       is_terminal, needs_attention, created_at, updated_at, started_at, ended_at,
-      executor_model, auditor_model, last_audit_json
+      executor_model, auditor_model, last_audit_json, scheduling_json
     ) VALUES (
       $1, $2, $3, $4, $5, $6,
       $7, CASE WHEN $8 = '' THEN '[]' ELSE $8 END, $9,
@@ -325,7 +350,8 @@ export async function upsertGlobalTaskSummaryWithChange(
       CASE WHEN $16 = '' OR $16 = '__NULL__' THEN NULL ELSE $16 END,
       $17, $18, $19, $20, $21, $22,
       NULLIF($23, ''), NULLIF($24, ''),
-      CASE WHEN $25 = '' OR $25 = '__NULL__' THEN NULL ELSE $25 END
+      CASE WHEN $25 = '' OR $25 = '__NULL__' THEN NULL ELSE $25 END,
+      CASE WHEN $26 = '' OR $26 = '__NULL__' THEN NULL ELSE $26 END
     )
     ON CONFLICT (server_id, task_id) DO UPDATE SET
       project_name = CASE WHEN excluded.project_name <> '' THEN excluded.project_name ELSE global_task_pair_summaries.project_name END,
@@ -357,6 +383,13 @@ export async function upsertGlobalTaskSummaryWithChange(
         WHEN $25 = '__NULL__' THEN NULL
         WHEN $25 <> '' THEN $25
         ELSE global_task_pair_summaries.last_audit_json
+      END,
+      scheduling_json = CASE
+        WHEN excluded.updated_at < global_task_pair_summaries.updated_at THEN global_task_pair_summaries.scheduling_json
+        WHEN excluded.is_terminal THEN NULL
+        WHEN $26 = '__NULL__' THEN NULL
+        WHEN $26 <> '' THEN $26
+        ELSE global_task_pair_summaries.scheduling_json
       END,
       is_terminal = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at THEN excluded.is_terminal ELSE global_task_pair_summaries.is_terminal END,
       needs_attention = CASE
@@ -408,6 +441,7 @@ export async function upsertGlobalTaskSummaryWithChange(
       executorModel,
       auditorModel,
       lastAuditParam,
+      schedulingParam,
     ],
   );
 
@@ -451,6 +485,94 @@ export async function upsertGlobalTaskSummariesBatch(
   return saved;
 }
 
+async function enrichSchedulingCompletedDeps(
+  db: Database,
+  tasks: GlobalTaskSummaryRow[],
+  knownStatusByKey?: ReadonlyMap<string, string>,
+): Promise<void> {
+  const waitingTasks = tasks.filter((task) => !task.isTerminal && task.scheduling?.dependsOn?.length);
+  if (waitingTasks.length === 0) return;
+
+  const missingDepsByServer = new Map<string, Set<string>>();
+  for (const task of waitingTasks) {
+    const scheduling = task.scheduling!;
+    const dependsOn = scheduling.dependsOn!;
+    const completedSet = new Set(scheduling.completedDepIds ?? []);
+    let mutated = false;
+    for (const depId of dependsOn) {
+      const knownStatus = knownStatusByKey?.get(`${task.serverId}\u0000${depId}`);
+      if (knownStatus !== undefined) {
+        if (knownStatus === 'done' && !completedSet.has(depId)) {
+          completedSet.add(depId);
+          mutated = true;
+        } else if (knownStatus !== 'done' && completedSet.has(depId)) {
+          completedSet.delete(depId);
+          mutated = true;
+        }
+        continue;
+      }
+      let set = missingDepsByServer.get(task.serverId);
+      if (!set) {
+        set = new Set<string>();
+        missingDepsByServer.set(task.serverId, set);
+      }
+      set.add(depId);
+    }
+    if (mutated) {
+      const nextCompleted = dependsOn.filter((id) => completedSet.has(id));
+      task.scheduling = {
+        ...scheduling,
+        ...(nextCompleted.length > 0 ? { completedDepIds: nextCompleted } : { completedDepIds: undefined }),
+      };
+      if (nextCompleted.length === 0) delete task.scheduling.completedDepIds;
+    }
+  }
+
+  if (missingDepsByServer.size === 0) return;
+  const missingServerIds = [...missingDepsByServer.keys()];
+  const missingTaskIds = [...new Set([...missingDepsByServer.values()].flatMap((set) => [...set]))];
+  const srvPlaceholders = missingServerIds.map((_, idx) => `$${idx + 1}`).join(', ');
+  const tskPlaceholders = missingTaskIds.map((_, idx) => `$${missingServerIds.length + idx + 1}`).join(', ');
+  const depRows = await db.query<{ server_id: string; task_id: string; status: string }>(
+    `SELECT server_id, task_id, status
+       FROM global_task_pair_summaries
+      WHERE server_id IN (${srvPlaceholders})
+        AND task_id IN (${tskPlaceholders})`,
+    [...missingServerIds, ...missingTaskIds],
+  );
+  const queriedStatusByKey = new Map<string, string>();
+  for (const row of depRows) {
+    queriedStatusByKey.set(`${row.server_id}\u0000${row.task_id}`, String(row.status || ''));
+  }
+
+  for (const task of waitingTasks) {
+    const scheduling = task.scheduling!;
+    const dependsOn = scheduling.dependsOn!;
+    const completedSet = new Set(scheduling.completedDepIds ?? []);
+    let mutated = false;
+    for (const depId of dependsOn) {
+      if (knownStatusByKey?.has(`${task.serverId}\u0000${depId}`)) continue;
+      const queriedStatus = queriedStatusByKey.get(`${task.serverId}\u0000${depId}`);
+      if (queriedStatus === undefined) continue;
+      if (queriedStatus === 'done' && !completedSet.has(depId)) {
+        completedSet.add(depId);
+        mutated = true;
+      } else if (queriedStatus !== 'done' && completedSet.has(depId)) {
+        completedSet.delete(depId);
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      const nextCompleted = dependsOn.filter((id) => completedSet.has(id));
+      task.scheduling = {
+        ...scheduling,
+        ...(nextCompleted.length > 0 ? { completedDepIds: nextCompleted } : {}),
+      };
+      if (nextCompleted.length === 0) delete task.scheduling.completedDepIds;
+    }
+  }
+}
+
 export async function getGlobalTaskSummaryForServerTask(
   db: Database,
   serverId: string,
@@ -478,7 +600,9 @@ export async function getGlobalTaskSummaryForServerTask(
     }
   }
 
-  return mapRawSummaryRow(row, serverMeta, brainLabelFallback, brainProjectFallback);
+  const mapped = mapRawSummaryRow(row, serverMeta, brainLabelFallback, brainProjectFallback);
+  await enrichSchedulingCompletedDeps(db, [mapped]);
+  return mapped;
 }
 
 export async function listGlobalTaskSnapshotForUser(
@@ -575,14 +699,18 @@ export async function listGlobalTaskSnapshotForUser(
   );
 
   const tasks: GlobalTaskSummaryRow[] = [];
+  const knownStatusByKey = new Map<string, string>();
   for (const row of [...activeTaskRows, ...recentTerminalRows]) {
     const meta = serverMetaById.get(row.server_id);
     if (!meta) continue;
+    knownStatusByKey.set(`${row.server_id}\u0000${row.task_id}`, String(row.status || ''));
     const brainKey = row.brain_session ? `${row.server_id}\u0000${row.brain_session}` : '';
     const brainFallback = brainKey ? liveSessionLabelByKey.get(brainKey) : undefined;
     const projectFallback = brainKey ? liveSessionProjectByKey.get(brainKey) : undefined;
     tasks.push(mapRawSummaryRow(row, meta, brainFallback, projectFallback));
   }
+
+  await enrichSchedulingCompletedDeps(db, tasks, knownStatusByKey);
 
   return { tasks, brains, servers, stats, ts };
 }

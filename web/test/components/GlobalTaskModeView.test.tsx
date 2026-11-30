@@ -3105,4 +3105,635 @@ describe('GlobalTaskModeView', () => {
     expect(desktopBlock).toMatch(/\.global-task-desktop-running-actions\s*\{[^}]*display:\s*inline-flex;/s);
     expect(desktopBlock).toMatch(/\.global-task-card\s+\.global-task-brief-detail-btn\.is-compact,\s*\.global-task-card\s+\.global-task-jump-btn\.is-compact\s*\{[^}]*white-space:\s*nowrap;/s);
   });
+
+  it('displays waiting_dependencies and paused status badges along with resolved upstream dependency titles and notes', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'M3-Mac', online: true }],
+        brains: [{
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          label: 'CodeDeck',
+          state: 'running',
+          agentType: 'claude-code',
+        }],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_up_live',
+            title: 'Live Upstream Feature',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 120_000,
+            updatedAt: now - 10_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_waiting_dep',
+            title: 'Dependent Release Task',
+            status: 'queued',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              dependsOn: ['tsk_up_live', 'tsk_up_archived'],
+              dependencyTitles: {
+                tsk_up_live: 'Stale Upstream Placeholder',
+                tsk_up_archived: 'Archived Upstream Migration',
+              },
+              note: 'Runs after upstream merge',
+            },
+            createdAt: now - 110_000,
+            updatedAt: now - 8_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_manual_pause',
+            title: 'Manually Paused Task',
+            status: 'paused',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              manual: true,
+              note: 'Awaiting maintenance slot',
+            },
+            createdAt: now - 100_000,
+            updatedAt: now - 5_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_plain_queued',
+            title: 'Plain Queued Task',
+            status: 'queued',
+            flags: [],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 90_000,
+            updatedAt: now - 4_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    const waitingCard = screen.getByTestId('task-mode-card-tsk_waiting_dep');
+    expect(waitingCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+    expect(waitingCard.querySelector('.global-task-status-badge')?.className).toContain('is-queued');
+    const depMeta = screen.getByTestId('task-mode-scheduling-tsk_waiting_dep');
+    // Prefers live upstream task title from state.tasks and falls back to dependencyTitles for archived upstream
+    expect(depMeta.textContent).toContain('Waiting for: Live Upstream Feature, Archived Upstream Migration');
+    expect(depMeta.textContent).toContain('Runs after upstream merge');
+
+    const pausedCard = screen.getByTestId('task-mode-card-tsk_manual_pause');
+    expect(pausedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Paused');
+    expect(screen.getByTestId('task-mode-scheduling-tsk_manual_pause').textContent).toContain('Awaiting maintenance slot');
+
+    const plainQueuedCard = screen.getByTestId('task-mode-card-tsk_plain_queued');
+    expect(plainQueuedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Queued');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_plain_queued')).toBeNull();
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_up_live')).toBeNull();
+
+    // When dependency task is resumed into working, waiting metadata is removed cleanly
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_waiting_dep',
+          title: 'Dependent Release Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 110_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+    const resumedCard = screen.getByTestId('task-mode-card-tsk_waiting_dep');
+    expect(resumedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Working');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_waiting_dep')).toBeNull();
+  });
+
+  it('shows pause/dependency state on non-queued working/in_audit cards and marks completed dependencies step-by-step without treating passed/cancelled as done', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          { id: 'srv-1', name: 'M3-Mac', online: true },
+          { id: 'srv-2', name: 'Linux-GPU', online: true },
+        ],
+        brains: [{
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          label: 'CodeDeck',
+          state: 'running',
+          agentType: 'claude-code',
+        }],
+        tasks: [
+          {
+            serverId: 'srv-2',
+            serverName: 'Linux-GPU',
+            serverOnline: true,
+            projectName: 'other',
+            brainSession: 'deck_gpu_brain',
+            brainLabel: 'GPU Brain',
+            // Same taskId on another server is done, must NOT affect srv-1 dependency status
+            taskId: 'tsk_dep_a',
+            title: 'Other server done task',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 150_000,
+            updatedAt: now - 20_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_dep_a',
+            title: 'Upstream Auth Fix',
+            status: 'passed',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: now - 140_000,
+            updatedAt: now - 10_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_dep_b',
+            title: 'Upstream DB Migration',
+            status: 'cancelled',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 130_000,
+            updatedAt: now - 9_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_working_paused_card',
+            title: 'Working pair manually paused',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              manual: true,
+              note: 'Pause active work cleanly',
+            },
+            createdAt: now - 120_000,
+            updatedAt: now - 8_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_two_deps_child',
+            title: 'Downstream Integration Task',
+            status: 'in_audit',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              dependsOn: ['tsk_dep_a', 'tsk_dep_b'],
+              dependencyTitles: {
+                tsk_dep_a: 'Fallback A',
+                tsk_dep_b: 'Fallback B',
+              },
+            },
+            createdAt: now - 110_000,
+            updatedAt: now - 7_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    // `working` pair with manual pause displays Paused badge (and queued tone) + note
+    const workingPausedCard = screen.getByTestId('task-mode-card-tsk_working_paused_card');
+    expect(workingPausedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Paused');
+    expect(workingPausedCard.querySelector('.global-task-status-badge')?.className).toContain('is-queued');
+    expect(screen.getByTestId('task-mode-scheduling-tsk_working_paused_card').textContent).toContain('Pause active work cleanly');
+
+    // `in_audit` pair with two non-done dependencies (`passed` and `cancelled`) still waits for BOTH
+    const childCard = screen.getByTestId('task-mode-card-tsk_two_deps_child');
+    expect(childCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_two_deps_child').textContent).toBe('Waiting for: Upstream Auth Fix, Upstream DB Migration');
+    expect(screen.queryByTestId('task-mode-scheduling-done-tsk_two_deps_child')).toBeNull();
+
+    // First dependency transitions to `done` while second remains `in_audit` -> distinguishes Done vs Waiting
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_a',
+          title: 'Upstream Auth Fix',
+          status: 'done',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 1, audited: 1 },
+          createdAt: now - 140_000,
+          updatedAt: now - 2_000,
+          isTerminal: true,
+          needsAttention: false,
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_b',
+          title: 'Upstream DB Migration',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 130_000,
+          updatedAt: now - 2_000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_two_deps_child').textContent).toBe('Waiting for: Upstream DB Migration');
+    expect(screen.getByTestId('task-mode-scheduling-done-tsk_two_deps_child').textContent).toBe('✓ Upstream Auth Fix (Done)');
+
+    // Second dependency also transitions to `done` while downstream task resumes with cleared scheduling
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_b',
+          title: 'Upstream DB Migration',
+          status: 'done',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 130_000,
+          updatedAt: now - 1_000,
+          isTerminal: true,
+          needsAttention: false,
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_working_paused_card',
+          title: 'Working pair manually paused',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 120_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_two_deps_child',
+          title: 'Downstream Integration Task',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 110_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-card-tsk_working_paused_card').querySelector('.global-task-status-badge')?.textContent).toBe('Working');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_working_paused_card')).toBeNull();
+    expect(screen.getByTestId('task-mode-card-tsk_two_deps_child').querySelector('.global-task-status-badge')?.textContent).toBe('In audit');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_two_deps_child')).toBeNull();
+  });
+
+  it('shows Paused/Waiting for dependencies ahead of blocked/needs_input flags while keeping flag chips, and keeps aged-out done deps marked Done via completedDepIds fallback', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'M3-Mac', online: true }],
+        brains: [{
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          label: 'CodeDeck',
+          state: 'running',
+          agentType: 'claude-code',
+        }],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_paused_blocked_no_note',
+            title: 'Manually paused task with blocked flag and no note',
+            status: 'working',
+            flags: ['blocked'],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              manual: true,
+            },
+            createdAt: now - 100_000,
+            updatedAt: now - 5_000,
+            isTerminal: false,
+            needsAttention: true,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_dep_needs_input',
+            title: 'Dependency wait with needs_input flag and aged-out done dep',
+            status: 'queued',
+            flags: ['needs_input'],
+            round: 0,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            scheduling: {
+              // tsk_aged_done_a is NOT in snapshot.tasks (expired past 2d/50-row terminal window), only in completedDepIds + dependencyTitles
+              dependsOn: ['tsk_aged_done_a', 'tsk_still_waiting_b'],
+              completedDepIds: ['tsk_aged_done_a'],
+              dependencyTitles: {
+                tsk_aged_done_a: 'Aged Done Upstream A',
+                tsk_still_waiting_b: 'Still Running Upstream B',
+              },
+            },
+            createdAt: now - 90_000,
+            updatedAt: now - 4_000,
+            isTerminal: false,
+            needsAttention: true,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_still_waiting_b',
+            title: 'Still Running Upstream B',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 85_000,
+            updatedAt: now - 3_000,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'CodeDeck',
+            taskId: 'tsk_plain_blocked',
+            title: 'Unpaused blocked task keeps Blocked badge',
+            status: 'working',
+            flags: ['blocked'],
+            round: 1,
+            checklist: { total: 0, implemented: 0, audited: 0 },
+            createdAt: now - 80_000,
+            updatedAt: now - 2_000,
+            isTerminal: false,
+            needsAttention: true,
+          },
+        ],
+      });
+    });
+
+    // manual=true + flags=['blocked'] + no note -> Paused badge + independent Blocked flag chip
+    const pausedBlockedCard = screen.getByTestId('task-mode-card-tsk_paused_blocked_no_note');
+    expect(pausedBlockedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Paused');
+    expect(screen.getByTestId('task-mode-running-meta-tsk_paused_blocked_no_note').textContent).toContain('Blocked');
+
+    // dependsOn + needs_input -> Waiting for dependencies badge + Needs input chip + aged-out done A stays Done while B waits
+    const depNeedsInputCard = screen.getByTestId('task-mode-card-tsk_dep_needs_input');
+    expect(depNeedsInputCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+    expect(screen.getByTestId('task-mode-running-meta-tsk_dep_needs_input').textContent).toContain('Needs input');
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_dep_needs_input').textContent).toBe('Waiting for: Still Running Upstream B');
+    expect(screen.getByTestId('task-mode-scheduling-done-tsk_dep_needs_input').textContent).toBe('✓ Aged Done Upstream A (Done)');
+
+    // No scheduling -> blocked flag priority preserved
+    const plainBlockedCard = screen.getByTestId('task-mode-card-tsk_plain_blocked');
+    expect(plainBlockedCard.querySelector('.global-task-status-badge')?.textContent).toBe('Blocked');
+
+    // Continuous sequence: normal UPSERT on child (title/checklist update from compatible daemon after server enrichment)
+    // preserves aged-out done A and still-waiting B, then final RESUME UPSERT clears scheduling cleanly
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_needs_input',
+          title: 'Dependency wait with updated title & checklist',
+          status: 'queued',
+          flags: ['needs_input'],
+          round: 0,
+          checklist: { total: 3, implemented: 1, audited: 0 },
+          scheduling: {
+            dependsOn: ['tsk_aged_done_a', 'tsk_still_waiting_b'],
+            completedDepIds: ['tsk_aged_done_a'],
+            dependencyTitles: {
+              tsk_aged_done_a: 'Aged Done Upstream A',
+              tsk_still_waiting_b: 'Still Running Upstream B',
+            },
+          },
+          createdAt: now - 90_000,
+          updatedAt: now - 1_000,
+          isTerminal: false,
+          needsAttention: true,
+        },
+      });
+    });
+    expect(screen.getByTestId('task-mode-scheduling-deps-tsk_dep_needs_input').textContent).toBe('Waiting for: Still Running Upstream B');
+    expect(screen.getByTestId('task-mode-scheduling-done-tsk_dep_needs_input').textContent).toBe('✓ Aged Done Upstream A (Done)');
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'CodeDeck',
+          taskId: 'tsk_dep_needs_input',
+          title: 'Dependency wait with updated title & checklist',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 3, implemented: 1, audited: 0 },
+          createdAt: now - 90_000,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+    expect(screen.getByTestId('task-mode-card-tsk_dep_needs_input').querySelector('.global-task-status-badge')?.textContent).toBe('Working');
+    expect(screen.queryByTestId('task-mode-scheduling-tsk_dep_needs_input')).toBeNull();
+  });
 });

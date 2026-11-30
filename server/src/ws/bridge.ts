@@ -445,6 +445,7 @@ import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   isGlobalTaskTerminalStatus,
   normalizeGlobalTaskAuditSummary,
+  normalizeGlobalTaskSchedulingSummary,
 } from '../../../shared/global-task-mode.js';
 import {
   upsertGlobalTaskSummariesBatchChanges,
@@ -17757,6 +17758,7 @@ export class WsBridge {
         auditor: typeof item.auditor === 'string' ? item.auditor : undefined,
         liveSummary: typeof item.liveSummary === 'string' && item.liveSummary.trim() ? item.liveSummary.trim() : null,
         lastAudit: normalizeGlobalTaskAuditSummary(item.lastAudit) ?? null,
+        scheduling: normalizeGlobalTaskSchedulingSummary(item.scheduling) ?? null,
         startedAt: typeof item.startedAt === 'number' ? item.startedAt : undefined,
         endedAt: typeof item.endedAt === 'number' ? item.endedAt : undefined,
         createdAt: typeof item.createdAt === 'number' ? item.createdAt : undefined,
@@ -17793,6 +17795,10 @@ export class WsBridge {
     const consoleAudit = hasLastAuditField
       ? (pair.lastAudit === null ? null : (normalizeGlobalTaskAuditSummary(pair.lastAudit) ?? null))
       : undefined;
+    const hasSchedulingField = Object.prototype.hasOwnProperty.call(pair, 'scheduling');
+    const consoleScheduling = hasSchedulingField
+      ? (normalizeGlobalTaskSchedulingSummary(pair.scheduling) ?? null)
+      : (isGlobalTaskTerminalStatus(status) ? null : undefined);
     const resolvedLiveSummary = liveSummary ?? (hasLastAuditField && consoleAudit === null ? null : undefined);
     return {
       serverId: this.serverId,
@@ -17815,6 +17821,7 @@ export class WsBridge {
       auditor: typeof pair.auditor === 'string' ? pair.auditor : undefined,
       liveSummary: resolvedLiveSummary,
       ...(consoleAudit !== undefined ? { lastAudit: consoleAudit } : {}),
+      ...(consoleScheduling !== undefined ? { scheduling: consoleScheduling } : {}),
       startedAt: typeof pair.startedAt === 'number'
         ? pair.startedAt
         : (typeof task.startedAt === 'number' ? task.startedAt : undefined),
@@ -17874,6 +17881,16 @@ export class WsBridge {
         const eventLastAudit = !verdictRejectedOrHeld && normalizedEventAudit
           ? normalizedEventAudit
           : undefined;
+        const hasExplicitSchedulingKey = Object.prototype.hasOwnProperty.call(payload, 'scheduling');
+        const isExecutionWithoutPause = verbUpper === 'STARTED'
+          || verbUpper === 'WORKING'
+          || verbUpper === 'READY_FOR_AUDIT'
+          || verbUpper === 'PASS'
+          || verbUpper === 'REWORK'
+          || verbUpper === 'NEXT_ROUND';
+        const eventScheduling = hasExplicitSchedulingKey
+          ? (normalizeGlobalTaskSchedulingSummary(payload.scheduling) ?? null)
+          : ((verbUpper === 'RESUME' || isExecutionWithoutPause || isGlobalTaskTerminalStatus(status)) ? null : undefined);
         const liveSummary = typeof payload.blockedNote === 'string' && payload.blockedNote.trim()
           ? payload.blockedNote.trim()
           : (appliedAuditClear
@@ -17907,6 +17924,7 @@ export class WsBridge {
           ...(appliedAuditClear
             ? { lastAudit: null }
             : (eventLastAudit ? { lastAudit: eventLastAudit } : {})),
+          ...(eventScheduling !== undefined ? { scheduling: eventScheduling } : {}),
           startedAt: typeof payload.startedAt === 'number'
             ? payload.startedAt
             : (status === 'working' && payload.fromStatus === 'queued' ? eventTs : undefined),

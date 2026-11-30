@@ -325,4 +325,178 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
     expect(heldPair?.lastAudit).toBeUndefined();
     expect(heldPair?.liveSummary).toBeUndefined();
   });
+
+  it('projects scheduling dependencies, titles, and manual notes onto active queued/paused fleet pairs and omits on terminal', () => {
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_upstream_1',
+      title: 'Fix auth token refresh',
+      status: 'working',
+      updatedAt: 9_100,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_dep_child',
+      title: 'Deploy integration gate',
+      status: 'queued',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: ['tsk_upstream_1', 'tsk_missing_up'],
+        since: 9_000,
+        writer: 'brain',
+        note: 'Wait for auth merge first',
+        dependencyTitles: {
+          tsk_missing_up: 'Prior migrated dependency title',
+        },
+      },
+      updatedAt: 9_200,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_paused_manual',
+      title: 'Hold schema migration',
+      status: 'paused',
+      scheduling: {
+        epoch: 2,
+        manual: true,
+        dependsOn: [],
+        since: 9_300,
+        writer: 'brain',
+        note: 'Waiting for maintenance window',
+      },
+      updatedAt: 9_300,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_done_with_old_sched',
+      title: 'Completed task',
+      status: 'done',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: ['tsk_upstream_1'],
+        since: 8_000,
+        writer: 'brain',
+      },
+      updatedAt: 9_400,
+    }));
+
+    const frame = buildGlobalTaskFleetSnapshotPayload(10_000);
+    const depChild = frame.pairs.find((p) => p.taskId === 'tsk_dep_child');
+    expect(depChild?.scheduling).toEqual({
+      dependsOn: ['tsk_upstream_1', 'tsk_missing_up'],
+      dependencyTitles: {
+        tsk_upstream_1: 'Fix auth token refresh',
+        tsk_missing_up: 'Prior migrated dependency title',
+      },
+      note: 'Wait for auth merge first',
+    });
+
+    const pausedManual = frame.pairs.find((p) => p.taskId === 'tsk_paused_manual');
+    expect(pausedManual?.scheduling).toEqual({
+      manual: true,
+      note: 'Waiting for maintenance window',
+    });
+
+    const doneTask = frame.pairs.find((p) => p.taskId === 'tsk_done_with_old_sched');
+    expect(doneTask?.scheduling).toBeUndefined();
+  });
+
+  it('preserves active scheduling on working/in_audit pairs and omits empty resumePending holds', () => {
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_working_paused',
+      title: 'Working pair manually paused',
+      status: 'working',
+      scheduling: {
+        epoch: 3,
+        manual: true,
+        dependsOn: [],
+        since: 9_500,
+        writer: 'brain',
+        note: 'Paused mid-run',
+      },
+      updatedAt: 9_500,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_audit_dep',
+      title: 'In-audit pair with dependency',
+      status: 'in_audit',
+      scheduling: {
+        epoch: 2,
+        manual: false,
+        dependsOn: ['tsk_working_paused'],
+        since: 9_600,
+        writer: 'brain',
+      },
+      updatedAt: 9_600,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_resumed_empty',
+      title: 'Resumed working pair with stale note',
+      status: 'working',
+      scheduling: {
+        epoch: 4,
+        manual: false,
+        dependsOn: [],
+        resumePending: true,
+        since: 9_700,
+        writer: 'brain',
+        note: 'Leftover note after resume',
+      },
+      updatedAt: 9_700,
+    }));
+
+    const frame = buildGlobalTaskFleetSnapshotPayload(10_000);
+    expect(frame.pairs.find((p) => p.taskId === 'tsk_working_paused')?.scheduling).toEqual({
+      manual: true,
+      note: 'Paused mid-run',
+    });
+    expect(frame.pairs.find((p) => p.taskId === 'tsk_audit_dep')?.scheduling).toEqual({
+      dependsOn: ['tsk_working_paused'],
+      dependencyTitles: { tsk_working_paused: 'Working pair manually paused' },
+    });
+    expect(frame.pairs.find((p) => p.taskId === 'tsk_resumed_empty')?.scheduling).toBeUndefined();
+  });
+
+  it('projects completedDepIds strictly for done upstream pairs and not passed/cancelled pairs', () => {
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_done_dep',
+      title: 'Aged done upstream',
+      status: 'done',
+      updatedAt: 9_000,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_passed_dep',
+      title: 'Passed upstream (not done)',
+      status: 'passed',
+      updatedAt: 9_100,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_cancelled_dep',
+      title: 'Cancelled upstream (not done)',
+      status: 'cancelled',
+      updatedAt: 9_200,
+    }));
+    store.savePair('proj', makePairState({
+      taskId: 'tsk_child_mixed',
+      title: 'Child waiting on mixed deps',
+      status: 'queued',
+      scheduling: {
+        epoch: 1,
+        manual: false,
+        dependsOn: ['tsk_done_dep', 'tsk_passed_dep', 'tsk_cancelled_dep'],
+        since: 9_300,
+        writer: 'brain',
+      },
+      updatedAt: 9_300,
+    }));
+
+    const frame = buildGlobalTaskFleetSnapshotPayload(10_000);
+    expect(frame.pairs.find((p) => p.taskId === 'tsk_child_mixed')?.scheduling).toEqual({
+      dependsOn: ['tsk_done_dep', 'tsk_passed_dep', 'tsk_cancelled_dep'],
+      completedDepIds: ['tsk_done_dep'],
+      dependencyTitles: {
+        tsk_done_dep: 'Aged done upstream',
+        tsk_passed_dep: 'Passed upstream (not done)',
+        tsk_cancelled_dep: 'Cancelled upstream (not done)',
+      },
+    });
+  });
 });
