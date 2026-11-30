@@ -160,6 +160,10 @@ export interface SessionPaneProps {
   onPendingSharedUploadConsumed?: (id: string) => void;
   /** Gate version-sensitive panels when the loaded frontend is stale. */
   onVersionSensitiveAction?: (featureLabel: string, action: () => void) => void;
+  /** Pass down task navigation overlay collapse intent to target session panel. */
+  pendingCollapseOverlay?: boolean;
+  /** Notified when target session panel consumes pending collapse intent. */
+  onPendingCollapseConsumed?: () => void;
   /** Allow opening DocShare controls from embedded FileBrowser instances (false for shared-in callers). */
   canManageFileShares?: boolean;
 }
@@ -214,6 +218,8 @@ export function SessionPane({
   pendingSharedUpload,
   onPendingSharedUploadConsumed,
   onVersionSensitiveAction,
+  pendingCollapseOverlay,
+  onPendingCollapseConsumed,
   canManageFileShares = true,
 }: SessionPaneProps) {
   recordPerfRender(isActive ? 'SessionPane:active' : 'SessionPane:hidden');
@@ -561,6 +567,8 @@ export function SessionPane({
           onResendFailed={handleResendFailed}
           onAskAnswer={onAskAnswer}
           messagePinsEnabled
+          pendingCollapseOverlay={pendingCollapseOverlay}
+          onPendingCollapseConsumed={onPendingCollapseConsumed}
         />
       )}
 

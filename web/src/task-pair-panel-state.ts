@@ -24,6 +24,88 @@ export const PHONE_SHORT_SIDE_MAX_PX = 600;
 /** Lightweight window event dispatched when navigating to a task session to collapse covering panels. */
 export const TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT = 'deck:collapse-task-panel-overlay' as const;
 
+export interface PendingTaskPanelCollapseTarget {
+  serverId?: string | null;
+  sessionName: string;
+  nonce: number;
+}
+
+let pendingCollapseTarget: PendingTaskPanelCollapseTarget | null = null;
+
+/**
+ * Record a pending task panel collapse intent for a target server and session.
+ * Preserved across server switches, delayed snapshots, and delayed mounting until consumed by the target panel.
+ */
+export function recordPendingTaskPanelCollapse(target: {
+  serverId?: string | null;
+  sessionName: string;
+  nonce?: number;
+}): void {
+  const cleanServerId = typeof target.serverId === 'string' && target.serverId.trim() ? target.serverId.trim() : null;
+  const cleanSession = target.sessionName.trim();
+  if (!cleanSession) {
+    pendingCollapseTarget = null;
+    return;
+  }
+  pendingCollapseTarget = {
+    serverId: cleanServerId,
+    sessionName: cleanSession,
+    nonce: typeof target.nonce === 'number' && Number.isFinite(target.nonce) ? target.nonce : Date.now(),
+  };
+}
+
+/** Clear any pending task panel collapse intent. */
+export function clearPendingTaskPanelCollapse(): void {
+  pendingCollapseTarget = null;
+}
+
+/** Get the currently recorded pending collapse target (if any). */
+export function getPendingTaskPanelCollapse(): PendingTaskPanelCollapseTarget | null {
+  return pendingCollapseTarget;
+}
+
+/**
+ * Check if the given server and session match the active pending collapse intent.
+ */
+export function matchesPendingTaskPanelCollapse(
+  target: PendingTaskPanelCollapseTarget | null | undefined,
+  currentServerId: string | null | undefined,
+  currentSessionName: string | null | undefined,
+): boolean {
+  if (!target) return false;
+  const targetSid = target.serverId ? target.serverId.trim() : null;
+  const currSid = currentServerId ? currentServerId.trim() : null;
+  if (targetSid && currSid && targetSid !== currSid) return false;
+  const targetSession = target.sessionName.trim();
+  const currSession = currentSessionName ? currentSessionName.trim() : '';
+  if (!currSession) {
+    return true;
+  }
+  return targetSession === currSession;
+}
+
+/**
+ * Consume the pending collapse intent if it matches the current server/session and the panel is in a covering layout.
+ * Returns true if the panel was collapsed as a result of consuming this intent.
+ */
+export function consumePendingTaskPanelCollapseIfCovering(input: {
+  serverId?: string | null;
+  sessionName?: string | null;
+  isCovering: boolean;
+  onCollapse: () => void;
+}): boolean {
+  if (!pendingCollapseTarget) return false;
+  if (!matchesPendingTaskPanelCollapse(pendingCollapseTarget, input.serverId, input.sessionName)) {
+    return false;
+  }
+  if (!input.isCovering) {
+    return false;
+  }
+  pendingCollapseTarget = null;
+  input.onCollapse();
+  return true;
+}
+
 /**
  * Below this containing `.chat-main` width (CSS px), a scoped sub-session panel
  * cannot dock side-by-side (`300px`) without crushing chat bubbles into a
@@ -144,4 +226,5 @@ export function cleanLegacyTaskPairPanelKeysOnce(): void {
 export function resetTaskPairPanelMemoryForTests(): void {
   memoryFlags.clear();
   legacyCleaned = false;
+  pendingCollapseTarget = null;
 }

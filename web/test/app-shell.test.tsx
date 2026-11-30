@@ -769,6 +769,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onStopProject,
     onTransportConfigSaved,
     onAskAnswer,
+    pendingCollapseOverlay,
   }: any) => {
     const composerRef = useRef<HTMLDivElement>(null);
     const onInputRefLatest = useRef(onInputRef);
@@ -825,6 +826,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
       data-requested-model={session.requestedModel ?? ''}
       data-active-model={session.activeModel ?? ''}
       data-model-display={session.modelDisplay ?? ''}
+      data-pending-collapse={String(Boolean(pendingCollapseOverlay))}
     >
       session-pane:{session.name}
       <div
@@ -5115,6 +5117,61 @@ describe('App shell', () => {
         expect(quotes.length).toBe(2);
         expect(quotes[1]).toContain('Fix audit convergence');
       });
+    }, 30_000);
+
+    it('cross-server jump with taskContext preserves pendingCollapseOverlay and taskQuote across delayed destination sessions hydration', async () => {
+      seedLogin('srv-1');
+      localStorage.setItem(serverSessionStorageKey('srv-2'), 'deck_gamma_brain');
+
+      let resolveSrv2!: (value: { sessions: ReturnType<typeof listFor> }) => void;
+      const srv2Promise = new Promise<{ sessions: ReturnType<typeof listFor> }>((resolve) => {
+        resolveSrv2 = resolve;
+      });
+      installApi({
+        sessions: (serverId) => (serverId === 'srv-2' ? srv2Promise : undefined),
+      });
+
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      // Dispatch deck:navigate with taskContext targeting srv-2 before srv-2 sessions are hydrated
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-2',
+            session: 'deck_gamma_ops',
+            taskContext: {
+              taskId: 'tsk_delayed_cross',
+              title: 'Fix cross-server collapse',
+              status: 'working',
+            },
+          },
+        }));
+      });
+
+      // Switches server to srv-2
+      await waitFor(() => expect(localStorage.getItem('rcc_server')).toBe('srv-2'));
+
+      // Hydrate destination server sessions
+      await act(async () => {
+        resolveSrv2({ sessions: listFor('srv-2') });
+        await Promise.resolve();
+      });
+
+      // Target tab is active
+      await expectActive('deck_gamma_ops');
+      const opsPane = screen.getByTestId('session-pane-deck_gamma_ops');
+
+      // taskQuote is delivered to composer
+      await waitFor(() => {
+        const quotes = JSON.parse(opsPane.getAttribute('data-task-quotes') || '[]');
+        expect(quotes.length).toBe(1);
+        expect(quotes[0]).toContain('Fix cross-server collapse');
+      });
+
+      // pendingCollapseOverlay is passed down to destination SessionPane
+      expect(opsPane.getAttribute('data-pending-collapse')).toBe('true');
     }, 30_000);
 
     it('Task Mode cross-server jump lands on the exact target tab instead of the server remembered tab', async () => {

@@ -295,6 +295,10 @@ interface Props {
   hideFilePanel?: boolean;
   /** Compact floating mini chats hide the docked task-pair status bar. */
   hideTaskPairPanel?: boolean;
+  /** Pass down task navigation overlay collapse intent to target session panel. */
+  pendingCollapseOverlay?: boolean;
+  /** Notified when target session panel consumes pending collapse intent. */
+  onPendingCollapseConsumed?: () => void;
   /** Submit an inline timeline answer for a trailing pending ask.question event. */
   onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
 }
@@ -3133,7 +3137,7 @@ const EMPTY_SDK_SUBAGENT_STATUS: SdkSubagentAggregationResult = {
   diagnostics: [],
 };
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, onAskAnswer }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer }: Props) {
   recordPerfRender('ChatView');
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -6451,7 +6455,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             )}
           </div>
         )}
-        {!!sessionId && !hideTaskPairPanel && <TaskPairStatusPanelHost visible={visible} events={historySignals.taskPairEvents} sessions={sessions} serverId={serverId} scopeSessionId={scopeTaskPairs ? sessionId : undefined} collapsedVisitKey={taskPairPanelVisitKey} mobileAnchorRef={chatTitlebarRef} canCloseTasks={canManageFileShares} />}
+        {!!sessionId && !hideTaskPairPanel && (
+          <TaskPairStatusPanelHost
+            visible={visible}
+            events={historySignals.taskPairEvents}
+            sessions={sessions}
+            serverId={serverId}
+            scopeSessionId={scopeTaskPairs ? sessionId : undefined}
+            collapsedVisitKey={taskPairPanelVisitKey}
+            mobileAnchorRef={chatTitlebarRef}
+            canCloseTasks={canManageFileShares}
+            sessionName={sessionId}
+            pendingCollapseOverlay={pendingCollapseOverlay}
+            onPendingCollapseConsumed={onPendingCollapseConsumed}
+          />
+        )}
         {showRefreshOverlay && (
           <div
             class={`chat-history-overlay${showHistoryProgress ? ' has-steps' : ''}`}

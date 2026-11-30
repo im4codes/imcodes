@@ -4,7 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskPairStatusPanel, TaskPairStatusPanelHost } from '../../src/components/TaskPairStatusPanel.js';
 import { clearGlobalTaskBriefCache } from '../../src/components/GlobalTaskBriefModal.js';
 import { globalTaskModeStore, formatTaskJumpQuote } from '../../src/global-task-mode-store.js';
-import { TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, resetTaskPairPanelMemoryForTests } from '../../src/task-pair-panel-state.js';
+import {
+  TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
+  readServerWideChoice,
+  recordPendingTaskPanelCollapse,
+  resetTaskPairPanelMemoryForTests,
+  writeServerWideChoice,
+} from '../../src/task-pair-panel-state.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -263,6 +269,106 @@ describe('Task Brief Modal Open Session jump and panel collapse', () => {
     } finally {
       host.remove();
     }
+  });
+
+  it('target mobile server with saved expanded panel collapses upon delayed mount after cross-server task jump', async () => {
+    setDevice('phone');
+    const host = document.createElement('div');
+    host.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    host.appendChild(titlebar);
+    document.body.appendChild(host);
+    const anchorRef = { current: titlebar };
+    const mountTarget = document.createElement('div');
+    host.appendChild(mountTarget);
+
+    // 1. Target server 'srv-2' has saved expanded preference (collapsed: false)
+    writeServerWideChoice({ serverId: 'srv-2', mobile: true, collapsed: false });
+    expect(readServerWideChoice({ serverId: 'srv-2', mobile: true })).toBe(false);
+
+    // 2. Navigation from another server records pending collapse for srv-2:deck_gamma_brain
+    recordPendingTaskPanelCollapse({ serverId: 'srv-2', sessionName: 'deck_gamma_brain' });
+
+    try {
+      // 3. Target session panel mounts with NO events initially (delayed snapshot / delayed activity)
+      render(
+        <TaskPairStatusPanelHost
+          events={[]}
+          serverId="srv-2"
+          sessionName="deck_gamma_brain"
+          mobileAnchorRef={anchorRef}
+        />,
+        { container: mountTarget },
+      );
+
+      // Panel is not active yet (waiting for snapshot)
+      expect(titlebar.querySelector('[data-testid="task-pair-status-panel"]')).toBeNull();
+
+      // 4. Delayed snapshot arrives for srv-2
+      const snapshotDetail = {
+        serverId: 'srv-2',
+        tasks: [
+          {
+            taskId: 'tsk_srv2_task',
+            title: 'Srv2 Task',
+            updatedAt: 5000,
+            pair: {
+              status: 'working',
+              round: 1,
+              brain: 'deck_gamma_brain',
+              executor: 'deck_sub_exec',
+              auditor: 'deck_sub_aud',
+            },
+          },
+        ],
+      };
+      act(() => {
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: snapshotDetail }));
+      });
+
+      // Panel is now mounted!
+      const mobilePanel = titlebar.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(mobilePanel).toBeTruthy();
+
+      // Crucial assertion: despite srv-2 having saved expanded (false), the pending collapse intent was preserved
+      // across the delayed mount and consumed immediately on first render:
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(true);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(false);
+
+      // Storage is updated to collapsed (true)
+      expect(readServerWideChoice({ serverId: 'srv-2', mobile: true })).toBe(true);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('desktop docked panel remains open upon arrival even when pending collapse target matches', () => {
+    setDevice('desktop');
+    writeServerWideChoice({ serverId: 'srv-desk', mobile: false, collapsed: false });
+    expect(readServerWideChoice({ serverId: 'srv-desk', mobile: false })).toBe(false);
+    recordPendingTaskPanelCollapse({ serverId: 'srv-desk', sessionName: 'deck_desk_brain' });
+
+    const desktopEvents = [
+      {
+        eventId: 'e-desk',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-desk', title: 'Desk task', toStatus: 'working', executor: 'deck_sub_exec' },
+      },
+    ] as never[];
+
+    const desktopView = render(
+      <TaskPairStatusPanel
+        events={desktopEvents}
+        serverId="srv-desk"
+        sessionName="deck_desk_brain"
+      />,
+    );
+    const desktopPanel = desktopView.container.querySelector('.task-pair-status-panel') as HTMLElement;
+    expect(desktopPanel).toBeTruthy();
+    // Desktop docked is NOT covering, so it remains open (is-collapsed is false)
+    expect(desktopPanel.classList.contains('is-collapsed')).toBe(false);
   });
 
   it('formatTaskJumpQuote generates consistent task quote prefix', () => {

@@ -59,10 +59,14 @@ import {
 } from '../task-pair-panel-order.js';
 import {
   cleanLegacyTaskPairPanelKeysOnce,
+  consumePendingTaskPanelCollapseIfCovering,
+  getPendingTaskPanelCollapse,
   isNarrowScopedPaneWidth,
   isPhoneScreen,
+  matchesPendingTaskPanelCollapse,
   measurePaneLayoutWidth,
   readServerWideChoice,
+  recordPendingTaskPanelCollapse,
   resolveTaskPairPanelCollapsed,
   serverWideStorageKey,
   TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
@@ -171,7 +175,31 @@ function clampElementScroll(event: { currentTarget: EventTarget | null }): void 
   resetScrollPosition(event.currentTarget);
 }
 
-export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId, collapsedVisitKey, mobileAnchor, visible = true, canCloseTasks = true }: { events: readonly TimelineEvent[]; sessions?: readonly SessionLabelEntry[]; serverId?: string | null; scopeSessionId?: string | null; collapsedVisitKey?: string | null; mobileAnchor?: Element | null; visible?: boolean; canCloseTasks?: boolean }) {
+export function TaskPairStatusPanel({
+  events,
+  sessions,
+  serverId,
+  scopeSessionId,
+  collapsedVisitKey,
+  mobileAnchor,
+  visible = true,
+  canCloseTasks = true,
+  sessionName,
+  pendingCollapseOverlay = false,
+  onPendingCollapseConsumed,
+}: {
+  events: readonly TimelineEvent[];
+  sessions?: readonly SessionLabelEntry[];
+  serverId?: string | null;
+  scopeSessionId?: string | null;
+  collapsedVisitKey?: string | null;
+  mobileAnchor?: Element | null;
+  visible?: boolean;
+  canCloseTasks?: boolean;
+  sessionName?: string | null;
+  pendingCollapseOverlay?: boolean;
+  onPendingCollapseConsumed?: () => void;
+}) {
   const { t } = useTranslation();
   const [isMobile, setIsMobile] = useState(isMobileLayout);
   const [isExpandedMobile, setIsExpandedMobile] = useState(isExpandedMobileViewport);
@@ -181,7 +209,32 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   const phoneNow = () => isPhoneScreen({ mobile: isMobileLayout(), screenWidth: window.screen?.width, screenHeight: window.screen?.height, innerWidth: window.innerWidth });
   const [phone, setPhone] = useState(phoneNow);
   const visitScoped = usesVisitScopedChoice({ phone, scopeSessionId, collapsedVisitKey });
-  const [choice, setChoice] = useState<boolean | undefined>(() => (usesVisitScopedChoice({ phone: phoneNow(), scopeSessionId, collapsedVisitKey }) ? undefined : readServerWideChoice({ serverId, mobile: isMobileLayout() })));
+  const targetSessionIdentifier = sessionName ?? scopeSessionId ?? undefined;
+  const isPendingCollapseForCurrentSession = Boolean(
+    pendingCollapseOverlay
+    || matchesPendingTaskPanelCollapse(getPendingTaskPanelCollapse(), serverId, targetSessionIdentifier),
+  );
+  const [choice, setChoice] = useState<boolean | undefined>(() => {
+    if (usesVisitScopedChoice({ phone: phoneNow(), scopeSessionId, collapsedVisitKey })) {
+      return undefined;
+    }
+    const stored = readServerWideChoice({ serverId, mobile: isMobileLayout() });
+    if (isMobileLayout() && isPendingCollapseForCurrentSession) {
+      const didConsume = consumePendingTaskPanelCollapseIfCovering({
+        serverId,
+        sessionName: targetSessionIdentifier,
+        isCovering: true,
+        onCollapse: () => {
+          writeServerWideChoice({ serverId, mobile: true, collapsed: true });
+        },
+      });
+      if (didConsume) {
+        onPendingCollapseConsumed?.();
+      }
+      return true;
+    }
+    return stored;
+  });
   cleanLegacyTaskPairPanelKeysOnce();
   // The mobile panel is measured against the visible chat area; when too little
   // room is left (landscape phone, keyboard open) the collapsed strip is shown
@@ -222,9 +275,24 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   useEffect(() => {
     if (lastScopeKey.current === scopeKey) return;
     lastScopeKey.current = scopeKey;
-    setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
+    if (isMobile && isPendingCollapseForCurrentSession) {
+      const didConsume = consumePendingTaskPanelCollapseIfCovering({
+        serverId,
+        sessionName: targetSessionIdentifier,
+        isCovering: true,
+        onCollapse: () => {
+          writeServerWideChoice({ serverId, mobile: true, collapsed: true });
+        },
+      });
+      if (didConsume) {
+        onPendingCollapseConsumed?.();
+      }
+      setChoice(true);
+    } else {
+      setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
+    }
     setNarrowVisitChoice(undefined);
-  }, [scopeKey, serverId, isMobile, visitScoped]);
+  }, [scopeKey, serverId, isMobile, visitScoped, isPendingCollapseForCurrentSession, targetSessionIdentifier]);
   const lastSnapshotScopeRef = useRef<SnapshotScopeMeta | undefined>((() => {
     const detail = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
     if (!isAcceptedPanelSnapshot(detail, serverId)) return undefined;
@@ -456,6 +524,21 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
     window.addEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
     return () => window.removeEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
   }, [isFullscreen, isOverlay, usesInlineMobileFit, persistCollapsed]);
+  useLayoutEffect(() => {
+    if (isFullscreen || isOverlay || usesInlineMobileFit) {
+      if (isPendingCollapseForCurrentSession) {
+        const didConsume = consumePendingTaskPanelCollapseIfCovering({
+          serverId,
+          sessionName: targetSessionIdentifier,
+          isCovering: true,
+          onCollapse: () => persistCollapsed(true),
+        });
+        if (didConsume) {
+          onPendingCollapseConsumed?.();
+        }
+      }
+    }
+  }, [isFullscreen, isOverlay, usesInlineMobileFit, isPendingCollapseForCurrentSession, persistCollapsed, serverId, targetSessionIdentifier, onPendingCollapseConsumed]);
   const shouldPortalToAnchor = Boolean(mobileAnchor && !isExpandedDocked && (isMobile || collapsed));
   const panelWidth = useTaskPairPanelWidth(panelRef, !isMobile && !collapsed && hasRows, Boolean(scopeSessionId || collapsedVisitKey));
   const syncTopActive = !collapsed && (!isMobile || isExpandedDocked);
@@ -970,6 +1053,7 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
             setAuditModalTarget(null);
             if (!targetSession.trim()) return;
             if (isFullscreen || isOverlay || usesInlineMobileFit) persistCollapsed(true);
+            recordPendingTaskPanelCollapse({ serverId: srvId, sessionName: targetSession });
             window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
             window.dispatchEvent(new CustomEvent('deck:navigate', {
               detail: {
@@ -986,7 +1070,20 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
 }
 
 /** Avoid mounting responsive panel effects in ordinary chats until pair data exists. */
-export function TaskPairStatusPanelHost(props: { events: readonly TimelineEvent[]; sessions?: readonly SessionLabelEntry[]; serverId?: string | null; scopeSessionId?: string | null; collapsedVisitKey?: string | null; mobileAnchor?: Element | null; mobileAnchorRef?: { current: Element | null }; visible?: boolean; canCloseTasks?: boolean }) {
+export function TaskPairStatusPanelHost(props: {
+  events: readonly TimelineEvent[];
+  sessions?: readonly SessionLabelEntry[];
+  serverId?: string | null;
+  scopeSessionId?: string | null;
+  collapsedVisitKey?: string | null;
+  mobileAnchor?: Element | null;
+  mobileAnchorRef?: { current: Element | null };
+  visible?: boolean;
+  canCloseTasks?: boolean;
+  sessionName?: string | null;
+  pendingCollapseOverlay?: boolean;
+  onPendingCollapseConsumed?: () => void;
+}) {
   const initialSnapshot = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
   const [active, setActive] = useState(() => hasPairActivity(props.events, props.serverId));
   const [authorityUnavailable, setAuthorityUnavailable] = useState(() => (
