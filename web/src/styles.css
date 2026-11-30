@@ -7442,6 +7442,11 @@ html.native-ios-mac .chat-dl-btn {
   border-color: rgba(34,211,238,0.44) !important;
   filter: brightness(1.06);
 }
+.shared-context-shell-tech .capabilities-panel {
+  padding: 12px 14px;
+  margin: 0;
+  border-radius: 10px;
+}
 
 /* Mobile responsive */
 @media (max-width: 640px) {

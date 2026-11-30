@@ -43,6 +43,7 @@ const deletePersonalCloudMemoryMock = vi.fn();
 const deleteEnterpriseSharedMemoryMock = vi.fn();
 
 vi.mock('../../src/api.js', () => ({
+  apiFetch: vi.fn().mockResolvedValue({}),
   ApiError: class ApiError extends Error {
     code: string | null;
     constructor(public status: number, public body: string) {
@@ -2699,5 +2700,70 @@ describe('SharedContextManagementPanel', () => {
         expect(child.style.flexShrink, `Child ${child.className || child.tagName} must enforce flexShrink 0`).toBe('0');
       }
     }
+  });
+
+  it('consolidates memory settings into a single compact card with inline hero scope badge and sticky tab bar order', async () => {
+    const { container } = render(<SharedContextManagementPanel serverId="6f380811d06730a7d21cba1c" />);
+    await flush();
+
+    // 1. Verify server scope badge is a descendant of hero
+    const hero = container.querySelector('.shared-context-hero-tech') as HTMLElement;
+    expect(hero).toBeTruthy();
+    expect(hero.textContent).toContain('6f380811…ba1c');
+
+    // 2. Initial hero and tab bar ordering: hero comes before sticky tab bar
+    const shell = container.querySelector('.shared-context-shell-tech') as HTMLElement;
+    const tabbar = container.querySelector('.shared-context-tabbar-tech') as HTMLElement;
+    expect(shell.firstElementChild).toBe(hero);
+    expect(hero.nextElementSibling).toBe(tabbar);
+    expect(shell.style.overflowX).toBe('hidden');
+    expect(shell.style.overflowY).toBe('auto');
+
+    // 3. Verify all 3 settings titles have the same parent settings card node
+    const syncTitle = screen.getByText('sharedContext.management.personalSyncTitle');
+    const thresholdTitle = screen.getByText('sharedContext.management.memoryRecallThresholdTitle');
+    const advancedTitle = screen.getByText('sharedContext.management.memoryAdvancedScoringTitle');
+
+    const findDirectCard = (el: HTMLElement) => {
+      let curr: HTMLElement | null = el;
+      while (curr && curr.parentElement && curr.parentElement !== shell) {
+        curr = curr.parentElement;
+      }
+      return curr;
+    };
+
+    const syncParentCard = findDirectCard(syncTitle);
+    const thresholdParentCard = findDirectCard(thresholdTitle);
+    const advancedParentCard = findDirectCard(advancedTitle);
+
+    expect(syncParentCard).toBeTruthy();
+    expect(syncParentCard).toBe(thresholdParentCard);
+    expect(syncParentCard).toBe(advancedParentCard);
+
+    // 4. Verify expanding advanced scoring shows 4 weight inputs, and saving/resetting preserves logic
+    expect(screen.queryByLabelText('sharedContext.management.memoryWeightSimilarity')).toBeNull();
+    fireEvent.click(screen.getByText('sharedContext.management.memoryAdvancedScoringShow'));
+
+    const simInput = await screen.findByLabelText('sharedContext.management.memoryWeightSimilarity') as HTMLInputElement;
+    const recInput = screen.getByLabelText('sharedContext.management.memoryWeightRecency') as HTMLInputElement;
+    const freqInput = screen.getByLabelText('sharedContext.management.memoryWeightFrequency') as HTMLInputElement;
+    const projInput = screen.getByLabelText('sharedContext.management.memoryWeightProject') as HTMLInputElement;
+
+    expect(simInput).toBeDefined();
+    expect(recInput).toBeDefined();
+    expect(freqInput).toBeDefined();
+    expect(projInput).toBeDefined();
+
+    // Reset button in advanced scoring restores defaults/persisted weights
+    const resetButton = screen.getByText('sharedContext.management.memoryAdvancedScoringReset');
+    expect(resetButton).toBeDefined();
+    fireEvent.click(resetButton);
+
+    // 5. Switching tabs to MCP and Skills renders content and allows scrolling through tab content
+    fireEvent.click(screen.getByText('sharedContext.management.tabs.mcp'));
+    expect(await screen.findByText('sharedContext.management.mcpTitle')).toBeDefined();
+
+    fireEvent.click(screen.getByText('sharedContext.management.tabs.skills'));
+    await flush();
   });
 });

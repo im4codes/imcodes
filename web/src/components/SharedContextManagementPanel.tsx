@@ -124,8 +124,8 @@ const DT = {
     warn: '#fbbf24',
     error: '#f87171',
   },
-  radius: { sm: 6, md: 10, lg: 14, xl: 18, pill: 999 },
-  space: { xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24 },
+  radius: { sm: 5, md: 8, lg: 10, xl: 12, pill: 999 },
+  space: { xs: 4, sm: 6, md: 10, lg: 12, xl: 14, xxl: 18 },
   shadow: {
     sm: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 10px 24px rgba(0,0,0,0.24)',
     md: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 18px 36px rgba(0,0,0,0.34)',
@@ -138,27 +138,27 @@ const shellStyle = {
   flexDirection: 'column',
   flex: '1 1 auto',
   minHeight: 0,
-  gap: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
-  padding: SC_IS_MOBILE ? DT.space.sm : DT.space.lg,
+  gap: SC_IS_MOBILE ? 8 : 10,
+  padding: SC_IS_MOBILE ? 8 : 12,
   color: DT.text.primary,
   overflowY: 'auto',
   overflowX: 'hidden',
   WebkitOverflowScrolling: 'touch',
   background: `repeating-linear-gradient(90deg, transparent 0 24px, rgba(125,211,252,0.024) 24px 25px), repeating-linear-gradient(0deg, transparent 0 24px, rgba(129,140,248,0.018) 24px 25px), radial-gradient(circle at 18% 0%, rgba(34,211,238,0.16), transparent 38%), radial-gradient(circle at 88% 12%, rgba(168,85,247,0.12), transparent 34%), linear-gradient(180deg, #08111d 0%, #090e19 100%)`,
-  fontSize: SC_IS_MOBILE ? 12 : 13,
-  lineHeight: 1.5,
+  fontSize: SC_IS_MOBILE ? 12 : 12.5,
+  lineHeight: 1.45,
   position: 'relative',
   isolation: 'isolate',
 } as const;
 
 const sectionStyle = {
-  border: `1px solid ${DT.border.subtle}`,
-  borderRadius: SC_IS_MOBILE ? DT.radius.md : DT.radius.xl,
-  padding: SC_IS_MOBILE ? `${DT.space.md}px ${DT.space.md}px` : `${DT.space.lg}px ${DT.space.xl}px`,
+  border: '1px solid rgba(56,189,248,0.16)',
+  borderRadius: 10,
+  padding: SC_IS_MOBILE ? '10px' : '12px 14px',
   display: 'flex',
   flexDirection: 'column',
-  gap: DT.space.md,
-  background: `linear-gradient(180deg, rgba(15,23,42,0.90), rgba(8,13,22,0.86))`,
+  gap: 8,
+  background: 'linear-gradient(180deg, rgba(13,21,36,0.92), rgba(8,13,22,0.92))',
   boxShadow: DT.shadow.sm,
   backdropFilter: 'blur(18px)',
   flexShrink: 0,
@@ -166,8 +166,9 @@ const sectionStyle = {
 
 const heroStyle = {
   ...sectionStyle,
-  gap: DT.space.md,
-  background: `linear-gradient(135deg, rgba(34,211,238,0.14) 0%, rgba(15,23,42,0.92) 46%, rgba(76,29,149,0.18) 100%)`,
+  gap: 8,
+  padding: SC_IS_MOBILE ? '10px' : '10px 14px',
+  background: 'linear-gradient(135deg, rgba(34,211,238,0.14) 0%, rgba(15,23,42,0.92) 46%, rgba(76,29,149,0.18) 100%)',
   border: `1px solid ${DT.border.strong}`,
   boxShadow: DT.shadow.accent,
   overflow: 'hidden',
@@ -187,24 +188,19 @@ const inputStyle = {
   background: 'linear-gradient(180deg, rgba(8,13,22,0.88), rgba(15,23,42,0.76))',
   color: DT.text.primary,
   border: `1px solid ${DT.border.default}`,
-  borderRadius: DT.radius.md,
-  padding: SC_IS_MOBILE ? '10px 12px' : '8px 12px',
-  fontSize: SC_IS_MOBILE ? 14 : 13,
+  borderRadius: 7,
+  padding: SC_IS_MOBILE ? '7px 10px' : '5px 9px',
+  fontSize: 12.5,
   transition: 'border-color 0.15s, box-shadow 0.15s, background 0.15s',
   outline: 'none',
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 0 0 1px rgba(8,13,22,0.28)',
 } as const;
 
 // Compact style for numeric inputs like a recall threshold or scoring weight.
-// The generic `inputStyle` uses `flex: 1 1 180px` which stretches to fill the
-// whole section card — a single "0.4" was rendering in an input 600+px wide,
-// which looks broken on both desktop and mobile. `maxWidth` keeps the field
-// proportional to the content while `alignSelf` prevents the flex parent from
-// re-expanding it.
 const numberInputStyle = {
   ...inputStyle,
   flex: '0 0 auto',
-  width: SC_IS_MOBILE ? 120 : 110,
+  width: SC_IS_MOBILE ? 96 : 84,
   maxWidth: '100%',
   alignSelf: 'flex-start' as const,
   textAlign: 'right' as const,
@@ -212,14 +208,14 @@ const numberInputStyle = {
 } as const;
 
 const buttonStyle = {
-  background: 'linear-gradient(135deg, rgba(8,145,178,0.95), rgba(37,99,235,0.94) 58%, rgba(124,58,237,0.9))',
+  background: 'linear-gradient(135deg, rgba(14,165,233,0.92), rgba(37,99,235,0.92))',
   color: '#ffffff',
-  border: '1px solid rgba(125,211,252,0.32)',
-  borderRadius: DT.radius.md,
-  padding: SC_IS_MOBILE ? '10px 16px' : '8px 14px',
+  border: '1px solid rgba(103,232,249,0.38)',
+  borderRadius: 7,
+  padding: SC_IS_MOBILE ? '7px 12px' : '5px 11px',
   cursor: 'pointer',
-  fontSize: SC_IS_MOBILE ? 14 : 13,
-  fontWeight: 700,
+  fontSize: 12,
+  fontWeight: 600,
   transition: 'background 0.15s, transform 0.1s, border-color 0.15s, box-shadow 0.15s',
   boxShadow: '0 0 18px rgba(34,211,238,0.12), inset 0 1px 0 rgba(255,255,255,0.12)',
   ...(SC_IS_MOBILE ? { width: '100%' } : {}),
@@ -230,6 +226,9 @@ const subtleButtonStyle = {
   background: 'linear-gradient(180deg, rgba(15,23,42,0.72), rgba(8,13,22,0.80))',
   color: DT.text.primary,
   border: `1px solid ${DT.border.subtle}`,
+  padding: SC_IS_MOBILE ? '7px 12px' : '5px 10px',
+  fontSize: 12,
+  borderRadius: 7,
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 0 12px rgba(34,211,238,0.06)',
 } as const;
 
@@ -237,10 +236,10 @@ const tabStyle = {
   background: 'rgba(15,23,42,0.34)',
   color: DT.text.secondary,
   border: '1px solid rgba(125,211,252,0.10)',
-  padding: SC_IS_MOBILE ? '10px 12px' : '8px 14px',
-  fontSize: SC_IS_MOBILE ? 12 : 13,
+  padding: SC_IS_MOBILE ? '7px 10px' : '5px 12px',
+  fontSize: 12,
   fontWeight: 500,
-  borderRadius: DT.radius.md,
+  borderRadius: 6,
   cursor: 'pointer',
   transition: 'background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s, transform 0.12s',
   display: 'inline-flex',
@@ -249,7 +248,7 @@ const tabStyle = {
   whiteSpace: SC_IS_MOBILE ? 'normal' : 'nowrap',
   textAlign: 'center',
   lineHeight: 1.2,
-  minHeight: SC_IS_MOBILE ? 40 : undefined,
+  minHeight: SC_IS_MOBILE ? 34 : undefined,
   minWidth: 0,
   width: SC_IS_MOBILE ? '100%' : undefined,
   flexShrink: 0,
@@ -267,11 +266,11 @@ const tabActiveStyle = {
 const tabBarStyle = {
   display: SC_IS_MOBILE ? 'grid' : 'flex',
   gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, minmax(0, 1fr))' : undefined,
-  gap: SC_IS_MOBILE ? 6 : DT.space.xs,
+  gap: 4,
   flexWrap: SC_IS_MOBILE ? undefined : 'wrap' as const,
   alignItems: 'stretch',
-  padding: SC_IS_MOBILE ? 6 : DT.space.xs,
-  borderRadius: DT.radius.md,
+  padding: 3,
+  borderRadius: 8,
   background: 'linear-gradient(180deg, rgba(8,13,22,0.88), rgba(15,23,42,0.72))',
   border: `1px solid ${DT.border.subtle}`,
   width: '100%',
@@ -286,26 +285,26 @@ const tabBadgeStyle = {
   display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
-  marginLeft: DT.space.sm,
-  padding: '2px 7px',
+  marginLeft: 4,
+  padding: '1px 6px',
   borderRadius: DT.radius.pill,
-  fontSize: 11,
+  fontSize: 10,
   fontWeight: 600,
   background: 'rgba(34,211,238,0.16)',
   color: DT.text.accent,
-  minWidth: 20,
+  minWidth: 16,
 } as const;
 
 const pillStyle = {
   display: 'inline-flex',
   alignItems: 'center',
   gap: DT.space.xs,
-  padding: '3px 10px',
+  padding: '2px 8px',
   borderRadius: DT.radius.pill,
   background: 'linear-gradient(180deg, rgba(8,13,22,0.86), rgba(15,23,42,0.74))',
   border: `1px solid ${DT.border.subtle}`,
   color: DT.text.secondary,
-  fontSize: 12,
+  fontSize: 11.5,
   fontWeight: 500,
 } as const;
 
@@ -322,13 +321,13 @@ const fieldLabelStyle = {
 
 const statGridStyle = {
   display: 'grid',
-  gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, 1fr)' : 'repeat(auto-fit, minmax(160px, 1fr))',
+  gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, 1fr)' : 'repeat(auto-fit, minmax(120px, 1fr))',
   gap: SC_IS_MOBILE ? DT.space.xs : DT.space.sm,
 } as const;
 
 const statCardStyle = {
   borderRadius: DT.radius.md,
-  padding: SC_IS_MOBILE ? `${DT.space.sm}px ${DT.space.md}px` : `${DT.space.md}px ${DT.space.lg}px`,
+  padding: SC_IS_MOBILE ? '6px 8px' : '6px 10px',
   border: `1px solid ${DT.border.subtle}`,
   background: 'linear-gradient(180deg, rgba(8,13,22,0.82), rgba(15,23,42,0.76))',
   display: 'flex',
@@ -359,10 +358,6 @@ const resourceCardStyle = {
 
 const memorySectionStyle = {
   ...sectionStyle,
-  gap: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
-  background: 'linear-gradient(180deg, rgba(22,32,51,0.96), rgba(17,24,39,0.98))',
-  border: '1px solid rgba(96,165,250,0.18)',
-  boxShadow: '0 14px 34px rgba(0,0,0,0.24)',
 } as const;
 
 const memoryFormPanelStyle = {
@@ -422,14 +417,15 @@ const memoryRecordListStyle = {
 function memoryRecordCardStyle(isArchived = false) {
   return {
     ...resourceCardStyle,
-    gap: SC_IS_MOBILE ? DT.space.sm : DT.space.md,
-    padding: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
+    gap: 6,
+    padding: SC_IS_MOBILE ? '8px 10px' : '10px 12px',
+    borderRadius: 8,
     borderLeft: isArchived
       ? '3px solid rgba(251,191,36,0.36)'
-      : '3px solid rgba(96,165,250,0.38)',
+      : '3px solid rgba(56,189,248,0.40)',
     background: isArchived
       ? 'linear-gradient(180deg, rgba(30,41,59,0.72), rgba(15,23,42,0.86))'
-      : 'linear-gradient(180deg, rgba(22,32,51,0.98), rgba(15,23,42,0.98))',
+      : 'linear-gradient(180deg, rgba(15,23,42,0.95), rgba(8,13,22,0.92))',
     opacity: isArchived ? 0.76 : 1,
   };
 }
@@ -491,12 +487,12 @@ const memoryContentCollapsedStyle = {
   maxHeight: '4.8em',
   overflowY: 'hidden',
   overflowX: 'hidden',
-  padding: SC_IS_MOBILE ? `${DT.space.sm}px ${DT.space.md}px` : `${DT.space.md}px ${DT.space.lg}px`,
-  borderRadius: DT.radius.md,
+  padding: '6px 10px',
+  borderRadius: DT.radius.sm,
   border: `1px solid ${DT.border.subtle}`,
   background: DT.bg.input,
-  lineHeight: 1.6,
-  fontSize: SC_IS_MOBILE ? 12 : 13,
+  lineHeight: 1.5,
+  fontSize: SC_IS_MOBILE ? 11.5 : 12,
   color: DT.text.primary,
   position: 'relative',
   wordBreak: 'break-word',
@@ -587,11 +583,11 @@ const processingGridStyle = {
 const processingCardStyle = {
   border: `1px solid ${DT.border.subtle}`,
   borderRadius: SC_IS_MOBILE ? DT.radius.md : DT.radius.lg,
-  padding: SC_IS_MOBILE ? DT.space.md : DT.space.lg,
+  padding: SC_IS_MOBILE ? '10px 12px' : '12px 14px',
   background: DT.bg.surface,
   display: 'flex',
   flexDirection: 'column',
-  gap: DT.space.md,
+  gap: 8,
 } as const;
 
 const backendChipRowStyle = {
@@ -770,9 +766,17 @@ interface TabDef {
 
 function InfoCard(props: { title: string; children: ComponentChildren }) {
   return (
-    <div style={{ ...sectionStyle, background: DT.bg.surface }}>
-      <strong style={{ fontSize: 14, fontWeight: 600, color: DT.text.primary }}>{props.title}</strong>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: DT.space.xs, color: DT.text.secondary, fontSize: 12, lineHeight: 1.5 }}>
+    <div style={{
+      ...sectionStyle,
+      padding: '8px 12px',
+      borderRadius: 8,
+      borderLeft: '2px solid rgba(34,211,238,0.45)',
+      background: 'rgba(12,20,34,0.72)',
+      gap: 3,
+      flexShrink: 0,
+    }}>
+      <strong style={{ fontSize: 12.5, fontWeight: 600, color: DT.text.primary }}>{props.title}</strong>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 2, color: DT.text.secondary, fontSize: 11.5, lineHeight: 1.45 }}>
         {props.children}
       </div>
     </div>
@@ -811,9 +815,9 @@ function SectionHeading({ title, description, action }: { title: string; descrip
 }
 
 function IOSToggle({ checked, disabled }: { checked: boolean; disabled?: boolean }) {
-  const trackW = 44;
-  const trackH = 24;
-  const knobSize = 20;
+  const trackW = 34;
+  const trackH = 19;
+  const knobSize = 15;
   const knobOffset = checked ? trackW - knobSize - 2 : 2;
   return (
     <div
@@ -824,8 +828,8 @@ function IOSToggle({ checked, disabled }: { checked: boolean; disabled?: boolean
         width: trackW,
         height: trackH,
         borderRadius: trackH / 2,
-        background: checked ? '#34c759' : 'rgba(120,120,128,0.32)',
-        transition: 'background 0.25s ease',
+        background: checked ? 'linear-gradient(135deg, #06b6d4, #10b981)' : 'rgba(100,116,139,0.32)',
+        transition: 'background 0.2s ease',
         flexShrink: 0,
         opacity: disabled ? 0.5 : 1,
         cursor: disabled ? 'not-allowed' : 'pointer',
@@ -841,7 +845,7 @@ function IOSToggle({ checked, disabled }: { checked: boolean; disabled?: boolean
           borderRadius: '50%',
           background: '#ffffff',
           boxShadow: '0 1px 3px rgba(0,0,0,0.3), 0 1px 1px rgba(0,0,0,0.15)',
-          transition: 'left 0.25s ease',
+          transition: 'left 0.2s ease',
         }}
       />
     </div>
@@ -2997,25 +3001,39 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
   return (
     <div className="shared-context-shell-tech" style={shellStyle}>
       <div className="shared-context-hero-tech" style={heroStyle}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: DT.space.md, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: DT.space.xs, flex: '1 1 auto', minWidth: SC_IS_MOBILE ? 0 : 240 }}>
-            <strong style={{ fontSize: SC_IS_MOBILE ? 16 : 20, fontWeight: 700, letterSpacing: 0, color: DT.text.primary }}>
-              {t('sharedContext.management.title')}
-            </strong>
-            <span style={{ ...helperTextStyle, fontSize: 13 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: DT.space.md, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 auto', minWidth: SC_IS_MOBILE ? 0 : 200 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <strong style={{ fontSize: SC_IS_MOBILE ? 14 : 16, fontWeight: 700, letterSpacing: 0, color: DT.text.primary }}>
+                {t('sharedContext.management.title')}
+              </strong>
+              <span
+                style={{
+                  ...pillStyle,
+                  padding: '2px 8px',
+                  fontSize: 11,
+                  cursor: 'default',
+                }}
+                title={serverId ? t('sharedContext.management.statCloudSyncedRuntimeSettings') : t('sharedContext.management.statSelectServerToSync')}
+              >
+                <span style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: serverId ? DT.text.success : DT.text.muted,
+                  boxShadow: serverId ? `0 0 6px ${DT.text.success}` : 'none',
+                  flexShrink: 0,
+                }} />
+                {formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}
+              </span>
+            </div>
+            <span style={{ ...helperTextStyle, fontSize: 11.5 }}>
               {t('sharedContext.management.heroDescription')}
             </span>
           </div>
           <button style={subtleButtonStyle} onClick={refreshActiveTab}>
             {t('sharedContext.refresh')}
           </button>
-        </div>
-        <div style={statGridStyle}>
-          <StatCard
-            label={t('sharedContext.management.statServer')}
-            value={formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}
-            detail={serverId ? t('sharedContext.management.statCloudSyncedRuntimeSettings') : t('sharedContext.management.statSelectServerToSync')}
-          />
         </div>
       </div>
 
@@ -3176,29 +3194,39 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
                     {processingLoading ? t('sharedContext.management.processingLoading') : t('sharedContext.management.processingReload')}
                   </button>
                 </div>
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedMode')}
-                  value={(processingSnapshot ? resolveIncomingSharedContextModelSelectionMode(processingSnapshot.persisted) : 'auto') === 'manual'
-                    ? t('sharedContext.management.processingModeManual')
-                    : t('sharedContext.management.processingModeAuto')}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedPrimaryBackend')}
-                  value={processingSnapshot?.persisted.primaryContextBackend ?? DEFAULT_PRIMARY_CONTEXT_BACKEND}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedPrimary')}
-                  value={processingSnapshot?.persisted.primaryContextModel ?? DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedBackupBackend')}
-                  value={processingSnapshot?.persisted.backupContextBackend ?? t('sharedContext.management.processingUnsetValue')}
-                />
-                <LabeledValue
-                  label={t('sharedContext.management.processingSavedBackup')}
-                  value={processingSnapshot?.persisted.backupContextModel ?? t('sharedContext.management.processingUnsetValue')}
-                />
-                {serverId && <LabeledValue label={t('sharedContext.management.processingServerScope')} value={serverId} />}
+                <div style={{
+                  display: 'grid',
+                  gridTemplateColumns: SC_IS_MOBILE ? '1fr' : 'repeat(2, minmax(0, 1fr))',
+                  gap: '4px 16px',
+                  padding: '8px 10px',
+                  borderRadius: DT.radius.sm,
+                  background: DT.bg.input,
+                  border: `1px solid ${DT.border.subtle}`,
+                }}>
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedMode')}
+                    value={(processingSnapshot ? resolveIncomingSharedContextModelSelectionMode(processingSnapshot.persisted) : 'auto') === 'manual'
+                      ? t('sharedContext.management.processingModeManual')
+                      : t('sharedContext.management.processingModeAuto')}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedPrimaryBackend')}
+                    value={processingSnapshot?.persisted.primaryContextBackend ?? DEFAULT_PRIMARY_CONTEXT_BACKEND}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedPrimary')}
+                    value={processingSnapshot?.persisted.primaryContextModel ?? DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedBackupBackend')}
+                    value={processingSnapshot?.persisted.backupContextBackend ?? t('sharedContext.management.processingUnsetValue')}
+                  />
+                  <LabeledValue
+                    label={t('sharedContext.management.processingSavedBackup')}
+                    value={processingSnapshot?.persisted.backupContextModel ?? t('sharedContext.management.processingUnsetValue')}
+                  />
+                  {serverId && <LabeledValue label={t('sharedContext.management.processingServerScope')} value={serverId} />}
+                </div>
                 <div>{t('sharedContext.management.processingCloudSyncNote')}</div>
                 <div>{t('sharedContext.management.processingProviderNote')}</div>
                 <div>{t('sharedContext.management.processingBackendNote')}</div>
@@ -3362,262 +3390,287 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
           </InfoCard>
 
           <div style={memorySectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.personalSyncTitle')}
-              description={t('sharedContext.management.personalSyncDescription')}
-              action={serverId ? <span style={pillStyle}>{formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}</span> : undefined}
-            />
-            {serverId ? (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: DT.space.md,
-                  padding: `${DT.space.md}px ${DT.space.lg}px`,
-                  borderRadius: DT.radius.md,
-                  border: `1px solid ${DT.border.subtle}`,
-                  background: DT.bg.input,
-                  cursor: processingSaving ? 'wait' : 'pointer',
-                  transition: 'border-color 0.15s',
-                }}
-                onClick={() => {
-                  if (processingSaving || processingLoading || !processingSnapshot?.persisted) return;
-                  const next = !processingPersonalSyncEnabled;
-                  const payload = buildMemorySettingsConfigPayload({ enablePersonalMemorySync: next });
-                  if (!payload) return;
-                  if (!next && !window.confirm(t('sharedContext.management.personalSyncDisableConfirm'))) return;
-                  setProcessingPersonalSyncEnabled(next);
-                  void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
-                    setProcessingSaving(true);
-                    try {
-                      const view = await patchSharedContextMemorySettings(serverId, { enablePersonalMemorySync: next }, payload);
-                      applyMemorySettingsSnapshot(view);
-                    } catch (err) {
-                      setProcessingPersonalSyncEnabled(!next);
-                      throw err;
-                    } finally {
-                      setProcessingSaving(false);
-                    }
-                  });
-                }}
-              >
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 auto', minWidth: 0 }}>
-                  <span style={{ fontWeight: 600, fontSize: SC_IS_MOBILE ? 13 : 14, color: DT.text.primary }}>{t('sharedContext.management.personalSyncToggle')}</span>
-                  <span style={{ ...helperTextStyle, fontSize: SC_IS_MOBILE ? 11 : 12 }}>{t('sharedContext.management.personalSyncHelp')}</span>
+            <div>
+              <SectionHeading
+                title={t('sharedContext.management.personalSyncTitle')}
+                description={t('sharedContext.management.personalSyncDescription')}
+                action={serverId ? <span style={pillStyle}>{formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}</span> : undefined}
+              />
+              {serverId ? (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: DT.space.md,
+                    marginTop: 8,
+                    padding: `${DT.space.sm}px ${DT.space.md}px`,
+                    borderRadius: DT.radius.md,
+                    border: `1px solid ${DT.border.subtle}`,
+                    background: DT.bg.input,
+                    cursor: processingSaving ? 'wait' : 'pointer',
+                    transition: 'border-color 0.15s',
+                  }}
+                  onClick={() => {
+                    if (processingSaving || processingLoading || !processingSnapshot?.persisted) return;
+                    const next = !processingPersonalSyncEnabled;
+                    const payload = buildMemorySettingsConfigPayload({ enablePersonalMemorySync: next });
+                    if (!payload) return;
+                    if (!next && !window.confirm(t('sharedContext.management.personalSyncDisableConfirm'))) return;
+                    setProcessingPersonalSyncEnabled(next);
+                    void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
+                      setProcessingSaving(true);
+                      try {
+                        const view = await patchSharedContextMemorySettings(serverId, { enablePersonalMemorySync: next }, payload);
+                        applyMemorySettingsSnapshot(view);
+                      } catch (err) {
+                        setProcessingPersonalSyncEnabled(!next);
+                        throw err;
+                      } finally {
+                        setProcessingSaving(false);
+                      }
+                    });
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: '1 1 auto', minWidth: 0 }}>
+                    <span style={{ fontWeight: 600, fontSize: SC_IS_MOBILE ? 12.5 : 13, color: DT.text.primary }}>{t('sharedContext.management.personalSyncToggle')}</span>
+                    <span style={{ ...helperTextStyle, fontSize: SC_IS_MOBILE ? 11 : 11.5 }}>{t('sharedContext.management.personalSyncHelp')}</span>
+                  </div>
+                  <IOSToggle checked={processingPersonalSyncEnabled} disabled={processingSaving || processingLoading || !processingSnapshot?.persisted} />
                 </div>
-                <IOSToggle checked={processingPersonalSyncEnabled} disabled={processingSaving || processingLoading || !processingSnapshot?.persisted} />
-              </div>
-            ) : (
-              <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
-            )}
-          </div>
+              ) : (
+                <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
+              )}
+            </div>
 
-          <div style={memorySectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.memoryRecallThresholdTitle')}
-              description={t('sharedContext.management.memoryRecallThresholdDescription')}
-              action={serverId ? <span style={pillStyle}>{formatServerScopeValue(serverId, t('sharedContext.management.serverUnbound'))}</span> : undefined}
-            />
-            {serverId ? (
-              <>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryRecallThresholdLabel')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryRecallThresholdLabel')}
-                    type="number"
-                    min={MEMORY_RECALL_MIN_SCORE_MIN}
-                    max={MEMORY_RECALL_MIN_SCORE_MAX}
-                    step={MEMORY_RECALL_MIN_SCORE_STEP}
-                    value={processingMemoryRecallMinScore}
-                    onInput={(e) => setProcessingMemoryRecallMinScore(normalizeMemoryRecallMinScore((e.currentTarget as HTMLInputElement).valueAsNumber))}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <div style={helperTextStyle}>
-                  {t('sharedContext.management.memoryRecallThresholdHelp', { defaultValue: DEFAULT_MEMORY_RECALL_MIN_SCORE.toFixed(2) })}
-                </div>
-                <div style={rowStyle}>
-                  <button
-                    style={buttonStyle}
-                    disabled={processingSaving || processingLoading || !processingSnapshot?.persisted}
-                    onClick={() => {
-                      const nextRecallMinScore = processingMemoryRecallMinScore;
-                      const payload = buildMemorySettingsConfigPayload({
-                        memoryRecallMinScore: nextRecallMinScore,
-                      });
-                      if (!serverId || !processingSnapshot?.persisted || !payload) return;
-                      void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
-                        setProcessingSaving(true);
-                        try {
-                          const view = await patchSharedContextMemorySettings(
-                            serverId,
-                            { memoryRecallMinScore: nextRecallMinScore },
-                            payload,
-                          );
-                          applyMemorySettingsSnapshot(view);
-                        } finally {
-                          setProcessingSaving(false);
-                        }
-                      });
-                    }}
-                  >
-                    {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
-                  </button>
-                  <button
-                    style={subtleButtonStyle}
-                    disabled={processingLoading}
-                    onClick={() => setProcessingMemoryRecallMinScore(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE)}
-                  >
-                    {t('sharedContext.management.memoryRecallThresholdReset')}
-                  </button>
-                </div>
-                <LabeledValue
-                  label={t('sharedContext.management.memoryRecallThresholdSaved')}
-                  value={(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE).toFixed(2)}
-                />
-              </>
-            ) : (
-              <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
-            )}
-          </div>
+            <div style={{ borderTop: '1px solid rgba(125,211,252,0.10)', margin: '4px 0' }} />
 
-          <div style={memorySectionStyle}>
-            <SectionHeading
-              title={t('sharedContext.management.memoryAdvancedScoringTitle')}
-              description={t('sharedContext.management.memoryAdvancedScoringDescription')}
-            />
-            <button
-              type="button"
-              style={subtleButtonStyle}
-              onClick={() => setMemoryAdvancedVisible((prev) => !prev)}
-            >
-              {memoryAdvancedVisible
-                ? t('sharedContext.management.memoryAdvancedScoringHide')
-                : t('sharedContext.management.memoryAdvancedScoringShow')}
-            </button>
-            {memoryAdvancedVisible ? (
-              <>
-                <div style={helperTextStyle}>{t('sharedContext.management.memoryAdvancedScoringHelp')}</div>
-                <div style={helperTextStyle}>
-                  {t('sharedContext.management.memoryAdvancedScoringSum', {
-                    value: (
-                      processingMemoryScoringWeights.similarity
-                      + processingMemoryScoringWeights.recency
-                      + processingMemoryScoringWeights.frequency
-                      + processingMemoryScoringWeights.project
-                    ).toFixed(2),
-                  })}
+            <div>
+              <SectionHeading
+                title={t('sharedContext.management.memoryRecallThresholdTitle')}
+                description={t('sharedContext.management.memoryRecallThresholdDescription')}
+              />
+              {serverId ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: DT.space.sm, flexWrap: 'wrap' }}>
+                    <label style={{ ...fieldLabelStyle, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <span>{t('sharedContext.management.memoryRecallThresholdLabel')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryRecallThresholdLabel')}
+                        type="number"
+                        min={MEMORY_RECALL_MIN_SCORE_MIN}
+                        max={MEMORY_RECALL_MIN_SCORE_MAX}
+                        step={MEMORY_RECALL_MIN_SCORE_STEP}
+                        value={processingMemoryRecallMinScore}
+                        onInput={(e) => setProcessingMemoryRecallMinScore(normalizeMemoryRecallMinScore((e.currentTarget as HTMLInputElement).valueAsNumber))}
+                        style={numberInputStyle}
+                      />
+                    </label>
+                    <button
+                      style={buttonStyle}
+                      disabled={processingSaving || processingLoading || !processingSnapshot?.persisted}
+                      onClick={() => {
+                        const nextRecallMinScore = processingMemoryRecallMinScore;
+                        const payload = buildMemorySettingsConfigPayload({
+                          memoryRecallMinScore: nextRecallMinScore,
+                        });
+                        if (!serverId || !processingSnapshot?.persisted || !payload) return;
+                        void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
+                          setProcessingSaving(true);
+                          try {
+                            const view = await patchSharedContextMemorySettings(
+                              serverId,
+                              { memoryRecallMinScore: nextRecallMinScore },
+                              payload,
+                            );
+                            applyMemorySettingsSnapshot(view);
+                          } finally {
+                            setProcessingSaving(false);
+                          }
+                        });
+                      }}
+                    >
+                      {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
+                    </button>
+                    <button
+                      style={subtleButtonStyle}
+                      disabled={processingLoading}
+                      onClick={() => setProcessingMemoryRecallMinScore(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE)}
+                    >
+                      {t('sharedContext.management.memoryRecallThresholdReset')}
+                    </button>
+                    <div style={{ marginLeft: SC_IS_MOBILE ? 0 : 'auto', display: 'inline-flex', alignItems: 'center' }}>
+                      <LabeledValue
+                        label={t('sharedContext.management.memoryRecallThresholdSaved')}
+                        value={(processingSnapshot?.persisted.memoryRecallMinScore ?? DEFAULT_MEMORY_RECALL_MIN_SCORE).toFixed(2)}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ ...helperTextStyle, fontSize: 11.5 }}>
+                    {t('sharedContext.management.memoryRecallThresholdHelp', { defaultValue: DEFAULT_MEMORY_RECALL_MIN_SCORE.toFixed(2) })}
+                  </div>
                 </div>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightSimilarity')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightSimilarity')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.similarity}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, similarity: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightRecency')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightRecency')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.recency}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, recency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightFrequency')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightFrequency')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.frequency}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, frequency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <label style={fieldLabelStyle}>
-                  <span>{t('sharedContext.management.memoryWeightProject')}</span>
-                  <input
-                    aria-label={t('sharedContext.management.memoryWeightProject')}
-                    type="number"
-                    min={MEMORY_SCORING_WEIGHT_MIN}
-                    max={MEMORY_SCORING_WEIGHT_MAX}
-                    step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
-                    value={processingMemoryScoringWeights.project}
-                    onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
-                      const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
-                      return Number.isFinite(value)
-                        ? { ...prev, project: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
-                        : prev;
-                    })}
-                    style={numberInputStyle}
-                  />
-                </label>
-                <div style={rowStyle}>
-                  <button
-                    style={buttonStyle}
-                    disabled={processingSaving || processingLoading || !processingSnapshot?.persisted || !serverId}
-                    onClick={() => {
-                      const nextWeights = normalizeMemoryScoringWeights(processingMemoryScoringWeights);
-                      const payload = buildMemorySettingsConfigPayload({
-                        memoryScoringWeights: nextWeights,
-                      });
-                      if (!serverId || !processingSnapshot?.persisted || !payload) return;
-                      void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
-                        setProcessingSaving(true);
-                        try {
-                          const view = await patchSharedContextMemorySettings(
-                            serverId,
-                            { memoryScoringWeights: nextWeights },
-                            payload,
-                          );
-                          applyMemorySettingsSnapshot(view);
-                        } finally {
-                          setProcessingSaving(false);
-                        }
-                      });
-                    }}
-                  >
-                    {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
-                  </button>
+              ) : (
+                <div style={helperTextStyle}>{t('sharedContext.management.processingServerRequired')}</div>
+              )}
+            </div>
+
+            <div style={{ borderTop: '1px solid rgba(125,211,252,0.10)', margin: '4px 0' }} />
+
+            <div>
+              <SectionHeading
+                title={t('sharedContext.management.memoryAdvancedScoringTitle')}
+                description={t('sharedContext.management.memoryAdvancedScoringDescription')}
+                action={
                   <button
                     type="button"
-                    style={subtleButtonStyle}
-                    onClick={() => setProcessingMemoryScoringWeights(normalizeMemoryScoringWeights(processingSnapshot?.persisted.memoryScoringWeights ?? DEFAULT_MEMORY_SCORING_WEIGHTS))}
+                    style={{ ...subtleButtonStyle, width: 'auto' }}
+                    onClick={() => setMemoryAdvancedVisible((prev) => !prev)}
                   >
-                    {t('sharedContext.management.memoryAdvancedScoringReset')}
+                    {memoryAdvancedVisible
+                      ? t('sharedContext.management.memoryAdvancedScoringHide')
+                      : t('sharedContext.management.memoryAdvancedScoringShow')}
                   </button>
+                }
+              />
+              {memoryAdvancedVisible ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ ...helperTextStyle, fontSize: 11.5 }}>{t('sharedContext.management.memoryAdvancedScoringHelp')}</span>
+                    <span style={{
+                      ...pillStyle,
+                      padding: '2px 8px',
+                      fontSize: 11,
+                      color: DT.text.accent,
+                      background: 'rgba(34,211,238,0.10)',
+                      borderColor: 'rgba(34,211,238,0.25)',
+                    }}>
+                      {t('sharedContext.management.memoryAdvancedScoringSum', {
+                        value: (
+                          processingMemoryScoringWeights.similarity
+                          + processingMemoryScoringWeights.recency
+                          + processingMemoryScoringWeights.frequency
+                          + processingMemoryScoringWeights.project
+                        ).toFixed(2),
+                      })}
+                    </span>
+                  </div>
+                  <div style={{
+                    display: 'grid',
+                    gridTemplateColumns: SC_IS_MOBILE ? 'repeat(2, minmax(0, 1fr))' : 'repeat(4, minmax(0, 1fr))',
+                    gap: DT.space.sm,
+                  }}>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightSimilarity')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightSimilarity')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.similarity}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, similarity: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightRecency')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightRecency')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.recency}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, recency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightFrequency')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightFrequency')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.frequency}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, frequency: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                    <label style={{ ...fieldLabelStyle, minWidth: 0 }}>
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t('sharedContext.management.memoryWeightProject')}</span>
+                      <input
+                        aria-label={t('sharedContext.management.memoryWeightProject')}
+                        type="number"
+                        min={MEMORY_SCORING_WEIGHT_MIN}
+                        max={MEMORY_SCORING_WEIGHT_MAX}
+                        step={MEMORY_SCORING_WEIGHT_INPUT_STEP}
+                        value={processingMemoryScoringWeights.project}
+                        onInput={(e) => setProcessingMemoryScoringWeights((prev) => {
+                          const value = (e.currentTarget as HTMLInputElement).valueAsNumber;
+                          return Number.isFinite(value)
+                            ? { ...prev, project: Math.min(MEMORY_SCORING_WEIGHT_MAX, Math.max(MEMORY_SCORING_WEIGHT_MIN, value)) }
+                            : prev;
+                        })}
+                        style={{ ...numberInputStyle, width: '100%' }}
+                      />
+                    </label>
+                  </div>
+                  <div style={rowStyle}>
+                    <button
+                      style={buttonStyle}
+                      disabled={processingSaving || processingLoading || !processingSnapshot?.persisted || !serverId}
+                      onClick={() => {
+                        const nextWeights = normalizeMemoryScoringWeights(processingMemoryScoringWeights);
+                        const payload = buildMemorySettingsConfigPayload({
+                          memoryScoringWeights: nextWeights,
+                        });
+                        if (!serverId || !processingSnapshot?.persisted || !payload) return;
+                        void handleAction(t('sharedContext.notice.processingConfigSaved'), async () => {
+                          setProcessingSaving(true);
+                          try {
+                            const view = await patchSharedContextMemorySettings(
+                              serverId,
+                              { memoryScoringWeights: nextWeights },
+                              payload,
+                            );
+                            applyMemorySettingsSnapshot(view);
+                          } finally {
+                            setProcessingSaving(false);
+                          }
+                        });
+                      }}
+                    >
+                      {processingSaving ? t('sharedContext.management.processingSaving') : t('sharedContext.management.processingSave')}
+                    </button>
+                    <button
+                      type="button"
+                      style={subtleButtonStyle}
+                      onClick={() => setProcessingMemoryScoringWeights(normalizeMemoryScoringWeights(processingSnapshot?.persisted.memoryScoringWeights ?? DEFAULT_MEMORY_SCORING_WEIGHTS))}
+                    >
+                      {t('sharedContext.management.memoryAdvancedScoringReset')}
+                    </button>
+                  </div>
                 </div>
-              </>
-            ) : null}
+              ) : null}
+            </div>
           </div>
 
           <div style={memorySectionStyle}>
