@@ -1321,6 +1321,166 @@ describe('update manager', () => {
     expect(storedByKey.get('deck_ota_version:public:https://poison-seq.example.com')).toBe('7966');
   });
 
+  it('aborts commit before native set if provenance persistence fails and preserves applied bundle/owner if trailing version confirmation fails', async () => {
+    const storedByKey = new Map<string, string>();
+    let failProvenanceWrite = true;
+    let failVersionConfirmWrite = false;
+
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (failProvenanceWrite && key.startsWith('deck_ota_bundle_meta:')) {
+        throw new Error('Disk full writing provenance');
+      }
+      if (failVersionConfirmWrite && key.startsWith('deck_ota_version:')) {
+        throw new Error('Transient Preferences error confirming version');
+      }
+      storedByKey.set(key, value);
+    });
+
+    // 1a. Provenance persistence failure before set() must NOT call CapacitorUpdater.set() and must delete uncommitted candidate
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-1',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://ent-persist.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'enterprise-7-failed-meta' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T12:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7-failed-meta' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_active_owner')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-persist.example.com')).toBeUndefined();
+
+    // 1b. Storage recovers on next cold boot -> installs enterprise-7 once; third cold boot inside enterprise-7 has persisted provenance so no duplicate set()!
+    vi.resetModules();
+    failProvenanceWrite = false;
+    deleteBundleMock.mockClear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    downloadMock.mockResolvedValueOnce({ id: 'enterprise-7' });
+    const { initUpdateManager: initRecovered } = await import('../src/update-manager.js');
+    await initRecovered();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' }));
+    expect(storedByKey.get('deck_ota_bundle_meta:enterprise-7')).toContain('"enterprise"');
+
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'enterprise-7', version: '7' }, native: '1.5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'ent-7', buildTime: '2026-11-29T12:00:00.000Z', edition: 'enterprise' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T12:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initBootAfterPersist } = await import('../src/update-manager.js');
+    await initBootAfterPersist();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // 2a. Native set() succeeds for enterprise-3, and ONLY trailing Preferences.set(deck_ota_version) throws:
+    //     must NOT delete enterprise-3, must NOT clear owner, and must NOT roll back!
+    vi.resetModules();
+    storedByKey.clear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    failVersionConfirmWrite = true;
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://ent-tail.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'enterprise-3' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 3,
+          sha256: 'f'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T10:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initTailError } = await import('../src/update-manager.js');
+    await initTailError();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-3' }));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(deleteBundleMock).not.toHaveBeenCalled();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!)).toEqual({
+      origin: 'https://ent-tail.example.com',
+      edition: 'enterprise',
+      versionSource: 'ci',
+      version: 3,
+      bundleId: 'enterprise-3',
+    });
+    expect(storedByKey.get('deck_ota_bundle_meta:enterprise-3')).toContain('"version":3');
+
+    // 2b. Next cold start on enterprise-3 reconciles & backfills deck_ota_version and avoids re-downloading v3
+    vi.resetModules();
+    failVersionConfirmWrite = false;
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'enterprise-3', version: '3' }, native: '1.5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'ent-3', buildTime: '2026-11-29T10:00:00.000Z', edition: 'enterprise' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 3,
+          sha256: 'f'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T10:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initTailReconcile } = await import('../src/update-manager.js');
+    await initTailReconcile();
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-tail.example.com')).toBe('3');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+  });
+
   it('validates resolveBuildTime for empty/invalid BUILD_TIME and executes the exact server/Dockerfile OTA manifest RUN block for success and fail-closed errors', () => {
     const fixedNow = () => new Date('2026-11-30T12:34:56.789Z');
     expect(resolveBuildTime({}, fixedNow)).toBe('2026-11-30T12:34:56.789Z');

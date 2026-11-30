@@ -185,16 +185,17 @@ async function readActiveOtaOwner(
 async function writeActiveOtaOwner(
   owner: ActiveOtaOwner,
   Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
-): Promise<void> {
+): Promise<boolean> {
   try {
     await Preferences.set({
       key: OTA_ACTIVE_OWNER_KEY,
       value: JSON.stringify(owner),
     });
     activeOtaOwnerMemory = owner;
-  } catch {
-    // Only cache in memory if persistence threw cleanly for same owner
-    activeOtaOwnerMemory = owner;
+    return true;
+  } catch (err) {
+    console.warn('[OTA] Failed to persist active OTA owner:', err);
+    return false;
   }
 }
 
@@ -296,16 +297,19 @@ async function writeBundleProvenance(
   bundleId: string,
   provenance: OtaBundleProvenance,
   Preferences: { set: (opts: { key: string; value: string }) => Promise<void> },
-): Promise<void> {
-  if (!bundleId || bundleId === 'builtin') return;
-  bundleMetaMemoryCache.set(bundleId, provenance);
+): Promise<boolean> {
+  if (!bundleId || bundleId === 'builtin') return false;
   try {
     await Preferences.set({
       key: otaBundleMetaStorageKey(bundleId),
       value: JSON.stringify(provenance),
     });
-  } catch {
-    // Best-effort provenance persistence
+    bundleMetaMemoryCache.set(bundleId, provenance);
+    return true;
+  } catch (err) {
+    bundleMetaMemoryCache.delete(bundleId);
+    console.warn('[OTA] Failed to persist bundle provenance:', err);
+    return false;
   }
 }
 
@@ -1007,8 +1011,9 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       return;
     }
 
-    // Persist candidate bundle provenance before commit; native set() may immediately reload JS.
-    await writeBundleProvenance(
+    // Persist candidate bundle provenance as a strict precondition before commit;
+    // native set() may immediately reload JS into a fresh context that needs persisted provenance.
+    const provenanceSaved = await writeBundleProvenance(
       bundle.id,
       {
         origin: normalizedServerOrigin,
@@ -1019,6 +1024,11 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       },
       Preferences,
     );
+    if (!provenanceSaved) {
+      await deleteCandidateBundle();
+      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+      return;
+    }
 
     // Re-check origin + generation immediately after saving provenance.
     if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
@@ -1028,6 +1038,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
 
     // Serialize Preferences mutations, active-owner updates, and CapacitorUpdater.set()
     // so concurrent server switches never clear or overwrite a newer check's owner.
+    let rollbackAfterLock = false;
     await withOtaCommitLock(async () => {
       if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
         await deleteCandidateBundle();
@@ -1055,7 +1066,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
         }
       }
 
-      await writeActiveOtaOwner(
+      const ownerSaved = await writeActiveOtaOwner(
         {
           origin: normalizedServerOrigin,
           edition: remoteEdition,
@@ -1065,6 +1076,11 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
         },
         Preferences,
       );
+      if (!ownerSaved) {
+        await deleteCandidateBundle();
+        rollbackAfterLock = true;
+        return;
+      }
 
       // Final origin + generation check immediately before CapacitorUpdater.set()
       if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
@@ -1076,28 +1092,36 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       try {
         setResetGuardState(bundle.id, 'none');
         await CapacitorUpdater.set({ id: bundle.id });
-
-        // If set() resolved without destroying JS context (e.g. resume mode / non-reloading test):
-        // confirm installed version ONLY if generation and selection are still intact.
-        if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
-          return;
-        }
-        await Preferences.set({
-          key: prefsVersionKey,
-          value: String(manifestVersion),
-        });
-
-        if (applyNow) {
-          console.log(`[OTA] v${manifestVersion} applied`);
-        } else {
-          console.log(`[OTA] v${manifestVersion} downloaded, will apply on next launch`);
-        }
       } catch (applyErr) {
         await clearActiveOtaOwnerIfBundleMatches(bundle.id, Preferences);
         await deleteCandidateBundle();
         throw applyErr;
       }
+
+      // CapacitorUpdater.set() has already applied the bundle. Confirm installed version as
+      // best-effort; if this trailing write fails, preserve owner/provenance so startup
+      // reconcileActiveOtaBundle() confirms it on next cold start without deleting the bundle.
+      if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+        return;
+      }
+      try {
+        await Preferences.set({
+          key: prefsVersionKey,
+          value: String(manifestVersion),
+        });
+      } catch (confirmErr) {
+        console.warn('[OTA] Failed to confirm installed OTA version after set():', confirmErr);
+      }
+
+      if (applyNow) {
+        console.log(`[OTA] v${manifestVersion} applied`);
+      } else {
+        console.log(`[OTA] v${manifestVersion} downloaded, will apply on next launch`);
+      }
     });
+    if (rollbackAfterLock) {
+      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+    }
   } catch (err) {
     console.warn('[OTA] Download failed:', err);
     await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
