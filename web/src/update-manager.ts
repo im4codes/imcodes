@@ -16,15 +16,6 @@ import { isNative, getServerUrl } from './native';
 
 type OtaVersionSource = 'ci' | 'fallback';
 
-interface UpdateManifest {
-  version: number;
-  versionSource?: OtaVersionSource | string;
-  sha256: string;
-  url: string;       // relative path, e.g. "/api/updates/bundle.zip"
-  buildTime?: string; // ISO 8601
-  edition?: EnterpriseEdition | string;
-}
-
 interface LocalAppBuildInfo {
   buildId?: string;
   buildTime?: string;
