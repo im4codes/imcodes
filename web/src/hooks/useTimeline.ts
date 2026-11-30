@@ -111,11 +111,14 @@ import { TimelineDB, type DrainCursor } from '../timeline-db.js';
 import { getTimelineStore, __resetTimelineStoresForTests } from '../stores/timeline-store.js';
 import {
   getTimelineHistoryMeta,
+  isTimelineHistoryCanonicalOrdered,
   markTimelineHistoryReset,
   markTimelineTailUpdate,
 } from '../timeline/timeline-history-meta.js';
 import {
   TIMELINE_DETAIL_FIELD_PATHS,
+  isCanonicalTimelinePairOrder,
+  isUserDeletedTimelineEvent,
   mergeTimelineEvents,
   mergeTimelineEventsWithTextPriority,
   preferTimelineEvent,
@@ -1012,17 +1015,19 @@ function boundCachedEvents(events: TimelineEvent[]): TimelineEvent[] {
  * subscribers. Streaming deltas use this path so each mounted pane renders its
  * own local frame while companion panes/tabs are not fanned out on every tick. */
 function setCachedEventsLocal(cacheKey: string, events: TimelineEvent[]): void {
+  const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
   events = markPrivateTimelineEvents(cacheKey, events);
   const bounded = boundCachedEvents(events);
-  if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded);
+  if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   eventsCache.set(cacheKey, bounded);
   scheduleTimelineSnapshotPersist(cacheKey, bounded);
 }
 
 function setCachedEvents(cacheKey: string, events: TimelineEvent[]): void {
+  const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
   events = markPrivateTimelineEvents(cacheKey, events);
   const bounded = boundCachedEvents(events);
-  if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded);
+  if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   getTimelineStore(cacheKey).replace(bounded, undefined, undefined, MAX_WINDOW_CACHED_EVENTS);
   eventsCache.set(cacheKey, bounded);
   scheduleTimelineSnapshotPersist(cacheKey, bounded);
@@ -1995,7 +2000,9 @@ function getSharedTimelineBase(
   const effectiveMax = maxEvents === MAX_MEMORY_EVENTS
     ? retainedTimelineMergeLimit(shared, localEvents)
     : maxEvents;
-  return mergeTimelineEventsForWindow(shared, localEvents, effectiveMax);
+  const merged = mergeTimelineEventsForWindow(shared, localEvents, effectiveMax);
+  if (merged !== shared && merged !== localEvents) markTimelineHistoryReset(merged, true);
+  return merged;
 }
 
 /**
@@ -4769,7 +4776,11 @@ export function useTimeline(
     };
     setEvents((prev) => {
       const base = getSharedTimelineBase(cacheKeyRef.current, prev, MAX_MEMORY_EVENTS);
-      const result = markTimelineTailUpdate(base, [...base, event], base.length);
+      const canFastAppend = base.length === 0
+        || (isTimelineHistoryCanonicalOrdered(base) && isCanonicalTimelinePairOrder(base[base.length - 1]!, event));
+      const result = canFastAppend
+        ? markTimelineTailUpdate(base, [...base, event], base.length)
+        : markTimelineHistoryReset(mergeTimelineEventsForWindow(base, [event], retainedTimelineMergeLimit(base)), true);
       if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
       return result;
     });
@@ -4864,12 +4875,26 @@ export function useTimeline(
     incoming: readonly TimelineEvent[],
     maxEvents: number,
   ): TimelineEvent[] | null {
-    if (incoming.length === 0 || base.length === 0 || base.length > maxEvents) return null;
+    if (
+      incoming.length === 0
+      || base.length === 0
+      || base.length > maxEvents
+      || !isTimelineHistoryCanonicalOrdered(base)
+    ) {
+      return null;
+    }
     const windowStart = Math.max(0, base.length - 8);
     let next: TimelineEvent[] | null = null;
     let minChangedIndex = base.length;
     for (const event of incoming) {
-      if (event.type === 'user.message' || isLocalOptimisticUserMessage(event)) return null;
+      if (
+        event.type === 'user.message'
+        || isLocalOptimisticUserMessage(event)
+        || isUserDeletedTimelineEvent(event)
+        || getTimelineSendId(event.payload) !== undefined
+      ) {
+        return null;
+      }
       const target = next ?? base;
       let matchIdx = -1;
       for (let i = target.length - 1; i >= windowStart; i -= 1) {
@@ -4880,12 +4905,21 @@ export function useTimeline(
       }
       if (matchIdx < 0) return null;
       const existing = target[matchIdx];
-      if (existing.type !== event.type) return null;
+      if (
+        existing.type !== event.type
+        || isUserDeletedTimelineEvent(existing)
+        || getTimelineSendId(existing.payload) !== undefined
+      ) {
+        return null;
+      }
       const preferred = preferTimelineEvent(existing, event);
       if (preferred === existing) continue;
-      const prevTs = matchIdx > 0 ? target[matchIdx - 1].ts : -Infinity;
-      const nextTs = matchIdx + 1 < target.length ? target[matchIdx + 1].ts : Infinity;
-      if (preferred.ts < prevTs || preferred.ts > nextTs) return null;
+      if (
+        (matchIdx > 0 && !isCanonicalTimelinePairOrder(target[matchIdx - 1]!, preferred))
+        || (matchIdx + 1 < target.length && !isCanonicalTimelinePairOrder(preferred, target[matchIdx + 1]!))
+      ) {
+        return null;
+      }
       if (!next) next = [...base];
       next[matchIdx] = preferred;
       if (matchIdx < minChangedIndex) minChangedIndex = matchIdx;
@@ -4907,7 +4941,7 @@ export function useTimeline(
       const base = removeReconciledLocalUserMessages(sharedBase, [event]);
       const result = mergeTimelineEventsForWindow(base, [event], retainedTimelineMergeLimit(base));
       if (result === base) return base;
-      markTimelineHistoryReset(result);
+      markTimelineHistoryReset(result, true);
       if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
       return result;
     });
@@ -4951,7 +4985,7 @@ export function useTimeline(
       const base = removeReconciledLocalUserMessages(sharedBase, incoming);
       const result = mergeTimelineEventsForWindow(base, incoming, effectiveMax);
       if (result === base) return base;
-      markTimelineHistoryReset(result);
+      markTimelineHistoryReset(result, true);
       if (cacheKeyRef.current) {
         if (options?.updateCache === false) {
           setCachedEventsLocal(cacheKeyRef.current, result);

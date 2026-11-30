@@ -13,6 +13,7 @@ export interface TimelineHistoryMeta {
   readonly epoch: number;
   readonly seqId: number;
   readonly length: number;
+  readonly canonicalOrdered: boolean;
   readonly recentDeltas: readonly TimelineTailDelta[];
 }
 
@@ -38,15 +39,25 @@ export function getTimelineHistoryMeta(events: readonly TimelineEvent[]): Timeli
   return own ?? fallbackMeta.get(events);
 }
 
+export function isTimelineHistoryCanonicalOrdered(events: readonly TimelineEvent[]): boolean {
+  return getTimelineHistoryMeta(events)?.canonicalOrdered === true;
+}
+
 /**
  * Mark an event array as a fresh timeline baseline (initial seed, session reset,
  * prepend, deletion, or arbitrary full merge).
+ * `canonicalOrdered` must be `true` only when the array is proven sorted by `(ts, seq)`
+ * (empty arrays or outputs from canonical `mergeTimelineEvents*`).
  */
-export function markTimelineHistoryReset<T extends readonly TimelineEvent[]>(events: T): T {
+export function markTimelineHistoryReset<T extends readonly TimelineEvent[]>(
+  events: T,
+  canonicalOrdered = events.length === 0,
+): T {
   setTimelineHistoryMeta(events, {
     epoch: nextEpochId++,
     seqId: nextSeqId++,
     length: events.length,
+    canonicalOrdered,
     recentDeltas: [],
   });
   return events;
@@ -81,6 +92,7 @@ export function markTimelineTailUpdate<T extends readonly TimelineEvent[]>(
     epoch: prevMeta.epoch,
     seqId,
     length: next.length,
+    canonicalOrdered: prevMeta.canonicalOrdered,
     recentDeltas,
   });
   return next;

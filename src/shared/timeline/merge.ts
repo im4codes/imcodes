@@ -26,6 +26,23 @@ export function isUserDeletedTimelineEvent(event: TimelineEvent): boolean {
   return event.payload?.[TIMELINE_USER_DELETED_PAYLOAD_KEY] === true;
 }
 
+/** True when `left` precedes or ties `right` in canonical `(ts, seq)` timeline order. */
+export function isCanonicalTimelinePairOrder(left: TimelineEvent, right: TimelineEvent): boolean {
+  return Number.isFinite(left.ts)
+    && Number.isFinite(right.ts)
+    && Number.isFinite(left.seq)
+    && Number.isFinite(right.seq)
+    && (left.ts < right.ts || (left.ts === right.ts && left.seq <= right.seq));
+}
+
+/** True when every adjacent pair in `events` obeys canonical `(ts, seq)` timeline order. */
+export function isCanonicalTimelineOrder(events: readonly TimelineEvent[]): boolean {
+  for (let i = 1; i < events.length; i += 1) {
+    if (!isCanonicalTimelinePairOrder(events[i - 1]!, events[i]!)) return false;
+  }
+  return true;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }

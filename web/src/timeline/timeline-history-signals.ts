@@ -1,12 +1,14 @@
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
-import { SDK_SUBAGENT_DETAIL_KIND } from '@shared/sdk-subagent-status.js';
+import {
+  SDK_SUBAGENT_DETAIL_KIND,
+  SDK_SUBAGENT_PROVIDER_KINDS,
+} from '@shared/sdk-subagent-status.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import {
   findTrailingAskQuestionWithBoundary,
   type TrailingAskQuestion,
 } from '../find-pending-question.js';
 import type { TimelineEvent } from '../ws-client.js';
-import { isAgentTodoCandidateEvent } from './agent-todos.js';
 import {
   liveAssignmentStatusesKey,
   parseLiveAssignmentStatusEvent,
@@ -22,11 +24,25 @@ export const TIMELINE_TOOL_LIKE_EVENT_TYPES = new Set<string>([
   'assistant.thinking',
 ]);
 
+export type SdkTrackedBoundaryKind = 'sdk' | 'session_finish' | 'assistant_finish';
+
+export interface SdkTrackedBoundary {
+  readonly kind: SdkTrackedBoundaryKind;
+  readonly eventId: string;
+  readonly ts: number;
+  readonly arrayPos: number;
+}
+
 export interface TimelineHistorySignals {
   readonly sessionId: string | null | undefined;
   readonly events: readonly TimelineEvent[];
   readonly sdkAgentEvents: TimelineEvent[];
   readonly hasSdkAgentEvents: boolean;
+  readonly sdkTrackedByIndex: ReadonlyMap<number, SdkTrackedBoundary> | null;
+  readonly sdkMaxTrackedIndex: number;
+  readonly sdkHasPostFinishSessionState: boolean;
+  readonly sdkHasPostFinishAssistantText: boolean;
+  readonly sdkOpenCodexWrapperKeys: ReadonlySet<string> | null;
   readonly taskPairEvents: TimelineEvent[];
   readonly todoCandidateEvents: TimelineEvent[];
   readonly assignmentsMap: ReadonlyMap<string, LiveAssignmentStatus> | null;
@@ -41,11 +57,41 @@ export interface TimelineHistorySignals {
   readonly lastVisibleIndex: number;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/** Whether `event` carries an `sdkSubagent` structured detail payload (matches `sdk-subagent-aggregator`). */
 export function isSdkSubagentTimelineEvent(event: TimelineEvent): boolean {
-  if (event.type !== 'tool.call' && event.type !== 'tool.result') return false;
-  const detail = event.payload?.detail;
-  return Boolean(detail && typeof detail === 'object' && !Array.isArray(detail)
-    && (detail as { kind?: unknown }).kind === SDK_SUBAGENT_DETAIL_KIND);
+  const detail = asRecord(asRecord(event.payload)?.detail);
+  return detail?.kind === SDK_SUBAGENT_DETAIL_KIND;
+}
+
+function isSdkSessionFinishEvent(event: TimelineEvent): boolean {
+  if (event.type !== 'session.state') return false;
+  const state = asRecord(event.payload)?.state;
+  return state === 'idle' || state === 'error';
+}
+
+function updateCodexCollabWrapperState(
+  openKeys: Set<string>,
+  event: TimelineEvent,
+): void {
+  const detail = asRecord(asRecord(event.payload)?.detail);
+  const meta = asRecord(detail?.meta);
+  if (!meta) return;
+  if (meta.providerKind !== SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT) return;
+  if (typeof meta.receiverThreadId === 'string' && meta.receiverThreadId.length > 0) return;
+  const key = typeof meta.canonicalKey === 'string' && meta.canonicalKey.length > 0
+    ? meta.canonicalKey
+    : '__codex_wrapper__';
+  if (meta.terminal === true || meta.active === false || meta.backgrounded === true) {
+    openKeys.delete(key);
+    return;
+  }
+  openKeys.add(key);
 }
 
 export function isEligibleLastSentUserEvent(event: TimelineEvent): boolean {
@@ -61,6 +107,81 @@ function isVisibleTimestampEvent(event: TimelineEvent): boolean {
   return !event.hidden && event.type !== 'agent.status' && event.type !== 'usage.update';
 }
 
+interface SdkSignalAccumulator {
+  events: TimelineEvent[];
+  trackedByIndex: Map<number, SdkTrackedBoundary> | null;
+  maxTrackedIndex: number;
+  hasPostFinishSessionState: boolean;
+  hasPostFinishAssistantText: boolean;
+  openCodexWrapperKeys: Set<string> | null;
+  mutated: boolean;
+}
+
+function recordTrackedSdkEvent(
+  acc: SdkSignalAccumulator,
+  kind: SdkTrackedBoundaryKind,
+  event: TimelineEvent,
+  index: number,
+  onMutate?: () => void,
+): void {
+  onMutate?.();
+  const arrayPos = acc.events.length;
+  acc.events.push(event);
+  if (!acc.trackedByIndex) acc.trackedByIndex = new Map();
+  acc.trackedByIndex.set(index, { kind, eventId: event.eventId, ts: event.ts, arrayPos });
+  if (index > acc.maxTrackedIndex) acc.maxTrackedIndex = index;
+  acc.mutated = true;
+}
+
+/**
+ * Shared SDK lifecycle projection rule used identically by full rebuild and
+ * incremental tail updates: retains every SDK subagent event plus only the
+ * ordered parent `session.state` (`idle`/`error`) and first Codex-wrapper
+ * `assistant.text` exit boundaries needed by `deriveSdkSubagentStatusRows`.
+ */
+function applySdkLifecycleEvent(
+  acc: SdkSignalAccumulator,
+  event: TimelineEvent,
+  index: number,
+  onMutate?: () => void,
+): void {
+  if (isSdkSubagentTimelineEvent(event)) {
+    recordTrackedSdkEvent(acc, 'sdk', event, index, onMutate);
+    acc.hasPostFinishSessionState = false;
+    acc.hasPostFinishAssistantText = false;
+    const detail = asRecord(asRecord(event.payload)?.detail);
+    const meta = asRecord(detail?.meta);
+    if (meta?.providerKind === SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT && !meta.receiverThreadId) {
+      if (!acc.openCodexWrapperKeys) acc.openCodexWrapperKeys = new Set();
+      updateCodexCollabWrapperState(acc.openCodexWrapperKeys, event);
+    }
+    return;
+  }
+
+  if (acc.events.length === 0) return;
+
+  if (isSdkSessionFinishEvent(event)) {
+    if (!acc.hasPostFinishSessionState) {
+      recordTrackedSdkEvent(acc, 'session_finish', event, index, onMutate);
+      acc.hasPostFinishSessionState = true;
+      acc.hasPostFinishAssistantText = true;
+      acc.openCodexWrapperKeys?.clear();
+    }
+    return;
+  }
+
+  if (
+    event.type === 'assistant.text'
+    && !acc.hasPostFinishAssistantText
+    && acc.openCodexWrapperKeys
+    && acc.openCodexWrapperKeys.size > 0
+  ) {
+    recordTrackedSdkEvent(acc, 'assistant_finish', event, index, onMutate);
+    acc.hasPostFinishAssistantText = true;
+    acc.openCodexWrapperKeys.clear();
+  }
+}
+
 function hasOverwrittenPrefixSignal(
   prev: TimelineHistorySignals,
   nextEvents: readonly TimelineEvent[],
@@ -73,7 +194,22 @@ function hasOverwrittenPrefixSignal(
 
   for (let i = tailStart; i < prevEvents.length; i += 1) {
     const e = prevEvents[i];
-    if (isSdkSubagentTimelineEvent(e)) return true;
+    const tracked = prev.sdkTrackedByIndex?.get(i);
+    if (tracked) {
+      const replacement = i < nextEvents.length ? nextEvents[i] : undefined;
+      if (
+        tracked.kind !== 'assistant_finish'
+        || !replacement
+        || replacement.type !== 'assistant.text'
+        || replacement.eventId !== tracked.eventId
+      ) {
+        return true;
+      }
+    } else if (i <= prev.sdkMaxTrackedIndex) {
+      return true;
+    }
+
+    if (isSdkSubagentTimelineEvent(e) || isSdkSessionFinishEvent(e)) return true;
     if (e.type === TASK_PAIR_TIMELINE_EVENT) return true;
     if (parseLiveAssignmentStatusEvent(e) !== null) return true;
     if (TIMELINE_TOOL_LIKE_EVENT_TYPES.has(e.type)) return true;
@@ -100,7 +236,15 @@ function buildFullTimelineHistorySignals(
   sessionId: string | null | undefined,
   events: readonly TimelineEvent[],
 ): TimelineHistorySignals {
-  const sdkAgentEvents: TimelineEvent[] = [];
+  const sdkAcc: SdkSignalAccumulator = {
+    events: [],
+    trackedByIndex: null,
+    maxTrackedIndex: -1,
+    hasPostFinishSessionState: false,
+    hasPostFinishAssistantText: false,
+    openCodexWrapperKeys: null,
+    mutated: false,
+  };
   const taskPairEvents: TimelineEvent[] = [];
   const todoCandidateEvents: TimelineEvent[] = [];
   let assignmentsMap: Map<string, LiveAssignmentStatus> | null = null;
@@ -119,7 +263,7 @@ function buildFullTimelineHistorySignals(
     if (event.type === 'tool.call' || event.type === 'file.change') {
       latestToolOrFileTs = event.ts;
     }
-    if (isAgentTodoCandidateEvent(event)) {
+    if (event.type === 'tool.call' || event.type === 'tool.result') {
       todoCandidateEvents.push(event);
     }
     if (isEligibleLastSentUserEvent(event)) {
@@ -132,12 +276,12 @@ function buildFullTimelineHistorySignals(
       lastVisibleTs = event.ts;
       lastVisibleIndex = i;
     }
+    applySdkLifecycleEvent(sdkAcc, event, i);
     if (event.type === TASK_PAIR_TIMELINE_EVENT) {
       taskPairEvents.push(event);
       continue;
     }
     if (isSdkSubagentTimelineEvent(event)) {
-      sdkAgentEvents.push(event);
       continue;
     }
     const assignment = parseLiveAssignmentStatusEvent(event);
@@ -154,8 +298,13 @@ function buildFullTimelineHistorySignals(
   return {
     sessionId,
     events,
-    sdkAgentEvents,
-    hasSdkAgentEvents: sdkAgentEvents.length > 0,
+    sdkAgentEvents: sdkAcc.events,
+    hasSdkAgentEvents: sdkAcc.events.length > 0,
+    sdkTrackedByIndex: sdkAcc.trackedByIndex,
+    sdkMaxTrackedIndex: sdkAcc.maxTrackedIndex,
+    sdkHasPostFinishSessionState: sdkAcc.hasPostFinishSessionState,
+    sdkHasPostFinishAssistantText: sdkAcc.hasPostFinishAssistantText,
+    sdkOpenCodexWrapperKeys: sdkAcc.openCodexWrapperKeys,
     taskPairEvents,
     todoCandidateEvents,
     assignmentsMap,
@@ -192,7 +341,24 @@ export function evaluateTimelineHistorySignals(
   }
 
   const tailStart = tailDelta.tailStart;
-  let sdkEventsCopy: TimelineEvent[] | null = null;
+  const sdkAcc: SdkSignalAccumulator = {
+    events: prev.sdkAgentEvents,
+    trackedByIndex: prev.sdkTrackedByIndex ? (prev.sdkTrackedByIndex as Map<number, SdkTrackedBoundary>) : null,
+    maxTrackedIndex: prev.sdkMaxTrackedIndex,
+    hasPostFinishSessionState: prev.sdkHasPostFinishSessionState,
+    hasPostFinishAssistantText: prev.sdkHasPostFinishAssistantText,
+    openCodexWrapperKeys: prev.sdkOpenCodexWrapperKeys ? (prev.sdkOpenCodexWrapperKeys as Set<string>) : null,
+    mutated: false,
+  };
+  let sdkCloned = false;
+  const ensureSdkMutable = (): void => {
+    if (sdkCloned) return;
+    sdkCloned = true;
+    sdkAcc.events = [...prev.sdkAgentEvents];
+    sdkAcc.trackedByIndex = prev.sdkTrackedByIndex ? new Map(prev.sdkTrackedByIndex) : null;
+    sdkAcc.openCodexWrapperKeys = prev.sdkOpenCodexWrapperKeys ? new Set(prev.sdkOpenCodexWrapperKeys) : null;
+  };
+
   let taskPairEventsCopy: TimelineEvent[] | null = null;
   let todoCandidateEventsCopy: TimelineEvent[] | null = null;
   let assignmentsCopy: Map<string, LiveAssignmentStatus> | null = null;
@@ -212,7 +378,7 @@ export function evaluateTimelineHistorySignals(
     if (event.type === 'tool.call' || event.type === 'file.change') {
       latestToolOrFileTs = event.ts;
     }
-    if (isAgentTodoCandidateEvent(event)) {
+    if (event.type === 'tool.call' || event.type === 'tool.result') {
       if (!todoCandidateEventsCopy) todoCandidateEventsCopy = [...prev.todoCandidateEvents];
       todoCandidateEventsCopy.push(event);
     }
@@ -226,14 +392,25 @@ export function evaluateTimelineHistorySignals(
       lastVisibleTs = event.ts;
       lastVisibleIndex = i;
     }
+
+    const existingTracked = sdkAcc.trackedByIndex?.get(i);
+    if (existingTracked && existingTracked.kind === 'assistant_finish') {
+      if (event.ts !== existingTracked.ts) {
+        ensureSdkMutable();
+        sdkAcc.events[existingTracked.arrayPos] = event;
+        sdkAcc.trackedByIndex!.set(i, { ...existingTracked, ts: event.ts });
+        sdkAcc.mutated = true;
+      }
+    } else {
+      applySdkLifecycleEvent(sdkAcc, event, i, ensureSdkMutable);
+    }
+
     if (event.type === TASK_PAIR_TIMELINE_EVENT) {
       if (!taskPairEventsCopy) taskPairEventsCopy = [...prev.taskPairEvents];
       taskPairEventsCopy.push(event);
       continue;
     }
     if (isSdkSubagentTimelineEvent(event)) {
-      if (!sdkEventsCopy) sdkEventsCopy = [...prev.sdkAgentEvents];
-      sdkEventsCopy.push(event);
       continue;
     }
     const assignment = parseLiveAssignmentStatusEvent(event);
@@ -269,7 +446,7 @@ export function evaluateTimelineHistorySignals(
     ? askScan.stopIndex
     : (prev.trailingAskQuestion === null ? prev.trailingAskStopIndex : -1);
 
-  const sdkAgentEvents = sdkEventsCopy ?? prev.sdkAgentEvents;
+  const sdkAgentEvents = sdkAcc.mutated ? sdkAcc.events : prev.sdkAgentEvents;
   const taskPairEvents = taskPairEventsCopy ?? prev.taskPairEvents;
   const todoCandidateEvents = todoCandidateEventsCopy ?? prev.todoCandidateEvents;
   const assignmentsMap = assignmentsCopy ?? prev.assignmentsMap;
@@ -282,6 +459,11 @@ export function evaluateTimelineHistorySignals(
     events,
     sdkAgentEvents,
     hasSdkAgentEvents: sdkAgentEvents.length > 0,
+    sdkTrackedByIndex: sdkAcc.trackedByIndex,
+    sdkMaxTrackedIndex: sdkAcc.maxTrackedIndex,
+    sdkHasPostFinishSessionState: sdkAcc.hasPostFinishSessionState,
+    sdkHasPostFinishAssistantText: sdkAcc.hasPostFinishAssistantText,
+    sdkOpenCodexWrapperKeys: sdkAcc.openCodexWrapperKeys,
     taskPairEvents,
     todoCandidateEvents,
     assignmentsMap,

@@ -300,22 +300,6 @@ function deriveTaskToolList(events: readonly TimelineEvent[]): AgentTodoList | n
   return items.length > 0 ? { items, eventId: lastEventId, ts: lastTs } : null;
 }
 
-/** Whether an event can affect `deriveLatestTodoList`. */
-export function isAgentTodoCandidateEvent(event: TimelineEvent): boolean {
-  if (event.type === 'tool.call') {
-    const name = eventToolName(event);
-    return TODO_TOOL_NAMES.has(name) || name === 'taskcreate' || name === 'tasklist' || name === 'taskupdate';
-  }
-  if (event.type === 'tool.result') {
-    const name = eventToolName(event);
-    if (name === 'tasklist' || name === 'taskcreate') return true;
-    const output = asRecord(event.payload)?.output;
-    if (typeof output !== 'string') return false;
-    return parseTaskListSnapshot(output) !== null || parseTaskCreateResult(output) !== null;
-  }
-  return false;
-}
-
 /**
  * Derive the current checklist for a session, supporting both the array-style
  * tools and CC's TaskCreate/TaskUpdate model. When both are present (rare), the

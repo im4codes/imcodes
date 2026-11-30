@@ -13,7 +13,9 @@ import {
   markTimelineTailUpdate,
   resolveTimelineTailUpdate,
 } from '../../src/timeline/timeline-history-meta.js';
+import { deriveLatestTodoList } from '../../src/timeline/agent-todos.js';
 import { evaluateTimelineHistorySignals } from '../../src/timeline/timeline-history-signals.js';
+import { deriveSdkSubagentStatusRows } from '../../src/timeline/sdk-subagent-aggregator.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 
 function makeEvent(idx: number, overrides: Partial<TimelineEvent> = {}): TimelineEvent {
@@ -107,7 +109,7 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     expect(signals.hasSdkAgentEvents).toBe(true);
     expect(signals.sdkAgentEvents).toHaveLength(1);
     expect(signals.taskPairEvents).toHaveLength(1);
-    expect(signals.todoCandidateEvents).toHaveLength(1);
+    expect(signals.todoCandidateEvents).toHaveLength(2);
     expect(signals.assignmentsMap?.get('asg_1')).toEqual({ status: 'implementing', ts: seedEvents[40]!.ts });
 
     // Proxy wrapping a verified streaming tail update: index < 950 must never be read.
@@ -190,5 +192,84 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     ], 1);
     const afterRevert = evaluateTimelineHistorySignals(afterAnswer, 'deck_ask', reverted);
     expect(afterRevert.trailingAskQuestion?.questions[0]?.header).toBe('Env');
+  });
+
+  it('preserves tool clearing boundaries for deriveLatestTodoList across TaskList/Bash sequences', () => {
+    const taskListThenNonListThenBash = markTimelineHistoryReset([
+      makeEvent(0, { eventId: 'tl-call', type: 'tool.call', payload: { tool: 'TaskList', input: {} } }),
+      makeEvent(1, { eventId: 'tl-nonlist', type: 'tool.result', payload: { output: 'not a task list' } }),
+      makeEvent(2, { eventId: 'bash-list', type: 'tool.result', payload: { output: '#1 [pending] Should not be parsed from Bash output' } }),
+    ]);
+    const sig1 = evaluateTimelineHistorySignals(null, 'deck_todo', taskListThenNonListThenBash);
+    expect(deriveLatestTodoList(sig1.todoCandidateEvents)).toBeNull();
+
+    // Streaming ordinary assistant text reuses the exact same todoCandidateEvents array reference.
+    const withStream = markTimelineTailUpdate(taskListThenNonListThenBash, [
+      ...taskListThenNonListThenBash,
+      makeEvent(3, { eventId: 'asst-stream', type: 'assistant.text', payload: { text: 'streaming...', streaming: true } }),
+    ], taskListThenNonListThenBash.length);
+    const sig2 = evaluateTimelineHistorySignals(sig1, 'deck_todo', withStream);
+    expect(sig2.todoCandidateEvents).toBe(sig1.todoCandidateEvents);
+    expect(deriveLatestTodoList(sig2.todoCandidateEvents)).toBeNull();
+
+    // Intervening Bash tool.call also consumes TaskList awaitingResult before a list-like unnamed output.
+    const taskListThenBashCallThenOutput = markTimelineHistoryReset([
+      makeEvent(0, { eventId: 'tl-call-2', type: 'tool.call', payload: { tool: 'TaskList', input: {} } }),
+      makeEvent(1, { eventId: 'bash-call-2', type: 'tool.call', payload: { tool: 'Bash', input: { command: 'echo "#1 [pending] Fake"' } } }),
+      makeEvent(2, { eventId: 'bash-res-2', type: 'tool.result', payload: { output: '#1 [pending] Fake task from stdout' } }),
+    ]);
+    const sig3 = evaluateTimelineHistorySignals(null, 'deck_todo_2', taskListThenBashCallThenOutput);
+    expect(deriveLatestTodoList(sig3.todoCandidateEvents)).toBeNull();
+  });
+
+  it('keeps Codex wrapper assistant_finish streaming updates O(1) without prefix rescans', () => {
+    const now = Date.now();
+    const prefix = Array.from({ length: 400 }, (_, i) => makeEvent(i, { ts: now - (400 - i) * 100 }));
+    prefix[10] = makeEvent(10, {
+      eventId: 'codex-wrap-old',
+      type: 'tool.call',
+      ts: now - 5_000,
+      hidden: true,
+      payload: {
+        tool: 'collab',
+        detail: {
+          kind: SDK_SUBAGENT_DETAIL_KIND,
+          meta: {
+            isSdkSubagent: true,
+            schemaVersion: SDK_SUBAGENT_SCHEMA_VERSION,
+            provider: SDK_SUBAGENT_PROVIDERS.CODEX_SDK,
+            providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT,
+            canonicalKey: 'codex:deck_signals:wrap-1',
+            normalizedStatus: SDK_SUBAGENT_STATUS.RUNNING,
+            active: true,
+            terminal: false,
+            taskId: 'wrap-1',
+          },
+        },
+      },
+    });
+    const base = markTimelineHistoryReset([
+      ...prefix,
+      makeEvent(400, { eventId: 'reply-tail', type: 'assistant.text', ts: now - 100, payload: { text: 'c1', streaming: true } }),
+    ]);
+    const sig0 = evaluateTimelineHistorySignals(null, 'deck_signals', base);
+    expect(deriveSdkSubagentStatusRows(sig0.sdkAgentEvents, now).runningCount).toBe(0);
+
+    // Updating the existing assistant_finish tail with same ts preserves sdkAgentEvents identity & 0 prefix reads.
+    let prefixReads = 0;
+    const step1 = markTimelineTailUpdate(base, [
+      ...base.slice(0, -1),
+      makeEvent(400, { eventId: 'reply-tail', type: 'assistant.text', ts: now - 100, payload: { text: 'c1 c2', streaming: true } }),
+    ], base.length - 1);
+    const proxy1 = new Proxy(step1, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop) && Number(prop) < 350) prefixReads += 1;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const sig1 = evaluateTimelineHistorySignals(sig0, 'deck_signals', proxy1);
+    expect(prefixReads).toBe(0);
+    expect(sig1.sdkAgentEvents).toBe(sig0.sdkAgentEvents);
+    expect(deriveSdkSubagentStatusRows(sig1.sdkAgentEvents, now).runningCount).toBe(0);
   });
 });
