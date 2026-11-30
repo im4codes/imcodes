@@ -11,7 +11,9 @@ import {
   mergeSharedServerSessions,
   mergeSharedServerSubSessions,
   preferCoveringServerEntry,
+  resolveHashSharedEntryPlan,
   resolvePreferredSharedEntryForServer,
+  resolvePreferredSharedEntryPlan,
   resolveRestrictedSubSessionClick,
 } from '../src/shared-server-tabs.js';
 
@@ -627,5 +629,40 @@ describe('shared-server-tabs projection & routing', () => {
     const revokedServer: SharedEntrySummary = { ...serverPart, status: 'revoked' };
     expect(findSharedEntryForHash([mainPart, revokedServer], 'srv-shared', 'deck_rules_brain')?.id).toBe('g-main-p');
     expect(preferCoveringServerEntry([mainPart, revokedServer], mainPart)?.id).toBe('g-main-p');
+
+    // Denied server share exclusion + preserved fallbackEntry/preferredSessionName in open plans
+    const deniedServer = new Set(['srv-part']);
+    expect(findSharedEntryForHash([mainPart, serverPart], 'srv-shared', 'deck_rules_brain', deniedServer)?.id).toBe('g-main-p');
+    expect(resolveHashSharedEntryPlan({
+      entries: [mainPart, serverPart],
+      serverId: 'srv-shared',
+      sessionName: null,
+      sharedEntryId: 'g-main-p',
+    })).toEqual({
+      entry: serverPart,
+      fallbackEntry: mainPart,
+      preferredSessionName: 'deck_rules_brain',
+    });
+    expect(resolveHashSharedEntryPlan({
+      entries: [mainPart, serverPart],
+      serverId: 'srv-shared',
+      sessionName: 'deck_rules_brain',
+      sharedEntryId: null,
+      excludedEntryIds: deniedServer,
+    })).toEqual({
+      entry: mainPart,
+      fallbackEntry: null,
+      preferredSessionName: 'deck_rules_brain',
+    });
+    expect(resolvePreferredSharedEntryPlan([mainPart, serverPart], 'srv-shared', 'g-main-p')).toEqual({
+      entry: serverPart,
+      fallbackEntry: mainPart,
+      preferredSessionName: 'deck_rules_brain',
+    });
+    expect(resolvePreferredSharedEntryPlan([mainPart, serverPart], 'srv-shared', 'g-main-p', null, deniedServer)).toEqual({
+      entry: mainPart,
+      fallbackEntry: null,
+      preferredSessionName: 'deck_rules_brain',
+    });
   });
 });

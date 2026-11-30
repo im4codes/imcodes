@@ -17567,4 +17567,204 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(openSharedEntryMock).toHaveBeenCalledWith(mainPart.target);
     expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-share-role')).toBe('participant');
   }, 20_000);
+
+  it('falls back to original valid main share when covering server share returns 403 share-revoked on startup and same-server external route', async () => {
+    const { ApiError } = await import('../src/api.js');
+    const serverPart = {
+      id: 'share-server-revoking',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const mainOther = {
+      id: 'share-main-other',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Other Main',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alpha_other_brain' },
+    };
+    const mainRules = {
+      id: 'share-main-rules',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Rules',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    };
+
+    // 1. Startup restore: discovery returns [mainRules, serverPart], then [mainRules];
+    // serverPart returns 403 share-revoked, so startup retries mainRules cleanly.
+    history.replaceState(null, '', '/#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    let discoveryCall = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryCall += 1;
+      if (discoveryCall === 1) return [mainRules, serverPart];
+      return [mainRules];
+    });
+    const startupTargets: Array<{ kind: string; sessionName?: string }> = [];
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      startupTargets.push(target);
+      if (target.kind === 'server') {
+        throw new ApiError(403, JSON.stringify({ error: 'forbidden', reason: 'share-revoked' }));
+      }
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [mainRules.id],
+          primaryShareId: mainRules.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    const { unmount } = render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(startupTargets).toEqual([
+      { kind: 'server', serverId: 'srv-shared' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    ]);
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-is-active')).toBe('true');
+    expect(window.location.hash).toBe('#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+
+    unmount();
+    cleanup();
+
+    // 2. Same-server external hash navigation: open mainOther first, focus discovery later
+    // adds serverPart, and then navigating externally to mainRules while serverPart is
+    // revoked (403) retries mainRules cleanly and never picks denied serverPart again.
+    openSharedEntryMock.mockClear();
+    history.replaceState(null, '', '/#/srv-shared/deck_alpha_other_brain?shared=share-main-other');
+    let extDiscoveryCall = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      extDiscoveryCall += 1;
+      if (extDiscoveryCall === 1) return [mainOther, mainRules];
+      return [mainOther, mainRules, serverPart];
+    });
+    const externalTargets: Array<{ kind: string; sessionName?: string }> = [];
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      externalTargets.push(target);
+      if (target.kind === 'server') {
+        throw new ApiError(403, JSON.stringify({ error: 'forbidden', reason: 'share-revoked' }));
+      }
+      const sessName = target.sessionName ?? 'deck_alpha_other_brain';
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [sessName === 'deck_soft_dev_rules_brain' ? mainRules.id : mainOther.id],
+          primaryShareId: sessName === 'deck_soft_dev_rules_brain' ? mainRules.id : mainOther.id,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: sessName, title: sessName, state: 'running', agentType: 'agy-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    render(<App />);
+    expect(await screen.findByTestId('session-pane-deck_alpha_other_brain')).toBeTruthy();
+
+    const realDateNow = Date.now;
+    Date.now = () => realDateNow() + 20_000;
+    try {
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(extDiscoveryCall).toBeGreaterThanOrEqual(2));
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    await act(async () => {
+      window.location.hash = '#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules';
+      window.dispatchEvent(new Event('hashchange'));
+    });
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(externalTargets).toEqual([
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_alpha_other_brain' },
+      { kind: 'server', serverId: 'srv-shared' },
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    ]);
+
+    // Denied serverPart stays excluded from findSharedEntryForHash / external route
+    externalTargets.length = 0;
+    await act(async () => {
+      window.location.hash = '#/srv-shared/deck_alpha_other_brain';
+      window.dispatchEvent(new Event('hashchange'));
+    });
+    expect(await screen.findByTestId('session-pane-deck_alpha_other_brain')).toBeTruthy();
+    expect(externalTargets).toEqual([
+      { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_alpha_other_brain' },
+    ]);
+  }, 20_000);
+
+  it('direct main entry click without options preserves the clicked tab even when /shares/open returns widened server target with sibling first', async () => {
+    const mainRules = {
+      id: 'share-main-rules',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Clicked Rules Entry',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    };
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    discoverSharedEntriesMock.mockResolvedValue([mainRules]);
+    openSharedEntryMock.mockImplementation(async () => ({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'srv-shared' },
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-server-all', mainRules.id],
+        primaryShareId: 'share-server-all',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_first_sibling_brain', title: 'First Sibling', state: 'idle', agentType: 'codex-sdk' },
+        { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+      ],
+      subSessions: [],
+    }));
+
+    const { App } = await importApp();
+    render(<App />);
+
+    const clickedBtn = (await screen.findByText('Clicked Rules Entry')).closest('button')!;
+    fireEvent.click(clickedBtn);
+
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-is-active')).toBe('true');
+    expect(screen.getByText('tabs-select-deck_first_sibling_brain')).toBeTruthy();
+    expect(screen.getByText('tabs-select-deck_soft_dev_rules_brain')).toBeTruthy();
+  }, 20_000);
 });

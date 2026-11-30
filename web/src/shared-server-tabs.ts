@@ -176,6 +176,103 @@ export function findSharedEntryForServerSubSession(
   return best;
 }
 
+export interface SharedEntryOpenPlan {
+  entry: SharedEntrySummary;
+  fallbackEntry: SharedEntrySummary | null;
+  preferredSessionName: string | null;
+}
+
+/**
+ * Resolve the shared entry to open for a URL hash (`#/<serverId>/<sessionName?>`),
+ * preferring an active covering `server` grant of equal or higher role while
+ * preserving any matching pre-upgrade `main` entry as `fallbackEntry` and keeping
+ * `preferredSessionName`.
+ */
+export function resolveHashSharedEntryPlan(params: {
+  entries: readonly SharedEntrySummary[];
+  serverId: string;
+  sessionName: string | null;
+  sharedEntryId: string | null;
+  rememberedEntry?: SharedEntrySummary | null;
+  excludedEntryIds?: ReadonlySet<string>;
+}): SharedEntryOpenPlan | null {
+  const { entries, serverId, sessionName, sharedEntryId, rememberedEntry, excludedEntryIds } = params;
+  const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
+  const rawEntry = sharedEntryId
+    ? active.find((candidate) => candidate.id === sharedEntryId) ?? null
+    : rememberedEntry && !excludedEntryIds?.has(rememberedEntry.id)
+      ? rememberedEntry
+      : findSharedEntryForHash(active, serverId, sessionName, excludedEntryIds);
+  const entry = preferCoveringServerEntry(active, rawEntry, excludedEntryIds);
+  if (!entry) return null;
+
+  let fallbackEntry: SharedEntrySummary | null = null;
+  if (rawEntry && rawEntry.target.kind === 'main' && entry.id !== rawEntry.id) {
+    fallbackEntry = rawEntry;
+  } else if (entry.target.kind === 'server' && sessionName) {
+    let bestMain: SharedEntrySummary | null = null;
+    for (const candidate of active) {
+      if (candidate.target.kind !== 'main' || candidate.target.sessionName !== sessionName) continue;
+      if (!bestMain || shareRoleRank(candidate.role) > shareRoleRank(bestMain.role)) {
+        bestMain = candidate;
+      }
+    }
+    if (bestMain && bestMain.id !== entry.id) {
+      fallbackEntry = bestMain;
+    }
+  }
+
+  return {
+    entry,
+    fallbackEntry,
+    preferredSessionName: sessionName ?? (rawEntry?.target.kind === 'main' ? rawEntry.target.sessionName : null),
+  };
+}
+
+/**
+ * Choose which grant to open when switching back into a shared server along with
+ * any pre-upgrade `main` fallback entry and `preferredSessionName`.
+ */
+export function resolvePreferredSharedEntryPlan(
+  entries: readonly SharedEntrySummary[],
+  serverId: string | null | undefined,
+  preferredEntryId: string | null | undefined,
+  fallbackEntry?: SharedEntrySummary | null,
+  excludedEntryIds?: ReadonlySet<string>,
+): SharedEntryOpenPlan | null {
+  const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
+  if (active.length === 0) return null;
+  const resolveUpgrade = (raw: SharedEntrySummary): SharedEntryOpenPlan => {
+    const upgraded = preferCoveringServerEntry(active, raw, excludedEntryIds) ?? raw;
+    const wasUpgraded = upgraded.id !== raw.id;
+    return {
+      entry: upgraded,
+      fallbackEntry: wasUpgraded ? raw : null,
+      preferredSessionName: raw.target.kind === 'main' ? raw.target.sessionName : null,
+    };
+  };
+  if (preferredEntryId) {
+    const remembered = active.find((entry) => entry.id === preferredEntryId);
+    if (remembered) return resolveUpgrade(remembered);
+  }
+  if (fallbackEntry && fallbackEntry.serverId === serverId) {
+    const activeFallback = active.find((entry) => entry.id === fallbackEntry.id);
+    if (activeFallback) return resolveUpgrade(activeFallback);
+  }
+  let best = active[0]!;
+  for (let i = 1; i < active.length; i += 1) {
+    const candidate = active[i]!;
+    if (shareEntryPriorityRank(candidate) > shareEntryPriorityRank(best)) {
+      best = candidate;
+    }
+  }
+  return {
+    entry: best,
+    fallbackEntry: null,
+    preferredSessionName: best.target.kind === 'main' ? best.target.sessionName : null,
+  };
+}
+
 /**
  * Choose which grant to open when switching back into a shared server:
  * prefer the last active valid grant for that server, then the passed fallback
@@ -188,24 +285,13 @@ export function resolvePreferredSharedEntryForServer(
   fallbackEntry?: SharedEntrySummary | null,
   excludedEntryIds?: ReadonlySet<string>,
 ): SharedEntrySummary | null {
-  const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
-  if (active.length === 0) return null;
-  if (preferredEntryId) {
-    const remembered = active.find((entry) => entry.id === preferredEntryId);
-    if (remembered) return preferCoveringServerEntry(active, remembered, excludedEntryIds);
-  }
-  if (fallbackEntry && fallbackEntry.serverId === serverId) {
-    const activeFallback = active.find((entry) => entry.id === fallbackEntry.id);
-    if (activeFallback) return preferCoveringServerEntry(active, activeFallback, excludedEntryIds);
-  }
-  let best = active[0]!;
-  for (let i = 1; i < active.length; i += 1) {
-    const candidate = active[i]!;
-    if (shareEntryPriorityRank(candidate) > shareEntryPriorityRank(best)) {
-      best = candidate;
-    }
-  }
-  return best;
+  return resolvePreferredSharedEntryPlan(
+    entries,
+    serverId,
+    preferredEntryId,
+    fallbackEntry,
+    excludedEntryIds,
+  )?.entry ?? null;
 }
 
 /**

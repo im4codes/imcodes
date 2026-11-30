@@ -305,14 +305,14 @@ import {
 } from './shared-tab-restore.js';
 import {
   buildSharedServerSubSessionStates,
-  findSharedEntryForHash,
   findSharedEntryForServerTab,
   getDirectSharedSubSessions,
   isActiveRestrictedSharedServer,
   mergeSharedServerSessions,
   mergeSharedServerSubSessions,
-  preferCoveringServerEntry,
+  resolveHashSharedEntryPlan,
   resolvePreferredSharedEntryForServer,
+  resolvePreferredSharedEntryPlan,
   resolveRestrictedSubSessionClick,
   shareRoleRank,
   shareTargetsEqual,
@@ -4340,6 +4340,7 @@ function InternalMainApp() {
       openSubSessionId?: string;
       openSubSessionLayout?: 'normal' | 'maximized';
       isFallbackRecovery?: boolean;
+      fallbackEntry?: SharedEntrySummary | null;
       attemptedEntryIds?: ReadonlySet<string>;
       source?: 'ui' | 'external' | 'startup';
     },
@@ -5752,6 +5753,7 @@ function InternalMainApp() {
       openSubSessionId?: string;
       openSubSessionLayout?: 'normal' | 'maximized';
       isFallbackRecovery?: boolean;
+      fallbackEntry?: SharedEntrySummary | null;
       isDowngradedFallback?: boolean;
       isDowngradedRecoveryRetry?: boolean;
       recoveryEpoch?: number;
@@ -5952,7 +5954,7 @@ function InternalMainApp() {
       hydrateSharedSubSessions(opened.server.id, opened.subSessions);
 
       const openedTarget = opened.target;
-      const preferredSessionName = options?.preferredSessionName;
+      const preferredSessionName = preferredSession;
       const activeFromTarget = preferredSessionName
         && mappedSessions.some((session) => session.name === preferredSessionName)
         ? preferredSessionName
@@ -6054,27 +6056,42 @@ function InternalMainApp() {
 
       const nextAttempted = new Set(options?.attemptedEntryIds ?? []);
       nextAttempted.add(entry.id);
+      const fallbackBeforeServer = options?.fallbackEntry ?? null;
+      const hasFallbackBeforeServer = Boolean(
+        fallbackBeforeServer
+        && fallbackBeforeServer.serverId === entry.serverId
+        && !nextDenied.has(fallbackBeforeServer.id)
+        && !nextAttempted.has(fallbackBeforeServer.id),
+      );
       const shouldSwitchOffEntry = Boolean(
-        options?.isFallbackRecovery
+        hasFallbackBeforeServer
+        || options?.isFallbackRecovery
         || selectedSharedEntryIdRef.current === entry.id
         || selectedServerIdRef.current !== entry.serverId,
       );
       if (shouldSwitchOffEntry) {
         const recoveryExcluded = new Set<string>([...nextDenied, ...nextAttempted]);
-        const nextCandidate = resolvePreferredSharedEntryForServer(
-          sharedEntriesRef.current,
-          entry.serverId,
-          null,
-          null,
-          recoveryExcluded,
-        );
+        const nextCandidate = hasFallbackBeforeServer
+          ? fallbackBeforeServer!
+          : resolvePreferredSharedEntryForServer(
+              sharedEntriesRef.current,
+              entry.serverId,
+              null,
+              null,
+              recoveryExcluded,
+            );
         if (nextCandidate) {
           if (openGeneration === sharedOpenGenerationRef.current) {
             sharedOpenIntentRef.current = null;
             sharedOpenAbortRef.current = null;
           }
           return handleOpenSharedEntry(nextCandidate, {
+            restoreFromHash: options?.restoreFromHash,
+            preferredSessionName: options?.preferredSessionName ?? preferredSession,
+            openSubSessionId: options?.openSubSessionId,
+            openSubSessionLayout: options?.openSubSessionLayout,
             isFallbackRecovery: true,
+            fallbackEntry: null,
             attemptedEntryIds: nextAttempted,
             source: options?.source,
           });
@@ -6095,14 +6112,18 @@ function InternalMainApp() {
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
   const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
-    const preferred = resolvePreferredSharedEntryForServer(
+    const plan = resolvePreferredSharedEntryPlan(
       sharedEntriesRef.current,
       entry.serverId,
       lastSharedEntryIdByServerRef.current.get(entry.serverId) ?? null,
       entry,
       deniedSharedEntryIdsRef.current,
     );
-    return handleOpenSharedEntry(preferred ?? entry, { isFallbackRecovery: true });
+    return handleOpenSharedEntry(plan?.entry ?? entry, {
+      isFallbackRecovery: true,
+      preferredSessionName: plan?.preferredSessionName,
+      fallbackEntry: plan?.fallbackEntry,
+    });
   }, [handleOpenSharedEntry]);
 
   useEffect(() => {
@@ -6146,16 +6167,18 @@ function InternalMainApp() {
     }
     if (!sharedEntriesLoaded) return;
 
-    const rawDiscoveredEntry = urlSharedEntryId
-      ? sharedEntries.find((candidate) => (
-          candidate.status === 'active'
-          && candidate.id === urlSharedEntryId
-          && candidate.serverId === initial.serverId
-        )) ?? null
-      : remembered
-        ? findRememberedSharedEntry(sharedEntries, remembered)
-        : findSharedEntryForHash(sharedEntries, initial.serverId, initial.sessionName);
-    const discoveredEntry = preferCoveringServerEntry(sharedEntries, rawDiscoveredEntry, deniedSharedEntryIds);
+    const rememberedEntry = remembered
+      ? findRememberedSharedEntry(sharedEntries, remembered, deniedSharedEntryIds)
+      : null;
+    const plan = resolveHashSharedEntryPlan({
+      entries: sharedEntries,
+      serverId: initial.serverId,
+      sessionName: initial.sessionName,
+      sharedEntryId: urlSharedEntryId,
+      rememberedEntry,
+      excludedEntryIds: deniedSharedEntryIds,
+    });
+    const discoveredEntry = plan?.entry ?? null;
     if (!discoveredEntry && !urlSharedEntryId && sharedDiscoveryRetryPending) {
       return;
     }
@@ -6175,8 +6198,7 @@ function InternalMainApp() {
       return;
     }
 
-    const preferredSessionName = initial.sessionName
-      ?? (rawDiscoveredEntry?.target.kind === 'main' ? rawDiscoveredEntry.target.sessionName : null);
+    const preferredSessionName = plan?.preferredSessionName ?? initial.sessionName;
     const isDowngradedFallback = !discoveredEntry && entry.target.kind !== 'server';
     const recoveryEpoch = isDowngradedFallback ? ++sharedFallbackRecoveryEpochRef.current : undefined;
     if (isDowngradedFallback && recoveryEpoch !== undefined) {
@@ -6193,6 +6215,7 @@ function InternalMainApp() {
     void handleOpenSharedEntry(entry, {
       restoreFromHash: true,
       preferredSessionName,
+      fallbackEntry: plan?.fallbackEntry ?? null,
       isDowngradedFallback,
       recoveryEpoch,
       source: 'startup',
@@ -9133,14 +9156,14 @@ function InternalMainApp() {
       // Not an owned server. The only way this may render is if the existing
       // share-open path authorizes it; the inventory is navigation UI, so a
       // hash-only target is reconstructed and left for the server to judge.
-      const rawDiscovered = route.sharedEntryId
-        ? sharedEntries.find((candidate) => (
-            candidate.status === 'active'
-            && candidate.id === route.sharedEntryId
-            && candidate.serverId === route.serverId
-          )) ?? null
-        : findSharedEntryForHash(sharedEntries, route.serverId, route.sessionName);
-      const discovered = preferCoveringServerEntry(sharedEntries, rawDiscovered, deniedSharedEntryIdsRef.current);
+      const plan = resolveHashSharedEntryPlan({
+        entries: sharedEntries,
+        serverId: route.serverId,
+        sessionName: route.sessionName,
+        sharedEntryId: route.sharedEntryId,
+        excludedEntryIds: deniedSharedEntryIdsRef.current,
+      });
+      const discovered = plan?.entry ?? null;
       const entry = discovered
         ?? sharedEntryFallbackFromHash(route.sharedEntryId, route.serverId, route.sessionName);
 
@@ -9152,8 +9175,7 @@ function InternalMainApp() {
         return;
       }
 
-      const preferredSessionName = route.sessionName
-        ?? (rawDiscovered?.target.kind === 'main' ? rawDiscovered.target.sessionName : null);
+      const preferredSessionName = plan?.preferredSessionName ?? route.sessionName;
       const isDowngradedFallback = !discovered && entry.target.kind !== 'server';
       const recoveryEpoch = isDowngradedFallback ? ++sharedFallbackRecoveryEpochRef.current : undefined;
       if (isDowngradedFallback && recoveryEpoch !== undefined) {
@@ -9167,7 +9189,13 @@ function InternalMainApp() {
         };
       }
 
-      void handleOpenSharedEntry(entry, { preferredSessionName, isDowngradedFallback, recoveryEpoch, source: 'external' })
+      void handleOpenSharedEntry(entry, {
+        preferredSessionName,
+        fallbackEntry: plan?.fallbackEntry ?? null,
+        isDowngradedFallback,
+        recoveryEpoch,
+        source: 'external',
+      })
         .then((result) => {
           if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
           if (generation !== externalRouteGenerationRef.current) return;
@@ -10624,15 +10652,16 @@ function InternalMainApp() {
     );
     const nextServer = nextId ? serversList.find((srv) => srv.id === nextId) : null;
     if (nextServer && (nextServer.id !== currentServerId || (hasActiveShare && !nextServer.isSharedIn))) {
-      const targetSharedEntry = nextServer.isSharedIn
-        ? (resolvePreferredSharedEntryForServer(
+      const targetPlan = nextServer.isSharedIn
+        ? resolvePreferredSharedEntryPlan(
             sharedEntriesRef.current,
             nextServer.id,
             lastSharedEntryIdByServerRef.current.get(nextServer.id) ?? null,
             nextServer.sharedEntry ?? null,
             deniedSharedEntryIdsRef.current,
-          ) ?? nextServer.sharedEntry ?? null)
+          )
         : null;
+      const targetSharedEntry = targetPlan?.entry ?? (nextServer.isSharedIn ? (nextServer.sharedEntry ?? null) : null);
       setServerSwitchWatermark((prev) => ({
         serverId: nextServer.id,
         serverName: nextServer.name || nextServer.id,
@@ -10644,7 +10673,10 @@ function InternalMainApp() {
       if (targetSharedEntry) {
         armServerSwitchFocusGuard();
         pendingServerSwitchScrollRef.current = nextServer.id;
-        void handleOpenSharedEntryNavRef.current(targetSharedEntry);
+        void handleOpenSharedEntryNavRef.current(targetSharedEntry, {
+          preferredSessionName: targetPlan?.preferredSessionName,
+          fallbackEntry: targetPlan?.fallbackEntry,
+        });
       } else {
         armServerSwitchFocusGuard();
         pendingServerSwitchScrollRef.current = nextServer.id;
