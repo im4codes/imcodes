@@ -49,7 +49,16 @@ import {
 import { getAccessiblePushServerIds } from '../src/routes/push.js';
 import { listVerificationMachines } from '../src/db/verification-machine-queries.js';
 import { lockSharedAuthorizationRowsForClaim } from '../src/cron/job-dispatch.js';
-import { applyMachineGroupInvalidation, mutateAndRevalidateMachineGroupAccess } from '../src/ws/machine-group-revalidation.js';
+import {
+  applyMachineGroupInvalidation,
+  failClosedMachineGroupConnections,
+  mutateAndRevalidateMachineGroupAccess,
+} from '../src/ws/machine-group-revalidation.js';
+import {
+  MachineGroupInvalidationRuntime,
+  machineGroupInvalidationReady,
+} from '../src/services/machine-group-invalidation.js';
+import { MACHINE_GROUP_INVALIDATION } from '../../shared/machine-group-invalidation.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { teamRoutes } from '../src/routes/team.js';
@@ -1113,6 +1122,7 @@ function createRelationalTestState() {
 
 describe('Enterprise sub-department inheritance hooks', () => {
   afterEach(() => {
+    vi.useRealTimers();
     __setLoadedEnterpriseServerPluginForTests(null);
     WsBridge.disposeAll();
     vi.restoreAllMocks();
@@ -1573,5 +1583,162 @@ describe('Enterprise sub-department inheritance hooks', () => {
       teams: [{ id: 'dept_fe', name: 'Frontend', role: 'admin' }],
     });
     expect(await loadEnterpriseServerPlugin('')).toBeNull();
+  });
+
+  it('fences group-dependent standard FULL sockets fail-closed on pre-query failure or timeout while preserving owner, explicit share, and public paths (Round 3 P0 #1)', async () => {
+    vi.useFakeTimers();
+    const state = createRelationalTestState();
+    const pendingEvents: Array<{ id: string; team_id: string | null; server_id: string | null; actor_id: string | null }> = [];
+    const acknowledgements: string[] = [];
+    const runtimeDb = {
+      async query<T>(sql: string, params: unknown[] = []): Promise<T[]> {
+        if (sql.includes('FROM machine_group_invalidations')) {
+          return pendingEvents.filter((e) => !acknowledgements.includes(e.id)) as unknown as T[];
+        }
+        return state.db.query<T>(sql, params);
+      },
+      async queryOne<T>(sql: string, params: unknown[] = []): Promise<T | null> {
+        return state.db.queryOne<T>(sql, params);
+      },
+      async execute(sql: string, params: unknown[] = []) {
+        if (sql.includes('UPDATE machine_group_invalidations SET acknowledgements')) {
+          acknowledgements.push(String(params[0] ?? ''));
+          return { changes: 1, lastInsertRowid: 0 };
+        }
+        return { changes: 1, lastInsertRowid: 0 };
+      },
+    } as unknown as Database;
+
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+    const errors: unknown[] = [];
+    let failMode: 'none' | 'throw_ancestor' | 'hang' = 'none';
+    const releaseHangs: Array<() => void> = [];
+    const runtime = new MachineGroupInvalidationRuntime(
+      runtimeDb,
+      async (scope) => {
+        if (failMode === 'hang') {
+          return new Promise<void>((resolve) => { releaseHangs.push(resolve); });
+        }
+        await applyMachineGroupInvalidation(runtimeDb, scope);
+      },
+      failClosedMachineGroupConnections,
+      undefined,
+      (err) => errors.push(err),
+    );
+    await runtime.start();
+
+    try {
+      const makeWs = () => ({ readyState: 1, send: vi.fn(), close: vi.fn(), on: vi.fn() });
+      const bridge = WsBridge.get('srv_rd_full');
+      const wsGroupMember = makeWs();
+      const wsOwner = makeWs();
+      const wsExplicitShare = makeWs();
+      // Group-authorized standard FULL connection vs owner vs explicit share
+      bridge.handleBrowserConnection(wsGroupMember as never, 'alice', runtimeDb, false, false, 0, true);
+      bridge.handleBrowserConnection(wsOwner as never, 'owner_rd', runtimeDb, false, false, 0, false);
+      bridge.handleShareBrowserConnection(wsExplicitShare as never, 'carol', runtimeDb, {
+        ticketId: 'tick-1',
+        target: { kind: 'main', serverId: 'srv_rd_full', sessionName: 'deck_proj_a_brain' },
+        snapshot: {
+          effectiveRole: 'participant',
+          grants: [],
+          expiresAt: null,
+        } as never,
+      });
+      expect(bridge.browserCount).toBe(3);
+
+      // 1. Pre-query failure BEFORE revalidateStandardBrowserSockets (machine_groups lookup fails):
+      //    no receipt written, runtime marks unavailable, group FULL socket evicted from broadcast set,
+      //    while owner and explicit share stay connected and receive broadcasts.
+      pendingEvents.push({ id: 'inv-1', team_id: 'dept_fe', server_id: null, actor_id: 'alice' });
+      failMode = 'throw_ancestor';
+      state.setOnQueryHook((sql) => {
+        if (sql.includes('SELECT DISTINCT server_id FROM machine_groups')) {
+          throw new Error('prequery_machine_groups_failed');
+        }
+      });
+      runtime.wake();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errors.length).toBeGreaterThanOrEqual(1);
+      expect(acknowledgements).toEqual([]);
+      expect(machineGroupInvalidationReady(runtimeDb)).toBe(false);
+      expect(wsGroupMember.close).toHaveBeenCalledWith(1008, 'machine_group_authority_unavailable');
+      expect(wsOwner.close).not.toHaveBeenCalled();
+      expect(wsExplicitShare.close).not.toHaveBeenCalled();
+      expect(bridge.browserCount).toBe(2);
+
+      wsGroupMember.send.mockClear();
+      wsOwner.send.mockClear();
+      wsExplicitShare.send.mockClear();
+      (bridge as unknown as { broadcastToBrowsers(json: string): void }).broadcastToBrowsers(
+        JSON.stringify({ type: 'session.event', session: 'deck_proj_a_brain' }),
+      );
+      expect(wsGroupMember.send).not.toHaveBeenCalled();
+      expect(wsOwner.send).toHaveBeenCalledTimes(1);
+      expect(wsExplicitShare.send).toHaveBeenCalledTimes(1);
+
+      // New group-authorized FULL connection while invalidation runtime is unhealthy closes fail-closed immediately.
+      const wsRejectedLate = makeWs();
+      bridge.handleBrowserConnection(wsRejectedLate as never, 'alice', runtimeDb, false, false, 0, true);
+      expect(wsRejectedLate.close).toHaveBeenCalledWith(1008, 'machine_group_authority_unavailable');
+      expect(bridge.browserCount).toBe(2);
+
+      // 2. Hung apply() hitting APPLY_TIMEOUT_MS triggers the same fail-closed fence and leaves no receipt.
+      pendingEvents.length = 0;
+      state.setOnQueryHook(null);
+      failMode = 'none';
+      const wsGroupMember2 = makeWs();
+      // Temporarily allow healthy runtime tick to register socket2, then hang during next wake
+      vi.spyOn(globalTaskHub, 'handleMachineGroupInvalidation').mockResolvedValue();
+      await vi.advanceTimersByTimeAsync(MACHINE_GROUP_INVALIDATION.POLL_MS + 20);
+      expect(machineGroupInvalidationReady(runtimeDb)).toBe(true);
+      bridge.handleBrowserConnection(wsGroupMember2 as never, 'alice', runtimeDb, false, false, 0, true);
+      expect(bridge.browserCount).toBe(3);
+
+      pendingEvents.push({ id: 'inv-2', team_id: 'dept_fe', server_id: null, actor_id: 'alice' });
+      failMode = 'hang';
+      acknowledgements.length = 0;
+      runtime.wake();
+      await vi.advanceTimersByTimeAsync(MACHINE_GROUP_INVALIDATION.APPLY_TIMEOUT_MS + 50);
+      expect(wsGroupMember2.close).toHaveBeenCalledWith(1008, 'machine_group_authority_unavailable');
+      expect(acknowledgements).toEqual([]);
+      expect(wsOwner.close).not.toHaveBeenCalled();
+      expect(wsExplicitShare.close).not.toHaveBeenCalled();
+
+      // 3. Public path preserved: when no hierarchical plugin is active, failClosedMachineGroupConnections leaves FULL sockets untouched.
+      __setLoadedEnterpriseServerPluginForTests(null);
+      const wsPublicGroup = makeWs();
+      bridge.handleBrowserConnection(wsPublicGroup as never, 'bob', runtimeDb, false, false, 0, true);
+      failClosedMachineGroupConnections();
+      expect(wsPublicGroup.close).not.toHaveBeenCalled();
+    } finally {
+      failMode = 'none';
+      for (const resolve of releaseHangs.splice(0)) resolve();
+      const stopping = runtime.stop();
+      await vi.advanceTimersByTimeAsync(MACHINE_GROUP_INVALIDATION.APPLY_TIMEOUT_MS + 10);
+      await stopping;
+    }
+  });
+
+  it('acquires epoch FOR SHARE and creator users FOR UPDATE locks inside pauseRevokedSharedCronJobs before re-checking auth (Round 3 P0 #2 lock order)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_fe' && tm.user_id === 'alice'), 1);
+
+    // Inject sibling restoration AFTER cron_jobs/provenance FOR UPDATE and RIGHT ON users FOR UPDATE lock acquisition
+    // (simulating PostgreSQL blocking at users FOR UPDATE behind an uncommitted INSERT INTO team_members FK FOR KEY SHARE).
+    let injected = false;
+    state.setOnQueryHook((sql, params) => {
+      if (!injected && sql === 'SELECT id FROM users WHERE id = $1 FOR UPDATE' && params[0] === 'alice') {
+        injected = true;
+        state.teamMembers.push({ team_id: 'dept_be', user_id: 'alice', role: 'member' });
+      }
+    });
+
+    await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 9500 });
+    expect(injected).toBe(true);
+    expect(state.recordedQueries.some((q) => q.sql.includes('machine_group_invalidation_epoch') && q.sql.includes('FOR SHARE'))).toBe(true);
+    expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
+    expect(state.cronJobs.get('cron_fe')?.status).toBe('paused');
   });
 });

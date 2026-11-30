@@ -156,7 +156,11 @@ async function pauseUnauthorizedSharedCronCandidates(
   if (uniqueIds.length === 0) return;
 
   const pauseSingleJob = async (tx: Database, jobId: string): Promise<void> => {
-    // Follow the canonical cron write lock order: cron_jobs FOR UPDATE -> cron_job_provenance FOR UPDATE -> *_shares -> machine_groups -> team_members FOR SHARE.
+    // Follow the canonical cron write lock order:
+    //   cron_jobs FOR UPDATE -> cron_job_provenance FOR UPDATE
+    //   -> machine_group_invalidation_epoch FOR SHARE (coordinates with machine_groups / topology mutations)
+    //   -> users(creator) FOR UPDATE (conflicts with FK FOR KEY SHARE from concurrent team_members / *_shares inserts)
+    //   -> *_shares -> machine_groups -> team_members FOR SHARE.
     const lockedJob = typeof (tx as { queryOne?: unknown })?.queryOne === 'function'
       ? await tx.queryOne<DbCronJob>('SELECT * FROM cron_jobs WHERE id = $1 FOR UPDATE', [jobId])
       : null;
@@ -174,6 +178,15 @@ async function pauseUnauthorizedSharedCronCandidates(
       || lockedProv.creator_user_id === lockedJob.user_id
     ) {
       return;
+    }
+    if (typeof (tx as { query?: unknown })?.query === 'function') {
+      const epochReg = await tx.queryOne<{ rel?: string | null }>(
+        "SELECT to_regclass('machine_group_invalidation_epoch') AS rel",
+      );
+      if (!epochReg || !('rel' in epochReg) || epochReg.rel !== null) {
+        await tx.query('SELECT revision FROM machine_group_invalidation_epoch WHERE singleton = TRUE FOR SHARE');
+      }
+      await tx.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [expectedCreatorUserId]);
     }
     await lockSharedAuthorizationRowsForClaim(tx, lockedJob.server_id, [expectedCreatorUserId]);
     const auth = await verifySharedCronCreatorStillAuthorized(

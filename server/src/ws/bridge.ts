@@ -65,6 +65,7 @@ import {
   isTurnAuthorityRevokeMessage,
 } from '../../../shared/shared-machine-authority.js';
 import { resolveServerRole, resolveServerWebSocketAccess } from '../security/authorization.js';
+import { isEffectiveTeamMembershipPluginActive } from '../security/effective-team-membership.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../../shared/terminal-protocol.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../../shared/supervision-task-console.js';
@@ -2829,6 +2830,8 @@ export class WsBridge {
   private browserSessionEpochs = new Map<WebSocket, number>();
   /** Sockets admitted through Owner/Participant controlled-machine access. */
   private controlledTargetBrowserSockets = new Set<WebSocket>();
+  /** Non-owner standard FULL sockets admitted via machine-group membership. */
+  private standardGroupBrowserSockets = new Set<WebSocket>();
   private readonly controlledBrowserReads: ControlledBrowserReadGate;
   /** browser socket → live share-scoped authorization state */
   private browserShareStates = new Map<WebSocket, ShareScopedSocketState>();
@@ -7512,11 +7515,22 @@ export class WsBridge {
     }
   }
 
-  /** Distributed authority is unavailable/stopped: fence controlled reads synchronously; FULL paths are untouched. */
+  /**
+   * Distributed authority is unavailable/stopped: fence controlled reads synchronously,
+   * and when hierarchical team-membership hooks are active, also fence team-dependent
+   * standard FULL sockets while preserving owner, explicit share, and public paths.
+   */
   failClosedMachineGroupAccess(): void {
     this.controlledBrowserReads.invalidateAll();
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED);
+    }
+    if (isEffectiveTeamMembershipPluginActive()) {
+      for (const ws of [...this.standardGroupBrowserSockets]) {
+        if (this.browserShareStates.has(ws) || this.controlledTargetBrowserSockets.has(ws)) continue;
+        this.cleanupBrowserSocket(ws);
+        try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -7733,7 +7747,13 @@ export class WsBridge {
     isMobile = false,
     controlledTarget = false,
     sessionEpoch = 0,
+    standardGroupAuthorized = false,
   ): void {
+    const isStandardGroupSocket = !controlledTarget && !this.browserShareStates.has(ws) && standardGroupAuthorized;
+    if (isStandardGroupSocket && isEffectiveTeamMembershipPluginActive() && !machineGroupInvalidationReady(db)) {
+      try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
+      return;
+    }
     this.db = db;
     this.browserSockets.add(ws);
     if (isMobile) this.mobileSockets.add(ws);
@@ -7742,6 +7762,9 @@ export class WsBridge {
     this.timelineSubscriptions.set(ws, new Map());
     this.browserUserIds.set(ws, userId);
     this.browserSessionEpochs.set(ws, sessionEpoch);
+    if (isStandardGroupSocket) {
+      this.standardGroupBrowserSockets.add(ws);
+    }
     if (controlledTarget) {
       this.controlledTargetBrowserSockets.add(ws);
       this.controlledBrowserReads.register(ws, userId);
@@ -12076,6 +12099,7 @@ export class WsBridge {
     this.browserUserIds.delete(ws);
     this.browserSessionEpochs.delete(ws);
     this.controlledTargetBrowserSockets.delete(ws);
+    this.standardGroupBrowserSockets.delete(ws);
     this.controlledBrowserReads.remove(ws);
     this.browserShareStates.delete(ws);
     this.syncShareSweepRegistration();

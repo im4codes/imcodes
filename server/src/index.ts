@@ -1,7 +1,11 @@
 import { startR2RelayCleanup } from './services/r2-relay.js';
 import { taskPairTitleAuthorityRoutes } from './routes/task-pair-title-authority.js';
 import { TASK_PAIR_TITLE_AUTHORITY_PATH } from '../../shared/task-pair-title-access.js';
-import { MachineGroupInvalidationRuntime } from './services/machine-group-invalidation.js';
+import {
+  MachineGroupInvalidationRuntime,
+  machineGroupInvalidationReady,
+} from './services/machine-group-invalidation.js';
+import { isEffectiveTeamMembershipPluginActive } from './security/effective-team-membership.js';
 import {
   applyMachineGroupInvalidation,
   failClosedMachineGroupConnections,
@@ -1325,6 +1329,10 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       } catch {
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
       }
+      const standardGroupAuthorized = websocketAccess.kind === 'standard' && websocketAccess.role !== 'owner';
+      if (standardGroupAuthorized && isEffectiveTeamMembershipPluginActive() && !machineGroupInvalidationReady(env.DB)) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
+      }
 
       const userId = payload.sub as string;
       if (!WsBridge.find(serverId)?.isDaemonConnected()) {
@@ -1338,6 +1346,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           isMobile,
           websocketAccess?.kind === 'controlled',
           sessionsValidAfter,
+          standardGroupAuthorized,
         );
       });
     }
