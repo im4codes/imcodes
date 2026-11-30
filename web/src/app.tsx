@@ -305,13 +305,16 @@ import {
 } from './shared-tab-restore.js';
 import {
   buildSharedServerSubSessionStates,
+  findSharedEntryForHash,
   findSharedEntryForServerTab,
   getDirectSharedSubSessions,
   isActiveRestrictedSharedServer,
   mergeSharedServerSessions,
   mergeSharedServerSubSessions,
+  preferCoveringServerEntry,
   resolvePreferredSharedEntryForServer,
   resolveRestrictedSubSessionClick,
+  shareRoleRank,
   shareTargetsEqual,
 } from './shared-server-tabs.js';
 import './components/pinnedPanelTypes.js'; // register all panel types
@@ -925,27 +928,6 @@ type RepoPanelTarget = {
 
 function getRepoDesktopWindowId(parentSubId?: string | null): string {
   return parentSubId ? DESKTOP_WINDOW_IDS.subsessionRepo(parentSubId) : DESKTOP_WINDOW_IDS.repo;
-}
-
-function findSharedEntryForHash(
-  entries: SharedEntrySummary[],
-  serverId: string,
-  sessionName: string | null,
-): SharedEntrySummary | null {
-  const candidates = entries.filter((entry) => entry.status === 'active' && entry.serverId === serverId);
-  if (sessionName) {
-    const main = candidates.find((entry) => (
-      entry.target.kind === 'main' && entry.target.sessionName === sessionName
-    ));
-    if (main) return main;
-    const subSession = candidates.find((entry) => (
-      entry.target.kind === 'subsession'
-      && (`deck_sub_${entry.target.subSessionId}` === sessionName
-        || entry.target.subSessionDisplayName === sessionName)
-    ));
-    if (subSession) return subSession;
-  }
-  return candidates.find((entry) => entry.target.kind === 'server') ?? null;
 }
 
 /**
@@ -6164,7 +6146,7 @@ function InternalMainApp() {
     }
     if (!sharedEntriesLoaded) return;
 
-    const discoveredEntry = urlSharedEntryId
+    const rawDiscoveredEntry = urlSharedEntryId
       ? sharedEntries.find((candidate) => (
           candidate.status === 'active'
           && candidate.id === urlSharedEntryId
@@ -6173,6 +6155,7 @@ function InternalMainApp() {
       : remembered
         ? findRememberedSharedEntry(sharedEntries, remembered)
         : findSharedEntryForHash(sharedEntries, initial.serverId, initial.sessionName);
+    const discoveredEntry = preferCoveringServerEntry(sharedEntries, rawDiscoveredEntry, deniedSharedEntryIds);
     if (!discoveredEntry && !urlSharedEntryId && sharedDiscoveryRetryPending) {
       return;
     }
@@ -6192,13 +6175,15 @@ function InternalMainApp() {
       return;
     }
 
+    const preferredSessionName = initial.sessionName
+      ?? (rawDiscoveredEntry?.target.kind === 'main' ? rawDiscoveredEntry.target.sessionName : null);
     const isDowngradedFallback = !discoveredEntry && entry.target.kind !== 'server';
     const recoveryEpoch = isDowngradedFallback ? ++sharedFallbackRecoveryEpochRef.current : undefined;
     if (isDowngradedFallback && recoveryEpoch !== undefined) {
       downgradedFallbackShareRef.current = {
         entryId: entry.id,
         serverId: entry.serverId,
-        requestedSessionName: initial.sessionName,
+        requestedSessionName: preferredSessionName,
         committed: false,
         recoveryEpoch,
         lastAttemptedDiscoverySeq: sharedEntriesSuccessSeqRef.current,
@@ -6207,7 +6192,7 @@ function InternalMainApp() {
 
     void handleOpenSharedEntry(entry, {
       restoreFromHash: true,
-      preferredSessionName: initial.sessionName,
+      preferredSessionName,
       isDowngradedFallback,
       recoveryEpoch,
       source: 'startup',
@@ -6218,6 +6203,7 @@ function InternalMainApp() {
     });
   }, [
     auth,
+    deniedSharedEntryIds,
     handleOpenSharedEntry,
     initialAuthVerificationPending,
     selectedServerId,
@@ -6252,6 +6238,9 @@ function InternalMainApp() {
     ) {
       return;
     }
+    const serverRoleMeetsActive = (candidate: SharedEntrySummary): boolean => (
+      !selectedShareCoverageRole || shareRoleRank(candidate.role) >= shareRoleRank(selectedShareCoverageRole)
+    );
     const upgraded = (downgraded.committed && selectedShareTarget?.kind === 'main')
       ? (
           sharedEntries.find((candidate) => (
@@ -6260,11 +6249,13 @@ function InternalMainApp() {
             && candidate.target.kind === 'server'
             && candidate.id === downgraded.entryId
             && !deniedSharedEntryIds.has(candidate.id)
+            && serverRoleMeetsActive(candidate)
           )) ?? sharedEntries.find((candidate) => (
             candidate.status === 'active'
             && candidate.serverId === downgraded.serverId
             && candidate.target.kind === 'server'
             && !deniedSharedEntryIds.has(candidate.id)
+            && serverRoleMeetsActive(candidate)
           )) ?? null
         )
       : (
@@ -6305,6 +6296,7 @@ function InternalMainApp() {
     handleOpenSharedEntry,
     openingSharedEntryId,
     selectedServerId,
+    selectedShareCoverageRole,
     selectedShareTarget,
     sharedEntries,
     sharedEntriesSuccessSeq,
@@ -9141,13 +9133,14 @@ function InternalMainApp() {
       // Not an owned server. The only way this may render is if the existing
       // share-open path authorizes it; the inventory is navigation UI, so a
       // hash-only target is reconstructed and left for the server to judge.
-      const discovered = route.sharedEntryId
+      const rawDiscovered = route.sharedEntryId
         ? sharedEntries.find((candidate) => (
             candidate.status === 'active'
             && candidate.id === route.sharedEntryId
             && candidate.serverId === route.serverId
           )) ?? null
         : findSharedEntryForHash(sharedEntries, route.serverId, route.sessionName);
+      const discovered = preferCoveringServerEntry(sharedEntries, rawDiscovered, deniedSharedEntryIdsRef.current);
       const entry = discovered
         ?? sharedEntryFallbackFromHash(route.sharedEntryId, route.serverId, route.sessionName);
 
@@ -9159,20 +9152,22 @@ function InternalMainApp() {
         return;
       }
 
+      const preferredSessionName = route.sessionName
+        ?? (rawDiscovered?.target.kind === 'main' ? rawDiscovered.target.sessionName : null);
       const isDowngradedFallback = !discovered && entry.target.kind !== 'server';
       const recoveryEpoch = isDowngradedFallback ? ++sharedFallbackRecoveryEpochRef.current : undefined;
       if (isDowngradedFallback && recoveryEpoch !== undefined) {
         downgradedFallbackShareRef.current = {
           entryId: entry.id,
           serverId: entry.serverId,
-          requestedSessionName: route.sessionName,
+          requestedSessionName: preferredSessionName,
           committed: false,
           recoveryEpoch,
           lastAttemptedDiscoverySeq: sharedEntriesSuccessSeqRef.current,
         };
       }
 
-      void handleOpenSharedEntry(entry, { preferredSessionName: route.sessionName, isDowngradedFallback, recoveryEpoch, source: 'external' })
+      void handleOpenSharedEntry(entry, { preferredSessionName, isDowngradedFallback, recoveryEpoch, source: 'external' })
         .then((result) => {
           if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
           if (generation !== externalRouteGenerationRef.current) return;

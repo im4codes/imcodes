@@ -4,11 +4,13 @@ import type { SubSession } from '../src/hooks/useSubSessions.js';
 import type { SessionInfo } from '../src/types.js';
 import {
   buildSharedServerSubSessionStates,
+  findSharedEntryForHash,
   findSharedEntryForServerSubSession,
   findSharedEntryForServerTab,
   getDirectSharedSubSessions,
   mergeSharedServerSessions,
   mergeSharedServerSubSessions,
+  preferCoveringServerEntry,
   resolvePreferredSharedEntryForServer,
   resolveRestrictedSubSessionClick,
 } from '../src/shared-server-tabs.js';
@@ -582,5 +584,48 @@ describe('shared-server-tabs projection & routing', () => {
       subSessionId: 'subX',
       subSessions: [subX, subY],
     })).toEqual({ action: 'open', entry: indPartSub });
+  });
+
+  it('prefers covering server share of equal or higher role over narrower main grant without downgrading viewer+participant or hijacking subsession routes', () => {
+    const serverPart: SharedEntrySummary = {
+      id: 'srv-part',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-shared' },
+      targetLabel: 'Shared Server',
+    };
+    const serverViewer: SharedEntrySummary = {
+      ...serverPart,
+      id: 'srv-view',
+      role: 'viewer',
+    };
+    const mainPart = makeMainEntry({ id: 'g-main-p', sessionName: 'deck_rules_brain', role: 'participant' });
+    const mainViewer = makeMainEntry({ id: 'g-main-v', sessionName: 'deck_rules_brain', role: 'viewer' });
+    const subPart = makeSubEntry({ id: 'g-sub-p', subSessionId: 'sub_direct', role: 'participant' });
+
+    // Server participant + main participant/viewer -> prefer server participant
+    expect(findSharedEntryForHash([mainPart, serverPart], 'srv-shared', 'deck_rules_brain')?.id).toBe('srv-part');
+    expect(findSharedEntryForHash([mainViewer, serverPart], 'srv-shared', 'deck_rules_brain')?.id).toBe('srv-part');
+    expect(preferCoveringServerEntry([mainPart, serverPart], mainPart)?.id).toBe('srv-part');
+    expect(resolvePreferredSharedEntryForServer([mainPart, serverPart], 'srv-shared', 'g-main-p', mainPart)?.id).toBe('srv-part');
+
+    // Server viewer + main viewer -> prefer server viewer
+    expect(findSharedEntryForHash([mainViewer, serverViewer], 'srv-shared', 'deck_rules_brain')?.id).toBe('srv-view');
+
+    // Boundary: server viewer + main participant -> MUST preserve main participant (never downgrade to viewer)
+    expect(findSharedEntryForHash([mainPart, serverViewer], 'srv-shared', 'deck_rules_brain')?.id).toBe('g-main-p');
+    expect(preferCoveringServerEntry([mainPart, serverViewer], mainPart)?.id).toBe('g-main-p');
+    expect(resolvePreferredSharedEntryForServer([mainPart, serverViewer], 'srv-shared', 'g-main-p', mainPart)?.id).toBe('g-main-p');
+
+    // Boundary: subsession entry remains subsession even when server participant exists
+    expect(findSharedEntryForHash([subPart, serverPart], 'srv-shared', 'deck_sub_sub_direct')?.id).toBe('g-sub-p');
+    expect(preferCoveringServerEntry([subPart, serverPart], subPart)?.id).toBe('g-sub-p');
+
+    // Boundary: revoked/inactive server share falls back cleanly to active main share
+    const revokedServer: SharedEntrySummary = { ...serverPart, status: 'revoked' };
+    expect(findSharedEntryForHash([mainPart, revokedServer], 'srv-shared', 'deck_rules_brain')?.id).toBe('g-main-p');
+    expect(preferCoveringServerEntry([mainPart, revokedServer], mainPart)?.id).toBe('g-main-p');
   });
 });

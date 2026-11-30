@@ -5,6 +5,7 @@ import type { Database } from '../db/client.js';
 import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
 import { evaluateP2pSendTargetScope } from '../share/p2p-send-scope.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
+import { TRANSPORT_SESSION_AGENT_TYPES } from '../../../shared/agent-types.js';
 import { SHARED_MACHINE_AUTHORITY_FIELD, SHARE_PROCESS_INPUT_COMMANDS } from '../../../shared/shared-machine-authority.js';
 import { TRANSPORT_MSG } from '../../../shared/transport-events.js';
 import { FS_TRANSPORT_MSG } from '../../../shared/fs-transport-messages.js';
@@ -169,18 +170,7 @@ export const SHARE_LIFECYCLE_ACTOR_COMMANDS: ReadonlySet<string> = new Set([
   'subsession.restart',
 ]);
 
-const SHARE_MODEL_CATALOG_AGENT_TYPES = new Set([
-  'claude-code-sdk',
-  'copilot-sdk',
-  'cursor-headless',
-  'codex-sdk',
-  'opencode-sdk',
-  'grok-sdk',
-  'kimi-sdk',
-  'deepseek-harness',
-  'pi',
-  'qwen',
-]);
+const SHARE_MODEL_CATALOG_AGENT_TYPES: ReadonlySet<string> = new Set(TRANSPORT_SESSION_AGENT_TYPES);
 
 const SHARE_PRESET_MODEL_CATALOG_AGENT_TYPES = new Set([
   'claude-code-sdk',

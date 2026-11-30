@@ -299,6 +299,9 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   }
   const coverage = await resolveEffectiveShareCoverage(c.env.DB, { userId, target, now: Date.now() });
   if (!coverage) return c.json({ error: 'forbidden', reason: 'share-revoked' }, 403);
+  const effectiveTarget: ShareTarget = (target.kind === 'main' && coverage.serverParticipantAuthority === true)
+    ? { kind: 'server', serverId: target.serverId }
+    : target;
 
   const server = await c.env.DB.queryOne<{ id: string; name: string; status: string | null; last_heartbeat_at: number | null }>(
     'SELECT id, name, status, last_heartbeat_at FROM servers WHERE id = $1',
@@ -311,13 +314,13 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   // share's sub-session list, so they are excluded (default).
   const subRows = await getSubSessionsByServer(c.env.DB, target.serverId, { includeExecutionClones: false });
   const subSessions = (() => {
-    if (target.kind === 'server') return subRows;
+    if (effectiveTarget.kind === 'server') return subRows;
     const covered = new Set<string>([
-      target.kind === 'main' ? target.sessionName : `deck_sub_${target.subSessionId}`,
+      effectiveTarget.kind === 'main' ? effectiveTarget.sessionName : `deck_sub_${effectiveTarget.subSessionId}`,
     ]);
     const includedIds = new Set<string>();
-    if (target.kind === 'subsession') {
-      includedIds.add(target.subSessionId);
+    if (effectiveTarget.kind === 'subsession') {
+      includedIds.add(effectiveTarget.subSessionId);
     }
     let added = true;
     while (added) {
@@ -337,15 +340,15 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   })();
   const bridge = WsBridge.get(target.serverId);
   const publicMainRows = mainRows.filter((session) => !bridge.isIncognitoSessionName(session.name));
-  const sessions = target.kind === 'server'
+  const sessions = effectiveTarget.kind === 'server'
     ? publicMainRows
-    : target.kind === 'main'
-      ? publicMainRows.filter((session) => session.name === target.sessionName)
+    : effectiveTarget.kind === 'main'
+      ? publicMainRows.filter((session) => session.name === effectiveTarget.sessionName)
       : publicMainRows.filter((session) => subSessions.some((subSession) => subSession.parent_session === session.name));
   const includeActiveDispatch = coverage.effectiveRole === 'participant';
 
   const projectedSessions = (() => {
-    if (target.kind !== 'server' || !bridge.hasReceivedActiveMainSessionSnapshot()) {
+    if (effectiveTarget.kind !== 'server' || !bridge.hasReceivedActiveMainSessionSnapshot()) {
       return sessions.map((session) => ({
         sessionName: session.name,
         title: session.label?.trim() || session.project_name,
@@ -394,7 +397,7 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
       status: server.status,
       lastHeartbeatAt: server.last_heartbeat_at,
     },
-    target,
+    target: effectiveTarget,
     coverage,
     sessions: projectedSessions,
     subSessions: subSessions.map((subSession) => {

@@ -17091,7 +17091,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       id: 'share-old-srv',
       serverId: 'srv-shared',
       serverName: 'Shared Server',
-      role: 'participant' as const,
+      role: 'viewer' as const,
       status: 'active' as const,
       targetLabel: 'Shared Server Old',
       target: { kind: 'server' as const, serverId: 'srv-shared' },
@@ -17126,7 +17126,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
           target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
           coverage: {
-            effectiveRole: 'participant',
+            effectiveRole: 'viewer',
             historyCutoffAt: 0,
             nextCoverageRecheckAt: null,
             coveringShareIds: ['share-old-srv'],
@@ -17333,7 +17333,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       id: 'share-old-srv',
       serverId: 'srv-shared',
       serverName: 'Shared Server',
-      role: 'participant' as const,
+      role: 'viewer' as const,
       status: 'active' as const,
       targetLabel: 'Shared Server Old',
       target: { kind: 'server' as const, serverId: 'srv-shared' },
@@ -17370,7 +17370,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
           target: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
           coverage: {
-            effectiveRole: 'participant',
+            effectiveRole: 'viewer',
             historyCutoffAt: 0,
             nextCoverageRecheckAt: null,
             coveringShareIds: ['share-old-srv'],
@@ -17475,5 +17475,96 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(await screen.findByTestId('session-pane-deck_alt_brain')).toBeTruthy();
     expect(screen.getByTestId('session-pane-deck_alt_brain').getAttribute('data-is-active')).toBe('true');
     expect(screen.getByText('tabs-select-deck_gamma_brain')).toBeTruthy();
+  }, 20_000);
+
+  it('startup hash and remembered-tab restore prefer covering server participant share over overlapping main share while selecting the requested tab and preserving viewer+participant boundary', async () => {
+    const serverPart = {
+      id: 'share-server-all',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const mainPart = {
+      id: 'share-main-rules',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Rules',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_soft_dev_rules_brain' },
+    };
+
+    history.replaceState(null, '', '/#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    sessionStorage.setItem('imcodes:shared-tab-restore:v1', JSON.stringify({
+      version: 1,
+      entryId: mainPart.id,
+      serverId: 'srv-shared',
+      targetKey: 'main:srv-shared:deck_soft_dev_rules_brain',
+    }));
+
+    discoverSharedEntriesMock.mockResolvedValue([mainPart, serverPart]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string }) => ({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: [serverPart.id, mainPart.id],
+        primaryShareId: serverPart.id,
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_alpha_other_brain', title: 'Other', state: 'idle', agentType: 'codex-sdk' },
+        { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+      ],
+      subSessions: [],
+    }));
+
+    const { App } = await importApp();
+    const { unmount } = render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(openSharedEntryMock).toHaveBeenCalledWith({ kind: 'server', serverId: 'srv-shared' });
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-is-active')).toBe('true');
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-share-role')).toBe('participant');
+    expect(screen.getByText('tabs-select-deck_alpha_other_brain')).toBeTruthy();
+    expect(window.location.hash).toBe('#/srv-shared/deck_soft_dev_rules_brain?shared=share-server-all');
+
+    unmount();
+    cleanup();
+
+    // Boundary check: whole-server viewer + main participant must keep main participant (no downgrade)
+    openSharedEntryMock.mockClear();
+    const serverViewer = { ...serverPart, id: 'share-server-viewer', role: 'viewer' as const };
+    history.replaceState(null, '', '/#/srv-shared/deck_soft_dev_rules_brain?shared=share-main-rules');
+    discoverSharedEntriesMock.mockResolvedValue([mainPart, serverViewer]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => ({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target,
+      coverage: {
+        effectiveRole: target.kind === 'main' ? 'participant' : 'viewer',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: [mainPart.id],
+        primaryShareId: mainPart.id,
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_soft_dev_rules_brain', title: 'Rules', state: 'running', agentType: 'agy-sdk' },
+      ],
+      subSessions: [],
+    }));
+
+    render(<App />);
+    expect(await screen.findByTestId('session-pane-deck_soft_dev_rules_brain')).toBeTruthy();
+    expect(openSharedEntryMock).toHaveBeenCalledWith(mainPart.target);
+    expect(screen.getByTestId('session-pane-deck_soft_dev_rules_brain').getAttribute('data-share-role')).toBe('participant');
   }, 20_000);
 });

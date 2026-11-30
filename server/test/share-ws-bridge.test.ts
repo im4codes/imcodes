@@ -18,6 +18,7 @@ import {
   type ShareTarget,
 } from '../src/ws/share-policy.js';
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
+import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { FS_TRANSPORT_MSG } from '../../shared/fs-transport-messages.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
 import { P2P_CONFIG_MSG } from '../../shared/p2p-config-events.js';
@@ -4414,5 +4415,64 @@ describe('WsBridge share-scoped sockets', () => {
 
     const mainList = mainSock.sentJson.find((m) => m.type === 'session_list') as { sessions?: Array<{ name: string }> } | undefined;
     expect(mainList?.sessions?.map((s) => s.name)).toEqual(['deck_app_brain']);
+  });
+
+  it('allows TRANSPORT_MSG.LIST_MODELS for all TRANSPORT_SESSION_AGENT_TYPES (including agy-sdk) while rejecting invalid/process agent types', async () => {
+    const now = 1_800_000_000_000;
+    const bridge = WsBridge.get(serverId);
+    const target: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_agy_brain' };
+    const participantCov = coverage(target, 'participant', now);
+    bridge.setShareCoverageResolverForTests(async () => participantCov);
+    const db = makeDb();
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-list-models-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+    daemon.sent.length = 0;
+
+    const participant = new MockWs();
+    bridge.handleShareBrowserConnection(participant as never, 'participant-models', db, {
+      ticketId: 'ticket-models-all',
+      target,
+      snapshot: participantCov,
+    });
+
+    for (const agentType of TRANSPORT_SESSION_AGENT_TYPES) {
+      resetSharedCommandRateLimitsForTests();
+      const requestId = `req-${agentType}`;
+      participant.emit('message', JSON.stringify({
+        type: TRANSPORT_MSG.LIST_MODELS,
+        sessionName: 'deck_agy_brain',
+        agentType,
+        requestId,
+      }));
+      await flushAsync();
+      expect(daemon.sentJson).toContainEqual({
+        type: TRANSPORT_MSG.LIST_MODELS,
+        sessionName: 'deck_agy_brain',
+        agentType,
+        requestId,
+      });
+    }
+
+    // Boundary check: process/unknown agent types must still fail closed with share-direct-surface-denied
+    participant.sent.length = 0;
+    daemon.sent.length = 0;
+    for (const invalidType of ['shell', 'script', '__invalid__', '']) {
+      resetSharedCommandRateLimitsForTests();
+      participant.emit('message', JSON.stringify({
+        type: TRANSPORT_MSG.LIST_MODELS,
+        sessionName: 'deck_agy_brain',
+        agentType: invalidType,
+        requestId: `bad-${invalidType || 'empty'}`,
+      }));
+      await flushAsync();
+      expect(participant.sentJson).toContainEqual(expect.objectContaining({
+        type: 'error',
+        code: SHARE_REASONS.DIRECT_SURFACE_DENIED,
+        originalType: TRANSPORT_MSG.LIST_MODELS,
+      }));
+    }
+    expect(daemon.sentJson.some((m) => m.type === TRANSPORT_MSG.LIST_MODELS)).toBe(false);
   });
 });

@@ -5,8 +5,80 @@ import type { SharedStateSummary, ShareRole, ShareTarget } from './tab-sharing-u
 import type { SessionInfo } from './types.js';
 import { getSessionRuntimeType } from '@shared/agent-types.js';
 
-function shareRoleRank(role: ShareRole): number {
+export function shareRoleRank(role: ShareRole): number {
   return role === 'participant' ? 2 : 1;
+}
+
+/**
+ * Upgrade a resolved `main` share entry to an active whole-`server` entry on the
+ * same server whenever the server share has equal or higher role (`participant >= participant`,
+ * `viewer >= viewer`, `participant > viewer`), while never downgrading a `main`
+ * `participant` grant to a whole-server `viewer` grant and leaving `subsession`
+ * entries untouched.
+ */
+export function preferCoveringServerEntry(
+  entries: readonly SharedEntrySummary[],
+  resolved: SharedEntrySummary | null,
+  excludedEntryIds?: ReadonlySet<string>,
+): SharedEntrySummary | null {
+  if (!resolved) return null;
+  if (resolved.target.kind !== 'main') return resolved;
+  let bestServer: SharedEntrySummary | null = null;
+  for (const candidate of entries) {
+    if (candidate.status !== 'active') continue;
+    if (excludedEntryIds?.has(candidate.id)) continue;
+    if (candidate.serverId !== resolved.serverId) continue;
+    if (candidate.target.kind !== 'server') continue;
+    if (!bestServer || shareRoleRank(candidate.role) > shareRoleRank(bestServer.role)) {
+      bestServer = candidate;
+    }
+  }
+  if (bestServer && shareRoleRank(bestServer.role) >= shareRoleRank(resolved.role)) {
+    return bestServer;
+  }
+  return resolved;
+}
+
+/**
+ * Resolve the active share entry matching a URL hash (`#/<serverId>/<sessionName?>`).
+ * Prefers an active covering `server` entry over an overlapping narrower `main` entry
+ * when its role is equal or higher, while keeping direct `subsession` matches intact.
+ */
+export function findSharedEntryForHash(
+  entries: readonly SharedEntrySummary[],
+  serverId: string,
+  sessionName: string | null,
+  excludedEntryIds?: ReadonlySet<string>,
+): SharedEntrySummary | null {
+  const candidates = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
+  if (sessionName) {
+    let bestMain: SharedEntrySummary | null = null;
+    for (const entry of candidates) {
+      if (entry.target.kind !== 'main' || entry.target.sessionName !== sessionName) continue;
+      if (!bestMain || shareRoleRank(entry.role) > shareRoleRank(bestMain.role)) {
+        bestMain = entry;
+      }
+    }
+    if (bestMain) return preferCoveringServerEntry(candidates, bestMain, excludedEntryIds);
+
+    let bestSub: SharedEntrySummary | null = null;
+    for (const entry of candidates) {
+      if (entry.target.kind !== 'subsession') continue;
+      if (`deck_sub_${entry.target.subSessionId}` !== sessionName && entry.target.subSessionDisplayName !== sessionName) continue;
+      if (!bestSub || shareRoleRank(entry.role) > shareRoleRank(bestSub.role)) {
+        bestSub = entry;
+      }
+    }
+    if (bestSub) return bestSub;
+  }
+  let bestServer: SharedEntrySummary | null = null;
+  for (const entry of candidates) {
+    if (entry.target.kind !== 'server') continue;
+    if (!bestServer || shareRoleRank(entry.role) > shareRoleRank(bestServer.role)) {
+      bestServer = entry;
+    }
+  }
+  return bestServer;
 }
 
 export function shareTargetsEqual(
@@ -120,11 +192,11 @@ export function resolvePreferredSharedEntryForServer(
   if (active.length === 0) return null;
   if (preferredEntryId) {
     const remembered = active.find((entry) => entry.id === preferredEntryId);
-    if (remembered) return remembered;
+    if (remembered) return preferCoveringServerEntry(active, remembered, excludedEntryIds);
   }
   if (fallbackEntry && fallbackEntry.serverId === serverId) {
     const activeFallback = active.find((entry) => entry.id === fallbackEntry.id);
-    if (activeFallback) return activeFallback;
+    if (activeFallback) return preferCoveringServerEntry(active, activeFallback, excludedEntryIds);
   }
   let best = active[0]!;
   for (let i = 1; i < active.length; i += 1) {
