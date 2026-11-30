@@ -1187,4 +1187,119 @@ describe('task mode open-state persistence', () => {
     expect(store.getState().mutedProjectKeys).toEqual([]);
     expect(localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY)).toBeNull();
   });
+
+  it('prunes latestBrainTexts, rejects stale BRAIN_TEXT, and excludes pinned brains when a session is revoked on the same server (P0-4)', async () => {
+    MockWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-p04' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+
+    store.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_proj_b', label: 'ProjB', projectName: 'projB' });
+    store.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA' });
+
+    const now = Date.now();
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true, accessScope: 'server_share', shareRole: 'participant' }],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA', shareRole: 'participant' }),
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_b', label: 'ProjB', projectName: 'projB', shareRole: 'participant' }),
+      ],
+      tasks: [],
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+      event: { serverId: 'srv-1', serverName: 'Host 1', sessionName: 'deck_proj_a', projectName: 'projA', eventId: 'evt-a-1', text: 'Allowed text', ts: now },
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+      event: { serverId: 'srv-1', serverName: 'Host 1', sessionName: 'deck_proj_b', projectName: 'projB', eventId: 'evt-b-1', text: 'Secret projB text', ts: now },
+    });
+    expect(Object.keys(store.getState().latestBrainTexts).sort()).toEqual([
+      brainKey('srv-1', 'deck_proj_a'),
+      brainKey('srv-1', 'deck_proj_b'),
+    ]);
+
+    // Narrow access on the SAME srv-1 from full -> sessions keeping ONLY deck_proj_a
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now + 1000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true, accessScope: 'session_share', shareRole: 'participant' }],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA', accessScope: 'session_share', shareRole: 'participant' }),
+      ],
+      tasks: [],
+    });
+
+    expect(Object.keys(store.getState().latestBrainTexts)).toEqual([brainKey('srv-1', 'deck_proj_a')]);
+    // Late BRAIN_TEXT for revoked deck_proj_b MUST be dropped
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+      event: { serverId: 'srv-1', serverName: 'Host 1', sessionName: 'deck_proj_b', projectName: 'projB', eventId: 'evt-b-late', text: 'Late secret', ts: now + 2000 },
+    });
+    expect(store.getState().latestBrainTexts[brainKey('srv-1', 'deck_proj_b')]).toBeUndefined();
+
+    // Pinned deck_proj_b must be omitted from resolveQuickDispatchBrains!
+    const quick = resolveQuickDispatchBrains(
+      store.getState().pinnedBrains,
+      [],
+      store.getState().brains,
+      store.getState().mutedServerIds,
+      { servers: store.getState().servers },
+      store.getState().mutedProjectKeys,
+    );
+    expect(quick.map((q) => q.sessionName)).toEqual(['deck_proj_a']);
+    release();
+    vi.unstubAllGlobals();
+  });
+
+  it('partitions mutedServerIds and mutedProjectKeys per userId+baseUrl and preserves them across logout/account-switch while migrating legacy keys (P0-6)', () => {
+    localStorage.setItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY, JSON.stringify(['legacy-srv']));
+    localStorage.setItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY, JSON.stringify(['legacy-srv:legacy-proj']));
+
+    const store = new GlobalTaskModeStore();
+    // Account A on base1 migrates legacy keys once and customizes filters
+    store.setAuthScope({ userId: 'user-A', baseUrl: 'https://cloud.a.test/' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual(['legacy-srv']);
+    expect(store.getState().mutedProjectKeys).toEqual(['legacy-srv:legacy-proj']);
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)).toBeNull();
+
+    store.setMutedServerIds(['srv-A']);
+    store.setMutedProjectKeys(['srv-A:projA']);
+
+    // Logout -> clearSessionState wipes in-memory state WITHOUT erasing user-A's scoped storage
+    store.clearSessionState();
+    expect(store.getState().mutedServerIds).toEqual([]);
+    expect(store.getState().mutedProjectKeys).toEqual([]);
+
+    // Login Account B on same server -> isolated clean state
+    store.setAuthScope({ userId: 'user-B', baseUrl: 'https://cloud.a.test' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual([]);
+    expect(store.getState().mutedProjectKeys).toEqual([]);
+    store.setMutedServerIds(['srv-B']);
+    store.setMutedProjectKeys(['srv-B:projB']);
+
+    // Login Account A on a DIFFERENT server -> isolated by baseUrl origin
+    store.clearSessionState();
+    store.setAuthScope({ userId: 'user-A', baseUrl: 'https://other.b.test' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual([]);
+
+    // Switch back to Account A on original server -> Account A's exact filters return!
+    store.clearSessionState();
+    store.setAuthScope({ userId: 'user-A', baseUrl: 'https://cloud.a.test' }, { sync: false });
+    expect(store.getState().mutedServerIds).toEqual(['srv-A']);
+    expect(store.getState().mutedProjectKeys).toEqual(['srv-A:projA']);
+  });
 });

@@ -366,7 +366,7 @@ export async function closeConnectionsOfInactiveUsers(
   return result;
 }
 
-function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
+export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
   if (!payloadRaw) {
     void closeConnectionsOfInactiveUsers(db).catch(() => {});
     return;
@@ -388,6 +388,7 @@ function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
         || !hasOnlineFullDaemonForUser(userId)
       ) {
         closeAllUserConnectionsLocally(userId);
+        void globalTaskHub.refreshLiveSubscriptions(db).catch(() => {});
         return;
       }
       void (async () => {
@@ -395,6 +396,7 @@ function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
           await stripComposedUserIdentityBeforeDisconnect(db, userId);
         } finally {
           closeAllUserConnectionsLocally(userId);
+          void globalTaskHub.refreshLiveSubscriptions(db).catch(() => {});
         }
       })();
       return;

@@ -105,6 +105,7 @@ import {
   matchesPendingTaskQuoteTarget,
   readInitialTaskModeOpen,
   RELOAD_INTENT_STORAGE_KEY,
+  setGlobalTaskModeAuthScope,
   syncTaskModeOpenPersistence,
   type GlobalTaskJumpContext,
   type PendingTaskQuote,
@@ -11537,7 +11538,9 @@ function InternalMainApp() {
     return map;
   }, [unifiedServers]);
   useEffect(() => {
-    setVoiceHotwordsAuthScope(auth ? { userId: auth.userId, baseUrl: auth.baseUrl } : null);
+    const scope = auth ? { userId: auth.userId, baseUrl: auth.baseUrl } : null;
+    setVoiceHotwordsAuthScope(scope);
+    setGlobalTaskModeAuthScope(scope);
   }, [auth]);
   useEffect(() => {
     setActiveVoiceHotwordProject(activeVoiceHotwordProjectKey);

@@ -9,8 +9,6 @@ import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
-import { globalTaskHub } from '../services/global-task-hub.js';
-import { WsBridge } from '../ws/bridge.js';
 import {
   createOrUpdateShare,
   deriveShareTransitionKey,
@@ -339,6 +337,7 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
     }
     return subRows.filter((subSession) => includedIds.has(subSession.id));
   })();
+  const { WsBridge } = await import('../ws/bridge.js');
   const bridge = WsBridge.get(target.serverId);
   const publicMainRows = mainRows.filter((session) => !bridge.isIncognitoSessionName(session.name));
   const sessions = effectiveTarget.kind === 'server'
@@ -549,8 +548,8 @@ tabSharingRoutes.post('/server/:serverId/shares', requireAuth(), async (c) => {
     snapshot: { role: share.role, expiresAt: share.expiresAt, ...(target.kind === 'server' ? { execGranted: wantsExecGrant } : {}) },
     createdAt: now,
   });
-  void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
-  void globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId }).catch(() => {});
+  void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
+  await import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {});
   return c.json({ share: managedShareView(share, targetUser, wantsExecGrant) }, share.createdAt === now ? 201 : 200);
 });
 
@@ -584,8 +583,8 @@ tabSharingRoutes.patch('/server/:serverId/shares/:shareId', requireAuth(), async
     snapshot: { role: share.role, expiresAt: share.expiresAt, ...(share.target.kind === 'server' ? { execGranted } : {}) },
     createdAt: now,
   });
-  void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
-  void globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId }).catch(() => {});
+  void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
+  await import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {});
   return c.json({ share: managedShareView(share, await resolveUserByIdentifier(c.env.DB as Database, share.targetUserId), execGranted) });
 });
 
@@ -606,8 +605,8 @@ tabSharingRoutes.delete('/server/:serverId/shares/:shareId', requireAuth(), asyn
     snapshot: { revokedAt: share.revokedAt },
     createdAt: now,
   });
-  void WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId);
-  void globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId }).catch(() => {});
+  void import('../ws/bridge.js').then(({ WsBridge }) => WsBridge.get(serverId).revalidateShareSocketsForUser(share.targetUserId)).catch(() => {});
+  await import('../services/global-task-hub.js').then(({ globalTaskHub }) => globalTaskHub.notifyAccessChanged(c.env.DB, { userId: share.targetUserId, serverId })).catch(() => {});
   await pauseRevokedSharedCronJobs(c.env.DB, { serverId, userId: share.targetUserId, now });
   return c.json({ share: managedShareView(share, await resolveUserByIdentifier(c.env.DB as Database, share.targetUserId)) });
 });

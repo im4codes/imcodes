@@ -3925,4 +3925,195 @@ describe('GlobalTaskModeView', () => {
     });
     expect(screen.queryByTestId('task-mode-add-brain-btn')).toBeNull();
   });
+
+  it('keeps viewer servers selectable when a session override grants participant, closes open composer/voice/modal on live downgrade, preserves waiting badge on hidden deps, and renders server stats when projects are muted (P0-1/3/4/5)', async () => {
+    const { clearGlobalTaskModeSessionState } = await import('../../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    fetchSpy.mockClear();
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          {
+            id: 'srv-mixed',
+            name: 'Mixed Share Host',
+            online: true,
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            sessionName: 'deck_part_brain',
+            projectName: 'part-proj',
+            label: 'Participant Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            sessionName: 'deck_view_brain',
+            projectName: 'view-proj',
+            label: 'Viewer Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_brain',
+            brainLabel: 'Participant Brain',
+            taskId: 'tsk_part_live',
+            title: 'Waiting hidden dep task',
+            status: 'queued',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            scheduling: { hiddenDependencyCount: 1 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_brain',
+            brainLabel: 'Participant Brain',
+            taskId: 'tsk_part_done',
+            title: 'Done part task',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: now - 20_000,
+            updatedAt: now - 2_000,
+            isTerminal: true,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        stats: {
+          h24: { completedCount: 3, avgDurationMs: 60_000 },
+          h48: { completedCount: 3, avgDurationMs: 60_000 },
+          w1: { completedCount: 3, avgDurationMs: 60_000 },
+          m1: { completedCount: 12, avgDurationMs: 60_000 },
+        },
+      });
+    });
+
+    // P0-1: Task with hiddenDependencyCount renders waiting badge without exposing hidden upstream titles/IDs
+    const waitCard = screen.getByTestId('task-mode-card-tsk_part_live');
+    expect(waitCard.querySelector('.global-task-status-badge')?.textContent).toBe('Waiting for dependencies');
+
+    // P0-5: Muting viewer project sends mutedProjectKeys via WS SET_FILTER while keeping server-backed stats intact
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    fireEvent.click(screen.getByTestId('task-mode-project-toggle-srv-mixed-deck_view_brain'));
+    const lastSetFilter = ws.sent
+      .map((raw) => JSON.parse(raw) as { type: string; mutedProjectKeys?: string[] })
+      .reverse()
+      .find((msg) => msg.type === GLOBAL_TASK_MODE_MSG.SET_FILTER);
+    expect(lastSetFilter?.mutedProjectKeys).toEqual(['srv-mixed\u0000deck_view_brain']);
+    expect(screen.getByTestId('task-mode-stat-h24').textContent).toContain('3');
+    expect(screen.getByTestId('task-mode-stat-m1').textContent).toContain('12');
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+
+    // P0-3: Server with serverRole=viewer but participant Brain stays selectable in Add/Dispatch modal, exposing ONLY deck_part_brain
+    fireEvent.click(screen.getByTestId('task-mode-add-brain-btn'));
+    const serverSelect = screen.getByTestId('task-mode-add-server-select') as HTMLSelectElement;
+    expect([...serverSelect.options].map((o) => o.value)).toEqual(['srv-mixed']);
+    const sessionSelect = screen.getByTestId('task-mode-add-brain-select') as HTMLSelectElement;
+    expect([...sessionSelect.options].map((o) => o.value)).toEqual(['deck_part_brain']);
+    fireEvent.click(screen.getByTestId('task-mode-add-backdrop'));
+
+    // P0-4: Open Quick Reply Composer on tsk_part_live, then downgrade shareRole -> viewer via live WS SNAPSHOT
+    fireEvent.click(screen.getByTestId('task-mode-reply-tsk_part_live'));
+    expect(screen.getByTestId('task-mode-composer')).toBeTruthy();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 2_000,
+        servers: [
+          {
+            id: 'srv-mixed',
+            name: 'Mixed Share Host',
+            online: true,
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            sessionName: 'deck_part_brain',
+            projectName: 'part-proj',
+            label: 'Participant Brain',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-mixed',
+            serverName: 'Mixed Share Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_brain',
+            brainLabel: 'Participant Brain',
+            taskId: 'tsk_part_live',
+            title: 'Waiting hidden dep task',
+            status: 'queued',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            scheduling: { hiddenDependencyCount: 1 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'viewer',
+          },
+        ],
+      });
+    });
+
+    // Open composer closes immediately on downgrade and NEVER dispatches!
+    await waitFor(() => expect(screen.queryByTestId('task-mode-composer')).toBeNull());
+    expect(screen.getByTestId('task-mode-viewer-tsk_part_live')).toBeTruthy();
+    const sendCalls = fetchSpy.mock.calls.filter(([input]) => String(input).includes('/session/send'));
+    expect(sendCalls).toEqual([]);
+  });
 });

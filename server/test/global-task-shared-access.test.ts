@@ -18,13 +18,14 @@ import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
 import { globalTaskHub, GlobalTaskHub } from '../src/services/global-task-hub.js';
-import { revokeAccountEverywhere } from '../src/ws/account-watch.js';
+import { handleAccountNotifyPayload, revokeAccountEverywhere } from '../src/ws/account-watch.js';
 
 interface MemUserRow {
   id: string;
   username: string;
   status: string;
   sessions_valid_after: number;
+  is_admin?: boolean;
 }
 
 interface MemServerRow {
@@ -104,12 +105,25 @@ interface MemSummaryRow {
 }
 
 function evaluateSummaryPredicate(normSql: string, params: unknown[], row: MemSummaryRow, offsetParamCount: number): boolean {
-  // Parse server_id IN ($1, ...) and (server_id = $k AND brain_session IN ($...)) directly from generated SQL.
+  // Parse 1 = 0, server_id IN ($1, ...), (server_id = $k AND brain_session NOT IN ($...)),
+  // and (server_id = $k AND brain_session IN ($...)) directly from generated SQL.
   const scopeSection = normSql.slice(normSql.indexOf('where ') + 6);
+  if (scopeSection.startsWith('(1 = 0)') || scopeSection.includes('( 1 = 0 )')) {
+    return false;
+  }
   const fullInMatch = scopeSection.match(/server_id in \(([^)]+)\)/);
   if (fullInMatch) {
     const idxs = fullInMatch[1]!.split(',').map((s) => Number(s.trim().slice(1)) - 1);
     if (idxs.some((i) => String(params[i]) === row.server_id)) return true;
+  }
+
+  const excludedRegex = /\(server_id = \$(\d+) and brain_session not in \(([^)]+)\)\)/g;
+  for (const m of scopeSection.matchAll(excludedRegex)) {
+    const srvParamIdx = Number(m[1]) - 1;
+    const sessIdxs = m[2]!.split(',').map((s) => Number(s.trim().slice(1)) - 1);
+    if (String(params[srvParamIdx]) === row.server_id) {
+      if (!sessIdxs.some((i) => String(params[i]) === row.brain_session)) return true;
+    }
   }
 
   const scopedRegex = /\(server_id = \$(\d+) and brain_session in \(([^)]+)\)\)/g;
@@ -127,6 +141,7 @@ function evaluateSummaryPredicate(normSql: string, params: unknown[], row: MemSu
 
 class InMemorySharedGlobalTaskDb {
   users = new Map<string, MemUserRow>([
+    ['admin-1', { id: 'admin-1', username: 'admin', status: 'active', sessions_valid_after: 0, is_admin: true }],
     ['owner-1', { id: 'owner-1', username: 'owner1', status: 'active', sessions_valid_after: 0 }],
     ['member-server-part', { id: 'member-server-part', username: 'srvpart', status: 'active', sessions_valid_after: 0 }],
     ['member-server-view', { id: 'member-server-view', username: 'srvview', status: 'active', sessions_valid_after: 0 }],
@@ -279,6 +294,18 @@ class InMemorySharedGlobalTaskDb {
             if (u.username.toLowerCase() === needle) return u as unknown as T;
           }
           return null;
+        }
+
+        if (norm.startsWith('select sessions_valid_after from users where id = $1')) {
+          const u = this.users.get(String(params[0]));
+          return (u ? { sessions_valid_after: u.sessions_valid_after } : null) as unknown as T | null;
+        }
+
+        if (norm.startsWith('select count(*)')) {
+          if (norm.includes('from users') && norm.includes('is_admin = true')) {
+            const c = [...this.users.values()].filter((u) => u.is_admin && u.status === 'active').length;
+            return { c } as unknown as T;
+          }
         }
 
         if (norm.includes('select id, status, sessions_valid_after from users where id = $1')) {
@@ -1110,5 +1137,455 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     memDb.users.get('owner-1')!.status = 'disabled';
     await revokeAccountEverywhere(db, 'owner-1', { kind: 'disable' });
     expect(await resolveGlobalTaskAccessForUser(db, 'member-server-part')).toEqual([]);
+  });
+
+  it('strips unshared/unknown dependency IDs & titles while preserving waiting state across snapshot and live UPSERT (P0-1)', async () => {
+    const now = Date.now();
+    memDb.sessionShares.push({
+      id: 'shr-p1-projA',
+      server_id: 'srv-full',
+      session_name: 'deck_projA_brain',
+      target_user_id: 'member-proj-part',
+      role: 'participant',
+      created_by: 'owner-1',
+      created_at: now - 10_000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    const depSecret = {
+      serverId: 'srv-full',
+      taskId: 'tsk_dep_secret_b',
+      projectName: 'projB',
+      brainSession: 'deck_projB_brain',
+      brainLabel: 'Project B',
+      title: 'Secret Upstream Task B',
+      status: 'done',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 1, audited: 1 },
+      isTerminal: true,
+      needsAttention: false,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    };
+    const depAllowed = {
+      serverId: 'srv-full',
+      taskId: 'tsk_dep_allowed_a',
+      projectName: 'projA',
+      brainSession: 'deck_projA_brain',
+      brainLabel: 'Project A',
+      title: 'Allowed Upstream Task A',
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      isTerminal: false,
+      needsAttention: false,
+      createdAt: now - 9_000,
+      updatedAt: now - 4_000,
+    };
+    const waitingMixed = {
+      serverId: 'srv-full',
+      taskId: 'tsk_wait_mixed',
+      projectName: 'projA',
+      brainSession: 'deck_projA_brain',
+      brainLabel: 'Project A',
+      title: 'Waiting Mixed Deps',
+      status: 'queued',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      isTerminal: false,
+      needsAttention: false,
+      scheduling: {
+        dependsOn: ['tsk_dep_allowed_a', 'tsk_dep_secret_b', 'tsk_dep_missing'],
+        dependencyTitles: {
+          tsk_dep_allowed_a: 'Allowed Upstream Task A',
+          tsk_dep_secret_b: 'Secret Upstream Task B',
+          tsk_dep_missing: 'Deleted Secret Task',
+        },
+        completedDepIds: ['tsk_dep_secret_b', 'tsk_dep_missing'],
+      },
+      createdAt: now - 8_000,
+      updatedAt: now - 2_000,
+    };
+    const waitingOnlySecret = {
+      serverId: 'srv-full',
+      taskId: 'tsk_wait_only_secret',
+      projectName: 'projA',
+      brainSession: 'deck_projA_brain',
+      brainLabel: 'Project A',
+      title: 'Waiting Secret Only',
+      status: 'queued',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      isTerminal: false,
+      needsAttention: false,
+      scheduling: {
+        dependsOn: ['tsk_dep_secret_b'],
+        dependencyTitles: { tsk_dep_secret_b: 'Secret Upstream Task B' },
+        completedDepIds: ['tsk_dep_secret_b'],
+      },
+      createdAt: now - 7_000,
+      updatedAt: now - 1_000,
+    };
+
+    await upsertGlobalTaskSummary(db, depSecret);
+    await upsertGlobalTaskSummary(db, depAllowed);
+    await upsertGlobalTaskSummary(db, waitingMixed);
+    await upsertGlobalTaskSummary(db, waitingOnlySecret);
+
+    // Owner still receives full unredacted dependency graph
+    const ownerSnap = await listGlobalTaskSnapshotForUser(db, 'owner-1');
+    const ownerMixed = ownerSnap.tasks.find((t) => t.taskId === 'tsk_wait_mixed');
+    expect(ownerMixed?.scheduling?.dependsOn).toEqual(['tsk_dep_allowed_a', 'tsk_dep_secret_b', 'tsk_dep_missing']);
+    expect(ownerMixed?.scheduling?.dependencyTitles).toEqual({
+      tsk_dep_allowed_a: 'Allowed Upstream Task A',
+      tsk_dep_secret_b: 'Secret Upstream Task B',
+      tsk_dep_missing: 'Deleted Secret Task',
+    });
+    expect(ownerMixed?.scheduling?.completedDepIds).toEqual(['tsk_dep_secret_b', 'tsk_dep_missing']);
+    expect(ownerMixed?.scheduling?.hiddenDependencyCount).toBeUndefined();
+
+    // Scoped session_share user receives ONLY tsk_dep_allowed_a + hiddenDependencyCount preserving waiting state
+    const scopedSnap = await listGlobalTaskSnapshotForUser(db, 'member-proj-part');
+    const scopedMixed = scopedSnap.tasks.find((t) => t.taskId === 'tsk_wait_mixed');
+    expect(scopedMixed?.scheduling).toEqual({
+      dependsOn: ['tsk_dep_allowed_a'],
+      dependencyTitles: { tsk_dep_allowed_a: 'Allowed Upstream Task A' },
+      hiddenDependencyCount: 2,
+    });
+    const scopedOnlySecret = scopedSnap.tasks.find((t) => t.taskId === 'tsk_wait_only_secret');
+    expect(scopedOnlySecret?.status).toBe('queued');
+    expect(scopedOnlySecret?.scheduling).toEqual({ hiddenDependencyCount: 1 });
+    expect(JSON.stringify(scopedSnap)).not.toContain('Secret Upstream Task B');
+    expect(JSON.stringify(scopedSnap)).not.toContain('tsk_dep_secret_b');
+    expect(JSON.stringify(scopedSnap)).not.toContain('Deleted Secret Task');
+
+    // Live UPSERT via GlobalTaskHub must project the same dep stripping per recipient!
+    const hub = new GlobalTaskHub();
+    const ownerFrames: GlobalTaskServerFrame[] = [];
+    const scopedFrames: GlobalTaskServerFrame[] = [];
+    await hub.handleConnection(makeMockSocket(ownerFrames), 'owner-1', db);
+    await hub.handleConnection(makeMockSocket(scopedFrames), 'member-proj-part', db);
+    ownerFrames.length = 0;
+    scopedFrames.length = 0;
+
+    await hub.broadcastTaskUpsert((await getGlobalTaskSummaryForServerTask(db, 'srv-full', 'tsk_wait_mixed'))!);
+    const ownerUpsert = ownerFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT);
+    const scopedUpsert = scopedFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT);
+    expect(ownerUpsert && ownerUpsert.type === GLOBAL_TASK_MODE_MSG.UPSERT ? ownerUpsert.task.scheduling?.dependsOn : null)
+      .toEqual(['tsk_dep_allowed_a', 'tsk_dep_secret_b', 'tsk_dep_missing']);
+    expect(scopedUpsert && scopedUpsert.type === GLOBAL_TASK_MODE_MSG.UPSERT ? scopedUpsert.task.scheduling : null)
+      .toEqual({
+        dependsOn: ['tsk_dep_allowed_a'],
+        dependencyTitles: { tsk_dep_allowed_a: 'Allowed Upstream Task A' },
+        hiddenDependencyCount: 2,
+      });
+    expect(JSON.stringify(scopedUpsert)).not.toContain('Secret Upstream Task B');
+    hub.stop();
+  });
+
+  it('evicts idle subscribers on share TTL expiry, OSS admin disable of offline owner, cross-replica notify, and drops stale in-flight snapshots (P0-2)', async () => {
+    const baseNow = 1_750_000_000_000;
+    vi.useFakeTimers({ now: baseNow });
+    try {
+      // Case A: TTL expiry on idle WebSocket with zero PINGs
+      memDb.sessionShares = [
+        {
+          id: 'shr-ttl',
+          server_id: 'srv-full',
+          session_name: 'deck_projA_brain',
+          target_user_id: 'member-proj-part',
+          role: 'participant',
+          created_by: 'owner-1',
+          created_at: baseNow,
+          expires_at: baseNow + 5_000,
+          revoked_at: null,
+        },
+      ];
+      const hub = new GlobalTaskHub();
+      const ttlFrames: GlobalTaskServerFrame[] = [];
+      await hub.handleConnection(makeMockSocket(ttlFrames), 'member-proj-part', db);
+      const initialSnap = ttlFrames[0]!;
+      expect(initialSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT && initialSnap.servers.map((s) => s.id)).toEqual(['srv-full']);
+      ttlFrames.length = 0;
+
+      // Advance fake clock cleanly to expiry with NO client PINGs
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.waitFor(() => expect(ttlFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toBe(true));
+      const expiredSnap = ttlFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+      expect(expiredSnap && expiredSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? expiredSnap.servers : null).toEqual([]);
+      expect(expiredSnap && expiredSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? expiredSnap.tasks : null).toEqual([]);
+      await hub.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Case B: OSS POST /api/admin/users/:id/disable disabling an offline owner immediately notifies GlobalTaskHub!
+    // AND Case C: Cross-replica handleAccountNotifyPayload refreshes live subscriptions cleanly.
+    const now = Date.now();
+    memDb.serverShares.push({
+      id: 'shr-srv-admin',
+      server_id: 'srv-full',
+      target_user_id: 'member-server-part',
+      role: 'participant',
+      exec_granted: false,
+      created_by: 'owner-1',
+      created_at: now,
+      expires_at: null,
+      revoked_at: null,
+    });
+    const framesAdmin: GlobalTaskServerFrame[] = [];
+    await globalTaskHub.handleConnection(makeMockSocket(framesAdmin), 'member-server-part', db);
+    framesAdmin.length = 0;
+
+    // Cross-replica notify payload when owner-1 disabled remotely
+    memDb.users.get('owner-1')!.status = 'disabled';
+    handleAccountNotifyPayload(db, JSON.stringify({ userId: 'owner-1', kind: 'disable' }));
+    await vi.waitFor(() => expect(framesAdmin.some((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toBe(true));
+    const afterNotifySnap = framesAdmin.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+    expect(afterNotifySnap && afterNotifySnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? afterNotifySnap.servers : null).toEqual([]);
+
+    // Re-enable owner-1 and test OSS admin disable route directly
+    memDb.users.get('owner-1')!.status = 'active';
+    await globalTaskHub.refreshLiveSubscriptions(db);
+    await vi.waitFor(() => {
+      const snaps = framesAdmin.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+      const last = snaps.at(-1);
+      expect(last && last.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? last.servers.map((s) => s.id) : []).toEqual(['srv-full']);
+    });
+    framesAdmin.length = 0;
+
+    const env = {
+      JWT_SIGNING_KEY: 'shared-access-secret-key-at-least-32b',
+      BOT_ENCRYPTION_KEY: 'bot-encryption-key-0123456789abcdef',
+      SERVER_URL: 'http://localhost',
+      ALLOWED_ORIGINS: '',
+      TRUSTED_PROXIES: '',
+      DB: db,
+      BIND_HOST: '127.0.0.1',
+      PORT: '3000',
+      NODE_ENV: 'development',
+      GITHUB_CLIENT_ID: '',
+      GITHUB_CLIENT_SECRET: '',
+    } as unknown as Env;
+    const app = buildApp(env);
+    const adminJwt = await signJwt({ sub: 'admin-1', role: 'admin' }, env.JWT_SIGNING_KEY, 3600);
+    const disableRes = await app.request('/api/admin/users/owner-1/disable', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminJwt}` },
+    }, env);
+    expect(disableRes.status).toBe(200);
+    const afterAdminSnap = framesAdmin.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+    expect(afterAdminSnap && afterAdminSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? afterAdminSnap.servers : null).toEqual([]);
+
+    // Case D: Slow in-flight initial snapshot resolved AFTER revocation must be discarded via shared accessRevision!
+    memDb.users.get('owner-1')!.status = 'active';
+    let releaseSlowQuery!: () => void;
+    let stallSummaryQueries = true;
+    const baseQuery = db.query.bind(db);
+    const racingDb: Database = {
+      ...db,
+      query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+        if (stallSummaryQueries && sql.toLowerCase().includes('from global_task_pair_summaries') && sql.toLowerCase().includes('is_terminal = false')) {
+          await new Promise<void>((resolve) => { releaseSlowQuery = resolve; });
+        }
+        return baseQuery<T>(sql, params);
+      },
+    };
+    const raceHub = new GlobalTaskHub();
+    const raceFrames: GlobalTaskServerFrame[] = [];
+    const pendingConn = raceHub.handleConnection(makeMockSocket(raceFrames), 'member-server-part', racingDb);
+    await vi.waitFor(() => expect(typeof releaseSlowQuery).toBe('function'));
+    // Revoke share while initial snapshot query is suspended mid-flight
+    stallSummaryQueries = false;
+    memDb.serverShares = [];
+    await raceHub.notifyAccessChanged(racingDb, { userId: 'member-server-part', serverId: 'srv-full' });
+    // Now unblock the stale pre-revocation query
+    releaseSlowQuery();
+    await pendingConn;
+    const snaps = raceFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT);
+    // Only the post-revocation empty snapshot may land; stale pre-revocation snapshot MUST be dropped!
+    expect(snaps).toHaveLength(1);
+    expect(snaps[0] && snaps[0].type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? snaps[0].servers : null).toEqual([]);
+    await raceHub.stop();
+  });
+
+  it('merges overlapping server/session/plugin roles order-independently and notifies full->full override downgrades (P0-3)', async () => {
+    const now = Date.now();
+    // Scenario 1: server_share(viewer) BEFORE session_share(participant on projA)
+    memDb.serverShares = [
+      {
+        id: 'shr-srv-v',
+        server_id: 'srv-full',
+        target_user_id: 'member-server-view',
+        role: 'viewer',
+        exec_granted: false,
+        created_by: 'owner-1',
+        created_at: now - 10_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    memDb.sessionShares = [
+      {
+        id: 'shr-sess-p',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-server-view',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    const orderA = await resolveGlobalTaskAccessForUser(db, 'member-server-view');
+
+    // Scenario 2: session_share(participant on projA) BEFORE server_share(viewer) + plugin full(viewer)
+    memDb.serverShares = [
+      {
+        id: 'shr-srv-v-late',
+        server_id: 'srv-full',
+        target_user_id: 'member-server-view',
+        role: 'viewer',
+        exec_granted: false,
+        created_by: 'owner-1',
+        created_at: now - 1_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    const orderB = await resolveGlobalTaskAccessForUser(db, 'member-server-view');
+    expect(orderA).toEqual(orderB);
+    expect(orderA[0]).toMatchObject({
+      server: expect.objectContaining({ id: 'srv-full' }),
+      scope: 'full',
+      shareRole: 'viewer',
+      sessionRoles: new Map([['deck_projA_brain', 'participant']]),
+    });
+
+    // Live full->full override downgrade: subscribe while projA is participant on viewer server, then revoke session_share
+    const hub = new GlobalTaskHub();
+    const frames: GlobalTaskServerFrame[] = [];
+    await hub.handleConnection(makeMockSocket(frames), 'member-server-view', db);
+    const firstSnap = frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)!;
+    expect(firstSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? firstSnap.brains.find((b) => b.sessionName === 'deck_projA_brain')?.shareRole : null).toBe('participant');
+    frames.length = 0;
+
+    // Revoke only the session_share: user keeps full access via server_share(viewer), so server transition is full -> full!
+    memDb.sessionShares[0]!.revoked_at = Date.now();
+    await hub.notifyAccessChanged(db, { userId: 'member-server-view', serverId: 'srv-full' });
+    await vi.waitFor(() => expect(frames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toBe(true));
+    const afterDowngrade = frames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)!;
+    expect(afterDowngrade.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? afterDowngrade.brains.find((b) => b.sessionName === 'deck_projA_brain')?.shareRole : null).toBe('viewer');
+    await hub.stop();
+  });
+
+  it('computes accurate 24h/48h/1w/1m completion stats across >55 done tasks with mutedProjectKeys filtering while keeping muted brains visible (P0-5)', async () => {
+    const now = Date.now();
+    // Insert 56 done tasks in Project A directly into summary rows across 24h / 7d / 30d buckets
+    // (5 within 24h, 10 at 4d [in w1], 41 at 20d [in m1] -> cumulative 5 / 5 / 15 / 56, exceeding the 50-row UI cap!)
+    for (let i = 0; i < 56; i += 1) {
+      const ageMs = i < 5
+        ? 60_000
+        : i < 15
+          ? 4 * 24 * 60 * 60_000
+          : 20 * 24 * 60 * 60_000;
+      const endedAt = now - ageMs;
+      memDb.insertSummaryDirectly({
+        server_id: 'srv-full',
+        task_id: `tsk_stat_a_${i}`,
+        project_name: 'project-alpha',
+        brain_session: 'deck_projA_brain',
+        brain_label: 'Alpha Brain',
+        title: `Done A ${i}`,
+        status: 'done',
+        flags_json: '[]',
+        round: 1,
+        checklist_total: 1,
+        checklist_implemented: 1,
+        checklist_audited: 1,
+        executor_label: null,
+        auditor_label: null,
+        auditor: null,
+        executor_model: null,
+        auditor_model: null,
+        live_summary: null,
+        last_audit_json: null,
+        scheduling_json: null,
+        is_terminal: true,
+        needs_attention: false,
+        started_at: endedAt - 10_000,
+        ended_at: endedAt,
+        created_at: endedAt - 10_000,
+        updated_at: endedAt,
+      });
+    }
+    // Insert 10 recent 24h done tasks in Project B that MUST be excluded when projB is muted
+    for (let i = 0; i < 10; i += 1) {
+      await upsertGlobalTaskSummary(db, {
+        serverId: 'srv-full',
+        taskId: `tsk_stat_b_${i}`,
+        projectName: 'project-beta',
+        brainSession: 'deck_projB_brain',
+        brainLabel: 'Beta Secret Brain',
+        title: `Done B ${i}`,
+        status: 'done',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 1, audited: 1 },
+        isTerminal: true,
+        needsAttention: false,
+        startedAt: now - 30_000,
+        endedAt: now - 5_000,
+        createdAt: now - 30_000,
+        updatedAt: now - 5_000,
+      });
+    }
+
+    const mutedProjectKey = 'srv-full\u0000deck_projB_brain';
+    const filteredSnap = await listGlobalTaskSnapshotForUser(db, 'owner-1', [], [mutedProjectKey]);
+    // All brains stay present so the muted project checkbox remains visible & re-toggleable
+    expect(filteredSnap.brains.map((b) => b.sessionName).sort()).toEqual(['deck_projA_brain', 'deck_projB_brain', 'deck_projC_brain']);
+    expect(filteredSnap.tasks.every((t) => t.brainSession === 'deck_projA_brain')).toBe(true);
+    expect(filteredSnap.stats).toEqual({
+      h24: { completedCount: 5, avgDurationMs: 10_000 },
+      h48: { completedCount: 5, avgDurationMs: 10_000 },
+      w1: { completedCount: 15, avgDurationMs: 10_000 },
+      m1: { completedCount: 56, avgDurationMs: 10_000 },
+    });
+
+    // Verify HTTP route /api/global-tasks?mutedProjectKeys=... returns the exact filtered stats
+    const env = {
+      JWT_SIGNING_KEY: 'shared-access-secret-key-at-least-32b',
+      BOT_ENCRYPTION_KEY: 'bot-encryption-key-0123456789abcdef',
+      SERVER_URL: 'http://localhost',
+      ALLOWED_ORIGINS: '',
+      TRUSTED_PROXIES: '',
+      DB: db,
+      BIND_HOST: '127.0.0.1',
+      PORT: '3000',
+      NODE_ENV: 'development',
+      GITHUB_CLIENT_ID: '',
+      GITHUB_CLIENT_SECRET: '',
+    } as unknown as Env;
+    const app = buildApp(env);
+    const ownerJwt = await signJwt({ sub: 'owner-1', role: 'member' }, env.JWT_SIGNING_KEY, 3600);
+    const httpRes = await app.request(
+      `/api/global-tasks?mutedProjectKeys=${encodeURIComponent(JSON.stringify([mutedProjectKey]))}`,
+      { headers: { Authorization: `Bearer ${ownerJwt}` } },
+      env,
+    );
+    expect(httpRes.status).toBe(200);
+    const httpSnap = await httpRes.json() as {
+      stats?: { h24: { completedCount: number }; m1: { completedCount: number } };
+      brains: Array<{ sessionName: string }>;
+    };
+    expect(httpSnap.stats?.h24.completedCount).toBe(5);
+    expect(httpSnap.stats?.m1.completedCount).toBe(56);
+    expect(httpSnap.brains.map((b) => b.sessionName).sort()).toEqual(['deck_projA_brain', 'deck_projB_brain', 'deck_projC_brain']);
   });
 });

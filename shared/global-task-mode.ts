@@ -92,6 +92,7 @@ export interface GlobalTaskSchedulingSummary {
   dependsOn?: string[];
   dependencyTitles?: Record<string, string>;
   completedDepIds?: string[];
+  hiddenDependencyCount?: number;
   note?: string;
 }
 
@@ -212,7 +213,7 @@ export interface GlobalTaskFleetSnapshotFrame {
 }
 
 export type GlobalTaskClientFrame =
-  | { type: typeof GLOBAL_TASK_MODE_MSG.SET_FILTER; mutedServerIds: string[] }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.SET_FILTER; mutedServerIds: string[]; mutedProjectKeys?: string[] }
   | { type: typeof GLOBAL_TASK_MODE_MSG.REFRESH }
   | {
       type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE;

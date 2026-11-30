@@ -19,6 +19,7 @@ import { logAudit } from '../security/audit.js';
 import { requireAuth } from '../security/authorization.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { closeConnectionsOfInactiveUsers, revokeAccountEverywhere } from '../ws/account-watch.js';
+import { globalTaskHub } from '../services/global-task-hub.js';
 import { EmailServiceError, getEmailConfigStatus, sendEmail } from '../services/email.js';
 import {
   assertEnterpriseSchemaGuardInTx,
@@ -170,6 +171,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
   // This replica's live sockets (browser terminals, share participants, the user's daemons) close now;
   // other replicas were notified via PG NOTIFY and catch up on reconnect/interval sweeps.
   const closed = await closeConnectionsOfInactiveUsers(c.env.DB).catch(() => ({ inactiveUsers: 0, browserSockets: 0, daemons: 0 }));
+  await globalTaskHub.notifyAccessChanged(c.env.DB, {}).catch(() => {});
   await logAudit({
     userId: adminUserId,
     action: 'admin.disable_user',

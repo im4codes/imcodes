@@ -390,7 +390,13 @@ function resolveStatusTone(task: GlobalTaskSummaryRow): string {
   if (task.status === 'in_audit' || task.status === 'awaiting_audit' || task.status === 'passed') {
     return 'audit';
   }
-  if (task.status === 'queued' || task.status === 'paused' || task.scheduling?.manual || (task.scheduling?.dependsOn?.length ?? 0) > 0) {
+  if (
+    task.status === 'queued'
+    || task.status === 'paused'
+    || task.scheduling?.manual
+    || (task.scheduling?.dependsOn?.length ?? 0) > 0
+    || (task.scheduling?.hiddenDependencyCount ?? 0) > 0
+  ) {
     return 'queued';
   }
   return 'working';
@@ -904,8 +910,34 @@ export function GlobalTaskModeView({
     const base = unmutedServers.length > 0 ? unmutedServers : sortedServers;
     if (state.brains.length === 0) return base;
     const serverIdsWithSendable = new Set(sendableBrains.map((b) => b.serverId));
-    return base.filter((s) => s.shareRole !== 'viewer' && (serverIdsWithSendable.has(s.id) || !state.brains.some((b) => b.serverId === s.id)));
+    return base.filter((s) => serverIdsWithSendable.has(s.id) || (s.shareRole !== 'viewer' && !state.brains.some((b) => b.serverId === s.id)));
   }, [sendableBrains, sortedServers, state.brains, unmutedServers]);
+
+  const isBrainSendable = useCallback((serverId: string, sessionName: string): boolean => {
+    const serverMeta = serversById.get(serverId);
+    if (!serverMeta) return false;
+    const brainMeta = brainsByKey.get(brainKey(serverId, sessionName));
+    if (brainMeta) {
+      return canSendWithShareRole(resolveEffectiveShareRole(brainMeta.shareRole, serverMeta.shareRole));
+    }
+    if (serverMeta.shareRole === 'viewer' || serverMeta.accessScope === 'session_share') return false;
+    if (state.brains.some((b) => b.serverId === serverId)) return false;
+    return canSendWithShareRole(resolveEffectiveShareRole(undefined, serverMeta.shareRole));
+  }, [brainsByKey, serversById, state.brains]);
+
+  useEffect(() => {
+    if (composerTarget && !isBrainSendable(composerTarget.serverId, composerTarget.sessionName)) {
+      setComposerTarget(null);
+      setComposerDraft('');
+      setComposerError(null);
+    }
+    if (voiceTarget && !isBrainSendable(voiceTarget.serverId, voiceTarget.sessionName)) {
+      setVoiceTarget(null);
+    }
+    if (addModalOpen && hasViewerOnlyScope) {
+      setAddModalOpen(false);
+    }
+  }, [addModalOpen, composerTarget, hasViewerOnlyScope, isBrainSendable, voiceTarget]);
 
   const quickDispatchBrains = useMemo(
     () => resolveQuickDispatchBrains(
@@ -913,7 +945,7 @@ export function GlobalTaskModeView({
       state.recentBrains,
       state.brains,
       state.mutedServerIds,
-      { pinnedServerIds, pinnedSessionNames, serverOrder, tabOrder },
+      { pinnedServerIds, pinnedSessionNames, serverOrder, tabOrder, servers: state.servers },
       state.mutedProjectKeys,
     ),
     [
@@ -925,6 +957,7 @@ export function GlobalTaskModeView({
       state.mutedServerIds,
       state.pinnedBrains,
       state.recentBrains,
+      state.servers,
       tabOrder,
     ],
   );
@@ -1032,10 +1065,8 @@ export function GlobalTaskModeView({
     [t],
   );
   const completionStats = useMemo<GlobalTaskCompletionStats>(
-    () => (state.mutedProjectKeys.length === 0 && state.stats)
-      ? state.stats
-      : computeGlobalTaskCompletionStats(visibleTasks.filter((t) => t.isTerminal), now),
-    [state.mutedProjectKeys.length, state.stats, visibleTasks, now],
+    () => state.stats ?? computeGlobalTaskCompletionStats(terminalTasks, now),
+    [state.stats, terminalTasks, now],
   );
   const statsItems = useMemo(
     () => STATS_WINDOW_LABELS.map(({ key, label }) => ({
@@ -1162,6 +1193,11 @@ export function GlobalTaskModeView({
     const target = composerTarget;
     const text = composerDraft.trim();
     if (!target || !text || composerSending) return;
+    if (!isBrainSendable(target.serverId, target.sessionName)) {
+      setComposerTarget(null);
+      setComposerError(t('taskMode.viewer_readonly_hint', 'Read-only access'));
+      return;
+    }
     setComposerSending(true);
     setComposerError(null);
     try {
@@ -1181,12 +1217,12 @@ export function GlobalTaskModeView({
     } finally {
       setComposerSending(false);
     }
-  }, [composerDraft, composerSending, composerTarget, locale, t]);
+  }, [composerDraft, composerSending, composerTarget, isBrainSendable, locale, t]);
 
   const handleVoiceSend = useCallback((text: string): 'accepted' | 'pending' | 'rejected' => {
     const target = voiceTarget;
     const trimmed = text.trim();
-    if (!target || !trimmed) return 'rejected';
+    if (!target || !trimmed || !isBrainSendable(target.serverId, target.sessionName)) return 'rejected';
     void globalTaskModeStore.sendGlobalBrainMessage({
       serverId: target.serverId,
       sessionName: target.sessionName,
@@ -1199,11 +1235,15 @@ export function GlobalTaskModeView({
       // Non-blocking error; voice overlay settles cleanly and store preserves recent state on success.
     });
     return 'accepted';
-  }, [locale, voiceTarget]);
+  }, [isBrainSendable, locale, voiceTarget]);
 
   const handleAddDispatch = useCallback(async () => {
     const text = addMessage.trim();
     if (!addServerId || !addSessionName || !text || addSending) return;
+    if (!isBrainSendable(addServerId, addSessionName)) {
+      setAddError(t('taskMode.viewer_readonly_hint', 'Read-only access'));
+      return;
+    }
     const serverMeta = state.servers.find((s) => s.id === addServerId);
     const brainMeta = state.brains.find((b) => b.serverId === addServerId && b.sessionName === addSessionName);
     setAddSending(true);
@@ -1227,7 +1267,7 @@ export function GlobalTaskModeView({
     } finally {
       setAddSending(false);
     }
-  }, [addMessage, addSending, addServerId, addSessionName, locale, mutedSet, state.brains, state.servers, t]);
+  }, [addMessage, addSending, addServerId, addSessionName, isBrainSendable, locale, mutedSet, state.brains, state.servers, t]);
 
   const handleToggleManualSpeak = useCallback((task: GlobalTaskSummaryRow, previewText: string, eventId: string) => {
     const manualMsgId = `gt-manual:${task.serverId}:${task.taskId}:${eventId}`;
@@ -1385,7 +1425,9 @@ export function GlobalTaskModeView({
   const renderTaskStatusLabel = (task: GlobalTaskSummaryRow): string => {
     if (!task.isTerminal) {
       if (task.scheduling?.manual) return t('taskPair.status.paused');
-      if ((task.scheduling?.dependsOn?.length ?? 0) > 0) return t('taskPair.status.waiting_dependencies');
+      if ((task.scheduling?.dependsOn?.length ?? 0) > 0 || (task.scheduling?.hiddenDependencyCount ?? 0) > 0) {
+        return t('taskPair.status.waiting_dependencies');
+      }
     }
     if (task.flags.includes('blocked')) return t('taskPair.flag.blocked');
     if (task.flags.includes('needs_input')) return t('taskPair.flag.needs_input');
@@ -1509,9 +1551,9 @@ export function GlobalTaskModeView({
 
     const cardServerMeta = serversById.get(task.serverId);
     const cardBrainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
-    const effectiveRole = resolveEffectiveShareRole(task.shareRole ?? cardBrainMeta?.shareRole, cardServerMeta?.shareRole);
-    const effectiveScope: GlobalTaskAccessScope = task.accessScope ?? cardBrainMeta?.accessScope ?? cardServerMeta?.accessScope ?? 'owner';
-    const effectiveGroupName = task.groupName ?? cardBrainMeta?.groupName ?? cardServerMeta?.groupName;
+    const effectiveRole = resolveEffectiveShareRole(cardBrainMeta?.shareRole ?? task.shareRole, cardServerMeta?.shareRole);
+    const effectiveScope: GlobalTaskAccessScope = cardBrainMeta?.accessScope ?? task.accessScope ?? cardServerMeta?.accessScope ?? 'owner';
+    const effectiveGroupName = cardBrainMeta?.groupName ?? task.groupName ?? cardServerMeta?.groupName;
     const canSendTask = canSendWithShareRole(effectiveRole);
     const canCloseTask = canCloseWithShareRole(effectiveRole);
     const isSharedCard = effectiveScope !== 'owner' || effectiveRole !== 'owner';

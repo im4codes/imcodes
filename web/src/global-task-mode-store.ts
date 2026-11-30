@@ -78,6 +78,7 @@ export interface GlobalTaskQuickDispatchPinContext {
   pinnedSessionNames?: ReadonlySet<string>;
   serverOrder?: readonly string[];
   tabOrder?: readonly string[];
+  servers?: readonly GlobalTaskServerSummary[];
 }
 
 export interface GlobalTaskModeState {
@@ -137,6 +138,41 @@ export type CloudDocStoreEvent =
 
 export type CloudDocEventListener = (event: CloudDocStoreEvent) => void;
 
+export interface GlobalTaskModeAuthScope {
+  userId?: string | null;
+  baseUrl?: string | null;
+}
+
+function normalizeStoreAuthBaseUrl(baseUrl: string | null | undefined): string {
+  if (typeof baseUrl !== 'string') return '';
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+function buildStoreAuthScopeKey(scope: GlobalTaskModeAuthScope | null | undefined): string | null {
+  const userId = typeof scope?.userId === 'string' ? scope.userId.trim() : '';
+  if (!userId) return null;
+  const baseUrl = normalizeStoreAuthBaseUrl(scope?.baseUrl);
+  return `${baseUrl}|${userId}`;
+}
+
+function mutedServersStorageKeyForScope(scopeKey: string | null): string {
+  return scopeKey
+    ? `${GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
+    : GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY;
+}
+
+function mutedProjectsStorageKeyForScope(scopeKey: string | null): string {
+  return scopeKey
+    ? `${GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
+    : GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY;
+}
+
 function readStorageJson<T>(key: string, fallback: T): T {
   try {
     if (typeof localStorage === 'undefined') return fallback;
@@ -157,25 +193,47 @@ function writeStorageJson(key: string, value: unknown): void {
   }
 }
 
-function hasStoredMutedServerFilter(): boolean {
+function hasStoredMutedServerFilter(scopeKey: string | null = null): boolean {
   try {
     if (typeof localStorage === 'undefined') return false;
-    return localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY) !== null;
+    return localStorage.getItem(mutedServersStorageKeyForScope(scopeKey)) !== null;
   } catch {
     return false;
   }
 }
 
-function loadMutedServerIds(): string[] {
-  const raw = readStorageJson<unknown>(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY, []);
+function loadMutedServerIds(scopeKey: string | null = null): string[] {
+  const raw = readStorageJson<unknown>(mutedServersStorageKeyForScope(scopeKey), []);
   if (!Array.isArray(raw)) return [];
   return [...new Set(raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim()))];
 }
 
-function loadMutedProjectKeys(): string[] {
-  const raw = readStorageJson<unknown>(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY, []);
+function loadMutedProjectKeys(scopeKey: string | null = null): string[] {
+  const raw = readStorageJson<unknown>(mutedProjectsStorageKeyForScope(scopeKey), []);
   if (!Array.isArray(raw)) return [];
   return [...new Set(raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim()))];
+}
+
+function migrateLegacyMutedFiltersToScope(scopeKey: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const scopedSrvKey = mutedServersStorageKeyForScope(scopeKey);
+    const scopedProjKey = mutedProjectsStorageKeyForScope(scopeKey);
+    const hasScoped = localStorage.getItem(scopedSrvKey) !== null || localStorage.getItem(scopedProjKey) !== null;
+    if (hasScoped) return;
+    const legacySrv = localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
+    const legacyProj = localStorage.getItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
+    if (legacySrv !== null) {
+      localStorage.setItem(scopedSrvKey, legacySrv);
+      localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
+    }
+    if (legacyProj !== null) {
+      localStorage.setItem(scopedProjKey, legacyProj);
+      localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore restricted/quota storage errors cleanly.
+  }
 }
 
 /**
@@ -445,11 +503,16 @@ export function resolveQuickDispatchBrains(
   const mutedSet = new Set(mutedServerIds);
   const mutedProjects = new Set(mutedProjectKeys ?? []);
   const liveByKey = new Map<string, GlobalTaskBrainSummary>();
+  const serversWithBrains = new Set<string>();
   for (const b of brainsFromSnapshot) {
+    serversWithBrains.add(b.serverId);
     const key = brainKey(b.serverId, b.sessionName);
     if (mutedSet.has(b.serverId) || mutedProjects.has(key)) continue;
     liveByKey.set(key, b);
   }
+  const serversById = pinCtx?.servers
+    ? new Map(pinCtx.servers.map((s) => [s.id, s]))
+    : null;
 
   const recentByKey = new Map<string, GlobalTaskRecentBrain>();
   for (const r of recent) {
@@ -470,17 +533,27 @@ export function resolveQuickDispatchBrains(
     const key = brainKey(entry.serverId, entry.sessionName);
     if (mutedSet.has(entry.serverId) || mutedProjects.has(key)) return;
     if (seen.has(key)) return;
+    // Live authorization projection: never re-admit locally cached brains excluded or downgraded by snapshot authorization.
+    const live = liveByKey.get(key);
+    const serverMeta = serversById?.get(entry.serverId);
+    if (serversById && !serverMeta) return;
+    if (live) {
+      const effectiveRole = live.shareRole ?? serverMeta?.shareRole;
+      if (effectiveRole === 'viewer') return;
+    } else {
+      if (serversWithBrains.has(entry.serverId)) return;
+      if (serverMeta && (serverMeta.shareRole === 'viewer' || serverMeta.accessScope === 'session_share')) return;
+    }
     const isServerPinned = Boolean(pinCtx?.pinnedServerIds?.has(entry.serverId));
     const isSessionPinned = pinnedFlag || Boolean(pinCtx?.pinnedSessionNames?.has(entry.sessionName));
     if (!isSessionPinned) return;
     seen.add(key);
-    const live = liveByKey.get(key);
     const recentEntry = recentByKey.get(key);
     const projectName = live?.projectName ?? entry.projectName ?? recentEntry?.projectName ?? '';
     candidates.push({
       serverId: entry.serverId,
-      serverName: live?.serverName ?? entry.serverId,
-      serverOnline: live?.serverOnline ?? false,
+      serverName: live?.serverName ?? serverMeta?.name ?? entry.serverId,
+      serverOnline: live?.serverOnline ?? serverMeta?.online ?? false,
       sessionName: entry.sessionName,
       projectName,
       label: resolveReadableSessionName(
@@ -585,7 +658,9 @@ export class GlobalTaskModeStore {
   private seenNotificationEventIds = new Set<string>();
   private activeConsumerCount = 0;
   private brainTextOrder: string[] = [];
-  private hasExplicitMutedFilter = hasStoredMutedServerFilter();
+  private authScopeKey: string | null = null;
+  private sentProjectFilter = false;
+  private hasExplicitMutedFilter = hasStoredMutedServerFilter(null);
   private pinnedBrainsPayload: SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null = readLocalPinnedBrainsPayload();
   private pinnedLocalWriteSeq = 0;
   private pinnedSyncEpoch = 0;
@@ -1050,16 +1125,68 @@ export class GlobalTaskModeStore {
   }
 
   async fetchSnapshotHttp(): Promise<GlobalTaskSnapshotResponse> {
-    const query = this.state.mutedServerIds.length > 0
-      ? `?mutedServerIds=${encodeURIComponent(this.state.mutedServerIds.join(','))}`
-      : '';
-    const snapshot = await apiFetch<GlobalTaskSnapshotResponse>(`${GLOBAL_TASK_SNAPSHOT_PATH}${query}`);
+    const search = new URLSearchParams();
+    if (this.state.mutedServerIds.length > 0) {
+      search.set('mutedServerIds', this.state.mutedServerIds.join(','));
+    }
+    if (this.state.mutedProjectKeys.length > 0) {
+      search.set('mutedProjectKeys', JSON.stringify(this.state.mutedProjectKeys));
+    }
+    const qs = search.toString();
+    const snapshot = await apiFetch<GlobalTaskSnapshotResponse>(`${GLOBAL_TASK_SNAPSHOT_PATH}${qs ? `?${qs}` : ''}`);
     this.applySnapshot(snapshot);
     return snapshot;
   }
 
   hasExplicitMutedServerFilter(): boolean {
-    return this.hasExplicitMutedFilter || hasStoredMutedServerFilter();
+    return this.hasExplicitMutedFilter || hasStoredMutedServerFilter(this.authScopeKey);
+  }
+
+  private sendFilterFrame(mutedServerIds: readonly string[], mutedProjectKeys: readonly string[]): void {
+    const includeProjects = mutedProjectKeys.length > 0 || this.sentProjectFilter;
+    if (mutedProjectKeys.length > 0) {
+      this.sentProjectFilter = true;
+    } else if (includeProjects) {
+      this.sentProjectFilter = false;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({
+          type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+          mutedServerIds,
+          ...(includeProjects ? { mutedProjectKeys } : {}),
+        }));
+      } catch {
+        // Reconnect sends SET_FILTER cleanly on open.
+      }
+    }
+  }
+
+  setAuthScope(scope: GlobalTaskModeAuthScope | null, options?: { sync?: boolean }): void {
+    const nextScopeKey = buildStoreAuthScopeKey(scope);
+    if (nextScopeKey === this.authScopeKey) return;
+    this.authScopeKey = nextScopeKey;
+    if (nextScopeKey) {
+      migrateLegacyMutedFiltersToScope(nextScopeKey);
+      this.hasExplicitMutedFilter = hasStoredMutedServerFilter(nextScopeKey);
+      const nextMutedServers = loadMutedServerIds(nextScopeKey);
+      const nextMutedProjects = loadMutedProjectKeys(nextScopeKey);
+      this.setState({
+        mutedServerIds: nextMutedServers,
+        mutedProjectKeys: nextMutedProjects,
+      });
+      if (options?.sync !== false) {
+        this.sendFilterFrame(nextMutedServers, nextMutedProjects);
+      }
+    } else {
+      this.hasExplicitMutedFilter = hasStoredMutedServerFilter(null);
+      const nextMutedServers = loadMutedServerIds(null);
+      const nextMutedProjects = loadMutedProjectKeys(null);
+      this.setState({
+        mutedServerIds: nextMutedServers,
+        mutedProjectKeys: nextMutedProjects,
+      });
+    }
   }
 
   private applyMutedFilterState(nextMuted: string[]): void {
@@ -1077,22 +1204,13 @@ export class GlobalTaskModeStore {
       latestBrainTexts: nextLatestBrainTexts,
     });
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      try {
-        this.ws.send(JSON.stringify({
-          type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
-          mutedServerIds: nextMuted,
-        }));
-      } catch {
-        // Reconnect sends SET_FILTER cleanly on open.
-      }
-    }
+    this.sendFilterFrame(nextMuted, this.state.mutedProjectKeys);
   }
 
   setMutedServerIds(mutedServerIds: readonly string[]): void {
     const nextMuted = [...new Set(mutedServerIds.map((id) => id.trim()).filter(Boolean))];
     this.hasExplicitMutedFilter = true;
-    writeStorageJson(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY, nextMuted);
+    writeStorageJson(mutedServersStorageKeyForScope(this.authScopeKey), nextMuted);
     this.applyMutedFilterState(nextMuted);
   }
 
@@ -1123,8 +1241,11 @@ export class GlobalTaskModeStore {
 
   setMutedProjectKeys(projectKeys: readonly string[]): void {
     const nextMuted = [...new Set(projectKeys.map((key) => key.trim()).filter(Boolean))];
-    writeStorageJson(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY, nextMuted);
-    this.setState({ mutedProjectKeys: nextMuted });
+    writeStorageJson(mutedProjectsStorageKeyForScope(this.authScopeKey), nextMuted);
+    this.setState({
+      mutedProjectKeys: nextMuted,
+    });
+    this.sendFilterFrame(this.state.mutedServerIds, nextMuted);
   }
 
   toggleMutedProject(projectKey: string): void {
@@ -1294,10 +1415,15 @@ export class GlobalTaskModeStore {
     this.nextCloudDocEditorGeneration = 0;
     this.brainTextOrder = [];
     this.hasExplicitMutedFilter = false;
+    this.sentProjectFilter = false;
+    const hadAuthScope = this.authScopeKey !== null;
+    this.authScopeKey = null;
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
-        localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
+        if (!hadAuthScope) {
+          localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
+          localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
+        }
         localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
         localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);
       }
@@ -1386,14 +1512,7 @@ export class GlobalTaskModeStore {
       }
       this.reconnectAttempts = 0;
       this.setState({ connected: true, connecting: false, error: null });
-      try {
-        ws.send(JSON.stringify({
-          type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
-          mutedServerIds: this.state.mutedServerIds,
-        }));
-      } catch {
-        // close event handles reconnect
-      }
+      this.sendFilterFrame(this.state.mutedServerIds, this.state.mutedProjectKeys);
       for (const [docId, entries] of this.cloudDocSubscriptions.entries()) {
         const preferred = this.pickPreferredCloudDocEntry(entries);
         if (preferred) {
@@ -1485,10 +1604,21 @@ export class GlobalTaskModeStore {
     if (frame.type === GLOBAL_TASK_MODE_MSG.BRAIN_TEXT) {
       const event = frame.event;
       if (!event || !event.eventId || this.state.mutedServerIds.includes(event.serverId)) return;
+      const key = brainKey(event.serverId, event.sessionName);
+      if (this.state.mutedProjectKeys.includes(key)) return;
+      if (this.state.snapshotSeq > 0) {
+        const srv = this.state.servers.find((s) => s.id === event.serverId);
+        if (!srv) return;
+        const hasLiveBrain = this.state.brains.some((b) => brainKey(b.serverId, b.sessionName) === key);
+        if (!hasLiveBrain) {
+          const serverHasExplicitBrains = this.state.brains.some((b) => b.serverId === event.serverId);
+          if (serverHasExplicitBrains || srv.accessScope === 'session_share') return;
+          if (!this.state.tasks.some((t) => brainKey(t.serverId, t.brainSession) === key)) return;
+        }
+      }
       if (this.seenBrainEventIds.has(event.eventId)) return;
       this.rememberBrainEventId(event.eventId);
 
-      const key = brainKey(event.serverId, event.sessionName);
       const nextMap = { ...this.state.latestBrainTexts, [key]: event };
       this.brainTextOrder = [...this.brainTextOrder.filter((k) => k !== key), key];
       while (this.brainTextOrder.length > MAX_BRAIN_TEXT_CACHE_ENTRIES) {
@@ -1625,24 +1755,39 @@ export class GlobalTaskModeStore {
   private applySnapshot(snapshot: GlobalTaskSnapshotResponse): void {
     const now = Date.now();
     const mutedSet = new Set(this.state.mutedServerIds);
-    const allowedServerIds = new Set((snapshot.servers ?? []).map((s) => s.id));
-    const tasks = sortGlobalTaskCards(
-      (snapshot.tasks ?? []).filter((t) => !mutedSet.has(t.serverId) && isGlobalTaskWithinSyncWindow(t, now)),
-    );
-    const brains = (snapshot.brains ?? []).filter((b) => !mutedSet.has(b.serverId));
+    const mutedProjectSet = new Set(this.state.mutedProjectKeys);
     const servers = snapshot.servers ?? [];
+    const allowedServerById = new Map(servers.map((s) => [s.id, s]));
+    const brains = (snapshot.brains ?? []).filter((b) => !mutedSet.has(b.serverId));
+    const allowedBrainKeys = new Set(brains.map((b) => brainKey(b.serverId, b.sessionName)));
+    const serversWithBrains = new Set((snapshot.brains ?? []).map((b) => b.serverId));
+    const tasks = sortGlobalTaskCards(
+      (snapshot.tasks ?? []).filter((t) =>
+        !mutedSet.has(t.serverId)
+        && !mutedProjectSet.has(brainKey(t.serverId, t.brainSession))
+        && isGlobalTaskWithinSyncWindow(t, now),
+      ),
+    );
+    const allowedTaskBrainKeys = new Set(tasks.map((t) => brainKey(t.serverId, t.brainSession)));
     const nextLatestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
     const nextBrainTextOrder: string[] = [];
+    const isAllowedBrainText = (event: GlobalTaskBrainTextEvent): boolean => {
+      const srv = allowedServerById.get(event.serverId);
+      if (!srv) return false;
+      const bKey = brainKey(event.serverId, event.sessionName);
+      if (mutedSet.has(event.serverId) || mutedProjectSet.has(bKey)) return false;
+      if (allowedBrainKeys.has(bKey)) return true;
+      if (serversWithBrains.has(event.serverId) || srv.accessScope === 'session_share') return false;
+      return allowedTaskBrainKeys.has(bKey);
+    };
     for (const key of this.brainTextOrder) {
       const event = this.state.latestBrainTexts[key];
-      if (!event) continue;
-      if (!allowedServerIds.has(event.serverId) || mutedSet.has(event.serverId)) continue;
+      if (!event || !isAllowedBrainText(event)) continue;
       nextLatestBrainTexts[key] = event;
       nextBrainTextOrder.push(key);
     }
     for (const [key, event] of Object.entries(this.state.latestBrainTexts)) {
-      if (nextLatestBrainTexts[key]) continue;
-      if (!allowedServerIds.has(event.serverId) || mutedSet.has(event.serverId)) continue;
+      if (nextLatestBrainTexts[key] || !isAllowedBrainText(event)) continue;
       nextLatestBrainTexts[key] = event;
       nextBrainTextOrder.push(key);
     }
@@ -1669,6 +1814,13 @@ export class GlobalTaskModeStore {
 }
 
 export const globalTaskModeStore = new GlobalTaskModeStore();
+
+export function setGlobalTaskModeAuthScope(
+  scope: GlobalTaskModeAuthScope | null,
+  options?: { sync?: boolean },
+): void {
+  globalTaskModeStore.setAuthScope(scope, options);
+}
 
 export function clearGlobalTaskModeSessionState(): void {
   globalTaskModeStore.clearSessionState();
