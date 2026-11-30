@@ -908,11 +908,34 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     enterprisePlugin.registerRoutes(app as unknown as Hono<{ Bindings: Env; Variables: any }>, buildEnterpriseHostDeps());
   }
 
-  app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
+  app.get('/health', async (c) => {
+    let dbOk = true;
+    if (c.req.query('deep') === '1' || c.req.query('db') === '1') {
+      try {
+        if (c.env.DB && typeof c.env.DB.queryOne === 'function') {
+          await c.env.DB.queryOne('SELECT 1');
+        }
+      } catch {
+        dbOk = false;
+      }
+    }
+    return c.json({ ok: dbOk, ts: Date.now() }, dbOk ? 200 : 503);
+  });
 
-  app.get('/readyz', (c) => {
+  app.get('/readyz', async (c) => {
     if (isEnterpriseDrainRequested()) {
       return c.json({ ok: false, status: 'draining' }, 503);
+    }
+    let dbOk = true;
+    try {
+      if (c.env.DB && typeof c.env.DB.queryOne === 'function') {
+        await c.env.DB.queryOne('SELECT 1');
+      }
+    } catch {
+      dbOk = false;
+    }
+    if (!dbOk) {
+      return c.json({ ok: false, status: 'db_unavailable' }, 503);
     }
     return c.json({ ok: true, status: 'ready', ts: Date.now() });
   });
