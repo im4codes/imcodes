@@ -6,6 +6,7 @@ export interface EnterpriseUserSummary {
   enterpriseName: string;
   slug: string;
   role: EnterpriseMemberRole;
+  managedDepartmentIds?: string[];
 }
 
 export interface PasswordChangeRequest {

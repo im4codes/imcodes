@@ -17,6 +17,7 @@ export const MACHINE_GROUP_INVALIDATION = {
 } as const;
 export interface MachineGroupInvalidationScope {
   teamId?: string;
+  teamIds?: string[];
   serverId?: string;
   actorId?: string;
 }

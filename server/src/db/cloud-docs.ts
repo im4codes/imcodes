@@ -31,6 +31,10 @@ import {
   sanitizeCloudDocAiSummary,
 } from '../../../shared/cloud-docs.js';
 import { packCloudSkillDocsIndex } from '../../../shared/memory-recall-format.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamMemberships,
+} from '../security/effective-team-membership.js';
 
 /** Maximum ancestor folder hops walked when resolving folder-inherited share ACLs. */
 const CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH = 64;
@@ -848,8 +852,33 @@ function pickGrantFromShares(
 }
 
 async function getUserTeamMap(db: Database, userId: string): Promise<Map<string, string>> {
-  const teams = await listUserTeamsForCloudDocs(db, userId);
-  return new Map(teams.map((t) => [t.id, t.name]));
+  if (!isEffectiveTeamMembershipPluginActive()) {
+    const teams = await listUserTeamsForCloudDocs(db, userId);
+    return new Map(teams.map((t) => [t.id, t.name]));
+  }
+  const memberships = await resolveEffectiveTeamMemberships(db, userId);
+  const map = new Map<string, string>();
+  const missingNameIds: string[] = [];
+  for (const membership of memberships) {
+    if (membership.teamName) {
+      map.set(membership.teamId, membership.teamName);
+    } else {
+      missingNameIds.push(membership.teamId);
+    }
+  }
+  if (missingNameIds.length > 0) {
+    const teamRows = await db.query<{ id: string; name: string }>(
+      'SELECT id, name FROM teams WHERE id = ANY($1::text[])',
+      [missingNameIds],
+    );
+    for (const row of teamRows) {
+      if (row?.id) map.set(row.id, row.name ?? row.id);
+    }
+    for (const id of missingNameIds) {
+      if (!map.has(id)) map.set(id, id);
+    }
+  }
+  return map;
 }
 
 export async function listUserTeamsForCloudDocs(

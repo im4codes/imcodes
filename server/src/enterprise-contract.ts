@@ -63,6 +63,26 @@ export interface EnterpriseSchemaCompat {
   maxSupportedEeMigration: number;
 }
 
+export interface EffectiveTeamMembership {
+  teamId: string;
+  role: 'owner' | 'admin' | 'member';
+  direct: boolean;
+  teamName?: string;
+}
+
+export interface TeamHierarchyScope {
+  ancestorTeamIds: string[];
+  descendantTeamIds: string[];
+}
+
+export interface EnrichedTeamItem {
+  id: string;
+  name: string;
+  role: string;
+  parentTeamId?: string | null;
+  displayPath?: string;
+}
+
 export interface EnterpriseHostDeps {
   requireAuth: typeof import('./security/authorization.js').requireAuth;
   requireUserStatusChecks: {
@@ -115,6 +135,13 @@ export interface EnterpriseServerPlugin {
   ) => Promise<{ allowed: true } | { allowed: false; status: 403 | 409; error: string }>;
   canUseExternalAuth?: (db: Database, userId: string) => Promise<boolean>;
   canUserSelfDelete?: (db: Database, userId: string) => Promise<boolean>;
+  resolveEffectiveTeamMemberships?: (db: Database, userId: string) => Promise<EffectiveTeamMembership[]>;
+  resolveTeamHierarchyScope?: (db: Database, teamId: string) => Promise<TeamHierarchyScope>;
+  enrichTeamList?: (
+    db: Database,
+    userId: string,
+    teams: Array<{ id: string; name: string; role: string }>,
+  ) => Promise<EnrichedTeamItem[]>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

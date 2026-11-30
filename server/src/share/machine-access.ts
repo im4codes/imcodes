@@ -2,8 +2,14 @@ import type { Database } from '../db/client.js';
 import { activeUserExistsSql } from '../security/user-status.js';
 import {
   getServerPrivateDeviceBlock,
+  resolveNonSoloSourceMachineGroupTeamIds,
   sharesCommonMachineGroupWithSourceSql,
+  sharesCommonMachineGroupWithTeamIdsSql,
 } from '../security/server-share-boundary.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 import {
   NODE_ROLE,
   type MachineAccessRole,
@@ -130,7 +136,25 @@ const CAN_MANAGE_A_MACHINE_GROUP = machineGroupMembershipSql('$2', true);
  */
 const ACTIVE_ACCOUNTS_ACCESS_PREDICATE = `${activeUserExistsSql('$1')} AND ${activeUserExistsSql('s.user_id')}`;
 
-const CONTROLLED_MACHINE_ACCESS_SELECT = `
+function buildControlledMachineAccessSelect(options?: {
+  allTeamIdsParam?: string;
+  managementTeamIdsParam?: string;
+}): string {
+  const memberPredicate = options?.allTeamIdsParam
+    ? `EXISTS (
+         SELECT 1 FROM machine_groups mg
+          WHERE mg.server_id = s.id
+            AND mg.team_id = ANY(${options.allTeamIdsParam}::text[])
+       )`
+    : IS_MEMBER_OF_A_MACHINE_GROUP;
+  const managePredicate = options?.managementTeamIdsParam
+    ? `EXISTS (
+         SELECT 1 FROM machine_groups mg
+          WHERE mg.server_id = s.id
+            AND mg.team_id = ANY(${options.managementTeamIdsParam}::text[])
+       )`
+    : machineGroupMembershipSql('$1', true);
+  return `
   SELECT s.id, s.user_id, s.node_id, s.ref_name, s.display_name, s.status, s.node_role, s.host_server_id,
          s.last_heartbeat_at, s.exec_enabled, s.os, s.arch, s.abi_profile, s.daemon_version, s.revoked_at,
          s.auto_unlock_configured, s.controlled_capabilities,
@@ -157,7 +181,7 @@ const CONTROLLED_MACHINE_ACCESS_SELECT = `
          -- a team; a direct execute grant wins ties for provenance.
          CASE WHEN s.user_id = $1 THEN FALSE ELSE COALESCE(effective_access.exec_granted, FALSE) END AS exec_granted,
          CASE WHEN s.user_id = $1 THEN TRUE
-           WHEN (effective_access.role IS NULL OR effective_access.role = 'participant') AND ${machineGroupMembershipSql('$1', true)} THEN TRUE
+           WHEN (effective_access.role IS NULL OR effective_access.role = 'participant') AND ${managePredicate} THEN TRUE
            ELSE FALSE END AS can_rename,
          effective_access.expires_at AS access_expires_at
     FROM servers s
@@ -182,12 +206,15 @@ const CONTROLLED_MACHINE_ACCESS_SELECT = `
           UNION ALL
           SELECT 'participant', 'group'::text, FALSE, NULL,
                  2, 1, 0
-           WHERE s.user_id <> $1 AND ${IS_MEMBER_OF_A_MACHINE_GROUP}
+           WHERE s.user_id <> $1 AND ${memberPredicate}
         ) candidate
        ORDER BY candidate.role_rank DESC, candidate.execute_rank DESC, candidate.source_rank DESC
        LIMIT 1
     ) effective_access ON TRUE
 `;
+}
+
+const CONTROLLED_MACHINE_ACCESS_SELECT = buildControlledMachineAccessSelect();
 
 /**
  * Resolve current DB-authoritative access to one controlled node.
@@ -202,6 +229,23 @@ export async function resolveControlledMachineAccess(
   serverId: string,
   now: number,
 ): Promise<ControlledMachineAccessRow | null> {
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const { allTeamIds, managementTeamIds } = await resolveEffectiveTeamIds(db, userId);
+    const select = buildControlledMachineAccessSelect({
+      allTeamIdsParam: '$5',
+      managementTeamIdsParam: '$6',
+    });
+    return db.queryOne<ControlledMachineAccessRow>(
+      `${select}
+        WHERE s.id = $3
+          AND s.node_role = $4
+          AND s.revoked_at IS NULL
+          AND ${ACTIVE_ACCOUNTS_ACCESS_PREDICATE}
+          AND (s.user_id = $1 OR effective_access.role IS NOT NULL)
+        LIMIT 1`,
+      [userId, now, serverId, NODE_ROLE.CONTROLLED, allTeamIds, managementTeamIds],
+    );
+  }
   return db.queryOne<ControlledMachineAccessRow>(
     `${CONTROLLED_MACHINE_ACCESS_SELECT}
       WHERE s.id = $3
@@ -254,7 +298,39 @@ export async function resolveControlledMachineReadActors(
           OR ${machineGroupMembershipSql('actor.id')})`,
     [serverId, actors, now, NODE_ROLE.CONTROLLED],
   );
-  return new Set(rows.map((row) => row.actor_id));
+  const permitted = new Set(rows.map((row) => row.actor_id));
+  if (isEffectiveTeamMembershipPluginActive() && permitted.size < actors.length) {
+    const missingActors = [...new Set(actors)].filter((actorId) => actorId && !permitted.has(actorId));
+    if (missingActors.length > 0) {
+      const serverGroupRows = await db.query<{ team_id: string }>(
+        `SELECT mg.team_id
+           FROM servers s
+           JOIN machine_groups mg ON mg.server_id = s.id
+          WHERE s.id = $1
+            AND s.node_role = $2
+            AND s.revoked_at IS NULL
+            AND ${activeUserExistsSql('s.user_id')}`,
+        [serverId, NODE_ROLE.CONTROLLED],
+      );
+      const serverTeamSet = new Set(serverGroupRows.map((row) => row.team_id));
+      if (serverTeamSet.size > 0) {
+        const activeMissingRows = await db.query<{ actor_id: string }>(
+          `SELECT actor.id AS actor_id
+             FROM users actor
+            WHERE actor.id = ANY($1::text[])
+              AND ${activeUserExistsSql('actor.id')}`,
+          [missingActors],
+        );
+        for (const activeRow of activeMissingRows) {
+          const { allTeamIds } = await resolveEffectiveTeamIds(db, activeRow.actor_id);
+          if (allTeamIds.some((teamId) => serverTeamSet.has(teamId))) {
+            permitted.add(activeRow.actor_id);
+          }
+        }
+      }
+    }
+  }
+  return permitted;
 }
 
 /**
@@ -284,6 +360,20 @@ export async function resolveControlledMachineManagementAccess(
   if (!access) return null;
   if (access.access_role === 'owner' && access.access_source === 'owner') return access;
   if (scope !== 'rename') return null;
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const { managementTeamIds } = await resolveEffectiveTeamIds(db, userId);
+    if (managementTeamIds.length === 0) return null;
+    const manager = await db.queryOne<{ present: number }>(
+      `SELECT 1 AS present
+         FROM servers s
+         JOIN machine_groups mg ON mg.server_id = s.id
+        WHERE s.id = $1
+          AND mg.team_id = ANY($2::text[])
+        LIMIT 1`,
+      [serverId, managementTeamIds],
+    );
+    return manager ? access : null;
+  }
   const manager = await db.queryOne<{ present: number }>(
     `SELECT 1 AS present FROM servers s
       WHERE s.id = $1
@@ -307,6 +397,22 @@ export async function resolveRemoteDesktopHostAccess(
   serverId: string,
   now: number,
 ): Promise<ControlledMachineAccessRow | null> {
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const { allTeamIds, managementTeamIds } = await resolveEffectiveTeamIds(db, userId);
+    const select = buildControlledMachineAccessSelect({
+      allTeamIdsParam: '$4',
+      managementTeamIdsParam: '$5',
+    });
+    return db.queryOne<ControlledMachineAccessRow>(
+      `${select}
+        WHERE s.id = $3
+          AND s.revoked_at IS NULL
+          AND ${ACTIVE_ACCOUNTS_ACCESS_PREDICATE}
+          AND (s.user_id = $1 OR effective_access.role IS NOT NULL)
+        LIMIT 1`,
+      [userId, now, serverId, allTeamIds, managementTeamIds],
+    );
+  }
   return db.queryOne<ControlledMachineAccessRow>(
     `${CONTROLLED_MACHINE_ACCESS_SELECT}
       WHERE s.id = $3
@@ -345,6 +451,44 @@ export async function listAccessibleControlledMachines(
     && await getServerPrivateDeviceBlock(db, sourceId, userId)
     ? sourceId
     : null;
+  const useEffectiveTeams = isEffectiveTeamMembershipPluginActive();
+  const effectiveIds = useEffectiveTeams ? await resolveEffectiveTeamIds(db, userId) : null;
+  const nonSoloSourceTeamIds = excludePrivateSourceId
+    ? await resolveNonSoloSourceMachineGroupTeamIds(db, excludePrivateSourceId, userId)
+    : null;
+  if (effectiveIds || nonSoloSourceTeamIds !== null) {
+    const params: unknown[] = [userId, now, NODE_ROLE.CONTROLLED, limit, operableOnly, excludePrivateSourceId];
+    let allTeamIdsParam: string | undefined;
+    let managementTeamIdsParam: string | undefined;
+    if (effectiveIds) {
+      allTeamIdsParam = `$${params.push(effectiveIds.allTeamIds)}`;
+      managementTeamIdsParam = `$${params.push(effectiveIds.managementTeamIds)}`;
+    }
+    const commonGroupPredicate = nonSoloSourceTeamIds !== null
+      ? sharesCommonMachineGroupWithTeamIdsSql('s.id', `$${params.push(nonSoloSourceTeamIds)}`)
+      : sharesCommonMachineGroupWithSourceSql('s.id', '$6::text', '$1');
+    const select = buildControlledMachineAccessSelect({
+      allTeamIdsParam,
+      managementTeamIdsParam,
+    });
+    return db.query<ControlledMachineAccessRow>(
+      `${select}
+        WHERE s.node_role = $3
+          AND s.revoked_at IS NULL
+          AND ${ACTIVE_ACCOUNTS_ACCESS_PREDICATE}
+          AND (s.user_id = $1 OR effective_access.role IS NOT NULL)
+          AND (NOT $5::boolean OR s.user_id = $1 OR effective_access.role = 'participant')
+          AND (
+            $6::text IS NULL
+            OR s.user_id <> $1
+            OR s.id = $6::text
+            OR ${commonGroupPredicate}
+          )
+        ORDER BY s.display_name NULLS LAST, s.id
+        LIMIT $4`,
+      params,
+    );
+  }
   return db.query<ControlledMachineAccessRow>(
     `${CONTROLLED_MACHINE_ACCESS_SELECT}
       WHERE s.node_role = $3

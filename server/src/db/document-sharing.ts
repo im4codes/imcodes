@@ -3,6 +3,11 @@ import { verifyAuthenticationResponse } from '@simplewebauthn/server';
 import type { Database } from './client.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import { resolveServerMembershipRole } from '../security/authorization.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+  resolveEffectiveTeamMemberships,
+} from '../security/effective-team-membership.js';
 import { USER_STATUS, isUserStatusActive } from '../../../shared/user-status.js';
 
 /**
@@ -572,16 +577,43 @@ export async function listDocumentsSharedWithUser(
     [now, userId],
   );
   const hasGroupCandidate = rows.some((r) => parseTeamShareTargetUserId(r.target_user_id) !== null);
-  const userTeamRows = hasGroupCandidate
-    ? await db.query<{ team_id: string; name: string }>(
+  const userTeamNames = new Map<string, string>();
+  if (hasGroupCandidate) {
+    if (isEffectiveTeamMembershipPluginActive()) {
+      const memberships = await resolveEffectiveTeamMemberships(db, userId);
+      const missingNameIds: string[] = [];
+      for (const m of memberships) {
+        if (m.teamName) {
+          userTeamNames.set(m.teamId, m.teamName);
+        } else {
+          missingNameIds.push(m.teamId);
+        }
+      }
+      if (missingNameIds.length > 0) {
+        const teamRows = await db.query<{ id: string; name: string }>(
+          'SELECT id, name FROM teams WHERE id = ANY($1::text[])',
+          [missingNameIds],
+        );
+        for (const row of teamRows) {
+          if (row?.id) userTeamNames.set(row.id, row.name);
+        }
+        for (const id of missingNameIds) {
+          if (!userTeamNames.has(id)) userTeamNames.set(id, '');
+        }
+      }
+    } else {
+      const userTeamRows = await db.query<{ team_id: string; name: string }>(
         `SELECT tm.team_id, t.name
            FROM team_members tm
            JOIN teams t ON t.id = tm.team_id
           WHERE tm.user_id = $1`,
         [userId],
-      )
-    : [];
-  const userTeamNames = new Map(userTeamRows.map((t) => [t.team_id, t.name]));
+      );
+      for (const t of userTeamRows) {
+        userTeamNames.set(t.team_id, t.name);
+      }
+    }
+  }
 
   const teamMembershipByServer = new Map<string, boolean>();
   const filtered: Array<DbDocumentShareRow & { server_name: string | null }> = [];
@@ -1330,13 +1362,19 @@ export async function resolveEffectiveDocumentAccess(
   const hasGroupCandidate = activeSharesRaw.some(
     (r) => parseTeamShareTargetUserId(r.target_user_id) !== null,
   );
-  const memberTeamRows = hasGroupCandidate
-    ? await db.query<{ team_id: string }>(
+  const memberTeamSet = new Set<string>();
+  if (hasGroupCandidate) {
+    if (isEffectiveTeamMembershipPluginActive()) {
+      const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+      for (const id of allTeamIds) memberTeamSet.add(id);
+    } else {
+      const memberTeamRows = await db.query<{ team_id: string }>(
         'SELECT team_id FROM team_members WHERE user_id = $1',
         [userId],
-      )
-    : [];
-  const memberTeamSet = new Set(memberTeamRows.map((row) => row.team_id));
+      );
+      for (const row of memberTeamRows) memberTeamSet.add(row.team_id);
+    }
+  }
 
   const hasWildcardCandidate = activeSharesRaw.some(
     (r) => r.target_user_id === '*' && r.target_user_id !== userId && r.redeemed_by_user_id !== userId,

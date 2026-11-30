@@ -41,6 +41,10 @@ import { listAccessibleControlledMachines } from '../share/machine-access.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { PUSH_STREAM_KEEPALIVE_MS, PUSH_STREAM_MAX_BUFFERED_CHUNKS, pushStreamHub, type PushStreamCredential } from '../services/push-stream-hub.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 
 export const pushRoutes = new Hono<{
   Bindings: Env;
@@ -523,26 +527,45 @@ export interface PushPayload {
   suppressDesktopPush?: boolean;
 }
 
-async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
+export async function getAccessiblePushServerIds(db: Database, userId: string): Promise<string[]> {
   // Only needed when user.push_enabled_server_ids is null (auto-default enables
   // push iff the user has exactly one accessible server). Fetch at most 2 distinct
   // IDs per side instead of loading full server rows and 5,000+ controlled hosts.
+  const fullServersQuery = isEffectiveTeamMembershipPluginActive()
+    ? (async () => {
+        const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+        return db.query<{ id: string }>(
+          `SELECT id FROM (
+             SELECT s.id
+               FROM servers s
+              WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
+             UNION
+             SELECT s.id
+               FROM servers s
+               JOIN machine_groups mg ON mg.server_id = s.id
+              WHERE mg.team_id = ANY($3::text[]) AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
+           ) AS accessible_full
+           LIMIT 2`,
+          [userId, NODE_ROLE.CONTROLLED, allTeamIds],
+        );
+      })()
+    : db.query<{ id: string }>(
+        `SELECT id FROM (
+           SELECT s.id
+             FROM servers s
+            WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
+           UNION
+           SELECT s.id
+             FROM servers s
+             JOIN machine_groups mg ON mg.server_id = s.id
+             JOIN team_members tm ON tm.team_id = mg.team_id
+            WHERE tm.user_id = $1 AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
+         ) AS accessible_full
+         LIMIT 2`,
+        [userId, NODE_ROLE.CONTROLLED],
+      );
   const [fullServerRows, controlledMachines] = await Promise.all([
-    db.query<{ id: string }>(
-      `SELECT id FROM (
-         SELECT s.id
-           FROM servers s
-          WHERE s.user_id = $1 AND s.node_role IS DISTINCT FROM $2
-         UNION
-         SELECT s.id
-           FROM servers s
-           JOIN machine_groups mg ON mg.server_id = s.id
-           JOIN team_members tm ON tm.team_id = mg.team_id
-          WHERE tm.user_id = $1 AND s.user_id != $1 AND s.node_role IS DISTINCT FROM $2
-       ) AS accessible_full
-       LIMIT 2`,
-      [userId, NODE_ROLE.CONTROLLED],
-    ),
+    fullServersQuery,
     listAccessibleControlledMachines(db, userId, Date.now(), 2),
   ]);
   const ids = new Set<string>();

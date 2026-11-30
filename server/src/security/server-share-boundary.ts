@@ -1,4 +1,24 @@
 import type { Database } from '../db/client.js';
+import {
+  expandTeamWithAncestors,
+  expandTeamWithDescendants,
+  isEffectiveTeamMembershipPluginActive,
+  isTeamHierarchyPluginActive,
+  resolveEffectiveTeamIds,
+} from './effective-team-membership.js';
+
+function normalizeBoundaryTeamIds(teamId?: string, teamIds?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [teamId, ...(teamIds ?? [])]) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 /**
  * Determine whether `serverId` is currently exposed to any user other than its owner:
@@ -12,6 +32,48 @@ export async function isSharedOrContributedServer(
 ): Promise<boolean> {
   if (!serverId || typeof (db as { query?: unknown })?.query !== 'function') {
     return false;
+  }
+  if (isTeamHierarchyPluginActive()) {
+    const mgRows = await db.query<{ team_id: string }>(
+      'SELECT team_id FROM machine_groups WHERE server_id = $1',
+      [serverId],
+    );
+    const expandedTeamIds = await expandTeamWithDescendants(
+      db,
+      mgRows.map((row) => row.team_id),
+    );
+    const result = await db.query<{ shared?: boolean }>(
+      `SELECT (
+         EXISTS (
+           SELECT 1 FROM server_shares
+            WHERE server_id = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > $2)
+         )
+         OR EXISTS (
+           SELECT 1 FROM session_shares
+            WHERE server_id = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > $2)
+         )
+         OR EXISTS (
+           SELECT 1 FROM sub_session_shares
+            WHERE server_id = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > $2)
+         )
+         OR EXISTS (
+           SELECT 1
+             FROM servers s
+             JOIN team_members tm ON tm.team_id = ANY($3::text[])
+            WHERE s.id = $1
+              AND tm.user_id <> s.user_id
+         )
+       ) AS shared`,
+      [serverId, now, expandedTeamIds],
+    ) as unknown;
+    const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ shared?: boolean }> })?.rows;
+    return Boolean(rows?.[0]?.shared);
   }
   const result = await db.query<{ shared?: boolean }>(
     `SELECT (
@@ -62,6 +124,48 @@ export async function isWholeServerShareUser(
   if (!serverId || !userId || typeof (db as { query?: unknown })?.query !== 'function') {
     return false;
   }
+  if (isTeamHierarchyPluginActive()) {
+    const mgRows = await db.query<{ team_id: string }>(
+      'SELECT team_id FROM machine_groups WHERE server_id = $1',
+      [serverId],
+    );
+    const expandedTeamIds = await expandTeamWithDescendants(
+      db,
+      mgRows.map((row) => row.team_id),
+    );
+    const result = await db.query<{ shared?: boolean }>(
+      `SELECT (
+         EXISTS (
+           SELECT 1 FROM server_shares
+            WHERE server_id = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > $2)
+         )
+         OR EXISTS (
+           SELECT 1 FROM session_shares
+            WHERE server_id = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > $2)
+         )
+         OR EXISTS (
+           SELECT 1 FROM sub_session_shares
+            WHERE server_id = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > $2)
+         )
+         OR EXISTS (
+           SELECT 1
+             FROM servers s
+             JOIN team_members tm ON tm.team_id = ANY($3::text[])
+            WHERE s.id = $1
+              AND tm.user_id <> s.user_id
+         )
+       ) AS shared`,
+      [serverId, now, expandedTeamIds],
+    ) as unknown;
+    const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ shared?: boolean }> })?.rows;
+    return Boolean(rows?.[0]?.shared);
+  }
   const result = await db.query<{ shared?: boolean }>(
     `SELECT EXISTS (
        SELECT 1
@@ -85,7 +189,7 @@ export async function isWholeServerShareUser(
  */
 export async function pauseRevokedSharedCronJobs(
   db: Database,
-  input: { serverId?: string; userId?: string; teamId?: string; now?: number },
+  input: { serverId?: string; userId?: string; teamId?: string; teamIds?: string[]; now?: number },
 ): Promise<void> {
   if (typeof (db as { execute?: unknown })?.execute !== 'function') return;
   const now = input.now ?? Date.now();
@@ -105,7 +209,59 @@ export async function pauseRevokedSharedCronJobs(
     );
     return;
   }
-  if (input.teamId && input.userId) {
+  const revokedTeamIds = normalizeBoundaryTeamIds(input.teamId, input.teamIds);
+  if (revokedTeamIds.length > 0 && input.userId) {
+    if (isTeamHierarchyPluginActive() || isEffectiveTeamMembershipPluginActive()) {
+      const expandedRevokedTeamIds = await expandTeamWithAncestors(db, revokedTeamIds);
+      if (isEffectiveTeamMembershipPluginActive()) {
+        const { allTeamIds: remainingTeamIds } = await resolveEffectiveTeamIds(db, input.userId);
+        await db.execute(
+          `UPDATE cron_jobs
+              SET status = 'paused',
+                  updated_at = $3
+            WHERE status IN ('active', 'idle')
+              AND id IN (
+                SELECT p.job_id
+                  FROM cron_job_provenance p
+                  JOIN machine_groups mg ON mg.server_id = p.server_id
+                 WHERE mg.team_id = ANY($1::text[])
+                   AND p.creator_user_id = $2
+                   AND p.shared = TRUE
+                   AND NOT EXISTS (
+                     SELECT 1
+                       FROM machine_groups mg_keep
+                      WHERE mg_keep.server_id = p.server_id
+                        AND mg_keep.team_id = ANY($4::text[])
+                   )
+              )`,
+          [expandedRevokedTeamIds, input.userId, now, remainingTeamIds],
+        );
+      } else {
+        await db.execute(
+          `UPDATE cron_jobs
+              SET status = 'paused',
+                  updated_at = $3
+            WHERE status IN ('active', 'idle')
+              AND id IN (
+                SELECT p.job_id
+                  FROM cron_job_provenance p
+                  JOIN machine_groups mg ON mg.server_id = p.server_id
+                 WHERE mg.team_id = ANY($1::text[])
+                   AND p.creator_user_id = $2
+                   AND p.shared = TRUE
+                   AND NOT EXISTS (
+                     SELECT 1
+                       FROM machine_groups mg_keep
+                       JOIN team_members tm ON tm.team_id = mg_keep.team_id
+                      WHERE mg_keep.server_id = p.server_id
+                        AND tm.user_id = $2
+                   )
+              )`,
+          [expandedRevokedTeamIds, input.userId, now],
+        );
+      }
+      return;
+    }
     await db.execute(
       `UPDATE cron_jobs
           SET status = 'paused',
@@ -115,11 +271,11 @@ export async function pauseRevokedSharedCronJobs(
             SELECT p.job_id
               FROM cron_job_provenance p
               JOIN machine_groups mg ON mg.server_id = p.server_id
-             WHERE mg.team_id = $1
+             WHERE mg.team_id = ANY($1::text[])
                AND p.creator_user_id = $2
                AND p.shared = TRUE
           )`,
-      [input.teamId, input.userId, now],
+      [revokedTeamIds, input.userId, now],
     );
   }
 }
@@ -138,6 +294,23 @@ export async function canManageOwnPrivateDevicePolicy(
   if (!serverId || !userId || typeof (db as { query?: unknown })?.query !== 'function') {
     return false;
   }
+  const useEffectiveTeams = isEffectiveTeamMembershipPluginActive();
+  const teamIds = useEffectiveTeams ? (await resolveEffectiveTeamIds(db, userId)).allTeamIds : null;
+  const teamBranchSql = teamIds !== null
+    ? `EXISTS (
+                SELECT 1
+                  FROM machine_groups mg
+                 WHERE mg.server_id = s.id
+                   AND mg.team_id = ANY($4::text[])
+              )`
+    : `EXISTS (
+                SELECT 1
+                  FROM machine_groups mg
+                  JOIN team_members tm ON tm.team_id = mg.team_id
+                 WHERE mg.server_id = s.id
+                   AND tm.user_id = $2
+              )`;
+  const params = teamIds !== null ? [serverId, userId, now, teamIds] : [serverId, userId, now];
   const result = await db.query<{ allowed?: boolean }>(
     `SELECT EXISTS (
        SELECT 1
@@ -148,13 +321,7 @@ export async function canManageOwnPrivateDevicePolicy(
           AND s.revoked_at IS NULL
           AND (
             s.user_id = $2
-            OR EXISTS (
-              SELECT 1
-                FROM machine_groups mg
-                JOIN team_members tm ON tm.team_id = mg.team_id
-               WHERE mg.server_id = s.id
-                 AND tm.user_id = $2
-            )
+            OR ${teamBranchSql}
             OR EXISTS (
               SELECT 1
                 FROM server_shares ss
@@ -181,7 +348,7 @@ export async function canManageOwnPrivateDevicePolicy(
             )
           )
      ) AS allowed`,
-    [serverId, userId, now],
+    params,
   ) as unknown;
   const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ allowed?: boolean }> })?.rows;
   return Boolean(rows?.[0]?.allowed);
@@ -279,6 +446,66 @@ export function sharesCommonMachineGroupWithSourceSql(
   )`;
 }
 
+export function sharesCommonMachineGroupWithTeamIdsSql(
+  targetServerExpr: string,
+  allowedTeamIdsExpr: string,
+): string {
+  return `EXISTS (
+    SELECT 1
+      FROM machine_groups mg_tgt
+     WHERE mg_tgt.server_id = ${targetServerExpr}
+       AND mg_tgt.team_id = ANY(${allowedTeamIdsExpr}::text[])
+  )`;
+}
+
+/**
+ * When the team-hierarchy hook is active, pre-resolve which machine-group team IDs
+ * attached to `sourceServerId` (or its active controlled nodes) contain at least one
+ * non-`actingUserId` member directly OR in any descendant sub-department.
+ * Returns `null` in public edition so callers can stay on their single-query SQL path.
+ */
+export async function resolveNonSoloSourceMachineGroupTeamIds(
+  db: Database,
+  sourceServerId: string,
+  actingUserId: string,
+): Promise<string[] | null> {
+  if (!isTeamHierarchyPluginActive()) return null;
+  if (!sourceServerId || !actingUserId || typeof (db as { query?: unknown })?.query !== 'function') {
+    return [];
+  }
+  const sourceGroups = await db.query<{ team_id: string }>(
+    `SELECT DISTINCT mg_src.team_id
+       FROM machine_groups mg_src
+      WHERE mg_src.server_id = $1
+         OR EXISTS (
+           SELECT 1
+             FROM servers link_src
+            WHERE link_src.id = mg_src.server_id
+              AND link_src.host_server_id = $1
+              AND link_src.revoked_at IS NULL
+         )`,
+    [sourceServerId],
+  );
+  const nonSoloTeamIds: string[] = [];
+  for (const row of sourceGroups) {
+    const teamId = row?.team_id?.trim();
+    if (!teamId) continue;
+    const searchTeamIds = await expandTeamWithDescendants(db, [teamId]);
+    const other = await db.queryOne<{ present: number }>(
+      `SELECT 1 AS present
+         FROM team_members tm
+        WHERE tm.team_id = ANY($1::text[])
+          AND tm.user_id <> $2
+        LIMIT 1`,
+      [searchTeamIds, actingUserId],
+    );
+    if (other) {
+      nonSoloTeamIds.push(teamId);
+    }
+  }
+  return nonSoloTeamIds;
+}
+
 /**
  * Batch lookup of `targetServerIds` that are blocked for `actingUserId` on `sourceServerId`:
  * when `(sourceServerId, actingUserId)` has `block_private_devices = true`, returns every
@@ -306,15 +533,26 @@ export async function findBlockedPrivateDeviceServerIds(
   if (!await getServerPrivateDeviceBlock(db, sourceServerId, input.actingUserId)) {
     return new Set();
   }
-  const rows = await db.query<{ id: string }>(
-    `SELECT s.id
-       FROM servers s
-      WHERE s.id = ANY($1::text[])
-        AND s.user_id = $2
-        AND s.id <> $3
-        AND NOT (${sharesCommonMachineGroupWithSourceSql('s.id', '$3', '$2')})`,
-    [uniqueTargets, input.actingUserId, sourceServerId],
-  );
+  const nonSoloSourceTeamIds = await resolveNonSoloSourceMachineGroupTeamIds(db, sourceServerId, input.actingUserId);
+  const rows = nonSoloSourceTeamIds !== null
+    ? await db.query<{ id: string }>(
+        `SELECT s.id
+           FROM servers s
+          WHERE s.id = ANY($1::text[])
+            AND s.user_id = $2
+            AND s.id <> $3
+            AND NOT (${sharesCommonMachineGroupWithTeamIdsSql('s.id', '$4')})`,
+        [uniqueTargets, input.actingUserId, sourceServerId, nonSoloSourceTeamIds],
+      )
+    : await db.query<{ id: string }>(
+        `SELECT s.id
+           FROM servers s
+          WHERE s.id = ANY($1::text[])
+            AND s.user_id = $2
+            AND s.id <> $3
+            AND NOT (${sharesCommonMachineGroupWithSourceSql('s.id', '$3', '$2')})`,
+        [uniqueTargets, input.actingUserId, sourceServerId],
+      );
   const rowList = Array.isArray(rows) ? rows : ((rows as { rows?: Array<{ id: string }> })?.rows ?? []);
   return new Set(rowList.map((r) => r.id));
 }

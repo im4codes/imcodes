@@ -15,6 +15,10 @@ import { insertControlledServerWithNodeId } from '../services/controlled-node-id
 import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
 import { nextSessionValidAfter } from '../security/user-status.js';
 import { publishAccountRevocationTx } from '../ws/account-watch.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -727,14 +731,28 @@ export async function getServersByUserId(db: Database, userId: string): Promise<
   // Through group membership, which lives in its own table because a machine
   // can be in several groups. DISTINCT because matching more than one of them
   // must not list the same machine twice.
-  const teamRows = await db.query<DbServer>(
-    `SELECT DISTINCT ON (s.id, s.created_at) s.* FROM servers s
-     JOIN machine_groups mg ON mg.server_id = s.id
-     JOIN team_members tm ON tm.team_id = mg.team_id
-     WHERE tm.user_id = $1 AND s.user_id != $2
-     ORDER BY s.created_at DESC, s.id`,
-    [userId, userId],
-  );
+  let teamRows: DbServer[];
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const { allTeamIds } = await resolveEffectiveTeamIds(db, userId);
+    teamRows = allTeamIds.length > 0
+      ? await db.query<DbServer>(
+          `SELECT DISTINCT ON (s.id, s.created_at) s.* FROM servers s
+           JOIN machine_groups mg ON mg.server_id = s.id
+           WHERE mg.team_id = ANY($1::text[]) AND s.user_id != $2
+           ORDER BY s.created_at DESC, s.id`,
+          [allTeamIds, userId],
+        )
+      : [];
+  } else {
+    teamRows = await db.query<DbServer>(
+      `SELECT DISTINCT ON (s.id, s.created_at) s.* FROM servers s
+       JOIN machine_groups mg ON mg.server_id = s.id
+       JOIN team_members tm ON tm.team_id = mg.team_id
+       WHERE tm.user_id = $1 AND s.user_id != $2
+       ORDER BY s.created_at DESC, s.id`,
+      [userId, userId],
+    );
+  }
 
   const seen = new Set<string>();
   const servers: DbServer[] = [];

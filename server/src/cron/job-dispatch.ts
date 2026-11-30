@@ -17,6 +17,7 @@ import {
 } from '../db/tab-sharing.js';
 import { resolveServerMemberAccessOrShareDeny, resolveHttpShareAccessForCoveredSession } from '../routes/share-http-auth.js';
 import { isWholeServerShareUser } from '../security/server-share-boundary.js';
+import { expandTeamWithDescendants } from '../security/effective-team-membership.js';
 import {
   issueOwnerMachineAuthorityForSession,
   issueSharedMachineAuthorityForSession,
@@ -614,7 +615,7 @@ async function areJobPrincipalsActive(
   return true;
 }
 
-async function lockSharedAuthorizationRowsForClaim(
+export async function lockSharedAuthorizationRowsForClaim(
   tx: Database,
   serverId: string,
   userIds: string[],
@@ -641,9 +642,10 @@ async function lockSharedAuthorizationRowsForClaim(
     ? [...new Set(groupRows.map((row) => row.team_id).filter((id): id is string => typeof id === 'string' && id.length > 0))]
     : [];
   if (teamIds.length > 0) {
+    const lockTeamIds = await expandTeamWithDescendants(tx, teamIds);
     await tx.query(
       'SELECT team_id, user_id FROM team_members WHERE team_id = ANY($1::text[]) AND user_id = ANY($2::text[]) FOR SHARE',
-      [teamIds, userIds],
+      [lockTeamIds, userIds],
     );
   }
 }

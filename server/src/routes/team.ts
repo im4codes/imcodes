@@ -45,7 +45,7 @@ export const teamRoutes = new Hono<{ Bindings: Env; Variables: { userId: string;
 // GET /api/team — list teams accessible to the authenticated user
 teamRoutes.get('/', requireAuth(), async (c) => {
   const userId = c.get('userId' as never) as string;
-  const teams = await c.env.DB.query<{ id: string; name: string; role: string }>(
+  const directTeams = await c.env.DB.query<{ id: string; name: string; role: string }>(
     `SELECT t.id, t.name, tm.role
      FROM teams t
      JOIN team_members tm ON tm.team_id = t.id
@@ -53,6 +53,10 @@ teamRoutes.get('/', requireAuth(), async (c) => {
      ORDER BY t.name ASC`,
     [userId],
   );
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const teams = plugin?.enrichTeamList
+    ? await plugin.enrichTeamList(c.env.DB, userId, directTeams)
+    : directTeams;
   return c.json({ teams });
 });
 

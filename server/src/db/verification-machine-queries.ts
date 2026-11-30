@@ -1,5 +1,9 @@
 import type { Database } from './client.js';
-import { sharesCommonMachineGroupWithSourceSql } from '../security/server-share-boundary.js';
+import {
+  resolveNonSoloSourceMachineGroupTeamIds,
+  sharesCommonMachineGroupWithSourceSql,
+  sharesCommonMachineGroupWithTeamIdsSql,
+} from '../security/server-share-boundary.js';
 import type {
   VerificationMachineKind,
   VerificationMachineProfile,
@@ -63,7 +67,7 @@ const LIST_COLUMNS = `id, scope, scope_key,
   kind, target, enabled, revision, created_at, updated_at,
   last_verified_at, last_verification_status, source`;
 
-const EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL = (sourceParam: string) => `
+const EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL = (sourceParam: string, nonSoloTeamIdsParam?: string) => `
   (
     ${sourceParam}::text IS NULL
     OR kind <> 'controlled_node'
@@ -77,7 +81,9 @@ const EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL = (sourceParam: string) => `
          )
          AND s.user_id = $1
          AND s.id <> ${sourceParam}::text
-         AND NOT (${sharesCommonMachineGroupWithSourceSql('s.id', `${sourceParam}::text`, '$1')})
+         AND NOT (${nonSoloTeamIdsParam
+           ? sharesCommonMachineGroupWithTeamIdsSql('s.id', nonSoloTeamIdsParam)
+           : sharesCommonMachineGroupWithSourceSql('s.id', `${sourceParam}::text`, '$1')})
     )
   )
 `;
@@ -98,6 +104,20 @@ export async function listVerificationMachinesPage(
   );
   const cursor = options?.cursor ?? null;
   const sourceServerId = options?.excludePrivateControlledOnSourceServerId?.trim() || null;
+  const nonSoloSourceTeamIds = sourceServerId
+    ? await resolveNonSoloSourceMachineGroupTeamIds(db, sourceServerId, userId)
+    : null;
+  const params: unknown[] = [
+    userId,
+    options?.projectKey ?? null,
+    limit + 1,
+    cursor ? cursor.bucket : null,
+    cursor?.scopeKey ?? '',
+    cursor?.alias ?? '',
+    cursor?.id ?? '',
+    sourceServerId,
+  ];
+  const nonSoloTeamIdsParam = nonSoloSourceTeamIds !== null ? `$${params.push(nonSoloSourceTeamIds)}` : undefined;
   const rows = await db.query<VerificationMachineRow>(
     `WITH listed AS (
        SELECT ${LIST_COLUMNS},
@@ -108,7 +128,7 @@ export async function listVerificationMachinesPage(
               END AS sort_bucket
          FROM verification_machine_profiles
         WHERE user_id = $1
-          AND ${EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL('$8')}
+          AND ${EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL('$8', nonSoloTeamIdsParam)}
      )
      SELECT id, scope, scope_key, alias, kind, target, enabled, revision,
             created_at, updated_at, last_verified_at, last_verification_status, source,
@@ -117,16 +137,7 @@ export async function listVerificationMachinesPage(
       WHERE ($4::int IS NULL OR (sort_bucket, scope_key, alias, id) > ($4::int, $5::text, $6::text, $7::text))
       ORDER BY sort_bucket ASC, scope_key ASC, alias ASC, id ASC
       LIMIT $3`,
-    [
-      userId,
-      options?.projectKey ?? null,
-      limit + 1,
-      cursor ? cursor.bucket : null,
-      cursor?.scopeKey ?? '',
-      cursor?.alias ?? '',
-      cursor?.id ?? '',
-      sourceServerId,
-    ],
+    params,
   );
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
@@ -164,15 +175,20 @@ export async function listVerificationMachines(
     return all;
   }
   const sourceServerId = options?.excludePrivateControlledOnSourceServerId?.trim() || null;
+  const nonSoloSourceTeamIds = sourceServerId
+    ? await resolveNonSoloSourceMachineGroupTeamIds(db, sourceServerId, userId)
+    : null;
+  const params: unknown[] = [userId, projectKey ?? null, VERIFICATION_MACHINE_LIMITS.MAX_ITEMS + 1, sourceServerId];
+  const nonSoloTeamIdsParam = nonSoloSourceTeamIds !== null ? `$${params.push(nonSoloSourceTeamIds)}` : undefined;
   const rows = await db.query<VerificationMachineRow>(
     `SELECT ${LIST_COLUMNS}
        FROM verification_machine_profiles
       WHERE user_id = $1
         AND (scope = 'user' OR ($2::text IS NOT NULL AND scope = 'project' AND scope_key = $2))
-        AND ${EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL('$4')}
+        AND ${EXCLUDE_PRIVATE_CONTROLLED_TARGETS_SQL('$4', nonSoloTeamIdsParam)}
       ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END, alias ASC, id ASC
       LIMIT $3`,
-    [userId, projectKey ?? null, VERIFICATION_MACHINE_LIMITS.MAX_ITEMS + 1, sourceServerId],
+    params,
   );
   return rows.map(mapRow);
 }

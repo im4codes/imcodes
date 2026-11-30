@@ -24,6 +24,10 @@ import { evaluateUserAccess, loadUserAccess } from './user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
 import { enforceDaemonTokenRoute } from './daemon-token-policy.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from './effective-team-membership.js';
 
 export type Role = 'owner' | 'admin' | 'member' | 'unauthenticated';
 
@@ -526,6 +530,25 @@ async function resolveServerGroupMembershipRole(
   serverId: string,
   userId: string,
 ): Promise<ServerRole> {
+  if (isEffectiveTeamMembershipPluginActive()) {
+    const { membershipByTeamId } = await resolveEffectiveTeamIds(db, userId);
+    if (membershipByTeamId.size === 0) return 'none';
+    const groupRows = await db.query<{ team_id: string }>(
+      'SELECT team_id FROM machine_groups WHERE server_id = $1',
+      [serverId],
+    );
+    let best: ServerRole = 'none';
+    for (const row of groupRows) {
+      const membership = membershipByTeamId.get(row.team_id);
+      if (!membership) continue;
+      if (membership.role === 'owner' || membership.role === 'admin') {
+        return 'admin';
+      }
+      best = 'member';
+    }
+    return best;
+  }
+
   // Through any group this machine is in. A machine can be in several, so the
   // strongest role across all of them decides -- being a plain member of one
   // group must not cancel out running another that holds the same machine.
