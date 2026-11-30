@@ -213,12 +213,13 @@ import {
 } from '../message-pin-navigation.js';
 import {
   deriveSdkSubagentStatusRows,
+  type SdkSubagentAggregationResult,
   type SdkSubagentDiagnostic,
   type SdkSubagentStatusRow,
 } from '../timeline/sdk-subagent-aggregator.js';
 import {
-  deriveLiveAssignmentStatuses,
   liveAssignmentStatusesKey,
+  parseLiveAssignmentStatusEvent,
   type LiveAssignmentStatus,
 } from '../timeline/supervision-assignment-status.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
@@ -566,9 +567,11 @@ function getLatestRecentMemoryProblemPreview(
   events: TimelineEvent[],
   sessionId: string | null | undefined,
   relatedToEventId: string | null | undefined,
+  minSearchIndex = 0,
 ): string | null {
   if (!sessionId || !relatedToEventId) return null;
-  for (let i = events.length - 1; i >= 0; i--) {
+  const floorIndex = Math.max(0, minSearchIndex);
+  for (let i = events.length - 1; i >= floorIndex; i--) {
     const event = events[i];
     if (event.type !== 'memory.context') continue;
     const payload = event.payload as unknown as Partial<MemoryContextTimelinePayload>;
@@ -1191,6 +1194,8 @@ interface DerivedViewTail {
   items: ViewItem[];
   /** Where the window started in `events`; 0 means the whole history. */
   windowStartIndex: number;
+  /** Sliced (and optionally localized) events for `windowStartIndex..events.length`. */
+  windowEvents: TimelineEvent[];
 }
 
 /** Extra items derived beyond what the caller shows, absorbing window-edge artefacts. */
@@ -1211,6 +1216,7 @@ function buildViewItemsTail(
   events: TimelineEvent[],
   showToolCalls: boolean,
   wantItems: number,
+  localizeEvent?: (event: TimelineEvent) => TimelineEvent,
 ): DerivedViewTail {
   // Every exit below is a numeric comparison, and every comparison against NaN
   // is false — a non-finite want would therefore loop forever, on the main
@@ -1224,7 +1230,9 @@ function buildViewItemsTail(
   let windowSize = Math.min(events.length, Math.max(target * VIEW_TAIL_EVENTS_PER_ITEM, 200));
   for (let pass = 0; pass < VIEW_TAIL_MAX_WIDENING_PASSES; pass += 1) {
     const startIndex = Math.max(0, events.length - windowSize);
-    const items = buildViewItems(startIndex === 0 ? events : events.slice(startIndex), showToolCalls);
+    const rawSlice = startIndex === 0 ? events : events.slice(startIndex);
+    const windowEvents = localizeEvent ? rawSlice.map(localizeEvent) : rawSlice;
+    const items = buildViewItems(windowEvents, showToolCalls);
     // A folded run touching the left edge may have started before this window.
     // Widen until the first visible item is not foldable (or history begins),
     // otherwise a 700-row restored run would display only the last 200 count.
@@ -1233,13 +1241,14 @@ function buildViewItemsTail(
       && (items[0].type === 'supervision-status-run' || supervisionStatusCandidate(items[0]) !== null);
     // Enough, or there is nothing older to widen into.
     if ((items.length >= target && !foldRunTouchesWindowStart) || startIndex === 0) {
-      return { items, windowStartIndex: startIndex };
+      return { items, windowStartIndex: startIndex, windowEvents };
     }
     // A tool-heavy stretch can collapse hundreds of events into a handful of
     // items, so widening by a constant factor rather than a constant count.
     windowSize = Math.min(events.length, windowSize * 4);
   }
-  return { items: buildViewItems(events, showToolCalls), windowStartIndex: 0 };
+  const windowEvents = localizeEvent ? events.map(localizeEvent) : events;
+  return { items: buildViewItems(windowEvents, showToolCalls), windowStartIndex: 0, windowEvents };
 }
 
 /** Test seam for the windowed derivation; production goes through the memo. */
@@ -1247,8 +1256,9 @@ export function __buildViewItemsTailForTests(
   events: TimelineEvent[],
   showToolCalls: boolean,
   wantItems: number,
-): { items: ViewItem[]; windowStartIndex: number } {
-  return buildViewItemsTail(events, showToolCalls, wantItems);
+  localizeEvent?: (event: TimelineEvent) => TimelineEvent,
+): { items: ViewItem[]; windowStartIndex: number; windowEvents: TimelineEvent[] } {
+  return buildViewItemsTail(events, showToolCalls, wantItems, localizeEvent);
 }
 
 
@@ -2188,13 +2198,37 @@ function SdkAgentsGlyph() {
   );
 }
 
-function hasSdkSubagentTimelineEvent(events: readonly TimelineEvent[]): boolean {
-  return events.some((event) => {
-    if (event.type !== 'tool.call' && event.type !== 'tool.result') return false;
-    const detail = event.payload?.detail;
-    return Boolean(detail && typeof detail === 'object' && !Array.isArray(detail)
-      && (detail as { kind?: unknown }).kind === SDK_SUBAGENT_DETAIL_KIND);
-  });
+function isSdkSubagentTimelineEvent(event: TimelineEvent): boolean {
+  if (event.type !== 'tool.call' && event.type !== 'tool.result') return false;
+  const detail = event.payload?.detail;
+  return Boolean(detail && typeof detail === 'object' && !Array.isArray(detail)
+    && (detail as { kind?: unknown }).kind === SDK_SUBAGENT_DETAIL_KIND);
+}
+
+function scanTimelineControlSignals(events: readonly TimelineEvent[]): {
+  hasSdkAgentEvents: boolean;
+  assignmentStatusesSignature: string;
+} {
+  let hasSdkAgentEvents = false;
+  let latestAssignments: Map<string, LiveAssignmentStatus> | null = null;
+  for (let i = 0; i < events.length; i += 1) {
+    const event = events[i];
+    if (!hasSdkAgentEvents && isSdkSubagentTimelineEvent(event)) {
+      hasSdkAgentEvents = true;
+      continue;
+    }
+    const assignment = parseLiveAssignmentStatusEvent(event);
+    if (!assignment) continue;
+    if (!latestAssignments) latestAssignments = new Map();
+    const previous = latestAssignments.get(assignment.assignmentId);
+    if (!previous || assignment.ts >= previous.ts) {
+      latestAssignments.set(assignment.assignmentId, { status: assignment.status, ts: assignment.ts });
+    }
+  }
+  return {
+    hasSdkAgentEvents,
+    assignmentStatusesSignature: latestAssignments ? liveAssignmentStatusesKey(latestAssignments) : '[]',
+  };
 }
 
 function SdkAgentsPanel({
@@ -3127,6 +3161,12 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
 }
 
 const EMPTY_ID_SET: ReadonlySet<string> = new Set();
+const EMPTY_LIVE_ASSIGNMENT_STATUSES: ReadonlyMap<string, LiveAssignmentStatus> = new Map();
+const EMPTY_SDK_SUBAGENT_STATUS: SdkSubagentAggregationResult = {
+  rows: [],
+  runningCount: 0,
+  diagnostics: [],
+};
 
 function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, sessions, onScrollBottomFn, preview, visible = true, onPreviewFile, onCloudDocClick, onRemoteDesktopClick, ws, onInsertPath, workdir, onViewRepo, serverId, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, messagePinsEnabled = false, hideFilePanel = false, hideTaskPairPanel = false, onAskAnswer }: Props) {
   recordPerfRender('ChatView');
@@ -3202,10 +3242,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         }
       : undefined
   ), [onAskAnswer, recordSubmittedAskAnswer]);
-  const askAnswerMap = useMemo(
-    () => resolveAskQuestionAnswerMap(events, submittedAskAnswers),
-    [events, submittedAskAnswers],
-  );
   const dockedAskQuestionsOverride = useMemo(
     () => (activeAskQuestionEvent?.type === 'tool.call' && trailingAskQuestion?.questions
       ? normalizeAskQuestionsPayload(trailingAskQuestion.questions)
@@ -3373,13 +3409,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (classifyUserMessageOrigin(p) !== CHAT_MESSAGE_ORIGINS.USER) continue;
       const text = typeof p.text === 'string' ? p.text : '';
       if (!text.trim()) continue;
-      return { eventId: e.eventId, text, ts: e.ts, actorLabel: formatSharedActorLabel(t, p.sharedActor) };
+      return { eventId: e.eventId, text, ts: e.ts, index: i, actorLabel: formatSharedActorLabel(t, p.sharedActor) };
     }
     return null;
   }, [events, t]);
   const recentMemoryProblemPreview = useMemo(
-    () => getLatestRecentMemoryProblemPreview(events, sessionId, lastSentUserMessage?.eventId),
-    [events, sessionId, lastSentUserMessage?.eventId],
+    () => getLatestRecentMemoryProblemPreview(events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index ?? 0),
+    [events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index],
   );
   const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentUserMessage?.text ?? '';
   const pinnedCompactPreviewText = useMemo(() => {
@@ -3809,8 +3845,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // choice is hypothetical and the prompt would be confusing. Mirrors the
   // exact set the show_tool_calls preference governs in `buildViewItems`.
   const hasToolEvents = useMemo(
-    () => events.some((e) => TOOL_LIKE_EVENT_TYPES.has(e.type)),
-    [events],
+    () => (showToolCallsUndecided && !preview ? events.some((e) => TOOL_LIKE_EVENT_TYPES.has(e.type)) : false),
+    [events, showToolCallsUndecided, preview],
   );
   const showFirstTimeChooser = showToolCallsUndecided && hasToolEvents && !preview;
   const handleChooserPickDeveloper = useCallback(() => {
@@ -3819,14 +3855,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const handleChooserPickSimple = useCallback(() => {
     void showToolCallsPref.save(false);
   }, [showToolCallsPref]);
-  const hasSdkAgentEvents = useMemo(() => hasSdkSubagentTimelineEvent(events), [events]);
+  const timelineControlSignals = useMemo(() => scanTimelineControlSignals(events), [events]);
+  const hasSdkAgentEvents = timelineControlSignals.hasSdkAgentEvents;
   // Keyed by content so assistant blocks re-render only when a status changes.
-  const liveAssignmentStatusesSignature = useMemo(
-    () => liveAssignmentStatusesKey(deriveLiveAssignmentStatuses(events)),
-    [events],
-  );
+  const liveAssignmentStatusesSignature = timelineControlSignals.assignmentStatusesSignature;
   const liveAssignmentStatuses = useMemo(
-    () => new Map<string, LiveAssignmentStatus>(JSON.parse(liveAssignmentStatusesSignature) as Array<[string, LiveAssignmentStatus]>),
+    () => (liveAssignmentStatusesSignature === '[]'
+      ? EMPTY_LIVE_ASSIGNMENT_STATUSES
+      : new Map<string, LiveAssignmentStatus>(JSON.parse(liveAssignmentStatusesSignature) as Array<[string, LiveAssignmentStatus]>)),
     [liveAssignmentStatusesSignature],
   );
   const [sdkAgentsTickActive, setSdkAgentsTickActive] = useState(false);
@@ -3841,8 +3877,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }
   const sdkAgentsNow = visible && sdkAgentsTickActive ? sdkAgentsTickerNow : sdkAgentsEventNowRef.current;
   const sdkAgentsStatus = useMemo(
-    () => deriveSdkSubagentStatusRows(events, sdkAgentsNow),
-    [events, sdkAgentsNow],
+    () => (hasSdkAgentEvents ? deriveSdkSubagentStatusRows(events, sdkAgentsNow) : EMPTY_SDK_SUBAGENT_STATUS),
+    [events, hasSdkAgentEvents, sdkAgentsNow],
   );
   const runningAgentsCount = sdkAgentsStatus.runningCount;
   const hasAgentsStatusRows = sdkAgentsStatus.rows.length > 0 || sdkAgentsStatus.diagnostics.length > 0;
@@ -4054,20 +4090,26 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       : events),
     [preview, events],
   );
-  const sourceEvents = useMemo(
-    () => rawSourceEvents.map((event) => localizeDaemonUserNoticeEvent(event, t)),
-    [rawSourceEvents, t, i18n?.resolvedLanguage],
+  const localizeTimelineEvent = useCallback(
+    (event: TimelineEvent) => localizeDaemonUserNoticeEvent(event, t),
+    [t, i18n?.resolvedLanguage],
   );
   const effectiveRenderLimit = preview ? PREVIEW_RENDER_ITEM_LIMIT : renderItemLimit;
   // Derived from a window of recent events, not the whole session: the renderer
   // only ever shows `effectiveRenderLimit` items, and deriving thousands to
   // discard all but a hundred was the largest per-update cost in a long
-  // conversation. See `buildViewItemsTail`.
+  // conversation. See `buildViewItemsTail`. Daemon notices are localized only
+  // on the sliced window events rather than copying the full history on every chunk.
   const derivedTail = useMemo(
-    () => buildViewItemsTail(sourceEvents, showToolCalls, effectiveRenderLimit),
-    [sourceEvents, showToolCalls, effectiveRenderLimit],
+    () => buildViewItemsTail(rawSourceEvents, showToolCalls, effectiveRenderLimit, localizeTimelineEvent),
+    [rawSourceEvents, showToolCalls, effectiveRenderLimit, localizeTimelineEvent],
   );
   const viewItems = derivedTail.items;
+  const windowEvents = derivedTail.windowEvents;
+  const askAnswerMap = useMemo(
+    () => resolveAskQuestionAnswerMap(windowEvents, submittedAskAnswers),
+    [windowEvents, submittedAskAnswers],
+  );
   const assistantBlockTextById = useMemo(() => {
     const map = new Map<string, string>();
     for (const item of viewItems) {
@@ -4125,18 +4167,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     if (loading || loadingOlder || refreshing || !!historyGap) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of sourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of rawSourceEvents) recordSeenTaskPairEvent(ev);
       return;
     }
     if (!autoReadStateRef.current.seeded) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of sourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of rawSourceEvents) recordSeenTaskPairEvent(ev);
       autoReadStateRef.current.seeded = true;
       return;
     }
 
-    const sourceEventById = new Map<string, TimelineEvent>();
-    for (const ev of sourceEvents) sourceEventById.set(ev.eventId, ev);
+    const windowEventById = new Map<string, TimelineEvent>();
+    for (const ev of windowEvents) windowEventById.set(ev.eventId, ev);
 
     const previousMaxTs = autoReadStateRef.current.maxTs;
     let nextMaxTs = previousMaxTs;
@@ -4171,7 +4213,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (ts > nextMaxTs) nextMaxTs = ts;
       const rawText = hadSeenPrefix
         ? unseenIds
-          .map((eid) => sourceEventById.get(eid))
+          .map((eid) => windowEventById.get(eid))
           .filter((ev): ev is TimelineEvent => !!ev)
           .map((ev) => projectAssistantEventForDisplay(ev).text)
           .filter(Boolean)
@@ -4184,7 +4226,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     }
 
-    for (const ev of sourceEvents) {
+    for (const ev of rawSourceEvents) {
       if (ev.type !== TASK_PAIR_TIMELINE_EVENT) continue;
       const announcement = formatTaskPairTtsAnnouncement(t, ev.payload);
       if (!announcement) continue;
@@ -4208,7 +4250,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         void speakText(entry.text, { messageId: entry.id, lang: locale, queue: true });
       }
     }
-  }, [viewItems, sourceEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
+  }, [viewItems, windowEvents, rawSourceEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
   /** Loaded history the derivation window left out entirely. */
   const hasOlderOutsideWindow = derivedTail.windowStartIndex > 0;
   /**
@@ -4223,13 +4265,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
    * the effect below absorbs them as already-counted instead.
    */
   const finalVisibleEventIds = useMemo(
-    () => getFinalVisibleEventIds(
-      derivedTail.windowStartIndex === 0
-        ? sourceEvents
-        : sourceEvents.slice(derivedTail.windowStartIndex),
-      showToolCalls,
-    ),
-    [sourceEvents, showToolCalls, derivedTail.windowStartIndex],
+    () => getFinalVisibleEventIds(windowEvents, showToolCalls),
+    [windowEvents, showToolCalls],
   );
   const previousWindowStartRef = useRef(derivedTail.windowStartIndex);
   useEffect(() => {

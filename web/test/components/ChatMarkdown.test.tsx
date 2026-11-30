@@ -1,5 +1,5 @@
-import { describe, it, expect, vi } from 'vitest';
-import { fireEvent, render, waitFor } from '@testing-library/preact';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 
 // ChatMarkdown's CodeBlock uses react-i18next for the per-block copy button's
 // tooltip. The runtime build aliases react → preact/compat via @preact/preset-vite,
@@ -17,6 +17,7 @@ vi.mock('react-i18next', () => ({
 
 import { ChatMarkdown } from '../../src/components/ChatMarkdown';
 import { RICH_TEXT_ENHANCEMENT_CHAR_LIMIT } from '../../src/chat-render-limits';
+import { STREAMING_MARKDOWN_REFRESH_MS } from '../../src/streaming-markdown';
 
 describe('ChatMarkdown', () => {
   it('adds preview and direct actions to detected loopback links when the preview host is available', () => {
@@ -1161,5 +1162,83 @@ describe('streaming render mode', () => {
       Array.from(brainLocalPaths.container.querySelectorAll('.chat-path-link')).map((el) => el.textContent),
     ).toEqual(['/tmp/报告：最终版.pdf', '/opt/app/example.com/config.json']);
     expect(brainLocalPaths.container.querySelectorAll('.chat-dl-btn')).toHaveLength(2);
+  });
+
+  describe('streaming throttle timing', () => {
+    afterEach(() => {
+      cleanup();
+      vi.useRealTimers();
+    });
+
+    it('commits streaming updates synchronously once the refresh window has elapsed', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      const { container, rerender } = render(<ChatMarkdown text="**first**" streaming />);
+      expect(container.textContent).toContain('first');
+
+      vi.advanceTimersByTime(STREAMING_MARKDOWN_REFRESH_MS);
+      rerender(<ChatMarkdown text="**first** **second**" streaming />);
+      expect(container.textContent).toContain('second');
+    });
+
+    it('coalesces burst chunks inside the refresh interval and flushes the trailing chunk at the deadline', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      const { container, rerender } = render(<ChatMarkdown text="start" streaming />);
+
+      act(() => {
+        vi.advanceTimersByTime(10);
+      });
+      rerender(<ChatMarkdown text="start **chunk1**" streaming />);
+      expect(container.textContent).toContain('chunk1');
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      rerender(<ChatMarkdown text="start **chunk1** **chunk2**" streaming />);
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      rerender(<ChatMarkdown text="start **chunk1** **chunk2** **tail**" streaming />);
+      expect(container.textContent).not.toContain('tail');
+
+      act(() => {
+        vi.advanceTimersByTime(STREAMING_MARKDOWN_REFRESH_MS - 41);
+      });
+      expect(container.textContent).not.toContain('tail');
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(container.textContent).toContain('tail');
+    });
+
+    it('cancels any pending throttle timer and commits immediately when streaming ends', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+
+      const { container, rerender } = render(<ChatMarkdown text="start" streaming />);
+      rerender(<ChatMarkdown text="start **first**" streaming />);
+      expect(container.textContent).toContain('first');
+
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      rerender(<ChatMarkdown text="start **first** **pending**" streaming />);
+      expect(container.textContent).not.toContain('pending');
+
+      rerender(<ChatMarkdown text="start **first** **final**" streaming={false} />);
+      expect(container.textContent).toContain('final');
+      expect(container.textContent).not.toContain('pending');
+
+      act(() => {
+        vi.advanceTimersByTime(STREAMING_MARKDOWN_REFRESH_MS * 2);
+      });
+      expect(container.textContent).toContain('final');
+      expect(container.textContent).not.toContain('pending');
+    });
   });
 });

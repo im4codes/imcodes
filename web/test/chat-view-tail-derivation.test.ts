@@ -246,3 +246,36 @@ it('widens the tail when last-sent navigation targets an item outside 60 rows', 
   // load path rather than fabricating an index.
   expect(__computeRevealRenderItemLimitForTests(items, 'not-loaded', 60)).toBe(60);
 });
+
+describe('windowed event localization in buildViewItemsTail', () => {
+  it('localizes only the bounded tail window on large timelines and localizes older events when widened', () => {
+    const events = mixedSession(2_000);
+    const lastIdx = events.length - 1;
+    events[0] = { ...events[0]!, type: 'assistant.text', payload: { text: 'raw-old' } };
+    events[1] = { ...events[1]!, type: 'user.message', payload: { text: 'old-anchor' } };
+    events[lastIdx - 1] = { ...events[lastIdx - 1]!, type: 'user.message', payload: { text: 'tail-anchor' } };
+    events[lastIdx] = { ...events[lastIdx]!, type: 'assistant.text', payload: { text: 'raw-tail' } };
+    const oldTargetId = events[0]!.eventId;
+    const tailTargetId = events[lastIdx]!.eventId;
+
+    const localize = vi.fn((event: TimelineEvent) => (
+      event.eventId === oldTargetId || event.eventId === tailTargetId
+        ? { ...event, payload: { ...event.payload, text: `loc:${String(event.payload.text)}` } }
+        : event
+    ));
+
+    const tail = __buildViewItemsTailForTests(events, true, 60, localize);
+    expect(tail.windowStartIndex).toBeGreaterThan(0);
+    expect(localize).toHaveBeenCalledTimes(events.length - tail.windowStartIndex);
+    expect(tail.windowEvents).toHaveLength(events.length - tail.windowStartIndex);
+    expect(tail.items.some((item) => item.text?.includes('loc:raw-tail'))).toBe(true);
+    expect(tail.windowEvents.some((event) => event.payload.text === 'loc:raw-tail')).toBe(true);
+    expect(tail.items.some((item) => item.text?.includes('loc:raw-old'))).toBe(false);
+
+    localize.mockClear();
+    const widened = __buildViewItemsTailForTests(events, true, events.length, localize);
+    expect(widened.windowStartIndex).toBe(0);
+    expect(localize).toHaveBeenCalledTimes(events.length);
+    expect(widened.items.some((item) => item.text?.includes('loc:raw-old'))).toBe(true);
+  });
+});

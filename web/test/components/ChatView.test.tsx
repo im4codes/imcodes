@@ -3901,4 +3901,116 @@ describe('ChatView', () => {
     const assistantLinks = Array.from(container.querySelectorAll('.chat-assistant .chat-path-link')).map((el) => el.textContent);
     expect(assistantLinks).toEqual(['src/foo/bar.ts', '/var/log/app.log']);
   });
+
+  it('localizes tail daemon notices, resolves tail ask.question answers, and short-circuits empty tool/agent scans', () => {
+    const baseEvents = Array.from({ length: 240 }, (_, idx) => ({
+      eventId: `hist-${idx + 1}`,
+      type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 1_700_000_000_000 + idx * 100,
+      epoch: 1,
+      seq: idx + 1,
+      sessionId: 'deck_windowed_ops',
+      source: 'daemon',
+      confidence: 'high',
+      payload: idx === 0
+        ? {
+            text: 'Raw old notice outside window',
+            streaming: false,
+            automation: true,
+            automationKind: 'supervision-warning',
+            noticeCode: DAEMON_USER_NOTICE_CODE.SUPERVISION_HUMAN_INPUT_BLOCKER,
+            noticeParams: {},
+          }
+        : { text: `History message ${idx + 1}`, streaming: false },
+    }));
+
+    const tailEvents = [
+      ...baseEvents,
+      {
+        eventId: 'tail-notice',
+        type: 'assistant.text',
+        ts: 1_700_000_100_000,
+        epoch: 1,
+        seq: 241,
+        sessionId: 'deck_windowed_ops',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          text: '⚠️ Automation returned control because the executing session reported a human-input blocker.',
+          streaming: false,
+          automation: true,
+          automationKind: 'supervision-warning',
+          noticeCode: DAEMON_USER_NOTICE_CODE.SUPERVISION_HUMAN_INPUT_BLOCKER,
+          noticeParams: {},
+        },
+      },
+      {
+        eventId: 'tail-ask',
+        type: 'ask.question',
+        ts: 1_700_000_100_100,
+        epoch: 1,
+        seq: 242,
+        sessionId: 'deck_windowed_ops',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          toolUseId: 'ask-tail-1',
+          questions: [{ question: 'Pick env', options: [{ label: 'Prod' }, { label: 'Staging' }] }],
+        },
+      },
+      {
+        eventId: 'tail-ask-answer',
+        type: 'user.message',
+        ts: 1_700_000_100_200,
+        epoch: 1,
+        seq: 243,
+        sessionId: 'deck_windowed_ops',
+        source: 'user',
+        confidence: 'high',
+        payload: { text: 'Prod' },
+      },
+    ];
+
+    showToolCallsPref.value = null;
+    const { container, rerender } = render(
+      <ChatView
+        events={tailEvents as any}
+        loading={false}
+        sessionId="deck_windowed_ops"
+        onSend={vi.fn()}
+      />,
+    );
+
+    expect(container.textContent).toContain('Localized human-input blocker warning');
+    expect(container.textContent).not.toContain('Raw old notice outside window');
+    expect(container.textContent).toContain('Pick env');
+    expect(container.querySelector('.chat-tool-chooser')).toBeNull();
+    expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
+
+    // Adding a tool call flips hasToolEvents without scanning absent agent events.
+    rerender(
+      <ChatView
+        events={[
+          ...tailEvents,
+          {
+            eventId: 'tail-tool',
+            type: 'tool.call',
+            ts: 1_700_000_100_300,
+            epoch: 1,
+            seq: 244,
+            sessionId: 'deck_windowed_ops',
+            source: 'daemon',
+            confidence: 'high',
+            payload: { tool: 'Read', input: { file_path: 'README.md' } },
+          },
+        ] as any}
+        loading={false}
+        sessionId="deck_windowed_ops"
+        onSend={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector('.chat-tool-chooser')).not.toBeNull();
+    expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
+  });
 });

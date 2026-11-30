@@ -9,7 +9,7 @@
  * - All existing chat CSS classes
  */
 import { h } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Marked, Tokenizer, type Token, type Tokens } from 'marked';
 import { useTranslation } from 'react-i18next';
 import {
@@ -710,23 +710,47 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
   latestTextRef.current = text;
   const timerRef = useRef<number | null>(null);
   const lastAppliedAtRef = useRef(0);
-  useEffect(() => {
+  const cancelPending = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+  useLayoutEffect(() => {
     if (!streaming) {
-      if (timerRef.current !== null) { window.clearTimeout(timerRef.current); timerRef.current = null; }
+      cancelPending();
       setParsedText(text);
       return;
     }
     if (parsedText === text || timerRef.current !== null) return;
-    const wait = Math.max(0, lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS - Date.now());
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      lastAppliedAtRef.current = Date.now();
-      setParsedText(latestTextRef.current);
-    }, wait);
+    const now = Date.now();
+    const deadlineAt = lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS;
+    const wait = deadlineAt - now;
+    if (wait <= 0) {
+      // Throttle window already elapsed: commit synchronously instead of deferring through timers.
+      lastAppliedAtRef.current = now;
+      setParsedText(text);
+      return;
+    }
+    const scheduleFlush = (remaining: number) => {
+      // Step in bounded fractions (<=16ms, tapering to <=2ms near the deadline) so browser
+      // timer coalescing/slack cannot overshoot the 100ms refresh budget.
+      const delay = remaining > 6 ? Math.min(16, Math.max(1, Math.floor(remaining / 3))) : Math.min(2, remaining);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        const firedAt = Date.now();
+        const left = deadlineAt - firedAt;
+        if (left > 0) {
+          scheduleFlush(left);
+          return;
+        }
+        lastAppliedAtRef.current = firedAt;
+        setParsedText(latestTextRef.current);
+      }, delay);
+    };
+    scheduleFlush(wait);
   }, [text, streaming, parsedText]);
-  useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-  }, []);
+  useLayoutEffect(() => cancelPending, []);
   const skipRichTextEnhancement = shouldSkipRichTextEnhancement(text);
   // Final/non-streaming updates must be visible in the same render.
   const effectiveParsedText = streaming ? repairStreamingMarkdown(parsedText) : text;
