@@ -2,16 +2,22 @@
  * OfficePreview — embedded ONLYOFFICE Document Server viewer/collaborative editor
  * with automatic fallback to lazy-loaded local previewers (PDF, DOCX, XLSX).
  */
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   ApiError,
+  buildOnlyOfficeDocWsUrl,
   downloadCloudDocApi,
   fetchCloudDocOnlyOfficeConfig,
+  fetchCloudDocState,
   fetchOnlyOfficeConfig,
+  fetchServerDocState,
   mintCloudDocDownloadUrl,
+  requestOnlyOfficeDocWsTicket,
   type OnlyOfficeConfigResponse,
 } from '../api.js';
+import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
+import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { loadOnlyOfficeScript } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
 import { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry } from '../onlyoffice-zoom.js';
@@ -24,6 +30,53 @@ export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
 export { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry };
 export const COLLABORA_LOAD_TIMEOUT_MS = 15_000;
+export const COLLABORA_RELOAD_UNMOUNT_WAIT_MS = 400;
+
+export type OfficeEditSyncState = 'clean' | 'dirty' | 'syncing_to_server' | 'unknown';
+
+export interface LoadedDocRevision {
+  docVersion?: number;
+  saveSeq?: number;
+  contentSha256?: string;
+}
+
+export function nextEditSyncStateOnEditorChange(
+  current: OfficeEditSyncState,
+  modified: boolean,
+  engine: 'onlyoffice' | 'collabora' = 'onlyoffice',
+): OfficeEditSyncState {
+  if (modified) return 'dirty';
+  if (engine === 'collabora') return 'clean';
+  if (current === 'dirty' || current === 'syncing_to_server' || current === 'unknown') {
+    return 'syncing_to_server';
+  }
+  return current;
+}
+
+export function hasExternalDocRevisionChanged(
+  loaded: LoadedDocRevision | null,
+  remote: LoadedDocRevision,
+): boolean {
+  if (!loaded) return false;
+  if (
+    typeof remote.docVersion === 'number'
+    && typeof loaded.docVersion === 'number'
+    && remote.docVersion !== loaded.docVersion
+  ) {
+    return true;
+  }
+  if (
+    typeof remote.saveSeq === 'number'
+    && typeof loaded.saveSeq === 'number'
+    && remote.saveSeq !== loaded.saveSeq
+  ) {
+    return true;
+  }
+  if (remote.contentSha256 && loaded.contentSha256 && remote.contentSha256 !== loaded.contentSha256) {
+    return true;
+  }
+  return false;
+}
 
 export interface OfficePreviewProps {
   /**
@@ -380,6 +433,11 @@ function OnlyOfficeEmbeddedEditor({
   onAutoFallbackLocal,
   onOpenShare,
   onOnlyOfficeOpened,
+  onEditorReady,
+  onEditorStateChange,
+  externalUpdateBanner,
+  onReloadLatest,
+  onKeepEditing,
   downloadUrl,
   onDownload,
 }: {
@@ -392,6 +450,11 @@ function OnlyOfficeEmbeddedEditor({
   onAutoFallbackLocal?: (reason: string) => void;
   onOpenShare?: () => void;
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
+  onEditorReady?: () => void;
+  onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  externalUpdateBanner?: boolean;
+  onReloadLatest?: () => void;
+  onKeepEditing?: () => void;
   downloadUrl?: string;
   onDownload?: () => void;
 }) {
@@ -407,6 +470,10 @@ function OnlyOfficeEmbeddedEditor({
   const editorGenerationRef = useRef(0);
   const onOnlyOfficeOpenedRef = useRef(onOnlyOfficeOpened);
   onOnlyOfficeOpenedRef.current = onOnlyOfficeOpened;
+  const onEditorReadyRef = useRef(onEditorReady);
+  onEditorReadyRef.current = onEditorReady;
+  const onEditorStateChangeRef = useRef(onEditorStateChange);
+  onEditorStateChangeRef.current = onEditorStateChange;
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const [scriptError, setScriptError] = useState<string | null>(null);
@@ -467,7 +534,7 @@ function OnlyOfficeEmbeddedEditor({
     };
 
     const onWindowMessage = (event: MessageEvent) => {
-      if (editorGenerationRef.current !== generation || readyFired || failedBeforeReady) return;
+      if (editorGenerationRef.current !== generation || failedBeforeReady) return;
       if (event.origin !== targetOrigin) return;
       const frameWin = collaboraIframeRef.current?.contentWindow;
       if (!frameWin || event.source !== frameWin) return;
@@ -482,8 +549,13 @@ function OnlyOfficeEmbeddedEditor({
       if (!payload || typeof payload !== 'object') return;
       const record = payload as { MessageId?: unknown; Values?: unknown };
       const values = record.Values && typeof record.Values === 'object'
-        ? (record.Values as { Status?: unknown; error?: unknown })
+        ? (record.Values as { Status?: unknown; error?: unknown; Modified?: unknown })
         : null;
+      if (record.MessageId === 'Doc_ModifiedStatus' && typeof values?.Modified === 'boolean') {
+        onEditorStateChangeRef.current?.(values.Modified, 'collabora');
+        return;
+      }
+      if (readyFired) return;
       if (
         record.MessageId === 'App_LoadingStatus'
         && (values?.Status === 'Failed' || values?.Status === 'Timeout' || values?.Status === 'Frame_Blocked')
@@ -497,6 +569,7 @@ function OnlyOfficeEmbeddedEditor({
       ) {
         readyFired = true;
         clearLoadTimer();
+        onEditorReadyRef.current?.();
         onOnlyOfficeOpenedRef.current?.({
           mode: modeRef.current,
           fileType: resolvedFileType,
@@ -569,6 +642,9 @@ function OnlyOfficeEmbeddedEditor({
         const prevOnDocumentReady = typeof existingEvents.onDocumentReady === 'function'
           ? (existingEvents.onDocumentReady as (...args: unknown[]) => unknown)
           : undefined;
+        const prevOnDocumentStateChange = typeof existingEvents.onDocumentStateChange === 'function'
+          ? (existingEvents.onDocumentStateChange as (...args: unknown[]) => unknown)
+          : undefined;
         const prevOnError = typeof existingEvents.onError === 'function'
           ? (existingEvents.onError as (...args: unknown[]) => unknown)
           : undefined;
@@ -590,10 +666,22 @@ function OnlyOfficeEmbeddedEditor({
                 return existingResult;
               }
               readyFired = true;
+              onEditorReadyRef.current?.();
               onOnlyOfficeOpenedRef.current?.({
                 mode: modeRef.current,
                 fileType: ooConfig.config?.document?.fileType,
               });
+              return existingResult;
+            },
+            onDocumentStateChange: (...args: unknown[]) => {
+              const existingResult = prevOnDocumentStateChange?.(...args);
+              if (!isStaleInstance()) {
+                const evt = args[0] as { data?: unknown } | boolean | undefined;
+                const modified = typeof evt === 'boolean'
+                  ? evt
+                  : Boolean(evt && typeof evt === 'object' ? evt.data : evt);
+                onEditorStateChangeRef.current?.(modified, 'onlyoffice');
+              }
               return existingResult;
             },
             onError: (...args: unknown[]) => {
@@ -900,6 +988,67 @@ function OnlyOfficeEmbeddedEditor({
         className="office-preview-editor-wrap"
         style={{ flex: '1 1 0', width: '100%', minWidth: 0, minHeight: isFullscreen || isCompactMobile ? 0 : 420, position: 'relative', overflow: 'hidden' }}
       >
+        {externalUpdateBanner && (
+          <div
+            data-testid="office-preview-external-update-banner"
+            role="status"
+            style={{
+              position: 'absolute',
+              top: 8,
+              right: 12,
+              zIndex: 20,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '6px 10px',
+              borderRadius: 6,
+              background: 'rgba(15, 23, 42, 0.94)',
+              border: '1px solid #f59e0b',
+              color: '#fef3c7',
+              fontSize: 12,
+              boxShadow: '0 4px 12px rgba(0, 0, 0, 0.35)',
+            }}
+          >
+            <span>{t('office_preview.external_update_banner', 'Updated externally')}</span>
+            {onReloadLatest && (
+              <button
+                type="button"
+                data-testid="office-preview-reload-latest"
+                onClick={onReloadLatest}
+                style={{
+                  padding: '3px 8px',
+                  borderRadius: 4,
+                  border: 'none',
+                  background: '#f59e0b',
+                  color: '#0f172a',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  fontSize: 11,
+                }}
+              >
+                {t('office_preview.reload_latest', 'Reload Latest')}
+              </button>
+            )}
+            {onKeepEditing && (
+              <button
+                type="button"
+                data-testid="office-preview-keep-editing"
+                onClick={onKeepEditing}
+                style={{
+                  padding: '3px 8px',
+                  borderRadius: 4,
+                  border: '1px solid #475569',
+                  background: '#1e293b',
+                  color: '#e2e8f0',
+                  cursor: 'pointer',
+                  fontSize: 11,
+                }}
+              >
+                {t('office_preview.keep_editing', 'Keep Editing')}
+              </button>
+            )}
+          </div>
+        )}
         <div
           ref={editorHostRef}
           className="office-preview-editor-host"
@@ -987,7 +1136,356 @@ function OfficePreviewDocument({
     : (initialMode ?? (isMobileViewport ? 'view' : 'edit'));
   const [mode, setMode] = useState<'view' | 'edit'>(effectiveInitialMode);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [externalUpdateBanner, setExternalUpdateBanner] = useState(false);
+  const [reloadingCollabora, setReloadingCollabora] = useState(false);
   const fallbackRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
+  const editSyncStateRef = useRef<OfficeEditSyncState>(effectiveInitialMode === 'view' ? 'clean' : 'unknown');
+  const loadedRevisionRef = useRef<LoadedDocRevision | null>(null);
+  const pendingExternalRevisionRef = useRef<LoadedDocRevision | null>(null);
+  const docStateGenRef = useRef(0);
+  const docStateAbortRef = useRef<AbortController | null>(null);
+  const docStateTimerRef = useRef<number | null>(null);
+  const collaboraReloadTimerRef = useRef<number | null>(null);
+  const effectiveMode = readOnly ? 'view' : (ooState.config?.mode ?? mode);
+  const currentEditorSessionKey = ooState.config?.editorSessionKey ?? ooState.config?.config?.document?.key ?? '';
+  const effectiveEngine = ooState.config?.engine;
+  const effectiveConfigReady = Boolean(
+    hasRemoteTarget
+    && !ooState.loading,
+  );
+
+  const triggerReloadLatest = useCallback(() => {
+    if (docStateTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(docStateTimerRef.current);
+      docStateTimerRef.current = null;
+    }
+    docStateGenRef.current += 1;
+    docStateAbortRef.current?.abort();
+    docStateAbortRef.current = null;
+    pendingExternalRevisionRef.current = null;
+    loadedRevisionRef.current = null;
+    editSyncStateRef.current = effectiveMode === 'view' ? 'clean' : 'unknown';
+    setExternalUpdateBanner(false);
+    if (collaboraReloadTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(collaboraReloadTimerRef.current);
+      collaboraReloadTimerRef.current = null;
+    }
+    if (effectiveEngine === 'collabora' && typeof window !== 'undefined') {
+      setReloadingCollabora(true);
+      collaboraReloadTimerRef.current = window.setTimeout(() => {
+        collaboraReloadTimerRef.current = null;
+        setReloadingCollabora(false);
+        setOoRetryKey((k) => k + 1);
+      }, COLLABORA_RELOAD_UNMOUNT_WAIT_MS);
+      return;
+    }
+    setReloadingCollabora(false);
+    setOoRetryKey((k) => k + 1);
+  }, [effectiveEngine]);
+
+  const applyRevisionUpdate = useCallback((
+    remote: LoadedDocRevision,
+    options?: {
+      originEditorSessionKey?: string;
+      expectedEcho?: { originEditorSessionKey: string; contentSha256: string };
+    },
+  ) => {
+    // Only treat a delayed doc-state poll for SERVER_DOC_UPDATED as our own echo when BOTH
+    // the originating editorSessionKey AND the returned contentSha256 match the notified save,
+    // so an intervening external write arriving before doc-state GET cannot be swallowed as echo.
+    const isExpectedEcho = Boolean(
+      options?.expectedEcho
+      && currentEditorSessionKey
+      && options.expectedEcho.originEditorSessionKey === currentEditorSessionKey
+      && options.expectedEcho.contentSha256
+      && remote.contentSha256
+      && remote.contentSha256 === options.expectedEcho.contentSha256,
+    );
+    const isEcho = Boolean(
+      isExpectedEcho
+      || (
+        options?.originEditorSessionKey
+        && currentEditorSessionKey
+        && options.originEditorSessionKey === currentEditorSessionKey
+      ),
+    );
+    if (isEcho) {
+      loadedRevisionRef.current = {
+        ...loadedRevisionRef.current,
+        ...remote,
+      };
+      return;
+    }
+
+    if (!loadedRevisionRef.current) {
+      loadedRevisionRef.current = remote;
+      return;
+    }
+
+    if (!hasExternalDocRevisionChanged(loadedRevisionRef.current, remote)) {
+      return;
+    }
+
+    pendingExternalRevisionRef.current = remote;
+    if (effectiveMode === 'view' || editSyncStateRef.current === 'clean') {
+      triggerReloadLatest();
+      return;
+    }
+    setExternalUpdateBanner(true);
+  }, [currentEditorSessionKey, effectiveMode, triggerReloadLatest]);
+
+  const runDocStateCheck = useCallback(async (options?: {
+    expectedEcho?: { originEditorSessionKey: string; contentSha256: string };
+  }) => {
+    if (!hasRemoteTarget || authDeniedError) return;
+    if (!cloudDocId && !serverId) return;
+    const gen = ++docStateGenRef.current;
+    docStateAbortRef.current?.abort();
+    const controller = new AbortController();
+    docStateAbortRef.current = controller;
+
+    try {
+      if (cloudDocId) {
+        const state = await fetchCloudDocState(cloudDocId, { signal: controller.signal });
+        if (controller.signal.aborted || gen !== docStateGenRef.current) return;
+        applyRevisionUpdate(
+          {
+            docVersion: state.docVersion,
+            saveSeq: state.saveSeq,
+            contentSha256: state.contentSha256,
+          },
+          options,
+        );
+      } else if (serverId) {
+        const state = await fetchServerDocState(
+          { serverId, path, shareToken, deviceToken, sessionName },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted || gen !== docStateGenRef.current) return;
+        applyRevisionUpdate(
+          { contentSha256: state.contentSha256 },
+          options,
+        );
+      }
+    } catch {
+      // Best-effort revision reconcile; WS & subsequent wakeups retry automatically.
+    }
+  }, [hasRemoteTarget, authDeniedError, cloudDocId, serverId, path, shareToken, deviceToken, sessionName, applyRevisionUpdate]);
+
+  const scheduleDocStateCheck = useCallback((options?: {
+    delayMs?: number;
+    expectedEcho?: { originEditorSessionKey: string; contentSha256: string };
+  }) => {
+    if (!hasRemoteTarget || authDeniedError) return;
+    const delayMs = options?.delayMs ?? 0;
+    if (docStateTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(docStateTimerRef.current);
+      docStateTimerRef.current = null;
+    }
+    if (delayMs > 0 && typeof window !== 'undefined') {
+      docStateTimerRef.current = window.setTimeout(() => {
+        docStateTimerRef.current = null;
+        void runDocStateCheck({ expectedEcho: options?.expectedEcho });
+      }, delayMs);
+      return;
+    }
+    void runDocStateCheck({ expectedEcho: options?.expectedEcho });
+  }, [hasRemoteTarget, authDeniedError, runDocStateCheck]);
+
+  useEffect(() => {
+    return () => {
+      docStateGenRef.current += 1;
+      docStateAbortRef.current?.abort();
+      if (docStateTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(docStateTimerRef.current);
+      }
+      if (collaboraReloadTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(collaboraReloadTimerRef.current);
+      }
+    };
+  }, []);
+
+  // L1 WS subscription for Cloud Docs (GlobalTaskHub multiplex) & server_file (/api/onlyoffice/doc-ws)
+  useEffect(() => {
+    if (!hasRemoteTarget || authDeniedError || !effectiveConfigReady) return;
+
+    if (cloudDocId) {
+      scheduleDocStateCheck();
+      return globalTaskModeStore.subscribeCloudDoc(
+        cloudDocId,
+        {
+          editorSessionKey: currentEditorSessionKey || undefined,
+          engine: effectiveEngine,
+          mode: effectiveMode,
+        },
+        (event) => {
+          if (event.type === 'doc.closed' && event.code === 4003) {
+            setAuthDeniedError(event.reason || 'Access denied');
+            return;
+          }
+          if (event.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK) {
+            if (!loadedRevisionRef.current) {
+              scheduleDocStateCheck();
+            } else if (
+              event.docVersion !== loadedRevisionRef.current.docVersion
+              || event.saveSeq !== loadedRevisionRef.current.saveSeq
+            ) {
+              scheduleDocStateCheck();
+            }
+            return;
+          }
+          if (event.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC) {
+            scheduleDocStateCheck();
+            return;
+          }
+          if (event.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED) {
+            applyRevisionUpdate(
+              {
+                docVersion: event.docVersion,
+                saveSeq: event.saveSeq,
+                contentSha256: event.contentSha256,
+              },
+              { originEditorSessionKey: event.originEditorSessionKey },
+            );
+          }
+        },
+      );
+    }
+
+    if (!serverId) return;
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+
+    scheduleDocStateCheck();
+
+    const connectDocWs = async () => {
+      if (cancelled) return;
+      try {
+        const { ticket } = await requestOnlyOfficeDocWsTicket({
+          serverId,
+          path,
+          shareToken,
+          deviceToken,
+          sessionName,
+        });
+        if (cancelled) return;
+        const sock = new WebSocket(buildOnlyOfficeDocWsUrl(ticket));
+        ws = sock;
+        sock.addEventListener('open', () => {
+          if (cancelled || ws !== sock) {
+            try { sock.close(1000, 'stale'); } catch { /* ignore */ }
+            return;
+          }
+          reconnectAttempt = 0;
+        });
+        sock.addEventListener('message', (ev) => {
+          if (cancelled || ws !== sock) return;
+          let frame: Record<string, unknown> | null = null;
+          try {
+            frame = JSON.parse(String((ev as MessageEvent).data)) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          if (!frame || typeof frame !== 'object') return;
+          if (frame.type === GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN || frame.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC) {
+            scheduleDocStateCheck();
+            return;
+          }
+          if (frame.type === GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED) {
+            const origin = typeof frame.originEditorSessionKey === 'string'
+              ? frame.originEditorSessionKey
+              : undefined;
+            const sha = typeof frame.contentSha256 === 'string'
+              ? frame.contentSha256
+              : undefined;
+            const expectedEcho = origin && sha && currentEditorSessionKey && origin === currentEditorSessionKey
+              ? { originEditorSessionKey: origin, contentSha256: sha }
+              : undefined;
+            scheduleDocStateCheck(expectedEcho ? { expectedEcho } : undefined);
+          }
+        });
+        sock.addEventListener('close', (ev) => {
+          if (ws !== sock) return;
+          ws = null;
+          if (cancelled) return;
+          if (ev.code === 4003) {
+            setAuthDeniedError(ev.reason || 'Access denied');
+            return;
+          }
+          const delay = Math.min(30_000, 1000 * Math.pow(2, reconnectAttempt));
+          reconnectAttempt = Math.min(reconnectAttempt + 1, 8);
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            void connectDocWs();
+          }, delay);
+        });
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          setAuthDeniedError(err.message || 'Access denied');
+          return;
+        }
+        if (err instanceof ApiError && err.status === 404) {
+          return;
+        }
+        const delay = Math.min(30_000, 1000 * Math.pow(2, reconnectAttempt));
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 8);
+        if (typeof window !== 'undefined') {
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            void connectDocWs();
+          }, delay);
+        }
+      }
+    };
+
+    void connectDocWs();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (ws) {
+        try { ws.close(1000, 'cleanup'); } catch { /* ignore */ }
+        ws = null;
+      }
+    };
+  }, [
+    hasRemoteTarget,
+    authDeniedError,
+    effectiveConfigReady,
+    cloudDocId,
+    serverId,
+    path,
+    shareToken,
+    deviceToken,
+    sessionName,
+    currentEditorSessionKey,
+    effectiveEngine,
+    effectiveMode,
+    scheduleDocStateCheck,
+    applyRevisionUpdate,
+  ]);
+
+  // Browser visibility / focus resync check
+  useEffect(() => {
+    if (!hasRemoteTarget || authDeniedError || typeof window === 'undefined') return;
+    const onFocus = () => scheduleDocStateCheck();
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        scheduleDocStateCheck();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document?.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document?.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [hasRemoteTarget, authDeniedError, scheduleDocStateCheck]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1043,6 +1541,15 @@ function OfficePreviewDocument({
         if (resolvedUrl) {
           setAuthorizedFileUrl(resolvedUrl);
         }
+        pendingExternalRevisionRef.current = null;
+        loadedRevisionRef.current = null;
+        const resolvedConfigMode = readOnly ? 'view' : res.mode;
+        const usesEmbedded = res.enabled === true
+          && (res.engine === 'collabora'
+            ? Boolean(res.collaboraUrl && res.wopiAccessToken)
+            : Boolean(res.config));
+        editSyncStateRef.current = resolvedConfigMode === 'view' || !usesEmbedded ? 'clean' : 'unknown';
+        setExternalUpdateBanner(false);
         setOoState({
           loading: false,
           config: res,
@@ -1116,7 +1623,7 @@ function OfficePreviewDocument({
         setError(e instanceof Error ? e.message : String(e));
       });
     return () => controller.abort();
-  }, [effectiveSrcUrl, canLocalPreview, ooState.loading, useOnlyOffice, authDeniedError]);
+  }, [effectiveSrcUrl, canLocalPreview, ooState.loading, useOnlyOffice, authDeniedError, ooRetryKey]);
 
   if (authDeniedError) {
     return (
@@ -1126,7 +1633,7 @@ function OfficePreviewDocument({
     );
   }
 
-  if (ooState.loading) {
+  if (ooState.loading || reloadingCollabora) {
     return <div style={{ color: '#64748b', padding: 12 }}>…</div>;
   }
 
@@ -1168,6 +1675,23 @@ function OfficePreviewDocument({
         }
         onOpenShare={onOpenShare}
         onOnlyOfficeOpened={onOnlyOfficeOpened}
+        onEditorReady={() => {
+          if (effectiveMode === 'view') {
+            editSyncStateRef.current = 'clean';
+          } else if (effectiveEngine !== 'collabora' && editSyncStateRef.current === 'unknown') {
+            editSyncStateRef.current = 'clean';
+          }
+          scheduleDocStateCheck();
+        }}
+        onEditorStateChange={(modified, eng) => {
+          if (effectiveMode === 'view') return;
+          editSyncStateRef.current = nextEditSyncStateOnEditorChange(editSyncStateRef.current, modified, eng);
+        }}
+        externalUpdateBanner={externalUpdateBanner}
+        onReloadLatest={triggerReloadLatest}
+        onKeepEditing={() => {
+          setExternalUpdateBanner(false);
+        }}
         downloadUrl={handleCloudDocDownload ? undefined : effectiveSrcUrl}
         onDownload={handleCloudDocDownload}
       />

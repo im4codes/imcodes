@@ -5565,7 +5565,10 @@
     "unsupported_local_format": "Local preview is not available for this format",
     "open_in_onlyoffice": "ONLYOFFICE",
     "unavailable": "Document preview is currently unavailable",
-    "collabora_frame_title": "Collabora Document Editor"
+    "collabora_frame_title": "Collabora Document Editor",
+    "external_update_banner": "Updated externally",
+    "reload_latest": "Reload Latest",
+    "keep_editing": "Keep Editing"
   },
   "doc_share": {
     "share_btn": "Share",

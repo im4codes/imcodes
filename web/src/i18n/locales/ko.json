@@ -5565,7 +5565,10 @@
     "unsupported_local_format": "이 형식은 로컬 미리보기를 지원하지 않습니다",
     "open_in_onlyoffice": "ONLYOFFICE",
     "unavailable": "현재 문서 미리보기를 사용할 수 없습니다",
-    "collabora_frame_title": "Collabora 문서 편집기"
+    "collabora_frame_title": "Collabora 문서 편집기",
+    "external_update_banner": "문서가 외부에서 업데이트되었습니다",
+    "reload_latest": "최신 버전 다시 불러오기",
+    "keep_editing": "계속 편집"
   },
   "doc_share": {
     "share_btn": "공유",

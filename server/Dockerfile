@@ -103,6 +103,24 @@ FROM ${NODE_BASE_IMAGE} AS runtime
 
 WORKDIR /app
 
+# Install SHA-256 verified OfficeCLI (Apache-2.0) for unified OOXML inspection/editing
+ARG TARGETARCH
+ARG OFFICECLI_VERSION=1.0.163
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) ASSET="officecli-linux-x64"; SHA="ba4d75d293aefee222659793074d569a3f94a34a28e2894bfe6d018015cffa95" ;; \
+      arm64) ASSET="officecli-linux-arm64"; SHA="94dd4e1e5db095d2eec691a74c6fd508bf4b651432aade07d41a217cf997ff83" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 "https://github.com/iOfficeAI/OfficeCLI/releases/download/v${OFFICECLI_VERSION}/${ASSET}" -o /usr/local/bin/officecli; \
+    echo "${SHA}  /usr/local/bin/officecli" | sha256sum -c -; \
+    chmod 0755 /usr/local/bin/officecli; \
+    apt-get purge -y --auto-remove curl; \
+    rm -rf /var/lib/apt/lists/*
+ENV OFFICECLI_BIN=/usr/local/bin/officecli
+
 ENV IMCODES_EMBEDDING_CACHE_DIR=/app/embedding-cache
 
 # Install production deps only

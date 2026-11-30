@@ -8,6 +8,8 @@ import {
   CLOUD_DOCS_CONVERT_SUBPATH,
   CLOUD_DOCS_DOCBUILDER_SUBPATH,
   CLOUD_DOCS_FILE_SUBPATH,
+  CLOUD_DOCS_INSPECT_SUBPATH,
+  CLOUD_DOCS_OPS_SUBPATH,
   CLOUD_DOC_CONVERT_DEFAULT_TIMEOUT_MS,
   CLOUD_DOC_DOCBUILDER_DEFAULT_TIMEOUT_MS,
   RECENT_DOCUMENTS_API_PATH,
@@ -22,7 +24,11 @@ import {
   type CloudDocEditMode,
   type CloudDocFileUpdateResponse,
   type CloudDocFolder,
+  type CloudDocInspectRequest,
+  type CloudDocInspectResponse,
   type CloudDocItem,
+  type CloudDocOpsRequest,
+  type CloudDocOpsResponse,
   type CloudDocShareMode,
   type CloudDocShareRecord,
   type CloudDocShareRole,
@@ -621,6 +627,34 @@ export async function cloudDocConvertClient(
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_CONVERT_SUBPATH}`,
     body,
     longRunningClientTimeoutMs(body.timeoutMs, CLOUD_DOC_CONVERT_DEFAULT_TIMEOUT_MS),
+  ));
+}
+
+export async function cloudDocInspectClient(
+  creds: CloudDocsHttpCredentials,
+  input: { docId: string } & CloudDocInspectRequest,
+): Promise<CloudDocsClientResult<CloudDocInspectResponse>> {
+  const { docId, ...body } = input;
+  return cloudDocsRequest<CloudDocInspectResponse>(
+    creds,
+    'POST',
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_INSPECT_SUBPATH}`,
+    body,
+    longRunningClientTimeoutMs(undefined, CLOUD_DOC_DOCBUILDER_DEFAULT_TIMEOUT_MS),
+  );
+}
+
+export async function cloudDocOpsClient(
+  creds: CloudDocsHttpCredentials,
+  input: { docId: string } & CloudDocOpsRequest,
+): Promise<CloudDocsClientResult<CloudDocOpsResponse>> {
+  const { docId, ...body } = input;
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<CloudDocOpsResponse>(
+    creds,
+    'POST',
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_OPS_SUBPATH}`,
+    body,
+    longRunningClientTimeoutMs(undefined, CLOUD_DOC_DOCBUILDER_DEFAULT_TIMEOUT_MS),
   ));
 }
 

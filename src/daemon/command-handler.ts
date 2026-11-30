@@ -209,7 +209,8 @@ import {
   type TimelineResponseStatus,
 } from '../../shared/timeline-protocol.js';
 import { homedir } from 'os';
-import { constants as fsConstants } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { constants as fsConstants, createReadStream } from 'node:fs';
 import { chmod as fsChmod, lstat as fsLstat, mkdir as fsMkdir, open as fsOpen, readdir as fsReaddir, realpath as fsRealpath, readFile as fsReadFileRaw, rename as fsRename, rm as fsRm, stat as fsStat, unlink as fsUnlink, writeFile as fsWriteFile } from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import { startP2pRun, cancelP2pRun, getP2pRun, listP2pRuns, serializeP2pRun, type P2pTarget, type SharedP2pRunScope } from './p2p-orchestrator.js';
@@ -12427,6 +12428,37 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
             return;
           }
           if (cmd.statOnly === true) {
+            let sha256: string | undefined;
+            if (cmd.includeSha256 === true) {
+              const hashMaxBytes = requestedMaxBytes ?? 50 * 1024 * 1024;
+              if (st.size > hashMaxBytes) {
+                serverLink.send({
+                  type: 'fs.read_response',
+                  requestId,
+                  path: rawPath,
+                  status: 'error',
+                  error: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE,
+                  size: st.size,
+                  mtime: st.mtimeMs,
+                });
+                return;
+              }
+              sha256 = await new Promise<string>((resolve, reject) => {
+                const hasher = createHash('sha256');
+                let seenBytes = 0;
+                const stream = createReadStream(realPath);
+                stream.on('data', (chunk) => {
+                  seenBytes += Buffer.isBuffer(chunk) ? chunk.byteLength : Buffer.byteLength(chunk);
+                  if (seenBytes > hashMaxBytes) {
+                    stream.destroy(new Error(FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE));
+                    return;
+                  }
+                  hasher.update(chunk);
+                });
+                stream.on('end', () => resolve(hasher.digest('hex')));
+                stream.on('error', reject);
+              });
+            }
             serverLink.send({
               type: 'fs.read_response',
               requestId,
@@ -12434,6 +12466,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
               status: 'ok',
               size: st.size,
               mtime: st.mtimeMs,
+              ...(sha256 ? { sha256 } : {}),
               ...(typeof st.dev === 'number' ? { dev: st.dev } : {}),
               ...(typeof st.ino === 'number' ? { ino: st.ino } : {}),
               ...(isChatFileReference ? { resolvedPath: realPath } : {}),

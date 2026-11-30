@@ -60,12 +60,36 @@ export interface CloudDocRow {
   content_sha256: string;
   storage_key: string;
   doc_version: number | string;
+  save_seq?: number | string;
+  write_lease_token?: string | null;
+  write_lease_epoch?: number | string;
+  write_lease_expires_at?: number | string;
   ai_index_mode?: CloudDocAiIndexMode;
   ai_summary?: string;
   ai_summary_source?: CloudDocAiSummarySource;
   created_at: number | string;
   updated_at: number | string;
   last_opened_at: number | string | null;
+}
+
+export interface DbWopiLockRow {
+  file_id: string;
+  doc_id: string | null;
+  lock_id: string;
+  base_version: number | string | null;
+  expires_at: number | string;
+  updated_at: number | string;
+}
+
+export interface DbCloudDocEditorSessionRow {
+  doc_id: string;
+  session_key: string;
+  session_id: string;
+  engine: 'onlyoffice' | 'collabora';
+  status: 'admitted' | 'room_active';
+  policy_v: number | string;
+  expires_at: number | string;
+  last_seen_at: number | string;
 }
 
 export interface RecentDocumentRow {
@@ -384,7 +408,8 @@ export async function getCloudDocById(
   if (userId) {
     return db.queryOne<CloudDocRow>(
       `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-              storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at
+              storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+              ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at
        FROM cloud_docs
        WHERE id = $1 AND user_id = $2`,
       [docId, userId],
@@ -392,9 +417,25 @@ export async function getCloudDocById(
   }
   return db.queryOne<CloudDocRow>(
     `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-            storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at
+            storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+            ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at
      FROM cloud_docs
      WHERE id = $1`,
+    [docId],
+  );
+}
+
+export async function getCloudDocByIdForUpdate(
+  tx: Database,
+  docId: string,
+): Promise<CloudDocRow | null> {
+  return tx.queryOne<CloudDocRow>(
+    `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+            storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+            ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at
+     FROM cloud_docs
+     WHERE id = $1
+     FOR UPDATE`,
     [docId],
   );
 }
@@ -1595,4 +1636,456 @@ export async function listCloudSkillDocsIndex(
       return [...byFolder.values()].sort((a, b) => (b.docCount - a.docCount) || a.name.localeCompare(b.name));
     },
   });
+}
+
+// ── Concurrency Fence, Rollout State, Editor Sessions, DB WOPI Locks & Live Sockets ──
+
+export async function isCloudDocWopiDbLocksReady(db: Database): Promise<boolean> {
+  const row = await db.queryOne<{ wopi_db_locks_ready: boolean }>(
+    `SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state WHERE id = 1`,
+  );
+  return row?.wopi_db_locks_ready === true;
+}
+
+export async function setCloudDocWopiDbLocksReady(
+  db: Database,
+  ready: boolean,
+  now = Date.now(),
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO cloud_doc_rollout_state (id, wopi_db_locks_ready, updated_at)
+     VALUES (1, $1, $2)
+     ON CONFLICT (id) DO UPDATE SET wopi_db_locks_ready = EXCLUDED.wopi_db_locks_ready, updated_at = EXCLUDED.updated_at`,
+    [ready, now],
+  );
+}
+
+export async function queryCloudDocStorageKey(
+  db: Database,
+  docId: string,
+): Promise<string | null> {
+  const row = await db.queryOne<{ storage_key: string }>(
+    `SELECT storage_key FROM cloud_docs WHERE id = $1`,
+    [docId],
+  );
+  return row?.storage_key ?? null;
+}
+
+export async function acquireCloudDocWriteLeaseInTx(
+  tx: Database,
+  params: {
+    docId: string;
+    leaseToken: string;
+    nextLeaseEpoch: number;
+    leaseExpiresAt: number;
+  },
+): Promise<void> {
+  await tx.execute(
+    `UPDATE cloud_docs
+     SET write_lease_token = $1,
+         write_lease_epoch = $2,
+         write_lease_expires_at = $3
+     WHERE id = $4`,
+    [params.leaseToken, params.nextLeaseEpoch, params.leaseExpiresAt, params.docId],
+  );
+}
+
+export async function releaseCloudDocWriteLease(
+  db: Database,
+  params: { docId: string; leaseToken: string; leaseEpoch: number },
+): Promise<void> {
+  await db.execute(
+    `UPDATE cloud_docs
+     SET write_lease_token = NULL,
+         write_lease_expires_at = 0
+     WHERE id = $1 AND write_lease_token = $2 AND write_lease_epoch = $3`,
+    [params.docId, params.leaseToken, params.leaseEpoch],
+  );
+}
+
+export async function commitCloudDocContentWithLeaseInTx(
+  tx: Database,
+  params: {
+    docId: string;
+    userId: string;
+    expectedVersion: number;
+    bumpVersion: boolean;
+    bumpSaveSeq: boolean;
+    currentSaveSeq: number;
+    leaseToken: string;
+    leaseEpoch: number;
+    now: number;
+    newStorageKey: string;
+    sizeBytes: number;
+    contentSha256: string;
+    name?: string;
+    ext?: string;
+    mimeType?: string;
+    folderId?: string | null;
+    hasFolderId?: boolean;
+    autoAiSummary?: string;
+  },
+): Promise<CommitCloudDocResult> {
+  const nextVersion = params.bumpVersion ? params.expectedVersion + 1 : params.expectedVersion;
+  const nextSaveSeq = params.bumpSaveSeq ? params.currentSaveSeq + 1 : params.currentSaveSeq;
+  const values: unknown[] = [
+    params.newStorageKey,
+    params.sizeBytes,
+    params.contentSha256,
+    nextVersion,
+    params.now,
+    params.docId,
+    params.userId,
+    params.expectedVersion,
+    nextSaveSeq,
+    params.leaseToken,
+    params.leaseEpoch,
+  ];
+  const assignments = [
+    'storage_key = $1',
+    'size_bytes = $2',
+    'content_sha256 = $3',
+    'doc_version = $4',
+    'updated_at = $5',
+    'save_seq = $9',
+    'write_lease_token = NULL',
+    'write_lease_expires_at = 0',
+  ];
+  if (params.name !== undefined) {
+    values.push(params.name);
+    assignments.push(`name = $${values.length}`);
+  }
+  if (params.ext !== undefined) {
+    values.push(params.ext);
+    assignments.push(`ext = $${values.length}`);
+  }
+  if (params.mimeType !== undefined) {
+    values.push(params.mimeType);
+    assignments.push(`mime_type = $${values.length}`);
+  }
+  if (params.hasFolderId === true) {
+    values.push(params.folderId ?? null);
+    assignments.push(`folder_id = $${values.length}`);
+  }
+  if (params.autoAiSummary !== undefined) {
+    values.push(sanitizeCloudDocAiSummary(params.autoAiSummary));
+    assignments.push(
+      `ai_summary = CASE WHEN ai_summary_source = 'auto' THEN $${values.length} ELSE ai_summary END`,
+    );
+  }
+
+  const row = await tx.queryOne<CloudDocRow>(
+    `UPDATE cloud_docs
+     SET ${assignments.join(', ')}
+     WHERE id = $6
+       AND user_id = $7
+       AND doc_version = $8
+       AND write_lease_token = $10
+       AND write_lease_epoch = $11
+       AND write_lease_expires_at >= $5
+     RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+       storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+       ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at`,
+    values,
+  );
+  if (!row) return { status: 'conflict' };
+  return { status: 'committed', doc: row };
+}
+
+export async function listActiveWopiLocksForDoc(
+  db: Database,
+  docId: string,
+  now = Date.now(),
+): Promise<DbWopiLockRow[]> {
+  return db.query<DbWopiLockRow>(
+    `SELECT file_id, doc_id, lock_id, base_version, expires_at, updated_at
+     FROM cloud_doc_wopi_locks
+     WHERE doc_id = $1 AND expires_at > $2`,
+    [docId, now],
+  );
+}
+
+export async function getWopiLockRow(
+  db: Database,
+  fileId: string,
+  now = Date.now(),
+): Promise<DbWopiLockRow | null> {
+  const row = await db.queryOne<DbWopiLockRow>(
+    `SELECT file_id, doc_id, lock_id, base_version, expires_at, updated_at
+     FROM cloud_doc_wopi_locks
+     WHERE file_id = $1`,
+    [fileId],
+  );
+  if (!row) return null;
+  if (Number(row.expires_at) <= now) {
+    await db.execute(`DELETE FROM cloud_doc_wopi_locks WHERE file_id = $1 AND expires_at <= $2`, [fileId, now]);
+    return null;
+  }
+  return row;
+}
+
+export async function upsertWopiLockRow(
+  db: Database,
+  params: {
+    fileId: string;
+    docId: string | null;
+    lockId: string;
+    baseVersion: number | null;
+    expiresAt: number;
+    updatedAt: number;
+  },
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO cloud_doc_wopi_locks (file_id, doc_id, lock_id, base_version, expires_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (file_id) DO UPDATE SET
+       doc_id = COALESCE(EXCLUDED.doc_id, cloud_doc_wopi_locks.doc_id),
+       lock_id = EXCLUDED.lock_id,
+       base_version = COALESCE(EXCLUDED.base_version, cloud_doc_wopi_locks.base_version),
+       expires_at = EXCLUDED.expires_at,
+       updated_at = EXCLUDED.updated_at`,
+    [params.fileId, params.docId, params.lockId, params.baseVersion, params.expiresAt, params.updatedAt],
+  );
+}
+
+export async function advanceWopiLockBaseVersion(
+  db: Database,
+  fileId: string,
+  baseVersion: number,
+  now = Date.now(),
+): Promise<void> {
+  await db.execute(
+    `UPDATE cloud_doc_wopi_locks
+     SET base_version = $2, updated_at = $3
+     WHERE file_id = $1 AND expires_at > $3`,
+    [fileId, baseVersion, now],
+  );
+}
+
+export async function deleteWopiLockRow(
+  db: Database,
+  fileId: string,
+): Promise<void> {
+  await db.execute(`DELETE FROM cloud_doc_wopi_locks WHERE file_id = $1`, [fileId]);
+}
+
+export async function listActiveCloudDocEditorSessions(
+  db: Database,
+  docId: string,
+  now = Date.now(),
+  sessionKey?: string,
+): Promise<DbCloudDocEditorSessionRow[]> {
+  if (sessionKey !== undefined) {
+    return db.query<DbCloudDocEditorSessionRow>(
+      `SELECT doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at
+       FROM cloud_doc_editor_sessions
+       WHERE doc_id = $1 AND session_key = $2 AND expires_at > $3`,
+      [docId, sessionKey, now],
+    );
+  }
+  return db.query<DbCloudDocEditorSessionRow>(
+    `SELECT doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at
+     FROM cloud_doc_editor_sessions
+     WHERE doc_id = $1 AND expires_at > $2`,
+    [docId, now],
+  );
+}
+
+export async function upsertCloudDocEditorSession(
+  db: Database,
+  params: {
+    docId: string;
+    sessionKey: string;
+    sessionId: string;
+    engine: 'onlyoffice' | 'collabora';
+    status: 'admitted' | 'room_active';
+    policyV?: number;
+    expiresAt: number;
+    lastSeenAt: number;
+  },
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO cloud_doc_editor_sessions (
+       doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (doc_id, session_key, session_id) DO UPDATE SET
+       status = CASE WHEN cloud_doc_editor_sessions.status = 'room_active' THEN 'room_active' ELSE EXCLUDED.status END,
+       expires_at = GREATEST(cloud_doc_editor_sessions.expires_at, EXCLUDED.expires_at),
+       last_seen_at = GREATEST(cloud_doc_editor_sessions.last_seen_at, EXCLUDED.last_seen_at)`,
+    [
+      params.docId,
+      params.sessionKey,
+      params.sessionId,
+      params.engine,
+      params.status,
+      params.policyV ?? 1,
+      params.expiresAt,
+      params.lastSeenAt,
+    ],
+  );
+}
+
+export async function verifyAndActivateCloudDocEditorSession(
+  db: Database,
+  params: {
+    docId: string;
+    sessionKey: string;
+    sessionId: string;
+    now: number;
+  },
+): Promise<boolean> {
+  const row = await db.queryOne<DbCloudDocEditorSessionRow>(
+    `UPDATE cloud_doc_editor_sessions
+     SET status = 'room_active',
+         last_seen_at = $4
+     WHERE doc_id = $1
+       AND session_key = $2
+       AND session_id = $3
+       AND expires_at > $4
+     RETURNING doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at`,
+    [params.docId, params.sessionKey, params.sessionId, params.now],
+  );
+  return row !== null;
+}
+
+export async function refreshCloudDocEditorSessionsByKey(
+  db: Database,
+  params: {
+    docId: string;
+    sessionKey: string;
+    expiresAt: number;
+    now: number;
+  },
+): Promise<void> {
+  await db.execute(
+    `UPDATE cloud_doc_editor_sessions
+     SET status = 'room_active',
+         expires_at = GREATEST(expires_at, $3),
+         last_seen_at = $4
+     WHERE doc_id = $1 AND session_key = $2`,
+    [params.docId, params.sessionKey, params.expiresAt, params.now],
+  );
+}
+
+export async function deleteCloudDocEditorSessionsByKey(
+  db: Database,
+  docId: string,
+  sessionKey: string,
+): Promise<void> {
+  await db.execute(
+    `DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2`,
+    [docId, sessionKey],
+  );
+}
+
+export async function deleteCloudDocEditorSessionsByEngine(
+  db: Database,
+  docId: string,
+  engine: 'onlyoffice' | 'collabora',
+): Promise<void> {
+  await db.execute(
+    `DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND engine = $2`,
+    [docId, engine],
+  );
+}
+
+export async function upsertCloudDocLiveSocket(
+  db: Database,
+  params: {
+    docId: string;
+    podId: string;
+    connId: string;
+    userId: string;
+    role: string;
+    editorGeneration?: number;
+    editorSessionKey?: string | null;
+    engine?: string | null;
+    mode?: string | null;
+    expiresAt: number;
+    lastSeenAt: number;
+  },
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO cloud_doc_live_sockets (
+       doc_id, pod_id, conn_id, user_id, role, editor_generation, editor_session_key, engine, mode, expires_at, last_seen_at
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     ON CONFLICT (pod_id, conn_id, doc_id) DO UPDATE SET
+       user_id = EXCLUDED.user_id,
+       role = EXCLUDED.role,
+       editor_generation = EXCLUDED.editor_generation,
+       editor_session_key = EXCLUDED.editor_session_key,
+       engine = EXCLUDED.engine,
+       mode = EXCLUDED.mode,
+       expires_at = EXCLUDED.expires_at,
+       last_seen_at = EXCLUDED.last_seen_at`,
+    [
+      params.docId,
+      params.podId,
+      params.connId,
+      params.userId,
+      params.role,
+      params.editorGeneration ?? 0,
+      params.editorSessionKey ?? null,
+      params.engine ?? null,
+      params.mode ?? null,
+      params.expiresAt,
+      params.lastSeenAt,
+    ],
+  );
+}
+
+export async function deleteCloudDocLiveSocketsForConn(
+  db: Database,
+  podId: string,
+  connId: string,
+): Promise<void> {
+  await db.execute(
+    `DELETE FROM cloud_doc_live_sockets WHERE pod_id = $1 AND conn_id = $2`,
+    [podId, connId],
+  );
+}
+
+export async function deleteCloudDocLiveSocket(
+  db: Database,
+  podId: string,
+  connId: string,
+  docId: string,
+): Promise<void> {
+  await db.execute(
+    `DELETE FROM cloud_doc_live_sockets WHERE pod_id = $1 AND conn_id = $2 AND doc_id = $3`,
+    [podId, connId, docId],
+  );
+}
+
+export async function issueCloudDocWsTicket(
+  db: Database,
+  params: {
+    tokenHash: string;
+    claimsJson: string;
+    expiresAt: number;
+    now: number;
+  },
+): Promise<void> {
+  await db.execute(`DELETE FROM cloud_doc_ws_tickets WHERE expires_at <= $1`, [params.now]).catch(() => {});
+  await db.execute(
+    `INSERT INTO cloud_doc_ws_tickets (token_hash, claims_json, expires_at)
+     VALUES ($1, $2, $3)`,
+    [params.tokenHash, params.claimsJson, params.expiresAt],
+  );
+}
+
+export async function consumeCloudDocWsTicket(
+  db: Database,
+  params: {
+    tokenHash: string;
+    now: number;
+  },
+): Promise<string | null> {
+  const row = await db.queryOne<{ claims_json: string }>(
+    `DELETE FROM cloud_doc_ws_tickets
+     WHERE token_hash = $1 AND expires_at > $2
+     RETURNING claims_json`,
+    [params.tokenHash, params.now],
+  );
+  return row?.claims_json ?? null;
 }

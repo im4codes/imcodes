@@ -10266,6 +10266,10 @@ export class WsBridge {
     // ── fs.write_response: single-cast back to requesting browser ────────────
     if (type === 'fs.write_response') {
       this.forwardPendingFsRoute('fs.write', msg.requestId as string | undefined, msg);
+      if (msg.status === 'ok' && typeof msg.path === 'string' && msg.path.trim()) {
+        const cleanPath = msg.path.replace(/\\/g, '/').trim();
+        void globalTaskHub.notifyServerDocUpdated(this.db ?? null, this.serverId, cleanPath).catch(() => {});
+      }
       return;
     }
 

@@ -105,10 +105,37 @@ function createWopiTestDb() {
     redeemed_by_user_id: string | null;
   }>();
   const rooms = new Map<string, Record<string, unknown>>();
+  const wopiLocks = new Map<string, {
+    file_id: string;
+    doc_id: string | null;
+    lock_id: string;
+    base_version: number | null;
+    expires_at: number;
+    updated_at: number;
+  }>();
+  const editorSessions = new Map<string, {
+    doc_id: string;
+    session_key: string;
+    session_id: string;
+    engine: string;
+    status: string;
+    policy_v: number;
+    expires_at: number;
+    last_seen_at: number;
+  }>();
+  let wopiDbLocksReady = false;
 
   const db = {
     query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM cloud_doc_wopi_locks WHERE doc_id = $1')) {
+        const [docId, now] = params as [string, number];
+        return [...wopiLocks.values()].filter((r) => r.doc_id === docId && Number(r.expires_at) > now) as unknown as T[];
+      }
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1')) {
+        const [docId, now] = params as [string, number];
+        return [...editorSessions.values()].filter((r) => r.doc_id === docId && Number(r.expires_at) > now) as unknown as T[];
+      }
       if (s.includes('FROM cloud_doc_shares WHERE target_kind =')) {
         const [targetKind, targetId] = params as [string, string];
         return [...cloudShares.values()].filter(
@@ -179,6 +206,25 @@ function createWopiTestDb() {
         if (s.includes('AND user_id = $2') && d.user_id !== params[1]) return null;
         return { ...d } as unknown as T;
       }
+      if (s.includes('FROM cloud_doc_wopi_locks WHERE file_id = $1')) {
+        const [fileId] = params as [string];
+        const row = wopiLocks.get(fileId);
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
+      if (s.startsWith('UPDATE cloud_doc_editor_sessions SET status =')) {
+        const [docId, sessionKey, sessionId, now] = params as [string, string, string, number];
+        const key = `${docId}:${sessionKey}:${sessionId}`;
+        const row = editorSessions.get(key);
+        if (row && Number(row.expires_at) > now) {
+          row.status = 'room_active';
+          row.last_seen_at = now;
+          return { ...row } as unknown as T;
+        }
+        return null;
+      }
+      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: wopiDbLocksReady } as unknown as T;
+      }
       if (s.includes('FROM onlyoffice_rooms WHERE server_id = $1 AND path = $2')) {
         const [sid, p] = params as [string, string];
         return (rooms.get(`${sid}:${p}`) ?? null) as unknown as T | null;
@@ -198,9 +244,21 @@ function createWopiTestDb() {
         return { ...row } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ')) {
-        const id = params[params.length - 2] as string;
-        const row = docs.get(id) ?? docs.get(params[params.length - 1] as string);
-        return (row ? { ...row } : null) as unknown as T | null;
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const id = idMatch ? (params[Number(idMatch[1]) - 1] as string) : undefined;
+        const row = id ? docs.get(id) : undefined;
+        if (!row) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          (row as unknown as Record<string, unknown>)[m[1]!] = params[Number(m[2]) - 1];
+        }
+        if (setPart.includes('write_lease_token = NULL')) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { ...row } as unknown as T | null;
       }
       if (s.includes('FROM recent_documents WHERE user_id = $1 AND source_key = $2')) {
         const [userId, sourceKey] = params as [string, string];
@@ -257,6 +315,57 @@ function createWopiTestDb() {
       if (s.includes('DELETE FROM onlyoffice_commit_journal')) {
         return { changes: 1 };
       }
+      if (s.startsWith('INSERT INTO cloud_doc_wopi_locks')) {
+        const [file_id, doc_id, lock_id, base_version, expires_at, updated_at] = params as [string, string | null, string, number | null, number, number];
+        wopiLocks.set(file_id, { file_id, doc_id, lock_id, base_version, expires_at, updated_at });
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_doc_wopi_locks SET base_version = $1')) {
+        const [base_version, updated_at, file_id] = params as [number, number, string];
+        const row = wopiLocks.get(file_id);
+        if (row) {
+          row.base_version = base_version;
+          row.updated_at = updated_at;
+        }
+        return { changes: row ? 1 : 0 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_wopi_locks WHERE file_id = $1')) {
+        wopiLocks.delete(params[0] as string);
+        return { changes: 1 };
+      }
+      if (s.startsWith('INSERT INTO cloud_doc_editor_sessions')) {
+        const [doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at] = params as [
+          string, string, string, string, string, number, number, number,
+        ];
+        const key = `${doc_id}:${session_key}:${session_id}`;
+        const prev = editorSessions.get(key);
+        editorSessions.set(key, {
+          doc_id,
+          session_key,
+          session_id,
+          engine,
+          status: prev?.status === 'room_active' ? 'room_active' : status,
+          policy_v,
+          expires_at: prev ? Math.max(prev.expires_at, expires_at) : expires_at,
+          last_seen_at: prev ? Math.max(prev.last_seen_at, last_seen_at) : last_seen_at,
+        });
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND engine = $2')) {
+        const [docId, engine] = params as [string, string];
+        for (const [id, row] of editorSessions.entries()) {
+          if (row.doc_id === docId && row.engine === engine) editorSessions.delete(id);
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
+        const row = docs.get(params[0] as string);
+        if (row) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { changes: row ? 1 : 0 };
+      }
       return { changes: 0 };
     },
 
@@ -264,7 +373,18 @@ function createWopiTestDb() {
     transaction: async <R>(fn: (tx: Database) => Promise<R>): Promise<R> => fn(db),
   } as unknown as Database;
 
-  return { db, users, servers, docs, recents, cloudShares, docShares };
+  return {
+    db,
+    users,
+    servers,
+    docs,
+    recents,
+    cloudShares,
+    docShares,
+    wopiLocks,
+    editorSessions,
+    setWopiDbLocksReady: (v: boolean) => { wopiDbLocksReady = v; },
+  };
 }
 
 function makeEnv(db: Database, storageDir: string, overrides: Partial<Env> = {}): Env {

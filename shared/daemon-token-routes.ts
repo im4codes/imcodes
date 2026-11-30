@@ -7,8 +7,11 @@ import { CAPABILITY_HTTP_PATH } from './capability-management.js';
 import {
   CLOUD_DOCS_API_PATH,
   CLOUD_DOCS_CONVERT_SUBPATH,
+  CLOUD_DOCS_DOC_STATE_SUBPATH,
   CLOUD_DOCS_DOCBUILDER_SUBPATH,
   CLOUD_DOCS_FILE_SUBPATH,
+  CLOUD_DOCS_INSPECT_SUBPATH,
+  CLOUD_DOCS_OPS_SUBPATH,
   RECENT_DOCUMENTS_API_PATH,
 } from './cloud-docs.js';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from './worker-session-snapshot.js';
@@ -114,6 +117,9 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${CLOUD_DOCS_API_PATH}/files`),
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_DOCBUILDER_SUBPATH}`),
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_CONVERT_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_INSPECT_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_OPS_SUBPATH}`),
+  full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_DOC_STATE_SUBPATH}`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_FILE_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id/content`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id/content`),

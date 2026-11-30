@@ -70,6 +70,9 @@ function createDocBuilderTestDb() {
     },
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: true } as unknown as T;
+      }
       if (s.includes('FROM users WHERE id = $1')) {
         const u = users.get(params[0] as string);
         return (u ? { ...u } : null) as unknown as T | null;
@@ -182,6 +185,19 @@ function createDocBuilderTestDb() {
         scripts.delete(id);
         return (row && row.expires_at > now ? { script: row.script } : null) as unknown as T | null;
       }
+      if (s.startsWith('UPDATE cloud_docs SET ')) {
+        const whereIdx = s.indexOf(' WHERE ');
+        const setPart = s.slice(s.indexOf('SET ') + 4, whereIdx);
+        const wherePart = s.slice(whereIdx + 7);
+        const idMatch = /\bid = \$(\d+)/.exec(wherePart);
+        const id = idMatch ? (params[Number(idMatch[1]) - 1] as string) : undefined;
+        const row = id ? docs.get(id) : undefined;
+        if (!row) return null;
+        for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
+          (row as unknown as Record<string, unknown>)[m[1]!] = params[Number(m[2]) - 1];
+        }
+        return { ...row } as unknown as T;
+      }
       return null;
     },
     execute: async (sql: string, params: unknown[] = []) => {
@@ -241,6 +257,14 @@ function createDocBuilderTestDb() {
           shares.set(id, { ...existing, role, allow_download: allowDownload, updated_at: updatedAt });
           return { rowCount: 1 };
         }
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
+        const row = docs.get(params[0] as string);
+        if (row) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { rowCount: row ? 1 : 0 };
       }
       return { rowCount: 0 };
     },
@@ -359,6 +383,12 @@ describe('cloud-docs DocBuilder, Converter, and binary file-update routes', () =
                 fileUrl: `${ooBaseUrl}/cache/conv/out.${outExt}`,
               }),
             );
+            return;
+          }
+
+          if (req.method === 'POST' && req.url === '/coauthoring/CommandService.ashx') {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 1 }));
             return;
           }
 

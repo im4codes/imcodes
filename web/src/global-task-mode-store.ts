@@ -6,6 +6,7 @@ import {
   isGlobalTaskAttentionNeeded,
   isGlobalTaskTerminalStatus,
   isGlobalTaskWithinSyncWindow,
+  type CloudDocUpdatedEvent,
   type GlobalTaskBrainSummary,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskCompletionStats,
@@ -101,6 +102,21 @@ export interface SendGlobalBrainMessageInput {
 export type BrainTextListener = (event: GlobalTaskBrainTextEvent) => void;
 export type NotificationListener = (event: GlobalTaskNotificationEvent) => void;
 export type StoreListener = (state: GlobalTaskModeState) => void;
+
+export interface CloudDocSubscriptionMeta {
+  editorGeneration?: number;
+  editorSessionKey?: string;
+  engine?: string;
+  mode?: 'view' | 'edit';
+}
+
+export type CloudDocStoreEvent =
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number }
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
+  | { type: 'doc.closed'; code: number; reason: string };
+
+export type CloudDocEventListener = (event: CloudDocStoreEvent) => void;
 
 function readStorageJson<T>(key: string, fallback: T): T {
   try {
@@ -528,6 +544,7 @@ export class GlobalTaskModeStore {
   private listeners = new Set<StoreListener>();
   private brainTextListeners = new Set<BrainTextListener>();
   private notificationListeners = new Set<NotificationListener>();
+  private cloudDocSubscriptions = new Map<string, Set<{ meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener }>>();
   private seenBrainEventIds = new Set<string>();
   private seenNotificationEventIds = new Set<string>();
   private activeConsumerCount = 0;
@@ -587,6 +604,66 @@ export class GlobalTaskModeStore {
     return () => {
       this.notificationListeners.delete(listener);
     };
+  }
+
+  subscribeCloudDoc(
+    docId: string,
+    meta: CloudDocSubscriptionMeta,
+    listener: CloudDocEventListener,
+  ): () => void {
+    const cleanDocId = docId.trim();
+    if (!cleanDocId) return () => {};
+    let entries = this.cloudDocSubscriptions.get(cleanDocId);
+    if (!entries) {
+      entries = new Set();
+      this.cloudDocSubscriptions.set(cleanDocId, entries);
+    }
+    const entry = { meta, listener };
+    entries.add(entry);
+    const releaseAcquire = this.acquire();
+    this.sendDocSubscribeFrame(cleanDocId, meta);
+    let cleanedUp = false;
+    return () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      const set = this.cloudDocSubscriptions.get(cleanDocId);
+      if (set) {
+        set.delete(entry);
+        if (set.size === 0) {
+          this.cloudDocSubscriptions.delete(cleanDocId);
+          this.sendDocUnsubscribeFrame(cleanDocId);
+        }
+      }
+      releaseAcquire();
+    };
+  }
+
+  private sendDocSubscribeFrame(docId: string, meta: CloudDocSubscriptionMeta): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE,
+        docId,
+        ...(meta.editorGeneration !== undefined ? { editorGeneration: meta.editorGeneration } : {}),
+        ...(meta.editorSessionKey !== undefined ? { editorSessionKey: meta.editorSessionKey } : {}),
+        ...(meta.engine !== undefined ? { engine: meta.engine } : {}),
+        ...(meta.mode !== undefined ? { mode: meta.mode } : {}),
+      }));
+    } catch {
+      // Close/reconnect resends active subscriptions cleanly.
+    }
+  }
+
+  private sendDocUnsubscribeFrame(docId: string): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE,
+        docId,
+      }));
+    } catch {
+      // Ignore send errors on closing socket.
+    }
   }
 
   acquire(): () => void {
@@ -1016,6 +1093,7 @@ export class GlobalTaskModeStore {
     this.pinnedBrainsPayload = null;
     this.seenBrainEventIds.clear();
     this.seenNotificationEventIds.clear();
+    this.cloudDocSubscriptions.clear();
     this.brainTextOrder = [];
     this.hasExplicitMutedFilter = false;
     try {
@@ -1116,6 +1194,12 @@ export class GlobalTaskModeStore {
       } catch {
         // close event handles reconnect
       }
+      for (const [docId, entries] of this.cloudDocSubscriptions.entries()) {
+        const latest = [...entries].pop();
+        if (latest) {
+          this.sendDocSubscribeFrame(docId, latest.meta);
+        }
+      }
       if (this.pingTimer) clearInterval(this.pingTimer);
       this.pingTimer = setInterval(() => {
         if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -1134,7 +1218,7 @@ export class GlobalTaskModeStore {
       this.handleServerFrame(frame);
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
       if (this.pingTimer) {
@@ -1142,6 +1226,19 @@ export class GlobalTaskModeStore {
         this.pingTimer = null;
       }
       this.setState({ connected: false, connecting: false, loading: false });
+      const closeCode = typeof (ev as CloseEvent)?.code === 'number' ? (ev as CloseEvent).code : 0;
+      const closeReason = typeof (ev as CloseEvent)?.reason === 'string' ? (ev as CloseEvent).reason : '';
+      if (closeCode === 4003) {
+        for (const entries of [...this.cloudDocSubscriptions.values()]) {
+          for (const entry of [...entries]) {
+            try {
+              entry.listener({ type: 'doc.closed', code: closeCode, reason: closeReason });
+            } catch {
+              // isolate subscriber failures
+            }
+          }
+        }
+      }
       if (this.running && gen === this.connectionGeneration) {
         this.scheduleReconnect(gen);
       }
@@ -1236,6 +1333,50 @@ export class GlobalTaskModeStore {
         tasks: this.state.tasks.map((t) => (t.serverId === serverId ? { ...t, serverOnline: online } : t)),
         brains: this.state.brains.map((b) => (b.serverId === serverId ? { ...b, serverOnline: online } : b)),
       });
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK) {
+      const entries = this.cloudDocSubscriptions.get(frame.docId);
+      if (!entries) return;
+      for (const entry of [...entries]) {
+        try {
+          entry.listener({
+            type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
+            docId: frame.docId,
+            docVersion: frame.docVersion,
+            saveSeq: frame.saveSeq,
+          });
+        } catch {
+          // isolate subscriber failures
+        }
+      }
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED) {
+      const entries = this.cloudDocSubscriptions.get(frame.docId);
+      if (!entries) return;
+      for (const entry of [...entries]) {
+        try {
+          entry.listener(frame);
+        } catch {
+          // isolate subscriber failures
+        }
+      }
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC) {
+      for (const entries of [...this.cloudDocSubscriptions.values()]) {
+        for (const entry of [...entries]) {
+          try {
+            entry.listener({ type: GLOBAL_TASK_MODE_MSG.DOC_RESYNC, ts: frame.ts });
+          } catch {
+            // isolate subscriber failures
+          }
+        }
+      }
     }
   }
 

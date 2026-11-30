@@ -2,10 +2,16 @@ import { sanitizeUploadFilename } from './upload-filename.js';
 
 export const CLOUD_DOCS_API_PATH = '/api/cloud-docs';
 export const CLOUD_DOCS_DOCBUILDER_SUBPATH = '/docbuilder';
+export const CLOUD_DOCS_INSPECT_SUBPATH = '/inspect';
+export const CLOUD_DOCS_OPS_SUBPATH = '/ops';
+export const CLOUD_DOCS_DOC_STATE_SUBPATH = '/doc-state';
 export const CLOUD_DOCS_CONVERT_SUBPATH = '/convert';
 export const CLOUD_DOCS_FILE_SUBPATH = '/file';
 export const CLOUD_DOCS_ONLYOFFICE_FILE_PATH = `${CLOUD_DOCS_API_PATH}/onlyoffice/file`;
 export const CLOUD_DOCS_ONLYOFFICE_SCRIPT_PATH = `${CLOUD_DOCS_API_PATH}/onlyoffice/script`;
+export const ONLYOFFICE_DOC_STATE_PATH = '/api/onlyoffice/doc-state';
+export const ONLYOFFICE_DOC_WS_TICKET_PATH = '/api/onlyoffice/doc-ws-ticket';
+export const ONLYOFFICE_DOC_WS_PATH = '/api/onlyoffice/doc-ws';
 export const RECENT_DOCUMENTS_API_PATH = '/api/recent-documents';
 export const CLOUD_DOCS_MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const CLOUD_DOCS_FOLDER_NAME_MAX_LENGTH = 120;
@@ -358,6 +364,15 @@ export const CLOUD_DOC_ERROR_CODES = {
   INVALID_TIMEOUT: 'invalid_timeout',
   SCRIPT_TOO_LARGE: 'script_too_large',
   UNTRUSTED_DOWNLOAD_URL: 'untrusted_download_url',
+  INVALID_OP_SCHEMA: 'invalid_op_schema',
+  OFFICECLI_BUSY: 'officecli_busy',
+  OFFICECLI_FAILED: 'officecli_failed',
+  OFFICECLI_TIMEOUT: 'officecli_timeout',
+  EDITOR_SESSION_ACTIVE: 'editor_session_active',
+  LIVE_OP_IN_FLIGHT: 'live_op_in_flight',
+  AI_WRITES_DRAINING: 'ai_writes_draining_legacy_locks',
+  STALE_DOCUMENT_KEY: 'stale_document_key',
+  WRITE_IN_PROGRESS: 'write_in_progress',
 } as const;
 
 export type CloudDocShareRole = 'viewer' | 'editor';
@@ -819,4 +834,324 @@ export function isMarkdownFilePath(
   if (getCloudDocExt(String(filePathOrTitle ?? '')) === '.md') return true;
   const normalizedMime = String(mimeType ?? '').toLowerCase().split(';')[0]?.trim() ?? '';
   return normalizedMime === 'text/markdown';
+}
+
+// ── Unified OfficeCLI Inspect / Ops Types & Path Validation ───────────────────
+
+export type CloudDocOoxmlFormat = 'docx' | 'xlsx' | 'pptx';
+
+export function getCloudDocOoxmlFormat(filenameOrExt: string): CloudDocOoxmlFormat | null {
+  const normalized = filenameOrExt.startsWith('.')
+    ? filenameOrExt.trim().toLowerCase()
+    : getCloudDocExt(filenameOrExt);
+  if (normalized === '.docx') return 'docx';
+  if (normalized === '.xlsx') return 'xlsx';
+  if (normalized === '.pptx') return 'pptx';
+  return null;
+}
+
+export const CLOUD_DOC_OPS_MAX_PAYLOAD_BYTES = 512 * 1024;
+export const CLOUD_DOC_INSPECT_MAX_OUTPUT_BYTES = 512 * 1024;
+export const CLOUD_DOC_OPS_MAX_BATCH_SIZE = 200;
+
+export const CLOUD_DOC_OPS_BANNED_ELEMENTS = new Set([
+  'picture',
+  'media',
+  'video',
+  'audio',
+  'ole',
+  'model3d',
+  'diagram',
+  'raw',
+  'raw-set',
+  'add-part',
+  'markdown',
+  'image',
+]);
+
+export const CLOUD_DOC_OPS_BANNED_PROPS = new Set([
+  'src',
+  'path',
+  'from',
+  'image',
+  'imagefill',
+  'image.relId',
+  'file',
+  'poster',
+  'data',
+  'background.ref',
+  'tableSource',
+]);
+
+export const CLOUD_DOC_INSPECT_QUERY_FIELDS = [
+  'x',
+  'y',
+  'width',
+  'height',
+  'font',
+  'size',
+  'color',
+  'fill',
+  'bold',
+  'italic',
+  'align',
+  'style',
+  'value',
+  'formula',
+  'name',
+  'id',
+  'zorder',
+] as const;
+
+export type CloudDocInspectQueryField = (typeof CLOUD_DOC_INSPECT_QUERY_FIELDS)[number];
+
+export type CloudDocInspectRequest =
+  | { mode: 'summary' }
+  | { mode: 'get'; path?: string; depth?: number }
+  | {
+      mode: 'query';
+      selector: string;
+      find?: string;
+      compact?: boolean;
+      fields?: CloudDocInspectQueryField[];
+    }
+  | { mode: 'view_text'; range?: string }
+  | { mode: 'validate' };
+
+export interface CloudDocInspectResponse {
+  ok: true;
+  doc: CloudDocItem;
+  role: CloudDocShareRole | 'owner';
+  engine: 'officecli';
+  mode: CloudDocInspectRequest['mode'];
+  data: unknown;
+  truncated: boolean;
+}
+
+export type CloudDocOpItem =
+  | {
+      command: 'add';
+      parent: string;
+      type: string;
+      props: Record<string, unknown>;
+      index?: number;
+      before?: string;
+      after?: string;
+    }
+  | {
+      command: 'set';
+      path: string;
+      targetType?: string;
+      find?: string;
+      replace?: string;
+      props?: Record<string, unknown>;
+    }
+  | {
+      command: 'remove';
+      path: string;
+      shift?: 'left' | 'up';
+      trackChangeAuthor?: string;
+    }
+  | {
+      command: 'move';
+      path: string;
+      to?: string;
+      index?: number;
+      before?: string;
+      after?: string;
+      trackChangeAuthor?: string;
+    }
+  | {
+      command: 'swap';
+      path1: string;
+      path2: string;
+    };
+
+export interface CloudDocOpsRequest {
+  expectedVersion?: number;
+  mediation?: 'safe' | 'live_or_save';
+  idempotencyKey?: string;
+  summary?: string;
+  validateAfter?: true;
+  ops: CloudDocOpItem[];
+}
+
+export type CloudDocOpsResponse =
+  | {
+      ok: true;
+      doc: CloudDocItem;
+      role: CloudDocShareRole | 'owner';
+      engine: 'officecli';
+      syncMode: 'phase1_batch';
+      opsApplied: number;
+      bytesWritten: number;
+      validation: { ok: true; warnings: string[] };
+    }
+  | {
+      ok: true;
+      doc: CloudDocItem;
+      role: CloudDocShareRole | 'owner';
+      engine: 'onlyoffice' | 'collabora';
+      syncMode: 'phase2_live';
+      opId: string;
+      persisted: true;
+    }
+  | {
+      ok: false;
+      status: 'outcome_unknown';
+      opId: string;
+      reconcilable: true;
+      currentVersion: number;
+    };
+
+export interface CloudDocDocStateResponse {
+  docVersion: number;
+  saveSeq: number;
+  contentSha256: string;
+}
+
+export interface ServerDocStateResponse {
+  contentSha256: string;
+  sizeBytes: number;
+  mtimeMs: number | null;
+  activeKey: string;
+  checkedAt: number;
+}
+
+const DOM_PATH_URI_SCHEME_RE = /^(file|https?|data|javascript):/i;
+// eslint-disable-next-line no-control-regex
+const DOM_PATH_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const DOCX_ROOT_SEG_RE = /^(body|header\[\d+\]|footer\[\d+\]|comments|bookmark(?:\[[^\]/\\]+\])?)$/;
+const DOCX_CHILD_SEG_RE = /^(p|r|tbl|tr|tc|hyperlink|comment|shape|textbox|chart)(?:\[(?:\d+|@(?:paraId|commentId|id|name)=[^\]/\\]+)\])?$/;
+const XLSX_SHEET_SEG_RE = /^[^*?:/\\[\]]{1,31}$/;
+const XLSX_CHILD_SEG_RE = /^([A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?|row\[\d+\]|col\[[A-Za-z0-9]+\]|comment(?:\[\d+\])?|table\[\d+\]|chart\[\d+\]|r\[\d+\])$/;
+const PPTX_SLIDE_SEG_RE = /^slide\[\d+\]$/;
+const PPTX_CHILD_SEG_RE = /^(notes|(?:shape|textbox|table|tr|tc|p|r|comment|hyperlink|chart)(?:\[(?:\d+|@(?:id|name)=[^\]/\\]+)\])?)$/;
+
+export function parseDomPath(
+  raw: string,
+  format: CloudDocOoxmlFormat,
+  kind: 'parent' | 'target' | 'read',
+): { ok: true; path: string; segments: string[] } | { ok: false; reason: string } {
+  if (typeof raw !== 'string') return { ok: false, reason: 'path must be a string' };
+  if (raw.length === 0 || raw.length > 240) {
+    return { ok: false, reason: 'path length out of bounds' };
+  }
+  if (raw.includes('\0') || raw.includes('\\') || DOM_PATH_CONTROL_RE.test(raw)) {
+    return { ok: false, reason: 'path contains disallowed control or backslash characters' };
+  }
+  if (DOM_PATH_URI_SCHEME_RE.test(raw)) {
+    return { ok: false, reason: 'path must not contain a URI scheme' };
+  }
+  if (!raw.startsWith('/')) {
+    return { ok: false, reason: 'path must start with /' };
+  }
+  if (raw === '/') {
+    if (kind === 'read' || (kind === 'parent' && (format === 'pptx' || format === 'xlsx'))) {
+      return { ok: true, path: '/', segments: [] };
+    }
+    return { ok: false, reason: `root path '/' is not allowed for ${format} ${kind}` };
+  }
+  if (raw.endsWith('/') || raw.includes('//')) {
+    return { ok: false, reason: 'path must not have empty segments or trailing slash' };
+  }
+  const segments = raw.slice(1).split('/');
+  if (segments.some((seg) => seg.length === 0 || seg === '.' || seg === '..' || seg.includes('..'))) {
+    return { ok: false, reason: 'path contains forbidden traversal segment' };
+  }
+
+  if (format === 'docx') {
+    if (!DOCX_ROOT_SEG_RE.test(segments[0]!)) {
+      return { ok: false, reason: 'invalid docx root segment' };
+    }
+    for (let i = 1; i < segments.length; i += 1) {
+      if (!DOCX_CHILD_SEG_RE.test(segments[i]!)) {
+        return { ok: false, reason: `invalid docx child segment at index ${i}` };
+      }
+    }
+    return { ok: true, path: raw, segments };
+  }
+
+  if (format === 'xlsx') {
+    if (!XLSX_SHEET_SEG_RE.test(segments[0]!)) {
+      return { ok: false, reason: 'invalid xlsx sheet segment' };
+    }
+    for (let i = 1; i < segments.length; i += 1) {
+      if (!XLSX_CHILD_SEG_RE.test(segments[i]!)) {
+        return { ok: false, reason: `invalid xlsx child segment at index ${i}` };
+      }
+    }
+    return { ok: true, path: raw, segments };
+  }
+
+  // pptx
+  if (!PPTX_SLIDE_SEG_RE.test(segments[0]!)) {
+    return { ok: false, reason: 'invalid pptx root segment' };
+  }
+  for (let i = 1; i < segments.length; i += 1) {
+    if (!PPTX_CHILD_SEG_RE.test(segments[i]!)) {
+      return { ok: false, reason: `invalid pptx child segment at index ${i}` };
+    }
+  }
+  return { ok: true, path: raw, segments };
+}
+
+export function resolveTargetElementKind(
+  format: CloudDocOoxmlFormat,
+  path: string,
+): string | null {
+  const parsed = parseDomPath(path, format, 'target');
+  if (!parsed.ok || parsed.segments.length === 0) return null;
+  const segments = parsed.segments;
+  const terminal = segments[segments.length - 1]!;
+  const baseName = terminal.replace(/\[.*$/, '');
+
+  if (format === 'docx') {
+    switch (baseName) {
+      case 'p': return 'paragraph';
+      case 'r': return 'run';
+      case 'tbl': return 'table';
+      case 'tr': return 'table-row';
+      case 'tc': return 'table-cell';
+      case 'hyperlink': return 'hyperlink';
+      case 'comment': return 'comment';
+      case 'header': return 'header';
+      case 'footer': return 'footer';
+      case 'bookmark': return 'bookmark';
+      case 'chart': return 'chart';
+      case 'shape': return 'shape';
+      case 'textbox': return 'textbox';
+      default: return null;
+    }
+  }
+
+  if (format === 'xlsx') {
+    if (segments.length === 1) return 'sheet';
+    if (baseName === 'row') return 'row';
+    if (baseName === 'comment') return 'comment';
+    if (baseName === 'table') return 'table';
+    if (baseName === 'chart') return 'chart';
+    if (baseName === 'r') return 'run';
+    if (/^[A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?$/.test(terminal)) {
+      return 'cell';
+    }
+    return null;
+  }
+
+  // pptx
+  if (segments.length === 1) return 'slide';
+  switch (baseName) {
+    case 'notes': return 'notes';
+    case 'shape': return 'shape';
+    case 'textbox': return 'textbox';
+    case 'table': return 'table';
+    case 'tr': return 'table-row';
+    case 'tc': return 'table-cell';
+    case 'p': return 'paragraph';
+    case 'r': return 'run';
+    case 'comment': return 'comment';
+    case 'hyperlink': return 'hyperlink';
+    case 'chart': return 'chart';
+    default: return null;
+  }
 }

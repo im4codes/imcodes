@@ -99,6 +99,30 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
     'context_ref', 'timeout_ms', 'result_summary', 'error', 'progress_snapshot',
     'created_at', 'updated_at', 'completed_at',
   ]],
+  ['cloud_docs', [
+    'id', 'user_id', 'folder_id', 'name', 'ext', 'mime_type',
+    'size_bytes', 'content_sha256', 'storage_key', 'doc_version',
+    'save_seq', 'write_lease_token', 'write_lease_epoch', 'write_lease_expires_at',
+    'ai_index_mode', 'ai_summary', 'ai_summary_source',
+    'created_at', 'updated_at', 'last_opened_at',
+  ]],
+  ['cloud_doc_wopi_locks', [
+    'file_id', 'doc_id', 'lock_id', 'base_version', 'expires_at', 'updated_at',
+  ]],
+  ['cloud_doc_editor_sessions', [
+    'doc_id', 'session_key', 'session_id', 'engine', 'status', 'policy_v',
+    'expires_at', 'last_seen_at',
+  ]],
+  ['cloud_doc_live_sockets', [
+    'doc_id', 'pod_id', 'conn_id', 'user_id', 'role', 'editor_generation',
+    'editor_session_key', 'engine', 'mode', 'expires_at', 'last_seen_at',
+  ]],
+  ['cloud_doc_rollout_state', [
+    'id', 'wopi_db_locks_ready', 'updated_at',
+  ]],
+  ['cloud_doc_ws_tickets', [
+    'token_hash', 'claims_json', 'expires_at',
+  ]],
 ];
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

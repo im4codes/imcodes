@@ -1,5 +1,12 @@
 import { createHmac } from 'node:crypto';
 import type { Env } from '../env.js';
+import type { Database } from '../db/client.js';
+import {
+  deleteWopiLockRow,
+  getWopiLockRow,
+  isCloudDocWopiDbLocksReady,
+  upsertWopiLockRow,
+} from '../db/cloud-docs.js';
 import { sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { PayloadTooLargeError, readResponseBytesBounded } from '../util/bounded-stream.js';
 import { getMimeTypeForFilename, OnlyOfficeServiceError } from './onlyoffice-docbuilder.js';
@@ -75,6 +82,9 @@ export interface WopiTokenClaims {
   canWrite: boolean;
   allowDownload: boolean;
   cloudDocId?: string;
+  baseDocVersion?: number;
+  sessionKey?: string;
+  sessionId?: string;
   serverId?: string;
   filePath?: string;
   userId?: string | null;
@@ -154,6 +164,9 @@ export function verifyWopiToken(token: string, wopiSecret: string): WopiTokenCla
     canWrite: payload.canWrite,
     allowDownload: payload.allowDownload,
     cloudDocId: typeof payload.cloudDocId === 'string' ? payload.cloudDocId : undefined,
+    ...(typeof payload.baseDocVersion === 'number' ? { baseDocVersion: payload.baseDocVersion } : {}),
+    ...(typeof payload.sessionKey === 'string' ? { sessionKey: payload.sessionKey } : {}),
+    ...(typeof payload.sessionId === 'string' ? { sessionId: payload.sessionId } : {}),
     serverId: typeof payload.serverId === 'string' ? payload.serverId : undefined,
     filePath: typeof payload.filePath === 'string' ? payload.filePath : undefined,
     userId: typeof payload.userId === 'string' || payload.userId === null ? payload.userId : undefined,
@@ -719,6 +732,175 @@ export class WopiLockManager {
 
   clear(): void {
     this.locks.clear();
+  }
+
+  async getLockDb(db: Database, fileId: string): Promise<string | null> {
+    const row = await getWopiLockRow(db, fileId, this.now());
+    if (row) return row.lock_id;
+    if (!(await isCloudDocWopiDbLocksReady(db))) {
+      return this.getLock(fileId);
+    }
+    return null;
+  }
+
+  async lockDb(
+    db: Database,
+    params: {
+      fileId: string;
+      docId: string | null;
+      lockId: string;
+      oldLockId?: string | null;
+      baseVersion?: number | null;
+      currentDocVersion?: number | null;
+    },
+  ): Promise<WopiLockResult> {
+    if (!params.lockId || params.lockId.length > MAX_WOPI_LOCK_LENGTH) {
+      return { ok: false, status: 400, currentLock: '' };
+    }
+    const now = this.now();
+    const dbRow = await getWopiLockRow(db, params.fileId, now);
+    const dbReady = await isCloudDocWopiDbLocksReady(db);
+    const legacyLockId = !dbRow && !dbReady ? this.getLock(params.fileId) : null;
+    const existingLockId = dbRow?.lock_id ?? legacyLockId;
+
+    if (params.oldLockId !== undefined && params.oldLockId !== null && params.oldLockId !== '') {
+      if (params.oldLockId.length > MAX_WOPI_LOCK_LENGTH) {
+        return { ok: false, status: 400, currentLock: '' };
+      }
+      if (!existingLockId) {
+        return { ok: false, status: 409, currentLock: '' };
+      }
+      if (existingLockId !== params.oldLockId) {
+        return { ok: false, status: 409, currentLock: existingLockId };
+      }
+      if (legacyLockId !== null) {
+        this.unlock(params.fileId, legacyLockId);
+      }
+      await upsertWopiLockRow(db, {
+        fileId: params.fileId,
+        docId: params.docId,
+        lockId: params.lockId,
+        baseVersion: params.baseVersion ?? (dbRow && dbRow.base_version !== null ? Number(dbRow.base_version) : null),
+        expiresAt: now + this.ttlMs,
+        updatedAt: now,
+      });
+      return { ok: true };
+    }
+
+    if (existingLockId) {
+      if (existingLockId !== params.lockId) {
+        return { ok: false, status: 409, currentLock: existingLockId };
+      }
+      if (legacyLockId !== null) {
+        this.unlock(params.fileId, legacyLockId);
+      }
+      await upsertWopiLockRow(db, {
+        fileId: params.fileId,
+        docId: params.docId,
+        lockId: params.lockId,
+        baseVersion: dbRow && dbRow.base_version !== null ? Number(dbRow.base_version) : (params.baseVersion ?? null),
+        expiresAt: now + this.ttlMs,
+        updatedAt: now,
+      });
+      return { ok: true };
+    }
+
+    // Stale first LOCK check: if client's WOPI token bound an older docVersion than DB, reject 409.
+    if (
+      typeof params.baseVersion === 'number'
+      && typeof params.currentDocVersion === 'number'
+      && params.baseVersion < params.currentDocVersion
+    ) {
+      return { ok: false, status: 409, currentLock: '' };
+    }
+
+    await upsertWopiLockRow(db, {
+      fileId: params.fileId,
+      docId: params.docId,
+      lockId: params.lockId,
+      baseVersion: params.baseVersion ?? params.currentDocVersion ?? null,
+      expiresAt: now + this.ttlMs,
+      updatedAt: now,
+    });
+    return { ok: true };
+  }
+
+  async refreshLockDb(db: Database, fileId: string, lockId: string, docId: string | null = null): Promise<WopiLockResult> {
+    if (!lockId || lockId.length > MAX_WOPI_LOCK_LENGTH) {
+      return { ok: false, status: 400, currentLock: '' };
+    }
+    const now = this.now();
+    const dbRow = await getWopiLockRow(db, fileId, now);
+    const dbReady = await isCloudDocWopiDbLocksReady(db);
+    const legacyLockId = !dbRow && !dbReady ? this.getLock(fileId) : null;
+    const existingLockId = dbRow?.lock_id ?? legacyLockId;
+    if (!existingLockId) {
+      return { ok: false, status: 409, currentLock: '' };
+    }
+    if (existingLockId !== lockId) {
+      return { ok: false, status: 409, currentLock: existingLockId };
+    }
+    if (legacyLockId !== null) {
+      this.unlock(fileId, legacyLockId);
+    }
+    await upsertWopiLockRow(db, {
+      fileId,
+      docId: dbRow?.doc_id ?? docId,
+      lockId,
+      baseVersion: dbRow && dbRow.base_version !== null ? Number(dbRow.base_version) : null,
+      expiresAt: now + this.ttlMs,
+      updatedAt: now,
+    });
+    return { ok: true };
+  }
+
+  async unlockDb(db: Database, fileId: string, lockId: string): Promise<WopiLockResult> {
+    if (!lockId || lockId.length > MAX_WOPI_LOCK_LENGTH) {
+      return { ok: false, status: 400, currentLock: '' };
+    }
+    const now = this.now();
+    const dbRow = await getWopiLockRow(db, fileId, now);
+    const dbReady = await isCloudDocWopiDbLocksReady(db);
+    const legacyLockId = !dbRow && !dbReady ? this.getLock(fileId) : null;
+    const existingLockId = dbRow?.lock_id ?? legacyLockId;
+    if (!existingLockId) {
+      return { ok: false, status: 409, currentLock: '' };
+    }
+    if (existingLockId !== lockId) {
+      return { ok: false, status: 409, currentLock: existingLockId };
+    }
+    if (dbRow) {
+      await deleteWopiLockRow(db, fileId);
+    }
+    if (legacyLockId !== null) {
+      this.unlock(fileId, legacyLockId);
+    }
+    return { ok: true };
+  }
+
+  async checkPutLockDb(
+    db: Database,
+    fileId: string,
+    requestLockId?: string | null,
+    existingFileSize: number | null = 0,
+  ): Promise<{ ok: true } | { ok: false; currentLock: string }> {
+    const dbRow = await getWopiLockRow(db, fileId, this.now());
+    const dbReady = await isCloudDocWopiDbLocksReady(db);
+    const existingLockId = dbRow?.lock_id ?? (!dbReady ? this.getLock(fileId) : null);
+    const trimmed = requestLockId ?? '';
+    if (existingLockId) {
+      if (!trimmed || existingLockId !== trimmed) {
+        return { ok: false, currentLock: existingLockId };
+      }
+      return { ok: true };
+    }
+    if (trimmed) {
+      return { ok: false, currentLock: '' };
+    }
+    if (existingFileSize === null || existingFileSize > 0) {
+      return { ok: false, currentLock: '' };
+    }
+    return { ok: true };
   }
 }
 

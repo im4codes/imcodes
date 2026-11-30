@@ -131,6 +131,9 @@ function createSkillIndexTestDb() {
       const s = sql.replace(/\s+/g, ' ').trim();
       queryLog.push(s);
 
+      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: true } as unknown as T;
+      }
       if (s.includes('FROM users WHERE id = $1')) {
         return (users.get(params[0] as string) ?? null) as unknown as T | null;
       }
@@ -219,14 +222,18 @@ function createSkillIndexTestDb() {
         const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
         const verMatch = /\bdoc_version = \$(\d+)/.exec(wherePart);
         const id = params[Number(idMatch![1]) - 1] as string;
-        const userId = params[Number(userMatch![1]) - 1] as string;
         const row = docs.get(id);
-        if (!row || row.user_id !== userId) return null;
+        if (!row) return null;
+        if (userMatch && row.user_id !== (params[Number(userMatch[1]) - 1] as string)) return null;
         if (verMatch && Number(row.doc_version) !== (params[Number(verMatch[1]) - 1] as number)) return null;
         for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
           const col = m[1]!;
           const val = params[Number(m[2]) - 1];
           (row as unknown as Record<string, unknown>)[col] = val;
+        }
+        if (setPart.includes('write_lease_token = NULL')) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
         }
         return { ...row } as unknown as T;
       }
@@ -264,6 +271,15 @@ function createSkillIndexTestDb() {
         shares.set(id, { id, target_kind, target_id, share_mode, target_team_id, target_user_id, role, allow_download, created_by, created_at, updated_at, revoked_at: null });
         return { changes: 1 };
       }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
+        const [docId] = params as [string];
+        const row = docs.get(docId);
+        if (row) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { changes: row ? 1 : 0 };
+      }
       return { changes: 0 };
     },
     close: async () => {},
@@ -286,6 +302,14 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cloud-skill-idx-'));
     storage = new LocalCloudDocStorage(tmpDir);
     mem = createSkillIndexTestDb();
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/coauthoring/CommandService.ashx')) {
+        return new Response(JSON.stringify({ error: 1 }), { status: 200 });
+      }
+      return origFetch(input, init);
+    });
     const env: Env = {
       DB: mem.db,
       JWT_SIGNING_KEY: JWT_KEY,

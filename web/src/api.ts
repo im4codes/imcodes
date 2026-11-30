@@ -130,20 +130,27 @@ import {
   type RemoteVoiceServerAsrServicePublic,
   type RemoteVoiceServerAsrServicesResponse,
 } from '@shared/remote-voice.js';
-import type {
-  CloudDocAiIndexMode,
-  CloudDocBlankType,
-  CloudDocFolder,
-  CloudDocItem,
-  CloudDocShareMode,
-  CloudDocShareRecord,
-  CloudDocShareRole,
-  CloudDocShareTargetKind,
-  CloudDocTeamOption,
-  RecentDocumentItem,
-  RecordRecentDocumentInput,
-  SharedCloudDocItem,
-  SharedCloudFolderItem,
+import {
+  CLOUD_DOCS_API_PATH,
+  CLOUD_DOCS_DOC_STATE_SUBPATH,
+  ONLYOFFICE_DOC_STATE_PATH,
+  ONLYOFFICE_DOC_WS_PATH,
+  ONLYOFFICE_DOC_WS_TICKET_PATH,
+  type CloudDocAiIndexMode,
+  type CloudDocBlankType,
+  type CloudDocDocStateResponse,
+  type CloudDocFolder,
+  type CloudDocItem,
+  type CloudDocShareMode,
+  type CloudDocShareRecord,
+  type CloudDocShareRole,
+  type CloudDocShareTargetKind,
+  type CloudDocTeamOption,
+  type RecentDocumentItem,
+  type RecordRecentDocumentInput,
+  type ServerDocStateResponse,
+  type SharedCloudDocItem,
+  type SharedCloudFolderItem,
 } from '@shared/cloud-docs.js';
 
 let _baseUrl = '';
@@ -3964,6 +3971,7 @@ export interface OnlyOfficeConfigResponse {
   wopiAccessToken?: string;
   wopiAccessTokenTtl?: number;
   collaboraUrl?: string;
+  editorSessionKey?: string;
   config?: {
     type?: 'desktop' | 'mobile' | 'embedded';
     documentType: 'word' | 'cell' | 'slide' | 'pdf';
@@ -4841,6 +4849,63 @@ export async function fetchCloudDocOnlyOfficeConfig(
     `/api/cloud-docs/${encodeURIComponent(docId)}/onlyoffice/config${suffix}`,
     { method: 'GET' },
   );
+}
+
+export async function fetchCloudDocState(
+  docId: string,
+  options?: { signal?: AbortSignal },
+): Promise<CloudDocDocStateResponse> {
+  return apiFetch<CloudDocDocStateResponse>(
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_DOC_STATE_SUBPATH}`,
+    { method: 'GET', signal: options?.signal },
+  );
+}
+
+export async function fetchServerDocState(
+  params: {
+    serverId: string;
+    path: string;
+    shareToken?: string;
+    deviceToken?: string;
+    sessionName?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<ServerDocStateResponse> {
+  const qs = new URLSearchParams({
+    serverId: params.serverId,
+    path: params.path,
+  });
+  if (params.shareToken) qs.set('shareToken', params.shareToken);
+  if (params.deviceToken) qs.set('deviceToken', params.deviceToken);
+  if (params.sessionName) qs.set('sessionName', params.sessionName);
+  return apiFetch<ServerDocStateResponse>(
+    `${ONLYOFFICE_DOC_STATE_PATH}?${qs.toString()}`,
+    { method: 'GET', signal: options?.signal },
+  );
+}
+
+export async function requestOnlyOfficeDocWsTicket(params: {
+  serverId: string;
+  path: string;
+  shareToken?: string;
+  deviceToken?: string;
+  sessionName?: string;
+}): Promise<{ ticket: string }> {
+  return apiFetch<{ ticket: string }>(ONLYOFFICE_DOC_WS_TICKET_PATH, {
+    method: 'POST',
+    body: JSON.stringify({
+      serverId: params.serverId,
+      path: params.path,
+      ...(params.shareToken ? { shareToken: params.shareToken } : {}),
+      ...(params.deviceToken ? { deviceToken: params.deviceToken } : {}),
+      ...(params.sessionName ? { sessionName: params.sessionName } : {}),
+    }),
+  });
+}
+
+export function buildOnlyOfficeDocWsUrl(ticket: string): string {
+  const wsBase = getApiBaseUrl().replace(/^http/, 'ws').replace(/\/$/, '');
+  return `${wsBase}${ONLYOFFICE_DOC_WS_PATH}?ticket=${encodeURIComponent(ticket)}`;
 }
 
 export async function listRecentDocumentsApi(options?: {

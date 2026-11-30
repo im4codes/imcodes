@@ -5565,7 +5565,10 @@
     "unsupported_local_format": "Локальный предварительный просмотр недоступен для этого формата",
     "open_in_onlyoffice": "ONLYOFFICE",
     "unavailable": "Предварительный просмотр документа сейчас недоступен",
-    "collabora_frame_title": "Редактор документов Collabora"
+    "collabora_frame_title": "Редактор документов Collabora",
+    "external_update_banner": "Документ обновлён извне",
+    "reload_latest": "Загрузить последнюю версию",
+    "keep_editing": "Продолжить редактирование"
   },
   "doc_share": {
     "share_btn": "Доступ",

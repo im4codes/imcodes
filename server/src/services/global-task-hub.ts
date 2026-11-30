@@ -1,5 +1,5 @@
 import { WebSocket } from 'ws';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   GLOBAL_TASK_BRAIN_TEXT_MAX_CHARS,
   GLOBAL_TASK_MODE_MSG,
@@ -7,10 +7,12 @@ import {
   GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
   serializeBoundedPgNotifyPayload,
   truncateGlobalBrainText,
+  type CloudDocUpdatedEvent,
   type GlobalTaskBrainTextEvent,
   type GlobalTaskNotificationEvent,
   type GlobalTaskServerFrame,
   type GlobalTaskSummaryRow,
+  type ServerDocUpdatedEvent,
 } from '../../../shared/global-task-mode.js';
 import type { PushNotificationType } from '../../../shared/push-notifications.js';
 import type { Database } from '../db/client.js';
@@ -22,17 +24,59 @@ import {
   listGlobalTaskSnapshotForUser,
   resolveAuthorizedFullServersForUser,
 } from '../db/global-task-summaries.js';
+import {
+  deleteCloudDocLiveSocket,
+  deleteCloudDocLiveSocketsForConn,
+  parseCloudDocVersion,
+  resolveCloudDocAccess,
+  upsertCloudDocLiveSocket,
+} from '../db/cloud-docs.js';
+import { getDocumentShareById, resolveEffectiveDocumentAccess } from '../db/document-sharing.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import logger from '../util/logger.js';
 
+interface CloudDocSubMeta {
+  editorGeneration: number;
+  editorSessionKey: string | null;
+  engine: string | null;
+  mode: string | null;
+}
+
 interface ClientSubscription {
   ws: WebSocket;
+  connId: string;
   userId: string;
   db: Database;
   sessionEpoch: number;
   serverIds: Set<string>;
   mutedServerIds: Set<string>;
+  docSubs: Map<string, CloudDocSubMeta>;
 }
+
+export interface DocWsSocketClaims {
+  serverId: string;
+  path: string;
+  userId?: string | null;
+  userScope?: string | null;
+  shareId?: string | null;
+  externalShareToken?: string | null;
+  deviceToken?: string | null;
+  deviceTokenHash?: string | null;
+  sessionName?: string | null;
+  sva?: number | null;
+  iat?: number | null;
+}
+
+interface DocWsSubscription {
+  ws: WebSocket;
+  db: Database;
+  claims: DocWsSocketClaims;
+}
+
+export type ServerDocAccessVerifier = (
+  db: Database,
+  claims: DocWsSocketClaims,
+) => Promise<{ allowed: boolean }>;
 
 type GlobalTaskNotifyEnvelope =
   | { kind: 'task'; serverId: string; taskId: string; ts: number }
@@ -78,7 +122,9 @@ type GlobalTaskNotifyEnvelope =
     allApiKeys?: boolean;
     ts: number;
   }
-  | { kind: 'access_changed'; userId?: string; serverId?: string; ts: number };
+  | { kind: 'access_changed'; userId?: string; serverId?: string; ts: number }
+  | ({ kind: 'cloud_doc_updated' } & CloudDocUpdatedEvent)
+  | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
 const RECONNECT_INITIAL_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
@@ -137,6 +183,9 @@ function safeSendWs(ws: WebSocket, frame: GlobalTaskServerFrame): void {
 
 export class GlobalTaskHub {
   private clients = new Map<WebSocket, ClientSubscription>();
+  private docWsClients = new Map<WebSocket, DocWsSubscription>();
+  private readonly podId = randomUUID().slice(0, 12);
+  private serverDocAccessVerifier: ServerDocAccessVerifier | null = null;
   private listenerClient: {
     on(event: string, fn: (...args: any[]) => void): void;
     query(sql: string): Promise<unknown>;
@@ -144,6 +193,7 @@ export class GlobalTaskHub {
   } | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
+  private hasConnectedPgBefore = false;
   private running = false;
   private startGeneration = 0;
   private pgListening = false;
@@ -153,6 +203,10 @@ export class GlobalTaskHub {
 
   constructor(options?: { pushStreamHub?: PushStreamHub }) {
     this.pushStreamTarget = options?.pushStreamHub ?? pushStreamHub;
+  }
+
+  setServerDocAccessVerifier(verifier: ServerDocAccessVerifier | null): void {
+    this.serverDocAccessVerifier = verifier;
   }
 
   isPgListening(): boolean {
@@ -190,6 +244,10 @@ export class GlobalTaskHub {
     }
     for (const [ws] of [...this.clients]) {
       this.clients.delete(ws);
+      try { ws.close(1001, 'server shutting down'); } catch { /* ignore */ }
+    }
+    for (const [ws] of [...this.docWsClients]) {
+      this.docWsClients.delete(ws);
       try { ws.close(1001, 'server shutting down'); } catch { /* ignore */ }
     }
   }
@@ -239,6 +297,13 @@ export class GlobalTaskHub {
       await client.query(`LISTEN ${GLOBAL_TASK_NOTIFY_CHANNEL}`);
       this.pgListening = true;
       this.reconnectAttempts = 0;
+      const isReconnect = this.hasConnectedPgBefore;
+      this.hasConnectedPgBefore = true;
+      if (isReconnect || this.clients.size > 0 || this.docWsClients.size > 0) {
+        void this.broadcastDocResync().catch((err) => {
+          logger.warn({ err }, 'Failed broadcasting doc.resync after PG LISTEN reconnect');
+        });
+      }
     } catch (err) {
       this.pgListening = false;
       this.listenerClient = null;
@@ -263,11 +328,13 @@ export class GlobalTaskHub {
     if (!this.db) this.db = db;
     const sub: ClientSubscription = {
       ws,
+      connId: randomUUID().slice(0, 12),
       userId,
       db,
       sessionEpoch,
       serverIds: new Set<string>(),
       mutedServerIds: new Set<string>(),
+      docSubs: new Map(),
     };
     this.clients.set(ws, sub);
 
@@ -302,11 +369,41 @@ export class GlobalTaskHub {
         void this.sendSnapshotToClient(sub).catch((err) => {
           logger.warn({ err, userId }, 'Failed to refresh snapshot');
         });
+        return;
+      }
+      if (msg.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE) {
+        const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
+        if (!docId) return;
+        const meta: CloudDocSubMeta = {
+          editorGeneration: typeof msg.editorGeneration === 'number' && Number.isFinite(msg.editorGeneration)
+            ? Math.trunc(msg.editorGeneration)
+            : 0,
+          editorSessionKey: typeof msg.editorSessionKey === 'string' && msg.editorSessionKey.trim()
+            ? msg.editorSessionKey.trim()
+            : null,
+          engine: typeof msg.engine === 'string' ? msg.engine : null,
+          mode: typeof msg.mode === 'string' ? msg.mode : null,
+        };
+        void this.handleDocSubscribe(sub, docId, meta).catch((err) => {
+          logger.warn({ err, userId, docId }, 'Failed handling cloud_doc.subscribe');
+        });
+        return;
+      }
+      if (msg.type === GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE) {
+        const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
+        if (!docId) return;
+        sub.docSubs.delete(docId);
+        void deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
       }
     });
 
     const cleanup = () => {
       this.clients.delete(ws);
+      if (sub.docSubs.size > 0) {
+        sub.docSubs.clear();
+        // Delete ONLY from cloud_doc_live_sockets; NEVER touch cloud_doc_editor_sessions on ws.close.
+        void deleteCloudDocLiveSocketsForConn(sub.db, this.podId, sub.connId).catch(() => {});
+      }
     };
     ws.on('close', cleanup);
     ws.on('error', cleanup);
@@ -315,6 +412,140 @@ export class GlobalTaskHub {
       await this.sendSnapshotToClient(sub);
     } catch (err) {
       logger.warn({ err, userId }, 'Initial global-tasks snapshot send failed');
+    }
+  }
+
+  private async verifyUserCloudDocLiveAccess(
+    db: Database,
+    userId: string,
+    sessionEpoch: number,
+    docId: string,
+  ): Promise<{ allowed: true; role: string; docVersion: number; saveSeq: number } | { allowed: false }> {
+    const userAccess = await loadUserAccess(db, userId);
+    const decision = evaluateUserAccess(userAccess, undefined);
+    if (!decision.ok || userAccess?.passwordMustChange) {
+      return { allowed: false };
+    }
+    if (userAccess && userAccess.sessionsValidAfter > 0 && sessionEpoch < userAccess.sessionsValidAfter) {
+      return { allowed: false };
+    }
+    const access = await resolveCloudDocAccess(db, docId, userId);
+    if (!access.allowed) {
+      return { allowed: false };
+    }
+    return {
+      allowed: true,
+      role: access.role,
+      docVersion: parseCloudDocVersion(access.doc.doc_version) ?? 1,
+      saveSeq: Number(access.doc.save_seq ?? 0) || 0,
+    };
+  }
+
+  private async handleDocSubscribe(sub: ClientSubscription, docId: string, meta: CloudDocSubMeta): Promise<void> {
+    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
+    const live = await this.verifyUserCloudDocLiveAccess(sub.db, sub.userId, sub.sessionEpoch, docId);
+    if (!live.allowed) {
+      sub.docSubs.delete(docId);
+      this.clients.delete(sub.ws);
+      try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+      return;
+    }
+    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
+    sub.docSubs.set(docId, meta);
+    const now = Date.now();
+    await upsertCloudDocLiveSocket(sub.db, {
+      docId,
+      podId: this.podId,
+      connId: sub.connId,
+      userId: sub.userId,
+      role: live.role,
+      editorGeneration: meta.editorGeneration,
+      editorSessionKey: meta.editorSessionKey,
+      engine: meta.engine,
+      mode: meta.mode,
+      expiresAt: now + 4 * 3600_000,
+      lastSeenAt: now,
+    }).catch(() => {});
+    safeSendWs(sub.ws, {
+      type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
+      docId,
+      docVersion: live.docVersion,
+      saveSeq: live.saveSeq,
+    });
+  }
+
+  async handleDocWsConnection(ws: WebSocket, claims: DocWsSocketClaims, db: Database): Promise<void> {
+    if (!this.db) this.db = db;
+    const sub: DocWsSubscription = { ws, db, claims };
+    this.docWsClients.set(ws, sub);
+
+    ws.on('message', (raw) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(raw)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (msg?.type === GLOBAL_TASK_MODE_MSG.PING) {
+        safeSendWs(ws, { type: GLOBAL_TASK_MODE_MSG.PONG });
+      }
+    });
+
+    const cleanup = () => {
+      this.docWsClients.delete(ws);
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+
+    safeSendWs(ws, {
+      type: GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN,
+      serverId: claims.serverId,
+      path: claims.path,
+      ts: Date.now(),
+    });
+  }
+
+  async broadcastDocResync(dbOverride?: Database): Promise<void> {
+    const ts = Date.now();
+    const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.DOC_RESYNC, ts };
+    for (const sub of [...this.clients.values()]) {
+      if (sub.docSubs.size === 0 || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) {
+        continue;
+      }
+      const activeDb = dbOverride ?? sub.db ?? this.db;
+      if (!activeDb) continue;
+      let revokedDocId: string | null = null;
+      for (const docId of [...sub.docSubs.keys()]) {
+        const live = await this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, docId);
+        if (!live.allowed) {
+          revokedDocId = docId;
+          break;
+        }
+      }
+      if (revokedDocId !== null) {
+        sub.docSubs.delete(revokedDocId);
+        this.clients.delete(sub.ws);
+        void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
+        try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+        continue;
+      }
+      if (sub.ws.readyState === WebSocket.OPEN && this.clients.has(sub.ws)) {
+        safeSendWs(sub.ws, frame);
+      }
+    }
+    for (const sub of [...this.docWsClients.values()]) {
+      if (sub.ws.readyState !== WebSocket.OPEN || !this.docWsClients.has(sub.ws)) continue;
+      const activeDb = dbOverride ?? sub.db ?? this.db;
+      if (!activeDb) continue;
+      const allowed = await this.verifyServerDocLiveAcl(activeDb, sub.claims);
+      if (!allowed) {
+        this.docWsClients.delete(sub.ws);
+        try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+        continue;
+      }
+      if (sub.ws.readyState === WebSocket.OPEN && this.docWsClients.has(sub.ws)) {
+        safeSendWs(sub.ws, frame);
+      }
     }
   }
 
@@ -750,6 +981,191 @@ export class GlobalTaskHub {
 
     if (parsed.kind === 'access_changed') {
       await this.applyAccessChanged({ userId: parsed.userId, serverId: parsed.serverId });
+      return;
+    }
+
+    if (parsed.kind === 'cloud_doc_updated' && parsed.docId) {
+      await this.broadcastCloudDocUpdated(parsed, dbOverride);
+      return;
+    }
+
+    if (parsed.kind === 'server_doc_updated' && parsed.serverId && parsed.path) {
+      await this.broadcastServerDocUpdated(parsed, dbOverride);
+    }
+  }
+
+  async notifyCloudDocUpdated(
+    db: Database | null,
+    event: Omit<CloudDocUpdatedEvent, 'ts'> & { ts?: number },
+  ): Promise<void> {
+    const activeDb = db ?? this.db ?? null;
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_updated' }> = {
+      kind: 'cloud_doc_updated',
+      docId: event.docId,
+      docVersion: event.docVersion,
+      saveSeq: event.saveSeq,
+      contentSha256: event.contentSha256,
+      ...(event.originEditorSessionKey ? { originEditorSessionKey: event.originEditorSessionKey } : {}),
+      ts: event.ts ?? Date.now(),
+    };
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+    if (!this.pgListening) {
+      await this.broadcastCloudDocUpdated(envelope, activeDb ?? undefined);
+    }
+  }
+
+  async notifyServerDocUpdated(
+    db: Database | null,
+    serverId: string,
+    filePath: string,
+    originEditorSessionKey?: string,
+    contentSha256?: string,
+  ): Promise<void> {
+    const activeDb = db ?? this.db ?? null;
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'server_doc_updated' }> = {
+      kind: 'server_doc_updated',
+      serverId,
+      path: filePath,
+      ...(originEditorSessionKey ? { originEditorSessionKey } : {}),
+      ...(contentSha256 ? { contentSha256 } : {}),
+      ts: Date.now(),
+    };
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+    if (!this.pgListening) {
+      await this.broadcastServerDocUpdated(envelope, activeDb ?? undefined);
+    }
+  }
+
+  private async broadcastCloudDocUpdated(
+    event: CloudDocUpdatedEvent,
+    dbOverride?: Database,
+  ): Promise<void> {
+    const candidates = [...this.clients.values()].filter(
+      (sub) => sub.ws.readyState === WebSocket.OPEN && sub.docSubs.has(event.docId),
+    );
+    if (candidates.length === 0) return;
+
+    const frame: GlobalTaskServerFrame = {
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: event.docId,
+      docVersion: event.docVersion,
+      saveSeq: event.saveSeq,
+      contentSha256: event.contentSha256,
+      ...(event.originEditorSessionKey ? { originEditorSessionKey: event.originEditorSessionKey } : {}),
+      ts: event.ts,
+    };
+
+    for (const sub of candidates) {
+      if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
+      const activeDb = dbOverride ?? sub.db ?? this.db;
+      if (!activeDb) continue;
+      const live = await this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, event.docId);
+      if (!live.allowed) {
+        sub.docSubs.delete(event.docId);
+        this.clients.delete(sub.ws);
+        void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
+        try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+        continue;
+      }
+      safeSendWs(sub.ws, frame);
+    }
+  }
+
+  private async verifyServerDocLiveAcl(
+    db: Database,
+    claims: DocWsSocketClaims,
+  ): Promise<boolean> {
+    if (claims.userId) {
+      const userAccess = await loadUserAccess(db, claims.userId);
+      const decision = evaluateUserAccess(userAccess, claims.iat ?? undefined);
+      if (!decision.ok || userAccess?.passwordMustChange) return false;
+      if (
+        userAccess
+        && userAccess.sessionsValidAfter > 0
+        && (typeof claims.sva === 'number'
+          ? userAccess.sessionsValidAfter > claims.sva
+          : typeof claims.iat === 'number'
+            ? claims.iat * 1000 < userAccess.sessionsValidAfter
+            : true)
+      ) {
+        return false;
+      }
+    }
+    if (claims.shareId) {
+      const share = await getDocumentShareById(db, claims.shareId, claims.serverId);
+      if (!share || share.revokedAt !== null || (share.expiresAt !== null && share.expiresAt <= Date.now())) {
+        return false;
+      }
+      if (share.deviceLockEnabled && share.boundDeviceHash) {
+        if (!claims.deviceTokenHash || share.boundDeviceHash !== claims.deviceTokenHash) {
+          return false;
+        }
+      }
+      if (share.shareMode === 'magic_invite' && share.redeemedByUserId) {
+        const redeemedAccess = await loadUserAccess(db, share.redeemedByUserId);
+        const decision = evaluateUserAccess(redeemedAccess, undefined);
+        if (!decision.ok) return false;
+        if (
+          redeemedAccess
+          && redeemedAccess.sessionsValidAfter > 0
+          && (typeof claims.sva === 'number'
+            ? redeemedAccess.sessionsValidAfter > claims.sva
+            : typeof claims.iat === 'number'
+              ? claims.iat * 1000 < redeemedAccess.sessionsValidAfter
+              : true)
+        ) {
+          return false;
+        }
+      }
+    }
+    if (this.serverDocAccessVerifier) {
+      const res = await this.serverDocAccessVerifier(db, claims);
+      return res.allowed;
+    }
+    const eff = await resolveEffectiveDocumentAccess(db, {
+      serverId: claims.serverId,
+      userId: claims.userId ?? null,
+      externalShareToken: claims.externalShareToken ?? null,
+      deviceToken: claims.deviceToken ?? null,
+      filePath: claims.path,
+      userSva: claims.sva ?? null,
+      userIssuedAt: claims.iat ?? null,
+    });
+    return eff.allowed && Boolean(eff.role);
+  }
+
+  private async broadcastServerDocUpdated(
+    event: ServerDocUpdatedEvent,
+    dbOverride?: Database,
+  ): Promise<void> {
+    const candidates = [...this.docWsClients.values()].filter(
+      (sub) =>
+        sub.ws.readyState === WebSocket.OPEN
+        && sub.claims.serverId === event.serverId
+        && sub.claims.path === event.path,
+    );
+    if (candidates.length === 0) return;
+
+    const frame: GlobalTaskServerFrame = {
+      type: GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED,
+      serverId: event.serverId,
+      path: event.path,
+      ...(event.originEditorSessionKey ? { originEditorSessionKey: event.originEditorSessionKey } : {}),
+      ...(event.contentSha256 ? { contentSha256: event.contentSha256 } : {}),
+      ts: event.ts,
+    };
+
+    for (const sub of candidates) {
+      if (sub.ws.readyState !== WebSocket.OPEN || !this.docWsClients.has(sub.ws)) continue;
+      const activeDb = dbOverride ?? sub.db ?? this.db;
+      if (!activeDb) continue;
+      const allowed = await this.verifyServerDocLiveAcl(activeDb, sub.claims);
+      if (!allowed) {
+        this.docWsClients.delete(sub.ws);
+        try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+        continue;
+      }
+      safeSendWs(sub.ws, frame);
     }
   }
 

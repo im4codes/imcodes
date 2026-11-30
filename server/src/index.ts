@@ -28,6 +28,11 @@ import {
   GLOBAL_TASK_WS_PATH,
   GLOBAL_TASK_WS_TICKET_TYPE,
 } from '../../shared/global-task-mode.js';
+import { ONLYOFFICE_DOC_WS_PATH } from '../../shared/cloud-docs.js';
+import {
+  consumeOnlyOfficeDocWsTicket,
+  verifyLiveDocWsTicketAccess,
+} from './routes/onlyoffice.js';
 /**
  * IM.codes Node.js server entry point.
  * Replaces the Cloudflare Workers deployment.
@@ -1130,6 +1135,51 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       if (!wsAuth) return;
       wss.handleUpgrade(req, socket, head, (ws) => {
         void globalTaskHub.handleConnection(ws, wsAuth.userId, env.DB, wsAuth.sessionsValidAfter);
+      });
+      return;
+    }
+
+    if (url.pathname === ONLYOFFICE_DOC_WS_PATH) {
+      const origin = req.headers['origin'] ?? '';
+      if (!validateOrigin(origin, env)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const ticket = url.searchParams.get('ticket');
+      if (!ticket) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      let claims: Awaited<ReturnType<typeof consumeOnlyOfficeDocWsTicket>> = null;
+      try {
+        claims = await consumeOnlyOfficeDocWsTicket(env.DB, ticket);
+      } catch {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!claims) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      let allowed = false;
+      try {
+        allowed = await verifyLiveDocWsTicketAccess(env.DB, claims);
+      } catch {
+        socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!allowed) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        void globalTaskHub.handleDocWsConnection(ws, claims, env.DB);
       });
       return;
     }

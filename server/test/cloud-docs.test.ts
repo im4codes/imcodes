@@ -85,6 +85,24 @@ function createInMemoryCloudDocsDb() {
   const docs = new Map<string, CloudDocRow>();
   const recents = new Map<string, RecentDocumentRow>();
   const shares = new Map<string, CloudDocShareRow>();
+  const editorSessions = new Map<string, {
+    doc_id: string;
+    session_key: string;
+    session_id: string;
+    engine: string;
+    status: string;
+    policy_v: number;
+    expires_at: number;
+    last_seen_at: number;
+  }>();
+  const wopiLocks = new Map<string, {
+    file_id: string;
+    doc_id: string | null;
+    lock_id: string;
+    base_version: number | null;
+    expires_at: number;
+    updated_at: number;
+  }>();
   const documentShares: Array<{
     id: string;
     server_id: string;
@@ -241,6 +259,16 @@ function createInMemoryCloudDocsDb() {
           if (uid === userId && tid) rows.push({ team_id: tid });
         }
         return rows as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_doc_wopi_locks WHERE doc_id = $1')) {
+        const [docId, now] = params as [string, number];
+        return [...wopiLocks.values()].filter((r) => r.doc_id === docId && Number(r.expires_at) > now) as unknown as T[];
+      }
+
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1')) {
+        const [docId, now] = params as [string, number];
+        return [...editorSessions.values()].filter((r) => r.doc_id === docId && Number(r.expires_at) > now) as unknown as T[];
       }
 
       if (s.includes('FROM document_shares WHERE server_id = $1')) {
@@ -419,6 +447,28 @@ function createInMemoryCloudDocsDb() {
         return (d ? { ...d } : null) as unknown as T | null;
       }
 
+      if (s.includes('FROM cloud_doc_wopi_locks WHERE file_id = $1')) {
+        const [fileId] = params as [string];
+        const row = wopiLocks.get(fileId);
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
+
+      if (s.startsWith('UPDATE cloud_doc_editor_sessions SET status =')) {
+        const [docId, sessionKey, sessionId, now] = params as [string, string, string, number];
+        const key = `${docId}:${sessionKey}:${sessionId}`;
+        const row = editorSessions.get(key);
+        if (row && Number(row.expires_at) > now) {
+          row.status = 'room_active';
+          row.last_seen_at = now;
+          return { ...row } as unknown as T;
+        }
+        return null;
+      }
+
+      if (s.startsWith('SELECT wopi_db_locks_ready FROM cloud_doc_rollout_state')) {
+        return { wopi_db_locks_ready: true } as unknown as T;
+      }
+
       if (s.startsWith('INSERT INTO cloud_docs')) {
         const mode = failNextDocInsertMode;
         failNextDocInsertMode = 'none';
@@ -502,14 +552,18 @@ function createInMemoryCloudDocsDb() {
         const userMatch = /\buser_id = \$(\d+)/.exec(wherePart);
         const verMatch = /\bdoc_version = \$(\d+)/.exec(wherePart);
         const id = params[Number(idMatch![1]) - 1] as string;
-        const userId = params[Number(userMatch![1]) - 1] as string;
         const row = docs.get(id);
-        if (!row || row.user_id !== userId) return null;
+        if (!row) return null;
+        if (userMatch && row.user_id !== (params[Number(userMatch[1]) - 1] as string)) return null;
         if (verMatch && Number(row.doc_version) !== (params[Number(verMatch[1]) - 1] as number)) return null;
         for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
           const col = m[1]!;
           const val = params[Number(m[2]) - 1];
           (row as unknown as Record<string, unknown>)[col] = val;
+        }
+        if (setPart.includes('write_lease_token = NULL')) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
         }
         return { ...row } as unknown as T;
       }
@@ -740,6 +794,68 @@ function createInMemoryCloudDocsDb() {
         return { changes: 0 };
       }
 
+      if (s.startsWith('INSERT INTO cloud_doc_editor_sessions')) {
+        const [doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at] = params as [
+          string, string, string, string, string, number, number, number,
+        ];
+        const key = `${doc_id}:${session_key}:${session_id}`;
+        const prev = editorSessions.get(key);
+        editorSessions.set(key, {
+          doc_id,
+          session_key,
+          session_id,
+          engine,
+          status: prev?.status === 'room_active' ? 'room_active' : status,
+          policy_v,
+          expires_at: prev ? Math.max(prev.expires_at, expires_at) : expires_at,
+          last_seen_at: prev ? Math.max(prev.last_seen_at, last_seen_at) : last_seen_at,
+        });
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_doc_editor_sessions SET status =')) {
+        const [docId, sessionKey, expires_at, last_seen_at] = params as [string, string, number, number];
+        for (const row of editorSessions.values()) {
+          if (row.doc_id === docId && row.session_key === sessionKey) {
+            row.status = 'room_active';
+            row.expires_at = Math.max(row.expires_at, expires_at);
+            row.last_seen_at = last_seen_at;
+          }
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2')) {
+        const [docId, sessionKey] = params as [string, string];
+        for (const [id, row] of editorSessions.entries()) {
+          if (row.doc_id === docId && row.session_key === sessionKey) editorSessions.delete(id);
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND engine = $2')) {
+        const [docId, engine] = params as [string, string];
+        for (const [id, row] of editorSessions.entries()) {
+          if (row.doc_id === docId && row.engine === engine) editorSessions.delete(id);
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('UPDATE cloud_docs SET write_lease_token = NULL')) {
+        const [docId] = params as [string];
+        const row = docs.get(docId);
+        if (row) {
+          row.write_lease_token = null;
+          row.write_lease_expires_at = null;
+        }
+        return { changes: row ? 1 : 0 };
+      }
+      if (s.startsWith('INSERT INTO cloud_doc_wopi_locks')) {
+        const [file_id, doc_id, lock_id, base_version, expires_at, updated_at] = params as [string, string | null, string, number | null, number, number];
+        wopiLocks.set(file_id, { file_id, doc_id, lock_id, base_version, expires_at, updated_at });
+        return { changes: 1 };
+      }
+      if (s.startsWith('DELETE FROM cloud_doc_wopi_locks WHERE file_id = $1')) {
+        wopiLocks.delete(params[0] as string);
+        return { changes: 1 };
+      }
+
       return { changes: 0 };
     },
 
@@ -846,6 +962,14 @@ describe('cloud docs & recent documents', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-cloud-docs-test-'));
     storage = new LocalCloudDocStorage(tmpDir);
     memDb = createInMemoryCloudDocsDb();
+    const origFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/coauthoring/CommandService.ashx')) {
+        return new Response(JSON.stringify({ error: 1 }), { status: 200 });
+      }
+      return origFetch(input, init);
+    });
     const env: Env = {
       DB: memDb.db,
       DATABASE_URL: 'postgres://localhost/test',
@@ -1903,7 +2027,7 @@ describe('cloud docs & recent documents', () => {
     expect(preForceRes.status).toBe(500);
     expect(await storage.exists(committedDoc.storage_key)).toBe(true);
 
-    // Status 6 with ambiguous post-commit error -> row & blob stay readable
+    // Status 6 with ambiguous post-commit error -> SELECT storage_key recovery treats committed write as 200 & preserves blob
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(Buffer.from('force-save-ambiguous'), { status: 200 }),
     );
@@ -1914,14 +2038,14 @@ describe('cloud docs & recent documents', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: ambForceJwt }),
     });
-    expect(ambForceRes.status).toBe(500);
+    expect(ambForceRes.status).toBe(200);
     const dlAfterForce = await app.request(`/api/cloud-docs/${committedDoc.id}/download`, {
       headers: bearerHeader('owner-1'),
     });
     expect(dlAfterForce.status).toBe(200);
     expect(await dlAfterForce.text()).toBe('force-save-ambiguous');
 
-    // Status 2 with ambiguous post-commit error: DB already moved to v2/storage_key=v2 -> v2 blob MUST NOT be deleted!
+    // Status 2 with ambiguous post-commit error: DB already moved to v2/storage_key=v2 -> recovery treats as 200 & v2 blob MUST NOT be deleted!
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(Buffer.from('final-v2-committed'), { status: 200 }),
     );
@@ -1932,7 +2056,7 @@ describe('cloud docs & recent documents', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: ambFinalJwt }),
     });
-    expect(ambFinalRes.status).toBe(500);
+    expect(ambFinalRes.status).toBe(200);
     expect(Number(memDb.docs.get(committedDoc.id)?.doc_version)).toBe(2);
     const dlAfterAmbFinal = await app.request(`/api/cloud-docs/${committedDoc.id}/download`, {
       headers: bearerHeader('owner-1'),

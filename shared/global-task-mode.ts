@@ -36,6 +36,13 @@ export const GLOBAL_TASK_MODE_MSG = {
   SET_FILTER: 'global_tasks.set_filter',
   REFRESH: 'global_tasks.refresh',
   PING: 'ping',
+  DOC_SUBSCRIBE: 'cloud_doc.subscribe',
+  DOC_UNSUBSCRIBE: 'cloud_doc.unsubscribe',
+  DOC_SUBSCRIBE_ACK: 'cloud_doc.subscribe_ack',
+  CLOUD_DOC_UPDATED: 'cloud_doc.updated',
+  SERVER_DOC_UPDATED: 'server_doc.updated',
+  DOC_RESYNC: 'doc.resync',
+  DOC_WS_OPEN: 'doc_ws.open',
   SNAPSHOT: 'global_tasks.snapshot',
   UPSERT: 'global_tasks.upsert',
   BRAIN_TEXT: 'global_tasks.brain_text',
@@ -173,7 +180,33 @@ export interface GlobalTaskFleetSnapshotFrame {
 export type GlobalTaskClientFrame =
   | { type: typeof GLOBAL_TASK_MODE_MSG.SET_FILTER; mutedServerIds: string[] }
   | { type: typeof GLOBAL_TASK_MODE_MSG.REFRESH }
+  | {
+      type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE;
+      docId: string;
+      editorGeneration?: number;
+      editorSessionKey?: string;
+      engine?: string;
+      mode?: 'view' | 'edit';
+    }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE; docId: string }
   | { type: typeof GLOBAL_TASK_MODE_MSG.PING };
+
+export interface CloudDocUpdatedEvent {
+  docId: string;
+  docVersion: number;
+  saveSeq: number;
+  contentSha256: string;
+  originEditorSessionKey?: string;
+  ts: number;
+}
+
+export interface ServerDocUpdatedEvent {
+  serverId: string;
+  path: string;
+  originEditorSessionKey?: string;
+  contentSha256?: string;
+  ts: number;
+}
 
 export type GlobalTaskServerFrame =
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT } & GlobalTaskSnapshotResponse)
@@ -181,6 +214,11 @@ export type GlobalTaskServerFrame =
   | { type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_TEXT; event: GlobalTaskBrainTextEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION; event: GlobalTaskNotificationEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.SERVER_STATE; serverId: string; online: boolean }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number }
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED } & ServerDocUpdatedEvent)
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN; serverId: string; path: string; ts: number }
   | { type: typeof GLOBAL_TASK_MODE_MSG.PONG };
 
 const TERMINAL_STATUSES = new Set(['done', 'cancelled']);

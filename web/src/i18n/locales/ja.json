@@ -5565,7 +5565,10 @@
     "unsupported_local_format": "この形式はローカルプレビューに対応していません",
     "open_in_onlyoffice": "ONLYOFFICE",
     "unavailable": "現在、ドキュメントのプレビューを表示できません",
-    "collabora_frame_title": "Collabora ドキュメントエディター"
+    "collabora_frame_title": "Collabora ドキュメントエディター",
+    "external_update_banner": "ドキュメントが外部で更新されました",
+    "reload_latest": "最新版を再読み込み",
+    "keep_editing": "編集を続ける"
   },
   "doc_share": {
     "share_btn": "共有",

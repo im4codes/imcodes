@@ -5565,7 +5565,10 @@
     "unsupported_local_format": "La vista previa local no está disponible para este formato",
     "open_in_onlyoffice": "ONLYOFFICE",
     "unavailable": "La vista previa del documento no está disponible actualmente",
-    "collabora_frame_title": "Editor de documentos Collabora"
+    "collabora_frame_title": "Editor de documentos Collabora",
+    "external_update_banner": "Actualizado externamente",
+    "reload_latest": "Recargar la última versión",
+    "keep_editing": "Seguir editando"
   },
   "doc_share": {
     "share_btn": "Compartir",

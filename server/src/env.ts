@@ -56,6 +56,8 @@ export interface EnvConfig {
   COLLABORA_WOPI_INTERNAL_HOST?: string;
   COLLABORA_WOPI_INTERNAL_PORT?: string;
   IMCODES_CLOUD_DOCS_DIR?: string;
+  /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
+  CLOUD_DOC_AI_WRITES_ENABLED?: string;
 
   // Optional server-side OpenAI-compatible TTS defaults
   TTS_BASE_URL?: string;
