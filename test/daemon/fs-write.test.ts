@@ -7,6 +7,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { homedir } from 'os';
 import path from 'path';
+import { constants as fsConstants } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 
 // ── Minimal ServerLink mock ────────────────────────────────────────────────
@@ -20,6 +21,7 @@ const mockServerLink = {
 vi.mock('node:fs/promises', () => ({
   lstat: vi.fn(),
   mkdir: vi.fn(),
+  open: vi.fn(),
   readdir: vi.fn(),
   realpath: vi.fn(),
   readFile: vi.fn(),
@@ -31,6 +33,7 @@ vi.mock('node:fs/promises', () => ({
 
 const mockLstat = vi.mocked(fsp.lstat);
 const mockMkdir = vi.mocked(fsp.mkdir);
+const mockOpen = vi.mocked(fsp.open);
 const mockRealpath = vi.mocked(fsp.realpath);
 const mockRename = vi.mocked(fsp.rename);
 const mockRm = vi.mocked(fsp.rm);
@@ -833,5 +836,726 @@ describe('fs.read handler — mtime field', () => {
     } finally {
       getSessionSpy.mockRestore();
     }
+  });
+
+  it('supports statOnly and pre-read maxBytes limit in fs.read without reading file bytes', async () => {
+    const filePath = path.join(homedir(), 'huge-doc.docx');
+    const limit = 50 * 1024 * 1024;
+    mockRealpath.mockResolvedValue(filePath as unknown as string);
+    mockStat.mockResolvedValue({ size: limit + 1, mtimeMs: 1700000000000, isFile: () => true } as fsp.Stats);
+
+    handleWebCommand({ type: 'fs.read', path: filePath, requestId: 'req-stat-only', statOnly: true }, mockServerLink as any);
+    await flushAsync();
+    expect(sent[0]).toMatchObject({
+      type: 'fs.read_response',
+      requestId: 'req-stat-only',
+      status: 'ok',
+      size: limit + 1,
+      mtime: 1700000000000,
+    });
+    expect(mockReadFile).not.toHaveBeenCalled();
+
+    handleWebCommand({ type: 'fs.read', path: filePath, requestId: 'req-over-maxbytes', encoding: 'base64', maxBytes: limit }, mockServerLink as any);
+    await flushAsync();
+    expect(sent[1]).toMatchObject({
+      type: 'fs.read_response',
+      requestId: 'req-over-maxbytes',
+      status: 'error',
+      error: 'file_too_large',
+      size: limit + 1,
+    });
+    expect(mockReadFile).not.toHaveBeenCalled();
+  });
+
+  it('enforces strict mtime equality (0.5ms drift conflicts), non-creating handle stat/write for requireExisting text writes, and fs.rename preconditions without affecting plain writes', async () => {
+    const workDir = path.join(homedir(), 'work');
+    const filePath = path.join(workDir, 'wopi-target.docx');
+    const stagePath = path.join(workDir, '.oo-stage-1234-wopi-target.docx');
+    mockRealpath.mockImplementation(async (target) => String(target) as unknown as string);
+    const waitSent = async (idx: number) => {
+      for (let i = 0; i < 25 && sent.length <= idx; i += 1) {
+        await flushAsync();
+      }
+    };
+
+    let targetStat: { mtimeMs: number; size: number; dev: number; ino: number } | null = null;
+    mockStat.mockImplementation(async (target) => {
+      const p = String(target);
+      if (p === filePath) {
+        if (!targetStat) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return {
+          ...targetStat,
+          isDirectory: () => false,
+          isFile: () => true,
+        } as unknown as fsp.Stats;
+      }
+      if (p === workDir) {
+        return {
+          mtimeMs: 1000,
+          size: 0,
+          dev: 1,
+          ino: 10,
+          isDirectory: () => true,
+          isFile: () => false,
+        } as unknown as fsp.Stats;
+      }
+      // stage file
+      return {
+        mtimeMs: 1000,
+        size: 12,
+        dev: 1,
+        ino: 50,
+        isDirectory: () => false,
+        isFile: () => true,
+      } as unknown as fsp.Stats;
+    });
+    mockLstat.mockImplementation(async (target) => {
+      const p = String(target);
+      if (p === filePath && !targetStat) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return {
+        isSymbolicLink: () => false,
+        isDirectory: () => p === workDir,
+        isFile: () => p !== workDir,
+      } as unknown as fsp.Stats;
+    });
+    mockReadFile.mockResolvedValue('disk-contents' as unknown as Buffer);
+
+    // 1. fs.write with requireExisting=true fails with ENOENT when target is absent
+    handleWebCommand({
+      type: 'fs.write',
+      path: filePath,
+      content: 'updated',
+      requireExisting: true,
+      requestId: 'req-write-req-existing-enoent',
+    }, mockServerLink as any);
+    await waitSent(0);
+    expect(sent[0]).toMatchObject({
+      type: 'fs.write_response',
+      requestId: 'req-write-req-existing-enoent',
+      status: 'error',
+      error: 'ENOENT',
+    });
+    expect(mockWriteFile).not.toHaveBeenCalled();
+
+    // 2. fs.write requireExisting=true when file is deleted after initial stat fails with ENOENT at non-creating open() without fsWriteFile
+    targetStat = { mtimeMs: 1000, size: 10, dev: 1, ino: 101 };
+    mockOpen.mockRejectedValueOnce(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+    handleWebCommand({
+      type: 'fs.write',
+      path: filePath,
+      content: 'updated',
+      requireExisting: true,
+      expectedMtime: 1000,
+      requestId: 'req-write-open-enoent',
+    }, mockServerLink as any);
+    await waitSent(1);
+    expect(sent[1]).toMatchObject({
+      type: 'fs.write_response',
+      requestId: 'req-write-open-enoent',
+      status: 'error',
+      error: 'ENOENT',
+    });
+    expect(mockWriteFile).not.toHaveBeenCalled();
+
+    // 3. fs.write requireExisting=true with expectedIno mismatch opens existing handle (never O_CREAT, never fsWriteFile), stats handle, and returns conflict
+    const callOrder: string[] = [];
+    const conflictHandle = {
+      stat: vi.fn(async () => {
+        callOrder.push('stat');
+        return { mtimeMs: 1000, size: 10, dev: 1, ino: 202 };
+      }),
+      readFile: vi.fn(async () => 'disk-contents'),
+      truncate: vi.fn(async () => { callOrder.push('truncate'); }),
+      write: vi.fn(async (_buf: Buffer) => { callOrder.push('write'); return { bytesWritten: _buf.byteLength }; }),
+      close: vi.fn(async () => { callOrder.push('close'); }),
+    };
+    mockOpen.mockResolvedValueOnce(conflictHandle as unknown as fsp.FileHandle);
+    targetStat = { mtimeMs: 1000, size: 10, dev: 1, ino: 202 };
+    handleWebCommand({
+      type: 'fs.write',
+      path: filePath,
+      content: 'updated',
+      requireExisting: true,
+      expectedMtime: 1000,
+      expectedSize: 10,
+      expectedDev: 1,
+      expectedIno: 101,
+      requestId: 'req-write-ino-conflict',
+    }, mockServerLink as any);
+    await waitSent(2);
+    expect(sent[2]).toMatchObject({
+      type: 'fs.write_response',
+      requestId: 'req-write-ino-conflict',
+      status: 'conflict',
+      diskMtime: 1000,
+    });
+    expect(mockOpen).toHaveBeenCalled();
+    const openFlagsArg = Number(mockOpen.mock.calls.at(-1)?.[1] ?? 0);
+    expect(openFlagsArg & fsConstants.O_CREAT).toBe(0);
+    expect(conflictHandle.truncate).not.toHaveBeenCalled();
+    expect(conflictHandle.write).not.toHaveBeenCalled();
+    expect(conflictHandle.close).toHaveBeenCalledTimes(1);
+    expect(mockWriteFile).not.toHaveBeenCalled();
+
+    // 4. fs.write requireExisting=true happy path opens existing handle, calls stat BEFORE truncate/write, never calls fsWriteFile
+    const okOrder: string[] = [];
+    let handleStatCount = 0;
+    const okHandle = {
+      stat: vi.fn(async () => {
+        handleStatCount += 1;
+        okOrder.push(`stat-${handleStatCount}`);
+        return handleStatCount === 1
+          ? { mtimeMs: 1000, size: 10, dev: 1, ino: 101 }
+          : { mtimeMs: 2000, size: 7, dev: 1, ino: 101 };
+      }),
+      readFile: vi.fn(async () => 'disk-contents'),
+      truncate: vi.fn(async () => { okOrder.push('truncate'); }),
+      write: vi.fn(async (buf: Buffer) => { okOrder.push('write'); return { bytesWritten: buf.byteLength }; }),
+      close: vi.fn(async () => { okOrder.push('close'); }),
+    };
+    mockOpen.mockResolvedValueOnce(okHandle as unknown as fsp.FileHandle);
+    targetStat = { mtimeMs: 1000, size: 10, dev: 1, ino: 101 };
+    handleWebCommand({
+      type: 'fs.write',
+      path: filePath,
+      content: 'updated',
+      requireExisting: true,
+      expectedMtime: 1000,
+      expectedSize: 10,
+      expectedDev: 1,
+      expectedIno: 101,
+      requestId: 'req-write-req-existing-ok',
+    }, mockServerLink as any);
+    await waitSent(3);
+    expect(sent[3]).toMatchObject({
+      type: 'fs.write_response',
+      requestId: 'req-write-req-existing-ok',
+      status: 'ok',
+      mtime: 2000,
+    });
+    expect(okOrder).toEqual(['stat-1', 'truncate', 'write', 'stat-2', 'close']);
+    expect(mockWriteFile).not.toHaveBeenCalled();
+
+    // 5. Ordinary fs.write (FileEditor path): 0.5 ms mtime difference MUST conflict and leave disk content untouched
+    targetStat = { mtimeMs: 1700000000000.5, size: 10, dev: 1, ino: 101 };
+    handleWebCommand({
+      type: 'fs.write',
+      path: filePath,
+      content: 'overwrite-attempt',
+      expectedMtime: 1700000000000,
+      requestId: 'req-write-half-ms-conflict',
+    }, mockServerLink as any);
+    await waitSent(4);
+    expect(sent[4]).toMatchObject({
+      type: 'fs.write_response',
+      requestId: 'req-write-half-ms-conflict',
+      status: 'conflict',
+      diskMtime: 1700000000000.5,
+    });
+    expect(mockWriteFile).not.toHaveBeenCalled();
+
+    // 6. Ordinary fs.write without requireExisting still creates a missing file
+    targetStat = null;
+    mockWriteFile.mockImplementationOnce(async () => {
+      targetStat = { mtimeMs: 5000, size: 7, dev: 1, ino: 303 };
+    });
+    handleWebCommand({
+      type: 'fs.write',
+      path: filePath,
+      content: 'created',
+      requestId: 'req-write-plain-create',
+    }, mockServerLink as any);
+    await waitSent(5);
+    expect(sent[5]).toMatchObject({
+      type: 'fs.write_response',
+      requestId: 'req-write-plain-create',
+      status: 'ok',
+    });
+    expect(mockWriteFile).toHaveBeenCalledTimes(1);
+
+    // 7. fs.rename with requireExisting=true fails with ENOENT without overwriting or resurrecting deleted target
+    targetStat = null;
+    handleWebCommand({
+      type: 'fs.rename',
+      path: stagePath,
+      newPath: filePath,
+      overwrite: true,
+      requireExisting: true,
+      requestId: 'req-rename-enoent',
+    }, mockServerLink as any);
+    await waitSent(6);
+    expect(sent[6]).toMatchObject({
+      type: 'fs.rename_response',
+      requestId: 'req-rename-enoent',
+      status: 'error',
+      error: 'ENOENT',
+    });
+    expect(mockRename).not.toHaveBeenCalled();
+
+    // 8. fs.rename with expectedSize mismatch returns conflict without renaming
+    targetStat = { mtimeMs: 1000, size: 99, dev: 1, ino: 101 };
+    handleWebCommand({
+      type: 'fs.rename',
+      path: stagePath,
+      newPath: filePath,
+      overwrite: true,
+      requireExisting: true,
+      expectedMtime: 1000,
+      expectedSize: 10,
+      expectedDev: 1,
+      expectedIno: 101,
+      requestId: 'req-rename-conflict',
+    }, mockServerLink as any);
+    await waitSent(7);
+    expect(sent[7]).toMatchObject({
+      type: 'fs.rename_response',
+      requestId: 'req-rename-conflict',
+      status: 'conflict',
+      diskMtime: 1000,
+    });
+    expect(mockRename).not.toHaveBeenCalled();
+  });
+
+  it('serializes concurrent P->Q moves against active WOPI binary/text conditional saves so P is neither moved mid-save nor recreated after move', async () => {
+    const workDir = path.join(homedir(), 'work');
+    const pathP = path.join(workDir, 'doc-p.docx');
+    const pathQ = path.join(workDir, 'doc-q.docx');
+    const stagePath = path.join(workDir, '.oo-stage-9999-doc-p.docx');
+    const textPathP = path.join(workDir, 'note-p.md');
+    const textPathQ = path.join(workDir, 'note-q.md');
+    mockRealpath.mockImplementation(async (target) => String(target) as unknown as string);
+    const waitSent = async (minLen: number) => {
+      for (let i = 0; i < 40 && sent.length < minLen; i += 1) {
+        await flushAsync();
+      }
+    };
+
+    const existingFiles = new Set<string>([workDir, pathP, stagePath, textPathP]);
+    const renameCalls: Array<{ from: string; to: string }> = [];
+    let holdWopiFinalStat: { promise: Promise<void>; resolve: () => void; reached: Promise<void>; markReached: () => void } | null = null;
+    let holdUserMoveRename: { promise: Promise<void>; resolve: () => void; reached: Promise<void>; markReached: () => void } | null = null;
+
+    const makeGate = () => {
+      let resolve!: () => void;
+      let markReached!: () => void;
+      const promise = new Promise<void>((r) => { resolve = r; });
+      const reached = new Promise<void>((r) => { markReached = r; });
+      return { promise, resolve, reached, markReached };
+    };
+
+    mockStat.mockImplementation(async (target) => {
+      const p = String(target);
+      if (p === pathP && holdWopiFinalStat) {
+        holdWopiFinalStat.markReached();
+        await holdWopiFinalStat.promise;
+        holdWopiFinalStat = null;
+      }
+      if (!existingFiles.has(p)) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return {
+        mtimeMs: 1000,
+        size: p === workDir ? 0 : 12,
+        dev: 1,
+        ino: 101,
+        isDirectory: () => p === workDir,
+        isFile: () => p !== workDir,
+      } as unknown as fsp.Stats;
+    });
+    mockLstat.mockImplementation(async (target) => {
+      const p = String(target);
+      if (!existingFiles.has(p)) {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      }
+      return {
+        isSymbolicLink: () => false,
+        isDirectory: () => p === workDir,
+        isFile: () => p !== workDir,
+      } as unknown as fsp.Stats;
+    });
+    mockRename.mockImplementation(async (from, to) => {
+      const f = String(from);
+      const t = String(to);
+      if (f === pathP && t === pathQ && holdUserMoveRename) {
+        holdUserMoveRename.markReached();
+        await holdUserMoveRename.promise;
+        holdUserMoveRename = null;
+      }
+      renameCalls.push({ from: f, to: t });
+      existingFiles.delete(f);
+      existingFiles.add(t);
+    });
+
+    // 1. Binary WOPI commit (stage -> P) paused at final stat(P); concurrent user move (P -> Q) MUST wait for P's lock
+    //    rather than racing between stat(P) and fsRename(stage, P).
+    holdWopiFinalStat = makeGate();
+    handleWebCommand({
+      type: 'fs.rename',
+      path: stagePath,
+      newPath: pathP,
+      overwrite: true,
+      requireExisting: true,
+      expectedMtime: 1000,
+      expectedSize: 12,
+      expectedDev: 1,
+      expectedIno: 101,
+      requestId: 'req-wopi-commit-1',
+    }, mockServerLink as any);
+    await holdWopiFinalStat.reached;
+
+    handleWebCommand({
+      type: 'fs.rename',
+      path: pathP,
+      newPath: pathQ,
+      requestId: 'req-user-move-1',
+    }, mockServerLink as any);
+    await flushAsync();
+    await flushAsync();
+    expect(renameCalls).toEqual([]); // User move P->Q blocked on P's lock while WOPI commit holds P
+
+    holdWopiFinalStat.resolve();
+    await waitSent(2);
+    expect(renameCalls).toEqual([
+      { from: stagePath, to: pathP },
+      { from: pathP, to: pathQ },
+    ]);
+    expect(existingFiles.has(pathP)).toBe(false);
+    expect(existingFiles.has(pathQ)).toBe(true);
+
+    // 2. Reverse race: user move (P -> Q) starts first and moves P -> Q; queued WOPI binary save (stage -> P) AND text save (note-p -> note-q)
+    //    MUST NOT recreate P or write to Q!
+    existingFiles.add(pathP);
+    existingFiles.delete(pathQ);
+    existingFiles.add(stagePath);
+    renameCalls.length = 0;
+    sent.length = 0;
+
+    holdUserMoveRename = makeGate();
+    handleWebCommand({
+      type: 'fs.rename',
+      path: pathP,
+      newPath: pathQ,
+      requestId: 'req-user-move-first',
+    }, mockServerLink as any);
+    await holdUserMoveRename.reached;
+
+    handleWebCommand({
+      type: 'fs.rename',
+      path: stagePath,
+      newPath: pathP,
+      overwrite: true,
+      requireExisting: true,
+      expectedMtime: 1000,
+      requestId: 'req-wopi-late-after-move',
+    }, mockServerLink as any);
+    await flushAsync();
+    expect(renameCalls).toEqual([]);
+
+    holdUserMoveRename.resolve();
+    await waitSent(2);
+    expect(renameCalls).toEqual([{ from: pathP, to: pathQ }]); // Only user move ran
+    expect(existingFiles.has(pathP)).toBe(false); // P was NEVER recreated
+    expect(sent.find((m: any) => m.requestId === 'req-wopi-late-after-move')).toMatchObject({
+      status: 'error',
+      error: 'ENOENT',
+    });
+
+    // 3. Text conditional write holding open file handle paused at fh.stat() blocks concurrent note-p -> note-q move
+    sent.length = 0;
+    renameCalls.length = 0;
+    const textGate = makeGate();
+    let textHandleClosed = false;
+    const heldTextHandle = {
+      stat: vi.fn(async () => {
+        textGate.markReached();
+        await textGate.promise;
+        return { mtimeMs: 1000, size: 5, dev: 1, ino: 301 };
+      }),
+      readFile: vi.fn(async () => 'hello'),
+      truncate: vi.fn(async () => {}),
+      write: vi.fn(async (b: Buffer) => ({ bytesWritten: b.byteLength })),
+      close: vi.fn(async () => { textHandleClosed = true; }),
+    };
+    mockOpen.mockResolvedValueOnce(heldTextHandle as unknown as fsp.FileHandle);
+
+    handleWebCommand({
+      type: 'fs.write',
+      path: textPathP,
+      content: 'updated-text',
+      requireExisting: true,
+      expectedMtime: 1000,
+      requestId: 'req-text-held',
+    }, mockServerLink as any);
+    await textGate.reached;
+
+    handleWebCommand({
+      type: 'fs.rename',
+      path: textPathP,
+      newPath: textPathQ,
+      requestId: 'req-text-user-move',
+    }, mockServerLink as any);
+    await flushAsync();
+    await flushAsync();
+    expect(renameCalls).toEqual([]); // Rename waits while text handle is active on note-p
+    expect(textHandleClosed).toBe(false);
+
+    textGate.resolve();
+    await waitSent(2);
+    expect(textHandleClosed).toBe(true);
+    expect(renameCalls).toEqual([{ from: textPathP, to: textPathQ }]);
+  });
+
+  it('serializes ancestor directory rename/delete with guarded file writes in both orderings without blocking sibling directories', async () => {
+    const baseDir = path.join(homedir(), 'ancestor-race-workspace');
+    const dirA = path.join(baseDir, 'dir');
+    const dirAMoved = path.join(baseDir, 'dir-moved');
+    const noteInDirA = path.join(dirA, 'note.md');
+    const noteMoved = path.join(dirAMoved, 'note.md');
+    const dirSibling = path.join(baseDir, 'dir2');
+    const noteInSibling = path.join(dirSibling, 'other.md');
+
+    const makeGate = () => {
+      let release!: () => void;
+      let hit!: () => void;
+      const promise = new Promise<void>((r) => { release = r; });
+      const reached = new Promise<void>((r) => { hit = r; });
+      return { promise, reached, resolve: release, markReached: hit };
+    };
+    const waitSent = async (count: number) => {
+      for (let i = 0; i < 60 && sent.length < count; i += 1) await flushAsync();
+      expect(sent.length).toBeGreaterThanOrEqual(count);
+    };
+
+    const existingDirs = new Set<string>([baseDir, dirA, dirSibling]);
+    const fileState = new Map<string, { content: string; mtimeMs: number; ino: number }>([
+      [noteInDirA, { content: 'initial-a', mtimeMs: 2000, ino: 401 }],
+      [noteInSibling, { content: 'sibling', mtimeMs: 2000, ino: 402 }],
+    ]);
+    const renameCalls: Array<{ from: string; to: string }> = [];
+    const rmCalls: string[] = [];
+    let holdRenameGate: ReturnType<typeof makeGate> | null = null;
+    let holdTextStatGate: ReturnType<typeof makeGate> | null = null;
+    let textHandleClosed = false;
+
+    const enoent = (p: string) => Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
+
+    mockLstat.mockImplementation(async (target) => {
+      const p = String(target);
+      if (existingDirs.has(p)) {
+        return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false } as unknown as Awaited<ReturnType<typeof fsp.lstat>>;
+      }
+      if (fileState.has(p)) {
+        return { isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true } as unknown as Awaited<ReturnType<typeof fsp.lstat>>;
+      }
+      throw enoent(p);
+    });
+    mockRealpath.mockImplementation(async (target) => {
+      const p = String(target);
+      if (existingDirs.has(p) || fileState.has(p)) return p;
+      throw enoent(p);
+    });
+    mockStat.mockImplementation(async (target) => {
+      const p = String(target);
+      if (existingDirs.has(p)) {
+        return { mtimeMs: 2000, size: 0, dev: 1, ino: 400, mode: 0o755 } as unknown as Awaited<ReturnType<typeof fsp.stat>>;
+      }
+      const entry = fileState.get(p);
+      if (!entry) throw enoent(p);
+      return { mtimeMs: entry.mtimeMs, size: Buffer.byteLength(entry.content), dev: 1, ino: entry.ino, mode: 0o644 } as unknown as Awaited<ReturnType<typeof fsp.stat>>;
+    });
+    mockOpen.mockImplementation(async (target) => {
+      const p = String(target);
+      const entry = fileState.get(p);
+      if (!entry) throw enoent(p);
+      let stagedBuf = Buffer.from(entry.content, 'utf-8');
+      return {
+        stat: vi.fn(async () => {
+          if (p === noteInDirA && holdTextStatGate) {
+            holdTextStatGate.markReached();
+            await holdTextStatGate.promise;
+          }
+          const latest = fileState.get(p) ?? entry;
+          return { mtimeMs: latest.mtimeMs, size: Buffer.byteLength(latest.content), dev: 1, ino: latest.ino };
+        }),
+        readFile: vi.fn(async () => (fileState.get(p) ?? entry).content),
+        truncate: vi.fn(async () => { stagedBuf = Buffer.alloc(0); }),
+        write: vi.fn(async (buf: Buffer) => {
+          stagedBuf = Buffer.from(buf);
+          entry.content = stagedBuf.toString('utf-8');
+          entry.mtimeMs += 100;
+          return { bytesWritten: buf.byteLength };
+        }),
+        close: vi.fn(async () => {
+          if (p === noteInDirA) textHandleClosed = true;
+        }),
+      } as unknown as fsp.FileHandle;
+    });
+    mockRename.mockImplementation(async (from, to) => {
+      if (holdRenameGate) {
+        holdRenameGate.markReached();
+        await holdRenameGate.promise;
+      }
+      const src = String(from);
+      const dst = String(to);
+      renameCalls.push({ from: src, to: dst });
+      if (existingDirs.delete(src)) {
+        existingDirs.add(dst);
+        const prefix = `${src}${path.sep}`;
+        for (const [f, st] of [...fileState.entries()]) {
+          if (f.startsWith(prefix)) {
+            fileState.delete(f);
+            fileState.set(path.join(dst, f.slice(prefix.length)), st);
+          }
+        }
+      }
+    });
+    mockRm.mockImplementation(async (target) => {
+      const p = String(target);
+      rmCalls.push(p);
+      existingDirs.delete(p);
+      const prefix = `${p}${path.sep}`;
+      for (const f of [...fileState.keys()]) {
+        if (f === p || f.startsWith(prefix)) fileState.delete(f);
+      }
+    });
+
+    // 1. File save paused holding open fd on /work/dir/note.md blocks ancestor directory rename (/work/dir -> /work/dir-moved),
+    //    while a sibling directory write (/work/dir2/other.md) proceeds in parallel without waiting.
+    holdTextStatGate = makeGate();
+    handleWebCommand({
+      type: 'fs.write',
+      path: noteInDirA,
+      content: 'saved-while-dir-held',
+      requireExisting: true,
+      expectedMtime: 2000,
+      requestId: 'req-file-write-first',
+    }, mockServerLink as any);
+    await holdTextStatGate.reached;
+
+    handleWebCommand({
+      type: 'fs.rename',
+      path: dirA,
+      newPath: dirAMoved,
+      requestId: 'req-dir-rename-queued',
+    }, mockServerLink as any);
+    await flushAsync();
+    await flushAsync();
+    expect(renameCalls).toEqual([]);
+    expect(textHandleClosed).toBe(false);
+
+    // Sibling path does NOT intersect /work/dir or /work/dir-moved, so it completes immediately while dirA write is held.
+    handleWebCommand({
+      type: 'fs.write',
+      path: noteInSibling,
+      content: 'sibling-updated',
+      requireExisting: true,
+      expectedMtime: 2000,
+      requestId: 'req-sibling-parallel',
+    }, mockServerLink as any);
+    await waitSent(1);
+    expect(sent.find((m: any) => m.requestId === 'req-sibling-parallel')).toMatchObject({ status: 'ok' });
+    expect(renameCalls).toEqual([]);
+
+    holdTextStatGate.resolve();
+    holdTextStatGate = null;
+    await waitSent(3);
+    expect(textHandleClosed).toBe(true);
+    expect(renameCalls).toEqual([{ from: dirA, to: dirAMoved }]);
+    expect(sent.find((m: any) => m.requestId === 'req-file-write-first')).toMatchObject({ status: 'ok' });
+    expect(sent.find((m: any) => m.requestId === 'req-dir-rename-queued')).toMatchObject({ status: 'ok' });
+    expect(fileState.get(noteMoved)?.content).toBe('saved-while-dir-held');
+    expect(fileState.has(noteInDirA)).toBe(false);
+
+    // 2. Reverse race: ancestor directory rename (/work/dir-moved -> /work/dir2_target via dirA -> dirAMoved) runs first and pauses mid-rename;
+    //    concurrent guarded save on /work/dir/note.md MUST wait and fail cleanly with ENOENT without recreating dir or modifying moved target!
+    existingDirs.add(dirA);
+    existingDirs.delete(dirAMoved);
+    const movedEntry = fileState.get(noteMoved)!;
+    fileState.delete(noteMoved);
+    fileState.set(noteInDirA, { ...movedEntry, content: 'pre-move-content', mtimeMs: 3000 });
+    renameCalls.length = 0;
+    sent.length = 0;
+
+    holdRenameGate = makeGate();
+    handleWebCommand({
+      type: 'fs.rename',
+      path: dirA,
+      newPath: dirAMoved,
+      requestId: 'req-dir-move-first',
+    }, mockServerLink as any);
+    await holdRenameGate.reached;
+
+    handleWebCommand({
+      type: 'fs.write',
+      path: noteInDirA,
+      content: 'late-stale-write',
+      requireExisting: true,
+      expectedMtime: 3000,
+      requestId: 'req-file-write-after-dir-move',
+    }, mockServerLink as any);
+    await flushAsync();
+    await flushAsync();
+    expect(renameCalls).toEqual([]);
+    expect(sent).toEqual([]);
+
+    holdRenameGate.resolve();
+    holdRenameGate = null;
+    await waitSent(2);
+    expect(renameCalls).toEqual([{ from: dirA, to: dirAMoved }]);
+    expect(sent.find((m: any) => m.requestId === 'req-dir-move-first')).toMatchObject({ status: 'ok' });
+    expect(sent.find((m: any) => m.requestId === 'req-file-write-after-dir-move')).toMatchObject({ status: 'error', error: 'ENOENT' });
+    expect(existingDirs.has(dirA)).toBe(false);
+    expect(fileState.get(noteMoved)?.content).toBe('pre-move-content');
+
+    // 3. Ancestor directory delete (/work/dir-moved) waits until open guarded write on /work/dir-moved/note.md finishes & closes fd.
+    sent.length = 0;
+    rmCalls.length = 0;
+    textHandleClosed = false;
+    let holdDeleteGate: ReturnType<typeof makeGate> | null = makeGate();
+    let deleteStatCalls = 0;
+    mockOpen.mockImplementationOnce(async () => ({
+      stat: vi.fn(async () => {
+        if (deleteStatCalls === 0 && holdDeleteGate) {
+          deleteStatCalls += 1;
+          holdDeleteGate.markReached();
+          await holdDeleteGate.promise;
+        }
+        return { mtimeMs: 3000, size: 16, dev: 1, ino: 401 };
+      }),
+      readFile: vi.fn(async () => 'pre-move-content'),
+      truncate: vi.fn(async () => {}),
+      write: vi.fn(async (buf: Buffer) => ({ bytesWritten: buf.byteLength })),
+      close: vi.fn(async () => { textHandleClosed = true; }),
+    }) as unknown as fsp.FileHandle);
+
+    handleWebCommand({
+      type: 'fs.write',
+      path: noteMoved,
+      content: 'write-before-delete',
+      requireExisting: true,
+      expectedMtime: 3000,
+      requestId: 'req-write-before-dir-delete',
+    }, mockServerLink as any);
+    await holdDeleteGate.reached;
+
+    handleWebCommand({
+      type: 'fs.delete',
+      path: dirAMoved,
+      requestId: 'req-dir-delete-after-write',
+    }, mockServerLink as any);
+    await flushAsync();
+    await flushAsync();
+    expect(rmCalls).toEqual([]);
+    expect(textHandleClosed).toBe(false);
+
+    holdDeleteGate.resolve();
+    holdDeleteGate = null;
+    await waitSent(2);
+    expect(textHandleClosed).toBe(true);
+    expect(rmCalls).toEqual([dirAMoved]);
+    expect(sent.find((m: any) => m.requestId === 'req-write-before-dir-delete')).toMatchObject({ status: 'ok' });
+    expect(sent.find((m: any) => m.requestId === 'req-dir-delete-after-write')).toMatchObject({ status: 'ok' });
   });
 });

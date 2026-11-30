@@ -5563,7 +5563,8 @@
     "exit_fullscreen": "Exit Fullscreen",
     "unsupported_local_format": "Local preview is not available for this format",
     "open_in_onlyoffice": "ONLYOFFICE",
-    "unavailable": "Document preview is currently unavailable"
+    "unavailable": "Document preview is currently unavailable",
+    "collabora_frame_title": "Collabora Document Editor"
   },
   "doc_share": {
     "share_btn": "Share",

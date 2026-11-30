@@ -20,6 +20,7 @@ import {
 import { CRON_EXACT_SEND_CAPABILITY_V1 } from '../../shared/cron-types.js';
 import { R2_RELAY_CAPABILITY } from '../../shared/r2-relay.js';
 import { TURN_AUTHORITY_REVOKE_CAPABILITY_V1 } from '../../shared/shared-machine-authority.js';
+import { FS_CONDITIONAL_WRITE_CAPABILITY_V1 } from '../../shared/office-engine.js';
 import type {
   P2pBindRuntimeContext,
   P2pCompiledWorkflow,
@@ -214,6 +215,7 @@ describe('ServerLink P2P workflow hello', () => {
       ASK_ANSWER_ACK_CAPABILITY_V1,
       CRON_EXACT_SEND_CAPABILITY_V1,
       TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+      FS_CONDITIONAL_WRITE_CAPABILITY_V1,
     ]);
 
     link.updateP2pWorkflowCapabilities([
@@ -242,6 +244,7 @@ describe('ServerLink P2P workflow hello', () => {
       ASK_ANSWER_ACK_CAPABILITY_V1,
       CRON_EXACT_SEND_CAPABILITY_V1,
       TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+      FS_CONDITIONAL_WRITE_CAPABILITY_V1,
     ]));
   });
 
@@ -314,6 +317,7 @@ describe('ServerLink P2P workflow hello', () => {
         ASK_ANSWER_ACK_CAPABILITY_V1,
         CRON_EXACT_SEND_CAPABILITY_V1,
         TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+        FS_CONDITIONAL_WRITE_CAPABILITY_V1,
       ],
       timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
       timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,
@@ -396,6 +400,7 @@ describe('ServerLink P2P workflow hello', () => {
         ASK_ANSWER_ACK_CAPABILITY_V1,
         CRON_EXACT_SEND_CAPABILITY_V1,
         TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+        FS_CONDITIONAL_WRITE_CAPABILITY_V1,
       ]),
       timelineProtocolCapability: TIMELINE_PROTOCOL_CAPABILITY,
       timelineProtocolRevision: TIMELINE_PROTOCOL_REVISION,

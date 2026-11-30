@@ -14183,6 +14183,27 @@ export class WsBridge {
   }
 
   /**
+   * Non-queueing, generation- and capability-bound send for conditional FS mutations and their
+   * companion stat/cleanup frames so stale frames never replay or hit a replacement daemon socket.
+   */
+  trySendGenerationBoundToDaemon(
+    frameJson: string,
+    expectedGeneration: number,
+    requiredCapability?: string,
+  ): 'sent' | 'offline' | 'generation_changed' | 'unsupported' | 'send_failed' {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
+    if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
+    if (requiredCapability && !this.hasDaemonCapability(requiredCapability)) return 'unsupported';
+    try {
+      this.daemonWs.send(this.adaptOutgoingDaemonMessage(frameJson));
+      return 'sent';
+    } catch (err) {
+      logger.error({ serverId: this.serverId, err }, 'Failed to send generation-bound daemon FS frame');
+      return 'send_failed';
+    }
+  }
+
+  /**
    * Non-queueing, generation-bound send for the node's sign-in secret. This
    * frame carries the only copy of a password in flight, so it must never be
    * queued for replay on a later connection: if the socket is not live right
@@ -14618,6 +14639,7 @@ export class WsBridge {
       || (typeof parsedType === 'string' && parsedType.startsWith('management_privacy.'))
       || (typeof parsedType === 'string' && parsedType.startsWith('capability.'))
       || (typeof parsedType === 'string' && parsedType.startsWith('port_forward.'))
+      || ((parsedType === 'fs.write' || parsedType === 'fs.rename') && parsed?.requireExisting === true)
     ) {
       logger.warn({ serverId: this.serverId, type: parsedType }, 'Dropped control command sent via generic sendToDaemon');
       return;

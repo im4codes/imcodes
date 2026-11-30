@@ -19,6 +19,15 @@ import {
   verifyOnlyOfficeRequestBearerJwt,
 } from './onlyoffice.js';
 import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
+import { isAnyOfficeEngineEnabled, resolveOfficeEngine } from '../../../shared/office-engine.js';
+import {
+  buildCollaboraEditorUrl,
+  buildWopiCloudDocFileId,
+  convertViaCollabora,
+  getCollaboraDiscoveryActionUrl,
+  issueWopiAccessCredential,
+  resolveCollaboraUrls,
+} from '../services/collabora-wopi.js';
 import {
   CloudDocContentError,
   applyCloudDocContentEdit,
@@ -239,7 +248,7 @@ export function verifyCloudDocDownloadTicket(
 }
 
 const cloudDocCommitLocks = new Map<string, Promise<void>>();
-async function lockCloudDocCommit<T>(docId: string, fn: () => Promise<T>): Promise<T> {
+export async function lockCloudDocCommit<T>(docId: string, fn: () => Promise<T>): Promise<T> {
   const prev = cloudDocCommitLocks.get(docId) ?? Promise.resolve();
   let releaseNext!: () => void;
   const next = new Promise<void>((resolve) => { releaseNext = resolve; });
@@ -458,7 +467,7 @@ async function persistNewCloudDoc(
   }
 }
 
-async function commitUpdatedCloudDocBytes(
+export async function commitUpdatedCloudDocBytes(
   c: RouteContext,
   storage: CloudDocStorage,
   params: {
@@ -538,7 +547,7 @@ function buildInternalOnlyOfficeDocUrl(
   return `${serverBaseUrl}${CLOUD_DOCS_ONLYOFFICE_FILE_PATH}/${fileToken}`;
 }
 
-async function requireRegularUser(c: RouteContext): Promise<{ userId: string } | Response> {
+async function requireRegularUser(c: RouteContext): Promise<{ userId: string; sva?: number; issuedAt?: number } | Response> {
   const outcome = await resolveAuthOutcome(c);
   if (!outcome.auth) {
     return authFailureResponse(c, outcome);
@@ -565,7 +574,11 @@ async function requireRegularUser(c: RouteContext): Promise<{ userId: string } |
     }
     return { userId: operational.delegatedActorUserId ?? operational.userId };
   }
-  return { userId: outcome.auth.userId };
+  return {
+    userId: outcome.auth.userId,
+    ...(typeof outcome.auth.sva === 'number' ? { sva: outcome.auth.sva } : {}),
+    ...(typeof outcome.auth.issuedAt === 'number' ? { issuedAt: outcome.auth.issuedAt } : {}),
+  };
 }
 
 export function createCloudDocsRoutes(storage: CloudDocStorage) {
@@ -1282,6 +1295,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       return c.json({ error: access.reason === 'not_found' ? 'not_found' : 'access_denied' }, access.reason === 'not_found' ? 404 : 403);
     }
 
+    const activeEngine = resolveOfficeEngine(c.env);
     const authHeader = c.req.header('Authorization');
     if (authHeader?.startsWith('Bearer ')) {
       if (!verifyOnlyOfficeRequestBearerJwt(authHeader, c.env, {
@@ -1290,8 +1304,13 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       })) {
         return c.json({ error: 'invalid_onlyoffice_jwt' }, 401);
       }
-    } else if (c.env.ONLYOFFICE_JWT_SECRET?.trim() && !access.allowDownload) {
-      return c.json({ error: 'onlyoffice_jwt_required' }, 401);
+    } else if (!access.allowDownload) {
+      if (activeEngine !== 'onlyoffice') {
+        return c.json({ error: CLOUD_DOC_ERROR_CODES.DOWNLOAD_FORBIDDEN }, 403);
+      }
+      if (c.env.ONLYOFFICE_JWT_SECRET?.trim()) {
+        return c.json({ error: 'onlyoffice_jwt_required' }, 401);
+      }
     }
     const row = access.doc;
 
@@ -1530,10 +1549,33 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     const effectiveMode: 'view' | 'edit' =
       canUserEdit && requestedMode !== 'view' ? 'edit' : 'view';
 
-    const userRow = await c.env.DB.queryOne<{ username: string | null; display_name: string | null }>(
-      'SELECT username, display_name FROM users WHERE id = $1',
+    const userRow = await c.env.DB.queryOne<{
+      username: string | null;
+      display_name: string | null;
+      status?: string | null;
+      password_must_change?: boolean | null;
+      sessions_valid_after?: string | number | null;
+    }>(
+      'SELECT username, display_name, status, password_must_change, sessions_valid_after FROM users WHERE id = $1',
       [auth.userId],
     );
+    if (userRow?.status !== undefined && userRow.status !== 'active') {
+      return c.json({ error: 'forbidden', reason: 'user_inactive' }, 403);
+    }
+    if (userRow?.password_must_change) {
+      return c.json({ error: 'password_change_required' }, 403);
+    }
+    const liveSva = Number(userRow?.sessions_valid_after ?? 0) || 0;
+    if (
+      liveSva > 0
+      && (typeof auth.sva === 'number'
+        ? liveSva > auth.sva
+        : typeof auth.issuedAt === 'number'
+          ? auth.issuedAt * 1000 < liveSva
+          : false)
+    ) {
+      return c.json({ error: 'forbidden', reason: 'session_revoked' }, 403);
+    }
     const actorName = userRow?.display_name || userRow?.username || auth.userId;
 
     const docVersion = parseCloudDocVersion(row.doc_version);
@@ -1560,9 +1602,11 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     const fileUrl = `${serverBaseUrl}/api/cloud-docs/onlyoffice/file/${docToken}`;
     const callbackUrl = `${serverBaseUrl}/api/cloud-docs/onlyoffice/callback/${docToken}`;
 
-    if (c.env.ONLYOFFICE_ENABLED !== 'true') {
+    const engine = resolveOfficeEngine(c.env);
+    if (engine === 'none') {
       return c.json({
         enabled: false,
+        engine: 'none',
         fallbackReason: 'onlyoffice_disabled',
         role: access.role,
         allowDownload: access.allowDownload,
@@ -1571,6 +1615,91 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         mode: effectiveMode,
         docToken,
         fileUrl,
+      });
+    }
+
+    const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
+
+    if (engine === 'collabora') {
+      const discovery = await getCollaboraDiscoveryActionUrl(c.env, meta.fileType, effectiveMode);
+      if (discovery.status !== 'ok') {
+        return c.json({
+          enabled: false,
+          engine: 'collabora',
+          fallbackReason:
+            discovery.status === 'unsupported' ? 'collabora_unsupported_format' : 'collabora_unavailable',
+          role: access.role,
+          allowDownload: access.allowDownload,
+          canManageShare: access.isOwner,
+          isOwner: access.isOwner,
+          mode: effectiveMode,
+          docToken,
+          ...(access.allowDownload ? { fileUrl } : {}),
+        });
+      }
+
+      const resolvedMode = discovery.resolvedMode;
+      const effectiveCanWrite = resolvedMode === 'edit' && canUserEdit;
+
+      try {
+        await touchCloudDocOpened(c.env.DB, row.id);
+        if (!isMarkdownFilePath(row.name, row.mime_type)) {
+          await upsertRecentDocument(c.env.DB, {
+            userId: auth.userId,
+            sourceKind: 'cloud_doc',
+            cloudDocId: row.id,
+            title: row.name,
+            mimeType: row.mime_type,
+            openMode: resolvedMode,
+            openedWithOnlyOffice: true,
+          });
+        }
+      } catch {
+        // Do not block opening document if recent history write fails transiently
+      }
+
+      const fileId = buildWopiCloudDocFileId(row.id);
+      const { publicUrl: collaboraPublicUrl, wopiHostUrl } = resolveCollaboraUrls(c.env);
+      const wopiSrc = `${wopiHostUrl}/api/wopi/files/${encodeURIComponent(fileId)}`;
+      const { accessToken: wopiAccessToken, accessTokenTtl: wopiAccessTokenTtl } = issueWopiAccessCredential(
+        {
+          sourceKind: 'cloud_doc',
+          fileId,
+          cloudDocId: row.id,
+          userId: auth.userId,
+          actorId: auth.userId,
+          actorName,
+          canWrite: effectiveCanWrite,
+          allowDownload: access.allowDownload,
+          ...(typeof auth.sva === 'number' ? { sva: auth.sva } : {}),
+          ...(typeof auth.issuedAt === 'number' ? { authIssuedAt: auth.issuedAt } : {}),
+        },
+        c.env,
+        4 * 3600,
+      );
+      const collaboraUrl = buildCollaboraEditorUrl(discovery.actionUrl, {
+        wopiSrc,
+        lang: c.req.query('lang') || 'en',
+        mobile: isMobile,
+      });
+
+      return c.json({
+        enabled: true,
+        engine: 'collabora',
+        role: access.role,
+        allowDownload: access.allowDownload,
+        canManageShare: access.isOwner,
+        isOwner: access.isOwner,
+        mode: resolvedMode,
+        publicUrl: collaboraPublicUrl,
+        docToken,
+        ...(access.allowDownload ? { fileUrl } : {}),
+        fileType: meta.fileType,
+        documentType: meta.documentType,
+        wopiSrc,
+        wopiAccessToken,
+        wopiAccessTokenTtl,
+        collaboraUrl,
       });
     }
 
@@ -1594,7 +1723,6 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     }
 
     const canEdit = effectiveMode === 'edit' && canUserEdit;
-    const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
     const presentation = buildOnlyOfficeEditorPresentation({
       mode: effectiveMode,
       mobile: isMobile,
@@ -1640,6 +1768,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
 
     return c.json({
       enabled: true,
+      engine: 'onlyoffice',
       role: access.role,
       allowDownload: access.allowDownload,
       canManageShare: access.isOwner,
@@ -2314,21 +2443,42 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       return c.json({ error: 'cloud_doc_invalid_version' }, 500);
     }
 
-    const fileUrl = buildInternalOnlyOfficeDocUrl(c, current, currentVersion, auth.userId, 'converter');
-    const sourceFileType = current.ext.replace(/^\./, '').toLowerCase();
-    const convertKey = `${computeCloudDocDocumentKey(current.id, currentVersion)}_${randomHex(4)}`;
-
+    const engine = resolveOfficeEngine(c.env);
     let converted: Awaited<ReturnType<typeof convertViaOnlyOfficeConverter>>;
     try {
-      converted = await convertViaOnlyOfficeConverter({
-        env: c.env,
-        fileUrl,
-        filetype: sourceFileType,
-        outputtype: targetType,
-        title: current.name,
-        key: convertKey,
-        timeoutMs: timeout.value,
-      });
+      if (engine === 'collabora') {
+        if (!saveAsNew && !access.allowDownload) {
+          return c.json({ error: CLOUD_DOC_ERROR_CODES.DOWNLOAD_FORBIDDEN }, 403);
+        }
+        let sourceBytes: Buffer;
+        try {
+          sourceBytes = await storage.read(current.storage_key);
+        } catch {
+          return c.json({ error: 'cloud_doc_file_missing' }, 404);
+        }
+        converted = await convertViaCollabora({
+          env: c.env,
+          bytes: sourceBytes,
+          sourceFilename: current.name,
+          targetType,
+          timeoutMs: timeout.value,
+        });
+      } else if (engine === 'onlyoffice') {
+        const fileUrl = buildInternalOnlyOfficeDocUrl(c, current, currentVersion, auth.userId, 'converter');
+        const sourceFileType = current.ext.replace(/^\./, '').toLowerCase();
+        const convertKey = `${computeCloudDocDocumentKey(current.id, currentVersion)}_${randomHex(4)}`;
+        converted = await convertViaOnlyOfficeConverter({
+          env: c.env,
+          fileUrl,
+          filetype: sourceFileType,
+          outputtype: targetType,
+          title: current.name,
+          key: convertKey,
+          timeoutMs: timeout.value,
+        });
+      } else {
+        return c.json({ error: CLOUD_DOC_ERROR_CODES.ONLYOFFICE_DISABLED }, 503);
+      }
     } catch (err) {
       if (err instanceof OnlyOfficeServiceError) {
         return onlyOfficeErrorResponse(c, err);
@@ -2782,7 +2932,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       }
       const doc = access.doc;
       if (isMarkdownFilePath(doc.name, doc.mime_type)) {
-        if (c.env.ONLYOFFICE_ENABLED !== 'true') {
+        if (!isAnyOfficeEngineEnabled(c.env)) {
           return c.json({ error: 'onlyoffice_disabled' }, 400);
         }
         if (!openedWithOnlyOffice) {
@@ -2841,7 +2991,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       const title = body.title?.trim() || path.posix.basename(normPath) || normPath;
       const mimeType = meta?.mimeType || body.mimeType?.trim() || 'application/octet-stream';
       if (isMarkdownFilePath(normPath, mimeType) || isMarkdownFilePath(title, mimeType)) {
-        if (c.env.ONLYOFFICE_ENABLED !== 'true') {
+        if (!isAnyOfficeEngineEnabled(c.env)) {
           return c.json({ error: 'onlyoffice_disabled' }, 400);
         }
         if (!openedWithOnlyOffice) {

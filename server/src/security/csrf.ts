@@ -55,6 +55,10 @@ export function csrfMiddleware() {
     // is not accessible to JS, providing equivalent CSRF protection.
     if (path === '/api/auth/refresh') { await next(); return; }
 
+    // WOPI endpoints (/api/wopi/*) are called server-to-server by Collabora Online
+    // using a signed file-bound access_token, never browser session cookies.
+    if (path.startsWith('/api/wopi/')) { await next(); return; }
+
     // Controlled-node downloads are authorized exclusively by a short-lived,
     // high-entropy ticket in the request body (or Bearer header), never by the
     // browser session cookie. The bootstrap bridge uses a plain HTML form so

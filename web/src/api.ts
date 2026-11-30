@@ -26,6 +26,7 @@ import {
   type FileSystemWritableFileStreamLike,
 } from './download-destination.js';
 import { DIRECT_FILE_TRANSFER_ERROR } from '@shared/direct-file-transfer.js';
+import type { OfficeEngine } from '@shared/office-engine.js';
 import { savedDownloadFileHandle } from './download-file-actions.js';
 import { writeDownloadDestinationWithFallback } from './download-destination-write.js';
 // background-transfer-keepalive.ts has zero top-level @capacitor/core imports (preserve globalThis.Capacitor)
@@ -3939,12 +3940,15 @@ export type DocShareTargetKind = 'file' | 'folder';
 
 export interface OnlyOfficeStatusResponse {
   enabled: boolean;
+  engine?: OfficeEngine;
   publicUrl?: string;
   scriptUrl?: string;
 }
 
 export interface OnlyOfficeConfigResponse {
   enabled: boolean;
+  engine?: OfficeEngine;
+  fallbackReason?: string;
   role: DocShareRole;
   allowDownload: boolean;
   canManageShare?: boolean;
@@ -3954,6 +3958,12 @@ export interface OnlyOfficeConfigResponse {
   scriptUrl?: string;
   docToken?: string;
   fileUrl?: string;
+  fileType?: string;
+  documentType?: 'word' | 'cell' | 'slide' | 'pdf';
+  wopiSrc?: string;
+  wopiAccessToken?: string;
+  wopiAccessTokenTtl?: number;
+  collaboraUrl?: string;
   config?: {
     type?: 'desktop' | 'mobile' | 'embedded';
     documentType: 'word' | 'cell' | 'slide' | 'pdf';

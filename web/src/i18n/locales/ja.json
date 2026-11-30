@@ -5563,7 +5563,8 @@
     "exit_fullscreen": "全画面終了",
     "unsupported_local_format": "この形式はローカルプレビューに対応していません",
     "open_in_onlyoffice": "ONLYOFFICE",
-    "unavailable": "現在、ドキュメントのプレビューを表示できません"
+    "unavailable": "現在、ドキュメントのプレビューを表示できません",
+    "collabora_frame_title": "Collabora ドキュメントエディター"
   },
   "doc_share": {
     "share_btn": "共有",

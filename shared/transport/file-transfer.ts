@@ -431,6 +431,8 @@ export interface FileUploadRequest {
   clientUploadId?: string;
   /** Optional user-selected existing directory on a capable controlled node. */
   destinationDirectory?: string;
+  /** Optional bounded lease (ms) for temporary staging files uploaded into a target directory; expired or connection-orphaned leases are unlinked on the daemon. */
+  stagingLeaseMs?: number;
   /** Server-authorized session binding for upload isolation in shared views. */
   sessionName?: string;
   /** Server-authored shared actor envelope for participant privacy enforcement. */
@@ -452,6 +454,8 @@ export interface FileUploadFetchRequest {
   clientUploadId?: string;
   /** Optional user-selected existing directory on a capable controlled node. */
   destinationDirectory?: string;
+  /** Optional bounded lease (ms) for temporary staging files uploaded into a target directory; expired or connection-orphaned leases are unlinked on the daemon. */
+  stagingLeaseMs?: number;
   /** Server-authorized session binding for upload isolation in shared views. */
   sessionName?: string;
   /** Server-authored shared actor envelope for participant privacy enforcement. */
@@ -473,6 +477,8 @@ export interface FileDownloadStreamRequest {
   uploadUrl: string;
   /** Resume an interrupted HTTP download from this byte. */
   offset?: number;
+  /** Optional strict transfer byte limit enforced by daemon stat + stream reader. */
+  maxBytes?: number;
   /** Server-authored shared actor envelope for participant privacy enforcement. */
   sharedActor?: SharedActorEnvelope;
 }

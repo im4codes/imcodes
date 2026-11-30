@@ -23,6 +23,7 @@ import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
 export { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry };
+export const COLLABORA_LOAD_TIMEOUT_MS = 15_000;
 
 export interface OfficePreviewProps {
   /**
@@ -60,13 +61,14 @@ async function fetchArrayBuffer(url: string, signal: AbortSignal): Promise<Array
   return res.arrayBuffer();
 }
 
-export function isLocallyPreviewableFormat(filePath: string, mimeType: string): boolean {
+export function isLocallyPreviewableFormat(filePath: string, mimeType = ''): boolean {
   const lowerPath = filePath.toLowerCase();
-  if (mimeType === 'application/pdf' || lowerPath.endsWith('.pdf')) return true;
-  if (mimeType.includes('wordprocessingml') || lowerPath.endsWith('.docx')) return true;
+  const safeMime = (mimeType ?? '').toLowerCase();
+  if (safeMime === 'application/pdf' || lowerPath.endsWith('.pdf')) return true;
+  if (safeMime.includes('wordprocessingml') || lowerPath.endsWith('.docx')) return true;
   if (
-    mimeType.includes('spreadsheetml')
-    || mimeType === 'text/csv'
+    safeMime.includes('spreadsheetml')
+    || safeMime === 'text/csv'
     || lowerPath.endsWith('.xlsx')
     || lowerPath.endsWith('.xls')
     || lowerPath.endsWith('.csv')
@@ -75,7 +77,7 @@ export function isLocallyPreviewableFormat(filePath: string, mimeType: string): 
     return true;
   }
   if (
-    mimeType.startsWith('text/')
+    safeMime.startsWith('text/')
     || lowerPath.endsWith('.md')
     || lowerPath.endsWith('.txt')
     || lowerPath.endsWith('.rtf')
@@ -395,6 +397,9 @@ function OnlyOfficeEmbeddedEditor({
 }) {
   const { t } = useTranslation();
   const holderIdRef = useRef(`onlyoffice-editor-${Math.random().toString(36).slice(2, 10)}`);
+  const collaboraFrameNameRef = useRef(`collabora-frame-${Math.random().toString(36).slice(2, 10)}`);
+  const collaboraIframeRef = useRef<HTMLIFrameElement>(null);
+  const collaboraFormRef = useRef<HTMLFormElement>(null);
   const editorWrapRef = useRef<HTMLDivElement | null>(null);
   const editorHostRef = useRef<HTMLDivElement | null>(null);
   const embeddedRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
@@ -406,6 +411,9 @@ function OnlyOfficeEmbeddedEditor({
   modeRef.current = mode;
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
+  const isCollabora = ooConfig.engine === 'collabora';
+  const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
+  const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
 
   useEffect(() => {
     if (scriptError) return;
@@ -418,6 +426,121 @@ function OnlyOfficeEmbeddedEditor({
   }, [scriptError]);
 
   useEffect(() => {
+    setScriptError(null);
+  }, [ooConfig]);
+
+  useEffect(() => {
+    if (!isCollabora || scriptError) return;
+    const collaboraUrl = ooConfig.collaboraUrl;
+    const accessToken = ooConfig.wopiAccessToken;
+    if (!collaboraUrl || !accessToken) return;
+
+    const generation = ++editorGenerationRef.current;
+    let readyFired = false;
+    let failedBeforeReady = false;
+
+    const targetOrigin = (() => {
+      try {
+        return new URL(collaboraUrl, window.location.origin).origin;
+      } catch {
+        return window.location.origin;
+      }
+    })();
+
+    let loadTimer: number | null = null;
+    const clearLoadTimer = () => {
+      if (loadTimer !== null) {
+        window.clearTimeout(loadTimer);
+        loadTimer = null;
+      }
+    };
+
+    const failCollabora = (reason: string) => {
+      if (editorGenerationRef.current !== generation || readyFired || failedBeforeReady) return;
+      failedBeforeReady = true;
+      clearLoadTimer();
+      if (onAutoFallbackLocal) {
+        onAutoFallbackLocal(reason);
+      } else {
+        setScriptError(reason);
+      }
+    };
+
+    const onWindowMessage = (event: MessageEvent) => {
+      if (editorGenerationRef.current !== generation || readyFired || failedBeforeReady) return;
+      if (event.origin !== targetOrigin) return;
+      const frameWin = collaboraIframeRef.current?.contentWindow;
+      if (!frameWin || event.source !== frameWin) return;
+      let payload: unknown = event.data;
+      if (typeof payload === 'string') {
+        try {
+          payload = JSON.parse(payload);
+        } catch {
+          return;
+        }
+      }
+      if (!payload || typeof payload !== 'object') return;
+      const record = payload as { MessageId?: unknown; Values?: unknown };
+      const values = record.Values && typeof record.Values === 'object'
+        ? (record.Values as { Status?: unknown; error?: unknown })
+        : null;
+      if (
+        record.MessageId === 'App_LoadingStatus'
+        && (values?.Status === 'Failed' || values?.Status === 'Timeout' || values?.Status === 'Frame_Blocked')
+      ) {
+        failCollabora(`Collabora editor ${String(values.Status)}`);
+        return;
+      }
+      if (
+        (record.MessageId === 'App_LoadingStatus' && values?.Status === 'Document_Loaded')
+        || record.MessageId === 'Document_Loaded'
+      ) {
+        readyFired = true;
+        clearLoadTimer();
+        onOnlyOfficeOpenedRef.current?.({
+          mode: modeRef.current,
+          fileType: resolvedFileType,
+        });
+      }
+    };
+
+    const iframeEl = collaboraIframeRef.current;
+    const onIframeLoad = () => {
+      if (editorGenerationRef.current !== generation || failedBeforeReady) return;
+      try {
+        iframeEl?.contentWindow?.postMessage(
+          JSON.stringify({ MessageId: 'Host_PostmessageReady', SendTime: Date.now(), Values: {} }),
+          targetOrigin,
+        );
+      } catch {
+        // Ignore cross-window errors on torn-down frames
+      }
+    };
+
+    window.addEventListener('message', onWindowMessage);
+    iframeEl?.addEventListener('load', onIframeLoad);
+    loadTimer = window.setTimeout(() => {
+      failCollabora('Collabora editor load timed out');
+    }, COLLABORA_LOAD_TIMEOUT_MS);
+
+    try {
+      if (!collaboraFormRef.current) {
+        throw new Error('Collabora WOPI form element missing');
+      }
+      collaboraFormRef.current.submit();
+    } catch (err) {
+      failCollabora(err instanceof Error ? err.message : String(err));
+    }
+
+    return () => {
+      clearLoadTimer();
+      window.removeEventListener('message', onWindowMessage);
+      iframeEl?.removeEventListener('load', onIframeLoad);
+    };
+  }, [isCollabora, scriptError, ooConfig.collaboraUrl, ooConfig.wopiAccessToken, ooConfig.wopiAccessTokenTtl, resolvedFileType, retryCount]);
+
+  useEffect(() => {
+    if (isCollabora) return;
     const generation = ++editorGenerationRef.current;
     let cancelled = false;
     let disposed = false;
@@ -513,7 +636,7 @@ function OnlyOfficeEmbeddedEditor({
         editorInstanceRef.current = null;
       }
     };
-  }, [ooConfig, retryCount]);
+  }, [isCollabora, ooConfig, retryCount]);
 
   if (scriptError) {
     return (
@@ -533,7 +656,10 @@ function OnlyOfficeEmbeddedEditor({
           <button
             type="button"
             data-testid="onlyoffice-error-retry-btn"
-            onClick={() => setRetryCount((c) => c + 1)}
+            onClick={() => {
+              setScriptError(null);
+              setRetryCount((c) => c + 1);
+            }}
             style={{ padding: '6px 14px', background: '#334155', color: '#e2e8f0', border: '1px solid #475569', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
           >
             {t('common.retry', 'Retry')}
@@ -545,10 +671,10 @@ function OnlyOfficeEmbeddedEditor({
 
   const canEdit =
     ooConfig.role === 'editor'
-    && ooConfig.config?.documentType !== 'pdf'
-    && ooConfig.config?.document?.fileType !== 'pdf';
+    && resolvedDocumentType !== 'pdf'
+    && resolvedFileType !== 'pdf';
   const allowDownload = ooConfig.allowDownload;
-  const effectiveDownloadUrl = downloadUrl || ooConfig.config?.document?.url;
+  const effectiveDownloadUrl = downloadUrl || ooConfig.fileUrl || ooConfig.config?.document?.url;
   const modeViewLabel = t('office_preview.mode_view', 'Preview');
   const modeEditLabel = t('office_preview.mode_edit', 'Co-Edit');
   const shareLabel = t('doc_share.share_button', 'Share & Permissions');
@@ -779,7 +905,33 @@ function OnlyOfficeEmbeddedEditor({
           className="office-preview-editor-host"
           data-testid="onlyoffice-editor-host"
         >
-          <div id={holderIdRef.current} data-testid="onlyoffice-editor-holder" style={{ width: '100%', height: '100%' }} />
+          {isCollabora && ooConfig.collaboraUrl && ooConfig.wopiAccessToken ? (
+            <div style={{ width: '100%', height: '100%' }}>
+              <iframe
+                ref={collaboraIframeRef}
+                name={collaboraFrameNameRef.current}
+                title={t('office_preview.collabora_frame_title', 'Collabora Document Editor')}
+                data-testid="collabora-wopi-iframe"
+                allow="clipboard-read; clipboard-write; fullscreen"
+                style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
+              />
+              <form
+                ref={collaboraFormRef}
+                method="POST"
+                action={ooConfig.collaboraUrl}
+                target={collaboraFrameNameRef.current}
+                data-testid="collabora-wopi-form"
+                style={{ display: 'none' }}
+              >
+                <input type="hidden" name="access_token" value={ooConfig.wopiAccessToken} />
+                {typeof ooConfig.wopiAccessTokenTtl === 'number' && (
+                  <input type="hidden" name="access_token_ttl" value={String(ooConfig.wopiAccessTokenTtl)} />
+                )}
+              </form>
+            </div>
+          ) : (
+            <div id={holderIdRef.current} data-testid="onlyoffice-editor-holder" style={{ width: '100%', height: '100%' }} />
+          )}
         </div>
       </div>
     </div>
@@ -936,7 +1088,9 @@ function OfficePreviewDocument({
     hasRemoteTarget &&
     !ooState.forceLocal &&
     ooState.config?.enabled === true &&
-    Boolean(ooState.config?.config);
+    (ooState.config.engine === 'collabora'
+      ? Boolean(ooState.config.collaboraUrl && ooState.config.wopiAccessToken)
+      : Boolean(ooState.config?.config));
 
   const effectiveSrcUrl =
     authorizedFileUrl ||

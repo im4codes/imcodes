@@ -1046,4 +1046,63 @@ describe('ServerLink', () => {
     vi.advanceTimersByTime(2_000);
     expect(link.getConnectionGeneration()).toBeGreaterThan(initialGen);
   });
+
+  it('cleans up leased staged temp files owned by this ServerLink on socket close and disconnect()', async () => {
+    const fsPromises = await import('node:fs/promises');
+    const os = await import('node:os');
+    const nodePath = await import('node:path');
+    const { registerStagedTempFileLease, __resetStagedTempFileLeasesForTests } = await import('../../src/daemon/file-transfer-handler.js');
+
+    const tempDir = await fsPromises.mkdtemp(nodePath.join(os.tmpdir(), 'imcodes-sl-stage-'));
+    try {
+      const targetPath = nodePath.join(tempDir, 'keep.docx');
+      const closeStagePath = nodePath.join(tempDir, '.oo-stage-close-keep.docx');
+      const discStagePath = nodePath.join(tempDir, '.oo-stage-disc-keep.docx');
+      await fsPromises.writeFile(targetPath, 'keep-bytes');
+      await fsPromises.writeFile(closeStagePath, 'close-stage-bytes');
+      await fsPromises.writeFile(discStagePath, 'disc-stage-bytes');
+
+      link.connect();
+      const closeSt = await fsPromises.lstat(closeStagePath);
+      registerStagedTempFileLease({
+        paths: [closeStagePath],
+        owner: link,
+        dev: closeSt.dev,
+        ino: closeSt.ino,
+        leaseMs: 60_000,
+      });
+
+      const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+        | ((e: { code: number; reason: string }) => void)
+        | undefined;
+      closeHandler?.({ code: 1006, reason: 'connection_dropped' });
+      for (let i = 0; i < 10; i += 1) {
+        const gone = await fsPromises.stat(closeStagePath).then(() => false, () => true);
+        if (gone) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(fsPromises.stat(closeStagePath)).rejects.toThrow(/ENOENT/);
+      expect(await fsPromises.readFile(targetPath, 'utf-8')).toBe('keep-bytes');
+
+      const discSt = await fsPromises.lstat(discStagePath);
+      registerStagedTempFileLease({
+        paths: [discStagePath],
+        owner: link,
+        dev: discSt.dev,
+        ino: discSt.ino,
+        leaseMs: 60_000,
+      });
+      link.disconnect();
+      for (let i = 0; i < 10; i += 1) {
+        const gone = await fsPromises.stat(discStagePath).then(() => false, () => true);
+        if (gone) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      await expect(fsPromises.stat(discStagePath)).rejects.toThrow(/ENOENT/);
+      expect(await fsPromises.readFile(targetPath, 'utf-8')).toBe('keep-bytes');
+    } finally {
+      __resetStagedTempFileLeasesForTests();
+      await fsPromises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

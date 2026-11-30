@@ -5,7 +5,7 @@ import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
  * Daemon-side file transfer handler.
  * Handles upload persistence, download resolution, and lifecycle cleanup.
  */
-import { constants as fsConstants, createReadStream, createWriteStream, realpathSync } from 'node:fs';
+import { constants as fsConstants, createReadStream, createWriteStream, realpathSync, type Stats } from 'node:fs';
 import { copyFile, link, mkdir, open, writeFile, readFile, readdir, stat, statfs, lstat, unlink, rm, realpath as fsRealpath } from 'node:fs/promises';
 import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -83,6 +83,7 @@ import { isPreConnectNetworkError, withPreConnectRetry } from '../util/pre-conne
 import { validateCanonicalRealPath } from './file-preview-path-policy.js';
 import type { ValidatedRealPath } from './file-preview-path-policy.js';
 export type { ValidatedRealPath } from './file-preview-path-policy.js';
+import { withFsPathsMutationLock } from './fs-mutation-lock.js';
 
 /** Sentinel path -> the directory it names. */
 const WELL_KNOWN_DIRECTORY_BY_SENTINEL: Record<string, WellKnownDirectoryKind> = {
@@ -95,6 +96,264 @@ const WELL_KNOWN_DIRECTORY_BY_SENTINEL: Record<string, WellKnownDirectoryKind> =
 /** Minimal reusable sender boundary implemented by both ServerLink and the thin node runtime. */
 export interface FileTransferSender {
   send(message: unknown): unknown;
+}
+
+const MAX_STAGED_TEMP_FILE_LEASE_MS = 10 * 60_000;
+
+interface StagedTempFileLease {
+  leaseId: string;
+  paths: string[];
+  owner: FileTransferSender;
+  dev: number | bigint;
+  ino: number | bigint;
+  leaseMs: number;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+let stagedTempFileLeaseCounter = 0;
+const stagedTempFileLeases = new Map<string, StagedTempFileLease>();
+const stagedTempFileLeaseIdByPath = new Map<string, string>();
+const activeStagedTempFileReclaims = new Map<string, { owner: FileTransferSender; promise: Promise<void> }>();
+
+async function unlinkLeasedStagedTempFile(entry: StagedTempFileLease): Promise<void> {
+  for (const candidate of entry.paths) {
+    try {
+      const st = await lstat(candidate);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (st.dev !== entry.dev || st.ino !== entry.ino) continue;
+      await unlink(candidate).catch((err) => {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      });
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      logger.warn({ path: candidate, err }, 'Failed to inspect staged temp file during cleanup');
+    }
+  }
+}
+
+function indexStagedTempFileLeasePaths(entry: StagedTempFileLease): void {
+  for (const p of entry.paths) {
+    stagedTempFileLeaseIdByPath.set(p, entry.leaseId);
+  }
+}
+
+function unindexStagedTempFileLeasePaths(entry: StagedTempFileLease): void {
+  for (const p of entry.paths) {
+    if (stagedTempFileLeaseIdByPath.get(p) === entry.leaseId) {
+      stagedTempFileLeaseIdByPath.delete(p);
+    }
+  }
+}
+
+function deleteStagedTempFileLeaseRecord(entry: StagedTempFileLease): void {
+  clearTimeout(entry.timer);
+  stagedTempFileLeases.delete(entry.leaseId);
+  unindexStagedTempFileLeasePaths(entry);
+}
+
+function reclaimStagedTempFileLeaseById(leaseId: string): Promise<void> {
+  const existingReclaim = activeStagedTempFileReclaims.get(leaseId);
+  if (existingReclaim) return existingReclaim.promise;
+  const entrySnapshot = stagedTempFileLeases.get(leaseId);
+  if (!entrySnapshot) return Promise.resolve();
+
+  const promise = (async () => {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const current = stagedTempFileLeases.get(leaseId);
+      if (!current) return;
+      const snapshotPaths = [...current.paths];
+      let relocated = false;
+      await withFsPathsMutationLock(snapshotPaths, async () => {
+        const active = stagedTempFileLeases.get(leaseId);
+        if (!active) return;
+        const pathsChanged = active.paths.length !== snapshotPaths.length
+          || active.paths.some((p, idx) => p !== snapshotPaths[idx]);
+        if (pathsChanged) {
+          relocated = true;
+          return;
+        }
+        deleteStagedTempFileLeaseRecord(active);
+        await unlinkLeasedStagedTempFile(active);
+      });
+      if (!relocated) return;
+    }
+  })().finally(() => {
+    const active = activeStagedTempFileReclaims.get(leaseId);
+    if (active?.promise === promise) {
+      activeStagedTempFileReclaims.delete(leaseId);
+    }
+  });
+
+  activeStagedTempFileReclaims.set(leaseId, { owner: entrySnapshot.owner, promise });
+  return promise;
+}
+
+export function registerStagedTempFileLease(params: {
+  paths: readonly string[];
+  owner: FileTransferSender;
+  dev: number | bigint;
+  ino: number | bigint;
+  leaseMs: number;
+  expiresAt?: number;
+}): void {
+  const normalizedPaths = [...new Set(params.paths.map((p) => path.resolve(p)))];
+  if (normalizedPaths.length === 0) return;
+  for (const p of normalizedPaths) {
+    const prevId = stagedTempFileLeaseIdByPath.get(p);
+    if (prevId) {
+      const existing = stagedTempFileLeases.get(prevId);
+      if (existing) deleteStagedTempFileLeaseRecord(existing);
+    }
+  }
+  const clampedMs = Math.min(Math.max(1, Math.floor(params.leaseMs)), MAX_STAGED_TEMP_FILE_LEASE_MS);
+  const now = Date.now();
+  const expiresAt = typeof params.expiresAt === 'number' && Number.isFinite(params.expiresAt)
+    ? params.expiresAt
+    : now + clampedMs;
+  const delayMs = Math.max(1, Math.min(expiresAt - now, MAX_STAGED_TEMP_FILE_LEASE_MS));
+  const leaseId = `oo-lease-${++stagedTempFileLeaseCounter}`;
+  const entry: StagedTempFileLease = {
+    leaseId,
+    paths: normalizedPaths,
+    owner: params.owner,
+    dev: params.dev,
+    ino: params.ino,
+    leaseMs: clampedMs,
+    expiresAt,
+    timer: undefined as unknown as ReturnType<typeof setTimeout>,
+  };
+  entry.timer = setTimeout(() => {
+    const current = stagedTempFileLeases.get(leaseId);
+    if (current !== entry) return;
+    void reclaimStagedTempFileLeaseById(leaseId);
+  }, delayMs);
+  entry.timer.unref?.();
+  stagedTempFileLeases.set(leaseId, entry);
+  indexStagedTempFileLeasePaths(entry);
+}
+
+export interface ConsumedStagedTempFileLease {
+  paths: string[];
+  owner: FileTransferSender;
+  dev: number | bigint;
+  ino: number | bigint;
+  leaseMs: number;
+  expiresAt: number;
+}
+
+/**
+ * Consume (cancel expiry & ownership) for a staged temp file lease when fs.rename / fs.delete claims it.
+ * Returns metadata so callers can re-arm the lease with its original deadline if the rename/delete fails.
+ */
+export function consumeStagedTempFileLease(targetPath: string): ConsumedStagedTempFileLease | null {
+  const normalized = path.resolve(targetPath);
+  const leaseId = stagedTempFileLeaseIdByPath.get(normalized);
+  if (!leaseId) return null;
+  const entry = stagedTempFileLeases.get(leaseId);
+  if (!entry) {
+    stagedTempFileLeaseIdByPath.delete(normalized);
+    return null;
+  }
+  deleteStagedTempFileLeaseRecord(entry);
+  return {
+    paths: entry.paths,
+    owner: entry.owner,
+    dev: entry.dev,
+    ino: entry.ino,
+    leaseMs: entry.leaseMs,
+    expiresAt: entry.expiresAt,
+  };
+}
+
+/**
+ * Relocate registered staged temp-file leases whose paths live strictly under a renamed directory,
+ * preserving the original owner, (dev, ino), and expiration deadline.
+ */
+export function relocateStagedTempFileLeasesUnderDirectory(
+  moves: ReadonlyArray<{ oldPrefix: string; newPrefix: string }>,
+): void {
+  const normalizedMoves = moves
+    .map((m) => ({
+      oldPrefix: path.resolve(m.oldPrefix),
+      newPrefix: path.resolve(m.newPrefix),
+    }))
+    .filter((m) => m.oldPrefix !== m.newPrefix);
+  if (normalizedMoves.length === 0) return;
+
+  for (const entry of stagedTempFileLeases.values()) {
+    const relocatedPaths: string[] = [];
+    let matched = false;
+    for (const p of entry.paths) {
+      let movedAnyForPath = false;
+      for (const { oldPrefix, newPrefix } of normalizedMoves) {
+        const rel = path.relative(oldPrefix, p);
+        if (rel !== '' && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`)) {
+          relocatedPaths.push(path.resolve(newPrefix, rel));
+          matched = true;
+          movedAnyForPath = true;
+        }
+      }
+      if (!movedAnyForPath) {
+        relocatedPaths.push(p);
+      }
+    }
+    if (!matched) continue;
+    unindexStagedTempFileLeasePaths(entry);
+    entry.paths = [...new Set(relocatedPaths)];
+    indexStagedTempFileLeasePaths(entry);
+  }
+}
+
+/** Consume all leases strictly inside a recursively deleted directory. */
+export function consumeStagedTempFileLeasesUnderDirectory(dirPrefixes: readonly string[]): ConsumedStagedTempFileLease[] {
+  const normalizedPrefixes = [...new Set(dirPrefixes.map((p) => path.resolve(p)))];
+  if (normalizedPrefixes.length === 0) return [];
+  const consumed: ConsumedStagedTempFileLease[] = [];
+  for (const entry of [...stagedTempFileLeases.values()]) {
+    const isUnder = entry.paths.some((p) => normalizedPrefixes.some((prefix) => {
+      const rel = path.relative(prefix, p);
+      return rel === '' || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`));
+    }));
+    if (!isUnder) continue;
+    deleteStagedTempFileLeaseRecord(entry);
+    consumed.push({
+      paths: entry.paths,
+      owner: entry.owner,
+      dev: entry.dev,
+      ino: entry.ino,
+      leaseMs: entry.leaseMs,
+      expiresAt: entry.expiresAt,
+    });
+  }
+  return consumed;
+}
+
+/** Immediately revoke and unlink all unconsumed staged temp files owned by a retiring/closed ServerLink. */
+export async function cleanupStagedTempFilesForLink(owner: FileTransferSender): Promise<void> {
+  const pending: Promise<void>[] = [];
+  for (const entry of [...stagedTempFileLeases.values()]) {
+    if (entry.owner === owner) {
+      pending.push(reclaimStagedTempFileLeaseById(entry.leaseId));
+    }
+  }
+  for (const reclaim of activeStagedTempFileReclaims.values()) {
+    if (reclaim.owner === owner) {
+      pending.push(reclaim.promise);
+    }
+  }
+  await Promise.all(pending);
+}
+
+/** Test-only helper to clear active staged temp file timers between tests. */
+export function __resetStagedTempFileLeasesForTests(): void {
+  for (const entry of stagedTempFileLeases.values()) {
+    clearTimeout(entry.timer);
+  }
+  stagedTempFileLeases.clear();
+  stagedTempFileLeaseIdByPath.clear();
+  activeStagedTempFileReclaims.clear();
 }
 
 /** Upload directory — ~/.imcodes/uploads (persists across reboots, unlike /tmp). */
@@ -248,9 +507,11 @@ function sendDownloadError(
   const response: FileDownloadError = {
     type: 'file.download_error',
     downloadId,
-    message: entry?.source === 'local'
-      ? sanitizeLocalDownloadError(err)
-      : (errMsg.includes('ENOENT') ? 'not_found' : errMsg),
+    message: errMsg === 'file_too_large'
+      ? 'file_too_large'
+      : entry?.source === 'local'
+        ? sanitizeLocalDownloadError(err)
+        : (errMsg.includes('ENOENT') ? 'not_found' : errMsg),
   };
   serverLink.send(response);
 }
@@ -390,6 +651,7 @@ async function commitUploadedFileToDirectory(
   stagedPath: string,
   destinationDirectory: string,
   originalName: string,
+  onDestinationLinked?: (destination: string) => void,
 ): Promise<string> {
   const safeName = validateDestinationFileName(originalName);
   const requestedDirectory = path.resolve(destinationDirectory);
@@ -418,6 +680,7 @@ async function commitUploadedFileToDirectory(
     // The sibling hard-link is the atomic, no-overwrite commit point. It keeps
     // a complete target invisible until every byte has been written and synced.
     await link(siblingTemp, destination);
+    onDestinationLinked?.(destination);
     await unlink(siblingTemp);
     await unlink(stagedPath).catch(() => {});
     return destination;
@@ -478,6 +741,7 @@ async function finalizeUploadedFile(params: {
   serverLink: FileTransferSender;
   clientUploadId?: string;
   destinationDirectory?: string;
+  stagingLeaseMs?: number;
   sessionName?: string;
 }): Promise<void> {
   const {
@@ -490,18 +754,100 @@ async function finalizeUploadedFile(params: {
     serverLink,
     clientUploadId,
     destinationDirectory,
+    stagingLeaseMs,
     sessionName,
   } = params;
 
   if (destinationDirectory) {
-    const destination = await commitUploadedFileToDirectory(resolved, destinationDirectory, originalName ?? '');
-    const destinationStat = await lstat(destination);
+    const hasStagingLease =
+      typeof stagingLeaseMs === 'number'
+      && Number.isFinite(stagingLeaseMs)
+      && stagingLeaseMs > 0;
+    const publishToDirectory = async (): Promise<{
+      destination: string;
+      destinationStat: Stats;
+      realDestination: string;
+    }> => {
+      let committedPath: string | null = null;
+      try {
+        const destination = await commitUploadedFileToDirectory(
+          resolved,
+          destinationDirectory,
+          originalName ?? '',
+          hasStagingLease
+            ? (linkedDest) => {
+                committedPath = linkedDest;
+              }
+            : undefined,
+        );
+        committedPath = destination;
+        const destinationStat = await lstat(destination);
+        const realDestination = await fsRealpath(destination);
+        if (hasStagingLease) {
+          registerStagedTempFileLease({
+            paths: [destination, realDestination],
+            owner: serverLink,
+            dev: destinationStat.dev,
+            ino: destinationStat.ino,
+            leaseMs: stagingLeaseMs,
+          });
+        }
+        return { destination, destinationStat, realDestination };
+      } catch (err) {
+        if (committedPath && hasStagingLease) {
+          const linkedDest = committedPath;
+          const st = await lstat(linkedDest).catch(() => null);
+          if (st && !st.isSymbolicLink() && st.isFile()) {
+            try {
+              await unlink(linkedDest);
+            } catch {
+              const realCommitted = await fsRealpath(linkedDest).catch(() => linkedDest);
+              registerStagedTempFileLease({
+                paths: [linkedDest, realCommitted],
+                owner: serverLink,
+                dev: st.dev,
+                ino: st.ino,
+                leaseMs: stagingLeaseMs,
+              });
+            }
+          }
+        }
+        throw err;
+      }
+    };
+
+    let published: {
+      destination: string;
+      destinationStat: Stats;
+      realDestination: string;
+    };
+    if (hasStagingLease) {
+      const requestedDir = path.resolve(destinationDirectory);
+      const initialRealDir = await fsRealpath(requestedDir).catch(() => requestedDir);
+      let lockPaths = [...new Set([requestedDir, initialRealDir])];
+      for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+        let relockPaths: string[] | null = null;
+        await withFsPathsMutationLock(lockPaths, async () => {
+          const currentRealDir = await fsRealpath(requestedDir).catch(() => requestedDir);
+          if (lockAttempt === 0 && !lockPaths.includes(currentRealDir)) {
+            relockPaths = [...lockPaths, currentRealDir];
+            return;
+          }
+          published = await publishToDirectory();
+        });
+        if (!relockPaths) break;
+        lockPaths = relockPaths;
+      }
+    } else {
+      published = await publishToDirectory();
+    }
+
     const attachment = createProjectFileHandleFromValidatedPath(
-      toValidatedRealPath(await fsRealpath(destination)),
-      originalName ?? path.basename(destination),
+      toValidatedRealPath(published!.realDestination),
+      originalName ?? path.basename(published!.destination),
       mime,
-      destinationStat.size,
-      { device: destinationStat.dev, inode: destinationStat.ino },
+      published!.destinationStat.size,
+      { device: published!.destinationStat.dev, inode: published!.destinationStat.ino },
       clientUploadId,
     );
     serverLink.send({ type: FILE_TRANSFER_MSG.UPLOAD_DONE, uploadId, attachment } satisfies FileUploadDone);
@@ -925,6 +1271,7 @@ export async function handleFileUpload(cmd: Record<string, unknown>, serverLink:
       serverLink,
       clientUploadId: msg.clientUploadId,
       destinationDirectory: msg.destinationDirectory,
+      stagingLeaseMs: msg.stagingLeaseMs,
       sessionName: msg.sessionName,
     });
   } catch (err) {
@@ -984,6 +1331,7 @@ export async function handleFileUploadFetch(cmd: Record<string, unknown>, server
       serverLink,
       clientUploadId: msg.clientUploadId,
       destinationDirectory: msg.destinationDirectory,
+      stagingLeaseMs: msg.stagingLeaseMs,
       sessionName: msg.sessionName,
     });
   } catch (err) {
@@ -1095,6 +1443,13 @@ export async function handleFileDownloadStream(cmd: Record<string, unknown>, ser
     }
     target = await resolveDownloadTarget(attachmentId, serverLink, downloadId, cmd.sharedActor);
     if (!target) return;
+    const rawMaxBytes = (msg as { maxBytes?: unknown }).maxBytes;
+    const maxBytes = typeof rawMaxBytes === 'number' && Number.isFinite(rawMaxBytes) && rawMaxBytes > 0
+      ? Math.trunc(rawMaxBytes)
+      : null;
+    if (maxBytes !== null && target.size > maxBytes) {
+      throw new Error('file_too_large');
+    }
     if (offset > target.size) {
       throw new Error('range_not_satisfiable');
     }
@@ -1126,10 +1481,13 @@ export async function handleFileDownloadStream(cmd: Record<string, unknown>, ser
     const emitProgress = () => serverLink.send({ type: R2_RELAY_MSG.PROGRESS, downloadId, ...progress(loaded) } satisfies R2RelayProgressMessage);
     if (r2Relay) emitProgress();
     const readPath = target.readPath;
-    const source = r2Relay ? Readable.from((async function* () {
-      for await (const chunk of createReadStream(readPath)) {
+    const source = r2Relay || maxBytes !== null ? Readable.from((async function* () {
+      for await (const chunk of createReadStream(readPath, offset > 0 ? { start: offset } : undefined)) {
         loaded += (chunk as Buffer).byteLength;
-        if (Date.now() - lastPublished >= R2_RELAY_LIMITS.PROGRESS_INTERVAL_MS) {
+        if (maxBytes !== null && loaded > maxBytes) {
+          throw new Error('file_too_large');
+        }
+        if (r2Relay && Date.now() - lastPublished >= R2_RELAY_LIMITS.PROGRESS_INTERVAL_MS) {
           lastPublished = Date.now(); emitProgress();
         }
         yield chunk;

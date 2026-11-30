@@ -105,6 +105,7 @@ import { taskPairsRoutes } from './routes/task-pairs.js';
 import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { createCloudDocsRoutes } from './routes/cloud-docs.js';
+import { createWopiRoutes } from './routes/wopi.js';
 import {
   LocalCloudDocStorage,
   resolveCloudDocsStorageDir,
@@ -115,7 +116,8 @@ import { preferencesRoutes } from './routes/preferences.js';
 import { ttsRoutes } from './routes/tts.js';
 import { voiceHotwordsRoutes } from './routes/voice-hotwords.js';
 import { aliasRoutes } from './routes/aliases.js';
-import { buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
+import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../shared/app-content-security-policy.js';
+import { OFFICE_ENGINE_DEFAULTS, resolveCollaboraExternalCspOrigin, resolveOfficeEngine } from '../../shared/office-engine.js';
 import { ALIAS_API_PATH } from '../../shared/alias-types.js';
 import { TTS_API_BASE } from '../../shared/tts-config.js';
 import { VOICE_HOTWORDS_API_PATH } from '../../shared/voice-hotwords.js';
@@ -627,6 +629,26 @@ export interface BuildAppOptions {
   staticCache?: StaticAssetCache;
 }
 
+/**
+ * Private internal WOPI ingress app (bound only on internal listener port/host;
+ * never exposed through public Caddy ingress or `buildApp`).
+ */
+export function buildInternalWopiApp(
+  env: Env,
+  options: Pick<BuildAppOptions, 'cloudDocStorage'> = {},
+): Hono<{ Bindings: Env; Variables: { userId: string; role: string } }> {
+  const wopiApp = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+  wopiApp.use('*', async (c, next) => {
+    c.env = env;
+    await next();
+  });
+  const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
+    resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
+  );
+  wopiApp.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { trustedWopiIngress: true }));
+  return wopiApp;
+}
+
 export function buildApp(env: Env, options: BuildAppOptions = {}) {
   const app = new Hono<{ Bindings: Env }>();
   const staticCache = options.staticCache ?? new StaticAssetCache();
@@ -845,6 +867,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
   );
   app.route('/api', createCloudDocsRoutes(cloudDocStorage));
+  app.route('/api/wopi', createWopiRoutes(cloudDocStorage));
   app.route('/api', documentSharingRoutes);
   app.route('/api', tokenUsageRoutes);
   // Pod-sticky memory routes: serverId is read from the `?serverId=` query
@@ -913,12 +936,19 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   });
 
   // Security headers for HTML responses — added here since Caddy is a transparent proxy, not an edge.
+  const collaboraFrameOrigin = resolveCollaboraExternalCspOrigin(env);
+  const cspHeaderValue = collaboraFrameOrigin
+    ? buildAppContentSecurityPolicy({
+        ...APP_CSP_DIRECTIVES,
+        'frame-src': ["'self'", collaboraFrameOrigin],
+      })
+    : buildAppContentSecurityPolicy();
   const SECURITY_HEADERS: Record<string, string> = {
     'X-Frame-Options': 'DENY',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-    'Content-Security-Policy': buildAppContentSecurityPolicy(),
+    'Content-Security-Policy': cspHeaderValue,
   };
 
   // Landing page — served when request host matches LANDING_HOST env var
@@ -1388,6 +1418,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       });
     }
   });
+  return wss;
 }
 
 function validateOrigin(origin: string, env: Env): boolean {
@@ -1648,6 +1679,112 @@ async function ensureDefaultAdmin(db: Database, envConfig: EnvConfig): Promise<v
 
 // ── Startup ───────────────────────────────────────────────────────────────────
 
+export interface InternalWopiListenConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+}
+
+/**
+ * Resolve and validate the private internal WOPI listener host & port.
+ * Rejects invalid port values or conflicts with the public HTTP server port.
+ */
+export function resolveInternalWopiListenConfig(
+  env: Pick<
+    Env,
+    'OFFICE_ENGINE' | 'ONLYOFFICE_ENABLED' | 'COLLABORA_ENABLED' | 'COLLABORA_WOPI_INTERNAL_HOST' | 'COLLABORA_WOPI_INTERNAL_PORT'
+  >,
+  publicPort: number,
+  publicHost: string,
+): InternalWopiListenConfig {
+  if (resolveOfficeEngine(env) !== 'collabora') {
+    return { enabled: false, host: '', port: 0 };
+  }
+  const rawPort = env.COLLABORA_WOPI_INTERNAL_PORT?.trim();
+  const portStr = rawPort && rawPort.length > 0
+    ? rawPort
+    : OFFICE_ENGINE_DEFAULTS.COLLABORA_WOPI_INTERNAL_PORT;
+  if (!/^\d+$/.test(portStr)) {
+    throw new Error(`Invalid COLLABORA_WOPI_INTERNAL_PORT "${portStr}": expected integer 1..65535`);
+  }
+  const wopiPort = Number(portStr);
+  if (!Number.isInteger(wopiPort) || wopiPort < 1 || wopiPort > 65535) {
+    throw new Error(`Invalid COLLABORA_WOPI_INTERNAL_PORT "${portStr}": expected integer 1..65535`);
+  }
+  if (wopiPort === publicPort) {
+    throw new Error(`COLLABORA_WOPI_INTERNAL_PORT (${wopiPort}) conflicts with public server port (${publicPort}) on host "${publicHost}"`);
+  }
+  const host = env.COLLABORA_WOPI_INTERNAL_HOST?.trim() || OFFICE_ENGINE_DEFAULTS.COLLABORA_WOPI_INTERNAL_HOST;
+  return { enabled: true, host, port: wopiPort };
+}
+
+type DrainableHttpServer = {
+  close: (cb?: (err?: Error) => void) => unknown;
+  closeIdleConnections?: () => void;
+  closeAllConnections?: () => void;
+};
+
+/**
+ * Terminate upgraded WebSocket clients and drain HTTP servers within a bounded grace window
+ * so active daemon/browser sockets never hang shutdown before `db.close()` and `process.exit(0)`.
+ */
+export async function closeHttpServersWithBoundedDrain(params: {
+  httpServer: DrainableHttpServer;
+  wopiHttpServer?: DrainableHttpServer | null;
+  wss?: WebSocketServer | null;
+  drainTimeoutMs?: number;
+}): Promise<void> {
+  const { httpServer, wopiHttpServer, wss } = params;
+  const drainTimeoutMs = params.drainTimeoutMs ?? 1500;
+
+  if (wss) {
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch { /* ignore */ }
+    }
+    try {
+      wss.close();
+    } catch { /* ignore */ }
+  }
+
+  const servers: DrainableHttpServer[] = [httpServer, ...(wopiHttpServer ? [wopiHttpServer] : [])];
+  for (const srv of servers) {
+    try {
+      srv.closeIdleConnections?.();
+    } catch { /* ignore */ }
+  }
+
+  const closeAll = Promise.all(
+    servers.map(
+      (srv) =>
+        new Promise<void>((resolve) => {
+          try {
+            srv.close(() => resolve());
+          } catch {
+            resolve();
+          }
+        }),
+    ),
+  ).then(() => undefined);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      for (const srv of servers) {
+        try {
+          srv.closeAllConnections?.();
+        } catch { /* ignore */ }
+      }
+      resolve();
+    }, drainTimeoutMs);
+    timer.unref?.();
+  });
+
+  await Promise.race([closeAll, deadline]);
+  if (timer !== undefined) clearTimeout(timer);
+}
+
 async function main() {
   const envConfig = loadEnv();
 
@@ -1774,7 +1911,18 @@ async function main() {
     scheduleCrons(env);
   });
 
-  setupWebSocketUpgrade(httpServer as unknown as import('node:http').Server, env);
+  // Start private internal WOPI listener when Collabora is enabled so allowDownload=false
+  // backend GetFile traffic arrives on a non-public ingress never routed by Caddy.
+  let wopiHttpServer: ReturnType<typeof serve> | null = null;
+  const wopiListen = resolveInternalWopiListenConfig(env, port, bindHost);
+  if (wopiListen.enabled) {
+    const internalWopiApp = buildInternalWopiApp(env);
+    wopiHttpServer = serve({ fetch: internalWopiApp.fetch, port: wopiListen.port, hostname: wopiListen.host }, (info) => {
+      logger.info({ port: info.port, host: wopiListen.host }, 'Internal WOPI ingress started');
+    });
+  }
+
+  const wss = setupWebSocketUpgrade(httpServer as unknown as import('node:http').Server, env);
   // Every replica closes the live connections of accounts that were disabled (on any replica) within a few seconds.
   const stopAccountWatch = startAccountConnectionWatch(db, undefined, env);
 
@@ -1812,6 +1960,11 @@ async function main() {
     } catch (err) {
       logger.warn({ err }, 'Session text tail cache flush failed (non-fatal)');
     }
+    await closeHttpServersWithBoundedDrain({
+      httpServer: httpServer as unknown as DrainableHttpServer,
+      wopiHttpServer: wopiHttpServer as unknown as DrainableHttpServer | null,
+      wss,
+    });
     try {
       await db.close();
     } catch (err) {

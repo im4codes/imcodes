@@ -346,6 +346,7 @@ export const CLOUD_DOC_ERROR_CODES = {
   UNSUPPORTED_CONTENT_EDIT: 'unsupported_content_edit',
   INVALID_ARCHIVE: 'invalid_archive',
   ONLYOFFICE_DISABLED: 'onlyoffice_disabled',
+  DOCBUILDER_REQUIRES_ONLYOFFICE: 'docbuilder_requires_onlyoffice',
   DOCBUILDER_FAILED: 'docbuilder_failed',
   DOCBUILDER_OUTPUT_MISMATCH: 'docbuilder_output_mismatch',
   DOCBUILDER_TIMEOUT: 'docbuilder_timeout',

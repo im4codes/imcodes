@@ -3987,7 +3987,7 @@ describe('GET /api/onlyoffice/status', () => {
     });
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toEqual({ enabled: false });
+    expect(body).toEqual({ enabled: false, engine: 'none' });
     expect(JSON.stringify(body)).not.toContain('onlyoffice-secret');
     expect(JSON.stringify(body)).not.toContain('super-secret-jwt');
   });
@@ -4008,6 +4008,7 @@ describe('GET /api/onlyoffice/status', () => {
     const body = await res.json();
     expect(body).toEqual({
       enabled: true,
+      engine: 'onlyoffice',
       publicUrl: 'https://im.example.com/onlyoffice',
       scriptUrl: 'https://im.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
     });
@@ -4028,6 +4029,7 @@ describe('GET /api/onlyoffice/status', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       enabled: true,
+      engine: 'onlyoffice',
       publicUrl: 'https://cdn-docs.example.com/ds',
       scriptUrl: 'https://cdn-docs.example.com/ds/web-apps/apps/api/documents/api.js',
     });

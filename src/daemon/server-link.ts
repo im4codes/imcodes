@@ -19,6 +19,7 @@ import {
 } from '../../shared/shared-context-runtime-config.js';
 import { setTransportRelaySend } from './transport-relay.js';
 import { cleanupPreviewRelaysForLink } from './preview-relay.js';
+import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
 import { flushPendingSubSessionClosedNotices, setActiveServerLink } from './active-server-link.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
@@ -59,6 +60,7 @@ import {
   FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
   FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
 } from '../../shared/transport/file-transfer.js';
+import { FS_CONDITIONAL_WRITE_CAPABILITY_V1 } from '../../shared/office-engine.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTORY_UPLOAD_CAPABILITY,
   DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES,
@@ -342,6 +344,7 @@ const DAEMON_STATIC_CAPABILITIES = [
   ASK_ANSWER_ACK_CAPABILITY_V1,
   CRON_EXACT_SEND_CAPABILITY_V1,
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
+  FS_CONDITIONAL_WRITE_CAPABILITY_V1,
 ] as const;
 
 export function directFileTransferDaemonCapabilities(available: boolean): readonly string[] {
@@ -635,6 +638,7 @@ export class ServerLink {
     // prior socket, even if that socket never delivers a close event.
     clearServerLinkSecurity('connect_replacement');
     cleanupPreviewRelaysForLink(this);
+    void cleanupStagedTempFilesForLink(this).catch(() => {});
     // Clean up previous connection if any
     this.stopHeartbeat();
     this.stopWatchdog();
@@ -859,6 +863,7 @@ export class ServerLink {
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
       clearServerLinkSecurity('socket_error');
       cleanupPreviewRelaysForLink(this);
+      void cleanupStagedTempFilesForLink(this).catch(() => {});
       logger.warn({ error: errorMessage }, 'ServerLink: error');
       this.diagnostics.record(STARTUP_DIAGNOSTIC_EVENT.WS_CONNECT_FAILED, { reason: errorMessage });
       this.recordRuntimeLinkStatus({
@@ -953,6 +958,7 @@ export class ServerLink {
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
       clearServerLinkSecurity('socket_close');
       cleanupPreviewRelaysForLink(this);
+      void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.recordRuntimeLinkStatus({
         state: 'disconnected',
         lastDisconnectedAt: Date.now(),
@@ -1691,6 +1697,7 @@ export class ServerLink {
   disconnect(): void {
     clearServerLinkSecurity('explicit_disconnect');
     cleanupPreviewRelaysForLink(this);
+    void cleanupStagedTempFilesForLink(this).catch(() => {});
     this.stopping = true;
     this.stopHeartbeat();
     this.stopWatchdog();
@@ -1927,6 +1934,7 @@ export class ServerLink {
     try {
       clearServerLinkSecurity(reason);
       cleanupPreviewRelaysForLink(this);
+      void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.stopHeartbeat();
       this.stopWatchdog();
       if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined; }

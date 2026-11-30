@@ -40,11 +40,21 @@ export interface EnvConfig {
   // Auth relay for key-free Google/GitHub login on self-hosted servers (default: https://app.im.codes)
   AUTH_RELAY_URL?: string;
 
+  // Office Engine selector: onlyoffice | collabora | none (unset preserves ONLYOFFICE_ENABLED / COLLABORA_ENABLED)
+  OFFICE_ENGINE?: string;
   // ONLYOFFICE Document Server integration (optional)
   ONLYOFFICE_ENABLED?: string;
   ONLYOFFICE_JWT_SECRET?: string;
   ONLYOFFICE_PUBLIC_URL?: string;
   ONLYOFFICE_INTERNAL_URL?: string;
+  // Collabora Online (WOPI) integration (optional)
+  COLLABORA_ENABLED?: string;
+  COLLABORA_PUBLIC_URL?: string;
+  COLLABORA_INTERNAL_URL?: string;
+  COLLABORA_WOPI_SECRET?: string;
+  COLLABORA_WOPI_HOST_URL?: string;
+  COLLABORA_WOPI_INTERNAL_HOST?: string;
+  COLLABORA_WOPI_INTERNAL_PORT?: string;
   IMCODES_CLOUD_DOCS_DIR?: string;
 
   // Optional server-side OpenAI-compatible TTS defaults
@@ -227,10 +237,18 @@ export function loadEnv(): EnvConfig {
     GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
     AUTH_RELAY_URL: process.env.AUTH_RELAY_URL ?? 'https://app.im.codes',
+    OFFICE_ENGINE: process.env.OFFICE_ENGINE,
     ONLYOFFICE_ENABLED: process.env.ONLYOFFICE_ENABLED,
     ONLYOFFICE_JWT_SECRET: process.env.ONLYOFFICE_JWT_SECRET,
     ONLYOFFICE_PUBLIC_URL: process.env.ONLYOFFICE_PUBLIC_URL,
     ONLYOFFICE_INTERNAL_URL: process.env.ONLYOFFICE_INTERNAL_URL ?? 'http://onlyoffice:80',
+    COLLABORA_ENABLED: process.env.COLLABORA_ENABLED,
+    COLLABORA_PUBLIC_URL: process.env.COLLABORA_PUBLIC_URL,
+    COLLABORA_INTERNAL_URL: process.env.COLLABORA_INTERNAL_URL ?? 'http://collabora:9980',
+    COLLABORA_WOPI_SECRET: process.env.COLLABORA_WOPI_SECRET,
+    COLLABORA_WOPI_HOST_URL: process.env.COLLABORA_WOPI_HOST_URL,
+    COLLABORA_WOPI_INTERNAL_HOST: process.env.COLLABORA_WOPI_INTERNAL_HOST,
+    COLLABORA_WOPI_INTERNAL_PORT: process.env.COLLABORA_WOPI_INTERNAL_PORT,
     IMCODES_CLOUD_DOCS_DIR: process.env.IMCODES_CLOUD_DOCS_DIR,
     TTS_BASE_URL: process.env.TTS_BASE_URL,
     TTS_API_KEY: process.env.TTS_API_KEY,

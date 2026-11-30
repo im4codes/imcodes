@@ -209,6 +209,7 @@ import {
   type TimelineResponseStatus,
 } from '../../shared/timeline-protocol.js';
 import { homedir } from 'os';
+import { constants as fsConstants } from 'node:fs';
 import { chmod as fsChmod, lstat as fsLstat, mkdir as fsMkdir, open as fsOpen, readdir as fsReaddir, realpath as fsRealpath, readFile as fsReadFileRaw, rename as fsRename, rm as fsRm, stat as fsStat, unlink as fsUnlink, writeFile as fsWriteFile } from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import { startP2pRun, cancelP2pRun, getP2pRun, listP2pRuns, serializeP2pRun, type P2pTarget, type SharedP2pRunScope } from './p2p-orchestrator.js';
@@ -545,7 +546,12 @@ import {
   handleFileDelete,
   tryCreateProjectFileHandle,
   lookupAttachment,
+  consumeStagedTempFileLease,
+  consumeStagedTempFileLeasesUnderDirectory,
+  registerStagedTempFileLease,
+  relocateStagedTempFileLeasesUnderDirectory,
 } from './file-transfer-handler.js';
+import { withFsPathsMutationLock } from './fs-mutation-lock.js';
 import { getDefaultPreviewReadCoordinator, __resetPreviewReadCoordinatorForTests } from './file-preview-read-coordinator.js';
 import { expandFilePreviewPath, isFilePreviewPathAllowed, resolveCanonical } from './file-preview-path-policy.js';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
@@ -12396,17 +12402,69 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       } catch { /* ignore */ }
       return;
     }
-    if (!isChatFileReference) {
-      getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send(message));
-      return;
-    }
-    getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send({
-      ...message,
-      path: rawPath,
-      resolvedPath: realPath,
-      ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
-      resolutionMatchCount: metadata?.matchCount ?? 1,
-    }));
+    const deliverResolvedRead = async () => {
+      const requestedMaxBytes =
+        typeof cmd.maxBytes === 'number' && Number.isFinite(cmd.maxBytes) && cmd.maxBytes > 0
+          ? cmd.maxBytes
+          : null;
+      if (cmd.statOnly === true || requestedMaxBytes !== null) {
+        try {
+          const st = await fsStat(realPath);
+          if (typeof st.isFile === 'function' && !st.isFile()) {
+            serverLink.send({ type: 'fs.read_response', requestId, path: rawPath, status: 'error', error: 'ENOENT' });
+            return;
+          }
+          if (requestedMaxBytes !== null && st.size > requestedMaxBytes) {
+            serverLink.send({
+              type: 'fs.read_response',
+              requestId,
+              path: rawPath,
+              status: 'error',
+              error: FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE,
+              size: st.size,
+              mtime: st.mtimeMs,
+            });
+            return;
+          }
+          if (cmd.statOnly === true) {
+            serverLink.send({
+              type: 'fs.read_response',
+              requestId,
+              path: rawPath,
+              status: 'ok',
+              size: st.size,
+              mtime: st.mtimeMs,
+              ...(typeof st.dev === 'number' ? { dev: st.dev } : {}),
+              ...(typeof st.ino === 'number' ? { ino: st.ino } : {}),
+              ...(isChatFileReference ? { resolvedPath: realPath } : {}),
+            });
+            return;
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          serverLink.send({
+            type: 'fs.read_response',
+            requestId,
+            path: rawPath,
+            status: 'error',
+            error: code === 'ENOENT' ? 'ENOENT' : 'fs_stat_failed',
+          });
+          return;
+        }
+      }
+      if (!isChatFileReference) {
+        getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send(message));
+        return;
+      }
+      getDefaultPreviewReadCoordinator().handle(realPath, requestId, (message) => serverLink.send({
+        ...message,
+        path: rawPath,
+        resolvedPath: realPath,
+        ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
+        resolutionMatchCount: metadata?.matchCount ?? 1,
+      }));
+    };
+    void deliverResolvedRead();
   };
 
   if (confinedToSessionRoot && sessionRoot.ok && sessionRoot.realRoot) {
@@ -12512,7 +12570,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
     }
   }
 
-  getDefaultPreviewReadCoordinator().handle(rawPath, requestId, (message) => serverLink.send(message));
+  sendReadResult(rawPath);
 }
 
 type GitStatusFile = { path: string; code: string; additions?: number; deletions?: number };
@@ -13443,6 +13501,28 @@ async function handleFsMkdir(cmd: Record<string, unknown>, serverLink: ServerLin
   }
 }
 
+/** Per-path serialization queue coordinating daemon fs.write, fs.rename, and fs.delete on target paths. */
+async function canonicalMutationLockKey(rawPath: string): Promise<string> {
+  const expanded = rawPath.startsWith('~') ? rawPath.replace(/^~/, homedir()) : rawPath;
+  const resolved = nodePath.resolve(expanded);
+  let probe = resolved;
+  const suffixParts: string[] = [];
+  while (true) {
+    try {
+      const real = await fsRealpath(probe);
+      if (typeof real === 'string' && real.length > 0) {
+        return suffixParts.length > 0 ? nodePath.join(real, ...suffixParts) : real;
+      }
+    } catch {
+      // fall through to nearest existing ancestor
+    }
+    const parent = nodePath.dirname(probe);
+    if (parent === probe) return resolved;
+    suffixParts.unshift(nodePath.basename(probe));
+    probe = parent;
+  }
+}
+
 /** fs.write — write a file (with optional mtime conflict detection) */
 function getFsWriteErrorCode(err: unknown): string {
   const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
@@ -13464,6 +13544,10 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
   }
 
   const expectedMtime = typeof cmd.expectedMtime === 'number' ? cmd.expectedMtime : undefined;
+  const expectedSize = typeof cmd.expectedSize === 'number' ? cmd.expectedSize : undefined;
+  const expectedDev = typeof cmd.expectedDev === 'number' ? cmd.expectedDev : undefined;
+  const expectedIno = typeof cmd.expectedIno === 'number' ? cmd.expectedIno : undefined;
+  const requireExisting = cmd.requireExisting === true;
   const createOnly = cmd.createOnly === true;
   const isBase64 = cmd.encoding === 'base64';
   const isParticipant = isSharedParticipantActor(cmd.sharedActor);
@@ -13489,104 +13573,197 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
     return;
   }
 
-  // Determine if file exists to choose sandbox validation strategy
-  let fileExists = false;
-  try {
-    await fsStat(resolved);
-    fileExists = true;
-  } catch {
-    fileExists = false;
-  }
+  let lockPaths = [
+    resolved,
+    ...(
+      requireExisting
+      || expectedMtime !== undefined
+      || expectedSize !== undefined
+      || expectedDev !== undefined
+      || expectedIno !== undefined
+        ? [await canonicalMutationLockKey(resolved)]
+        : []
+    ),
+  ];
 
-  if (fileExists) {
-    // Existing file: realpath of target must be within FS_ALLOWED_ROOTS
-    try {
-      const real = await fsRealpath(resolved);
-      const allowed = isPathAllowed(real)
-        && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, real));
-      if (!allowed) {
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
-        return;
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+    let relockPaths: string[] | null = null;
+    await withFsPathsMutationLock(lockPaths, async () => {
+      // Determine if file exists inside the path lock so concurrent rename/delete cannot race between stat and open/write
+      let fileExists = false;
+      try {
+        await fsStat(resolved);
+        fileExists = true;
+      } catch {
+        fileExists = false;
       }
 
-      if (createOnly) {
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_WRITE_ERROR.FILE_EXISTS }); } catch { /* ignore */ }
-        return;
-      }
+      if (fileExists) {
+        // Existing file: realpath of target must be within FS_ALLOWED_ROOTS
+        try {
+          const real = await fsRealpath(resolved);
+          const normalizedLocked = new Set(lockPaths.map((p) => nodePath.resolve(p)));
+          const normalizedReal = nodePath.resolve(real);
+          if (lockAttempt === 0 && !normalizedLocked.has(normalizedReal)) {
+            relockPaths = [...lockPaths, normalizedReal];
+            return;
+          }
+          const allowed = isPathAllowed(real)
+            && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, real));
+          if (!allowed) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+            return;
+          }
 
-      // mtime conflict check
-      if (expectedMtime !== undefined) {
-        const stats = await fsStat(real);
-        if (stats.mtimeMs !== expectedMtime) {
-          // Read disk content (capped at 1MB)
-          let diskContent: string | undefined;
-          try {
-            const diskBuf = await fsReadFileRaw(real, 'utf-8');
-            diskContent = Buffer.byteLength(diskBuf, 'utf-8') > 1_048_576
-              ? diskBuf.slice(0, 1_048_576)
-              : diskBuf;
-          } catch { /* ignore read errors for conflict content */ }
-          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'conflict', diskContent, diskMtime: stats.mtimeMs }); } catch { /* ignore */ }
+          if (createOnly) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_WRITE_ERROR.FILE_EXISTS }); } catch { /* ignore */ }
+            return;
+          }
+
+          if (requireExisting) {
+            // Non-creating handle open + fstat check on the open fd so concurrent delete cannot recreate
+            // the file and concurrent swap/modification cannot pass stale path stat checks.
+            const openFlags = fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0);
+            let fh: Awaited<ReturnType<typeof fsOpen>>;
+            try {
+              fh = await fsOpen(real, openFlags);
+            } catch (openErr) {
+              const openCode = typeof openErr === 'object' && openErr !== null && 'code' in openErr
+                ? String((openErr as { code?: unknown }).code)
+                : '';
+              const errCode = openCode === 'ENOENT'
+                ? 'ENOENT'
+                : openCode === 'ELOOP'
+                  ? FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH
+                  : getFsWriteErrorCode(openErr);
+              try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: errCode }); } catch { /* ignore */ }
+              return;
+            }
+            try {
+              const stats = await fh.stat();
+              const mtimeMismatch = expectedMtime !== undefined && stats.mtimeMs !== expectedMtime;
+              const sizeMismatch = expectedSize !== undefined && stats.size !== expectedSize;
+              const devMismatch = expectedDev !== undefined && typeof stats.dev === 'number' && stats.dev !== expectedDev;
+              const inoMismatch = expectedIno !== undefined && typeof stats.ino === 'number' && stats.ino !== expectedIno;
+              if (mtimeMismatch || sizeMismatch || devMismatch || inoMismatch) {
+                let diskContent: string | undefined;
+                try {
+                  const diskBuf = await fh.readFile('utf-8');
+                  diskContent = Buffer.byteLength(diskBuf, 'utf-8') > 1_048_576
+                    ? diskBuf.slice(0, 1_048_576)
+                    : diskBuf;
+                } catch { /* ignore read errors for conflict content */ }
+                try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'conflict', diskContent, diskMtime: stats.mtimeMs }); } catch { /* ignore */ }
+                return;
+              }
+              await fh.truncate(0);
+              let offset = 0;
+              while (offset < writeBuffer.byteLength) {
+                const { bytesWritten } = await fh.write(writeBuffer, offset, writeBuffer.byteLength - offset, offset);
+                if (bytesWritten <= 0) throw new Error('short_write');
+                offset += bytesWritten;
+              }
+              const newStats = await fh.stat();
+              invalidateFsListCachesForPath(real);
+              invalidateFileSearchCachesForPath(real);
+              invalidateGitCachesForPath(real);
+              try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
+            } finally {
+              await fh.close().catch(() => {});
+            }
+            return;
+          }
+
+          // Strict equality mtime / size / inode conflict check for standard overwrite path
+          if (
+            expectedMtime !== undefined
+            || expectedSize !== undefined
+            || expectedDev !== undefined
+            || expectedIno !== undefined
+          ) {
+            const stats = await fsStat(real);
+            const mtimeMismatch = expectedMtime !== undefined && stats.mtimeMs !== expectedMtime;
+            const sizeMismatch = expectedSize !== undefined && stats.size !== expectedSize;
+            const devMismatch = expectedDev !== undefined && typeof stats.dev === 'number' && stats.dev !== expectedDev;
+            const inoMismatch = expectedIno !== undefined && typeof stats.ino === 'number' && stats.ino !== expectedIno;
+            if (mtimeMismatch || sizeMismatch || devMismatch || inoMismatch) {
+              // Read disk content (capped at 1MB)
+              let diskContent: string | undefined;
+              try {
+                const diskBuf = await fsReadFileRaw(real, 'utf-8');
+                diskContent = Buffer.byteLength(diskBuf, 'utf-8') > 1_048_576
+                  ? diskBuf.slice(0, 1_048_576)
+                  : diskBuf;
+              } catch { /* ignore read errors for conflict content */ }
+              try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'conflict', diskContent, diskMtime: stats.mtimeMs }); } catch { /* ignore */ }
+              return;
+            }
+          }
+
+          // Write the file preserving mode and inode
+          if (isBase64) {
+            await fsWriteFile(real, writeBuffer);
+          } else {
+            await fsWriteFile(real, content, 'utf-8');
+          }
+          const newStats = await fsStat(real);
+          invalidateFsListCachesForPath(real);
+          invalidateFileSearchCachesForPath(real);
+          invalidateGitCachesForPath(real);
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
+        } catch (err) {
+          logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.write failed');
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+        }
+      } else {
+        if (requireExisting) {
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: 'ENOENT' }); } catch { /* ignore */ }
           return;
         }
+        if (sessionRoot.allowedRootIsFile) {
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+          return;
+        }
+        // New file: realpath of parent must be within FS_ALLOWED_ROOTS
+        const parent = nodePath.dirname(resolved);
+        try {
+          const realParent = await fsRealpath(parent);
+          const allowed = isPathAllowed(realParent)
+            && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
+          if (!allowed) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+            return;
+          }
+          try {
+            const targetStats = await fsLstat(resolved);
+            const error = targetStats.isSymbolicLink() ? FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH : FS_WRITE_ERROR.FILE_EXISTS;
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error }); } catch { /* ignore */ }
+            return;
+          } catch (err) {
+            const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+            if (code !== 'ENOENT') throw err;
+          }
+          // Keep exclusive creation for both binary and UTF-8 text writes.
+          if (isBase64) {
+            await fsWriteFile(resolved, writeBuffer, { flag: 'wx' });
+          } else {
+            await fsWriteFile(resolved, content, { encoding: 'utf-8', flag: 'wx' });
+          }
+          const newStats = await fsStat(resolved);
+          const real = await fsRealpath(resolved);
+          invalidateFsListCachesForPath(real);
+          invalidateFileSearchCachesForPath(real);
+          invalidateGitCachesForPath(real);
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
+        } catch (err) {
+          const errorCode = getFsWriteErrorCode(err);
+          logger.warn({ requestId, errorCode }, 'fs.write failed');
+          try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: errorCode }); } catch { /* ignore */ }
+        }
       }
-
-      // Write the file preserving mode and inode
-      if (isBase64) {
-        await fsWriteFile(real, writeBuffer);
-      } else {
-        await fsWriteFile(real, content, 'utf-8');
-      }
-      const newStats = await fsStat(real);
-      invalidateFsListCachesForPath(real);
-      invalidateFileSearchCachesForPath(real);
-      invalidateGitCachesForPath(real);
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
-    } catch (err) {
-      logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.write failed');
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
-    }
-  } else {
-    if (sessionRoot.allowedRootIsFile) {
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
-      return;
-    }
-    // New file: realpath of parent must be within FS_ALLOWED_ROOTS
-    const parent = nodePath.dirname(resolved);
-    try {
-      const realParent = await fsRealpath(parent);
-      const allowed = isPathAllowed(realParent)
-        && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
-      if (!allowed) {
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
-        return;
-      }
-      try {
-        const targetStats = await fsLstat(resolved);
-        const error = targetStats.isSymbolicLink() ? FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH : FS_WRITE_ERROR.FILE_EXISTS;
-        try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error }); } catch { /* ignore */ }
-        return;
-      } catch (err) {
-        const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
-        if (code !== 'ENOENT') throw err;
-      }
-      // Keep exclusive creation for both binary and UTF-8 text writes.
-      if (isBase64) {
-        await fsWriteFile(resolved, writeBuffer, { flag: 'wx' });
-      } else {
-        await fsWriteFile(resolved, content, { encoding: 'utf-8', flag: 'wx' });
-      }
-      const newStats = await fsStat(resolved);
-      const real = await fsRealpath(resolved);
-      invalidateFsListCachesForPath(real);
-      invalidateFileSearchCachesForPath(real);
-      invalidateGitCachesForPath(real);
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'ok', mtime: newStats.mtimeMs }); } catch { /* ignore */ }
-    } catch (err) {
-      const errorCode = getFsWriteErrorCode(err);
-      logger.warn({ requestId, errorCode }, 'fs.write failed');
-      try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: errorCode }); } catch { /* ignore */ }
-    }
+    });
+    if (!relockPaths) break;
+    lockPaths = relockPaths;
   }
 }
 
@@ -13703,63 +13880,182 @@ async function handleFsRename(cmd: Record<string, unknown>, serverLink: ServerLi
     return;
   }
 
-  const source = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
-    allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
-  });
-  if (!source.ok) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.resolved, status: 'error', error: source.error }); } catch { /* ignore */ }
-    return;
-  }
-  const destination = await resolveFsMutationDestination(rawNewPath, sessionRoot.realRoot, {
-    overwrite,
-    allowedRootIsFile: sessionRoot.allowedRootIsFile === true,
-  });
-  if (!destination.ok) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: destination.resolved, status: 'error', error: destination.error }); } catch { /* ignore */ }
-    return;
-  }
-  if (
-    isParticipant
-    && (
-      !(await assertParticipantSubtreeSafe(source.real, {
-        ...(sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : {}),
-        projectedDestinationRoot: destination.resolved,
-      }))
-      || isParticipantSensitivePath(destination.resolved, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)
-      || (overwrite && (await fsLstat(destination.resolved).then(() => true, () => false)) && !(await assertParticipantSubtreeSafe(destination.resolved, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)))
-    )
-  ) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
-    return;
-  }
+  const sourceLockKey = await canonicalMutationLockKey(rawPath);
+  const destLockKey = await canonicalMutationLockKey(rawNewPath);
+  let renameLockPaths = [sourceLockKey, destLockKey];
 
-  try {
-    const priorStats = overwrite ? await fsStat(destination.resolved).catch(() => null) : null;
-    await fsRename(source.resolved, destination.resolved);
-    if (priorStats) {
-      await fsChmod(destination.resolved, priorStats.mode).catch(() => {});
-    }
-    const destStats = await fsStat(destination.resolved).catch(() => null);
-    invalidateFsListCachesForPath(source.real);
-    invalidateFsListCachesForPath(destination.resolved);
-    invalidateFileSearchCachesForPath(source.real);
-    invalidateFileSearchCachesForPath(destination.resolved);
-    invalidateGitCachesForPath(source.real);
-    invalidateGitCachesForPath(destination.resolved);
-    try {
-      serverLink.send({
-        type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
-        requestId,
-        path: rawPath,
-        newPath: rawNewPath,
-        resolvedPath: destination.resolved,
-        ...(destStats ? { mtime: destStats.mtimeMs } : {}),
-        status: 'ok',
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+    let relockPaths: string[] | null = null;
+    await withFsPathsMutationLock(renameLockPaths, async () => {
+      const source = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
+        allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
       });
-    } catch { /* ignore */ }
-  } catch (err) {
-    logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.rename failed');
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+      if (!source.ok) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.resolved, status: 'error', error: source.error }); } catch { /* ignore */ }
+        return;
+      }
+      const destination = await resolveFsMutationDestination(rawNewPath, sessionRoot.realRoot, {
+        overwrite,
+        allowedRootIsFile: sessionRoot.allowedRootIsFile === true,
+      });
+      if (!destination.ok) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: destination.resolved, status: 'error', error: destination.error }); } catch { /* ignore */ }
+        return;
+      }
+      const normalizedLocked = new Set(renameLockPaths.map((p) => nodePath.resolve(p)));
+      const expandedPaths = [source.resolved, source.real, destination.resolved].map((p) => nodePath.resolve(p));
+      if (lockAttempt === 0 && expandedPaths.some((p) => !normalizedLocked.has(p))) {
+        relockPaths = [...renameLockPaths, ...expandedPaths];
+        return;
+      }
+      if (
+        isParticipant
+        && (
+          !(await assertParticipantSubtreeSafe(source.real, {
+            ...(sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : {}),
+            projectedDestinationRoot: destination.resolved,
+          }))
+          || isParticipantSensitivePath(destination.resolved, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)
+          || (overwrite && (await fsLstat(destination.resolved).then(() => true, () => false)) && !(await assertParticipantSubtreeSafe(destination.resolved, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)))
+        )
+      ) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+        return;
+      }
+
+      const executeRename = async () => {
+        try {
+          const requireExisting = cmd.requireExisting === true;
+          const expectedMtime = typeof cmd.expectedMtime === 'number' && Number.isFinite(cmd.expectedMtime) ? cmd.expectedMtime : undefined;
+          const expectedSize = typeof cmd.expectedSize === 'number' && Number.isFinite(cmd.expectedSize) ? cmd.expectedSize : undefined;
+          const expectedDev = typeof cmd.expectedDev === 'number' && Number.isFinite(cmd.expectedDev) ? cmd.expectedDev : undefined;
+          const expectedIno = typeof cmd.expectedIno === 'number' && Number.isFinite(cmd.expectedIno) ? cmd.expectedIno : undefined;
+
+          if (
+            requireExisting
+            || expectedMtime !== undefined
+            || expectedSize !== undefined
+            || expectedDev !== undefined
+            || expectedIno !== undefined
+          ) {
+            let linkStats: Awaited<ReturnType<typeof fsLstat>> | null = null;
+            try {
+              linkStats = await fsLstat(destination.resolved);
+            } catch (lstatErr) {
+              const code = typeof lstatErr === 'object' && lstatErr !== null && 'code' in lstatErr
+                ? String((lstatErr as { code?: unknown }).code)
+                : '';
+              if (code !== 'ENOENT') throw lstatErr;
+            }
+            if (linkStats?.isSymbolicLink()) {
+              try {
+                serverLink.send({
+                  type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+                  requestId,
+                  path: rawPath,
+                  newPath: rawNewPath,
+                  resolvedPath: destination.resolved,
+                  status: 'error',
+                  error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
+                });
+              } catch { /* ignore */ }
+              return;
+            }
+          }
+
+          const priorStats = (
+            overwrite
+            || requireExisting
+            || expectedMtime !== undefined
+            || expectedSize !== undefined
+            || expectedDev !== undefined
+            || expectedIno !== undefined
+          )
+            ? await fsStat(destination.resolved).catch(() => null)
+            : null;
+
+          if (requireExisting && !priorStats) {
+            try {
+              serverLink.send({
+                type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+                requestId,
+                path: rawPath,
+                newPath: rawNewPath,
+                resolvedPath: destination.resolved,
+                status: 'error',
+                error: 'ENOENT',
+              });
+            } catch { /* ignore */ }
+            return;
+          }
+          if (priorStats) {
+            const mtimeMismatch = expectedMtime !== undefined && priorStats.mtimeMs !== expectedMtime;
+            const sizeMismatch = expectedSize !== undefined && priorStats.size !== expectedSize;
+            const devMismatch = expectedDev !== undefined && typeof priorStats.dev === 'number' && priorStats.dev !== expectedDev;
+            const inoMismatch = expectedIno !== undefined && typeof priorStats.ino === 'number' && priorStats.ino !== expectedIno;
+            if (mtimeMismatch || sizeMismatch || devMismatch || inoMismatch) {
+              try {
+                serverLink.send({
+                  type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+                  requestId,
+                  path: rawPath,
+                  newPath: rawNewPath,
+                  resolvedPath: destination.resolved,
+                  status: 'conflict',
+                  diskMtime: priorStats.mtimeMs,
+                });
+              } catch { /* ignore */ }
+              return;
+            }
+          }
+
+          const consumedLease =
+            consumeStagedTempFileLease(source.resolved)
+            ?? consumeStagedTempFileLease(source.real);
+          try {
+            await fsRename(source.resolved, destination.resolved);
+          } catch (renameErr) {
+            if (consumedLease) {
+              registerStagedTempFileLease(consumedLease);
+            }
+            throw renameErr;
+          }
+          const destReal = await fsRealpath(destination.resolved).catch(() => destination.resolved);
+          relocateStagedTempFileLeasesUnderDirectory([
+            { oldPrefix: source.resolved, newPrefix: destination.resolved },
+            { oldPrefix: source.real, newPrefix: destReal },
+          ]);
+          if (priorStats) {
+            await fsChmod(destination.resolved, priorStats.mode).catch(() => {});
+          }
+          const destStats = await fsStat(destination.resolved).catch(() => null);
+          invalidateFsListCachesForPath(source.real);
+          invalidateFsListCachesForPath(destination.resolved);
+          invalidateFileSearchCachesForPath(source.real);
+          invalidateFileSearchCachesForPath(destination.resolved);
+          invalidateGitCachesForPath(source.real);
+          invalidateGitCachesForPath(destination.resolved);
+          try {
+            serverLink.send({
+              type: FS_TRANSPORT_MSG.RENAME_RESPONSE,
+              requestId,
+              path: rawPath,
+              newPath: rawNewPath,
+              resolvedPath: destination.resolved,
+              ...(destStats ? { mtime: destStats.mtimeMs } : {}),
+              status: 'ok',
+            });
+          } catch { /* ignore */ }
+        } catch (err) {
+          logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.rename failed');
+          try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+        }
+      };
+
+      await executeRename();
+    });
+    if (!relockPaths) break;
+    renameLockPaths = relockPaths;
   }
 }
 
@@ -13784,30 +14080,55 @@ async function handleFsDelete(cmd: Record<string, unknown>, serverLink: ServerLi
     return;
   }
 
-  const target = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
-    allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
-  });
-  if (!target.ok) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.resolved, status: 'error', error: target.error }); } catch { /* ignore */ }
-    return;
-  }
-  if (
-    isParticipant
-    && !(await assertParticipantSubtreeSafe(target.real, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined))
-  ) {
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
-    return;
-  }
+  const deleteLockKey = await canonicalMutationLockKey(rawPath);
+  let deleteLockPaths = [deleteLockKey];
+  for (let lockAttempt = 0; lockAttempt < 2; lockAttempt += 1) {
+    let relockPaths: string[] | null = null;
+    await withFsPathsMutationLock(deleteLockPaths, async () => {
+      const target = await resolveExistingFsMutationTarget(rawPath, sessionRoot.realRoot, {
+        allowStagingNextToFileRoot: sessionRoot.allowedRootIsFile === true,
+      });
+      if (!target.ok) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.resolved, status: 'error', error: target.error }); } catch { /* ignore */ }
+        return;
+      }
+      const normalizedLocked = new Set(deleteLockPaths.map((p) => nodePath.resolve(p)));
+      const expandedPaths = [target.resolved, target.real].map((p) => nodePath.resolve(p));
+      if (lockAttempt === 0 && expandedPaths.some((p) => !normalizedLocked.has(p))) {
+        relockPaths = [...deleteLockPaths, ...expandedPaths];
+        return;
+      }
+      if (
+        isParticipant
+        && !(await assertParticipantSubtreeSafe(target.real, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined))
+      ) {
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+        return;
+      }
 
-  try {
-    await fsRm(target.real, { recursive: true, force: false });
-    invalidateFsListCachesForPath(target.real);
-    invalidateFileSearchCachesForPath(target.real);
-    invalidateGitCachesForPath(target.real);
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'ok' }); } catch { /* ignore */ }
-  } catch (err) {
-    logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.delete failed');
-    try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+      const consumedLease =
+        consumeStagedTempFileLease(target.real)
+        ?? consumeStagedTempFileLease(target.resolved);
+      const consumedChildLeases = consumeStagedTempFileLeasesUnderDirectory([target.real, target.resolved]);
+      try {
+        await fsRm(target.real, { recursive: true, force: false });
+        invalidateFsListCachesForPath(target.real);
+        invalidateFileSearchCachesForPath(target.real);
+        invalidateGitCachesForPath(target.real);
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'ok' }); } catch { /* ignore */ }
+      } catch (err) {
+        if (getFsWriteErrorCode(err) !== 'ENOENT') {
+          if (consumedLease) registerStagedTempFileLease(consumedLease);
+          for (const childLease of consumedChildLeases) {
+            registerStagedTempFileLease(childLease);
+          }
+        }
+        logger.warn({ requestId, errorCode: getFsWriteErrorCode(err) }, 'fs.delete failed');
+        try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: getFsWriteErrorCode(err) }); } catch { /* ignore */ }
+      }
+    });
+    if (!relockPaths) break;
+    deleteLockPaths = relockPaths;
   }
 }
 

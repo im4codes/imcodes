@@ -5563,7 +5563,8 @@
     "exit_fullscreen": "Выйти из полноэкранного режима",
     "unsupported_local_format": "Локальный предварительный просмотр недоступен для этого формата",
     "open_in_onlyoffice": "ONLYOFFICE",
-    "unavailable": "Предварительный просмотр документа сейчас недоступен"
+    "unavailable": "Предварительный просмотр документа сейчас недоступен",
+    "collabora_frame_title": "Редактор документов Collabora"
   },
   "doc_share": {
     "share_btn": "Доступ",

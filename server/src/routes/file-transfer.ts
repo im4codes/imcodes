@@ -85,8 +85,9 @@ import { appendFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, 
 import { createHash, webcrypto } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { PassThrough, Readable } from 'node:stream';
+import { PassThrough, Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { PayloadTooLargeError } from '../util/bounded-stream.js';
 import { attachmentContentDisposition, resolveAttachmentDelivery } from '../../../shared/attachment-delivery.js';
 
 export const fileTransferRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -144,6 +145,7 @@ const stagedDownloads = new Map<string, {
   expiresAt: number;
   timer: ReturnType<typeof setTimeout>;
   started: boolean;
+  maxBytes?: number;
 }>();
 
 /** Every attachment download advertises resume support. */
@@ -1105,11 +1107,12 @@ fileTransferRoutes.put('/:id/download-staged/:downloadId', async (c) => {
   }
   if (entry.started) return c.json({ error: 'already_started' }, 409);
 
+  const effectiveMaxBytes = entry.maxBytes ?? FILE_TRANSFER_LIMITS.MAX_FILE_SIZE;
   const contentLengthHeader = c.req.header('content-length');
   const contentLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : Number.NaN;
-  if (Number.isFinite(contentLength) && contentLength > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
-    deleteStagedDownload(downloadId, new Error('file_too_large'));
-    return c.json({ error: 'file_too_large', maxBytes: FILE_TRANSFER_LIMITS.MAX_FILE_SIZE }, 413);
+  if (Number.isFinite(contentLength) && contentLength > effectiveMaxBytes) {
+    deleteStagedDownload(downloadId, new PayloadTooLargeError());
+    return c.json({ error: 'file_too_large', maxBytes: effectiveMaxBytes }, 413);
   }
   if (!c.req.raw.body) {
     deleteStagedDownload(downloadId, new Error('empty_body'));
@@ -1125,19 +1128,165 @@ fileTransferRoutes.put('/:id/download-staged/:downloadId', async (c) => {
     size: Number.isFinite(contentLength) && contentLength >= 0 ? Math.trunc(contentLength) : undefined,
     offset: parseRelayOffset(c.req.header(FILE_TRANSFER_RELAY_HEADER.OFFSET)),
   });
+  let received = 0;
+  const limiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      received += chunk.byteLength;
+      if (received > effectiveMaxBytes) {
+        callback(new PayloadTooLargeError());
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
   try {
     await pipeline(
       Readable.fromWeb(c.req.raw.body as never),
+      limiter,
       entry.stream,
     );
     deleteStagedDownload(downloadId);
     return c.json({ ok: true });
   } catch (err) {
     deleteStagedDownload(downloadId, err instanceof Error ? err : new Error(String(err)));
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: 'file_too_large', maxBytes: effectiveMaxBytes }, 413);
+    }
     logger.warn({ serverId, downloadId, err }, 'Staged download stream failed');
     return c.json({ error: 'download_stream_failed' }, 500);
   }
 });
+
+/**
+ * Open a bounded streaming download from a connected daemon over the staged HTTP relay
+ * (reusing `file.download_stream` + `/download-staged/:downloadId`), avoiding the 16 MiB
+ * daemon WebSocket inline base64 cap while enforcing `maxBytes` at stat & stream layers.
+ */
+export async function openStagedDaemonDownloadStream(params: {
+  serverId: string;
+  attachmentId: string;
+  requestUrl: string;
+  serverUrl?: string;
+  maxBytes?: number;
+  timeoutMs?: number;
+}): Promise<
+  | { kind: 'stream'; stream: PassThrough; size?: number; mime?: string }
+  | { kind: 'buffer'; bytes: Buffer; mime?: string }
+> {
+  const bridge = WsBridge.get(params.serverId);
+  const downloadId = randomHex(16);
+  const token = randomHex(32);
+  const stream = new PassThrough();
+  stream.on('error', () => {});
+  const timeoutMs = params.timeoutMs ?? FILE_TRANSFER_LIMITS.DOWNLOAD_TIMEOUT_MS;
+  const timer = setTimeout(() => {
+    deleteStagedDownload(downloadId, new Error('download_timeout'));
+  }, STAGED_DOWNLOAD_TTL_MS);
+  timer.unref?.();
+
+  let resolveReady!: (msg: Record<string, unknown>) => void;
+  let rejectReady!: (err: Error) => void;
+  const ready = new Promise<Record<string, unknown>>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+
+  stagedDownloads.set(downloadId, {
+    serverId: params.serverId,
+    token,
+    stream,
+    ready,
+    resolveReady,
+    rejectReady,
+    readySettled: false,
+    expiresAt: Date.now() + STAGED_DOWNLOAD_TTL_MS,
+    timer,
+    started: false,
+    ...(typeof params.maxBytes === 'number' && params.maxBytes > 0 ? { maxBytes: params.maxBytes } : {}),
+  });
+
+  const streamMsg: FileDownloadStreamRequest = {
+    type: FILE_TRANSFER_MSG.DOWNLOAD_STREAM,
+    downloadId,
+    attachmentId: params.attachmentId,
+    uploadUrl: buildStagedDownloadUrl(params.requestUrl, params.serverUrl, params.serverId, downloadId, token),
+    ...(typeof params.maxBytes === 'number' && params.maxBytes > 0 ? { maxBytes: params.maxBytes } : {}),
+  };
+
+  void bridge.sendFileTransferRequest(
+    downloadId,
+    streamMsg as unknown as Record<string, unknown>,
+    timeoutMs,
+  ).then((result) => {
+    const resultType = result && (result as { type?: string }).type;
+    if (resultType === 'file.download_error' || resultType === 'file.download_done') {
+      resolveStagedDownloadReady(downloadId, result as Record<string, unknown>);
+    }
+  }).catch((err) => {
+    const error = err instanceof Error ? err : new Error(String(err));
+    rejectStagedDownloadReady(downloadId, error);
+    deleteStagedDownload(downloadId, error);
+  });
+
+  const entry = stagedDownloads.get(downloadId);
+  if (!entry) {
+    throw new Error('download_stream_not_staged');
+  }
+  try {
+    const result = await waitForStagedDownloadReady(entry);
+    if (result.type === 'file.download_error') {
+      const errMsg = String(result.message ?? 'download_failed');
+      deleteStagedDownload(downloadId, new Error(errMsg));
+      if (errMsg === 'file_too_large' || errMsg === FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE) {
+        throw new PayloadTooLargeError();
+      }
+      throw new Error(errMsg);
+    }
+    if (result.type === 'file.download_done') {
+      deleteStagedDownload(downloadId);
+      if (typeof result.content !== 'string') {
+        throw new Error('daemon_file_download_failed');
+      }
+      if (typeof params.maxBytes === 'number' && typeof result.size === 'number' && result.size > params.maxBytes) {
+        throw new PayloadTooLargeError();
+      }
+      if (typeof params.maxBytes === 'number' && Buffer.byteLength(result.content, 'base64') > params.maxBytes) {
+        throw new PayloadTooLargeError();
+      }
+      const bytes = Buffer.from(result.content, 'base64');
+      if (typeof params.maxBytes === 'number' && bytes.length > params.maxBytes) {
+        throw new PayloadTooLargeError();
+      }
+      return {
+        kind: 'buffer',
+        bytes,
+        mime: typeof result.mime === 'string' ? result.mime : undefined,
+      };
+    }
+
+    const declaredSize = typeof result.size === 'number' && Number.isFinite(result.size) && result.size >= 0
+      ? Math.trunc(result.size)
+      : undefined;
+    if (typeof params.maxBytes === 'number' && declaredSize !== undefined && declaredSize > params.maxBytes) {
+      deleteStagedDownload(downloadId, new PayloadTooLargeError());
+      throw new PayloadTooLargeError();
+    }
+    return {
+      kind: 'stream',
+      stream: entry.stream,
+      size: declaredSize,
+      mime: typeof result.mime === 'string' ? result.mime : undefined,
+    };
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      deleteStagedDownload(downloadId, err);
+      throw err;
+    }
+    const error = err instanceof Error ? err : new Error(String(err));
+    deleteStagedDownload(downloadId, error);
+    throw error;
+  }
+}
 
 // ── POST /api/server/:id/upload ─────────────────────────────────────────────
 
