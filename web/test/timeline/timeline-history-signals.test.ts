@@ -1,0 +1,194 @@
+import { describe, expect, it } from 'vitest';
+import {
+  SDK_SUBAGENT_DETAIL_KIND,
+  SDK_SUBAGENT_PROVIDER_KINDS,
+  SDK_SUBAGENT_PROVIDERS,
+  SDK_SUBAGENT_SCHEMA_VERSION,
+  SDK_SUBAGENT_STATUS,
+} from '@shared/sdk-subagent-status.js';
+import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '@shared/supervision-assignment-start.js';
+import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
+import {
+  markTimelineHistoryReset,
+  markTimelineTailUpdate,
+  resolveTimelineTailUpdate,
+} from '../../src/timeline/timeline-history-meta.js';
+import { evaluateTimelineHistorySignals } from '../../src/timeline/timeline-history-signals.js';
+import type { TimelineEvent } from '../../src/ws-client.js';
+
+function makeEvent(idx: number, overrides: Partial<TimelineEvent> = {}): TimelineEvent {
+  return {
+    eventId: `ev-${idx}`,
+    type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+    ts: 1_700_000_000_000 + idx * 100,
+    epoch: 1,
+    seq: idx + 1,
+    sessionId: 'deck_signals',
+    source: 'daemon',
+    confidence: 'high',
+    payload: { text: `msg-${idx}` },
+    ...overrides,
+  };
+}
+
+function makeSdkEvent(idx: number, taskId = `task-${idx}`): TimelineEvent {
+  return makeEvent(idx, {
+    eventId: `sdk-${idx}`,
+    type: 'tool.call',
+    hidden: true,
+    payload: {
+      tool: 'Agent',
+      detail: {
+        kind: SDK_SUBAGENT_DETAIL_KIND,
+        meta: {
+          isSdkSubagent: true,
+          schemaVersion: SDK_SUBAGENT_SCHEMA_VERSION,
+          provider: SDK_SUBAGENT_PROVIDERS.CLAUDE_CODE_SDK,
+          providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CLAUDE_TASK,
+          canonicalKey: `claude:deck_signals:${taskId}`,
+          normalizedStatus: SDK_SUBAGENT_STATUS.RUNNING,
+          active: true,
+          terminal: false,
+          taskId,
+        },
+      },
+    },
+  });
+}
+
+describe('timeline-history-meta & timeline-history-signals', () => {
+  it('links verified tail updates within the same epoch, rejects unverified arrays, and handles frozen arrays via WeakMap', () => {
+    const base = Object.freeze(markTimelineHistoryReset([makeEvent(0), makeEvent(1), makeEvent(2)]));
+    let current: readonly TimelineEvent[] = base;
+    const step1 = Object.freeze([...current.slice(0, 2), makeEvent(2, { payload: { text: 'v2' } })]);
+    current = markTimelineTailUpdate(current, step1, 2);
+
+    expect(resolveTimelineTailUpdate(base, current)).toEqual({ tailStart: 2 });
+
+    // Unverified clone with identical length and tail eventId must return null.
+    const unverified = [...current];
+    expect(resolveTimelineTailUpdate(current, unverified)).toBeNull();
+
+    // Multi-step batched resolution computes minimum tailStart along lineage.
+    const step2 = markTimelineTailUpdate(current, [...current, makeEvent(3)], 3);
+    const step3 = markTimelineTailUpdate(step2, [...step2.slice(0, 1), makeEvent(1, { payload: { text: 'edited' } }), makeEvent(2), makeEvent(3)], 1);
+    expect(resolveTimelineTailUpdate(base, step3)).toEqual({ tailStart: 1 });
+
+    // Exceeding recentDeltas retention falls back safely to null (full scan).
+    let chain: readonly TimelineEvent[] = base;
+    for (let k = 0; k < 40; k += 1) {
+      chain = markTimelineTailUpdate(chain, [...chain, makeEvent(10 + k)], chain.length);
+    }
+    expect(resolveTimelineTailUpdate(base, chain)).toBeNull();
+  });
+
+  it('derives zero prefix reads on verified streaming tail updates while re-scanning on structural edits or session switches', () => {
+    const seedEvents = Array.from({ length: 1_000 }, (_, i) => makeEvent(i));
+    seedEvents[10] = makeEvent(10, {
+      eventId: 'todo-old',
+      type: 'tool.call',
+      payload: { tool: 'TodoWrite', input: { todos: [{ content: 'Old todo', status: 'in_progress' }] } },
+    });
+    seedEvents[20] = makeSdkEvent(20, 'old-sdk');
+    seedEvents[30] = makeEvent(30, {
+      eventId: 'pair-old',
+      type: TASK_PAIR_TIMELINE_EVENT,
+      payload: { taskId: 'tsk_old', toStatus: 'working' },
+    });
+    seedEvents[40] = makeEvent(40, {
+      eventId: 'asg-old',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      hidden: true,
+      payload: { assignmentId: 'asg_1', status: 'implementing' },
+    });
+
+    let current = markTimelineHistoryReset(seedEvents);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', current);
+    expect(signals.hasSdkAgentEvents).toBe(true);
+    expect(signals.sdkAgentEvents).toHaveLength(1);
+    expect(signals.taskPairEvents).toHaveLength(1);
+    expect(signals.todoCandidateEvents).toHaveLength(1);
+    expect(signals.assignmentsMap?.get('asg_1')).toEqual({ status: 'implementing', ts: seedEvents[40]!.ts });
+
+    // Proxy wrapping a verified streaming tail update: index < 950 must never be read.
+    let prefixReads = 0;
+    const nextArr = [...current];
+    nextArr[999] = makeEvent(999, { payload: { text: 'streamed chunk', streaming: true } });
+    current = markTimelineTailUpdate(current, nextArr, 999);
+    const proxy = new Proxy(current, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop) && Number(prop) < 950) {
+          prefixReads += 1;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const nextSignals = evaluateTimelineHistorySignals(signals, 'deck_signals', proxy);
+    expect(prefixReads).toBe(0);
+    // Stable subset array references preserved when tail contains no SDK/pair/todo events.
+    expect(nextSignals.sdkAgentEvents).toBe(signals.sdkAgentEvents);
+    expect(nextSignals.taskPairEvents).toBe(signals.taskPairEvents);
+    expect(nextSignals.todoCandidateEvents).toBe(signals.todoCandidateEvents);
+    expect(nextSignals.assignmentsMap).toBe(signals.assignmentsMap);
+
+    // Appending older-timestamp assignment event ignores stale status; newer updates it.
+    const staleAsg = makeEvent(1000, {
+      eventId: 'asg-stale',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: seedEvents[40]!.ts - 10,
+      hidden: true,
+      payload: { assignmentId: 'asg_1', status: 'delegated' },
+    });
+    current = markTimelineTailUpdate(current, [...current, staleAsg], current.length);
+    const afterStale = evaluateTimelineHistorySignals(nextSignals, 'deck_signals', current);
+    expect(afterStale.assignmentsMap?.get('asg_1')?.status).toBe('implementing');
+
+    const newerAsg = makeEvent(1001, {
+      eventId: 'asg-newer',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      hidden: true,
+      payload: { assignmentId: 'asg_1', status: 'done' },
+    });
+    current = markTimelineTailUpdate(current, [...current, newerAsg], current.length);
+    const afterNewer = evaluateTimelineHistorySignals(afterStale, 'deck_signals', current);
+    expect(afterNewer.assignmentsMap?.get('asg_1')?.status).toBe('done');
+
+    // Prepend / structural reset must fall back to full scan and drop removed prefix signals.
+    const withoutOld = markTimelineHistoryReset(current.slice(50));
+    const afterDelete = evaluateTimelineHistorySignals(afterNewer, 'deck_signals', withoutOld);
+    expect(afterDelete.hasSdkAgentEvents).toBe(false);
+    expect(afterDelete.taskPairEvents).toHaveLength(0);
+    expect(afterDelete.todoCandidateEvents).toHaveLength(0);
+    expect(afterDelete.assignmentsMap?.get('asg_1')?.status).toBe('done');
+
+    // Session switch must never reuse previous session's cached signals even on same-length arrays.
+    const otherSession = evaluateTimelineHistorySignals(afterDelete, 'deck_other', withoutOld);
+    expect(otherSession).not.toBe(afterDelete);
+    expect(otherSession.sessionId).toBe('deck_other');
+  });
+
+  it('rescans when trailing ask-question boundary or visible tail event is altered', () => {
+    const events = markTimelineHistoryReset([
+      makeEvent(0, { eventId: 'ask-0', type: 'ask.question', ts: 1_000, payload: { questions: [{ id: 'q1', header: 'Env', question: 'Which env?', options: [{ label: 'Prod' }] }] } }),
+      makeEvent(1, { eventId: 'ans-1', type: 'assistant.text', ts: 1_500, payload: { text: 'streaming' } }),
+    ]);
+    const initial = evaluateTimelineHistorySignals(null, 'deck_ask', events);
+    expect(initial.trailingAskQuestion?.questions[0]?.header).toBe('Env');
+
+    // Replacing assistant.text with user.message closes the pending ask.
+    const answered = markTimelineTailUpdate(events, [
+      events[0]!,
+      makeEvent(1, { eventId: 'user-1', type: 'user.message', ts: 2_000, payload: { text: 'Prod' } }),
+    ], 1);
+    const afterAnswer = evaluateTimelineHistorySignals(initial, 'deck_ask', answered);
+    expect(afterAnswer.trailingAskQuestion).toBeNull();
+
+    // Replacing the user.message back to hidden status must rescan and reopen ask-0.
+    const reverted = markTimelineTailUpdate(answered, [
+      answered[0]!,
+      makeEvent(1, { eventId: 'hidden-1', type: 'agent.status', hidden: true, ts: 2_500, payload: {} }),
+    ], 1);
+    const afterRevert = evaluateTimelineHistorySignals(afterAnswer, 'deck_ask', reverted);
+    expect(afterRevert.trailingAskQuestion?.questions[0]?.header).toBe('Env');
+  });
+});

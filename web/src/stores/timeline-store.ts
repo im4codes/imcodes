@@ -1,6 +1,10 @@
 import { useSyncExternalStore } from 'preact/compat';
 import type { TimelineEvent } from '../../../src/shared/timeline/types.js';
 import { mergeTimelineEvents } from '../../../src/shared/timeline/merge.js';
+import {
+  getTimelineHistoryMeta,
+  markTimelineHistoryReset,
+} from '../timeline/timeline-history-meta.js';
 
 export interface TimelineStoreSnapshot {
   events: TimelineEvent[];
@@ -34,6 +38,7 @@ function createStore(): TimelineStore {
     const epoch = incoming.reduce((max, event) => Math.max(max, event.epoch), snapshot.epoch);
     const seq = incoming.reduce((max, event) => Math.max(max, event.seq), snapshot.seq);
     if (bounded === snapshot.events && epoch === snapshot.epoch && seq === snapshot.seq) return false;
+    if (!getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded);
     publish({ events: bounded, epoch, seq });
     return true;
   };
@@ -44,15 +49,16 @@ function createStore(): TimelineStore {
     merge,
     replace: (events, epoch = 0, seq = 0, maxEvents = 300) => {
       const bounded = events.length > maxEvents ? events.slice(-maxEvents) : events;
+      if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded);
       const nextEpoch = events.reduce((max, event) => Math.max(max, event.epoch), epoch);
       const nextSeq = events.reduce((max, event) => Math.max(max, event.seq), seq);
       publish({ events: bounded, epoch: nextEpoch, seq: nextSeq });
     },
     remove: (eventId) => {
       const next = snapshot.events.filter((event) => event.eventId !== eventId);
-      if (next.length !== snapshot.events.length) publish({ ...snapshot, events: next });
+      if (next.length !== snapshot.events.length) publish({ ...snapshot, events: markTimelineHistoryReset(next) });
     },
-    reset: () => publish({ events: [], epoch: 0, seq: 0 }),
+    reset: () => publish({ events: markTimelineHistoryReset([]), epoch: 0, seq: 0 }),
   };
 }
 

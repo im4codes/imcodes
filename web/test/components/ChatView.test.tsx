@@ -44,6 +44,20 @@ import {
   SUPERVISION_WAITING_HEARTBEAT_AUTOMATION_KIND,
 } from '../../../shared/supervision-config.js';
 import { TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '../../../shared/task-pair.js';
+import {
+  DELEGATION_CLAIM_METADATA_FIELD,
+  type DelegationClaimProjection,
+} from '../../../shared/delegation-claim.js';
+import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '../../../shared/supervision-assignment-start.js';
+import {
+  SDK_SUBAGENT_DETAIL_KIND,
+  SDK_SUBAGENT_PROVIDER_KINDS,
+  SDK_SUBAGENT_PROVIDERS,
+  SDK_SUBAGENT_SCHEMA_VERSION,
+  SDK_SUBAGENT_STATUS,
+  SDK_SUBAGENT_TASK_TYPES,
+} from '@shared/sdk-subagent-status.js';
+import { markTimelineHistoryReset, markTimelineTailUpdate } from '../../src/timeline/timeline-history-meta.js';
 
 const chatMarkdownRenderSpy = vi.hoisted(() => vi.fn());
 const showToolCallsPref = vi.hoisted(() => ({
@@ -3983,11 +3997,16 @@ describe('ChatView', () => {
 
     expect(container.textContent).toContain('Localized human-input blocker warning');
     expect(container.textContent).not.toContain('Raw old notice outside window');
-    expect(container.textContent).toContain('Pick env');
+    const askCard = container.querySelector('[data-event-id="tail-ask"].ask-question-timeline-card');
+    expect(askCard).not.toBeNull();
+    expect(askCard?.classList.contains('ask-question-timeline-card-answered')).toBe(true);
+    expect(askCard?.getAttribute('data-ask-state')).toBe('answered');
+    expect(askCard?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Prod');
     expect(container.querySelector('.chat-tool-chooser')).toBeNull();
     expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
 
-    // Adding a tool call flips hasToolEvents without scanning absent agent events.
+    // Adding a tool call flips hasToolEvents without scanning absent agent events,
+    // and keeps the tail ask card answered.
     rerender(
       <ChatView
         events={[
@@ -4012,5 +4031,334 @@ describe('ChatView', () => {
 
     expect(container.querySelector('.chat-tool-chooser')).not.toBeNull();
     expect(container.querySelector('.chat-sdk-agents-badge-zero')?.textContent).toBe('0');
+    const askCardAfterTool = container.querySelector('[data-event-id="tail-ask"].ask-question-timeline-card');
+    expect(askCardAfterTool?.classList.contains('ask-question-timeline-card-answered')).toBe(true);
+    expect(askCardAfterTool?.querySelector('.ask-question-compact-answer')?.textContent).toBe('Prod');
+  });
+
+  it('keeps prefix slot accesses at zero across 500 vs 8000 rows on verified tail streaming updates while re-deriving on unverified or structural changes', () => {
+    // Initial render reads only the bounded view window ((60 + 24) * 4 = 336 tail events);
+    // guard all prefix slots before the last 350 elements identically at both 500 and 8,000 rows.
+    const wrapPrefixProbe = <T,>(arr: T[], tailGuard = 350): { proxy: T[]; getPrefixReads: () => number } => {
+      let prefixReads = 0;
+      const cutoff = Math.max(0, arr.length - tailGuard);
+      const proxy = new Proxy(arr, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+            const idx = Number(prop);
+            if (idx < cutoff) prefixReads += 1;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      return { proxy, getPrefixReads: () => prefixReads };
+    };
+
+    const makeHistory = (count: number) => markTimelineHistoryReset(
+      Array.from({ length: count }, (_, idx) => ({
+        eventId: `ev-${idx}`,
+        type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+        ts: 1_700_000_000_000 + idx * 100,
+        epoch: 1,
+        seq: idx + 1,
+        sessionId: 'deck_prefix_probe',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          text: idx === count - 1 ? 'stream start' : `msg-${idx}`,
+          streaming: idx === count - 1,
+        },
+      })),
+    );
+
+    showToolCallsPref.value = true;
+    for (const size of [500, 8_000]) {
+      let current = makeHistory(size);
+      const initialProbe = wrapPrefixProbe(current);
+      const view = render(
+        <ChatView
+          events={initialProbe.proxy as any}
+          loading={false}
+          sessionId="deck_prefix_probe"
+        />,
+      );
+      expect(initialProbe.getPrefixReads()).toBeGreaterThan(0);
+
+      let totalStreamingPrefixReads = 0;
+      for (let chunk = 1; chunk <= 3; chunk += 1) {
+        const lastIdx = current.length - 1;
+        const last = current[lastIdx]!;
+        const nextArr = [...current];
+        nextArr[lastIdx] = {
+          ...last,
+          payload: { ...last.payload, text: `${String(last.payload.text)} +c${chunk}`, streaming: true },
+        };
+        current = markTimelineTailUpdate(current, nextArr, lastIdx);
+        const stepProbe = wrapPrefixProbe(current);
+        view.rerender(
+          <ChatView
+            events={stepProbe.proxy as any}
+            loading={false}
+            sessionId="deck_prefix_probe"
+          />,
+        );
+        totalStreamingPrefixReads += stepProbe.getPrefixReads();
+      }
+      expect(totalStreamingPrefixReads).toBe(0);
+      expect(view.container.textContent).toContain('stream start +c1 +c2 +c3');
+      view.unmount();
+    }
+
+    // Unverified array with identical length and tail eventId (mutated prefix SDK + assignment status)
+    // must NOT trust the prefix cache and must full-rescan so old SDK & assignment events take effect.
+    const delegationProjection: DelegationClaimProjection = {
+      status: 'substantiated',
+      dispatches: [{
+        dispatchId: 'dsp_unverified',
+        taskId: 'tsk_unverified',
+        assignmentId: 'asg_unverified',
+        deliveries: [{
+          target: 'deck_sub_worker',
+          status: 'delivered',
+          execution: {
+            sessionName: 'deck_sub_worker',
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            assignmentStatus: 'delegated',
+            source: 'assignment',
+          },
+        }],
+      }],
+    };
+    const baseVerified = makeHistory(500);
+    baseVerified[450] = {
+      ...baseVerified[450]!,
+      type: 'assistant.text',
+      payload: { text: 'Delegated.', metadata: { [DELEGATION_CLAIM_METADATA_FIELD]: delegationProjection } },
+    };
+    markTimelineHistoryReset(baseVerified);
+    const { container, rerender } = render(
+      <ChatView
+        events={baseVerified as any}
+        loading={false}
+        sessionId="deck_prefix_probe"
+      />,
+    );
+    expect(container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('0');
+    expect(container.querySelector('[data-delegation-dispatch="dsp_unverified"]')?.getAttribute('data-assignment-status'))
+      .toBe('delegated');
+
+    const unverifiedMutated = [...baseVerified];
+    unverifiedMutated[5] = {
+      eventId: 'old-sdk-call',
+      type: 'tool.call',
+      ts: Date.now(),
+      epoch: 1,
+      seq: 6,
+      sessionId: 'deck_prefix_probe',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: {
+        tool: 'Agent',
+        detail: {
+          kind: SDK_SUBAGENT_DETAIL_KIND,
+          meta: {
+            isSdkSubagent: true,
+            schemaVersion: SDK_SUBAGENT_SCHEMA_VERSION,
+            provider: SDK_SUBAGENT_PROVIDERS.CLAUDE_CODE_SDK,
+            providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CLAUDE_TASK,
+            canonicalKey: 'claude:deck_prefix_probe:task-old',
+            normalizedStatus: SDK_SUBAGENT_STATUS.RUNNING,
+            active: true,
+            terminal: false,
+            taskId: 'task-old',
+          },
+        },
+      },
+    } as any;
+    unverifiedMutated[6] = {
+      eventId: 'old-assignment-status',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_046_000,
+      epoch: 1,
+      seq: 7,
+      sessionId: 'deck_prefix_probe',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_unverified', assignmentId: 'asg_unverified', status: 'implementing' },
+    } as any;
+    // Deliberately omit markTimelineTailUpdate: same length and same tail eventId must still rescan.
+    rerender(
+      <ChatView
+        events={unverifiedMutated as any}
+        loading={false}
+        sessionId="deck_prefix_probe"
+      />,
+    );
+    expect(container.querySelector('.chat-sdk-agents-badge')?.textContent).toBe('1');
+    expect(container.querySelector('[data-delegation-dispatch="dsp_unverified"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+  });
+
+  it('preserves out-of-window assignment status across streaming tail updates and rejects older timestamps for the same assignment', () => {
+    const projection: DelegationClaimProjection = {
+      status: 'substantiated',
+      dispatches: [{
+        dispatchId: 'dsp_out_of_window',
+        taskId: 'tsk_win',
+        assignmentId: 'asg_win',
+        deliveries: [{
+          target: 'deck_sub_alpha_worker',
+          status: 'delivered',
+          execution: {
+            sessionName: 'deck_sub_alpha_worker',
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            assignmentStatus: 'delegated',
+            source: 'assignment',
+          },
+        }],
+      }],
+    };
+    const filler = Array.from({ length: 240 }, (_, idx) => ({
+      eventId: `win-fill-${idx}`,
+      type: idx % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 1_700_000_001_000 + idx * 10,
+      epoch: 1,
+      seq: idx + 10,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: `filler-${idx}`, streaming: false },
+    }));
+    const outOfWindowStatus = {
+      eventId: 'asg-status-init',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_010_000,
+      epoch: 1,
+      seq: 1,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_win', assignmentId: 'asg_win', status: 'implementing' },
+    };
+    const dispatchCard = {
+      eventId: 'dispatch-in-tail',
+      type: 'assistant.text',
+      ts: 1_700_000_000_000,
+      epoch: 1,
+      seq: 260,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: 'Dispatched.', metadata: { [DELEGATION_CLAIM_METADATA_FIELD]: projection } },
+    };
+    const userTurnAfterDispatch = {
+      eventId: 'user-after-dispatch',
+      type: 'user.message',
+      ts: 1_700_000_015_000,
+      epoch: 1,
+      seq: 261,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: 'Continue with the implementation.' },
+    };
+    const tailStream = {
+      eventId: 'tail-stream-asg',
+      type: 'assistant.text',
+      ts: 1_700_000_020_000,
+      epoch: 1,
+      seq: 262,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      payload: { text: 'chunk 1', streaming: true },
+    };
+
+    let timeline: any[] = markTimelineHistoryReset([
+      outOfWindowStatus,
+      ...filler,
+      dispatchCard,
+      userTurnAfterDispatch,
+      tailStream,
+    ]);
+    const { container, rerender } = render(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+
+    // Verified streaming tail update keeps the out-of-window status intact.
+    const nextStream = [...timeline];
+    nextStream[nextStream.length - 1] = {
+      ...tailStream,
+      payload: { text: 'chunk 1 chunk 2', streaming: true },
+    };
+    timeline = markTimelineTailUpdate(timeline, nextStream, nextStream.length - 1);
+    rerender(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+
+    // Older-timestamp assignment event for the same assignmentId must not overwrite the newer status.
+    const staleStatus = {
+      eventId: 'asg-status-stale',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_005_000,
+      epoch: 1,
+      seq: 262,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_win', assignmentId: 'asg_win', status: 'delegated' },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, staleStatus], timeline.length);
+    rerender(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('implementing');
+
+    // Newer-timestamp assignment event updates the status cleanly.
+    const newerStatus = {
+      eventId: 'asg-status-newer',
+      type: SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT,
+      ts: 1_700_000_030_000,
+      epoch: 1,
+      seq: 263,
+      sessionId: 'deck_assign_window',
+      source: 'daemon',
+      confidence: 'high',
+      hidden: true,
+      payload: { taskId: 'tsk_win', assignmentId: 'asg_win', status: 'validated' },
+    };
+    timeline = markTimelineTailUpdate(timeline, [...timeline, newerStatus], timeline.length);
+    rerender(
+      <ChatView
+        events={timeline}
+        loading={false}
+        sessionId="deck_assign_window"
+      />,
+    );
+    expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
+      .toBe('validated');
   });
 });

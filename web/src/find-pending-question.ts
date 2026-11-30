@@ -46,11 +46,21 @@ function isWithinPreAskFlushWindow(askTs: number | undefined, trailingAssistantT
  * carries a finite `ts` within `0 <= text.ts - ask.ts <= 2000`, tolerate it
  * without reopening older questions that lack timestamps or arrive later.
  */
-export function findTrailingAskQuestion(events: readonly MinimalEvent[]): TrailingAskQuestion | null {
+export interface TrailingAskQuestionScanResult {
+  question: TrailingAskQuestion | null;
+  /** Earliest event index inspected before deciding, or -1 if the scan reached the start without a boundary. */
+  stopIndex: number;
+}
+
+export function findTrailingAskQuestionWithBoundary(
+  events: readonly MinimalEvent[],
+  minIndex = 0,
+): TrailingAskQuestionScanResult {
+  const floor = Math.max(0, minIndex);
   const completedToolIds = new Set<string>();
   let sawUnidentifiedToolResult = false;
   const trailingAssistantTextTs: number[] = [];
-  for (let i = events.length - 1; i >= 0; i--) {
+  for (let i = events.length - 1; i >= floor; i--) {
     const event = events[i];
     if (event.hidden) continue;
     if (event.type === 'tool.result') {
@@ -65,35 +75,45 @@ export function findTrailingAskQuestion(events: readonly MinimalEvent[]): Traili
     if (event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool)) {
       const questions = extractAskQuestionsFromToolCallPayload(event.payload);
       if (questions.length === 0) continue;
-      if (event.payload?._merged === true || event.payload?._toolFailed === true) return null;
-      if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return null;
+      if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
+      if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
       const toolUseId = resolveAskQuestionEventToolUseId(event);
-      if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return null;
+      if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
       return {
-        toolUseId,
-        questions,
-        ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+        question: {
+          toolUseId,
+          questions,
+          ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+        },
+        stopIndex: i,
       };
     }
     if (!isUserVisible(event)) continue;
     if (event.type === 'assistant.text') {
-      if (typeof event.ts !== 'number' || !Number.isFinite(event.ts)) return null;
+      if (typeof event.ts !== 'number' || !Number.isFinite(event.ts)) return { question: null, stopIndex: i };
       trailingAssistantTextTs.push(event.ts);
       continue;
     }
-    if (event.type !== 'ask.question') return null; // a later visible message → not waiting
-    if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return null;
+    if (event.type !== 'ask.question') return { question: null, stopIndex: i }; // a later visible message → not waiting
+    if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
     const questions = normalizeAskQuestionsPayload(event.payload?.questions);
-    if (questions.length === 0) return null;
+    if (questions.length === 0) return { question: null, stopIndex: i };
     const toolUseId = resolveAskQuestionEventToolUseId(event);
-    if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return null;
+    if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
     return {
-      toolUseId,
-      questions,
-      ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+      question: {
+        toolUseId,
+        questions,
+        ...(typeof event.payload?.waitMs === 'number' ? { waitMs: event.payload.waitMs } : {}),
+      },
+      stopIndex: i,
     };
   }
-  return null;
+  return { question: null, stopIndex: -1 };
+}
+
+export function findTrailingAskQuestion(events: readonly MinimalEvent[]): TrailingAskQuestion | null {
+  return findTrailingAskQuestionWithBoundary(events).question;
 }
 
 function isAnyAskBoundaryEvent(event: MinimalEvent): boolean {

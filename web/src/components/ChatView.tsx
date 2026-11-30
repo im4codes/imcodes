@@ -88,7 +88,6 @@ import { getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import { getChatTopActionsReserve } from '../chat-top-actions-reserve.js';
 import { formatToolDuration } from '../util/tool-duration.js';
 import {
-  SDK_SUBAGENT_DETAIL_KIND,
   SDK_SUBAGENT_DIAGNOSTIC,
   SDK_SUBAGENT_PROVIDER_KINDS,
   SDK_SUBAGENT_PROVIDERS,
@@ -113,7 +112,7 @@ import {
   normalizeAskQuestionsPayload,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
-import { findTrailingAskQuestion, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
+import { resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -217,11 +216,12 @@ import {
   type SdkSubagentDiagnostic,
   type SdkSubagentStatusRow,
 } from '../timeline/sdk-subagent-aggregator.js';
+import type { LiveAssignmentStatus } from '../timeline/supervision-assignment-status.js';
 import {
-  liveAssignmentStatusesKey,
-  parseLiveAssignmentStatusEvent,
-  type LiveAssignmentStatus,
-} from '../timeline/supervision-assignment-status.js';
+  evaluateTimelineHistorySignals,
+  TIMELINE_TOOL_LIKE_EVENT_TYPES,
+  type TimelineHistorySignals,
+} from '../timeline/timeline-history-signals.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
 
 interface Props {
@@ -568,10 +568,14 @@ function getLatestRecentMemoryProblemPreview(
   sessionId: string | null | undefined,
   relatedToEventId: string | null | undefined,
   minSearchIndex = 0,
+  maxSearchIndex?: number,
 ): string | null {
   if (!sessionId || !relatedToEventId) return null;
   const floorIndex = Math.max(0, minSearchIndex);
-  for (let i = events.length - 1; i >= floorIndex; i--) {
+  const startIndex = maxSearchIndex !== undefined
+    ? Math.min(events.length - 1, maxSearchIndex)
+    : events.length - 1;
+  for (let i = startIndex; i >= floorIndex; i--) {
     const event = events[i];
     if (event.type !== 'memory.context') continue;
     const payload = event.payload as unknown as Partial<MemoryContextTimelinePayload>;
@@ -1009,13 +1013,7 @@ function ToolResultDetailPanel({ detail, payloadOutput }: { detail: unknown; pay
  *                                  defaults ON for undecided users, and a
  *                                  click turns these details off.
  */
-const TOOL_LIKE_EVENT_TYPES = new Set<string>([
-  'tool.call',
-  'tool.result',
-  'file.change',
-  'memory.context',
-  'assistant.thinking',
-]);
+const TOOL_LIKE_EVENT_TYPES = TIMELINE_TOOL_LIKE_EVENT_TYPES;
 
 /**
  * Types that reach `ChatEvent` and always come back as `null`:
@@ -2198,39 +2196,6 @@ function SdkAgentsGlyph() {
   );
 }
 
-function isSdkSubagentTimelineEvent(event: TimelineEvent): boolean {
-  if (event.type !== 'tool.call' && event.type !== 'tool.result') return false;
-  const detail = event.payload?.detail;
-  return Boolean(detail && typeof detail === 'object' && !Array.isArray(detail)
-    && (detail as { kind?: unknown }).kind === SDK_SUBAGENT_DETAIL_KIND);
-}
-
-function scanTimelineControlSignals(events: readonly TimelineEvent[]): {
-  hasSdkAgentEvents: boolean;
-  assignmentStatusesSignature: string;
-} {
-  let hasSdkAgentEvents = false;
-  let latestAssignments: Map<string, LiveAssignmentStatus> | null = null;
-  for (let i = 0; i < events.length; i += 1) {
-    const event = events[i];
-    if (!hasSdkAgentEvents && isSdkSubagentTimelineEvent(event)) {
-      hasSdkAgentEvents = true;
-      continue;
-    }
-    const assignment = parseLiveAssignmentStatusEvent(event);
-    if (!assignment) continue;
-    if (!latestAssignments) latestAssignments = new Map();
-    const previous = latestAssignments.get(assignment.assignmentId);
-    if (!previous || assignment.ts >= previous.ts) {
-      latestAssignments.set(assignment.assignmentId, { status: assignment.status, ts: assignment.ts });
-    }
-  }
-  return {
-    hasSdkAgentEvents,
-    assignmentStatusesSignature: latestAssignments ? liveAssignmentStatusesKey(latestAssignments) : '[]',
-  };
-}
-
 function SdkAgentsPanel({
   rows,
   diagnostics,
@@ -3180,7 +3145,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     () => (locallyDeletedIds.size === 0 ? eventsProp : eventsProp.filter((event) => !locallyDeletedIds.has(event.eventId))),
     [eventsProp, locallyDeletedIds],
   );
-  const trailingAskQuestion = useMemo(() => findTrailingAskQuestion(events), [events]);
+  const historySignalsRef = useRef<TimelineHistorySignals | null>(null);
+  const historySignals = useMemo(() => {
+    const next = evaluateTimelineHistorySignals(historySignalsRef.current, sessionId, events);
+    historySignalsRef.current = next;
+    return next;
+  }, [sessionId, events]);
+  const trailingAskQuestion = historySignals.trailingAskQuestion;
   const activeAskQuestionEvent = useMemo(() => {
     if (!trailingAskQuestion || !onAskAnswer || preview) return null;
     let fallbackToolCallEvent: TimelineEvent | null = null;
@@ -3400,23 +3371,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const chatTitlebarRef = useRef<HTMLDivElement>(null);
   const chatTopActionsRef = useRef<HTMLDivElement>(null);
   const lastSentUserMessage = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type !== 'user.message') continue;
-      const p = e.payload as Record<string, unknown>;
-      if (p.pending === true || p.failed === true) continue;
-      // The banner pins what the human sent, not an agent delivery or injection.
-      if (classifyUserMessageOrigin(p) !== CHAT_MESSAGE_ORIGINS.USER) continue;
-      const text = typeof p.text === 'string' ? p.text : '';
-      if (!text.trim()) continue;
-      return { eventId: e.eventId, text, ts: e.ts, index: i, actorLabel: formatSharedActorLabel(t, p.sharedActor) };
-    }
-    return null;
-  }, [events, t]);
-  const recentMemoryProblemPreview = useMemo(
-    () => getLatestRecentMemoryProblemPreview(events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index ?? 0),
-    [events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index],
-  );
+    const match = historySignals.lastUserMessage;
+    if (!match) return null;
+    const p = match.event.payload as Record<string, unknown>;
+    return {
+      eventId: match.event.eventId,
+      text: typeof p.text === 'string' ? p.text : '',
+      ts: match.event.ts,
+      index: match.index,
+      actorLabel: formatSharedActorLabel(t, p.sharedActor),
+    };
+  }, [historySignals.lastUserMessage, t]);
+  const recentMemoryProblemPreview = useMemo(() => {
+    const minIndex = lastSentUserMessage?.index ?? 0;
+    if (historySignals.latestMemoryContextIndex < minIndex) return null;
+    return getLatestRecentMemoryProblemPreview(
+      events,
+      sessionId,
+      lastSentUserMessage?.eventId,
+      minIndex,
+      historySignals.latestMemoryContextIndex,
+    );
+  }, [events, sessionId, lastSentUserMessage?.eventId, lastSentUserMessage?.index, historySignals.latestMemoryContextIndex]);
   const pinnedPreviewText = recentMemoryProblemPreview ?? lastSentUserMessage?.text ?? '';
   const pinnedCompactPreviewText = useMemo(() => {
     const compact = pinnedPreviewText.replace(/\s+/g, ' ').trim();
@@ -3435,18 +3411,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const [filePanelRefreshTrigger, setFilePanelRefreshTrigger] = useState(0);
   const lastToolCallTsRef = useRef(0);
   useEffect(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (e.type === 'tool.call' || e.type === 'file.change') {
-        if (e.ts > lastToolCallTsRef.current) {
-          lastToolCallTsRef.current = e.ts;
-          const id = setTimeout(() => setFilePanelRefreshTrigger((n) => n + 1), 1000);
-          return () => clearTimeout(id);
-        }
-        break;
-      }
+    if (historySignals.latestToolOrFileTs > lastToolCallTsRef.current) {
+      lastToolCallTsRef.current = historySignals.latestToolOrFileTs;
+      const id = setTimeout(() => setFilePanelRefreshTrigger((n) => n + 1), 1000);
+      return () => clearTimeout(id);
     }
-  }, [events]);
+  }, [historySignals.latestToolOrFileTs]);
 
   // Split-screen file panel — width and open state are per-session
   const [showFilePanel, setShowFilePanel] = useState(() => readPanelOpen(sessionId));
@@ -3844,10 +3814,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // actually affect. If the timeline has no tool/file/memory rows, the
   // choice is hypothetical and the prompt would be confusing. Mirrors the
   // exact set the show_tool_calls preference governs in `buildViewItems`.
-  const hasToolEvents = useMemo(
-    () => (showToolCallsUndecided && !preview ? events.some((e) => TOOL_LIKE_EVENT_TYPES.has(e.type)) : false),
-    [events, showToolCallsUndecided, preview],
-  );
+  const hasToolEvents = showToolCallsUndecided && !preview ? historySignals.hasAnyToolEvent : false;
   const showFirstTimeChooser = showToolCallsUndecided && hasToolEvents && !preview;
   const handleChooserPickDeveloper = useCallback(() => {
     void showToolCallsPref.save(true);
@@ -3855,30 +3822,29 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const handleChooserPickSimple = useCallback(() => {
     void showToolCallsPref.save(false);
   }, [showToolCallsPref]);
-  const timelineControlSignals = useMemo(() => scanTimelineControlSignals(events), [events]);
-  const hasSdkAgentEvents = timelineControlSignals.hasSdkAgentEvents;
+  const hasSdkAgentEvents = historySignals.hasSdkAgentEvents;
   // Keyed by content so assistant blocks re-render only when a status changes.
-  const liveAssignmentStatusesSignature = timelineControlSignals.assignmentStatusesSignature;
+  const liveAssignmentStatusesSignature = historySignals.assignmentStatusesSignature;
   const liveAssignmentStatuses = useMemo(
-    () => (liveAssignmentStatusesSignature === '[]'
-      ? EMPTY_LIVE_ASSIGNMENT_STATUSES
-      : new Map<string, LiveAssignmentStatus>(JSON.parse(liveAssignmentStatusesSignature) as Array<[string, LiveAssignmentStatus]>)),
-    [liveAssignmentStatusesSignature],
+    () => (historySignals.assignmentsMap && historySignals.assignmentsMap.size > 0
+      ? historySignals.assignmentsMap
+      : EMPTY_LIVE_ASSIGNMENT_STATUSES),
+    [liveAssignmentStatusesSignature, historySignals.assignmentsMap],
   );
   const [sdkAgentsTickActive, setSdkAgentsTickActive] = useState(false);
   const sdkAgentsTickerNow = useNowTicker(visible && sdkAgentsTickActive);
   const sdkAgentsEventNowRef = useRef(sdkAgentsTickerNow);
   const prevSdkEventsRef = useRef<readonly TimelineEvent[] | null>(null);
-  if (hasSdkAgentEvents && prevSdkEventsRef.current !== events) {
-    prevSdkEventsRef.current = events;
+  if (hasSdkAgentEvents && prevSdkEventsRef.current !== historySignals.sdkAgentEvents) {
+    prevSdkEventsRef.current = historySignals.sdkAgentEvents;
     sdkAgentsEventNowRef.current = Date.now();
   } else if (!hasSdkAgentEvents) {
-    prevSdkEventsRef.current = events;
+    prevSdkEventsRef.current = historySignals.sdkAgentEvents;
   }
   const sdkAgentsNow = visible && sdkAgentsTickActive ? sdkAgentsTickerNow : sdkAgentsEventNowRef.current;
   const sdkAgentsStatus = useMemo(
-    () => (hasSdkAgentEvents ? deriveSdkSubagentStatusRows(events, sdkAgentsNow) : EMPTY_SDK_SUBAGENT_STATUS),
-    [events, hasSdkAgentEvents, sdkAgentsNow],
+    () => (hasSdkAgentEvents ? deriveSdkSubagentStatusRows(historySignals.sdkAgentEvents, sdkAgentsNow) : EMPTY_SDK_SUBAGENT_STATUS),
+    [historySignals.sdkAgentEvents, hasSdkAgentEvents, sdkAgentsNow],
   );
   const runningAgentsCount = sdkAgentsStatus.runningCount;
   const hasAgentsStatusRows = sdkAgentsStatus.rows.length > 0 || sdkAgentsStatus.diagnostics.length > 0;
@@ -4167,12 +4133,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     if (loading || loadingOlder || refreshing || !!historyGap) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of rawSourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of historySignals.taskPairEvents) recordSeenTaskPairEvent(ev);
       return;
     }
     if (!autoReadStateRef.current.seeded) {
       for (const item of viewItems) recordSeenItem(item);
-      for (const ev of rawSourceEvents) recordSeenTaskPairEvent(ev);
+      for (const ev of historySignals.taskPairEvents) recordSeenTaskPairEvent(ev);
       autoReadStateRef.current.seeded = true;
       return;
     }
@@ -4226,7 +4192,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
     }
 
-    for (const ev of rawSourceEvents) {
+    for (const ev of historySignals.taskPairEvents) {
       if (ev.type !== TASK_PAIR_TIMELINE_EVENT) continue;
       const announcement = formatTaskPairTtsAnnouncement(t, ev.payload);
       if (!announcement) continue;
@@ -4250,7 +4216,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         void speakText(entry.text, { messageId: entry.id, lang: locale, queue: true });
       }
     }
-  }, [viewItems, windowEvents, rawSourceEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
+  }, [viewItems, windowEvents, historySignals.taskPairEvents, sessionId, ttsAutoRead, ttsSupported, preview, loading, loadingOlder, refreshing, historyGap, visible, locale, t]);
   /** Loaded history the derivation window left out entirely. */
   const hasOlderOutsideWindow = derivedTail.windowStartIndex > 0;
   /**
@@ -5094,15 +5060,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Auto-scroll only on visible new events — agent.status / assistant.thinking / usage.update
   // events are filtered from the chat view but still part of `events`, so using the raw last ts
   // would trigger spurious scrolls while the agent is running without any new visible content.
-  const lastVisibleTs = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const e = events[i];
-      if (!e.hidden && e.type !== 'agent.status' && e.type !== 'usage.update') {
-        return e.ts;
-      }
-    }
-    return 0;
-  }, [events]);
+  const lastVisibleTs = historySignals.lastVisibleTs;
   lastVisibleTsRef.current = lastVisibleTs;
   useEffect(() => {
     syncPinnedTargetRef.current?.(true);
@@ -6493,7 +6451,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             )}
           </div>
         )}
-        {!!sessionId && !hideTaskPairPanel && <TaskPairStatusPanelHost visible={visible} events={events} sessions={sessions} serverId={serverId} scopeSessionId={scopeTaskPairs ? sessionId : undefined} collapsedVisitKey={taskPairPanelVisitKey} mobileAnchorRef={chatTitlebarRef} canCloseTasks={canManageFileShares} />}
+        {!!sessionId && !hideTaskPairPanel && <TaskPairStatusPanelHost visible={visible} events={historySignals.taskPairEvents} sessions={sessions} serverId={serverId} scopeSessionId={scopeTaskPairs ? sessionId : undefined} collapsedVisitKey={taskPairPanelVisitKey} mobileAnchorRef={chatTitlebarRef} canCloseTasks={canManageFileShares} />}
         {showRefreshOverlay && (
           <div
             class={`chat-history-overlay${showHistoryProgress ? ' has-steps' : ''}`}
@@ -6607,7 +6565,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             setCtxMenu(null);
           } : undefined}
         >
-          {!preview && <AgentTodoList events={events} sessionState={sessionState} />}
+          {!preview && <AgentTodoList events={historySignals.todoCandidateEvents} sessionState={sessionState} />}
           {/* The spinner is for an EMPTY pane only. It used to be an exclusive
            *  branch on `loading` alone, which — together with the `!loading`
            *  guard on the message list below — blanked a pane whose cached
