@@ -1,0 +1,919 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+
+const {
+  nativeState,
+  prefsStore,
+  prefsSetHook,
+  pushListeners,
+  bgPushListeners,
+  bgPushStartMock,
+  bgPushStopMock,
+  pushRegisterMock,
+  pushListenerRemoveMock,
+  wsInstances,
+  fetchMock,
+  reloadMock,
+  fetchCalls,
+} = vi.hoisted(() => ({
+  nativeState: {
+    isNative: false,
+    platform: 'web' as 'web' | 'ios' | 'android',
+    serverUrl: null as string | null,
+  },
+  prefsStore: new Map<string, string>(),
+  prefsSetHook: {
+    fn: null as null | ((key: string, value: string) => Promise<void> | void),
+  },
+  pushListeners: {} as Record<string, (payload: unknown) => unknown>,
+  bgPushListeners: {} as Record<string, (payload: unknown) => unknown>,
+  bgPushStartMock: vi.fn(async () => undefined),
+  bgPushStopMock: vi.fn(async () => undefined),
+  pushRegisterMock: vi.fn(async () => undefined),
+  pushListenerRemoveMock: vi.fn(async () => undefined),
+  wsInstances: [] as Array<{
+    disconnected: boolean;
+    connected: boolean;
+    connectionAttemptInFlight: boolean;
+    connect: ReturnType<typeof vi.fn>;
+    disconnect: ReturnType<typeof vi.fn>;
+    onMessage: ReturnType<typeof vi.fn>;
+    emitMessage: (msg: Record<string, unknown>) => void;
+    messageHandlers: Array<(msg: Record<string, unknown>) => void>;
+  }>,
+  fetchMock: vi.fn(),
+  reloadMock: vi.fn(),
+  fetchCalls: [] as Array<{
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: string | null;
+  }>,
+}));
+
+const stableT = vi.hoisted(() => (key: string) => key);
+vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: vi.fn() },
+  useTranslation: () => ({ t: stableT, i18n: { language: 'en', changeLanguage: vi.fn() } }),
+}));
+
+vi.mock('@capacitor/core', () => ({
+  Capacitor: {
+    isNativePlatform: () => nativeState.isNative,
+    getPlatform: () => nativeState.platform,
+  },
+  registerPlugin: vi.fn(() => ({
+    start: bgPushStartMock,
+    stop: bgPushStopMock,
+    getStatus: vi.fn(async () => ({ running: false })),
+    addListener: vi.fn((eventName: string, handler: (payload: unknown) => unknown) => {
+      bgPushListeners[eventName] = handler;
+      return Promise.resolve({ remove: vi.fn(async () => { delete bgPushListeners[eventName]; }) });
+    }),
+  })),
+}));
+
+vi.mock('@capacitor/preferences', () => ({
+  Preferences: {
+    get: vi.fn(async ({ key }: { key: string }) => ({ value: prefsStore.get(key) ?? null })),
+    set: vi.fn(async ({ key, value }: { key: string; value: string }) => {
+      if (prefsSetHook.fn) await prefsSetHook.fn(key, value);
+      prefsStore.set(key, value);
+    }),
+    remove: vi.fn(async ({ key }: { key: string }) => { prefsStore.delete(key); }),
+  },
+}));
+
+vi.mock('@capacitor/push-notifications', () => ({
+  PushNotifications: {
+    addListener: vi.fn((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      return Promise.resolve({
+        remove: vi.fn(async () => {
+          delete pushListeners[eventName];
+          await pushListenerRemoveMock();
+        }),
+      });
+    }),
+    checkPermissions: vi.fn(async () => ({ receive: 'granted' })),
+    register: () => pushRegisterMock(),
+    requestPermissions: vi.fn(async () => ({ receive: 'granted' })),
+  },
+}));
+
+vi.mock('@capacitor/status-bar', () => ({
+  StatusBar: { setStyle: vi.fn(async () => undefined), setBackgroundColor: vi.fn(async () => undefined) },
+  Style: { Dark: 'DARK' },
+}));
+vi.mock('@capacitor/splash-screen', () => ({ SplashScreen: { hide: vi.fn(async () => undefined) } }));
+vi.mock('@capacitor/app', () => ({
+  App: {
+    addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+    getState: vi.fn(async () => ({ isActive: true })),
+  },
+}));
+vi.mock('@capacitor-community/keep-awake', () => ({
+  KeepAwake: {
+    keepAwake: vi.fn(async () => undefined),
+    allowSleep: vi.fn(async () => undefined),
+    isSupported: vi.fn(async () => ({ isSupported: false })),
+  },
+}));
+vi.mock('@capgo/capacitor-updater', () => ({
+  CapacitorUpdater: {
+    current: vi.fn(async () => ({ bundle: { id: 'builtin', version: '' } })),
+    notifyAppReady: vi.fn(async () => undefined),
+    getBuiltinVersion: vi.fn(async () => ({ version: '0.0.0' })),
+    list: vi.fn(async () => ({ bundles: [] })),
+    reset: vi.fn(async () => undefined),
+    delete: vi.fn(async () => undefined),
+  },
+}));
+
+vi.mock('../src/native.js', () => ({
+  clearServerUrl: vi.fn(async () => { nativeState.serverUrl = null; }),
+  getServerUrl: vi.fn(async () => nativeState.serverUrl),
+  isNative: vi.fn(() => nativeState.isNative),
+  setServerUrl: vi.fn(async (url: string) => { nativeState.serverUrl = url; }),
+}));
+
+vi.mock('../src/ws-client.js', () => ({
+  WsClient: class MockWsClient {
+    disconnected = false;
+    connected = true;
+    connectionAttemptInFlight = false;
+    messageHandlers: Array<(msg: Record<string, unknown>) => void> = [];
+    connect = vi.fn(() => { this.disconnected = false; this.connected = true; });
+    disconnect = vi.fn(() => { this.disconnected = true; this.connected = false; });
+    onMessage = vi.fn((fn: (msg: Record<string, unknown>) => void) => {
+      this.messageHandlers.push(fn);
+      return () => {
+        const idx = this.messageHandlers.indexOf(fn);
+        if (idx >= 0) this.messageHandlers.splice(idx, 1);
+      };
+    });
+    onLatency = vi.fn(() => () => {});
+    requestSessionList = vi.fn();
+    getDaemonCapabilitySnapshot = vi.fn(() => null);
+    onDaemonCapabilitySnapshot = vi.fn(() => () => {});
+    p2pListDiscussions = vi.fn();
+    p2pStatus = vi.fn();
+    discussionList = vi.fn();
+    subscribeTerminal = vi.fn();
+    unsubscribeTerminal = vi.fn();
+    sendResize = vi.fn();
+    send = vi.fn();
+    emitMessage = (msg: Record<string, unknown>) => {
+      for (const fn of [...this.messageHandlers]) fn(msg);
+    };
+    constructor() {
+      wsInstances.push(this);
+    }
+  },
+}));
+
+vi.mock('../src/hooks/useProviderStatus.js', () => ({
+  useProviderStatus: () => ({ statuses: {}, refresh: vi.fn() }),
+}));
+vi.mock('../src/hooks/useSwipeBack.js', () => ({ useSwipeBack: vi.fn() }));
+vi.mock('../src/hooks/usePref.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/hooks/usePref.js')>();
+  const { useState } = await import('preact/hooks');
+  return {
+    ...actual,
+    usePref: (_key: string, defaultVal: unknown) => useState(defaultVal),
+  };
+});
+vi.mock('../src/git-status-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/git-status-store.js')>();
+  return {
+    ...actual,
+    useGitStatus: () => ({}),
+    useSharedGitChangesCount: () => 0,
+    handleGitStatusMessage: vi.fn(),
+    clearGitStatus: vi.fn(),
+  };
+});
+vi.mock('../src/watch-bridge.js', () => ({ onWatchCommand: vi.fn(async () => vi.fn()) }));
+vi.mock('../src/watch-projection.js', () => ({
+  watchProjectionStore: {
+    addSubSession: vi.fn(),
+    beginServerSwitch: vi.fn(),
+    getSnapshot: vi.fn(() => ({ sessions: [] })),
+    handleTimelineEvent: vi.fn(),
+    onSessionIdle: vi.fn(),
+    pushDurableEvent: vi.fn(),
+    removeSubSession: vi.fn(),
+    setApiKey: vi.fn(),
+    setCurrentServerId: vi.fn(),
+    setServers: vi.fn(),
+    setSnapshotStatus: vi.fn(),
+    updateFromSessionListWithSubs: vi.fn(),
+    updateSessionState: vi.fn(),
+  },
+}));
+
+vi.mock('../src/components/ErrorBoundary.js', () => ({ ErrorBoundary: ({ children }: any) => children }));
+vi.mock('../src/components/LanguageSwitcher.js', () => ({ LanguageSwitcher: () => null }));
+vi.mock('../src/components/ServerIconBar.js', () => ({ ServerIconBar: () => null }));
+vi.mock('../src/components/Sidebar.js', () => ({
+  Sidebar: ({ children }: any) => <div data-testid="sidebar">{children}</div>,
+  loadSidebarCollapsed: vi.fn(() => false),
+  saveSidebarCollapsed: vi.fn(),
+}));
+vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => <div data-testid="session-tree" /> }));
+vi.mock('../src/components/SessionTabs.js', () => ({
+  SessionTabs: ({ sessions, activeSession }: any) => (
+    <div data-testid="session-tabs">
+      {sessions?.map((s: any) => (
+        <span key={s.name} data-testid={`tab-${s.name}`} data-active={String(s.name === activeSession)}>
+          {s.name}
+        </span>
+      ))}
+    </div>
+  ),
+}));
+vi.mock('../src/components/SessionPane.js', () => ({
+  SessionPane: ({ isActive, session }: any) => (
+    <div data-testid={`session-pane-${session.name}`} data-active={String(Boolean(isActive))} />
+  ),
+}));
+vi.mock('../src/components/SubSessionBar.js', () => ({
+  SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
+  SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
+  SubSessionBar: () => <div data-testid="subsession-bar" />,
+}));
+vi.mock('../src/components/SubSessionWindow.js', () => ({ SubSessionWindow: () => null }));
+vi.mock('../src/components/StartSubSessionDialog.js', () => ({ StartSubSessionDialog: () => null }));
+vi.mock('../src/components/NewSessionDialog.js', () => ({ NewSessionDialog: () => null }));
+vi.mock('../src/components/ShareSessionDialog.js', () => ({ ShareSessionDialog: () => null }));
+vi.mock('../src/components/DesktopWindowMaximizeButton.js', () => ({ DesktopWindowMaximizeButton: () => null }));
+vi.mock('../src/components/SessionSettingsDialog.js', () => ({ SessionSettingsDialog: () => null, SupervisionSettingsDialog: () => null }));
+vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({ CloneSessionGroupDialog: () => null }));
+vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: () => null }));
+vi.mock('../src/components/AskQuestionDialog.js', () => ({ AskQuestionDialog: () => null }));
+vi.mock('../src/components/ServerContextMenu.js', () => ({ DeleteServerDialog: () => null, ServerContextMenu: () => null }));
+vi.mock('../src/components/FloatingPanel.js', () => ({ FloatingPanel: ({ children }: any) => <div>{children}</div> }));
+vi.mock('../src/components/SharedContextManagementPanel.js', () => ({ SharedContextManagementPanel: () => null }));
+vi.mock('../src/components/ControlledNodesPanel.js', () => ({ ControlledNodesPanel: () => null }));
+vi.mock('../src/components/ControlledNodeQuickMenu.js', () => ({ ControlledNodeQuickMenu: () => null }));
+vi.mock('../src/components/RemoteDesktopPanel.js', () => ({ RemoteDesktopPanel: () => null }));
+vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({ RemoteDesktopWorkspace: () => null }));
+vi.mock('../src/components/RemoteDesktopWall.js', () => ({ REMOTE_DESKTOP_WALL_WINDOW_ID: 'wall', RemoteDesktopWall: () => null }));
+vi.mock('../src/components/ContextDiagnosticsPanel.js', () => ({ ContextDiagnosticsPanel: () => null }));
+vi.mock('../src/components/NewUserGuide.js', () => ({ NewUserGuide: () => null }));
+vi.mock('../src/components/P2pRingProgress.js', () => ({ P2pRingProgress: () => null }));
+vi.mock('../src/components/SidebarPinnedPanel.js', () => ({ SidebarPinnedPanel: () => null }));
+vi.mock('../src/components/LocalWebPreviewPanel.js', () => ({ LocalWebPreviewPanel: () => null }));
+vi.mock('../src/components/file-browser-lazy.js', () => ({ FileBrowser: () => null }));
+vi.mock('../src/components/pinnedPanelTypes.js', () => ({
+  LOCAL_WEB_PREVIEW_PANEL_TYPE: 'local-web-preview',
+  SHARED_CONTEXT_DIAGNOSTICS_PANEL_TYPE: 'shared-context-diagnostics',
+  SHARED_CONTEXT_MANAGEMENT_PANEL_TYPE: 'shared-context-management',
+}));
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function headersToRecord(headers: RequestInit['headers']): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  if (headers instanceof Headers) {
+    headers.forEach((v, k) => { out[k.toLowerCase()] = v; });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    for (const [k, v] of headers) out[k.toLowerCase()] = v;
+    return out;
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    out[k.toLowerCase()] = String(v);
+  }
+  return out;
+}
+
+describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    cleanup();
+    localStorage.clear();
+    sessionStorage.clear();
+    prefsStore.clear();
+    prefsSetHook.fn = null;
+    wsInstances.length = 0;
+    fetchCalls.length = 0;
+    fetchMock.mockReset();
+    reloadMock.mockReset();
+    bgPushStartMock.mockClear();
+    bgPushStopMock.mockClear();
+    pushRegisterMock.mockClear();
+    pushListenerRemoveMock.mockClear();
+    for (const k of Object.keys(pushListeners)) delete pushListeners[k];
+    for (const k of Object.keys(bgPushListeners)) delete bgPushListeners[k];
+    nativeState.isNative = false;
+    nativeState.platform = 'web';
+    nativeState.serverUrl = null;
+    delete (globalThis as Record<string, unknown>).__PUSH_FCM__;
+    Object.defineProperty(globalThis, 'Capacitor', {
+      configurable: true,
+      get: () => ({
+        isNativePlatform: () => nativeState.isNative,
+        getPlatform: () => nativeState.platform,
+      }),
+      set: () => {
+        // Keep test Capacitor shim intact if an unmocked Capacitor web plugin initializes on first import.
+      },
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = headersToRecord(init?.headers);
+      const body = typeof init?.body === 'string' ? init.body : null;
+      fetchCalls.push({ url, method, headers, body });
+      return fetchMock(url, init, headers, body);
+    }));
+    vi.spyOn(window, 'history', 'get').mockReturnValue({
+      ...window.history,
+      replaceState: vi.fn(),
+      pushState: vi.fn(),
+    } as unknown as History);
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...window.location,
+        origin: 'http://localhost',
+        href: 'http://localhost/',
+        pathname: '/',
+        search: '',
+        hash: '',
+        reload: reloadMock,
+      },
+    });
+  });
+
+  afterEach(() => {
+    prefsSetHook.fn = null;
+    vi.doUnmock('../src/biometric-auth.js');
+    vi.doUnmock('../src/biometric-auth-v3.js');
+    delete (globalThis as Record<string, unknown>).Capacitor;
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('P0 #2a: native add with passwordMustChange isolates /me binding and atomic commit ignores paused Preferences write after logout', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = 'https://native.example';
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+
+    fetchMock.mockImplementation(async (url: string, _init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/auth/login-methods') return makeJsonResponse({ passkey: false, password: true, github: false, email: false });
+      if (path === '/api/auth/password/login') {
+        return makeJsonResponse({
+          ok: true,
+          passwordMustChange: true,
+          accessToken: 'tmp-tok-b',
+          userId: 'user-b',
+          username: 'bob',
+        });
+      }
+      if (path === '/api/auth/password/change') {
+        return makeJsonResponse({
+          ok: true,
+          apiKey: 'key-user-b',
+          keyId: 'kid-b',
+          userId: 'user-b',
+          username: 'bob',
+          displayName: 'Bob',
+        });
+      }
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer key-user-b') {
+          return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        }
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_alice_brain',
+            project_name: 'Alice',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/alice',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      if (path === '/api/preferences') return makeJsonResponse({ servers: {} });
+      return makeJsonResponse({});
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_alice_brain')).toBeTruthy(), { timeout: 5000 });
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0), { timeout: 5000 });
+
+    // Pause Preferences.set ONLY when vault v3 tries to persist Bob's credentials inside handleCommitNativeLogin.
+    let releaseBobPersist!: () => void;
+    let bobPersistPaused = false;
+    prefsSetHook.fn = async (key, value) => {
+      if (key.includes('deck_accounts_v3:') && value.includes('user-b')) {
+        bobPersistPaused = true;
+        await new Promise<void>((resolve) => { releaseBobPersist = resolve; });
+      }
+    };
+
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getByTestId('add-account-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('add-account-btn'));
+
+    await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
+    fireEvent.click(screen.getByText('login.password_signin'));
+    await waitFor(() => expect(screen.getByPlaceholderText('login.username_placeholder')).toBeTruthy());
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'bob' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'temp-pw' } });
+    fireEvent.click(screen.getByText('login.signin'));
+
+    await waitFor(() => expect(screen.getByText('login.must_change_password')).toBeTruthy());
+    fireEvent.input(screen.getByPlaceholderText('login.new_password_placeholder'), { target: { value: 'NewSecret#123' } });
+    fireEvent.input(screen.getByPlaceholderText('login.confirm_password_placeholder'), { target: { value: 'NewSecret#123' } });
+    fireEvent.click(screen.getByText('login.change_password_btn'));
+
+    // Wait for /me check after passwordChange -> must carry Bob's bearer + X-IMCodes-Expected-User-Id: user-b, NEVER user-a!
+    const { EXPECTED_USER_ID_HEADER } = await import('../../shared/http-header-names.js');
+    await waitFor(() => expect(bobPersistPaused).toBe(true));
+    const bobLoginCall = fetchCalls.find((c) => c.url.includes('/api/auth/password/login'));
+    const bobChangeCall = fetchCalls.find((c) => c.url.includes('/api/auth/password/change'));
+    expect(bobLoginCall!.headers[EXPECTED_USER_ID_HEADER]).toBeUndefined();
+    expect(bobChangeCall!.headers[EXPECTED_USER_ID_HEADER]).toBeUndefined();
+    const bobMeCall = fetchCalls.find((c) => c.url.includes('/api/auth/user/me') && c.headers['authorization'] === 'Bearer key-user-b');
+    expect(bobMeCall).toBeTruthy();
+    expect(bobMeCall!.headers[EXPECTED_USER_ID_HEADER]).toBe('user-b');
+
+    // While Preferences.set for Bob is paused, Alice's credentials and UI must remain 100% intact!
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-a');
+    expect(await bio.getAuthKey('https://native.example')).toBe('key-user-a');
+    expect(screen.getAllByText('Alice').length).toBeGreaterThan(0);
+
+    // Cancel add-account overlay & click sign-out-current-btn while Bob's vault commit is mid-await.
+    fireEvent.click(screen.getByTestId('add-account-cancel-btn'));
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getByTestId('sign-out-current-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('sign-out-current-btn'));
+    await waitFor(() => expect(screen.queryByTestId('account-switcher-trigger')).toBeNull());
+
+    // Resume Bob's stalled Preferences write -> stale handleCommitNativeLogin MUST NOT re-authenticate!
+    prefsSetHook.fn = null;
+    releaseBobPersist();
+    await new Promise((r) => setTimeout(r, 30));
+
+  expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+  }, 15000);
+
+  it('P0 #2b: paused native switch A -> B cancelled by logout does not log B back in, and null switchActiveAccount aborts cleanly', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = 'https://native.example';
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      apiKey: 'key-user-b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+
+    fetchMock.mockImplementation(async (url: string, _init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer key-user-b') return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_a',
+            project_name: 'A',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/a',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      if (path === '/api/preferences') return makeJsonResponse({ servers: {} });
+      return makeJsonResponse({});
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_a')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+
+    let releaseSwitchWrite!: () => void;
+    let switchWritePaused = false;
+    prefsSetHook.fn = async (key, value) => {
+      if (key.includes('deck_active_account_v3:') && value === 'user-b') {
+        switchWritePaused = true;
+        await new Promise<void>((resolve) => { releaseSwitchWrite = resolve; });
+      }
+    };
+
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+
+    await waitFor(() => expect(switchWritePaused).toBe(true));
+
+    // User triggers logout while native switch's vault write is paused.
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('sign-out-current-btn').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('sign-out-current-btn')[0]!);
+    await waitFor(() => expect(screen.queryByTestId('account-switcher-trigger')).toBeNull());
+
+    prefsSetHook.fn = null;
+    releaseSwitchWrite();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Stale switch completion must NOT restore Bob's authenticated shell.
+    expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+
+    // Also verify missing/null switchActiveAccount aborts safely without logging in as null/corrupt user:
+    cleanup();
+    vi.resetModules();
+    prefsStore.clear();
+    const bio2 = await import('../src/biometric-auth.js');
+    await bio2.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    vi.doMock('../src/biometric-auth-v3.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../src/biometric-auth-v3.js')>();
+      return {
+        ...actual,
+        switchActiveAccount: vi.fn(async () => null),
+        listSavedAccounts: vi.fn(async () => [
+          { userId: 'user-a', username: 'alice', displayName: 'Alice', role: 'member', addedAt: 1, lastUsedAt: 2 },
+          { userId: 'user-b', username: 'bob', displayName: 'Bob', role: 'member', addedAt: 1, lastUsedAt: 1 },
+        ]),
+      };
+    });
+    const { App: App2 } = await import('../src/app.js');
+    render(<App2 />);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_a')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await new Promise((r) => setTimeout(r, 40));
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0));
+    expect(screen.getAllByText('Alice').length).toBeGreaterThan(0);
+    expect(await bio2.getActiveAccountId('https://native.example')).toBe('user-a');
+    vi.doUnmock('../src/biometric-auth-v3.js');
+  }, 15000);
+
+  it('P0 #2c: stale 403 account_disabled, 409 auth_identity_changed, and TTS 401/403 from A never call onAuthExpired after switching to B', async () => {
+    const apiMod = await import('../src/api.js');
+    const authExpiredSpy = vi.fn();
+    apiMod.onAuthExpired(authExpiredSpy);
+    apiMod.configureApiKey('key-user-a');
+    apiMod.configureExpectedUserId('user-a');
+
+    let resolve403!: (res: Response) => void;
+    let resolve409!: (res: Response) => void;
+    let resolveTts!: (res: Response) => void;
+
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes('/api/req-403')) return new Promise<Response>((r) => { resolve403 = r; });
+      if (url.includes('/api/req-409')) return new Promise<Response>((r) => { resolve409 = r; });
+      if (url.includes('/speech')) return new Promise<Response>((r) => { resolveTts = r; });
+      return Promise.resolve(makeJsonResponse({ ok: true }));
+    });
+
+    const p403 = apiMod.apiFetch('/api/req-403').catch((err) => err);
+    const p409 = apiMod.apiFetch('/api/req-409').catch((err) => err);
+    const pTts = apiMod.synthesizeServerTtsSpeech({ text: 'hello' }).catch((err) => err);
+
+    // Switch identity to user-b while A's 3 requests are in flight.
+    apiMod.configureApiKey('key-user-b');
+    apiMod.configureExpectedUserId('user-b');
+
+    resolve403(makeJsonResponse({ error: 'account_disabled' }, 403));
+    resolve409(makeJsonResponse({ error: 'auth_identity_changed' }, 409));
+    resolveTts(makeJsonResponse({ error: 'unauthorized' }, 401));
+
+    const [e403, e409, eTts] = await Promise.all([p403, p409, pTts]);
+    expect(e403).toMatchObject({ status: 409, body: 'auth_identity_changed' });
+    expect(e409).toMatchObject({ status: 409, body: 'auth_identity_changed' });
+    expect(eTts).toMatchObject({ status: 409, body: 'auth_identity_changed' });
+    expect(authExpiredSpy).not.toHaveBeenCalled();
+  });
+
+  it('P0 #3: remembered password from account A never leaks into addAccountMode or multi-account LoginPage and is wiped on reset', async () => {
+    localStorage.setItem('rcc_login_remember', '1');
+    localStorage.setItem('rcc_login_username', 'alice');
+    localStorage.setItem('rcc_login_password', 'alice-super-secret');
+
+    const { LoginPage } = await import('../src/pages/LoginPage.js');
+    fetchMock.mockResolvedValue(makeJsonResponse({ passkey: false, password: true, github: false, email: false }));
+
+    // Case 1: addAccountMode opened while B is signed in -> inputs must stay empty and stored secret cleared.
+    const onCancelAddAccount = vi.fn();
+    render(
+      <LoginPage
+        onLoginSuccess={vi.fn()}
+        addAccountMode
+        onCancelAddAccount={onCancelAddAccount}
+        savedAccounts={[
+          { userId: 'user-a', username: 'alice', displayName: 'Alice', role: 'member', addedAt: 1, lastUsedAt: 1 },
+          { userId: 'user-b', username: 'bob', displayName: 'Bob', role: 'member', addedAt: 1, lastUsedAt: 2 },
+        ]}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
+    fireEvent.click(screen.getByText('login.password_signin'));
+    const userInput = await waitFor(() => screen.getByPlaceholderText('login.username_placeholder') as HTMLInputElement);
+    const passInput = screen.getByPlaceholderText('login.password_placeholder') as HTMLInputElement;
+    expect(userInput.value).toBe('');
+    expect(passInput.value).toBe('');
+    expect(localStorage.getItem('rcc_login_username')).toBeNull();
+    expect(localStorage.getItem('rcc_login_password')).toBeNull();
+
+    // Cancel returns cleanly.
+    fireEvent.click(screen.getByTestId('add-account-cancel-btn'));
+    expect(onCancelAddAccount).toHaveBeenCalledTimes(1);
+
+    // Case 2: logged-out LoginPage with savedAccounts > 0 (quick-switcher visible) must also never prefill remembered password.
+    cleanup();
+    localStorage.setItem('rcc_login_remember', '1');
+    localStorage.setItem('rcc_login_username', 'alice');
+    localStorage.setItem('rcc_login_password', 'alice-super-secret');
+    render(
+      <LoginPage
+        onLoginSuccess={vi.fn()}
+        onQuickSwitchAccount={vi.fn()}
+        savedAccounts={[
+          { userId: 'user-a', username: 'alice', displayName: 'Alice', role: 'member', addedAt: 1, lastUsedAt: 1 },
+          { userId: 'user-b', username: 'bob', displayName: 'Bob', role: 'member', addedAt: 1, lastUsedAt: 2 },
+        ]}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
+    fireEvent.click(screen.getByText('login.password_signin'));
+    const u2 = screen.getByPlaceholderText('login.username_placeholder') as HTMLInputElement;
+    const p2 = screen.getByPlaceholderText('login.password_placeholder') as HTMLInputElement;
+    expect(u2.value).toBe('');
+    expect(p2.value).toBe('');
+    expect(localStorage.getItem('rcc_login_password')).toBeNull();
+  });
+
+  it('P0 #4a: cold WebView restart retains durable push target for A and switch A -> B unregisters it before committing B', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'android';
+    nativeState.serverUrl = 'https://native.example';
+    (globalThis as Record<string, unknown>).__PUSH_FCM__ = true;
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      apiKey: 'key-user-b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+
+    // Session 1 registers FCM token for user-a.
+    fetchMock.mockImplementation(async () => makeJsonResponse({ ok: true, servers: {} }));
+    const push1 = await import('../src/push-notifications.js');
+    await push1.initPushNotifications('key-user-a', 'https://native.example');
+    await pushListeners.registration?.({ value: 'fcm-cold-restart-alice' });
+
+    // Simulate WebView restart: wipe module state, keep Preferences (prefsStore), do NOT fire a new FCM registration event.
+    vi.resetModules();
+    fetchCalls.length = 0;
+    const callOrder: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/push/unregister') {
+        callOrder.push(`unregister:${auth}`);
+        return makeJsonResponse({ ok: true });
+      }
+      if (path === '/api/auth/user/me') {
+        callOrder.push(`me:${auth}`);
+        if (auth === 'Bearer key-user-b') return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_a',
+            project_name: 'A',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/a',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      return makeJsonResponse({ servers: {} });
+    });
+
+    const { App } = await import('../src/app.js');
+    const bioAfterRestart = await import('../src/biometric-auth.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_a')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+
+    await waitFor(() => expect(screen.getAllByText('Bob').length).toBeGreaterThan(0));
+    const unregCall = fetchCalls.find((c) => c.url.includes('/api/push/unregister'));
+    expect(unregCall).toBeTruthy();
+    expect(unregCall!.headers['authorization']).toBe('Bearer key-user-a');
+    expect(JSON.parse(unregCall!.body ?? '{}')).toEqual({ token: 'fcm-cold-restart-alice' });
+    // Validate B -> unregister A -> switch vault to B -> load B's /me:
+    const unregIdx = callOrder.indexOf('unregister:Bearer key-user-a');
+    expect(unregIdx).toBeGreaterThan(-1);
+    expect(unregIdx).toBeLessThan(callOrder.lastIndexOf('me:Bearer key-user-b'));
+    expect(await bioAfterRestart.getActiveAccountId('https://native.example')).toBe('user-b');
+  }, 15000);
+
+  it('P0 #4b & #4c: switch awaits in-flight POST /push/register, aborts when DELETE /push/unregister returns 500 retaining A, and succeeds on retry', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'android';
+    nativeState.serverUrl = 'https://native.example';
+    (globalThis as Record<string, unknown>).__PUSH_FCM__ = true;
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      apiKey: 'key-user-b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+
+    let unregisterShouldFail = true;
+    let resolveInFlightRegister!: (res: Response) => void;
+    let registerStarted = false;
+    const sequence: string[] = [];
+
+    fetchMock.mockImplementation(async (url: string, _init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/push/register' && auth === 'Bearer key-user-a') {
+        registerStarted = true;
+        sequence.push('register:start');
+        return await new Promise<Response>((resolve) => {
+          resolveInFlightRegister = (res) => {
+            sequence.push('register:end');
+            resolve(res);
+          };
+        });
+      }
+      if (path === '/api/push/unregister') {
+        sequence.push(unregisterShouldFail ? 'unregister:500' : 'unregister:200');
+        return makeJsonResponse(unregisterShouldFail ? { error: 'boom' } : { ok: true }, unregisterShouldFail ? 500 : 200);
+      }
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer key-user-b') return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_a',
+            project_name: 'A',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/a',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      return makeJsonResponse({ servers: {} });
+    });
+
+    const { App } = await import('../src/app.js');
+    const registryMod = await import('../src/push-token-registry.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_a')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+    await waitFor(() => expect(pushListeners.registration).toBeTypeOf('function'));
+
+    // Start in-flight POST /api/push/register for user-a and leave it paused.
+    const inFlightReg = pushListeners.registration!({ value: 'fcm-inflight-alice' }) as Promise<void>;
+    await waitFor(() => expect(registerStarted).toBe(true));
+
+    // Attempt switch A -> B while POST /push/register is still in flight and DELETE /unregister will return 500.
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+
+    // Unregister must wait for register:end!
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchCalls.some((c) => c.url.includes('/api/push/unregister'))).toBe(false);
+
+    // Resolve POST /push/register -> DELETE /push/unregister runs and gets 500 -> switch aborts, A kept & target preserved!
+    resolveInFlightRegister(makeJsonResponse({ ok: true }));
+    await inFlightReg;
+
+    await waitFor(() => expect(sequence).toEqual(['register:start', 'register:end', 'unregister:500']));
+    await waitFor(async () => {
+      expect(await bio.getActiveAccountId('https://native.example')).toBe('user-a');
+      expect(await bio.getAuthKey('https://native.example')).toBe('key-user-a');
+    });
+    const remainingTargets = await registryMod.getRegisteredPushTargets('https://native.example', 'user-a');
+    expect(remainingTargets.map((t) => t.token)).toEqual(['fcm-inflight-alice']);
+
+    // Re-open switcher popover -> error alert is visible, then retry with unregister returning 200 -> succeeds!
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0));
+    unregisterShouldFail = false;
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await waitFor(() => expect(screen.getAllByText('Bob').length).toBeGreaterThan(0));
+    expect(sequence).toEqual(['register:start', 'register:end', 'unregister:500', 'unregister:200']);
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-b');
+    expect(await registryMod.getRegisteredPushTargets('https://native.example', 'user-a')).toEqual([]);
+  }, 15000);
+});

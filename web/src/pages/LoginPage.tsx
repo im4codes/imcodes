@@ -36,10 +36,21 @@ export interface LoginAuthAttempt {
   finish: () => void;
 }
 
+export interface NativeLoginSubmission {
+  userId: string;
+  serverUrl: string;
+  apiKey: string;
+  keyId: string;
+  username?: string | null;
+  displayName?: string | null;
+  r2RelayEnabled?: boolean;
+}
+
 interface Props {
   onLogin?: () => void;
   serverUrl?: string | null;
   onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
+  onCommitNativeLogin?: (submission: NativeLoginSubmission) => Promise<void> | void;
   onChangeServer?: () => void | Promise<void>;
   beginAuthAttempt?: () => LoginAuthAttempt;
   /** Completion strategy after web auth: reload the page (default) or run callback in-place. */
@@ -109,10 +120,18 @@ function persistRememberedCredentials(remember: boolean, username: string, passw
   } catch { /* ignore quota / disabled storage */ }
 }
 
+function clearSharedRememberedCredentials(): void {
+  try {
+    localStorage.removeItem(REMEMBER_USERNAME_KEY);
+    localStorage.removeItem(REMEMBER_PASSWORD_KEY);
+  } catch { /* ignore */ }
+}
+
 export function LoginPage({
   onLogin,
   serverUrl,
   onLoginSuccess,
+  onCommitNativeLogin,
   onChangeServer,
   beginAuthAttempt,
   completionMode = 'reload',
@@ -145,20 +164,62 @@ export function LoginPage({
   const [resetSuccessMsg, setResetSuccessMsg] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState('');
   const [deviceName, setDeviceName] = useState('');
-  // Hydrate username + password from localStorage when the user previously
-  // ticked "remember password". If they didn't, both keys are absent and we
-  // start with empty strings.
+  const multiAccountIsolationActive = addAccountMode || savedAccounts.length > 0;
+  // Hydrate username + password only for single-account cold login. In addAccountMode
+  // or when multi-account switcher entries exist, never pre-fill another account's
+  // remembered credentials.
   const initialRemembered = (() => {
-    if (!readRememberPreference()) return { username: '', password: '' };
+    if (multiAccountIsolationActive || !readRememberPreference()) return { username: '', password: '' };
     return readRememberedCredentials();
   })();
+  const userEditedCredentialsRef = useRef(false);
   const [username, setUsername] = useState(initialRemembered.username);
   const [password, setPassword] = useState(initialRemembered.password);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pendingNativeAccessToken, setPendingNativeAccessToken] = useState<string | null>(null);
+  const [pendingNativeCredentials, setPendingNativeCredentials] = useState<{
+    apiKey: string;
+    keyId: string;
+    userId: string;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!multiAccountIsolationActive) return;
+    clearSharedRememberedCredentials();
+    if (!userEditedCredentialsRef.current) {
+      setUsername('');
+      setPassword('');
+    }
+  }, [multiAccountIsolationActive]);
+
+  const submitNativeCredentials = async (submission: NativeLoginSubmission) => {
+    if (onCommitNativeLogin) {
+      await onCommitNativeLogin(submission);
+      return;
+    }
+    const { configureApiKey } = await import('../api.js');
+    const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+    const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
+    await storeAuthKey(submission.apiKey, submission.serverUrl);
+    configureApiKey(submission.apiKey);
+    await storeAuthKeyId(submission.keyId, submission.serverUrl);
+    await storeAccountCredentials({
+      serverUrl: submission.serverUrl,
+      userId: submission.userId,
+      apiKey: submission.apiKey,
+      keyId: submission.keyId,
+      username: submission.username ?? null,
+      displayName: submission.displayName ?? null,
+    });
+    if (submission.r2RelayEnabled !== undefined) {
+      onLoginSuccess?.(submission.userId, submission.serverUrl, submission.r2RelayEnabled);
+    } else {
+      onLoginSuccess?.(submission.userId, submission.serverUrl);
+    }
+  };
   // Only show this once the app confirms mount verification actually failed
   // for a login that had just completed (see the `sessionNotStuck` prop doc);
   // never derived eagerly at mount, or a session that DID stick would flash
@@ -323,22 +384,12 @@ export function LoginPage({
         try {
           const exchanged = await exchangeNonceWithRetry(serverUrl, nonce);
           if (!attempt.isCurrent()) return;
-          const { configureApiKey } = await import('../api.js');
-          const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-          const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
-          await storeAuthKey(exchanged.apiKey, serverUrl);
-          if (!attempt.isCurrent()) return;
-          configureApiKey(exchanged.apiKey);
-          await storeAuthKeyId(exchanged.keyId, serverUrl);
-          if (!attempt.isCurrent()) return;
-          await storeAccountCredentials({
+          await submitNativeCredentials({
             serverUrl,
             userId: exchanged.userId,
             apiKey: exchanged.apiKey,
             keyId: exchanged.keyId,
           });
-          if (!attempt.isCurrent()) return;
-          onLoginSuccess?.(exchanged.userId, serverUrl);
           resolved = true;
         } catch {
           // Nonce exchange failed — fall through to legacy key path
@@ -346,22 +397,12 @@ export function LoginPage({
       }
       if (!resolved && key && userId && keyId) {
         if (!attempt.isCurrent()) return;
-        const { configureApiKey } = await import('../api.js');
-        const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-        const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
-        await storeAuthKey(key, serverUrl);
-        if (!attempt.isCurrent()) return;
-        configureApiKey(key);
-        await storeAuthKeyId(keyId, serverUrl);
-        if (!attempt.isCurrent()) return;
-        await storeAccountCredentials({
+        await submitNativeCredentials({
           serverUrl,
           userId,
           apiKey: key,
           keyId,
         });
-        if (!attempt.isCurrent()) return;
-        onLoginSuccess?.(userId, serverUrl);
         resolved = true;
       }
       if (!resolved) setError(t('login.nonce_exchange_failed'));
@@ -440,37 +481,27 @@ export function LoginPage({
       const native = isNative();
       const res = await passwordLogin(username.trim(), password, native);
       if (!attempt.isCurrent()) return;
-      // On any success path (including forced password change) we persist the
-      // remember preference so flipping it OFF clears the storage even if the
-      // user never re-types their password. Always pass the credentials that
-      // just succeeded — `password` is still the original (pre-change) value
-      // when `passwordMustChange` is true; the change flow re-saves below.
-      persistRememberedCredentials(rememberPassword, username.trim(), password);
+      if (!multiAccountIsolationActive) {
+        persistRememberedCredentials(rememberPassword, username.trim(), password);
+      }
       if (native && serverUrl && res.passwordMustChange && !res.apiKey && res.accessToken) {
         setPendingNativeAccessToken(res.accessToken);
+        setPendingNativeCredentials(null);
         setMode('change_password');
       } else if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
-        const { configureApiKey } = await import('../api.js');
-        const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-        const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
-        await storeAuthKey(res.apiKey, serverUrl);
-        if (!attempt.isCurrent()) return;
-        configureApiKey(res.apiKey);
-        await storeAuthKeyId(res.keyId, serverUrl);
-        if (!attempt.isCurrent()) return;
-        await storeAccountCredentials({
-          serverUrl,
-          userId: res.userId,
-          apiKey: res.apiKey,
-          keyId: res.keyId,
-          username: username.trim() || null,
-        });
-        if (!attempt.isCurrent()) return;
         setPendingNativeAccessToken(null);
         if (res.passwordMustChange) {
+          setPendingNativeCredentials({ apiKey: res.apiKey, keyId: res.keyId, userId: res.userId });
           setMode('change_password');
         } else {
-          onLoginSuccess?.(res.userId, serverUrl!);
+          setPendingNativeCredentials(null);
+          await submitNativeCredentials({
+            serverUrl,
+            userId: res.userId,
+            apiKey: res.apiKey,
+            keyId: res.keyId,
+            username: username.trim() || null,
+          });
         }
       } else if (res.passwordMustChange) {
         setMode('change_password');
@@ -554,15 +585,7 @@ export function LoginPage({
         return;
       }
       if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
-        const { configureApiKey } = await import('../api.js');
-        const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-        const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
-        await storeAuthKey(res.apiKey, serverUrl);
-        if (!attempt.isCurrent()) return;
-        configureApiKey(res.apiKey);
-        await storeAuthKeyId(res.keyId, serverUrl);
-        if (!attempt.isCurrent()) return;
-        await storeAccountCredentials({
+        await submitNativeCredentials({
           serverUrl,
           userId: res.userId,
           apiKey: res.apiKey,
@@ -570,8 +593,6 @@ export function LoginPage({
           username: username.trim() || null,
           displayName: displayName.trim() || null,
         });
-        if (!attempt.isCurrent()) return;
-        onLoginSuccess?.(res.userId, serverUrl!);
       } else {
         completeWebLogin({ markSessionNotStuck: true });
       }
@@ -622,7 +643,9 @@ export function LoginPage({
     try {
       await passwordResetWithEmail(email.trim(), emailCode.trim(), newPassword);
       if (!attempt.isCurrent()) return;
-      persistRememberedCredentials(rememberPassword, email.trim(), newPassword);
+      if (!multiAccountIsolationActive) {
+        persistRememberedCredentials(rememberPassword, email.trim(), newPassword);
+      }
       setUsername(email.trim());
       setPassword('');
       setNewPassword('');
@@ -657,45 +680,62 @@ export function LoginPage({
       const native = isNative();
       const res = await passwordChange(password, newPassword, {
         ...(native ? { native: true } : {}),
-        ...(native && pendingNativeAccessToken ? { accessToken: pendingNativeAccessToken } : {}),
+        ...(native && pendingNativeAccessToken ? { accessToken: pendingNativeAccessToken, expectedUserId: null } : {}),
+        ...(native && !pendingNativeAccessToken && pendingNativeCredentials
+          ? { accessToken: pendingNativeCredentials.apiKey, expectedUserId: pendingNativeCredentials.userId }
+          : {}),
       });
       if (!attempt.isCurrent()) return;
-      // The persisted password is now stale — refresh storage with the new
-      // value (or wipe it if the user has unticked remember in the meantime).
-      persistRememberedCredentials(rememberPassword, username.trim(), newPassword);
+      if (!multiAccountIsolationActive) {
+        persistRememberedCredentials(rememberPassword, username.trim(), newPassword);
+      }
       if (native && serverUrl) {
-        if (res?.apiKey && res.keyId && res.userId) {
-          const { apiFetch, configureApiKey } = await import('../api.js');
-          const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
-          const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
-          await storeAuthKey(res.apiKey, serverUrl);
-          if (!attempt.isCurrent()) return;
-          configureApiKey(res.apiKey);
-          await storeAuthKeyId(res.keyId, serverUrl);
-          if (!attempt.isCurrent()) return;
-          await storeAccountCredentials({
-            serverUrl,
-            userId: res.userId,
-            apiKey: res.apiKey,
-            keyId: res.keyId,
-            username: username.trim() || null,
+        const { apiFetch } = await import('../api.js');
+        const resolvedApiKey = res?.apiKey ?? pendingNativeCredentials?.apiKey ?? null;
+        const resolvedKeyId = res?.keyId ?? pendingNativeCredentials?.keyId ?? null;
+        const resolvedUserId = res?.userId ?? pendingNativeCredentials?.userId ?? null;
+        if (resolvedApiKey && resolvedKeyId && resolvedUserId) {
+          setPendingNativeAccessToken(null);
+          setPendingNativeCredentials(null);
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+            bearerToken: resolvedApiKey,
+            expectedUserId: resolvedUserId,
+            skipAuthExpired: true,
           });
           if (!attempt.isCurrent()) return;
-          setPendingNativeAccessToken(null);
-          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
-          if (!attempt.isCurrent()) return;
-          onLoginSuccess?.(res.userId, serverUrl, me.r2RelayEnabled === true);
+          await submitNativeCredentials({
+            serverUrl,
+            userId: me.id,
+            apiKey: resolvedApiKey,
+            keyId: resolvedKeyId,
+            username: username.trim() || null,
+            r2RelayEnabled: me.r2RelayEnabled === true,
+          });
           return;
         }
-        // Fallback when key was already stored during login
-        const { getAuthKey } = await import('../biometric-auth.js');
+        // Fallback when key was already stored during login (standalone legacy path)
+        const { getAuthKey, getAuthKeyId } = await import('../biometric-auth.js');
         const key = await getAuthKey(serverUrl);
         if (key) {
-          // Re-resolve userId from /me endpoint
-          const { apiFetch } = await import('../api.js');
-          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+          const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+            bearerToken: key,
+            expectedUserId: null,
+            skipAuthExpired: true,
+          });
           if (!attempt.isCurrent()) return;
-          onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
+          const fallbackKeyId = await getAuthKeyId(serverUrl);
+          if (onCommitNativeLogin && fallbackKeyId) {
+            await onCommitNativeLogin({
+              serverUrl,
+              userId: me.id,
+              apiKey: key,
+              keyId: fallbackKeyId,
+              username: username.trim() || null,
+              r2RelayEnabled: me.r2RelayEnabled === true,
+            });
+          } else {
+            onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
+          }
           return;
         }
       }
@@ -859,7 +899,10 @@ export function LoginPage({
               type="text"
               placeholder={emailAuthEnabled ? t('login.username_or_email_placeholder') : t('login.username_placeholder')}
               value={username}
-              onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
+              onInput={(e) => {
+                userEditedCredentialsRef.current = true;
+                setUsername((e.target as HTMLInputElement).value);
+              }}
               autoFocus
             />
             <input
@@ -868,7 +911,10 @@ export function LoginPage({
               type="password"
               placeholder={t('login.password_placeholder')}
               value={password}
-              onInput={(e) => setPassword((e.target as HTMLInputElement).value)}
+              onInput={(e) => {
+                userEditedCredentialsRef.current = true;
+                setPassword((e.target as HTMLInputElement).value);
+              }}
               onKeyDown={(e) => e.key === 'Enter' && handlePasswordLogin()}
             />
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 16 }}>
@@ -889,9 +935,11 @@ export function LoginPage({
                   onChange={(e) => {
                     const next = (e.target as HTMLInputElement).checked;
                     setRememberPassword(next);
-                    // Persist the toggle immediately so unchecking wipes saved
-                    // creds even if the user never completes a login attempt.
-                    persistRememberedCredentials(next, username.trim(), password);
+                    if (!multiAccountIsolationActive) {
+                      // Persist the toggle immediately so unchecking wipes saved
+                      // creds even if the user never completes a login attempt.
+                      persistRememberedCredentials(next, username.trim(), password);
+                    }
                   }}
                   style={{ cursor: 'pointer' }}
                 />

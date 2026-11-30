@@ -66,13 +66,6 @@ let activeAndroidBgAuth: { apiKey: string; serverUrl: string } | null = null;
 let androidBgAuthGeneration = 0;
 let nativePushGeneration = 0;
 let apnsFcmListenerHandles: Array<{ remove?: () => Promise<void> }> = [];
-let lastRegisteredPushTarget: {
-  token: string;
-  platform: PushPlatform;
-  apiKey: string;
-  serverUrl: string;
-  generation: number;
-} | null = null;
 let androidBgLifecycleQueue: Promise<void> = Promise.resolve();
 let androidBgListenersMounted = false;
 let lastAndroidBgStatus: AndroidBackgroundPushStatus | null = null;
@@ -81,8 +74,15 @@ const androidBgStatusListeners = new Set<(status: AndroidBackgroundPushStatus | 
 // Expose badge-reset to native layer (AppDelegate calls via evaluateJavaScript on app foreground).
 // Uses apiFetch which prepends baseUrl and includes Bearer token — relative URLs fail in Capacitor.
 import { apiFetch } from './api.js';
+import { getActiveAccountId } from './biometric-auth-v3.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
-import { recordRegisteredPushTarget } from './push-token-registry.js';
+import {
+  clearRegisteredPushTarget,
+  recordRegisteredPushTarget,
+  resetPushTokenRegistryForTests,
+  trackInFlightPushRegistration,
+  waitForInFlightPushRegistrations,
+} from './push-token-registry.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (window as any).__imcodesResetBadge = () => {
   void resetPushBadge(true);
@@ -436,6 +436,7 @@ export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
     await plugin.stop();
     emitAndroidBgStatus(await plugin.getStatus().catch(() => null));
   });
+  await waitForInFlightPushRegistrations();
 }
 
 async function removeApnsFcmListeners(): Promise<void> {
@@ -445,44 +446,16 @@ async function removeApnsFcmListeners(): Promise<void> {
 }
 
 /**
- * Tear down push subscriptions/listeners for the current account before switching to another account.
- * Unregisters any previously registered APNs/FCM token on the old account and stops Android BackgroundPush.
+ * Unified push teardown & remote unregister delegate.
  */
-export async function preparePushNotificationsForAccountSwitch(): Promise<void> {
-  const target = lastRegisteredPushTarget;
-  lastRegisteredPushTarget = null;
-  nativePushGeneration += 1;
-  androidBgAuthGeneration += 1;
-  activeAndroidBgAuth = null;
-  pushSupported = false;
-  await removeApnsFcmListeners();
-  if (target) {
-    try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
-      try {
-        await fetch(`${target.serverUrl}/api/push/unregister`, {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${target.apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ token: target.token }),
-          ...(controller ? { signal: controller.signal } : {}),
-        }).catch(() => {});
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
-    } catch {
-      // Unregister is best-effort and must not block account switching offline
-    }
-  }
-  await enqueueAndroidBgLifecycle(async () => {
-    const plugin = await getBackgroundPushPlugin();
-    if (!plugin) return;
-    await plugin.stop();
-    emitAndroidBgStatus(await plugin.getStatus().catch(() => null));
-  });
+export async function preparePushNotificationsForAccountSwitch(options?: {
+  serverUrl?: string | null;
+  fromUserId?: string | null;
+  fromApiKey?: string | null;
+  requireConfirmed?: boolean;
+}): Promise<{ ok: boolean; status?: number; error?: string }> {
+  const { preparePushNotificationsForAccountSwitch: runSwitchCleanup } = await import('./push-account-switch.js');
+  return runSwitchCleanup(options);
 }
 
 export function resetAndroidBackgroundPushStateForTesting(): void {
@@ -491,7 +464,7 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
   androidBgAuthGeneration = 0;
   nativePushGeneration = 0;
   apnsFcmListenerHandles = [];
-  lastRegisteredPushTarget = null;
+  resetPushTokenRegistryForTests();
   androidBgLifecycleQueue = Promise.resolve();
   androidBgListenersMounted = false;
   lastAndroidBgStatus = null;
@@ -953,48 +926,53 @@ async function registerDeviceToken(
   cfWorkerUrl: string,
   generation?: number,
 ): Promise<void> {
-  try {
-    if (generation !== undefined && generation !== nativePushGeneration) return;
-    const includeNotificationTypes = hasUnsyncedPushNotificationEdits();
-    const body: {
-      token: string;
-      platform: PushPlatform;
-      notificationTypes?: PushNotificationType[];
-    } = { token, platform };
-    if (includeNotificationTypes) {
-      body.notificationTypes = getLocalPushNotificationPreferences();
-    }
-    const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
-    const res = await fetch(`${normalizedUrl}/api/push/register`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
-    if (res?.ok && (generation === undefined || generation === nativePushGeneration)) {
-      recordRegisteredPushTarget({
+  const run = async (): Promise<void> => {
+    try {
+      if (generation !== undefined && generation !== nativePushGeneration) return;
+      const includeNotificationTypes = hasUnsyncedPushNotificationEdits();
+      const body: {
+        token: string;
+        platform: PushPlatform;
+        notificationTypes?: PushNotificationType[];
+      } = { token, platform };
+      if (includeNotificationTypes) {
+        body.notificationTypes = getLocalPushNotificationPreferences();
+      }
+      const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
+      const activeUserId = await getActiveAccountId(normalizedUrl).catch(() => null);
+      if (generation !== undefined && generation !== nativePushGeneration) return;
+      await recordRegisteredPushTarget({
         token,
         platform,
         apiKey,
         serverUrl: normalizedUrl,
+        userId: activeUserId,
         generation: generation ?? nativePushGeneration,
       });
-      lastRegisteredPushTarget = {
-        token,
-        platform,
-        apiKey,
-        serverUrl: normalizedUrl,
-        generation: generation ?? nativePushGeneration,
-      };
-      if (!includeNotificationTypes) {
-        void fetchPushNotificationSettings();
+      const res = await fetch(`${normalizedUrl}/api/push/register`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (!res?.ok) {
+        if (res && res.status >= 400) {
+          await clearRegisteredPushTarget(normalizedUrl, activeUserId, token);
+        }
+        return;
       }
+      if (generation === undefined || generation === nativePushGeneration) {
+        if (!includeNotificationTypes) {
+          void fetchPushNotificationSettings();
+        }
+      }
+    } catch (err) {
+      console.warn('Failed to register push token:', err);
     }
-  } catch (err) {
-    console.warn('Failed to register push token:', err);
-  }
+  };
+  return trackInFlightPushRegistration(run());
 }
 
 export function isPushSupported(): boolean {

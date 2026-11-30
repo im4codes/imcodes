@@ -1,5 +1,7 @@
 import type { AccountsListResponse, SwitchAccountResponse } from '@shared/multi-account.js';
-import { apiFetch } from '../api.js';
+import { apiFetch, syncWebCookieUserMarker } from '../api.js';
+
+export { syncWebCookieUserMarker };
 
 export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
   return apiFetch<AccountsListResponse>('/api/auth/accounts', { skipAuthExpired: true });

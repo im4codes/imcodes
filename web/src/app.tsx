@@ -86,7 +86,7 @@ import { CcPresetManagerDialog } from './components/CcPresetManager.js';
 import { VoiceLanguageSwitcher } from './components/VoiceLanguageSwitcher.js';
 import { remoteVoiceProvider } from './remote-voice-provider.js';
 import { installRemoteVoiceAutoRefresh, resetRemoteVoiceClientForTesting } from './remote-voice-client.js';
-import { LoginPage } from './pages/LoginPage.js';
+import { LoginPage, type NativeLoginSubmission } from './pages/LoginPage.js';
 import { isActiveTurnFinishedError } from './session-live-status.js';
 import { SessionTabs } from './components/SessionTabs.js';
 // TransportChatView removed — transport sessions use unified ChatView via timelineEmitter
@@ -409,7 +409,7 @@ import {
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
 import { configure as configureApi, configureExpectedUserId, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh, refreshSessionIfStale, ApiError, configureApiKey, clearApiKey, fetchMe, getApiKey, normalizeLocalWebPreviewPath, listP2pRuns, discoverSharedEntries, openSharedEntry, SharedOpenTimeoutError, listManagedSharesForServer, updateMyServerPrivateDevicePolicy, type SharedEntrySummary, getApiBaseUrl } from './api.js';
-import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount } from './api/multi-account.js';
+import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount, syncWebCookieUserMarker } from './api/multi-account.js';
 import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
 import { AccountSwitcher } from './components/AccountSwitcher.js';
 import { MAX_MULTI_ACCOUNTS, type SavedAccountInfo } from '@shared/multi-account.js';
@@ -429,6 +429,7 @@ import {
   listSavedAccounts,
   removeSavedAccount,
   clearAllSavedAccounts,
+  storeAccountCredentials,
   switchActiveAccount,
   syncSavedAccountProfile,
 } from './biometric-auth-v3.js';
@@ -2310,6 +2311,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       configureExpectedUserId(user.id);
       setFileRelayUser(user.id);
       setServerR2RelayEnabled(user.r2RelayEnabled === true);
+      if (typeof syncWebCookieUserMarker === 'function') {
+        syncWebCookieUserMarker(user.id, { broadcastIfChanged: true });
+      }
       localStorage.setItem('rcc_auth', JSON.stringify(authState));
       setAuth((prev) => {
         if (prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl) return prev;
@@ -8791,6 +8795,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     localStorage.removeItem('rcc_tab_order');
     localStorage.removeItem('rcc_push_target');
     localStorage.removeItem('rcc_push_quote');
+    localStorage.removeItem('rcc_login_username');
+    localStorage.removeItem('rcc_login_password');
     try {
       for (const k of Object.keys(localStorage)) {
         if (
@@ -8896,40 +8902,54 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleLogout = useCallback(async () => {
     const activeUserId = authRef.current?.userId ?? null;
+    const activeApiKey = getApiKey();
+    const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
+    const releaseCleanupGate = holdAuthCredentialCleanupGate();
     // User intent to leave is authoritative immediately; a shared-open response
     // that settles while logout I/O is pending must not restore the old route.
     resetVolatileSessionState();
-    if (isNative()) {
-      // Stop native push immediately without waiting on remote key revocation I/O.
-      const stopPushPromise = preparePushNotificationsForAccountSwitch().catch(() => {});
-      // Native: revoke API key server-side, remove active slot from biometric storage
-      const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
-      try {
-        const keyId = await getAuthKeyId(credentialServerUrl);
-        if (keyId) {
-          await apiFetch(`/api/auth/user/me/keys/${keyId}`, { method: 'DELETE' }).catch(() => {});
-        }
-      } catch { /* ignore */ }
-      await stopPushPromise;
-      await clearStoredAuthForServer(credentialServerUrl, activeUserId);
-      clearApiKey();
-    } else {
-      try {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      } catch { /* ignore — clear local state regardless */ }
+    try {
+      if (isNative()) {
+        // Unregister server push token using active key BEFORE revoking that key on server.
+        await preparePushNotificationsForAccountSwitch({
+          serverUrl: credentialServerUrl,
+          fromUserId: activeUserId,
+          fromApiKey: activeApiKey,
+          requireConfirmed: false,
+        }).catch(() => {});
+        try {
+          const keyId = await getAuthKeyId(credentialServerUrl);
+          if (keyId) {
+            await apiFetch(`/api/auth/user/me/keys/${keyId}`, {
+              method: 'DELETE',
+              ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
+            }).catch(() => {});
+          }
+        } catch { /* ignore */ }
+        await clearStoredAuthForServer(credentialServerUrl, activeUserId);
+        clearApiKey();
+      } else {
+        try {
+          await apiFetch('/api/auth/logout', { method: 'POST' });
+        } catch { /* ignore — clear local state regardless */ }
+      }
+      setAuth(null);
+      authRef.current = null;
+      await refreshSavedAccounts();
+    } finally {
+      releaseCleanupGate();
     }
-    setAuth(null);
-    authRef.current = null;
-    await refreshSavedAccounts();
-  }, [auth?.baseUrl, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState]);
+  }, [auth?.baseUrl, clearStoredAuthForServer, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState]);
 
   const handleSwitchAccount = useCallback(async (targetUserId: string) => {
     setAccountSwitchError(null);
     setSwitchingUserId(targetUserId);
     stopProactiveRefresh();
+    const attempt = beginAuthAttempt();
     try {
       if (!isNative()) {
         const res = await switchAuthAccount(targetUserId);
+        if (!appMountedRef.current || !attempt.isCurrent()) return;
         const baseUrl = window.location.origin;
         const nextAuth: AuthState = { userId: res.user.id, baseUrl };
         resetVolatileSessionState();
@@ -8949,10 +8969,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
       if (!targetServerUrl) return;
+      const isCurrentNativeContext = () =>
+        appMountedRef.current
+        && attempt.isCurrent()
+        && (authRef.current?.baseUrl ?? nativeServerUrlRef.current) === targetServerUrl;
+
       // Read target credentials WITHOUT mutating active state or global API key before verification succeeds.
       const creds = await getSavedAccountCredentials(targetServerUrl, targetUserId);
+      if (!isCurrentNativeContext()) return;
       if (!creds) {
         await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        if (!isCurrentNativeContext()) return;
         setAccountSwitchError(trans('account.switch_error_expired'));
         await refreshSavedAccounts();
         return;
@@ -8965,8 +8992,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           skipAuthExpired: true,
         });
       } catch (err) {
+        if (!isCurrentNativeContext()) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+          if (!isCurrentNativeContext()) return;
           setAccountSwitchError(
             err.status === 403 ? trans('account.switch_error_disabled') : trans('account.switch_error_expired'),
           );
@@ -8976,10 +9005,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         return;
       }
+      if (!isCurrentNativeContext()) return;
 
-      // Target verified cleanly — tear down old account push subscriptions/listeners and commit new account atomically.
-      await preparePushNotificationsForAccountSwitch();
-      await switchActiveAccount(targetServerUrl, me.id);
+      // Target verified cleanly — confirm old account push unregister before committing target.
+      const pushTeardown = await preparePushNotificationsForAccountSwitch({
+        serverUrl: targetServerUrl,
+        fromUserId: authRef.current?.userId ?? null,
+        fromApiKey: getApiKey(),
+        requireConfirmed: true,
+      });
+      if (!isCurrentNativeContext()) return;
+      if (!pushTeardown.ok) {
+        setAccountSwitchError(trans('account.switch_error_generic'));
+        return;
+      }
+
+      const switchResult = await switchActiveAccount(targetServerUrl, me.id);
+      if (!isCurrentNativeContext()) return;
+      if (!switchResult) {
+        setAccountSwitchError(trans('account.switch_error_expired'));
+        await refreshSavedAccounts();
+        return;
+      }
+
       resetVolatileSessionState();
       const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
       configureApi(targetServerUrl);
@@ -8992,6 +9040,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       authRef.current = nextAuth;
       onRemountAccountRoot?.();
     } catch (err) {
+      if (!appMountedRef.current || !attempt.isCurrent()) return;
       const status = err instanceof ApiError ? err.status : 0;
       const body = err instanceof ApiError && typeof err.body === 'string' ? err.body : '';
       if (status === 403 || body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED)) {
@@ -9003,9 +9052,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       await refreshSavedAccounts();
     } finally {
+      attempt.finish();
       setSwitchingUserId(null);
     }
-  }, [onRemountAccountRoot, refreshSavedAccounts, resetVolatileSessionState, trans]);
+  }, [beginAuthAttempt, onRemountAccountRoot, refreshSavedAccounts, resetVolatileSessionState, trans]);
 
   const handleSignOutAccount = useCallback(async (targetUserId: string) => {
     const activeUserId = authRef.current?.userId ?? null;
@@ -9026,27 +9076,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [handleLogout, refreshSavedAccounts]);
 
   const handleSignOutAll = useCallback(async () => {
-    const stopPushPromise = isNative() ? preparePushNotificationsForAccountSwitch().catch(() => {}) : Promise.resolve();
     const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
-    if (isNative() && targetServerUrl) {
-      try {
-        const keyId = await getAuthKeyId(targetServerUrl);
-        if (keyId) {
-          await apiFetch(`/api/auth/user/me/keys/${keyId}`, { method: 'DELETE' }).catch(() => {});
-        }
-      } catch { /* ignore */ }
-      await stopPushPromise;
-      await clearAllSavedAccounts(targetServerUrl).catch(() => {});
-      clearApiKey();
-    } else {
-      await logoutAuthAccount({ all: true }).catch(() => {});
-    }
+    const activeUserId = authRef.current?.userId ?? null;
+    const activeApiKey = getApiKey();
+    const releaseCleanupGate = holdAuthCredentialCleanupGate();
     resetVolatileSessionState();
-    setAuth(null);
-    authRef.current = null;
-    setSavedAccounts([]);
-    onRemountAccountRoot?.();
-  }, [onRemountAccountRoot, resetVolatileSessionState]);
+    try {
+      if (isNative() && targetServerUrl) {
+        await preparePushNotificationsForAccountSwitch({
+          serverUrl: targetServerUrl,
+          fromUserId: activeUserId,
+          fromApiKey: activeApiKey,
+          requireConfirmed: false,
+        }).catch(() => {});
+        try {
+          const keyId = await getAuthKeyId(targetServerUrl);
+          if (keyId) {
+            await apiFetch(`/api/auth/user/me/keys/${keyId}`, {
+              method: 'DELETE',
+              ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
+            }).catch(() => {});
+          }
+        } catch { /* ignore */ }
+        await clearAllSavedAccounts(targetServerUrl).catch(() => {});
+        clearApiKey();
+      } else {
+        await logoutAuthAccount({ all: true }).catch(() => {});
+      }
+      setAuth(null);
+      authRef.current = null;
+      setSavedAccounts([]);
+      onRemountAccountRoot?.();
+    } finally {
+      releaseCleanupGate();
+    }
+  }, [holdAuthCredentialCleanupGate, onRemountAccountRoot, resetVolatileSessionState]);
 
   const prepareWebAddAccountReload = useCallback(() => {
     resetVolatileSessionState();
@@ -10315,6 +10379,85 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [activeSessionInfo?.name, activeSessionInfo?.project, auth?.userId, canViewTaskConsole, selectedServerId]);
 
+  const handleCommitNativeLogin = useCallback(async (submission: NativeLoginSubmission) => {
+    const attempt = beginAuthAttempt();
+    const targetServerUrl = submission.serverUrl;
+    const prevUserId = authRef.current?.userId ?? null;
+    const prevApiKey = getApiKey();
+    const isAddAccountSwitch = Boolean(addAccountMode && prevUserId && prevUserId !== submission.userId);
+    const isCurrentNativeContext = () =>
+      appMountedRef.current
+      && attempt.isCurrent()
+      && (authRef.current?.baseUrl ?? nativeServerUrlRef.current) === targetServerUrl;
+
+    try {
+      if (!isCurrentNativeContext()) return;
+      configureApi(targetServerUrl);
+      const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+        bearerToken: submission.apiKey,
+        expectedUserId: submission.userId,
+        skipAuthExpired: true,
+      });
+      if (!isCurrentNativeContext()) return;
+
+      if (isAddAccountSwitch) {
+        const pushTeardown = await preparePushNotificationsForAccountSwitch({
+          serverUrl: targetServerUrl,
+          fromUserId: prevUserId,
+          fromApiKey: prevApiKey,
+          requireConfirmed: true,
+        });
+        if (!isCurrentNativeContext()) return;
+        if (!pushTeardown.ok) {
+          throw new Error(trans('account.switch_error_generic'));
+        }
+      }
+
+      await storeAccountCredentials({
+        serverUrl: targetServerUrl,
+        userId: me.id,
+        apiKey: submission.apiKey,
+        keyId: submission.keyId,
+        username: submission.username ?? null,
+        displayName: submission.displayName ?? null,
+        makeActive: true,
+      });
+      if (!isCurrentNativeContext()) return;
+
+      if (isAddAccountSwitch) {
+        resetVolatileSessionState();
+      } else {
+        setAddAccountMode(false);
+      }
+      const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+      authMutationGenerationRef.current += 1;
+      configureApi(targetServerUrl);
+      configureApiKey(submission.apiKey);
+      configureExpectedUserId(me.id);
+      setFileRelayUser(me.id);
+      setServerR2RelayEnabled(submission.r2RelayEnabled ?? me.r2RelayEnabled === true);
+      localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+      setAuth((prev) => (
+        prev && prev.userId === nextAuth.userId && prev.baseUrl === nextAuth.baseUrl ? prev : nextAuth
+      ));
+      authRef.current = nextAuth;
+      if (isAddAccountSwitch) {
+        onRemountAccountRoot?.();
+        return;
+      }
+      void refreshSavedAccounts();
+    } finally {
+      attempt.finish();
+    }
+  }, [
+    addAccountMode,
+    beginAuthAttempt,
+    onRemountAccountRoot,
+    refreshSavedAccounts,
+    resetVolatileSessionState,
+    trans,
+  ]);
+
   const handleAppLoginSuccess = (
     userId: string,
     url: string,
@@ -10403,6 +10546,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         beginAuthAttempt={beginAuthAttempt}
         sessionNotStuck={sessionNotStuck}
         onLoginSuccess={handleAppLoginSuccess}
+        onCommitNativeLogin={handleCommitNativeLogin}
         onChangeServer={isNative() ? handleChangeServer : undefined}
         savedAccounts={savedAccounts}
         onQuickSwitchAccount={handleSwitchAccount}
@@ -13933,9 +14077,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             serverUrl={auth.baseUrl || nativeServerUrl}
             beginAuthAttempt={beginAuthAttempt}
             onLoginSuccess={handleAppLoginSuccess}
+            onCommitNativeLogin={handleCommitNativeLogin}
             onBeforeWebComplete={prepareWebAddAccountReload}
             addAccountMode
-            onCancelAddAccount={() => setAddAccountMode(false)}
+            onCancelAddAccount={() => {
+              beginAuthAttempt();
+              setAddAccountMode(false);
+            }}
           />
         </div>
       )}

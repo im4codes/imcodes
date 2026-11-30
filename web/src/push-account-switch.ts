@@ -1,31 +1,96 @@
+import { getAuthKey } from './biometric-auth.js';
+import { getSavedAccountCredentials } from './biometric-auth-v3.js';
 import { stopAndroidBackgroundPushOnLogout } from './push-notifications.js';
-import { takeRegisteredPushTarget } from './push-token-registry.js';
+import {
+  clearRegisteredPushTarget,
+  getRegisteredPushTargets,
+  waitForInFlightPushRegistrations,
+} from './push-token-registry.js';
+
+export interface PushSwitchTeardownOptions {
+  serverUrl?: string | null;
+  fromUserId?: string | null;
+  fromApiKey?: string | null;
+  requireConfirmed?: boolean;
+}
+
+export interface PushSwitchTeardownResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+}
 
 /**
- * Unregisters any previously bound device push token for the departing account,
- * cancels active APNs/FCM listeners, and stops Android BackgroundPush before switching.
+ * Unified push teardown before switching or signing out of a native account:
+ * 1. Bumps generation, removes APNs/FCM listeners, stops Android BackgroundPush,
+ *    and awaits any in-flight POST /api/push/register request for the departing account.
+ * 2. Reads both in-memory and durable storage targets (surviving WebView restarts).
+ * 3. Unregisters each token with the departing account's Bearer key.
+ * 4. Retains the persisted target when HTTP unregister fails so a retry still cleans it;
+ *    when requireConfirmed=true, returns { ok: false } instead of silently continuing.
  */
-export async function preparePushNotificationsForAccountSwitch(): Promise<void> {
-  const target = takeRegisteredPushTarget();
+export async function preparePushNotificationsForAccountSwitch(
+  options?: PushSwitchTeardownOptions,
+): Promise<PushSwitchTeardownResult> {
   await stopAndroidBackgroundPushOnLogout().catch(() => {});
-  if (!target) return;
-  try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
-    try {
-      await fetch(`${target.serverUrl}/api/push/unregister`, {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${target.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ token: target.token }),
-        ...(controller ? { signal: controller.signal } : {}),
-      }).catch(() => {});
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
-  } catch {
-    // Unregister is best-effort and must not block account switching offline
+  await waitForInFlightPushRegistrations();
+
+  const targets = await getRegisteredPushTargets(options?.serverUrl, options?.fromUserId);
+  if (targets.length === 0) {
+    return { ok: true };
   }
+
+  for (const target of targets) {
+    const saved = target.userId
+      ? await getSavedAccountCredentials(target.serverUrl, target.userId).catch(() => null)
+      : null;
+    const bearerKey = options?.fromApiKey?.trim()
+      || target.apiKey?.trim()
+      || saved?.apiKey?.trim()
+      || (await getAuthKey(target.serverUrl).catch(() => null))?.trim()
+      || null;
+
+    if (!bearerKey) {
+      if (options?.requireConfirmed) {
+        return { ok: false, error: 'missing_credentials' };
+      }
+      continue;
+    }
+
+    let res: Response | null = null;
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+      try {
+        res = await fetch(`${target.serverUrl}/api/push/unregister`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${bearerKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ token: target.token }),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    } catch {
+      res = null;
+    }
+
+    if (!res || !res.ok) {
+      if (options?.requireConfirmed) {
+        return {
+          ok: false,
+          status: res?.status ?? 0,
+          error: 'push_unregister_failed',
+        };
+      }
+      continue;
+    }
+
+    await clearRegisteredPushTarget(target.serverUrl, target.userId ?? options?.fromUserId ?? null, target.token);
+  }
+
+  return { ok: true };
 }

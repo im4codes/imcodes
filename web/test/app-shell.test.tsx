@@ -2551,7 +2551,7 @@ describe('App shell', () => {
     ));
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith(
       '/api/auth/user/me/keys/active-key-id',
-      { method: 'DELETE' },
+      { method: 'DELETE', bearerToken: 'api-key-1', skipAuthExpired: true },
     ));
     expect(clearAuthKeyMock).toHaveBeenCalledWith('https://active-server.example');
     expect(clearAuthKeyIdMock).toHaveBeenCalledWith('https://active-server.example');

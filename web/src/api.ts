@@ -229,6 +229,16 @@ export function resetRefreshStateForTesting(): void {
   _refreshRetryAt = 0;
   _crossTabRefreshLocked = false;
   _crossTabRefreshStartedAt = 0;
+  _authCookieEpoch += 1;
+  _authCookieQueue = Promise.resolve();
+  notifyCookieOpDoneWaiters();
+  _cookieOpDoneWaiters.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(AUTH_COOKIE_LEASE_KEY);
+      localStorage.removeItem(AUTH_COOKIE_ACTIVE_USER_KEY);
+    }
+  } catch { /* ignore */ }
 }
 
 /** Return the currently configured Bearer API key, if any. */
@@ -387,12 +397,149 @@ let refreshPromise: Promise<boolean> | null = null;
 let _lastRefreshFailure: { status: number; body: string } | null = null;
 let _refreshRetryAt = 0;
 
-// Cross-tab mutex: prevent multiple tabs from refreshing simultaneously.
-// Uses BroadcastChannel to coordinate — only one tab refreshes at a time.
+// Cross-tab mutex: serialize cookie-reading/writing auth operations (refresh,
+// switch-account, logout, accounts, web login/register/password-change/passkey)
+// across all same-origin tabs/windows from pre-request cookie read until response
+// headers take effect. Uses Web Locks when available, with a localStorage lease
+// + BroadcastChannel/storage wakeup fallback for legacy/test environments.
 let _authCookieQueue: Promise<unknown> = Promise.resolve();
+let _authCookieEpoch = 0;
+const AUTH_COOKIE_LOCK_NAME = 'imcodes-auth-cookie-mutex';
+const AUTH_COOKIE_LEASE_KEY = 'imcodes_auth_cookie_lock_v1';
+const AUTH_COOKIE_ACTIVE_USER_KEY = 'imcodes_cookie_active_user_v1';
+const AUTH_COOKIE_LEASE_MS = 15_000;
+const _cookieOpDoneWaiters = new Set<() => void>();
+
+function notifyCookieOpDoneWaiters(): void {
+  for (const wake of [..._cookieOpDoneWaiters]) {
+    wake();
+  }
+}
+
+function readCookieActiveUserMarker(): { userId: string | null; tabId?: string } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(AUTH_COOKIE_ACTIVE_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { userId?: unknown; tabId?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      userId: typeof parsed.userId === 'string' && parsed.userId.trim() ? parsed.userId : null,
+      tabId: typeof parsed.tabId === 'string' ? parsed.tabId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCookieActiveUserMarker(userId: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined' || _apiKey) return;
+    localStorage.setItem(
+      AUTH_COOKIE_ACTIVE_USER_KEY,
+      JSON.stringify({ userId: userId && userId.trim() ? userId : null, tabId: _refreshTabId, seq: Date.now() }),
+    );
+  } catch { /* ignore storage errors */ }
+}
+
+function dispatchAccountChangedWindowEvent(userId: string | null): void {
+  stopProactiveRefresh();
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('imcodes:account-changed', {
+        detail: { userId },
+      }));
+    } catch { /* ignore */ }
+  }
+}
+
+async function withLocalStorageCookieLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof localStorage === 'undefined') {
+    return fn();
+  }
+  const startEpoch = _authCookieEpoch;
+  const token = `${_refreshTabId}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + AUTH_COOKIE_LEASE_MS;
+  while (true) {
+    if (_authCookieEpoch !== startEpoch) return fn();
+    const now = Date.now();
+    let holderExpired = true;
+    try {
+      const raw = localStorage.getItem(AUTH_COOKIE_LEASE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown } | null;
+        if (parsed && typeof parsed.expiresAt === 'number' && parsed.expiresAt > now) {
+          holderExpired = false;
+        }
+      }
+    } catch { /* corrupt entry -> treat expired */ }
+    if (holderExpired) {
+      try {
+        localStorage.setItem(AUTH_COOKIE_LEASE_KEY, JSON.stringify({ owner: _refreshTabId, token, expiresAt: now + AUTH_COOKIE_LEASE_MS }));
+        const confirmed = JSON.parse(localStorage.getItem(AUTH_COOKIE_LEASE_KEY) ?? 'null') as { token?: unknown } | null;
+        if (confirmed?.token === token) {
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+    if (Date.now() >= deadline) {
+      break;
+    }
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        _cookieOpDoneWaiters.delete(finish);
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('storage', onStorage);
+        }
+        clearTimeout(timer);
+        resolve();
+      };
+      const onStorage = (ev: StorageEvent) => {
+        if (ev.key === AUTH_COOKIE_LEASE_KEY || ev.key === AUTH_COOKIE_ACTIVE_USER_KEY) {
+          finish();
+        }
+      };
+      _cookieOpDoneWaiters.add(finish);
+      if (typeof window !== 'undefined') {
+        window.addEventListener('storage', onStorage);
+      }
+      const timer = setTimeout(finish, 30);
+    });
+  }
+  try {
+    return await fn();
+  } finally {
+    if (_authCookieEpoch === startEpoch) {
+      try {
+        const raw = localStorage.getItem(AUTH_COOKIE_LEASE_KEY);
+        const parsed = raw ? (JSON.parse(raw) as { token?: unknown } | null) : null;
+        if (parsed?.token === token) {
+          localStorage.removeItem(AUTH_COOKIE_LEASE_KEY);
+        }
+      } catch { /* ignore */ }
+      publishRefreshMessage({ type: 'cookie-op-done', owner: _refreshTabId });
+    }
+  }
+}
+
+async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
+  if (typeof window === 'undefined' || _apiKey) {
+    return fn();
+  }
+  if (typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function') {
+    return navigator.locks.request(AUTH_COOKIE_LOCK_NAME, () => fn());
+  }
+  return withLocalStorageCookieLock(fn);
+}
 
 function enqueueAuthCookieOp<T>(fn: () => Promise<T>): Promise<T> {
-  const next = _authCookieQueue.then(fn, fn);
+  const run = () => withCrossTabCookieMutex(fn);
+  const next = _authCookieQueue.then(run, run);
   _authCookieQueue = next.then(() => undefined, () => undefined);
   return next;
 }
@@ -408,6 +555,10 @@ const _crossTabRefreshWaiters = new Set<(ok: boolean) => void>();
 _refreshChannel?.addEventListener('message', (e) => {
   const message = e.data as { type?: unknown; owner?: unknown; startedAt?: unknown; ok?: unknown; userId?: unknown } | string;
   const type = typeof message === 'string' ? message : message?.type;
+  if (type === 'cookie-op-done') {
+    notifyCookieOpDoneWaiters();
+    return;
+  }
   if (type === 'refresh-start') {
     if (typeof message !== 'string' && message.owner === _refreshTabId) return;
     _crossTabRefreshLocked = true;
@@ -425,14 +576,10 @@ _refreshChannel?.addEventListener('message', (e) => {
   }
   if (type === 'account-changed') {
     if (typeof message !== 'string' && message.owner === _refreshTabId) return;
-    stopProactiveRefresh();
-    if (typeof window !== 'undefined') {
-      try {
-        window.dispatchEvent(new CustomEvent('imcodes:account-changed', {
-          detail: { userId: typeof message !== 'string' ? (message.userId ?? null) : null },
-        }));
-      } catch { /* ignore */ }
-    }
+    notifyCookieOpDoneWaiters();
+    dispatchAccountChangedWindowEvent(
+      typeof message !== 'string' ? (typeof message.userId === 'string' ? message.userId : null) : null,
+    );
   }
 });
 
@@ -443,9 +590,25 @@ function publishRefreshMessage(
   message:
     | { type: 'refresh-start'; owner: string; startedAt: number }
     | { type: 'refresh-done'; owner: string; ok: boolean }
-    | { type: 'account-changed'; owner: string; userId: string | null },
+    | { type: 'account-changed'; owner: string; userId: string | null }
+    | { type: 'cookie-op-done'; owner: string },
 ): void {
   try { _refreshChannel?.postMessage(message); } catch { /* a closed channel must not break auth */ }
+}
+
+/** Notify sibling tabs when a cookie auth change occurs via external/redirect flows (e.g. OAuth). */
+export function syncWebCookieUserMarker(userId: string | null, options?: { broadcastIfChanged?: boolean }): void {
+  if (typeof window === 'undefined' || _apiKey) return;
+  const prev = readCookieActiveUserMarker();
+  writeCookieActiveUserMarker(userId);
+  if (
+    options?.broadcastIfChanged
+    && prev
+    && prev.tabId !== _refreshTabId
+    && prev.userId !== userId
+  ) {
+    publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId });
+  }
 }
 
 async function waitForCrossTabRefresh(): Promise<boolean | null> {
@@ -559,7 +722,31 @@ async function performSingleRefreshHttp(): Promise<boolean> {
 }
 
 async function doRefresh(): Promise<boolean> {
-  return enqueueAuthCookieOp(() => performSingleRefreshHttp());
+  const startExpectedUserId = _expectedUserId;
+  const startAuthEpoch = _authIdentityEpoch;
+  const startCookieUser = readCookieActiveUserMarker()?.userId ?? null;
+  return enqueueAuthCookieOp(async () => {
+    const currentCookieMarker = readCookieActiveUserMarker();
+    const currentCookieUser = currentCookieMarker?.userId ?? null;
+    const expectedMismatch = Boolean(startExpectedUserId && _expectedUserId !== startExpectedUserId);
+    const cookieUserChanged = Boolean(
+      currentCookieMarker
+      && currentCookieMarker.tabId !== _refreshTabId
+      && (
+        (startExpectedUserId && currentCookieUser !== startExpectedUserId)
+        || (startCookieUser && currentCookieUser !== startCookieUser)
+      ),
+    );
+    if (_authIdentityEpoch !== startAuthEpoch || expectedMismatch || cookieUserChanged) {
+      _lastRefreshFailure = { status: 409, body: AUTH_IDENTITY_ERRORS.CHANGED };
+      _refreshRetryAt = 0;
+      if (cookieUserChanged) {
+        dispatchAccountChangedWindowEvent(currentCookieUser);
+      }
+      return false;
+    }
+    return performSingleRefreshHttp();
+  });
 }
 
 /** Attempt a token refresh. Returns true if successful. Exported for use by WsClient. */
@@ -1031,9 +1218,32 @@ export function isAuthIdentityChangedBody(body: string): boolean {
   }
 }
 
-async function throw409ApiError(res: Response, signal?: AbortSignal | null): Promise<never> {
+function isStaleRequestBinding(
+  startBaseUrl: string,
+  startExpectedUserId: string | null,
+  startAuthEpoch: number,
+  explicitExpectedUserId?: string | null,
+): boolean {
+  if (_baseUrl !== startBaseUrl || _authIdentityEpoch !== startAuthEpoch) return true;
+  if (explicitExpectedUserId === undefined && startExpectedUserId !== null && _expectedUserId !== startExpectedUserId) {
+    return true;
+  }
+  return false;
+}
+
+async function throw409ApiError(
+  res: Response,
+  signal: AbortSignal | null | undefined,
+  startBaseUrl: string,
+  startExpectedUserId: string | null,
+  startAuthEpoch: number,
+  explicitExpectedUserId?: string | null,
+): Promise<never> {
   const body = await readResponseTextWithSignal(res, signal);
   throwIfAborted(signal);
+  if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, explicitExpectedUserId)) {
+    throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+  }
   if (isAuthIdentityChangedBody(body)) {
     _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
   }
@@ -1050,24 +1260,81 @@ function assertSameRequestBinding(
   }
 }
 
+const COOKIE_MUTATING_AUTH_PATHS = new Set([
+  '/api/auth/switch-account',
+  '/api/auth/logout',
+  '/api/auth/accounts',
+  '/api/auth/password/login',
+  '/api/auth/password/register',
+  '/api/auth/password/change',
+  '/api/auth/passkey/login/complete',
+  '/api/auth/passkey/register/complete',
+  '/api/auth/passkey/password/setup',
+]);
+
+function isNativeAuthRequestBody(body: BodyInit | null | undefined): boolean {
+  if (typeof body !== 'string') return false;
+  try {
+    const parsed = JSON.parse(body) as { native?: unknown } | null;
+    return parsed?.native === true;
+  } catch {
+    return false;
+  }
+}
+
+function parseLogoutBodyUserId(body: BodyInit | null | undefined): { all?: boolean; userId?: string } | null {
+  if (typeof body !== 'string') return null;
+  try {
+    const parsed = JSON.parse(body) as { all?: unknown; userId?: unknown } | null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      all: parsed.all === true,
+      userId: typeof parsed.userId === 'string' ? parsed.userId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   opts: ApiRequestInit = {},
 ): Promise<T> {
   const normalizedPath = normalizeApiPath(path);
+  const isNativeQuery = path.includes('native=1') || isNativeAuthRequestBody(opts.body);
   const isCookieAccountMutation =
-    normalizedPath === '/api/auth/switch-account'
-    || normalizedPath === '/api/auth/logout'
-    || normalizedPath === '/api/auth/accounts';
-  if (isCookieAccountMutation && !(opts.bearerToken?.trim() || _apiKey)) {
+    COOKIE_MUTATING_AUTH_PATHS.has(normalizedPath)
+    && !(opts.bearerToken?.trim() || _apiKey || isNativeQuery);
+  if (isCookieAccountMutation) {
     if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
       stopProactiveRefresh();
     }
     return enqueueAuthCookieOp(async () => {
       const result = await apiFetchInner<T>(path, opts, { heldAuthCookieQueue: true });
-      if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
+      if (normalizedPath === '/api/auth/switch-account') {
         const switchedUserId = (result as { user?: { id?: string } } | null)?.user?.id ?? null;
+        writeCookieActiveUserMarker(switchedUserId);
         publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: switchedUserId });
+      } else if (normalizedPath === '/api/auth/logout') {
+        const logoutBody = parseLogoutBodyUserId(opts.body);
+        const remaining = (result as { remainingAccounts?: unknown } | null)?.remainingAccounts;
+        const affectedActive = !logoutBody?.userId || logoutBody.all || logoutBody.userId === _expectedUserId || remaining === 0;
+        if (affectedActive) {
+          writeCookieActiveUserMarker(null);
+          publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: null });
+        }
+      } else if (normalizedPath !== '/api/auth/accounts') {
+        const payload = result as {
+          passwordMustChange?: boolean;
+          pending?: boolean;
+          userId?: string;
+          user?: { id?: string };
+        } | null;
+        if (!payload?.passwordMustChange && !payload?.pending) {
+          const nextUserId = payload?.userId ?? payload?.user?.id ?? null;
+          writeCookieActiveUserMarker(nextUserId);
+          publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: nextUserId });
+        }
       }
       return result;
     });
@@ -1090,10 +1357,13 @@ async function apiFetchInner<T = unknown>(
   throwIfAborted(opts.signal);
 
   if (res.status === 409) {
-    return await throw409ApiError(res, opts.signal);
+    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
   }
 
   if (res.status === 401) {
+    if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
     if (opts.skipAuthExpired || isNonSessionAuthPath(path)) {
       const body = await readResponseTextWithSignal(res, opts.signal);
       throw new ApiError(res.status, body);
@@ -1134,12 +1404,13 @@ async function apiFetchInner<T = unknown>(
         const retryRes = await rawFetch(path, opts);
         throwIfAborted(opts.signal);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
           throw new ApiError(retryRes.status, body);
         }
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
       }
       if (verifyRes.status >= 500) {
@@ -1147,6 +1418,7 @@ async function apiFetchInner<T = unknown>(
         throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
       throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       _onAuthExpired?.(`401 on ${path} — bearer account verification failed`);
       throw new ApiError(401, 'session_expired');
     }
@@ -1158,27 +1430,37 @@ async function apiFetchInner<T = unknown>(
       throwIfAborted(opts.signal);
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
+        refreshPromise = (internalOpts.heldAuthCookieQueue ? performSingleRefreshHttp() : doRefresh()).finally(() => { refreshPromise = null; });
       }
       let ok: boolean;
       try {
         ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
+        if (err instanceof ApiError && err.status === 409) throw err;
         // Refresh threw (5xx or network error) — server unavailable, not session expired.
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(opts.signal);
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      if (_lastRefreshFailure?.status === 409) {
+        throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
+      }
       if (ok) {
         const retryRes = await rawFetch(path, opts);
         throwIfAborted(opts.signal);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
           throw new ApiError(retryRes.status, body);
+        }
+        if (
+          (opts.expectedUserId === undefined && startExpectedUserId !== null)
+          || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
+        ) {
+          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         }
         return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
       }
@@ -1213,81 +1495,95 @@ async function apiFetchInner<T = unknown>(
       }
       const retryRes = await rawFetch(path, opts);
       throwIfAborted(opts.signal);
-      if (retryRes.status === 409) {
-        const body = await readResponseTextWithSignal(retryRes, opts.signal);
-        throwIfAborted(opts.signal);
-        if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-          _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
+        if (retryRes.status === 409) {
+          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          throwIfAborted(opts.signal);
+          if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
+            throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+          }
+          if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
+            _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
+          }
+          throw new ApiError(retryRes.status, body);
         }
-        throw new ApiError(retryRes.status, body);
-      }
-      if (!retryRes.ok) {
-        const body = await readResponseTextWithSignal(retryRes, opts.signal);
-        throw new ApiError(retryRes.status, body);
-      }
-      return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
-    }
-    if (verifyRes.status >= 500) {
-      const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
-      throw new ApiError(verifyRes.status, body || 'server_unavailable');
-    }
-    throwIfAborted(opts.signal);
-    console.warn(`[auth] LOGOUT: refresh failed twice + /me failed for ${path}, triggering onAuthExpired`);
-    _onAuthExpired?.(`401 on ${path} — refresh failed twice`);
-    throw new ApiError(401, 'session_expired');
-  }
-
-  // CSRF token mismatch (cookie expired) — refresh session to get new CSRF cookie, then retry
-  if (res.status === 403) {
-    const body = await readResponseTextWithSignal(res, opts.signal);
-    throwIfAborted(opts.signal);
-    if (body.includes('csrf_rejected')) {
-      console.warn(`[auth] CSRF rejected on ${path} — refreshing session for new CSRF cookie`);
-      if (opts.expectedUserId === undefined) {
+        if (!retryRes.ok) {
+          const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          throw new ApiError(retryRes.status, body);
+        }
         assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+        return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
       }
-      if (!refreshPromise) {
-        refreshPromise = (
-          internalOpts.heldAuthCookieQueue ? performSingleRefreshHttp() : doRefresh()
-        ).finally(() => { refreshPromise = null; });
+      if (verifyRes.status >= 500) {
+        const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
-      try {
-        const ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
-        throwIfAborted(opts.signal);
+      throwIfAborted(opts.signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      console.warn(`[auth] LOGOUT: refresh failed twice + /me failed for ${path}, triggering onAuthExpired`);
+      _onAuthExpired?.(`401 on ${path} — refresh failed twice`);
+      throw new ApiError(401, 'session_expired');
+    }
+
+    // CSRF token mismatch (cookie expired) — refresh session to get new CSRF cookie, then retry
+    if (res.status === 403) {
+      const body = await readResponseTextWithSignal(res, opts.signal);
+      throwIfAborted(opts.signal);
+      if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
+        throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+      }
+      if (body.includes('csrf_rejected')) {
+        console.warn(`[auth] CSRF rejected on ${path} — refreshing session for new CSRF cookie`);
         if (opts.expectedUserId === undefined) {
           assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         }
-        if (ok) {
-          const retryRes = await rawFetch(path, opts);
-          throwIfAborted(opts.signal);
-          if (retryRes.status === 409) {
-            return await throw409ApiError(retryRes, opts.signal);
-          }
-          if (!retryRes.ok) {
-            const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
-            throw new ApiError(retryRes.status, retryBody);
-          }
-          return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        if (!refreshPromise) {
+          refreshPromise = (
+            internalOpts.heldAuthCookieQueue ? performSingleRefreshHttp() : doRefresh()
+          ).finally(() => { refreshPromise = null; });
         }
-      } catch (err) {
-        if (opts.signal?.aborted) throw err;
-        /* refresh failed */
+        try {
+          const ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
+          throwIfAborted(opts.signal);
+          if (opts.expectedUserId === undefined) {
+            assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+          }
+          if (ok) {
+            const retryRes = await rawFetch(path, opts);
+            throwIfAborted(opts.signal);
+            if (retryRes.status === 409) {
+              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
+            }
+            if (!retryRes.ok) {
+              const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
+              throw new ApiError(retryRes.status, retryBody);
+            }
+            if (opts.expectedUserId === undefined) {
+              assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+            }
+            return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+          }
+        } catch (err) {
+          if (opts.signal?.aborted) throw err;
+          if (err instanceof ApiError && err.status === 409) throw err;
+          /* refresh failed */
+        }
+        throwIfAborted(opts.signal);
+        throw new ApiError(403, body);
       }
       throwIfAborted(opts.signal);
+      // The ACCOUNT was disabled (or is pending) while this session was open: the server refuses every credential of it with these codes.
+      // Never fire global logout when probing another target account (skipAuthExpired / NON_SESSION_AUTH_PATHS)
+      // or when a stale response arrives after the client already switched accounts.
+      if (
+        !opts.skipAuthExpired
+        && !isNonSessionAuthPath(path)
+        && !isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)
+        && (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING))
+      ) {
+        _onAuthExpired?.(body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
+      }
       throw new ApiError(403, body);
     }
-    throwIfAborted(opts.signal);
-    // The ACCOUNT was disabled (or is pending) while this session was open: the server refuses every credential of it with these codes.
-    // Never fire global logout when probing another target account (skipAuthExpired / NON_SESSION_AUTH_PATHS).
-    if (
-      !opts.skipAuthExpired
-      && !isNonSessionAuthPath(path)
-      && (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING))
-    ) {
-      _onAuthExpired?.(body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
-    }
-    throw new ApiError(403, body);
-  }
 
   if (!res.ok) {
     const body = await readResponseTextWithSignal(res, opts.signal);
@@ -2530,6 +2826,8 @@ export async function passwordRegister(
 ): Promise<{ ok: boolean; pending?: boolean; apiKey?: string; keyId?: string; userId?: string }> {
   return apiFetch('/api/auth/password/register', {
     method: 'POST',
+    expectedUserId: null,
+    skipAuthExpired: true,
     body: JSON.stringify({
       username,
       password,
@@ -2548,6 +2846,8 @@ export async function passwordLogin(
 ): Promise<{ ok: boolean; passwordMustChange?: boolean; accessToken?: string; apiKey?: string; keyId?: string; userId?: string }> {
   return apiFetch('/api/auth/password/login', {
     method: 'POST',
+    expectedUserId: null,
+    skipAuthExpired: true,
     headers: native ? { [CLIENT_CAPABILITIES_HEADER]: DEFERRED_NATIVE_PASSWORD_CHANGE_CAPABILITY } : undefined,
     body: JSON.stringify({ username, password, ...(native ? { native: true } : {}) }),
   });
@@ -2557,6 +2857,7 @@ export interface PasswordChangeOptions {
   emailCode?: string;
   native?: boolean;
   accessToken?: string;
+  expectedUserId?: string | null;
 }
 
 export async function passwordChange(
@@ -2577,7 +2878,8 @@ export async function passwordChange(
   return apiFetch<PasswordChangeResponse>('/api/auth/password/change', {
     method: 'POST',
     body: JSON.stringify(body),
-    ...(opts.accessToken ? { bearerToken: opts.accessToken } : {}),
+    ...(opts.accessToken ? { bearerToken: opts.accessToken, skipAuthExpired: true } : {}),
+    ...(opts.expectedUserId !== undefined ? { expectedUserId: opts.expectedUserId } : {}),
   });
 }
 
@@ -5069,6 +5371,9 @@ export async function synthesizeServerTtsSpeech(
   body: TtsSpeechRequestBody,
   options: { signal?: AbortSignal } = {},
 ): Promise<Blob> {
+  const startBaseUrl = _baseUrl;
+  const startExpectedUserId = _expectedUserId;
+  const startAuthEpoch = _authIdentityEpoch;
   const signal = options.signal;
   const reqOpts: RequestInit = {
     method: 'POST',
@@ -5080,10 +5385,13 @@ export async function synthesizeServerTtsSpeech(
   throwIfAborted(signal);
 
   if (res.status === 409) {
-    return await throw409ApiError(res, signal);
+    return await throw409ApiError(res, signal, startBaseUrl, startExpectedUserId, startAuthEpoch);
   }
 
   if (res.status === 401) {
+    if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch)) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
     if (_apiKey) {
       let verifyRes: Response;
       try {
@@ -5093,12 +5401,14 @@ export async function synthesizeServerTtsSpeech(
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(signal);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (verifyRes.ok) {
         res = await rawFetch(TTS_SPEECH_PATH, reqOpts);
       } else if (verifyRes.status >= 500) {
         const errBody = await readResponseTextWithSignal(verifyRes, signal).catch(() => 'server_unavailable');
         throw new ApiError(verifyRes.status, errBody || 'server_unavailable');
       } else {
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         _onAuthExpired?.(`401 on ${TTS_SPEECH_PATH} — bearer account verification failed`);
         throw new ApiError(401, 'session_expired');
       }
@@ -5106,6 +5416,7 @@ export async function synthesizeServerTtsSpeech(
       let refreshed = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         throwIfAborted(signal);
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         if (!refreshPromise) {
           refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
         }
@@ -5114,6 +5425,10 @@ export async function synthesizeServerTtsSpeech(
         } catch (err) {
           if (signal?.aborted) throw err;
           throw new ApiError(503, 'server_unavailable');
+        }
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+        if (_lastRefreshFailure?.status === 409) {
+          throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
         }
         if (refreshed) break;
         if (attempt === 0) await sleepWithSignal(1000, signal);
@@ -5127,11 +5442,16 @@ export async function synthesizeServerTtsSpeech(
   } else if (res.status === 403) {
     const errBody = await readResponseTextWithSignal(res, signal);
     throwIfAborted(signal);
+    if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch)) {
+      throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
     if (errBody.includes('csrf_rejected')) {
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (!refreshPromise) {
         refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
       }
       const ok = await waitForPromiseWithSignal(refreshPromise, signal).catch(() => false);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (ok) {
         res = await rawFetch(TTS_SPEECH_PATH, reqOpts);
       } else {
@@ -5146,10 +5466,14 @@ export async function synthesizeServerTtsSpeech(
   }
 
   throwIfAborted(signal);
+  if (res.status === 409) {
+    return await throw409ApiError(res, signal, startBaseUrl, startExpectedUserId, startAuthEpoch);
+  }
   if (!res.ok) {
     const errBody = await readResponseTextWithSignal(res, signal);
     throw new ApiError(res.status, errBody);
   }
+  assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
   return readResponseBlobWithSignal(res, signal);
 }
 
