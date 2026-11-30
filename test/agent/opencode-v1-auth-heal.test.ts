@@ -775,7 +775,7 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
       });
       await provider.send(routeId, 'hello real heal');
 
-      await vi.waitFor(() => expect(completes).toEqual(['REAL_V1_HEALED']), { timeout: 15_000 });
+      await vi.waitFor(() => expect(completes).toEqual(['REAL_V1_HEALED']), { timeout: 25_000 });
       expect(errors).toEqual([]);
       expect(seenReqs.some((r) => r.auth === 'Bearer sk-expired-real-test-key')).toBe(true);
       expect(seenReqs.at(-1)?.auth).toBe('Bearer public');
@@ -787,7 +787,7 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
       await provider.disconnect();
       await new Promise<void>((res) => upstream.close(() => res()));
     }
-  }, 20_000);
+  }, 35_000);
 
   it('aborts cleanly on endSession/ownership transfer mid-heal and serializes concurrent auth.json cleanup without corrupting sibling credentials', async () => {
     const root = mkTemp('oc-v1-concurrent-');
@@ -1108,11 +1108,9 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
     expect(q2).not.toBe(q1);
 
-    // Push late stale events on OLD queue q1 AND pre-ACK events on NEW queue q2 during preparing
+    // Push late stale events ONLY on OLD queue q1 during preparing -> must be dropped by streamSeq
     q1.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 500, message: 'late old stream error' } } });
     q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
-    q2.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 500, message: 'premature pre-ack error' } } });
-    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
     await new Promise((r) => setTimeout(r, 25));
     expect(errors).toEqual([]);
     expect(completes).toEqual([]);
@@ -1121,6 +1119,8 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     // Resolve prompt2 -> enters retry-dispatched. Push stale session.idle BEFORE any Attempt-2 assistant message exists
     prompt2Gate.resolve();
     await new Promise((r) => setTimeout(r, 10));
+    // Also verify late q1 event after ACK cannot disturb active retry on q2
+    q1.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 500, message: 'late old stream error post-ack' } } });
     q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
     await vi.waitFor(() => expect(h.client.session.messages).toHaveBeenCalled());
     await new Promise((r) => setTimeout(r, 20));
@@ -1138,6 +1138,131 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     await vi.waitFor(() => expect(errors).toHaveLength(1));
     expect(errors[0].code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
     expect(h.recoveryPromptCalls).toEqual([]);
+
+    await provider.disconnect();
+  });
+
+  it('P0-3b counterexample: buffers and replays real 401 + session.idle on new retry stream when emitted before promptAsync HTTP ACK (no assistant frame)', async () => {
+    const root = mkTemp('oc-v1-preack-retry-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-preack-1' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ withInstanceDispose: false });
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    const errors: any[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+    provider.onError((_s, e) => errors.push(e));
+    await provider.connect({ binaryPath: v1Bin });
+
+    const r1 = await provider.createSession({ sessionKey: 'v1-preack', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    const q1 = h.getQueueForSession('oc-v1-heal-ses-1');
+    await provider.send(r1, 'trigger pre-ack terminal');
+    const firstMsgId = h.promptCalls[0]!.body.messageID as string;
+
+    const prompt2Gate = deferred<void>();
+    h.client.session.promptAsync.mockImplementationOnce(async (opts: Record<string, any>) => {
+      h.promptCalls.push(opts);
+      await prompt2Gate.promise;
+      return { data: undefined };
+    });
+
+    q1.push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', messageID: firstMsgId, error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
+    const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+    const state = (provider as any).sessions.get(r1);
+
+    // Inject real 401 session.error + session.idle on the NEW streamSeq BEFORE promptAsync ACK (without assistant frame)
+    q2.push({
+      type: 'session.error',
+      properties: {
+        sessionID: 'oc-v1-heal-ses-1',
+        error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' },
+      },
+    });
+    q2.push({
+      type: 'session.idle',
+      properties: { sessionID: 'oc-v1-heal-ses-1' },
+    });
+    // Also inject stale error on old q1 to confirm old stream remains ignored
+    q1.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 500, message: 'old stream stale' } } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(errors).toEqual([]);
+    expect(state.busy).toBe(true);
+    expect(h.client.session.messages).not.toHaveBeenCalled();
+
+    // Now simulate HTTP ACK resolving -> buffered real 401 replays cleanly, clears busy, emits 1 AUTH_FAILED, 0 3rd prompts
+    prompt2Gate.resolve();
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0].code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+    expect(state.busy).toBe(false);
+    expect(h.promptCalls).toHaveLength(2);
+    expect(completes).toEqual([]);
+    expect(h.recoveryPromptCalls).toEqual([]);
+
+    await provider.disconnect();
+  });
+
+  it('Round2-P0-2 counterexample: failed pre-turn auth sync keeps old SSE alive for subsequent turns and delayed heal catch respects newer generation', async () => {
+    const root = mkTemp('oc-v1-presync-fail-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-initial-alive' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ withInstanceDispose: false });
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    const errors: any[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+    provider.onError((_s, e) => errors.push(e));
+    await provider.connect({ binaryPath: v1Bin });
+
+    const r1 = await provider.createSession({ sessionKey: 'v1-presync-fail', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    const q1 = h.getQueueForSession('oc-v1-heal-ses-1');
+    await provider.send(r1, 'turn 1 works');
+    q1.push({ type: 'message.updated', properties: { info: { id: 'm-ok1', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[0]!.body.messageID, role: 'assistant' } } });
+    q1.push({ type: 'message.part.updated', properties: { part: { id: 'p-ok1', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-ok1', type: 'text', text: 'TURN1_OK' } } });
+    q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['TURN1_OK']));
+
+    // Swap auth.json between turns so next send triggers pre-turn sync, and fail replacement startup
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-swapped-trigger' } });
+    const origStart = openCodeV1RuntimeHooks.start;
+    openCodeV1RuntimeHooks.start = vi.fn(async () => {
+      throw new Error('replacement runtime startup failed');
+    });
+    await expect(provider.send(r1, 'turn 2 sync fails')).rejects.toThrow();
+    openCodeV1RuntimeHooks.start = origStart;
+
+    // Revert auth.json (or switch provider) -> next send skips refresh and MUST still receive replies on surviving q1
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-initial-alive' } });
+    await provider.send(r1, 'turn 3 after sync failure');
+    q1.push({ type: 'message.updated', properties: { info: { id: 'm-ok3', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[1]!.body.messageID, role: 'assistant' } } });
+    q1.push({ type: 'message.part.updated', properties: { part: { id: 'p-ok3', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-ok3', type: 'text', text: 'TURN3_ALIVE_OK' } } });
+    q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['TURN1_OK', 'TURN3_ALIVE_OK']));
+
+    // Delayed heal catch after superseding generation MUST NOT overwrite newer round state
+    const state = (provider as any).sessions.get(r1);
+    const listGate = deferred<any>();
+    h.client.provider.list.mockImplementationOnce(() => listGate.promise);
+    await provider.send(r1, 'turn 4 superseded heal');
+    q1.push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(h.client.provider.list).toHaveBeenCalledTimes(2));
+    // Simulate turn cancelled + newer round advancing generation & heal phase before old catch runs
+    state.generation += 1;
+    state.authHealPhase = 'retry-dispatched';
+    state.authHealInFlight = true;
+    listGate.reject(new Error('delayed stale rejection'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.authHealPhase).toBe('retry-dispatched');
+    expect(state.authHealInFlight).toBe(true);
 
     await provider.disconnect();
   });

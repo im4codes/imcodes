@@ -492,6 +492,10 @@ interface OpenCodeSessionState {
   authHealInFlight: boolean;
   authHealPhase: 'none' | 'preparing' | 'retry-dispatched' | 'retry-active';
   authHealRetryAcked: boolean;
+  preTurnSyncGeneration: number | null;
+  authHealRetryStreamSeq: number | null;
+  authHealRetrySubmitted: boolean;
+  pendingRetryTerminalEvents: Array<{ streamSeq: number | undefined; event: Record<string, any> }>;
   emittedAssistantOutput: boolean;
   priorAttemptUserMessageIds: Set<string>;
   priorAttemptAssistantIds: Set<string>;
@@ -1298,6 +1302,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       authHealInFlight: false,
       authHealPhase: 'none',
       authHealRetryAcked: false,
+      preTurnSyncGeneration: null,
+      authHealRetryStreamSeq: null,
+      authHealRetrySubmitted: false,
+      pendingRetryTerminalEvents: [],
       emittedAssistantOutput: false,
       priorAttemptUserMessageIds: new Set(),
       priorAttemptAssistantIds: new Set(),
@@ -1724,6 +1732,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.authHealInFlight = false;
     state.authHealPhase = 'none';
     state.authHealRetryAcked = false;
+    state.preTurnSyncGeneration = null;
+    state.authHealRetryStreamSeq = null;
+    state.authHealRetrySubmitted = false;
+    state.pendingRetryTerminalEvents = [];
     state.emittedAssistantOutput = false;
     state.priorAttemptUserMessageIds.clear();
     state.priorAttemptAssistantIds.clear();
@@ -1772,16 +1784,22 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       ) {
         for (const secret of state.runtimeAuthSnapshot.secrets) state.extraRedactionSecrets.add(secret);
         for (const secret of preTurnAuthSnapshot.secrets) state.extraRedactionSecrets.add(secret);
-        // Silence the dying runtime stream immediately so background requests on the cached-key
-        // server cannot fail or idle this turn while the replacement server boots.
-        state.activeStreamSeq += 1;
-        state.abort.abort();
-        const synced = await this.restartSessionRuntime(
-          state,
-          generation,
-          preAdmissionAbort.signal,
-          'pre-turn auth store sync',
-        );
+        // Keep the existing SSE subscription intact until replacement startup + verification
+        // succeeds, while muting old-server events for this generation via preTurnSyncGeneration.
+        state.preTurnSyncGeneration = generation;
+        let synced = false;
+        try {
+          synced = await this.restartSessionRuntime(
+            state,
+            generation,
+            preAdmissionAbort.signal,
+            'pre-turn auth store sync',
+          );
+        } finally {
+          if (state.preTurnSyncGeneration === generation) {
+            state.preTurnSyncGeneration = null;
+          }
+        }
         if (!synced || preAdmissionAbort.signal.aborted || !this.isCurrent(state, generation) || state.cancelled) {
           return;
         }
@@ -1820,12 +1838,19 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         ?? state.activeStepProviderId
         ?? frozenProviderId;
       if (this.canAttemptExpiredOpenCodeAuthHeal(state, generation, error, sessionProviderId)) {
+        const expectedTurnParams = state.activeTurnParams;
         const healResult = await this.initiateExpiredOpenCodeAuthHeal(state, error, true);
         if (healResult === 'healed' || healResult === 'aborted') return;
-        state.busy = false;
-        state.activeTurnParams = null;
-        state.extraRedactionSecrets.clear();
-        this.emitStatus(state.routeId, { status: null, label: null });
+        if (
+          this.sessions.get(state.routeId) === state
+          && state.activeTurnParams === expectedTurnParams
+          && !state.cancelled
+        ) {
+          state.busy = false;
+          state.activeTurnParams = null;
+          state.extraRedactionSecrets.clear();
+          this.emitStatus(state.routeId, { status: null, label: null });
+        }
         throw healResult;
       }
       state.busy = false;
@@ -2527,6 +2552,15 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     if (!providerSessionId || providerSessionId !== sourceState.providerSessionId) return;
     if (!this.isRouteOwner(sourceState)) return;
     const state = sourceState;
+    if (!state.cancelled && state.preTurnSyncGeneration === state.generation) return;
+
+    const bufferPreAckRetryTerminalIfSubmitted = (): void => {
+      if (!state.authHealRetrySubmitted) return;
+      if (streamSeq !== undefined && streamSeq !== state.authHealRetryStreamSeq) return;
+      if (streamSeq === undefined && state.authHealRetryStreamSeq !== state.activeStreamSeq) return;
+      state.pendingRetryTerminalEvents.push({ streamSeq, event });
+    };
+
     switch (event.type) {
       case 'message.part.updated':
         this.processPart(state, event.properties?.part, event.properties?.delta);
@@ -2561,7 +2595,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         }
         if (status?.type === 'idle') {
           if (!state.cancelled) {
-            if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
+            if (state.authHealInFlight || state.authHealPhase === 'preparing') {
+              bufferPreAckRetryTerminalIfSubmitted();
+              return;
+            }
             if (state.authHealPhase === 'retry-dispatched') {
               void this.reconcileRetryOnIdle(state, state.generation, 'session.status', streamSeq);
               return;
@@ -2587,7 +2624,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           return;
         }
         if (!state.cancelled) {
-          if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
+          if (state.authHealInFlight || state.authHealPhase === 'preparing') {
+            bufferPreAckRetryTerminalIfSubmitted();
+            return;
+          }
           if (state.authHealPhase === 'retry-dispatched') {
             void this.reconcileRetryOnIdle(state, state.generation, 'session.idle', streamSeq);
             return;
@@ -2599,11 +2639,14 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       case 'session.error': {
         const errMsgId = safeString(event.properties?.messageID);
         if (!state.cancelled) {
-          if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
           if (
             errMsgId
             && (state.priorAttemptUserMessageIds.has(errMsgId) || state.priorAttemptAssistantIds.has(errMsgId))
           ) {
+            return;
+          }
+          if (state.authHealInFlight || state.authHealPhase === 'preparing') {
+            bufferPreAckRetryTerminalIfSubmitted();
             return;
           }
         }
@@ -2987,6 +3030,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.authHealInFlight = false;
     state.authHealPhase = 'none';
     state.authHealRetryAcked = false;
+    state.preTurnSyncGeneration = null;
+    state.authHealRetryStreamSeq = null;
+    state.authHealRetrySubmitted = false;
+    state.pendingRetryTerminalEvents = [];
     state.activeTurnParams = null;
     state.extraRedactionSecrets.clear();
     this.emitStatus(state.routeId, { status: null, label: null });
@@ -3168,6 +3215,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       server: state.server,
       eventLoop: state.eventLoop,
     };
+    state.preTurnSyncGeneration = null;
     state.client = replacement.client;
     state.server = replacement.server;
     state.abort = replacement.abort;
@@ -3510,6 +3558,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.authHealInFlight = true;
     state.authHealPhase = 'preparing';
     state.authHealRetryAcked = false;
+    state.authHealRetryStreamSeq = null;
+    state.authHealRetrySubmitted = false;
+    state.pendingRetryTerminalEvents = [];
     state.priorAttemptUserMessageIds.add(turnParams.messageId);
     if (state.currentMessageId) state.priorAttemptAssistantIds.add(state.currentMessageId);
     turnParams.authHealAttempted = true;
@@ -3607,6 +3658,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         throw new OpenCodeAuthHealFailure('model_provider_switched');
       }
 
+      state.authHealRetryStreamSeq = state.activeStreamSeq;
+      state.authHealRetrySubmitted = true;
+
       try {
         await this.submitPromptWithAcceptanceCheck(
           state,
@@ -3632,11 +3686,17 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         state.authHealPhase = 'retry-dispatched';
       }
       state.authHealInFlight = false;
+      this.replayPendingRetryTerminalEvents(state, healGeneration);
       return 'healed';
     } catch (healError) {
-      state.authHealInFlight = false;
-      state.authHealPhase = 'none';
       if (aborted()) return 'aborted';
+      if (this.isCurrent(state, healGeneration)) {
+        state.authHealInFlight = false;
+        state.authHealPhase = 'none';
+        state.authHealRetryStreamSeq = null;
+        state.authHealRetrySubmitted = false;
+        state.pendingRetryTerminalEvents = [];
+      }
       if (healError instanceof OpenCodeAuthHealFailure && healError.reasonCode === 'model_provider_switched') {
         const cancelledErr = providerError(
           PROVIDER_ERROR_CODES.CANCELLED,
@@ -3661,12 +3721,28 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       this.failOnce(state, formatted);
       return formatted;
     } finally {
-      if (state.authHealInFlight && this.isCurrent(state, healGeneration)) {
-        state.authHealInFlight = false;
+      if (this.isCurrent(state, healGeneration)) {
+        if (state.authHealInFlight) {
+          state.authHealInFlight = false;
+        }
+        state.pendingRetryTerminalEvents = [];
       }
       if (state.pendingAdmissionAbort === healAbort) {
         state.pendingAdmissionAbort = null;
       }
+    }
+  }
+
+  private replayPendingRetryTerminalEvents(state: OpenCodeSessionState, generation: number): void {
+    const buffered = state.pendingRetryTerminalEvents.splice(0);
+    for (const entry of buffered) {
+      if (!this.isCurrent(state, generation) || state.cancelled || state.terminalErrorEmitted || state.completionEmitted) {
+        break;
+      }
+      if (entry.streamSeq !== undefined && entry.streamSeq !== state.activeStreamSeq) {
+        continue;
+      }
+      this.handleEvent(state, entry.event, entry.streamSeq);
     }
   }
 
@@ -3678,6 +3754,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.authHealInFlight = false;
     state.authHealPhase = 'none';
     state.authHealRetryAcked = false;
+    state.preTurnSyncGeneration = null;
+    state.authHealRetryStreamSeq = null;
+    state.authHealRetrySubmitted = false;
+    state.pendingRetryTerminalEvents = [];
     state.activeTurnParams = null;
     state.extraRedactionSecrets.clear();
     this.emitStatus(state.routeId, { status: null, label: null });
