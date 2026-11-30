@@ -1008,11 +1008,14 @@ export const TASK_PAIR_AUDITOR_PROPOSAL_RULE: string =
 
 /** Standardized auditor verdict submission rule used across briefs, nudges, and task-pair contracts (no backticks). */
 export const TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE: string =
-  'Prefer submitting your verdict via the pair_verdict MCP tool (passing structured summary '
-  + 'and findings: [{ severity, summary, location, invariant, evidence, proposal, tradeoffs }]) '
-  + 'after notifying the executor via send_im_message. If you emit the verdict marker directly instead, '
-  + 'list every finding directly in your final reply text itself (not only inside send_im_message) '
-  + 'using "- [P0] <concise summary>" followed by Location:, Invariant:, Evidence:, Proposal: lines.';
+  'Submit your verdict and findings ONCE via the pair_verdict MCP tool (passing structured summary '
+  + 'and findings: [{ severity, summary, location, invariant, evidence, proposal, tradeoffs }]). '
+  + 'Do NOT send a separate send_im_message duplicating the verdict or findings to the executor '
+  + '(the daemon relays them automatically on both REWORK and PASS), and do NOT repeat findings in your '
+  + 'final reply text after calling pair_verdict (a 1-line confirmation suffices). Reserve send_im_message '
+  + 'for mid-audit questions/clarifications or escalations/checkpoints. Only if pair_verdict is unavailable, '
+  + 'write the verdict marker once with every finding formatted in that final reply text itself '
+  + 'as "- [P0] <concise summary>" followed by Location:, Invariant:, Evidence:, Proposal: lines (no duplicate send_im_message copy).';
 
 export const TASK_PAIR_VALIDATION_REPORT_RULE: string =
   'The executor\'s READY_FOR_AUDIT validation must include the exact test '
@@ -1834,6 +1837,7 @@ export type TaskPairIntent =
   | { kind: 'pick_executor' }
   | { kind: 'correction'; to: string; judgement: TaskPairVerdictJudgement }
   | { kind: 'done_reminder'; to: string }
+  | { kind: 'pass_notice'; to: string; counts: TaskPairSeverityCounts }
   | { kind: 'rework_notice'; to: string; counts: TaskPairSeverityCounts }
   /** Brain explicitly invalidated a prior PASS and reopened this pair. */
   | { kind: 'brain_reopen_notice'; reason?: string }
@@ -2831,14 +2835,20 @@ function applyVerdict(
   }
   removeFlag(pair, 'verdict_inconsistent');
   if (verb === 'PASS') {
+    const wasPassed = pair.status === 'passed';
     pair.status = 'passed';
     pair.passRound = pair.round;
+    if (!wasPassed && pair.executor && pair.executor !== TASK_PAIR_NO_AUDITOR) {
+      intents.push({ kind: 'pass_notice', to: pair.executor, counts: verdict.counts });
+    }
   } else {
     const wasRework = pair.status === 'rework';
     pair.status = 'rework';
     if (!wasRework && pair.executor) intents.push({ kind: 'rework_notice', to: pair.executor, counts: verdict.counts });
     const turnText = ctx?.turnText;
-    if (ctx?.writer === pair.auditor && turnText && !hasAuditorProposal(turnText) && pair.auditor
+    const hasStructuredProposal = ctx?.structuredAuditDetails?.findings?.some((f) => Boolean(f.proposal?.trim())) ?? false;
+    const hasVerdictBody = Boolean(turnText?.trim() || ctx?.structuredAuditDetails);
+    if (ctx?.writer === pair.auditor && hasVerdictBody && !hasStructuredProposal && !hasAuditorProposal(turnText) && pair.auditor
       && pair.auditor !== TASK_PAIR_NO_AUDITOR
       && pair.auditorProposalNudgeRound !== pair.round) {
       pair.auditorProposalNudgeRound = pair.round;
@@ -2853,7 +2863,7 @@ function applyVerdict(
 /** Deliberately lightweight: require an explicit solution/recommendation cue. */
 export function hasAuditorProposal(text: string | undefined): boolean {
   if (!text) return false;
-  return /\b(?:proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|trade[- ]?off|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|取舍|修复方向)/iu.test(text);
+  return /\b(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|trade[- ]?off|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|取舍|修复方向)/iu.test(text);
 }
 
 function isTrue(value: string | undefined): boolean {
@@ -3008,7 +3018,7 @@ export function buildTaskPairMarkerContract(): string {
     TASK_PAIR_NEXT_ROUND_RULE,
     TASK_PAIR_WORKSPACE_RULES,
     'Pairs have no assignmentId, auditAttemptId, auditRevision, immutable bundle, scopeFiles or control-plane binding: never wait for, ask for or block on them.',
-    `Auditor: the material is the executor's workspace (a worktree at the named head, or the named task-directory path; read it directly) plus their reported validation; judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}. Your turns start inside that workspace: never write or commit there (if your shell tool resets to the main checkout on each call, cd or git -C into the workspace path explicitly for read-only checks); put your own scratch files, checks and notes in a temp directory or your own task directory. Notify the executor with every finding tagged [P0]..[P4]. ${TASK_PAIR_AUDITOR_PROPOSAL_RULE} ${TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE} Then submit pair_verdict or write PASS or REWORK with the blocking set and a count per level, e.g. REWORK <taskId> blocking=P0 p0=1 p1=2. REWORK needs at least one finding at a blocking level; PASS has none. If a genuinely undecidable scope, approach, ownership, unreachable target, or environment issue remains, escalate to Brain with options and a recommendation instead of looping. PASS/REWORK applies only while status is in_audit and material is present; otherwise it is recorded as unusual and cannot advance the pair. After a real PASS, only the executor may DONE. CANCEL and role-changing verbs are Brain/daemon-only; invalid participant markers are recorded as unusual with a bounded notice. Re-audits check only the prior blocking classes plus regressions. If the material cannot be reached (executor limited/offline, workspace unreadable), write NEEDS_INPUT <taskId> note="..." and wait: that is never a P0 or REWORK.`,
+    `Auditor: the material is the executor's workspace (a worktree at the named head, or the named task-directory path; read it directly) plus their reported validation; judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}. Your turns start inside that workspace: never write or commit there (if your shell tool resets to the main checkout on each call, cd or git -C into the workspace path explicitly for read-only checks); put your own scratch files, checks and notes in a temp directory or your own task directory. Submit your verdict ONCE via pair_verdict (or once in your final reply if pair_verdict is unavailable) -- never send a duplicate send_im_message copy to the executor, because the daemon relays verdict findings automatically on both REWORK and PASS. ${TASK_PAIR_AUDITOR_PROPOSAL_RULE} ${TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE} Use pair_verdict or write PASS or REWORK with the blocking set and a count per level, e.g. REWORK <taskId> blocking=P0 p0=1 p1=2. REWORK needs at least one finding at a blocking level; PASS has none. If a genuinely undecidable scope, approach, ownership, unreachable target, or environment issue remains, escalate to Brain with options and a recommendation instead of looping. PASS/REWORK applies only while status is in_audit and material is present; otherwise it is recorded as unusual and cannot advance the pair. After a real PASS, only the executor may DONE. CANCEL and role-changing verbs are Brain/daemon-only; invalid participant markers are recorded as unusual with a bounded notice. Re-audits check only the prior blocking classes plus regressions. If the material cannot be reached (executor limited/offline, workspace unreadable), write NEEDS_INPUT <taskId> note="..." and wait: that is never a P0 or REWORK.`,
     TASK_PAIR_INTERSESSION_SEND_RULE,
     TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,

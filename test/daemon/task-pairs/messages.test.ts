@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { applyTaskPairMarker, buildTaskPairMarkerContract, scanTaskPairMarkers, type TaskPairState } from '../../../shared/task-pair.js';
-import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditorHandoffMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildUntitledTaskTitleRequest } from '../../../src/daemon/task-pairs/messages.js';
+import { applyTaskPairMarker, buildTaskPairMarkerContract, hasAuditorProposal, scanTaskPairMarkers, type TaskPairState } from '../../../shared/task-pair.js';
+import { buildAuditorProposalNudgeMessage, buildBrainLineDigestMessage, buildDoneReminderMessage, buildLegacyImportCorrectionMessage, buildExecutorPairBrief, buildExecutorResendMessage, buildDispatchTrailer, buildAuditorAssignmentMessage, buildAuditorHandoffMessage, buildAuditRequestMessage, buildBriefEndHint, buildExecutorHandoffMessage, buildIntegrationDriftDigest, buildNoBriefLine, buildNudgeMessage, buildPassDoneNoticeMessage, buildPassExecutorNoticeMessage, buildReworkNoticeMessage, buildUntitledTaskTitleRequest } from '../../../src/daemon/task-pairs/messages.js';
 
 function basePair(overrides: Partial<TaskPairState> = {}): TaskPairState {
   return {
@@ -217,7 +217,7 @@ describe('pair prompt consistency regressions', () => {
     }
   });
 
-  it('standardizes auditor verdict prompts on pair_verdict and explicit final-reply finding format without backticks', () => {
+  it('standardizes auditor verdict prompts on single pair_verdict submission with no duplicate send_im_message or final reply repetition', () => {
     const pair = basePair({
       material: {
         worktree: '/Users/dev/.imcodes/worktrees/pair_tsk_x/repo',
@@ -237,6 +237,9 @@ describe('pair prompt consistency regressions', () => {
     for (const text of templates) {
       expect(text).toContain('pair_verdict');
       expect(text).toContain('findings');
+      expect(text).toMatch(/submit pair_verdict ONCE/i);
+      expect(text).toMatch(/do not send a duplicate send_im_message|without duplicating findings via send_im_message/i);
+      expect(text).toMatch(/do not repeat findings|without .* repeating them in your final reply/i);
       expect(text).toContain('- [P0]');
       expect(text).toContain('Location:');
       expect(text).toContain('Invariant:');
@@ -247,10 +250,124 @@ describe('pair prompt consistency regressions', () => {
 
     const contract = buildTaskPairMarkerContract();
     expect(contract).toContain('pair_verdict');
+    expect(contract).toContain('never send a duplicate send_im_message copy');
+    expect(contract).toContain('do NOT repeat findings in your final reply text');
     expect(contract).toContain('- [P0]');
     expect(contract).toContain('Location:');
     expect(contract).toContain('Invariant:');
     expect(contract).toContain('Evidence:');
     expect(contract).toContain('Proposal:');
+  });
+
+  it('embeds structured or text verdict findings in buildReworkNoticeMessage with bounds and backwards-compatible fallback', () => {
+    const emptyNotice = buildReworkNoticeMessage(basePair({
+      status: 'rework',
+      lastVerdict: { verb: 'REWORK', counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 }, judgement: 'consistent', round: 1 },
+    }), { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 });
+    expect(emptyNotice).toContain('Their findings are in their reply to you.');
+
+    const structuredNotice = buildReworkNoticeMessage(basePair({
+      status: 'rework',
+      lastVerdict: {
+        verb: 'REWORK',
+        counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        structuredDetails: {
+          summary: 'Missing guard on retry.',
+          findings: [{
+            severity: 'P0',
+            summary: 'Missing guard',
+            location: 'src/retry.ts:42',
+            invariant: 'Never retry terminal errors',
+            evidence: 'retry.test.ts failed',
+            proposal: 'Check status before scheduling retry',
+          }],
+        },
+      },
+    }), { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 });
+    expect(structuredNotice).toContain('Summary: Missing guard on retry.');
+    expect(structuredNotice).toContain('- [P0] Missing guard');
+    expect(structuredNotice).toContain('Location: src/retry.ts:42');
+    expect(structuredNotice).toContain('Proposal: Check status before scheduling retry');
+    expect(structuredNotice).not.toContain('Their findings are in their reply to you.');
+
+    const oversized = buildReworkNoticeMessage(basePair({
+      status: 'rework',
+      lastVerdict: {
+        verb: 'REWORK',
+        counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        noticeText: 'X'.repeat(6000),
+      },
+    }), { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 });
+    expect(oversized).toContain('...(truncated)');
+    expect(oversized.length).toBeLessThan(5500);
+  });
+
+  it('builds buildPassExecutorNoticeMessage with summary, non-blocking follow-ups, and DONE guidance', () => {
+    const notice = buildPassExecutorNoticeMessage(basePair({
+      status: 'passed',
+      lastVerdict: {
+        verb: 'PASS',
+        counts: { P0: 0, P1: 0, P2: 1, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        structuredDetails: {
+          summary: 'All P0 checks verified.',
+          findings: [{
+            severity: 'P2',
+            summary: 'Simplify helper naming',
+            proposal: 'Rename foo to bar in follow-up',
+          }],
+        },
+      },
+    }), { P0: 0, P1: 0, P2: 1, P3: 0, P4: 0 });
+    expect(notice).toContain('Auditor deck_sub_aud returned PASS');
+    expect(notice).toContain('Summary: All P0 checks verified.');
+    expect(notice).toContain('Non-blocking follow-ups:');
+    expect(notice).toContain('- [P2] Simplify helper naming');
+    expect(notice).toContain('<!-- IMCODES_TASK DONE tsk_x -->');
+    expect(notice).not.toContain('`');
+  });
+
+  it('treats structured findings[].proposal and text Proposal: as valid proposals without spurious nudges', () => {
+    expect(hasAuditorProposal('Proposal: Check status before retry.')).toBe(true);
+    const pair = basePair({ material: { path: '/workspace', at: 1 } });
+    const verdict = scanTaskPairMarkers('<!-- IMCODES_TASK REWORK tsk_x blocking=P0 p0=1 -->').markers[0]!;
+
+    const structuredApplied = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'mcp',
+      turnText: '1 P0 issue found.',
+      structuredAuditDetails: {
+        findings: [{ severity: 'P0', summary: 'Missing guard', proposal: 'Add explicit guard' }],
+      },
+    });
+    expect(structuredApplied.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(false);
+
+    const textProposalApplied = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'marker',
+      turnText: '- [P0] Missing guard\nProposal: Add explicit guard',
+    });
+    expect(textProposalApplied.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(false);
+
+    const emptyProposalStructured = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'mcp',
+      turnText: '',
+      structuredAuditDetails: {
+        findings: [{ severity: 'P0', summary: 'Missing guard' }],
+      },
+    });
+    expect(emptyProposalStructured.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
   });
 });

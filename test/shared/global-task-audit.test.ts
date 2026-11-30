@@ -569,4 +569,111 @@ describe('global task structured audit summary & extraction', () => {
     });
     expect(extracted?.findings.some((f) => /Pass rate 100%|P0 budget|P5/.test(f.summary))).toBe(false);
   });
+
+  it('ignores P0-P4 tagged lines inside Validation/Tests/Next steps sections and resumes on Findings/Issues', () => {
+    const zeroPassTexts = [
+      ['Summary: Clean.', '', 'Validation:', '- (P0) Existing login smoke passed'].join('\n'),
+      ['Summary: Clean.', '', 'Tests:', '### 【P0-1】 Existing login smoke passed'].join('\n'),
+      ['Summary: Clean.', '', 'Next steps:', '1. [P0-1] Schedule follow-up coverage'].join('\n'),
+      ['Summary: Clean.', '', '## Validation', '- (P0) Existing login smoke passed', '', '### Tests', '### 【P0-1】 Suite ok', '', '## Next steps', '1. [P0-1] Follow-up'].join('\n'),
+    ];
+    for (const text of zeroPassTexts) {
+      const detail = extractAuditFindingsFromVerdict({
+        verb: 'PASS',
+        counts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        noticeText: text,
+        fullNoticeText: text,
+        auditDetails: parseTaskPairAuditDetails(text),
+      }, ['P0']);
+      expect(detail?.findings).toEqual([]);
+      expect(detail?.findingsCount).toBe(0);
+    }
+
+    const interleaved = [
+      '- [P1] Prior finding before validation',
+      'Location: shared/task-pair-brief.ts:10',
+      'Proposal: Keep finding prior to validation section.',
+      '',
+      'Validation:',
+      '- (P0) Existing login smoke passed',
+      '',
+      'Tests:',
+      '### 【P0-1】 Existing login smoke passed',
+      '',
+      'Next steps:',
+      '1. [P0-1] Schedule follow-up coverage',
+      '',
+      '## Findings',
+      '- [P0-2] Real defect after validation',
+      'Location: shared/task-pair-brief.ts:188',
+      'Proposal: Resume extraction under Findings.',
+      '',
+      'Issues:',
+      '- (P2-1) Real issue under Issues header',
+      'Proposal: Resume extraction under Issues.',
+    ].join('\n');
+
+    const extracted = extractAuditFindingsFromVerdict({
+      verb: 'REWORK',
+      counts: { P0: 1, P1: 1, P2: 1, P3: 0, P4: 0 },
+      judgement: 'consistent',
+      round: 2,
+      noticeText: interleaved,
+      fullNoticeText: interleaved,
+      auditDetails: parseTaskPairAuditDetails(interleaved),
+    }, ['P0']);
+    expect(extracted?.findings.map((f) => ({ severity: f.severity, summary: f.summary }))).toEqual([
+      { severity: 'P1', summary: 'Prior finding before validation' },
+      { severity: 'P0', summary: 'Real defect after validation' },
+      { severity: 'P2', summary: 'Real issue under Issues header' },
+    ]);
+    expect(extracted?.nextStep).toContain('Schedule follow-up coverage');
+  });
+
+  it('rejects glued numeric suffixes like [P42] and (P01) while keeping explicit delimited indexes', () => {
+    const invalidOnly = [
+      '[P42] Imported priority level',
+      '(P01) Numeric code label',
+      '【P42】 Fullwidth glued digits',
+      '（P01） Fullwidth paren glued digits',
+      'P42: Bare glued digits',
+      '1. [P42] Numbered glued digits',
+      '- (P01) Bullet glued digits',
+      '- [P5] Out of range priority',
+      '1. [P42-1] Invalid base level with suffix',
+    ].join('\n');
+
+    const zeroPass = extractAuditFindingsFromVerdict({
+      verb: 'PASS',
+      counts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 },
+      judgement: 'consistent',
+      round: 1,
+      noticeText: invalidOnly,
+      fullNoticeText: invalidOnly,
+      auditDetails: parseTaskPairAuditDetails(invalidOnly),
+    }, ['P0']);
+    expect(zeroPass?.findings).toEqual([]);
+
+    const mixedList = extractAuditFindingsFromVerdict({
+      verb: 'REWORK',
+      counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+      judgement: 'consistent',
+      round: 1,
+      noticeText: [
+        '1. [P42] Imported priority level',
+        '2. (P01) Numeric priority code',
+        '3. [P0 #1] Valid hash-indexed finding',
+        'Proposal: Keep delimited indexes valid.',
+      ].join('\n'),
+      fullNoticeText: [
+        '1. [P42] Imported priority level',
+        '2. (P01) Numeric priority code',
+        '3. [P0 #1] Valid hash-indexed finding',
+        'Proposal: Keep delimited indexes valid.',
+      ].join('\n'),
+    }, ['P0']);
+    expect(mixedList?.findings.map((f) => f.severity)).toEqual([undefined, undefined, 'P0']);
+  });
 });

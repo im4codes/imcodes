@@ -134,6 +134,7 @@ import {
   buildDoneReminderMessage,
   buildNoAuditorDoneNotice,
   buildPassDoneNoticeMessage,
+  buildPassExecutorNoticeMessage,
   buildReworkNoticeMessage,
   buildBrainReopenNoticeMessage,
   buildUntitledTaskTitleRequest,
@@ -2082,6 +2083,9 @@ export class TaskPairService {
             break;
           case 'closed_pair_notice':
             await sendTaskPairMessage(intent.to, pair.taskId, 'closed-pair', `${pair.taskId} is ${pair.status} -- only Brain can reopen it. Your marker was recorded but not applied.`);
+            break;
+          case 'pass_notice':
+            await sendTaskPairMessage(intent.to, pair.taskId, 'pass', buildPassExecutorNoticeMessage(pair, intent.counts));
             break;
           case 'rework_notice':
             await sendTaskPairMessage(intent.to, pair.taskId, 'rework', buildReworkNoticeMessage(pair, intent.counts));

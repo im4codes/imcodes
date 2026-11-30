@@ -177,12 +177,79 @@ export function buildParticipantRecoveryMessage(
   ].join('\n');
 }
 
+const MAX_VERDICT_RELAY_CHARS = 4000;
+
+function boundVerdictRelayText(lines: string[], maxChars = MAX_VERDICT_RELAY_CHARS): string[] {
+  const joined = lines.join('\n').trim();
+  if (!joined) return [];
+  if (joined.length <= maxChars) return joined.split('\n');
+  const marker = '\n...(truncated)';
+  const cut = joined.slice(0, Math.max(0, maxChars - marker.length)).trimEnd();
+  return `${cut}${marker}`.split('\n');
+}
+
+function formatVerdictRelayLines(pair: TaskPairState, mode: 'rework' | 'pass'): string[] {
+  const verdict = pair.lastVerdict;
+  if (!verdict) return [];
+  const summary = verdict.structuredDetails?.summary?.trim() || verdict.auditDetails?.summary?.trim();
+  const reason = verdict.structuredDetails?.reason?.trim() || verdict.auditDetails?.reason?.trim() || verdict.reason?.trim();
+  const findings = verdict.structuredDetails?.findings?.length
+    ? verdict.structuredDetails.findings
+    : (verdict.auditDetails?.findings ?? []);
+  const lines: string[] = [];
+  if (summary) lines.push(`Summary: ${summary}`);
+  if (reason && reason !== summary) lines.push(`Reason: ${reason}`);
+  const blockingSet = new Set(pair.blocking.map((lvl) => lvl.toUpperCase()));
+  const selectedFindings = mode === 'pass'
+    ? findings.filter((f) => !f.severity || !blockingSet.has(f.severity.toUpperCase()))
+    : findings;
+  if (selectedFindings.length > 0) {
+    if (mode === 'pass') lines.push('Non-blocking follow-ups:');
+    for (const f of selectedFindings.slice(0, 12)) {
+      const sev = f.severity ? `[${f.severity}] ` : '';
+      lines.push(`- ${sev}${f.summary ?? ''}`.trimEnd());
+      if (f.location) lines.push(`  Location: ${f.location}`);
+      if (f.invariant) lines.push(`  Invariant: ${f.invariant}`);
+      if (f.evidence) lines.push(`  Evidence: ${f.evidence}`);
+      if (f.proposal) lines.push(`  Proposal: ${f.proposal}`);
+      if (f.tradeoffs) lines.push(`  Trade-offs: ${f.tradeoffs}`);
+    }
+    if (selectedFindings.length > 12) {
+      lines.push(`...(${selectedFindings.length - 12} more finding(s) in audit record)`);
+    }
+  } else if (lines.length === 0) {
+    const rawFallback = (verdict.fullNoticeText ?? verdict.noticeText)?.trim();
+    if (rawFallback) lines.push(rawFallback);
+  }
+  return boundVerdictRelayText(lines, mode === 'pass' ? 2000 : MAX_VERDICT_RELAY_CHARS);
+}
+
 export function buildReworkNoticeMessage(pair: TaskPairState, counts: TaskPairSeverityCounts): string {
+  const relayLines = formatVerdictRelayLines(pair, 'rework');
+  const verdictLine = relayLines.length > 0
+    ? `Auditor ${pair.auditor} returned REWORK (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}).`
+    : `Auditor ${pair.auditor} returned REWORK (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}). Their findings are in their reply to you.`;
   return [
     header(pair),
-    `Auditor ${pair.auditor} returned REWORK (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}). Their findings are in their reply to you.`,
+    verdictLine,
+    ...relayLines,
     'Fix every blocking finding for its whole class (every affected instance, with a counterexample test), not as a point patch. Non-blocking findings are follow-ups.',
     `Then resend your validation to the auditor and write ${readyMarker(pair)} with the new head; the re-audit checks only the prior blocking classes plus regressions.`,
+    contracts(pair.blocking),
+  ].join('\n');
+}
+
+export function buildPassExecutorNoticeMessage(pair: TaskPairState, counts: TaskPairSeverityCounts): string {
+  const relayLines = formatVerdictRelayLines(pair, 'pass');
+  const auditor = pair.auditor ?? 'auditor';
+  const nextLine = pairHasNoWorktree(pair)
+    ? `Next: summarize your verified results for Brain in your closing reply, then write ${marker('DONE', pair.taskId)} (or wait for Brain's pair_next_round if your brief plans further rounds).`
+    : `Next: commit locally in the pair worktree (never push any branch), report the worktree path and HEAD to Brain, then write ${marker('DONE', pair.taskId)} (or wait for Brain's pair_next_round if your brief plans further rounds).`;
+  return [
+    header(pair),
+    `Auditor ${auditor} returned PASS (${formatTaskPairSeverityCounts(counts)}; blocking=${pair.blocking.join(',')}).`,
+    ...relayLines,
+    nextLine,
     contracts(pair.blocking),
   ].join('\n');
 }
@@ -501,7 +568,7 @@ export { marker as formatTaskPairMarker };
 export function buildNudgeMessage(pair: TaskPairState, side: 'executor' | 'auditor', unresolvedHint?: string): string {
   const lines = [header(pair)];
   if (side === 'auditor') {
-    lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, notify them via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`);
+    lines.push(`Audit pending for executor ${pair.executor}. Judge the executor's workspace and their reported validation, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor}, and do not repeat findings in your final reply after calling pair_verdict.`);
     lines.push(TASK_PAIR_AUDITOR_PROPOSAL_RULE);
     lines.push(TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE);
     lines.push(TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE);
@@ -536,7 +603,7 @@ export function buildAuditorHandoffMessage(pair: TaskPairState): string {
   return [
     header(pair),
     `You are now the auditor of this task for executor ${pair.executor} (round ${Math.max(1, pair.round)}; blocking=${pair.blocking.join(',')}).${previous}`,
-    `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, notify the executor via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+    `The material is the executor's workspace named on READY_FOR_AUDIT (a worktree at a head, or a task-directory path; relayed to you), plus the validation they send you. Judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor}, and do not repeat findings in your final reply after calling pair_verdict.`,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -579,7 +646,7 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
       `Audit request, round ${Math.max(1, pair.round)}, from executor ${pair.executor} (blocking=${pair.blocking.join(',')}).`,
       ...nonGitReviewLines(material),
       ...(warning ? [warning] : []),
-      `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, notify the executor via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+      `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor} (the daemon relays verdict findings automatically), and do not repeat findings in your final reply after calling pair_verdict.`,
       TASK_PAIR_AUDITOR_PROPOSAL_RULE,
       TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
       TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -598,7 +665,7 @@ export function buildAuditRequestMessage(pair: TaskPairState, material: Resolved
     `Audit request, round ${Math.max(1, pair.round)}, from executor ${pair.executor} (blocking=${pair.blocking.join(',')}).`,
     `${where}${material.source === 'workspace' ? ' (resolved by the daemon from the executor session)' : ''}`,
     ...(warning ? [warning] : []),
-    `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, notify the executor via send_im_message with every finding tagged [P0]..[P4], then submit pair_verdict or write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)}.`,
+    `Their validation (full suites for code) comes from them via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool. Judge by ${AUDIT_CONVERGENCE_CONTRACT_ID}, then submit pair_verdict ONCE with structured findings (or, only if pair_verdict is unavailable, write ${marker('PASS', pair.taskId, `blocking=${pair.blocking.join(',')}`)} or ${marker('REWORK', pair.taskId, `blocking=${pair.blocking.join(',')} p0=<n> ...`)} with findings in your final reply); do not send a duplicate send_im_message copy to ${pair.executor} (the daemon relays verdict findings automatically), and do not repeat findings in your final reply after calling pair_verdict.`,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,
@@ -916,8 +983,8 @@ export function buildAuditorAssignmentMessage(pair: TaskPairState): string {
     TASK_PAIR_TITLE_RULE,
     ...(pair.brief ? [pair.brief] : []),
     pair.workspaceKind === TASK_PAIR_WORKSPACE_NONE
-      ? `You are the auditor of this task for executor ${pair.executor}. This pair has NO workspace (Brain chose workspace=none): there is no worktree, directory, HEAD or diff. On READY_FOR_AUDIT the material is the report and evidence the executor sends you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}), re-check what you can of the evidence it names, and write PASS or REWORK with severity counts.`
-      : `You are the auditor of this task for executor ${pair.executor}. On READY_FOR_AUDIT the daemon relays their workspace (worktree and head, or task-directory path), and they send you their validation via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge that by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}) and write PASS or REWORK with severity counts.`,
+      ? `You are the auditor of this task for executor ${pair.executor}. This pair has NO workspace (Brain chose workspace=none): there is no worktree, directory, HEAD or diff. On READY_FOR_AUDIT the material is the report and evidence the executor sends you with the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge it by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}), re-check what you can of the evidence it names, and submit pair_verdict ONCE with structured findings (or PASS/REWORK markers if pair_verdict is unavailable) without duplicating findings via send_im_message or repeating them in your final reply.`
+      : `You are the auditor of this task for executor ${pair.executor}. On READY_FOR_AUDIT the daemon relays their workspace (worktree and head, or task-directory path), and they send you their validation via the IM.codes imcodes-memory MCP send_im_message (or send_message) tool; judge that by ${AUDIT_CONVERGENCE_CONTRACT_ID} (blocking=${pair.blocking.join(',')}) and submit pair_verdict ONCE with structured findings (or PASS/REWORK markers if pair_verdict is unavailable) without duplicating findings via send_im_message or repeating them in your final reply.`,
     TASK_PAIR_AUDITOR_PROPOSAL_RULE,
     TASK_PAIR_AUDITOR_VERDICT_FORMAT_RULE,
     TASK_PAIR_CONVERGENCE_CHECKPOINT_RULE,

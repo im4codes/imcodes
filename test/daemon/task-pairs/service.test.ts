@@ -1458,4 +1458,78 @@ describe('task-pair marker ingestion', () => {
       resetTransportQueueStoreForTests();
     }
   });
+
+  it('auto-relays structured REWORK findings and PASS notices to the executor without spurious auditor proposal nudges', async () => {
+    await say(BRAIN, `<!-- IMCODES_TASK DISPATCH T-relay executor=${EXEC} auditor=${AUD} title="Relay test" -->`);
+    await say(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T-relay path=/workspace/r1 -->');
+    sent = [];
+
+    service.applyMarker({
+      project: PROJECT,
+      writer: AUD,
+      marker: { verb: 'REWORK', knownVerb: 'REWORK', taskId: 'T-relay', attrs: { blocking: 'P0', p0: '1' } },
+      source: 'mcp',
+      turnText: '1 P0 defect remaining.',
+      structuredAuditDetails: {
+        summary: 'Blocking guard missing.',
+        findings: [{
+          severity: 'P0',
+          summary: 'Missing token guard',
+          location: 'src/auth.ts:12',
+          proposal: 'Reject expired tokens cleanly',
+        }],
+      },
+      now: Date.now(),
+      eventId: 'relay-rework-1',
+    });
+    await flush();
+
+    const reworkSent = sent.filter((item) => item.target === EXEC);
+    expect(reworkSent).toHaveLength(1);
+    expect(reworkSent[0]!.text).toContain('Summary: Blocking guard missing.');
+    expect(reworkSent[0]!.text).toContain('- [P0] Missing token guard');
+    expect(reworkSent[0]!.text).toContain('Proposal: Reject expired tokens cleanly');
+    expect(sent.filter((item) => item.target === AUD && item.id?.includes('auditor-proposal-nudge'))).toHaveLength(0);
+
+    await say(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T-relay path=/workspace/r2 -->');
+    sent = [];
+
+    service.applyMarker({
+      project: PROJECT,
+      writer: AUD,
+      marker: { verb: 'PASS', knownVerb: 'PASS', taskId: 'T-relay', attrs: { blocking: 'P0', p2: '1' } },
+      source: 'mcp',
+      turnText: 'Clean pass with 1 P2 note.',
+      structuredAuditDetails: {
+        summary: 'All P0 invariants verified.',
+        findings: [{
+          severity: 'P2',
+          summary: 'Optional comment cleanup',
+          proposal: 'Trim stale comment',
+        }],
+      },
+      now: Date.now(),
+      eventId: 'relay-pass-1',
+    });
+    await flush();
+
+    const passSent = sent.filter((item) => item.target === EXEC && item.id?.includes(':pass:'));
+    expect(passSent).toHaveLength(1);
+    expect(passSent[0]!.text).toContain('Summary: All P0 invariants verified.');
+    expect(passSent[0]!.text).toContain('Non-blocking follow-ups:');
+    expect(passSent[0]!.text).toContain('- [P2] Optional comment cleanup');
+    expect(passSent[0]!.text).toContain('<!-- IMCODES_TASK DONE T-relay -->');
+
+    // Duplicate PASS does not emit a second pass_notice to executor.
+    service.applyMarker({
+      project: PROJECT,
+      writer: AUD,
+      marker: { verb: 'PASS', knownVerb: 'PASS', taskId: 'T-relay', attrs: { blocking: 'P0' } },
+      source: 'mcp',
+      now: Date.now(),
+      eventId: 'relay-pass-dup',
+    });
+    await flush();
+    expect(sent.filter((item) => item.target === EXEC && item.id?.includes(':pass:'))).toHaveLength(1);
+  });
 });

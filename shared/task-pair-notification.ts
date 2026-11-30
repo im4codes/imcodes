@@ -122,11 +122,57 @@ function inferStatus(verb: TaskPairVerb, status: TaskPairStatus | undefined): Ta
 }
 
 const DETAIL_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?<label>invariant|violat(?:es|ed|ion)|violation\s+of\s+invariant|invariant\s+violated|违反不变量|不变量|location|位置|file(?:\s*\/\s*function)?|function|文件(?:路径|位置)?|evidence(?:\s*\/\s*repro(?:duction)?)?|证据|repro(?:duction)?|复现|proposal|recommendation|auditor\s+proposal|suggest(?:ed)?\s+(?:solution|fix)|solution|fix|建议(?:方案)?|修复(?:建议|方案)?|建议|trade[- ]?offs?|权衡|validation(?:\s+summary)?|验证(?:摘要)?|tests?|suite|next step|next steps|下一步|reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(?<value>.*)$/iu;
-const FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:.*?(?:REWORK|PASS|finding|发现|问题|audit|审计|第[0-9一二三四五六七八九十]+轮.*?)\s*[:：]\s*)?(?:\*\*|__)?(?:finding\s*)?(?:(?:\[|【)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\)|）))(?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
-const BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])(?:\s*[-#.]\s*\d{1,3}|(?:\s+#\d{1,3}))?(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
+const FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:.*?(?:REWORK|PASS|finding|发现|问题|audit|审计|第[0-9一二三四五六七八九十]+轮.*?)\s*[:：]\s*)?(?:\*\*|__)?(?:finding\s*)?(?:(?:\[|【)\s*(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\s*(?:\)|）))(?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
+const BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
 const FINDING_WORD_RE = /^\s*(?:[-*•]\s*)?(?:finding|发现|问题|主要问题)\s*[:：]?\s*(.*)$/iu;
 const SUMMARY_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:summary|audit summary|摘要|审计摘要|总体评价|评估|结论)(?:\*\*|__)?\s*[:：]\s*(.*)$/iu;
 const METADATA_LINE_RE = /^\s*(?:\[IM\.codes task\b|<!--|\s*Audited\s+pair\b|\b(?:status|round|executor|auditor|verdict|blocking)\s*[:=])/iu;
+
+export const AUDIT_NON_FINDING_SECTION_RE = /^(?:verification|validation|checks?|tests?|test\s+results?|evidence\s+summary|acceptance|conclusion|result|summary|next\s+steps?|验证(?:结果|摘要|情况)?|检查(?:项|结果)?|测试(?:结果|通过)?|结论|总结|下一步)$/iu;
+export const AUDIT_FINDING_SECTION_RE = /^(?:findings?|issues?|problems?|defects?|bugs?|rework\s+items?|audit\s+findings?|blocking\s+findings?|review\s+findings?|发现(?:的问题)?|问题(?:清单|列表)?|缺陷|审计发现|返工(?:项|原因))$/iu;
+
+export function classifyAuditSectionLine(line: string):
+  | { kind: 'non_finding'; key: string; isHeading: boolean; section: 'validation' | 'nextStep' | 'summary' | null }
+  | { kind: 'finding'; key: string; isHeading: boolean }
+  | { kind: 'other_heading'; key: string }
+  | { kind: 'rule' }
+  | undefined {
+  if (/^[-*_]{3,}$/u.test(line)) return { kind: 'rule' };
+  const headingMatch = line.match(/^#{1,6}\s+(.+)$/u);
+  const rawContent = headingMatch ? headingMatch[1] : line;
+  const stripped = rawContent
+    .replace(/\*\*([^\n]*?)\*\*/gu, '$1')
+    .replace(/^__|__$/gu, '')
+    .replace(/[ \t]+/gu, ' ')
+    .trim();
+  if (!stripped) return undefined;
+  const withoutColon = stripped.replace(/[:：]+$/u, '').trim();
+  const isStandaloneHeader = Boolean(headingMatch)
+    || /[:：]$/u.test(stripped)
+    || /^(?:verification|validation|checks?|tests?|test\s+results?|evidence\s+summary|acceptance|conclusion|next\s+steps?|findings?|issues?|problems?|defects?|bugs?|audit\s+findings?|blocking\s+findings?|review\s+findings?|验证(?:结果|摘要|情况)?|检查(?:项|结果)?|测试(?:结果|通过)?|下一步|发现(?:的问题)?|问题(?:清单|列表)?|缺陷|审计发现)$/iu.test(withoutColon);
+  if (isStandaloneHeader) {
+    if (AUDIT_FINDING_SECTION_RE.test(withoutColon)) {
+      return { kind: 'finding', key: stripped, isHeading: Boolean(headingMatch) };
+    }
+    if (AUDIT_NON_FINDING_SECTION_RE.test(withoutColon)) {
+      if (!headingMatch && /^(?:summary|audit summary|摘要|审计摘要|总体评价|评估|结论)$/iu.test(withoutColon)) {
+        return undefined;
+      }
+      const section = /next\s*step|下一步/iu.test(withoutColon)
+        ? 'nextStep'
+        : /verification|validation|check|test|evidence|验证|检查|测试/iu.test(withoutColon)
+          ? 'validation'
+          : /summary|conclusion|结论|总结/iu.test(withoutColon)
+            ? 'summary'
+            : null;
+      return { kind: 'non_finding', key: stripped, isHeading: Boolean(headingMatch), section };
+    }
+  }
+  if (headingMatch) {
+    return { kind: 'other_heading', key: stripped };
+  }
+  return undefined;
+}
 
 function cleanDetailText(value: unknown, max = 2000): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -155,6 +201,8 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
   const findings: TaskPairAuditFinding[] = [];
   let current: TaskPairAuditFinding | undefined;
   let currentField: keyof TaskPairAuditFinding | undefined;
+  let inNonFindingSection = false;
+  let topLevelSection: 'validation' | 'nextStep' | null = null;
   let summary: string | undefined;
   const validation: string[] = [];
   const nextSteps: string[] = [];
@@ -166,24 +214,64 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
       currentField = undefined;
       continue;
     }
-    const findingMatch = line.match(FINDING_RE);
-    const bareMatch = findingMatch ? null : line.match(BARE_FINDING_RE);
-    const findingWord = (findingMatch || bareMatch) ? null : line.match(FINDING_WORD_RE);
-    if (findingMatch || bareMatch || findingWord) {
-      const severity = (findingMatch ? (findingMatch[1] ?? findingMatch[2]) : bareMatch?.[1])?.toUpperCase();
-      const rawSummary = findingMatch ? findingMatch[3] : (bareMatch?.[2] ?? findingWord?.[1]);
-      current = { ...(severity ? { severity } : {}) };
-      const initial = cleanDetailText(rawSummary);
-      if (initial) current.summary = initial;
-      findings.push(current);
-      currentField = 'summary';
-      continue;
-    }
     const summaryMatch = line.match(SUMMARY_RE);
     if (summaryMatch) {
       summary = cleanDetailText(summaryMatch[1]);
+      current = undefined;
       currentField = undefined;
+      inNonFindingSection = false;
+      topLevelSection = null;
       continue;
+    }
+    const sectionInfo = classifyAuditSectionLine(line);
+    if (sectionInfo) {
+      if (sectionInfo.kind === 'finding') {
+        inNonFindingSection = false;
+        topLevelSection = null;
+        current = undefined;
+        currentField = undefined;
+        continue;
+      }
+      if (sectionInfo.kind === 'non_finding') {
+        inNonFindingSection = true;
+        topLevelSection = sectionInfo.section === 'validation'
+          ? 'validation'
+          : sectionInfo.section === 'nextStep'
+            ? 'nextStep'
+            : null;
+        current = undefined;
+        currentField = undefined;
+        continue;
+      }
+      if (sectionInfo.kind === 'rule' || inNonFindingSection) {
+        current = undefined;
+        currentField = undefined;
+        if (sectionInfo.kind === 'other_heading') {
+          const headingText = cleanDetailText(sectionInfo.key);
+          if (headingText) {
+            if (topLevelSection === 'validation') validation.push(headingText);
+            else if (topLevelSection === 'nextStep') nextSteps.push(headingText);
+            else unlabelledProse.push(headingText);
+          }
+        }
+        continue;
+      }
+    }
+    if (!inNonFindingSection) {
+      const findingMatch = line.match(FINDING_RE);
+      const bareMatch = findingMatch ? null : line.match(BARE_FINDING_RE);
+      const findingWord = (findingMatch || bareMatch) ? null : line.match(FINDING_WORD_RE);
+      if (findingMatch || bareMatch || findingWord) {
+        const severity = (findingMatch ? (findingMatch[1] ?? findingMatch[2]) : bareMatch?.[1])?.toUpperCase();
+        const rawSummary = findingMatch ? findingMatch[3] : (bareMatch?.[2] ?? findingWord?.[1]);
+        current = { ...(severity ? { severity } : {}) };
+        const initial = cleanDetailText(rawSummary);
+        if (initial) current.summary = initial;
+        findings.push(current);
+        currentField = 'summary';
+        topLevelSection = null;
+        continue;
+      }
     }
     const labelled = line.match(DETAIL_FIELD_RE);
     if (labelled) {
@@ -194,9 +282,31 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
       if (current && /evidence|repro|证据|复现/iu.test(label)) { setFindingField(current, 'evidence', value); currentField = 'evidence'; continue; }
       if (current && /proposal|recommend|solution|fix|建议|修复/iu.test(label)) { setFindingField(current, 'proposal', value); currentField = 'proposal'; continue; }
       if (current && /trade|权衡/iu.test(label)) { setFindingField(current, 'tradeoffs', value); currentField = 'tradeoffs'; continue; }
-      if (/validation|验证|tests?|suite/iu.test(label)) validation.push(value);
-      else if (/next step|下一步/iu.test(label)) nextSteps.push(value);
-      else if (/reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见/iu.test(label)) reasons.push(value);
+      if (/validation|验证|tests?|suite/iu.test(label)) {
+        current = undefined;
+        currentField = undefined;
+        inNonFindingSection = true;
+        topLevelSection = 'validation';
+        if (value.trim()) validation.push(value);
+      } else if (/next step|下一步/iu.test(label)) {
+        current = undefined;
+        currentField = undefined;
+        inNonFindingSection = true;
+        topLevelSection = 'nextStep';
+        if (value.trim()) nextSteps.push(value);
+      } else if (/reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见/iu.test(label)) {
+        current = undefined;
+        currentField = undefined;
+        topLevelSection = null;
+        if (value.trim()) reasons.push(value);
+      }
+      continue;
+    }
+    if (sectionInfo?.kind === 'other_heading') {
+      current = undefined;
+      currentField = undefined;
+      const headingText = cleanDetailText(sectionInfo.key);
+      if (headingText) unlabelledProse.push(headingText);
       continue;
     }
     if (current && currentField && currentField !== 'severity') {
@@ -208,7 +318,11 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
     }
     if (!METADATA_LINE_RE.test(line) && !line.startsWith('```')) {
       const prose = cleanDetailText(line);
-      if (prose) unlabelledProse.push(prose);
+      if (prose) {
+        if (topLevelSection === 'validation') validation.push(prose);
+        else if (topLevelSection === 'nextStep') nextSteps.push(prose);
+        else unlabelledProse.push(prose);
+      }
     }
   }
   if (!summary && unlabelledProse.length > 0) {

@@ -311,5 +311,64 @@ describe('multi-pair aggregate Brain digest notices', () => {
     const nonFindingOnly = parseTaskPairAuditDetails('Pass rate 100% under P0 budget constraint and P5 note.');
     expect(nonFindingOnly?.findings ?? []).toEqual([]);
   });
+
+  it('skips tagged items inside Validation/Tests/Next steps sections and resumes at Findings/Issues while preserving summaries', () => {
+    for (const block of [
+      'Validation:\n- (P0) Existing login smoke passed',
+      'Tests:\n### 【P0-1】 Existing login smoke passed',
+      'Next steps:\n1. [P0-1] Schedule follow-up coverage',
+      '## Validation\n- (P0) Existing login smoke passed\n\n### Tests\n### 【P0-1】 Smoke passed\n\n## Next steps\n1. [P0-1] Schedule follow-up',
+    ]) {
+      const parsed = parseTaskPairAuditDetails(block);
+      expect(parsed?.findings ?? []).toEqual([]);
+    }
+
+    const interleaved = parseTaskPairAuditDetails([
+      '- [P1] Prior finding before validation',
+      'Location: shared/task-pair-notification.ts:10',
+      'Proposal: Keep pre-validation finding.',
+      'Validation:',
+      '- (P0) Existing login smoke passed',
+      'Tests:',
+      '### 【P0-1】 Existing login smoke passed',
+      'Next steps:',
+      '1. [P0-1] Schedule follow-up coverage',
+      '## Findings',
+      '1. [P0-2] Defect after Findings heading',
+      'Proposal: Restore finding parsing.',
+      'Issues:',
+      '- (P2-1) Issue after Issues header',
+      'Proposal: Restore finding parsing under Issues.',
+    ].join('\n'));
+
+    expect(interleaved?.findings.map((f) => ({ severity: f.severity, summary: f.summary }))).toEqual([
+      { severity: 'P1', summary: 'Prior finding before validation' },
+      { severity: 'P0', summary: 'Defect after Findings heading' },
+      { severity: 'P2', summary: 'Issue after Issues header' },
+    ]);
+    expect(interleaved?.validation).toContain('Existing login smoke passed');
+    expect(interleaved?.nextStep).toContain('Schedule follow-up coverage');
+  });
+
+  it('rejects delimiterless numeric suffixes like [P42] and (P01) while preserving [P0-1] and 【P0 #2】', () => {
+    const parsed = parseTaskPairAuditDetails([
+      '[P42] Imported priority level',
+      '(P01) Numeric code label',
+      '【P42】 Fullwidth glued digits',
+      '（P01） Fullwidth paren glued digits',
+      'P42: Bare glued digits',
+      '1. [P42] Numbered glued digits',
+      '- (P01) Bullet glued digits',
+      '- [P5] Out of range level',
+      '- [P42-1] Invalid base level',
+      '- [P0-1] Valid dashed finding',
+      '- 【P1 #2】 Valid hash-indexed finding',
+    ].join('\n'));
+
+    expect(parsed?.findings.map((f) => ({ severity: f.severity, summary: f.summary }))).toEqual([
+      { severity: 'P0', summary: 'Valid dashed finding' },
+      { severity: 'P1', summary: 'Valid hash-indexed finding' },
+    ]);
+  });
 });
 

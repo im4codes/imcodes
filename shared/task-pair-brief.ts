@@ -7,6 +7,11 @@ import {
   type GlobalTaskAuditSummary,
 } from './global-task-mode.js';
 import { isAppliedVerdict, type TaskPairAuditFinding, type TaskPairLastVerdict } from './task-pair.js';
+import {
+  AUDIT_FINDING_SECTION_RE,
+  AUDIT_NON_FINDING_SECTION_RE,
+  classifyAuditSectionLine,
+} from './task-pair-notification.js';
 
 export const TASK_PAIR_BRIEF_MSG = {
   REQUEST: 'task_pair.brief_request',
@@ -68,17 +73,15 @@ export interface TaskPairBriefResponse {
   error?: TaskPairBriefError | string;
 }
 
-const AUDIT_TAGGED_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:(?:REWORK|PASS|finding|发现|问题|audit|审计)\s*[:：]\s*)?(?:finding\s*)?(?:(?:\[|【)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\)|）))(?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
-const AUDIT_BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])(?:\s*[-#.]\s*\d{1,3}|(?:\s+#\d{1,3}))?(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
+const AUDIT_TAGGED_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*)|(?:第[0-9一二三四五六七八九十]+[条项个]?\s*))*(?:\*\*|__)?(?:(?:REWORK|PASS|finding|发现|问题|audit|审计)\s*[:：]\s*)?(?:finding\s*)?(?:(?:\[|【)\s*(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\s*(?:\)|）))(?:\*\*|__)?\s*[:：\-—]?\s*(.*)$/iu;
+const AUDIT_BARE_FINDING_RE = /^\s*(?:(?:\d+[.)、]\s*)|(?:[-*•]\s*)|(?:#{1,6}\s*))?(?:\*\*|__)?\b(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?(?:\*\*|__)?\s*[:：\-—]\s*(.*)$/iu;
 const AUDIT_NUMBERED_ITEM_RE = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(\d{1,3})[.)、](?:\*\*|__)?\s+(.+)$/u;
 const AUDIT_BULLET_ITEM_RE = /^\s*[-*•]\s+(.+)$/u;
 const AUDIT_HEADING_OR_RULE_RE = /^\s*(?:#{1,6}\s+\S|[-*_]{3,}\s*$)/u;
-const AUDIT_NON_FINDING_SECTION_RE = /^(?:verification|validation|checks?|tests?|test\s+results?|evidence\s+summary|acceptance|conclusion|result|summary|next\s+steps?|验证(?:结果|摘要|情况)?|检查(?:项|结果)?|测试(?:结果|通过)?|结论|总结|下一步)$/iu;
-const AUDIT_FINDING_SECTION_RE = /^(?:findings?|issues?|problems?|defects?|bugs?|rework\s+items?|audit\s+findings?|blocking\s+findings?|review\s+findings?|发现(?:的问题)?|问题(?:清单|列表)?|缺陷|审计发现|返工(?:项|原因))$/iu;
 const AUDIT_SUMMARY_LINE_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:summary|audit summary|摘要|审计摘要|总体评价|评估|结论)(?:\*\*|__)?\s*[:：]\s*(.*)$/iu;
 const AUDIT_FIELD_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?<label>invariant|violat(?:es|ed|ion)|violation\s+of\s+invariant|invariant\s+violated|违反不变量|不变量|location|位置|file(?:\s*\/\s*function)?|function|文件(?:路径|位置)?|evidence(?:\s*\/\s*repro(?:duction)?)?|证据|repro(?:duction)?|复现|proposal|recommendation|auditor\s+proposal|suggest(?:ed)?\s+(?:solution|fix)|solution|fix|建议(?:方案)?|修复(?:建议|方案)|建议|trade[- ]?offs?|权衡|validation(?:\s+summary)?|验证(?:摘要)?|tests?|suite|next step|next steps|下一步|reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见)(?:\*\*|__)?\s*[:：]\s*(?:\*\*|__)?(?<value>.*)$/iu;
 const AUDIT_METADATA_LINE_RE = /^\s*(?:\[IM\.codes task\b|<!--|Audited\s+pair\b|(?:status|round|executor|auditor|verdict|blocking)\s*[:=])/iu;
-const AUDIT_INLINE_SEVERITY_RE = /(?:(?:\[|【)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:\s*[-#.]?\s*\d{1,3})?\s*(?:\)|）)|\b(P[0-4])(?=(?:\s*[-#.]?\s*\d{1,3})?\b))/iu;
+const AUDIT_INLINE_SEVERITY_RE = /(?:(?:\[|【)\s*(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\s*(?:\]|】)|(?:\(|（)\s*(P[0-4])(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\s*(?:\)|）)|\b(P[0-4])(?=(?:(?:\s*[-#.]\s*|\s+#?)\d{1,3})?\b))/iu;
 
 type AuditFindingFieldKey = keyof Omit<GlobalTaskAuditFindingItem, 'index' | 'blocking' | 'severity'>;
 type AuditDraftFinding = Omit<GlobalTaskAuditFindingItem, 'index' | 'blocking'> & { hasExplicitTag?: boolean };
@@ -185,21 +188,6 @@ function parseUntruncatedTextAudit(rawText: string): {
 
     const leadingSpaces = rawLine.match(/^([ \t]*)/u)?.[1].replace(/\t/gu, '  ').length ?? 0;
 
-    const taggedMatch = line.match(AUDIT_TAGGED_FINDING_RE);
-    const bareMatch = taggedMatch ? null : line.match(AUDIT_BARE_FINDING_RE);
-    if (taggedMatch || bareMatch) {
-      const severity = (taggedMatch ? (taggedMatch[1] ?? taggedMatch[2]) : bareMatch![1])?.toUpperCase();
-      const body = cleanUntruncatedText(taggedMatch ? taggedMatch[3] : bareMatch![2]) ?? '';
-      current = { ...(severity ? { severity } : {}), summary: body, hasExplicitTag: true };
-      findings.push(current);
-      currentField = 'summary';
-      pendingBlankLine = false;
-      sawEmptyHeaderField = !body || body.endsWith(':');
-      inNonFindingSection = false;
-      topLevelSection = null;
-      continue;
-    }
-
     const summaryMatch = line.match(AUDIT_SUMMARY_LINE_RE);
     if (summaryMatch) {
       const val = cleanUntruncatedText(summaryMatch[1]);
@@ -211,6 +199,59 @@ function parseUntruncatedTextAudit(rawText: string): {
       inNonFindingSection = false;
       topLevelSection = 'summary';
       continue;
+    }
+
+    const sectionInfo = classifyAuditSectionLine(line);
+    if (sectionInfo) {
+      if (sectionInfo.kind === 'finding') {
+        current = undefined;
+        currentField = undefined;
+        pendingBlankLine = false;
+        sawEmptyHeaderField = false;
+        inNonFindingSection = false;
+        topLevelSection = null;
+        if (sectionInfo.isHeading) proseLines.push(sectionInfo.key);
+        continue;
+      }
+      if (sectionInfo.kind === 'non_finding') {
+        current = undefined;
+        currentField = undefined;
+        pendingBlankLine = false;
+        sawEmptyHeaderField = false;
+        inNonFindingSection = true;
+        topLevelSection = sectionInfo.section === 'nextStep'
+          ? 'nextStep'
+          : sectionInfo.section === 'summary'
+            ? 'summary'
+            : null;
+        if (sectionInfo.isHeading) proseLines.push(sectionInfo.key);
+        continue;
+      }
+      if (sectionInfo.kind === 'rule' || inNonFindingSection) {
+        current = undefined;
+        currentField = undefined;
+        pendingBlankLine = false;
+        sawEmptyHeaderField = false;
+        topLevelSection = null;
+        if (sectionInfo.kind === 'other_heading') proseLines.push(sectionInfo.key);
+        continue;
+      }
+    }
+
+    if (!inNonFindingSection) {
+      const taggedMatch = line.match(AUDIT_TAGGED_FINDING_RE);
+      const bareMatch = taggedMatch ? null : line.match(AUDIT_BARE_FINDING_RE);
+      if (taggedMatch || bareMatch) {
+        const severity = (taggedMatch ? (taggedMatch[1] ?? taggedMatch[2]) : bareMatch![1])?.toUpperCase();
+        const body = cleanUntruncatedText(taggedMatch ? taggedMatch[3] : bareMatch![2]) ?? '';
+        current = { ...(severity ? { severity } : {}), summary: body, hasExplicitTag: true };
+        findings.push(current);
+        currentField = 'summary';
+        pendingBlankLine = false;
+        sawEmptyHeaderField = !body || body.endsWith(':');
+        topLevelSection = null;
+        continue;
+      }
     }
 
     const labelled = line.match(AUDIT_FIELD_RE);
