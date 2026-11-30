@@ -25,12 +25,33 @@ import {
   resolveAuthorizedFullServersForUser,
 } from '../db/global-task-summaries.js';
 import {
+  claimCloudDocLiveOpDispatchCas,
   deleteCloudDocLiveSocket,
   deleteCloudDocLiveSocketsForConn,
+  expirePendingCloudDocLiveOpCas,
+  findCloudDocLiveOpByOpId,
+  getCloudDocEditorSessionById,
+  listActiveCloudDocEditorSessions,
+  markDispatchedCloudDocLiveOpOutcomeUnknownCas,
   parseCloudDocVersion,
+  rejectCloudDocLiveOpCas,
   resolveCloudDocAccess,
   upsertCloudDocLiveSocket,
 } from '../db/cloud-docs.js';
+import {
+  CLOUD_DOC_LIVE_OP_ACK_TIMEOUT_MS,
+  CLOUD_DOC_LIVE_OP_SWEEP_INTERVAL_MS,
+} from '../../../shared/cloud-docs.js';
+import {
+  buildExpiredOpResultJson,
+  buildRejectedOpResultJson,
+  reconcileStaleCloudDocLiveOps,
+  recordLiveClientAckAndMaybeFinalize,
+  verifyCloudDocEditorSessionToken,
+} from './cloud-doc-live-ops.js';
+import { triggerOnlyOfficeForcesave } from './onlyoffice-command.js';
+import type { Env } from '../env.js';
+import type { CloudDocStorage } from '../storage/cloud-doc-storage.js';
 import { getDocumentShareById, resolveEffectiveDocumentAccess } from '../db/document-sharing.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import logger from '../util/logger.js';
@@ -38,6 +59,8 @@ import logger from '../util/logger.js';
 interface CloudDocSubMeta {
   editorGeneration: number;
   editorSessionKey: string | null;
+  editorSessionToken: string | null;
+  editorRoomId: string | null;
   engine: string | null;
   mode: string | null;
 }
@@ -124,6 +147,29 @@ type GlobalTaskNotifyEnvelope =
   }
   | { kind: 'access_changed'; userId?: string; serverId?: string; ts: number }
   | ({ kind: 'cloud_doc_updated' } & CloudDocUpdatedEvent)
+  | {
+    kind: 'cloud_doc_live_op_dispatch';
+    opId: string;
+    docId: string;
+    actorUserId: string;
+    targetPodId: string;
+    targetConnId: string;
+    editorSessionKey: string;
+    editorRoomId: string;
+    editorGeneration: number;
+    sheetName: string;
+    cellRef: string;
+    value: string | number;
+    dispatchDeadlineAt: number;
+    ts: number;
+  }
+  | {
+    kind: 'cloud_doc_live_op_event';
+    opId: string;
+    docId: string;
+    status: string;
+    ts: number;
+  }
   | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
 const RECONNECT_INITIAL_MS = 1000;
@@ -192,6 +238,15 @@ export class GlobalTaskHub {
     end(): Promise<void>;
   } | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private liveOpSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private liveOpConfig: {
+    db: Database;
+    storage: CloudDocStorage;
+    env?: Env;
+    onTriggerForcesave?: (documentKey: string, opId: string) => Promise<void>;
+    onBeforeDispatchSend?: (opId: string) => Promise<boolean>;
+  } | null = null;
+  private liveOpWaiters = new Map<string, Set<(status: string) => void>>();
   private reconnectAttempts = 0;
   private hasConnectedPgBefore = false;
   private running = false;
@@ -201,8 +256,56 @@ export class GlobalTaskHub {
   private db: Database | undefined;
   private pushStreamTarget: PushStreamHub;
 
-  constructor(options?: { pushStreamHub?: PushStreamHub }) {
+  constructor(options?: { pushStreamHub?: PushStreamHub; podId?: string }) {
     this.pushStreamTarget = options?.pushStreamHub ?? pushStreamHub;
+    if (options?.podId) {
+      (this as unknown as { podId: string }).podId = options.podId;
+    }
+  }
+
+  get currentPodId(): string {
+    return this.podId;
+  }
+
+  configureCloudDocLiveOps(cfg: {
+    db: Database;
+    storage: CloudDocStorage;
+    env?: Env;
+    onTriggerForcesave?: (documentKey: string, opId: string) => Promise<void>;
+    onBeforeDispatchSend?: (opId: string) => Promise<boolean>;
+  }): void {
+    this.liveOpConfig = cfg;
+    if (!this.db) this.db = cfg.db;
+    if (this.running && !this.liveOpSweepTimer) {
+      this.startLiveOpSweepTimer();
+    }
+  }
+
+  private startLiveOpSweepTimer(): void {
+    if (this.liveOpSweepTimer) return;
+    this.liveOpSweepTimer = setInterval(() => {
+      void this.runCloudDocLiveOpSweep().catch((err) => {
+        logger.warn({ err }, 'Cloud doc live ops sweep failed');
+      });
+    }, CLOUD_DOC_LIVE_OP_SWEEP_INTERVAL_MS);
+    this.liveOpSweepTimer.unref?.();
+  }
+
+  async runCloudDocLiveOpSweep(): Promise<void> {
+    if (!this.liveOpConfig) return;
+    const transitioned = await reconcileStaleCloudDocLiveOps(
+      this.liveOpConfig.db,
+      this.liveOpConfig.storage,
+      null,
+      this.liveOpConfig.env,
+    );
+    for (const row of transitioned) {
+      await this.notifyCloudDocLiveOpEvent(this.liveOpConfig.db, {
+        opId: row.op_id,
+        docId: row.doc_id,
+        status: row.status,
+      });
+    }
   }
 
   setServerDocAccessVerifier(verifier: ServerDocAccessVerifier | null): void {
@@ -219,8 +322,11 @@ export class GlobalTaskHub {
 
   async start(connectionString?: string, db?: Database): Promise<void> {
     this.connectionString = connectionString;
-    this.db = db;
+    if (db) this.db = db;
     this.running = true;
+    if (this.liveOpConfig) {
+      this.startLiveOpSweepTimer();
+    }
     const gen = ++this.startGeneration;
     if (!connectionString) {
       this.pgListening = false;
@@ -236,6 +342,10 @@ export class GlobalTaskHub {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.liveOpSweepTimer) {
+      clearInterval(this.liveOpSweepTimer);
+      this.liveOpSweepTimer = null;
     }
     const client = this.listenerClient;
     this.listenerClient = null;
@@ -381,6 +491,10 @@ export class GlobalTaskHub {
           editorSessionKey: typeof msg.editorSessionKey === 'string' && msg.editorSessionKey.trim()
             ? msg.editorSessionKey.trim()
             : null,
+          editorSessionToken: typeof msg.editorSessionToken === 'string' && msg.editorSessionToken.trim()
+            ? msg.editorSessionToken.trim()
+            : null,
+          editorRoomId: null,
           engine: typeof msg.engine === 'string' ? msg.engine : null,
           mode: typeof msg.mode === 'string' ? msg.mode : null,
         };
@@ -394,6 +508,20 @@ export class GlobalTaskHub {
         if (!docId) return;
         sub.docSubs.delete(docId);
         void deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
+        return;
+      }
+      if (msg.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK) {
+        const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
+        const opId = typeof msg.opId === 'string' ? msg.opId.trim() : '';
+        const editorGeneration = typeof msg.editorGeneration === 'number' && Number.isFinite(msg.editorGeneration)
+          ? Math.trunc(msg.editorGeneration)
+          : -1;
+        const applied = msg.applied === true;
+        const reason = typeof msg.reason === 'string' && msg.reason.trim() ? msg.reason.trim() : undefined;
+        if (!docId || !opId || editorGeneration < 0) return;
+        void this.handleDocLiveAck(sub, { docId, opId, editorGeneration, applied, reason }).catch((err) => {
+          logger.warn({ err, userId, docId, opId }, 'Failed handling cloud_doc.live_ack');
+        });
       }
     });
 
@@ -451,8 +579,41 @@ export class GlobalTaskHub {
       return;
     }
     if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
-    sub.docSubs.set(docId, meta);
     const now = Date.now();
+    let verifiedRoomId: string | null = null;
+    let verifiedSessionKey: string | null = meta.editorSessionKey;
+    if (meta.editorSessionToken && live.role === 'editor' && meta.mode === 'edit') {
+      const claims = verifyCloudDocEditorSessionToken(
+        meta.editorSessionToken,
+        this.liveOpConfig?.env?.JWT_SIGNING_KEY,
+      );
+      if (
+        claims
+        && claims.docId === docId
+        && claims.userId === sub.userId
+        && (!meta.editorSessionKey || claims.sessionKey === meta.editorSessionKey)
+      ) {
+        const sessionRow = await getCloudDocEditorSessionById(
+          sub.db,
+          claims.docId,
+          claims.sessionKey,
+          claims.sessionId,
+        ).catch(() => null);
+        if (
+          sessionRow
+          && sessionRow.status !== 'closed'
+          && Number(sessionRow.expires_at) > now
+          && sessionRow.room_id === claims.roomId
+        ) {
+          verifiedRoomId = sessionRow.room_id;
+          verifiedSessionKey = verifiedSessionKey ?? claims.sessionKey;
+        }
+      }
+    }
+    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
+    meta.editorRoomId = verifiedRoomId;
+    meta.editorSessionKey = verifiedSessionKey;
+    sub.docSubs.set(docId, meta);
     await upsertCloudDocLiveSocket(sub.db, {
       docId,
       podId: this.podId,
@@ -461,6 +622,7 @@ export class GlobalTaskHub {
       role: live.role,
       editorGeneration: meta.editorGeneration,
       editorSessionKey: meta.editorSessionKey,
+      editorRoomId: verifiedRoomId,
       engine: meta.engine,
       mode: meta.mode,
       expiresAt: now + 4 * 3600_000,
@@ -471,6 +633,7 @@ export class GlobalTaskHub {
       docId,
       docVersion: live.docVersion,
       saveSeq: live.saveSeq,
+      ...(verifiedRoomId ? { editorRoomId: verifiedRoomId } : {}),
     });
   }
 
@@ -989,6 +1152,16 @@ export class GlobalTaskHub {
       return;
     }
 
+    if (parsed.kind === 'cloud_doc_live_op_dispatch' && parsed.opId) {
+      await this.handleLiveOpDispatchEnvelope(parsed, dbOverride);
+      return;
+    }
+
+    if (parsed.kind === 'cloud_doc_live_op_event' && parsed.opId) {
+      this.resolveLiveOpWaiters(parsed.opId, parsed.status);
+      return;
+    }
+
     if (parsed.kind === 'server_doc_updated' && parsed.serverId && parsed.path) {
       await this.broadcastServerDocUpdated(parsed, dbOverride);
     }
@@ -1011,6 +1184,315 @@ export class GlobalTaskHub {
     await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
     if (!this.pgListening) {
       await this.broadcastCloudDocUpdated(envelope, activeDb ?? undefined);
+    }
+  }
+
+  private resolveLiveOpWaiters(opId: string, status: string): void {
+    const listeners = this.liveOpWaiters.get(opId);
+    if (!listeners || listeners.size === 0) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener(status);
+      } catch {
+        // Ignore listener error
+      }
+    }
+  }
+
+  subscribeLiveOpEvent(opId: string, listener: (status: string) => void): () => void {
+    let set = this.liveOpWaiters.get(opId);
+    if (!set) {
+      set = new Set();
+      this.liveOpWaiters.set(opId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.liveOpWaiters.get(opId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) this.liveOpWaiters.delete(opId);
+    };
+  }
+
+  async notifyCloudDocLiveOpEvent(
+    db: Database | null,
+    event: { opId: string; docId: string; status: string },
+  ): Promise<void> {
+    const activeDb = db ?? this.db ?? null;
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_live_op_event' }> = {
+      kind: 'cloud_doc_live_op_event',
+      opId: event.opId,
+      docId: event.docId,
+      status: event.status,
+      ts: Date.now(),
+    };
+    this.resolveLiveOpWaiters(event.opId, event.status);
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+  }
+
+  async dispatchCloudDocLiveOp(
+    db: Database | null,
+    input: {
+      opId: string;
+      docId: string;
+      actorUserId: string;
+      targetPodId: string;
+      targetConnId: string;
+      editorSessionKey: string;
+      editorRoomId: string;
+      editorGeneration: number;
+      sheetName: string;
+      cellRef: string;
+      value: string | number;
+      dispatchDeadlineAt: number;
+    },
+  ): Promise<void> {
+    const activeDb = db ?? this.db ?? null;
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_live_op_dispatch' }> = {
+      kind: 'cloud_doc_live_op_dispatch',
+      ...input,
+      ts: Date.now(),
+    };
+    if (input.targetPodId === this.podId) {
+      await this.handleLiveOpDispatchEnvelope(envelope, activeDb ?? undefined);
+      return;
+    }
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+  }
+
+  async handleLiveOpDispatchEnvelope(
+    envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_live_op_dispatch' }>,
+    dbOverride?: Database,
+  ): Promise<void> {
+    if (envelope.targetPodId !== this.podId) return;
+    const sub = [...this.clients.values()].find(
+      (candidate) => candidate.connId === envelope.targetConnId && candidate.ws.readyState === WebSocket.OPEN,
+    );
+    if (!sub) return;
+    const subMeta = sub.docSubs.get(envelope.docId);
+    if (
+      !subMeta
+      || subMeta.mode !== 'edit'
+      || subMeta.editorGeneration !== envelope.editorGeneration
+      || subMeta.editorSessionKey !== envelope.editorSessionKey
+      || !subMeta.editorRoomId
+      || subMeta.editorRoomId !== envelope.editorRoomId
+    ) {
+      return;
+    }
+    const activeDb = dbOverride ?? sub.db ?? this.db;
+    if (!activeDb) return;
+
+    const now = Date.now();
+    if (now > envelope.dispatchDeadlineAt) {
+      const expired = await expirePendingCloudDocLiveOpCas(activeDb, {
+        opId: envelope.opId,
+        now,
+        resultJson: buildExpiredOpResultJson('expired_unexecuted', envelope.opId),
+      });
+      if (expired) {
+        await this.notifyCloudDocLiveOpEvent(activeDb, {
+          opId: envelope.opId,
+          docId: envelope.docId,
+          status: 'expired_unexecuted',
+        });
+      }
+      return;
+    }
+
+    // Re-verify live DB ACL for BOTH socket subscriber and op actor, plus active editor room, before CAS & ws.send
+    const [socketLive, actorLive, actorAccess, activeSessions] = await Promise.all([
+      this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, envelope.docId),
+      resolveCloudDocAccess(activeDb, envelope.docId, envelope.actorUserId),
+      loadUserAccess(activeDb, envelope.actorUserId),
+      listActiveCloudDocEditorSessions(activeDb, envelope.docId, now),
+    ]);
+    if (!activeSessions.some((s) => s.room_id === envelope.editorRoomId)) {
+      return;
+    }
+    const actorDecision = evaluateUserAccess(actorAccess, undefined);
+    if (!socketLive.allowed || socketLive.role !== 'editor') {
+      sub.docSubs.delete(envelope.docId);
+      this.clients.delete(sub.ws);
+      void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
+      try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+      await rejectCloudDocLiveOpCas(activeDb, {
+        opId: envelope.opId,
+        allowedStatuses: ['pending_dispatch'],
+        resultJson: buildRejectedOpResultJson(envelope.opId, 'socket_access_denied', 403),
+        now: Date.now(),
+      });
+      await this.notifyCloudDocLiveOpEvent(activeDb, { opId: envelope.opId, docId: envelope.docId, status: 'rejected' });
+      return;
+    }
+    if (!actorLive.allowed || actorLive.role !== 'editor' || !actorDecision.ok || actorAccess?.passwordMustChange) {
+      await rejectCloudDocLiveOpCas(activeDb, {
+        opId: envelope.opId,
+        allowedStatuses: ['pending_dispatch'],
+        resultJson: buildRejectedOpResultJson(envelope.opId, 'actor_access_denied', 403),
+        now: Date.now(),
+      });
+      await this.notifyCloudDocLiveOpEvent(activeDb, { opId: envelope.opId, docId: envelope.docId, status: 'rejected' });
+      return;
+    }
+
+    const claimedNow = Date.now();
+    const claimed = await claimCloudDocLiveOpDispatchCas(activeDb, {
+      opId: envelope.opId,
+      targetPodId: this.podId,
+      targetConnId: sub.connId,
+      editorGeneration: envelope.editorGeneration,
+      ackDeadlineAt: claimedNow + CLOUD_DOC_LIVE_OP_ACK_TIMEOUT_MS,
+      now: claimedNow,
+    });
+    if (!claimed) {
+      return;
+    }
+    const latestSubMeta = sub.docSubs.get(envelope.docId);
+    if (
+      sub.ws.readyState !== WebSocket.OPEN
+      || !this.clients.has(sub.ws)
+      || !latestSubMeta
+      || latestSubMeta.editorGeneration !== envelope.editorGeneration
+      || latestSubMeta.editorSessionKey !== envelope.editorSessionKey
+      || latestSubMeta.editorRoomId !== envelope.editorRoomId
+    ) {
+      return;
+    }
+    if (this.liveOpConfig?.onBeforeDispatchSend) {
+      const proceed = await this.liveOpConfig.onBeforeDispatchSend(envelope.opId).catch(() => false);
+      if (!proceed) return;
+    }
+    safeSendWs(sub.ws, {
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP,
+      docId: envelope.docId,
+      opId: envelope.opId,
+      editorGeneration: envelope.editorGeneration,
+      editorSessionKey: envelope.editorSessionKey,
+      editorRoomId: envelope.editorRoomId,
+      sheetName: envelope.sheetName,
+      cellRef: envelope.cellRef,
+      value: envelope.value,
+      ts: Date.now(),
+    });
+  }
+
+  private static readonly TRUSTED_PRE_APPLY_REJECT_REASONS = new Set<string>([
+    'rejected_before_apply',
+    'missing_sheet',
+    'invalid_range',
+    'invalid_args',
+    'view_mode',
+    'stale_generation',
+    'channel_not_ready',
+    'editor_disposed',
+    'target_verification_failed',
+  ]);
+
+  private async handleDocLiveAck(
+    sub: ClientSubscription,
+    ack: {
+      docId: string;
+      opId: string;
+      editorGeneration: number;
+      applied: boolean;
+      reason?: string;
+    },
+  ): Promise<void> {
+    const subMeta = sub.docSubs.get(ack.docId);
+    if (!subMeta || subMeta.mode !== 'edit' || subMeta.editorGeneration !== ack.editorGeneration || !subMeta.editorRoomId) {
+      return;
+    }
+    const activeDb = sub.db ?? this.db;
+    if (!activeDb) return;
+
+    const live = await this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, ack.docId);
+    if (!live.allowed || live.role !== 'editor') {
+      sub.docSubs.delete(ack.docId);
+      this.clients.delete(sub.ws);
+      void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
+      try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+      return;
+    }
+
+    const opRow = await findCloudDocLiveOpByOpId(activeDb, ack.docId, ack.opId);
+    if (!opRow) return;
+    if (
+      opRow.target_pod_id !== this.podId
+      || opRow.target_conn_id !== sub.connId
+      || Number(opRow.editor_generation) !== ack.editorGeneration
+      || opRow.editor_session_key !== subMeta.editorSessionKey
+      || opRow.editor_room_id !== subMeta.editorRoomId
+      || (opRow.status !== 'dispatched' && opRow.status !== 'outcome_unknown')
+    ) {
+      return;
+    }
+
+    // Post-dispatch actor ACL revocation MUST keep outcome_unknown (never prematurely reject/unlock
+    // a potentially mutated editor); wait for genuine save proof or confirmed room closure.
+    const [actorLive, actorAccess] = await Promise.all([
+      resolveCloudDocAccess(activeDb, ack.docId, opRow.actor_user_id),
+      loadUserAccess(activeDb, opRow.actor_user_id),
+    ]);
+    const actorDecision = evaluateUserAccess(actorAccess, undefined);
+    if (!actorLive.allowed || actorLive.role !== 'editor' || !actorDecision.ok || actorAccess?.passwordMustChange) {
+      if (opRow.status === 'dispatched') {
+        await markDispatchedCloudDocLiveOpOutcomeUnknownCas(activeDb, {
+          opId: ack.opId,
+          now: Date.now(),
+        });
+      }
+      return;
+    }
+
+    if (!ack.applied) {
+      if (ack.reason && GlobalTaskHub.TRUSTED_PRE_APPLY_REJECT_REASONS.has(ack.reason)) {
+        const rej = await rejectCloudDocLiveOpCas(activeDb, {
+          opId: ack.opId,
+          allowedStatuses: ['dispatched', 'outcome_unknown'],
+          expectedEditorGeneration: ack.editorGeneration,
+          resultJson: buildRejectedOpResultJson(ack.opId, ack.reason, 422),
+          now: Date.now(),
+        });
+        if (rej) {
+          await this.notifyCloudDocLiveOpEvent(activeDb, { opId: ack.opId, docId: ack.docId, status: rej.status });
+        }
+        return;
+      }
+      // Post-dispatch uncertain failure (e.g., plugin_ack_timeout / collabora_save_failed) keeps op
+      // locked in outcome_unknown until real save proof or confirmed room closure.
+      if (opRow.status === 'dispatched') {
+        await markDispatchedCloudDocLiveOpOutcomeUnknownCas(activeDb, {
+          opId: ack.opId,
+          now: Date.now(),
+        });
+      }
+      return;
+    }
+
+    const ackResult = await recordLiveClientAckAndMaybeFinalize({
+      db: activeDb,
+      opId: ack.opId,
+      docId: ack.docId,
+      editorGeneration: ack.editorGeneration,
+      editorSessionKey: subMeta.editorSessionKey ?? '',
+      editorRoomId: subMeta.editorRoomId,
+    });
+    if (ackResult.finalized && ackResult.row) {
+      await this.notifyCloudDocLiveOpEvent(activeDb, {
+        opId: ackResult.row.op_id,
+        docId: ackResult.row.doc_id,
+        status: ackResult.row.status,
+      });
+      return;
+    }
+
+    if (subMeta.engine === 'onlyoffice' && opRow.editor_session_key) {
+      if (this.liveOpConfig?.onTriggerForcesave) {
+        await this.liveOpConfig.onTriggerForcesave(opRow.editor_session_key, ack.opId).catch(() => {});
+      } else if (this.liveOpConfig?.env) {
+        await triggerOnlyOfficeForcesave(this.liveOpConfig.env, opRow.editor_session_key, ack.opId).catch(() => {});
+      }
     }
   }
 

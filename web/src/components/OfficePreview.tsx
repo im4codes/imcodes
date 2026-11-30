@@ -16,7 +16,7 @@ import {
   requestOnlyOfficeDocWsTicket,
   type OnlyOfficeConfigResponse,
 } from '../api.js';
-import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
+import { GLOBAL_TASK_MODE_MSG, type CloudDocLiveOpEvent } from '@shared/global-task-mode.js';
 import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { loadOnlyOfficeScript } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
@@ -76,6 +76,39 @@ export function hasExternalDocRevisionChanged(
     return true;
   }
   return false;
+}
+
+export function isActiveEditorHostDescendantSource(
+  source: MessageEventSource | null,
+  hostEl: HTMLDivElement | null,
+): boolean {
+  if (!source || !hostEl) return false;
+  const frames = hostEl.querySelectorAll('iframe');
+  const frameWins = new Set<Window>();
+  for (let i = 0; i < frames.length; i += 1) {
+    const win = frames[i]?.contentWindow;
+    if (win) frameWins.add(win);
+  }
+  if (frameWins.size === 0) return false;
+  const srcWin = source as Window;
+  if (frameWins.has(srcWin)) return true;
+  let cur: Window | null = srcWin;
+  for (let depth = 0; depth < 6 && cur; depth += 1) {
+    try {
+      const parent: Window | null = cur.parent;
+      if (!parent || parent === cur) break;
+      if (frameWins.has(parent)) return true;
+      cur = parent;
+    } catch {
+      break;
+    }
+  }
+  return false;
+}
+
+export function formatCollaboraGoToCellTarget(sheetName: string, cellRef: string): string {
+  const escapedSheet = sheetName.replace(/'/g, "''");
+  return `$'${escapedSheet}'.${cellRef}`;
 }
 
 export interface OfficePreviewProps {
@@ -423,6 +456,30 @@ function RetryIcon() {
   );
 }
 
+function extractCollaboraOpIdFromRespValues(values: Record<string, unknown> | null): string | null {
+  if (!values) return null;
+  for (const key of ['OpId', 'opId', 'RequestId', 'requestId'] as const) {
+    const raw = values[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  for (const key of ['ExtendedData', 'extendedData'] as const) {
+    const raw = values[key];
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as { imcodesOpId?: unknown };
+        if (typeof parsed.imcodesOpId === 'string' && parsed.imcodesOpId.trim()) {
+          return parsed.imcodesOpId.trim();
+        }
+      } catch { /* ignore invalid json */ }
+    }
+    const kv = trimmed.match(/(?:^|[;\s,])imcodesOpId=([A-Za-z0-9_-]+)/);
+    if (kv?.[1]) return kv[1];
+  }
+  return null;
+}
+
 function OnlyOfficeEmbeddedEditor({
   ooConfig,
   mode,
@@ -435,6 +492,12 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
+  allocateEditorGeneration,
+  onEditorGenerationChange,
+  liveOpHandlerRef,
+  onSendLiveAck,
+  expectedRoomId: expectedRoomIdProp,
+  expectedMountId,
   externalUpdateBanner,
   onReloadLatest,
   onKeepEditing,
@@ -452,6 +515,12 @@ function OnlyOfficeEmbeddedEditor({
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  allocateEditorGeneration?: () => number;
+  onEditorGenerationChange?: (generation: number) => void;
+  liveOpHandlerRef?: { current: ((event: CloudDocLiveOpEvent) => void) | null };
+  onSendLiveAck?: (ack: { opId: string; editorGeneration: number; applied: boolean; reason?: string }) => void;
+  expectedRoomId?: string;
+  expectedMountId?: string;
   externalUpdateBanner?: boolean;
   onReloadLatest?: () => void;
   onKeepEditing?: () => void;
@@ -474,6 +543,25 @@ function OnlyOfficeEmbeddedEditor({
   onEditorReadyRef.current = onEditorReady;
   const onEditorStateChangeRef = useRef(onEditorStateChange);
   onEditorStateChangeRef.current = onEditorStateChange;
+  const onEditorGenerationChangeRef = useRef(onEditorGenerationChange);
+  onEditorGenerationChangeRef.current = onEditorGenerationChange;
+  const allocateEditorGenerationRef = useRef(allocateEditorGeneration);
+  allocateEditorGenerationRef.current = allocateEditorGeneration;
+  const onSendLiveAckRef = useRef(onSendLiveAck);
+  onSendLiveAckRef.current = onSendLiveAck;
+  const collaboraReadyRef = useRef(false);
+  const collaboraRespWaitersRef = useRef<{
+    uno: Map<string, (res: { ok: boolean; timedOut?: boolean; values?: Record<string, unknown> }) => void>;
+    save: Map<string, (success: boolean) => void>;
+  }>({ uno: new Map(), save: new Map() });
+  const ooPluginChannelRef = useRef<{
+    source: MessageEventSource;
+    origin: string;
+    channelToken: string;
+    generation: number;
+    ready: boolean;
+  } | null>(null);
+  const pendingOoLiveOpsRef = useRef<Map<string, (ack: { applied: boolean; reason?: string }) => void>>(new Map());
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const [scriptError, setScriptError] = useState<string | null>(null);
@@ -481,6 +569,233 @@ function OnlyOfficeEmbeddedEditor({
   const isCollabora = ooConfig.engine === 'collabora';
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
+
+  useEffect(() => {
+    if (!liveOpHandlerRef) return;
+    let isActiveMount = true;
+    const expectedKey = ooConfig.editorSessionKey ?? ooConfig.config?.document?.key ?? '';
+    const expectedRoomId = (expectedRoomIdProp ?? ooConfig.editorRoomId ?? '').trim();
+    const activeMountToken = expectedMountId ?? holderIdRef.current;
+    const handler = (event: CloudDocLiveOpEvent) => {
+      const sendAck = (applied: boolean, reason?: string) => {
+        onSendLiveAckRef.current?.({
+          opId: event.opId,
+          editorGeneration: event.editorGeneration,
+          applied,
+          ...(reason ? { reason } : {}),
+        });
+      };
+
+      const eventRoomId = typeof event.editorRoomId === 'string' ? event.editorRoomId.trim() : '';
+      const currentRoomId = (expectedRoomIdProp ?? ooConfig.editorRoomId ?? '').trim();
+      if (
+        !isActiveMount
+        || !expectedRoomId
+        || !eventRoomId
+        || eventRoomId !== expectedRoomId
+        || eventRoomId !== currentRoomId
+        || (expectedMountId && activeMountToken !== expectedMountId)
+        || event.editorGeneration !== editorGenerationRef.current
+        || modeRef.current !== 'edit'
+        || (event.editorSessionKey && expectedKey && event.editorSessionKey !== expectedKey)
+      ) {
+        sendAck(false, 'rejected_before_apply');
+        return;
+      }
+
+      if (ooConfig.engine === 'onlyoffice') {
+        const ch = ooPluginChannelRef.current;
+        if (!ch || !ch.ready || ch.generation !== event.editorGeneration) {
+          sendAck(false, 'rejected_before_apply');
+          return;
+        }
+        let settled = false;
+        const timer = window.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          pendingOoLiveOpsRef.current.delete(event.opId);
+          sendAck(false, 'plugin_ack_timeout');
+        }, 8_000);
+        pendingOoLiveOpsRef.current.set(event.opId, (ack) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          sendAck(ack.applied, ack.reason);
+        });
+        try {
+          (ch.source as Window).postMessage(
+            {
+              type: 'oo_live_apply',
+              channelToken: ch.channelToken,
+              editorGeneration: ch.generation,
+              opId: event.opId,
+              sheetName: event.sheetName,
+              cellRef: event.cellRef,
+              value: event.value,
+            },
+            ch.origin,
+          );
+        } catch {
+          pendingOoLiveOpsRef.current.delete(event.opId);
+          window.clearTimeout(timer);
+          settled = true;
+          sendAck(false, 'rejected_before_apply');
+        }
+        return;
+      }
+
+      if (ooConfig.engine === 'collabora') {
+        if (!ooConfig.l2Supported || !collaboraReadyRef.current || !ooConfig.collaboraUrl) {
+          sendAck(false, 'rejected_before_apply');
+          return;
+        }
+        const frameWin = collaboraIframeRef.current?.contentWindow;
+        if (!frameWin) {
+          sendAck(false, 'rejected_before_apply');
+          return;
+        }
+        const targetOrigin = (() => {
+          try {
+            return new URL(ooConfig.collaboraUrl!, window.location.origin).origin;
+          } catch {
+            return window.location.origin;
+          }
+        })();
+
+        const sendUnoAndWait = (commandName: string, opId: string, args: Record<string, unknown>) =>
+          new Promise<{ ok: boolean; timedOut?: boolean; values?: Record<string, unknown> }>((resolve) => {
+            const waiterKey = `${commandName}:${opId}`;
+            let done = false;
+            const timer = window.setTimeout(() => {
+              if (done) return;
+              done = true;
+              collaboraRespWaitersRef.current.uno.delete(waiterKey);
+              resolve({ ok: false, timedOut: true });
+            }, 3_000);
+            collaboraRespWaitersRef.current.uno.set(waiterKey, (res) => {
+              if (done) return;
+              done = true;
+              window.clearTimeout(timer);
+              resolve(res);
+            });
+            try {
+              frameWin.postMessage(
+                JSON.stringify({
+                  MessageId: 'Send_UNO_Command',
+                  SendTime: Date.now(),
+                  Values: { Command: commandName, OpId: opId, Args: args },
+                }),
+                targetOrigin,
+              );
+            } catch {
+              collaboraRespWaitersRef.current.uno.delete(waiterKey);
+              window.clearTimeout(timer);
+              done = true;
+              resolve({ ok: false });
+            }
+          });
+
+        const sendSaveAndWait = (opId: string) =>
+          new Promise<boolean>((resolve) => {
+            let done = false;
+            const waiter = (ok: boolean) => {
+              if (done) return;
+              done = true;
+              window.clearTimeout(timer);
+              resolve(ok);
+            };
+            const timer = window.setTimeout(() => {
+              if (done) return;
+              done = true;
+              collaboraRespWaitersRef.current.save.delete(opId);
+              resolve(false);
+            }, 4_000);
+            collaboraRespWaitersRef.current.save.set(opId, waiter);
+            try {
+              frameWin.postMessage(
+                JSON.stringify({
+                  MessageId: 'Action_Save',
+                  SendTime: Date.now(),
+                  Values: {
+                    DontTerminateEdit: true,
+                    DontSaveIfUnmodified: false,
+                    ExtendedData: `imcodesOpId=${opId}`,
+                  },
+                }),
+                targetOrigin,
+              );
+            } catch {
+              collaboraRespWaitersRef.current.save.delete(opId);
+              window.clearTimeout(timer);
+              done = true;
+              resolve(false);
+            }
+          });
+
+        void (async () => {
+          if (!isActiveMount || expectedRoomId !== (expectedRoomIdProp ?? ooConfig.editorRoomId ?? '').trim()) {
+            sendAck(false, 'rejected_before_apply');
+            return;
+          }
+          const applyRes = await sendUnoAndWait('.uno:ImcodesLiveSetCell', event.opId, {
+            TargetPoint: { type: 'string', value: formatCollaboraGoToCellTarget(event.sheetName, event.cellRef) },
+            SheetName: { type: 'string', value: event.sheetName },
+            CellRef: { type: 'string', value: event.cellRef },
+            Value: { type: typeof event.value === 'number' ? 'double' : 'string', value: event.value },
+            OpId: { type: 'string', value: event.opId },
+          });
+          if (!isActiveMount || event.editorGeneration !== editorGenerationRef.current) {
+            sendAck(false, 'collabora_apply_uncertain');
+            return;
+          }
+          const applyValues = applyRes.values ?? {};
+          if (!applyRes.ok) {
+            const explicitPreApply = typeof applyValues.reason === 'string' && (
+              applyValues.reason === 'target_verification_failed'
+              || applyValues.reason === 'missing_sheet'
+              || applyValues.reason === 'invalid_range'
+              || applyValues.reason === 'rejected_before_apply'
+            );
+            sendAck(false, (!applyRes.timedOut && explicitPreApply) ? String(applyValues.reason) : 'collabora_apply_uncertain');
+            return;
+          }
+          const normalizeCell = (v: string) => v.replace(/\$/g, '').replace(/^\./, '').trim().toUpperCase();
+          const verifiedSheet =
+            typeof applyValues.VerifiedSheet === 'string' ? applyValues.VerifiedSheet
+            : typeof applyValues.sheetName === 'string' ? applyValues.sheetName
+            : typeof applyValues.SheetName === 'string' ? applyValues.SheetName
+            : '';
+          const verifiedCell =
+            typeof applyValues.VerifiedCell === 'string' ? applyValues.VerifiedCell
+            : typeof applyValues.cellRef === 'string' ? applyValues.cellRef
+            : typeof applyValues.CellRef === 'string' ? applyValues.CellRef
+            : '';
+          if (
+            !isActiveMount
+            || !verifiedSheet
+            || !verifiedCell
+            || verifiedSheet !== event.sheetName
+            || normalizeCell(verifiedCell) !== normalizeCell(event.cellRef)
+          ) {
+            sendAck(false, 'collabora_apply_uncertain');
+            return;
+          }
+          const okSave = await sendSaveAndWait(event.opId);
+          sendAck(okSave, okSave ? undefined : 'collabora_save_failed');
+        })();
+        return;
+      }
+
+      sendAck(false, 'rejected_before_apply');
+    };
+    liveOpHandlerRef.current = handler;
+    return () => {
+      isActiveMount = false;
+      if (liveOpHandlerRef && liveOpHandlerRef.current === handler) {
+        liveOpHandlerRef.current = null;
+      }
+    };
+  }, [liveOpHandlerRef, ooConfig, expectedRoomIdProp, expectedMountId]);
 
   useEffect(() => {
     if (scriptError) return;
@@ -502,7 +817,12 @@ function OnlyOfficeEmbeddedEditor({
     const accessToken = ooConfig.wopiAccessToken;
     if (!collaboraUrl || !accessToken) return;
 
-    const generation = ++editorGenerationRef.current;
+    const generation = allocateEditorGenerationRef.current
+      ? allocateEditorGenerationRef.current()
+      : (editorGenerationRef.current + 1);
+    editorGenerationRef.current = generation;
+    onEditorGenerationChangeRef.current?.(generation);
+    collaboraReadyRef.current = false;
     let readyFired = false;
     let failedBeforeReady = false;
 
@@ -549,8 +869,32 @@ function OnlyOfficeEmbeddedEditor({
       if (!payload || typeof payload !== 'object') return;
       const record = payload as { MessageId?: unknown; Values?: unknown };
       const values = record.Values && typeof record.Values === 'object'
-        ? (record.Values as { Status?: unknown; error?: unknown; Modified?: unknown })
+        ? (record.Values as { Status?: unknown; error?: unknown; Modified?: unknown; CommandName?: unknown; success?: unknown })
         : null;
+      if (record.MessageId === 'Send_UNO_Command_Resp' && typeof values?.CommandName === 'string') {
+        const respOpId = extractCollaboraOpIdFromRespValues(values as Record<string, unknown>);
+        if (!respOpId) return;
+        const waiterKey = `${values.CommandName}:${respOpId}`;
+        const resolver = collaboraRespWaitersRef.current.uno.get(waiterKey);
+        if (resolver) {
+          collaboraRespWaitersRef.current.uno.delete(waiterKey);
+          resolver({
+            ok: values.success === true,
+            values: values as Record<string, unknown>,
+          });
+        }
+        return;
+      }
+      if (record.MessageId === 'Action_Save_Resp') {
+        const respOpId = extractCollaboraOpIdFromRespValues(values as Record<string, unknown> | null);
+        if (!respOpId) return;
+        const resolver = collaboraRespWaitersRef.current.save.get(respOpId);
+        if (resolver) {
+          collaboraRespWaitersRef.current.save.delete(respOpId);
+          resolver(values?.success === true);
+        }
+        return;
+      }
       if (record.MessageId === 'Doc_ModifiedStatus' && typeof values?.Modified === 'boolean') {
         onEditorStateChangeRef.current?.(values.Modified, 'collabora');
         return;
@@ -568,6 +912,7 @@ function OnlyOfficeEmbeddedEditor({
         || record.MessageId === 'Document_Loaded'
       ) {
         readyFired = true;
+        collaboraReadyRef.current = true;
         clearLoadTimer();
         onEditorReadyRef.current?.();
         onOnlyOfficeOpenedRef.current?.({
@@ -606,6 +951,11 @@ function OnlyOfficeEmbeddedEditor({
     }
 
     return () => {
+      collaboraReadyRef.current = false;
+      for (const resolve of collaboraRespWaitersRef.current.uno.values()) resolve({ ok: false, timedOut: true });
+      collaboraRespWaitersRef.current.uno.clear();
+      for (const resolve of collaboraRespWaitersRef.current.save.values()) resolve(false);
+      collaboraRespWaitersRef.current.save.clear();
       clearLoadTimer();
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
@@ -614,13 +964,139 @@ function OnlyOfficeEmbeddedEditor({
 
   useEffect(() => {
     if (isCollabora) return;
-    const generation = ++editorGenerationRef.current;
+    const generation = allocateEditorGenerationRef.current
+      ? allocateEditorGenerationRef.current()
+      : (editorGenerationRef.current + 1);
+    editorGenerationRef.current = generation;
+    onEditorGenerationChangeRef.current?.(generation);
+    ooPluginChannelRef.current = null;
     let cancelled = false;
     let disposed = false;
     let readyFired = false;
     let failedBeforeReady = false;
     setScriptError(null);
     if (!ooConfig.config || !ooConfig.scriptUrl) return;
+
+    const expectedDocumentKey = ooConfig.editorSessionKey ?? ooConfig.config?.document?.key ?? '';
+    const allowedOrigins = new Set<string>();
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      allowedOrigins.add(window.location.origin);
+    }
+    if (ooConfig.fileUrl && typeof window !== 'undefined') {
+      try {
+        allowedOrigins.add(new URL(ooConfig.fileUrl, window.location.origin).origin);
+      } catch { /* ignore */ }
+    }
+
+    const onPluginMessage = (event: MessageEvent) => {
+      if (cancelled || disposed || editorGenerationRef.current !== generation) return;
+      if (!allowedOrigins.has(event.origin)) return;
+      const msg = event.data as Record<string, unknown> | null;
+      if (!msg || typeof msg !== 'object') return;
+      if (
+        msg.type !== 'oo_live_hello'
+        && msg.type !== 'oo_live_ready'
+        && msg.type !== 'oo_live_ack'
+      ) {
+        return;
+      }
+      if (!isActiveEditorHostDescendantSource(event.source, editorHostRef.current)) return;
+
+      if (msg.type === 'oo_live_hello') {
+        const msgDocKey = typeof msg.documentKey === 'string' ? msg.documentKey : '';
+        if (!expectedDocumentKey || msgDocKey !== expectedDocumentKey) return;
+        const existing = ooPluginChannelRef.current;
+        if (
+          existing
+          && existing.generation === generation
+          && existing.source === event.source
+          && existing.origin === event.origin
+        ) {
+          try {
+            (event.source as Window).postMessage(
+              {
+                type: 'oo_live_bind',
+                channelToken: existing.channelToken,
+                editorGeneration: generation,
+                documentKey: expectedDocumentKey,
+              },
+              event.origin,
+            );
+          } catch { /* ignore detached source */ }
+          return;
+        }
+        const channelToken = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+          ? crypto.randomUUID()
+          : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+        ooPluginChannelRef.current = {
+          source: event.source!,
+          origin: event.origin,
+          channelToken,
+          generation,
+          ready: false,
+        };
+        try {
+          (event.source as Window).postMessage(
+            {
+              type: 'oo_live_bind',
+              channelToken,
+              editorGeneration: generation,
+              documentKey: expectedDocumentKey,
+            },
+            event.origin,
+          );
+        } catch { /* ignore detached source */ }
+        return;
+      }
+
+      if (msg.type === 'oo_live_ready') {
+        const ch = ooPluginChannelRef.current;
+        if (
+          !ch
+          || ch.generation !== generation
+          || ch.source !== event.source
+          || msg.channelToken !== ch.channelToken
+          || msg.editorGeneration !== generation
+        ) {
+          return;
+        }
+        const msgDocKey = typeof msg.documentKey === 'string' ? msg.documentKey : '';
+        if (!expectedDocumentKey || msgDocKey !== expectedDocumentKey) return;
+        ch.ready = true;
+        return;
+      }
+
+      if (msg.type === 'oo_live_ack') {
+        const ch = ooPluginChannelRef.current;
+        if (
+          !ch
+          || !ch.ready
+          || ch.generation !== generation
+          || ch.source !== event.source
+          || msg.channelToken !== ch.channelToken
+          || msg.editorGeneration !== generation
+        ) {
+          return;
+        }
+        const opId = typeof msg.opId === 'string' ? msg.opId : '';
+        if (!opId) return;
+        const applied = Boolean(msg.applied);
+        const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+        const waiter = pendingOoLiveOpsRef.current.get(opId);
+        if (waiter) {
+          pendingOoLiveOpsRef.current.delete(opId);
+          waiter({ applied, reason });
+        } else {
+          onSendLiveAckRef.current?.({
+            opId,
+            editorGeneration: generation,
+            applied,
+            ...(reason ? { reason } : {}),
+          });
+        }
+      }
+    };
+    window.addEventListener('message', onPluginMessage);
 
     (async () => {
       try {
@@ -719,6 +1195,12 @@ function OnlyOfficeEmbeddedEditor({
     return () => {
       cancelled = true;
       disposed = true;
+      window.removeEventListener('message', onPluginMessage);
+      ooPluginChannelRef.current = null;
+      for (const resolve of pendingOoLiveOpsRef.current.values()) {
+        resolve({ applied: false, reason: 'editor_disposed' });
+      }
+      pendingOoLiveOpsRef.current.clear();
       if (editorInstanceRef.current?.destroyEditor) {
         try { editorInstanceRef.current.destroyEditor(); } catch { /* ignore */ }
         editorInstanceRef.current = null;
@@ -1146,8 +1628,33 @@ function OfficePreviewDocument({
   const docStateAbortRef = useRef<AbortController | null>(null);
   const docStateTimerRef = useRef<number | null>(null);
   const collaboraReloadTimerRef = useRef<number | null>(null);
+  const liveOpHandlerRef = useRef<((event: CloudDocLiveOpEvent) => void) | null>(null);
+  const liveMountIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `oo-mount-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+  );
+  const liveEditorGenerationCounterRef = useRef(0);
+  const liveEditorGenerationRef = useRef<number | undefined>(undefined);
+  const prevLiveCloudDocIdRef = useRef(cloudDocId);
+  if (prevLiveCloudDocIdRef.current !== cloudDocId) {
+    prevLiveCloudDocIdRef.current = cloudDocId;
+    liveEditorGenerationRef.current = undefined;
+    liveMountIdRef.current =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `oo-mount-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+  const allocateLiveEditorGeneration = useCallback(() => {
+    const next = globalTaskModeStore.allocateCloudDocEditorGeneration?.()
+      ?? ++liveEditorGenerationCounterRef.current;
+    liveEditorGenerationRef.current = next;
+    return next;
+  }, []);
   const effectiveMode = readOnly ? 'view' : (ooState.config?.mode ?? mode);
   const currentEditorSessionKey = ooState.config?.editorSessionKey ?? ooState.config?.config?.document?.key ?? '';
+  const currentEditorSessionToken = ooState.config?.editorSessionToken ?? '';
+  const currentEditorRoomId = ooState.config?.editorRoomId ?? '';
   const effectiveEngine = ooState.config?.engine;
   const effectiveConfigReady = Boolean(
     hasRemoteTarget
@@ -1311,10 +1818,16 @@ function OfficePreviewDocument({
 
     if (cloudDocId) {
       scheduleDocStateCheck();
+      const subscribedMountId = liveMountIdRef.current;
+      const subscribedRoomId = currentEditorRoomId;
       return globalTaskModeStore.subscribeCloudDoc(
         cloudDocId,
         {
+          ...(liveEditorGenerationRef.current !== undefined ? { editorGeneration: liveEditorGenerationRef.current } : {}),
           editorSessionKey: currentEditorSessionKey || undefined,
+          ...(currentEditorSessionToken ? { editorSessionToken: currentEditorSessionToken } : {}),
+          ...(subscribedRoomId ? { editorRoomId: subscribedRoomId } : {}),
+          editorMountId: subscribedMountId,
           engine: effectiveEngine,
           mode: effectiveMode,
         },
@@ -1336,6 +1849,27 @@ function OfficePreviewDocument({
           }
           if (event.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC) {
             scheduleDocStateCheck();
+            return;
+          }
+          if (event.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP) {
+            const eventRoomId = typeof event.editorRoomId === 'string' ? event.editorRoomId.trim() : '';
+            if (
+              subscribedMountId === liveMountIdRef.current
+              && Boolean(subscribedRoomId)
+              && eventRoomId === subscribedRoomId
+              && event.editorGeneration === liveEditorGenerationRef.current
+              && liveOpHandlerRef.current
+            ) {
+              liveOpHandlerRef.current(event);
+            } else {
+              globalTaskModeStore.sendCloudDocLiveAck?.({
+                docId: event.docId,
+                opId: event.opId,
+                editorGeneration: event.editorGeneration,
+                applied: false,
+                reason: 'rejected_before_apply',
+              });
+            }
             return;
           }
           if (event.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED) {
@@ -1464,6 +1998,8 @@ function OfficePreviewDocument({
     deviceToken,
     sessionName,
     currentEditorSessionKey,
+    currentEditorSessionToken,
+    currentEditorRoomId,
     effectiveEngine,
     effectiveMode,
     scheduleDocStateCheck,
@@ -1511,6 +2047,7 @@ function OfficePreviewDocument({
     }
 
     let cancelled = false;
+    liveEditorGenerationRef.current = undefined;
     setOoState((prev) => ({ ...prev, loading: true }));
     setAuthDeniedError(null);
     setOoConfigError(null);
@@ -1687,6 +2224,33 @@ function OfficePreviewDocument({
           if (effectiveMode === 'view') return;
           editSyncStateRef.current = nextEditSyncStateOnEditorChange(editSyncStateRef.current, modified, eng);
         }}
+        allocateEditorGeneration={allocateLiveEditorGeneration}
+        onEditorGenerationChange={(generation) => {
+          liveEditorGenerationRef.current = generation;
+          if (!cloudDocId) return;
+          globalTaskModeStore.updateCloudDocSubscriptionMeta?.(cloudDocId, {
+            editorGeneration: generation,
+            editorSessionKey: currentEditorSessionKey || undefined,
+            ...(currentEditorSessionToken ? { editorSessionToken: currentEditorSessionToken } : {}),
+            ...(currentEditorRoomId ? { editorRoomId: currentEditorRoomId } : {}),
+            editorMountId: liveMountIdRef.current,
+            engine: effectiveEngine,
+            mode: effectiveMode,
+          });
+        }}
+        liveOpHandlerRef={liveOpHandlerRef}
+        expectedRoomId={currentEditorRoomId || undefined}
+        expectedMountId={liveMountIdRef.current}
+        onSendLiveAck={
+          cloudDocId
+            ? (ack) => {
+                globalTaskModeStore.sendCloudDocLiveAck?.({
+                  docId: cloudDocId,
+                  ...ack,
+                });
+              }
+            : undefined
+        }
         externalUpdateBanner={externalUpdateBanner}
         onReloadLatest={triggerReloadLatest}
         onKeepEditing={() => {
@@ -1710,7 +2274,7 @@ function OfficePreviewDocument({
         setFallbackNotice(null);
         setOoConfigError(null);
         setError(null);
-        setOoState((s) => ({ ...s, forceLocal: false }));
+        setOoState((s) => ({ ...s, loading: true, forceLocal: false }));
         setOoRetryKey((k) => k + 1);
       }}
       style={{

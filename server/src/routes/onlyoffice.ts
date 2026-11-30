@@ -1,10 +1,6 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { promisify } from 'node:util';
-import { deflateRaw as deflateRawCallback } from 'node:zlib';
-
-const deflateRawAsync = promisify(deflateRawCallback);
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { deleteCookie, getCookie } from 'hono/cookie';
@@ -36,7 +32,7 @@ import type { Database } from '../db/client.js';
 import { WsBridge } from '../ws/bridge.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
-import { CLOUD_DOCS_MAX_UPLOAD_BYTES, CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS, CLOUD_DOC_ERROR_CODES, isConvertTargetType, isInternalUploadTempFilePath, isMarkdownFilePath, type ServerDocStateResponse } from '../../../shared/cloud-docs.js';
+import { CLOUD_DOCS_MAX_UPLOAD_BYTES, CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS, CLOUD_DOC_ERROR_CODES, ONLYOFFICE_LIVE_PLUGIN_GUID, isConvertTargetType, isInternalUploadTempFilePath, isMarkdownFilePath, type ServerDocStateResponse } from '../../../shared/cloud-docs.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
 import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../../shared/office-engine.js';
@@ -47,6 +43,28 @@ import {
 } from '../db/cloud-docs.js';
 import { openStagedDaemonDownloadStream } from './file-transfer.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
+import {
+  buildBlankDocumentBytes,
+  buildZipArchive,
+  crc32,
+} from '../services/ooxml-zip.js';
+import {
+  resolveOnlyOfficeJwtSecret,
+  checkOnlyOfficeDocumentInfoState,
+  evictOnlyOfficeDocumentSessions,
+  triggerOnlyOfficeForcesave,
+  type OnlyOfficeDocumentInfoTriState,
+} from '../services/onlyoffice-command.js';
+export {
+  buildBlankDocumentBytes,
+  buildZipArchive,
+  crc32,
+  resolveOnlyOfficeJwtSecret,
+  checkOnlyOfficeDocumentInfoState,
+  evictOnlyOfficeDocumentSessions,
+  triggerOnlyOfficeForcesave,
+  type OnlyOfficeDocumentInfoTriState,
+};
 import { PayloadTooLargeError, readResponseBytesBounded, readStreamBytesBounded } from '../util/bounded-stream.js';
 import {
   buildCollaboraEditorUrl,
@@ -180,12 +198,6 @@ export function getOnlyOfficeDocumentMeta(filePath: string): OnlyOfficeDocumentM
   const entry = EXTENSION_META[ext];
   if (!entry) return null;
   return { ext, ...entry };
-}
-
-export function resolveOnlyOfficeJwtSecret(env: Pick<Env, 'ONLYOFFICE_JWT_SECRET' | 'JWT_SIGNING_KEY'>): string {
-  const explicit = env.ONLYOFFICE_JWT_SECRET?.trim();
-  if (explicit) return explicit;
-  return createHmac('sha256', env.JWT_SIGNING_KEY).update('imcodes-onlyoffice-jwt-secret').digest('hex');
 }
 
 export interface VerifyOnlyOfficeFileJwtBinding {
@@ -1454,230 +1466,6 @@ export async function writeFileToDaemon(
   }
 }
 
-// ── Minimal Valid OOXML (.docx / .xlsx / .pptx) & .md Generator ───────────────
-
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-export function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc = CRC32_TABLE[(crc ^ buf[i]!) & 0xff]! ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-export async function buildZipArchive(files: Array<{ name: string; content: string | Buffer }>): Promise<Buffer> {
-  const localParts: Buffer[] = [];
-  const centralParts: Buffer[] = [];
-  let offset = 0;
-
-  for (const file of files) {
-    const nameBuf = Buffer.from(file.name, 'utf8');
-    const rawBuf = typeof file.content === 'string' ? Buffer.from(file.content, 'utf8') : file.content;
-    const compressed = await deflateRawAsync(rawBuf);
-    const crc = crc32(rawBuf);
-
-    const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0); // Local file header signature
-    localHeader.writeUInt16LE(20, 4);         // Version needed to extract (2.0)
-    localHeader.writeUInt16LE(0, 6);          // General purpose bit flag
-    localHeader.writeUInt16LE(8, 8);          // Compression method: deflate (8)
-    localHeader.writeUInt16LE(0, 10);         // File last modification time
-    localHeader.writeUInt16LE(0x21, 12);      // File last modification date
-    localHeader.writeUInt32LE(crc, 14);       // CRC-32
-    localHeader.writeUInt32LE(compressed.length, 18); // Compressed size
-    localHeader.writeUInt32LE(rawBuf.length, 22);     // Uncompressed size
-    localHeader.writeUInt16LE(nameBuf.length, 26);    // File name length
-    localHeader.writeUInt16LE(0, 28);                 // Extra field length
-
-    localParts.push(localHeader, nameBuf, compressed);
-
-    const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0); // Central directory file header signature
-    centralHeader.writeUInt16LE(20, 4);         // Version made by
-    centralHeader.writeUInt16LE(20, 6);         // Version needed to extract
-    centralHeader.writeUInt16LE(0, 8);          // General purpose bit flag
-    centralHeader.writeUInt16LE(8, 10);         // Compression method: deflate
-    centralHeader.writeUInt16LE(0, 12);         // Last mod time
-    centralHeader.writeUInt16LE(0x21, 14);      // Last mod date
-    centralHeader.writeUInt32LE(crc, 16);       // CRC-32
-    centralHeader.writeUInt32LE(compressed.length, 20);
-    centralHeader.writeUInt32LE(rawBuf.length, 24);
-    centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30); // Extra field length
-    centralHeader.writeUInt16LE(0, 32); // File comment length
-    centralHeader.writeUInt16LE(0, 34); // Disk number start
-    centralHeader.writeUInt16LE(0, 36); // Internal file attributes
-    centralHeader.writeUInt32LE(0, 38); // External file attributes
-    centralHeader.writeUInt32LE(offset, 42); // Relative offset of local header
-
-    centralParts.push(centralHeader, nameBuf);
-    offset += localHeader.length + nameBuf.length + compressed.length;
-  }
-
-  const centralDirSize = centralParts.reduce((acc, b) => acc + b.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0); // End of central directory signature
-  eocd.writeUInt16LE(0, 4);          // Number of this disk
-  eocd.writeUInt16LE(0, 6);          // Disk where central directory starts
-  eocd.writeUInt16LE(files.length, 8);
-  eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(centralDirSize, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localParts, ...centralParts, eocd]);
-}
-
-export async function buildBlankDocumentBytes(ext: string): Promise<Buffer> {
-  const normalizedExt = ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
-
-  if (normalizedExt === '.md') {
-    return Buffer.from('# Untitled Document\n\n', 'utf8');
-  }
-
-  if (normalizedExt === '.docx') {
-    return buildZipArchive([
-      {
-        name: '[Content_Types].xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
-          '</Types>',
-      },
-      {
-        name: '_rels/.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'word/document.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
-          '<w:body><w:p><w:r><w:t></w:t></w:r></w:p><w:sectPr/></w:body>' +
-          '</w:document>',
-      },
-    ]);
-  }
-
-  if (normalizedExt === '.xlsx') {
-    return buildZipArchive([
-      {
-        name: '[Content_Types].xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
-          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
-          '</Types>',
-      },
-      {
-        name: '_rels/.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'xl/workbook.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
-          '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>' +
-          '</workbook>',
-      },
-      {
-        name: 'xl/_rels/workbook.xml.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'xl/worksheets/sheet1.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
-          '<sheetData/>' +
-          '</worksheet>',
-      },
-    ]);
-  }
-
-  if (normalizedExt === '.pptx') {
-    return buildZipArchive([
-      {
-        name: '[Content_Types].xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
-          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
-          '<Default Extension="xml" ContentType="application/xml"/>' +
-          '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>' +
-          '<Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>' +
-          '</Types>',
-      },
-      {
-        name: '_rels/.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'ppt/presentation.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">' +
-          '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>' +
-          '<p:sldSz cx="9144000" cy="6858000"/>' +
-          '<p:notesSz cx="6858000" cy="9144000"/>' +
-          '</p:presentation>',
-      },
-      {
-        name: 'ppt/_rels/presentation.xml.rels',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
-          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>' +
-          '</Relationships>',
-      },
-      {
-        name: 'ppt/slides/slide1.xml',
-        content:
-          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-          '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">' +
-          '<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>' +
-          '</p:sld>',
-      },
-    ]);
-  }
-
-  throw new Error(`unsupported_blank_document_extension:${normalizedExt}`);
-}
-
 // ── Route Handlers ────────────────────────────────────────────────────────────
 
 type RouteContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
@@ -2245,86 +2033,6 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   });
 });
 
-export type OnlyOfficeDocumentInfoTriState = 'no_room_confirmed' | 'room_empty' | 'blocked';
-
-/**
- * Authoritative tri-state room probe via Document Server CommandService `c:'info'`.
- * Never falls back to optimistic allow: HTTP errors, timeouts, error=4/6, or non-empty users return 'blocked'.
- */
-export async function checkOnlyOfficeDocumentInfoState(
-  env: Pick<Env, 'OFFICE_ENGINE' | 'ONLYOFFICE_ENABLED' | 'COLLABORA_ENABLED' | 'ONLYOFFICE_JWT_SECRET' | 'JWT_SIGNING_KEY' | 'ONLYOFFICE_INTERNAL_URL'>,
-  documentKey: string,
-): Promise<OnlyOfficeDocumentInfoTriState> {
-  if (resolveOfficeEngine(env) !== 'onlyoffice' || !documentKey.trim()) {
-    return 'blocked';
-  }
-  try {
-    const internalBase = (env.ONLYOFFICE_INTERNAL_URL || 'http://onlyoffice:80').replace(/\/$/, '');
-    const ooSecret = resolveOnlyOfficeJwtSecret(env);
-    const body = {
-      c: 'info',
-      key: documentKey.trim(),
-    };
-    const token = signJwt(body, ooSecret, 300);
-    const res = await fetch(`${internalBase}/coauthoring/CommandService.ashx`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ ...body, token }),
-      signal: AbortSignal.timeout(3_000),
-    });
-    if (!res.ok) return 'blocked';
-    const parsed = (await res.json()) as { error?: unknown; users?: unknown } | null;
-    if (!parsed || typeof parsed !== 'object') return 'blocked';
-    if (parsed.error === 1) {
-      return 'no_room_confirmed';
-    }
-    if (parsed.error === 0 && Array.isArray(parsed.users) && parsed.users.length === 0) {
-      return 'room_empty';
-    }
-    return 'blocked';
-  } catch {
-    return 'blocked';
-  }
-}
-
-/**
- * Best-effort eviction of active ONLYOFFICE coauthoring editors via Document Server CommandService `drop`.
- */
-export async function evictOnlyOfficeDocumentSessions(
-  env: Pick<Env, 'OFFICE_ENGINE' | 'ONLYOFFICE_ENABLED' | 'COLLABORA_ENABLED' | 'ONLYOFFICE_JWT_SECRET' | 'JWT_SIGNING_KEY' | 'ONLYOFFICE_INTERNAL_URL'>,
-  documentKey: string,
-  userIds: readonly string[],
-): Promise<boolean> {
-  if (resolveOfficeEngine(env) !== 'onlyoffice' || !documentKey.trim() || userIds.length === 0) {
-    return false;
-  }
-  try {
-    const internalBase = (env.ONLYOFFICE_INTERNAL_URL || 'http://onlyoffice:80').replace(/\/$/, '');
-    const ooSecret = resolveOnlyOfficeJwtSecret(env);
-    const body = {
-      c: 'drop',
-      key: documentKey.trim(),
-      users: [...new Set(userIds)],
-    };
-    const token = signJwt(body, ooSecret, 300);
-    const res = await fetch(`${internalBase}/coauthoring/CommandService.ashx`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ ...body, token }),
-      signal: AbortSignal.timeout(3_000),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
 export async function verifyLiveClaimsAccess(
   db: Database,
   claims: OnlyOfficeDocTokenClaims,
@@ -2849,6 +2557,320 @@ async function handleOnlyOfficeCallback(c: RouteContext): Promise<Response> {
 
 onlyofficeRoutes.post('/onlyoffice/callback/:token', handleOnlyOfficeCallback);
 onlyofficeRoutes.post('/server/:id/onlyoffice/callback/:token', handleOnlyOfficeCallback);
+
+// ── Built-in ONLYOFFICE CE System Plugin for L2 single-cell live rendering (§E.3) ──
+
+const VALID_PLUGIN_DOC_KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function resolvePluginOriginUrls(env: Pick<Env, 'SERVER_URL' | 'ONLYOFFICE_PUBLIC_URL' | 'ALLOWED_ORIGINS'>): {
+  serverBaseUrl: string;
+  serverOrigin: string;
+  ooPublicUrl: string;
+  ooOrigin: string;
+  ooOriginIfDifferent: string | null;
+  trustedCorsOrigins: Set<string>;
+} {
+  const serverBaseUrl = (env.SERVER_URL?.trim() || 'http://localhost:19138').replace(/\/+$/, '');
+  let serverOrigin = 'http://localhost:19138';
+  try {
+    serverOrigin = new URL(serverBaseUrl).origin;
+  } catch { /* keep default */ }
+
+  const ooPublicUrl = (env.ONLYOFFICE_PUBLIC_URL?.trim() || `${serverBaseUrl}/onlyoffice`).replace(/\/+$/, '');
+  let ooOrigin = serverOrigin;
+  try {
+    ooOrigin = new URL(ooPublicUrl).origin;
+  } catch { /* keep serverOrigin */ }
+
+  const trustedCorsOrigins = new Set<string>([serverOrigin, ooOrigin]);
+
+  return {
+    serverBaseUrl,
+    serverOrigin,
+    ooPublicUrl,
+    ooOrigin,
+    ooOriginIfDifferent: ooOrigin !== serverOrigin ? ooOrigin : null,
+    trustedCorsOrigins,
+  };
+}
+
+function buildPluginCorsHeaders(c: RouteContext): { headers: Record<string, string>; originTrusted: boolean } {
+  const { trustedCorsOrigins } = resolvePluginOriginUrls(c.env);
+  const reqOrigin = c.req.header('Origin')?.trim() ?? '';
+  if (!reqOrigin) {
+    return { headers: { Vary: 'Origin' }, originTrusted: true };
+  }
+  if (trustedCorsOrigins.has(reqOrigin)) {
+    return {
+      headers: {
+        'Access-Control-Allow-Origin': reqOrigin,
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        Vary: 'Origin',
+      },
+      originTrusted: true,
+    };
+  }
+  return { headers: { Vary: 'Origin' }, originTrusted: false };
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+onlyofficeRoutes.options('/onlyoffice/live-plugin/*', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.text('forbidden_origin', 403, headers);
+  }
+  return new Response(null, { status: 204, headers });
+});
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/config.json', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.json({ error: 'forbidden_origin' }, 403, headers);
+  }
+  const rawDocKey = c.req.query('docKey')?.trim() ?? '';
+  const safeDocKey = VALID_PLUGIN_DOC_KEY_RE.test(rawDocKey) ? rawDocKey : '';
+  const entryUrl = safeDocKey ? `index.html?docKey=${encodeURIComponent(safeDocKey)}` : 'index.html';
+  return c.json(
+    {
+      name: 'IM.codes Live Cell Sync',
+      guid: ONLYOFFICE_LIVE_PLUGIN_GUID,
+      version: '1.0.0',
+      variations: [
+        {
+          description: 'IM.codes L2 single-cell live update bridge',
+          url: entryUrl,
+          icons: ['icon.svg'],
+          isViewer: false,
+          isDisplayedInViewer: false,
+          EditorsSupport: ['cell'],
+          isSystem: true,
+          isVisual: false,
+          initDataType: 'none',
+          initData: '',
+          buttons: [],
+        },
+      ],
+    },
+    200,
+    {
+      ...headers,
+      'Cache-Control': 'no-store',
+    },
+  );
+});
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/icon.svg', (c) => {
+  const { headers } = buildPluginCorsHeaders(c);
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>';
+  return new Response(svg, {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'image/svg+xml; charset=utf-8',
+      'Cache-Control': 'public, max-age=300',
+    },
+  });
+});
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/index.html', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.text('forbidden_origin', 403, headers);
+  }
+  const { serverOrigin, ooPublicUrl, ooOriginIfDifferent } = resolvePluginOriginUrls(c.env);
+  const cspDirectives = [
+    "default-src 'none'",
+    `script-src 'self'${ooOriginIfDifferent ? ` ${ooOriginIfDifferent}` : ''}`,
+    "style-src 'self' 'unsafe-inline'",
+    "connect-src 'none'",
+    `frame-ancestors 'self'${ooOriginIfDifferent ? ` ${ooOriginIfDifferent}` : ''}`,
+  ];
+  const html = [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '  <meta charset="utf-8">',
+    `  <meta name="imcodes-parent-origin" content="${escapeHtmlAttr(serverOrigin)}">`,
+    '  <title>IM.codes Live Cell Bridge</title>',
+    `  <script type="text/javascript" src="${escapeHtmlAttr(ooPublicUrl)}/sdkjs-plugins/v1/plugins.js"></script>`,
+    '  <script type="text/javascript" src="./plugin.js"></script>',
+    '</head>',
+    '<body></body>',
+    '</html>',
+  ].join('\n');
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': cspDirectives.join('; '),
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+    },
+  });
+});
+
+const ONLYOFFICE_LIVE_PLUGIN_SCRIPT = `'use strict';
+(function () {
+  var metaEl = document.querySelector('meta[name="imcodes-parent-origin"]');
+  var parentOrigin = metaEl ? String(metaEl.getAttribute('content') || '').trim() : '';
+  var params = new URLSearchParams(window.location.search);
+  var documentKey = String(params.get('docKey') || '').trim();
+  var hostWin = (window.top && window.top !== window)
+    ? window.top
+    : (window.parent && window.parent.parent && window.parent.parent !== window ? window.parent.parent : window.parent);
+
+  var boundChannelToken = '';
+  var boundGeneration = -1;
+  var boundSource = null;
+  var helloEmitted = false;
+
+  function postToParent(payload) {
+    if (!hostWin || !parentOrigin) return;
+    try {
+      hostWin.postMessage(payload, parentOrigin);
+    } catch (_err) {
+      // Ignore postMessage failure when parent frame has detached.
+    }
+  }
+
+  function emitHello() {
+    if (!documentKey || helloEmitted) return;
+    helloEmitted = true;
+    postToParent({
+      type: 'oo_live_hello',
+      documentKey: documentKey,
+    });
+  }
+
+  window.addEventListener('message', function (event) {
+    if (!parentOrigin || event.origin !== parentOrigin) return;
+    if (event.source !== hostWin) return;
+    var msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'oo_live_bind') {
+      if (typeof msg.channelToken !== 'string' || !msg.channelToken) return;
+      if (typeof msg.editorGeneration !== 'number' || !Number.isFinite(msg.editorGeneration)) return;
+      if (!documentKey || msg.documentKey !== documentKey) return;
+      if (boundChannelToken) {
+        if (
+          event.source === boundSource
+          && msg.channelToken === boundChannelToken
+          && msg.editorGeneration === boundGeneration
+        ) {
+          postToParent({
+            type: 'oo_live_ready',
+            channelToken: boundChannelToken,
+            editorGeneration: boundGeneration,
+            documentKey: documentKey,
+          });
+        }
+        return;
+      }
+      boundChannelToken = msg.channelToken;
+      boundGeneration = msg.editorGeneration;
+      boundSource = event.source;
+      postToParent({
+        type: 'oo_live_ready',
+        channelToken: boundChannelToken,
+        editorGeneration: boundGeneration,
+        documentKey: documentKey,
+      });
+      return;
+    }
+
+    if (msg.type === 'oo_live_apply') {
+      if (!boundChannelToken || event.source !== boundSource) return;
+      if (msg.channelToken !== boundChannelToken || msg.editorGeneration !== boundGeneration) return;
+      var opId = typeof msg.opId === 'string' ? msg.opId : '';
+      var sheetName = typeof msg.sheetName === 'string' ? msg.sheetName : '';
+      var cellRef = typeof msg.cellRef === 'string' ? msg.cellRef : '';
+      var val = msg.value;
+      var validVal = (typeof val === 'number' && Number.isFinite(val)) || (typeof val === 'string' && val.length > 0 && val.length <= 1000);
+      if (!opId || !sheetName || !cellRef || !validVal || !window.Asc || !window.Asc.plugin || typeof window.Asc.plugin.callCommand !== 'function') {
+        postToParent({
+          type: 'oo_live_ack',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          opId: opId,
+          applied: false,
+          reason: 'rejected_before_apply',
+        });
+        return;
+      }
+
+      window.Asc.scope.imcodesLive = { sheetName: sheetName, cellRef: cellRef, value: val };
+      window.Asc.plugin.callCommand(function () {
+        var args = Asc.scope.imcodesLive;
+        if (!args || typeof args.sheetName !== 'string' || typeof args.cellRef !== 'string') {
+          return { applied: false, reason: 'invalid_args' };
+        }
+        var sheet = Api.GetSheet(args.sheetName);
+        if (!sheet) {
+          return { applied: false, reason: 'missing_sheet' };
+        }
+        var range = sheet.GetRange(args.cellRef);
+        if (!range) {
+          return { applied: false, reason: 'invalid_range' };
+        }
+        range.SetValue(args.value);
+        return { applied: true };
+      }, false, true, function (res) {
+        var applied = Boolean(res && res.applied === true);
+        var reason = undefined;
+        if (!applied) {
+          var r = res && typeof res.reason === 'string' ? res.reason : '';
+          reason = (r === 'invalid_args' || r === 'missing_sheet' || r === 'invalid_range' || r === 'rejected_before_apply')
+            ? r
+            : 'plugin_callback_missing_result';
+        }
+        postToParent({
+          type: 'oo_live_ack',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          opId: opId,
+          applied: applied,
+          reason: reason,
+        });
+      });
+    }
+  });
+
+  if (window.Asc && window.Asc.plugin) {
+    window.Asc.plugin.init = function () {
+      emitHello();
+    };
+    window.Asc.plugin.button = function () {};
+  }
+})();
+`;
+
+onlyofficeRoutes.get('/onlyoffice/live-plugin/plugin.js', (c) => {
+  const { headers, originTrusted } = buildPluginCorsHeaders(c);
+  if (!originTrusted) {
+    return c.text('forbidden_origin', 403, headers);
+  }
+  return new Response(ONLYOFFICE_LIVE_PLUGIN_SCRIPT, {
+    status: 200,
+    headers: {
+      ...headers,
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+    },
+  });
+});
 
 // POST /api/server/:id/onlyoffice/convert — convert a server file using the active Office engine
 onlyofficeRoutes.post('/server/:id/onlyoffice/convert', async (c): Promise<Response> => {

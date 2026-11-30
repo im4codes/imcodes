@@ -20,7 +20,23 @@ import {
   resolveTrustedOnlyOfficeDownloadUrl,
   verifyOnlyOfficeRequestBearerJwt,
 } from './onlyoffice.js';
-import { globalTaskHub } from '../services/global-task-hub.js';
+import { type GlobalTaskHub, globalTaskHub } from '../services/global-task-hub.js';
+import {
+  beginFallbackInProgressTx1,
+  buildRejectedOpResultJson,
+  commitFallbackPhase1WithSharedTx2,
+  computeOpsRequestDigest,
+  deletePreviousStorageKeyIfNotPinned,
+  encodePendingTargetResultJson,
+  markCloudDocLiveOpsRoomClosedSafeInTx,
+  reconcileLiveOpsOnRoomClosed,
+  reconcileLiveOpsOnSaveProofSafeInTx,
+  reconcileStaleCloudDocLiveOps,
+  resolveAmbiguousFallbackTx2,
+  resolveCollaboraCalcL2Preflight,
+  rollbackPreMutationFallbackTx1,
+  signCloudDocEditorSessionToken,
+} from '../services/cloud-doc-live-ops.js';
 import {
   OfficeCliError,
   runOfficeCliInspect,
@@ -66,24 +82,32 @@ import {
 } from '../storage/cloud-doc-storage.js';
 import {
   type CloudDocRow,
+  type DbCloudDocLiveOpRow,
   acquireCloudDocWriteLeaseInTx,
+  closeCloudDocEditorSessionsByRoomIdInTx,
   commitCloudDocContent,
   commitCloudDocContentWithLeaseInTx,
   createCloudDocFolder,
-  deleteCloudDocEditorSessionsByKey,
   deleteCloudDocFolderTree,
   deleteCloudDocRecord,
+  deleteLegacyNullRoomSessionsByKeyInTx,
   deleteRecentDocument,
+  findCloudDocLiveOpByIdempotencyKey,
+  findCloudDocLiveOpByOpId,
   formatCloudDocOwnerName,
   getCloudDocById,
   getCloudDocByIdForUpdate,
+  getCloudDocEditorSessionById,
   getCloudDocFolderById,
   getCloudDocShareById,
   insertCloudDoc,
+  insertPendingCloudDocLiveOp,
   isCloudDocWopiDbLocksReady,
   isDefinitelyUncommittedDbError,
   isDescendantFolder,
   listActiveCloudDocEditorSessions,
+  listActiveCloudDocLiveOpsForDoc,
+  listActiveCloudDocLiveSockets,
   listActiveWopiLocksForDoc,
   listCloudDocFolders,
   listCloudDocSharesForTarget,
@@ -92,9 +116,12 @@ import {
   listRecentDocumentsRaw,
   listSharedCloudItemsForUser,
   listUserTeamsForCloudDocs,
+  markDispatchedCloudDocLiveOpOutcomeUnknownCas,
   parseCloudDocVersion,
   queryCloudDocStorageKey,
-  refreshCloudDocEditorSessionsByKey,
+  refreshCloudDocEditorSessionsByRoomId,
+  refreshLegacyNullRoomSessionsByKey,
+  rejectCloudDocLiveOpCas,
   releaseCloudDocWriteLease,
   resolveCloudDocAccess,
   resolveCloudDocFolderAccess,
@@ -120,7 +147,12 @@ import {
   CLOUD_DOC_DOCBUILDER_MAX_TIMEOUT_MS,
   CLOUD_DOC_EDIT_MODES,
   CLOUD_DOC_ERROR_CODES,
+  CLOUD_DOC_LIVE_OP_DISPATCH_TIMEOUT_MS,
+  CLOUD_DOC_LIVE_OP_FALLBACK_LEASE_MS,
+  CLOUD_DOC_LIVE_OP_HTTP_WAIT_MS,
   CLOUD_DOC_OPS_MAX_PAYLOAD_BYTES,
+  ONLYOFFICE_LIVE_PLUGIN_BASE_PATH,
+  ONLYOFFICE_LIVE_PLUGIN_GUID,
   type CloudDocAiIndexMode,
   type CloudDocDocStateResponse,
   type CloudDocEditMode,
@@ -128,6 +160,7 @@ import {
   type RecentDocumentAccessReason,
   type RecentDocumentItem,
   extractCloudDocAiSummary,
+  extractEligiblePhase2SingleCellOp,
   getCloudDocExt,
   getCloudDocMeta,
   getCloudDocOoxmlFormat,
@@ -528,6 +561,7 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
     expectedVersion?: number;
     forbiddenCode?: string;
     enforceAiRolloutGate?: boolean;
+    hub?: GlobalTaskHub;
     validateBeforeLease?: (
       tx: Database,
       current: CloudDocRow,
@@ -592,10 +626,24 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
         return { ok: false, response: c.json({ error: CLOUD_DOC_ERROR_CODES.WRITE_IN_PROGRESS }, 409) };
       }
 
-      const [activeWopiLocks, activeEditorSessions] = await Promise.all([
+      const [activeWopiLocks, activeEditorSessions, activeLiveOps] = await Promise.all([
         listActiveWopiLocksForDoc(tx, params.docId, now),
         listActiveCloudDocEditorSessions(tx, params.docId, now),
+        listActiveCloudDocLiveOpsForDoc(tx, params.docId),
       ]);
+      if (activeLiveOps.length > 0) {
+        return {
+          ok: false,
+          response: c.json(
+            {
+              error: CLOUD_DOC_ERROR_CODES.LIVE_OP_IN_FLIGHT,
+              opId: activeLiveOps[0]!.op_id,
+              status: activeLiveOps[0]!.status,
+            },
+            409,
+          ),
+        };
+      }
       if (activeWopiLocks.length > 0 || activeEditorSessions.length > 0) {
         return { ok: false, response: c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409) };
       }
@@ -741,12 +789,12 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
     }
 
     if (tx1.current.storage_key !== newStorageKey) {
-      await storage.delete(tx1.current.storage_key).catch(() => {});
+      await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, newStorageKey).catch(() => {});
     }
 
     const finalVersion = parseCloudDocVersion(committedDoc.doc_version) ?? nextVersion;
     const finalSaveSeq = Number(committedDoc.save_seq ?? tx1.currentSaveSeq) || 0;
-    void globalTaskHub.notifyCloudDocUpdated(c.env.DB, {
+    void (params.hub ?? globalTaskHub).notifyCloudDocUpdated(c.env.DB, {
       docId: committedDoc.id,
       docVersion: finalVersion,
       saveSeq: finalSaveSeq,
@@ -808,7 +856,7 @@ export async function commitUpdatedCloudDocBytes(
       return c.json({ error: 'version_conflict', currentVersion: params.currentVersion }, 409);
     }
     if (params.current.storage_key !== newStorageKey) {
-      await storage.delete(params.current.storage_key).catch(() => {});
+      await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, params.current.id, params.current.storage_key, newStorageKey).catch(() => {});
     }
     const finalVersion = parseCloudDocVersion(committed.doc.doc_version) ?? nextVersion;
     const finalSaveSeq = Number(committed.doc.save_seq ?? 0) || 0;
@@ -885,7 +933,7 @@ async function requireRegularUser(c: RouteContext): Promise<{ userId: string; sv
   };
 }
 
-export function createCloudDocsRoutes(storage: CloudDocStorage) {
+export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskHub = globalTaskHub) {
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
   // ── Cloud Docs: List folders, documents & shared items ──────────────────────
@@ -1746,6 +1794,17 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     if (typeof body.key === 'string' && body.key.trim() && signedKey && body.key.trim() !== signedKey) {
       return c.json({ error: 1, message: 'callback_payload_mismatch' }, 401);
     }
+    const signedUserdata = typeof nestedPayload.userdata === 'string' && nestedPayload.userdata.trim()
+      ? nestedPayload.userdata.trim()
+      : null;
+    if (
+      typeof body.userdata === 'string'
+      && body.userdata.trim()
+      && signedUserdata
+      && body.userdata.trim() !== signedUserdata
+    ) {
+      return c.json({ error: 1, message: 'callback_payload_mismatch' }, 401);
+    }
 
     if (signedKey && signedKey !== claims.documentKey) {
       return c.json({ error: 1, message: 'callback_key_mismatch' }, 401);
@@ -1756,31 +1815,121 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       await runWithCloudDocTx(c.env.DB, async (tx) => {
         await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
         const now = Date.now();
-        await refreshCloudDocEditorSessionsByKey(tx, {
+        if (!claims.sessionId) {
+          await refreshLegacyNullRoomSessionsByKey(tx, {
+            docId: claims.cloudDocId,
+            sessionKey: claims.documentKey,
+            expiresAt: now + 4 * 3600_000,
+            now,
+          });
+          return;
+        }
+        const targetSession = await getCloudDocEditorSessionById(
+          tx,
+          claims.cloudDocId,
+          claims.documentKey,
+          claims.sessionId,
+        );
+        if (!targetSession || targetSession.status === 'closed') {
+          // Never revive closed sessions or cross-refresh another reopened room sharing documentKey.
+          return;
+        }
+        if (!targetSession.room_id) {
+          // Legacy pre-125 (room_id IS NULL) session: P1 refresh compatibility without touching room_id IS NOT NULL rows.
+          await refreshLegacyNullRoomSessionsByKey(tx, {
+            docId: claims.cloudDocId,
+            sessionKey: claims.documentKey,
+            expiresAt: now + 4 * 3600_000,
+            now,
+          });
+          return;
+        }
+        await refreshCloudDocEditorSessionsByRoomId(tx, {
           docId: claims.cloudDocId,
-          sessionKey: claims.documentKey,
+          roomId: targetSession.room_id,
           expiresAt: now + 4 * 3600_000,
           now,
         });
-        if (claims.sessionId) {
-          await upsertCloudDocEditorSession(tx, {
-            docId: claims.cloudDocId,
-            sessionKey: claims.documentKey,
-            sessionId: claims.sessionId,
-            engine: 'onlyoffice',
-            status: 'room_active',
-            expiresAt: now + 4 * 3600_000,
-            lastSeenAt: now,
-          });
-        }
       });
       return c.json({ error: 0 });
     }
     if (status === 4) {
-      await runWithCloudDocTx(c.env.DB, async (tx) => {
-        await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
-        await deleteCloudDocEditorSessionsByKey(tx, claims.cloudDocId, claims.documentKey);
+      if (!claims.sessionId) {
+        await runWithCloudDocTx(c.env.DB, async (tx) => {
+          await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
+          await deleteLegacyNullRoomSessionsByKeyInTx(tx, {
+            docId: claims.cloudDocId,
+            sessionKey: claims.documentKey,
+          });
+        });
+        return c.json({ error: 0 });
+      }
+      const closedOps = await lockCloudDocCommit(claims.cloudDocId, async () => {
+        let targetRoomId: string | null = null;
+        let canReconcileRoom = false;
+        await runWithCloudDocTx(c.env.DB, async (tx) => {
+          const lockedDoc = await getCloudDocByIdForUpdate(tx, claims.cloudDocId);
+          const targetSession = await getCloudDocEditorSessionById(
+            tx,
+            claims.cloudDocId,
+            claims.documentKey,
+            claims.sessionId!,
+          );
+          if (!targetSession) {
+            return;
+          }
+          if (!targetSession.room_id) {
+            // Legacy pre-125 (room_id IS NULL) session: delete only legacy NULL-room rows so P1 fence unblocks,
+            // with zero L2 proof and zero impact on any room_id IS NOT NULL instance sharing documentKey.
+            await deleteLegacyNullRoomSessionsByKeyInTx(tx, {
+              docId: claims.cloudDocId,
+              sessionKey: claims.documentKey,
+            });
+            return;
+          }
+          targetRoomId = targetSession.room_id;
+          if (targetSession.status === 'closed') {
+            // Replay/late status=4 from already-closed room: idempotent on its own room_id only; never touch newer rooms.
+            canReconcileRoom = true;
+            return;
+          }
+          const now = Date.now();
+          const finalVersion = lockedDoc ? (parseCloudDocVersion(lockedDoc.doc_version) ?? null) : null;
+          const finalStorageKey = lockedDoc?.storage_key ?? null;
+          await closeCloudDocEditorSessionsByRoomIdInTx(tx, {
+            docId: claims.cloudDocId,
+            roomId: targetRoomId,
+            sessionKey: claims.documentKey,
+            engine: 'onlyoffice',
+            closedAt: now,
+            finalCommittedVersion: finalVersion,
+            finalStorageKey,
+          });
+          canReconcileRoom = await markCloudDocLiveOpsRoomClosedSafeInTx(tx, {
+            docId: claims.cloudDocId,
+            sessionKey: claims.documentKey,
+            roomId: targetRoomId,
+            engine: 'onlyoffice',
+            finalCommittedVersion: finalVersion,
+            finalStorageKey,
+            now,
+          });
+        });
+        if (!canReconcileRoom || !targetRoomId) return [];
+        return reconcileLiveOpsOnRoomClosed(c.env.DB, storage, {
+          docId: claims.cloudDocId,
+          sessionKey: claims.documentKey,
+          roomId: targetRoomId,
+          engine: 'onlyoffice',
+        });
       });
+      for (const op of closedOps) {
+        void hub.notifyCloudDocLiveOpEvent(c.env.DB, {
+          opId: op.op_id,
+          docId: op.doc_id,
+          status: op.status,
+        }).catch(() => {});
+      }
       return c.json({ error: 0 });
     }
     if (status !== 2 && status !== 6) {
@@ -1913,9 +2062,13 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       }
 
       let committedDoc: CloudDocRow | null = null;
+      let saveProofTransitionedOps: DbCloudDocLiveOpRow[] = [];
+      let l2SavepointOk = true;
+      let boundRoomId: string | null = null;
       try {
         const commitRes = await runWithCloudDocTx(c.env.DB, async (tx) => {
           await getCloudDocByIdForUpdate(tx, tx1.current.id);
+          const now = Date.now();
           const committed = await commitCloudDocContentWithLeaseInTx(tx, {
             docId: tx1.current.id,
             userId: tx1.current.user_id,
@@ -1925,14 +2078,55 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
             currentSaveSeq: tx1.currentSaveSeq,
             leaseToken: tx1.leaseToken,
             leaseEpoch: tx1.nextLeaseEpoch,
-            now: Date.now(),
+            now,
             newStorageKey,
             sizeBytes: writeResult.sizeBytes,
             contentSha256: writeResult.sha256,
             ...(autoAiSummary !== undefined ? { autoAiSummary } : {}),
           });
-          if (committed.status === 'committed' && isFinalSave) {
-            await deleteCloudDocEditorSessionsByKey(tx, tx1.current.id, claims.documentKey);
+          if (committed.status === 'committed') {
+            const targetSession = claims.sessionId
+              ? await getCloudDocEditorSessionById(tx, committed.doc.id, claims.documentKey, claims.sessionId)
+              : null;
+            if (!claims.sessionId && isFinalSave) {
+              await deleteLegacyNullRoomSessionsByKeyInTx(tx, {
+                docId: committed.doc.id,
+                sessionKey: claims.documentKey,
+              });
+            } else if (targetSession && !targetSession.room_id) {
+              if (isFinalSave) {
+                await deleteLegacyNullRoomSessionsByKeyInTx(tx, {
+                  docId: committed.doc.id,
+                  sessionKey: claims.documentKey,
+                });
+              }
+            } else if (targetSession && targetSession.room_id && targetSession.status !== 'closed') {
+              boundRoomId = targetSession.room_id;
+              if (isFinalSave) {
+                const committedVersion = parseCloudDocVersion(committed.doc.doc_version) ?? (tx1.currentVersion + 1);
+                await closeCloudDocEditorSessionsByRoomIdInTx(tx, {
+                  docId: committed.doc.id,
+                  roomId: boundRoomId,
+                  sessionKey: claims.documentKey,
+                  engine: 'onlyoffice',
+                  closedAt: now,
+                  finalCommittedVersion: committedVersion,
+                  finalStorageKey: committed.doc.storage_key,
+                });
+              }
+              const l2Res = await reconcileLiveOpsOnSaveProofSafeInTx(tx, {
+                doc: committed.doc,
+                sessionKey: claims.documentKey,
+                roomId: boundRoomId,
+                correlatedOpId: signedUserdata,
+                bytes,
+                engine: 'onlyoffice',
+                isFinalSave,
+                now,
+              });
+              saveProofTransitionedOps = l2Res.transitioned;
+              l2SavepointOk = l2Res.savepointOk;
+            }
           }
           return committed;
         });
@@ -1980,12 +2174,32 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       }
 
       if (tx1.current.storage_key !== newStorageKey) {
-        await storage.delete(tx1.current.storage_key).catch(() => {});
+        await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, newStorageKey).catch(() => {});
+      }
+
+      let roomClosedOps: DbCloudDocLiveOpRow[] = [];
+      if (isFinalSave && l2SavepointOk && boundRoomId) {
+        roomClosedOps = await reconcileLiveOpsOnRoomClosed(c.env.DB, storage, {
+          docId: tx1.current.id,
+          sessionKey: claims.documentKey,
+          roomId: boundRoomId,
+          bytesOverride: bytes,
+          bytesOverrideStorageKey: committedDoc.storage_key,
+          engine: 'onlyoffice',
+        }).catch(() => []);
+      }
+
+      for (const op of [...saveProofTransitionedOps, ...roomClosedOps]) {
+        void hub.notifyCloudDocLiveOpEvent(c.env.DB, {
+          opId: op.op_id,
+          docId: op.doc_id,
+          status: op.status,
+        }).catch(() => {});
       }
 
       const finalVersion = parseCloudDocVersion(committedDoc.doc_version) ?? (isFinalSave ? tx1.currentVersion + 1 : tx1.currentVersion);
       const finalSaveSeq = Number(committedDoc.save_seq ?? (status === 6 ? tx1.currentSaveSeq + 1 : tx1.currentSaveSeq)) || 0;
-      void globalTaskHub.notifyCloudDocUpdated(c.env.DB, {
+      void hub.notifyCloudDocUpdated(c.env.DB, {
         docId: committedDoc.id,
         docVersion: finalVersion,
         saveSeq: finalSaveSeq,
@@ -2068,6 +2282,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       && (engine === 'onlyoffice' || (engine === 'collabora' && collaboraDiscovery?.status === 'ok' && collaboraDiscovery.resolvedMode === 'edit'));
 
     let admittedSessionId: string | undefined;
+    let admittedRoomId: string | undefined;
+    let admittedSessionKey: string | undefined;
     const fileId = buildWopiCloudDocFileId(row.id);
     if (shouldAdmitSession && (engine === 'onlyoffice' || engine === 'collabora')) {
       const admitResult = await runWithCloudDocTx(c.env.DB, async (tx) => {
@@ -2081,17 +2297,26 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         if (lockedVersion === null) return { status: 'invalid_version' as const };
         const sessionId = randomUUID();
         const sessionKey = engine === 'collabora' ? fileId : computeCloudDocDocumentKey(lockedRow.id, lockedVersion);
+        const [existingOpenSessions, activeLocks] = await Promise.all([
+          listActiveCloudDocEditorSessions(tx, lockedRow.id, now, sessionKey),
+          engine === 'collabora' ? listActiveWopiLocksForDoc(tx, lockedRow.id, now) : Promise.resolve([]),
+        ]);
+        const roomId =
+          (engine === 'collabora' ? activeLocks.find((l) => l.lock_instance_id)?.lock_instance_id : null)
+          ?? existingOpenSessions.find((s) => s.room_id)?.room_id
+          ?? randomUUID();
         await upsertCloudDocEditorSession(tx, {
           docId: lockedRow.id,
           sessionKey,
           sessionId,
           engine,
           status: 'admitted',
+          roomId,
           policyV: 1,
           expiresAt: now + 4 * 3600_000,
           lastSeenAt: now,
         });
-        return { status: 'ok' as const, lockedVersion, sessionId };
+        return { status: 'ok' as const, lockedVersion, sessionId, sessionKey, roomId };
       });
       if (admitResult.status === 'not_found') return c.json({ error: 'not_found' }, 404);
       if (admitResult.status === 'write_in_progress') {
@@ -2102,9 +2327,25 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       }
       docVersion = admitResult.lockedVersion;
       admittedSessionId = admitResult.sessionId;
+      admittedRoomId = admitResult.roomId;
+      admittedSessionKey = admitResult.sessionKey;
     }
 
     const documentKey = computeCloudDocDocumentKey(row.id, docVersion);
+    const editorSessionToken =
+      admittedSessionId && admittedRoomId && admittedSessionKey
+        ? signCloudDocEditorSessionToken(
+            {
+              docId: row.id,
+              userId: auth.userId,
+              sessionKey: admittedSessionKey,
+              sessionId: admittedSessionId,
+              roomId: admittedRoomId,
+              expiresInSecs: 4 * 3600,
+            },
+            c.env.JWT_SIGNING_KEY,
+          )
+        : undefined;
     const docToken = signCloudDocOnlyOfficeToken(
       {
         cloudDocId: row.id,
@@ -2203,6 +2444,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         mobile: isMobile,
       });
 
+      const collaboraL2Preflight = meta.fileType === 'xlsx' && effectiveCanWrite
+        ? await resolveCollaboraCalcL2Preflight(c.env)
+        : { supported: false, reason: 'disabled' as const };
+
       return c.json({
         enabled: true,
         engine: 'collabora',
@@ -2221,6 +2466,9 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         wopiAccessTokenTtl,
         collaboraUrl,
         editorSessionKey: fileId,
+        ...(editorSessionToken ? { editorSessionToken } : {}),
+        ...(admittedRoomId ? { editorRoomId: admittedRoomId } : {}),
+        l2Supported: collaboraL2Preflight.supported,
       });
     }
 
@@ -2274,6 +2522,16 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
           name: actorName,
         },
         customization: presentation.customization,
+        ...(canEdit && meta.fileType === 'xlsx'
+          ? {
+              plugins: {
+                autostart: [ONLYOFFICE_LIVE_PLUGIN_GUID],
+                pluginsData: [
+                  `${serverBaseUrl}${ONLYOFFICE_LIVE_PLUGIN_BASE_PATH}/config.json?docKey=${encodeURIComponent(documentKey)}`,
+                ],
+              },
+            }
+          : {}),
       },
     };
 
@@ -2301,6 +2559,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
       fileUrl,
       token: ooJwt,
       editorSessionKey: documentKey,
+      ...(editorSessionToken ? { editorSessionToken } : {}),
+      ...(admittedRoomId ? { editorRoomId: admittedRoomId } : {}),
       config: {
         ...editorConfigPayload,
         token: ooJwt,
@@ -2585,7 +2845,125 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     }
   });
 
-  // ── Cloud Docs: Engine-agnostic structured OOXML operations via OfficeCLI ───
+  // ── Cloud Docs: Engine-agnostic structured OOXML operations (Phase 1 & Phase 2 L2) ─
+  const mapLiveOpRowToResponse = async (
+    c: RouteContext,
+    docId: string,
+    row: DbCloudDocLiveOpRow,
+  ): Promise<Response> => {
+    let parsedResult: Record<string, unknown> | null = null;
+    if (row.result_json) {
+      try {
+        parsedResult = JSON.parse(row.result_json) as Record<string, unknown>;
+      } catch {
+        parsedResult = null;
+      }
+    }
+    if (
+      row.status === 'applied_live'
+      || row.status === 'reconciled_applied'
+      || row.status === 'fallback_phase1'
+    ) {
+      return c.json(
+        parsedResult ?? {
+          ok: true,
+          opId: row.op_id,
+          status: row.status,
+          persisted: true,
+        },
+        200,
+      );
+    }
+    if (row.status === 'rejected') {
+      const httpStatus = parsedResult?.httpStatus === 403 ? 403 : 422;
+      return c.json(
+        {
+          error:
+            typeof parsedResult?.error === 'string'
+              ? parsedResult.error
+              : (httpStatus === 403 ? CLOUD_DOC_ERROR_CODES.ACCESS_DENIED : CLOUD_DOC_ERROR_CODES.REJECTED_BEFORE_APPLY),
+          opId: row.op_id,
+          status: row.status,
+          reason: typeof parsedResult?.reason === 'string' ? parsedResult.reason : 'rejected_before_apply',
+        },
+        httpStatus,
+      );
+    }
+    if (row.status === 'expired_unexecuted' || row.status === 'expired_unknown') {
+      return c.json(
+        {
+          error:
+            row.status === 'expired_unexecuted'
+              ? CLOUD_DOC_ERROR_CODES.EXPIRED_UNEXECUTED
+              : CLOUD_DOC_ERROR_CODES.EXPIRED_UNKNOWN,
+          opId: row.op_id,
+          status: row.status,
+        },
+        409,
+      );
+    }
+    const latestDoc = await getCloudDocById(c.env.DB, docId).catch(() => null);
+    const currentVersion = (latestDoc ? parseCloudDocVersion(latestDoc.doc_version) : null)
+      ?? Number(row.expected_version);
+    const body: CloudDocOpsResponse = {
+      ok: false,
+      status: 'outcome_unknown',
+      opId: row.op_id,
+      reconcilable: true,
+      currentVersion,
+    };
+    return c.json(body, 202);
+  };
+
+  routes.get('/cloud-docs/:id/ops/:opId', async (c): Promise<Response> => {
+    const auth = await requireRegularUser(c);
+    if (auth instanceof Response) return auth;
+
+    const docId = c.req.param('id');
+    const opId = c.req.param('opId');
+    const access = await resolveCloudDocAccess(c.env.DB, docId, auth.userId);
+    if (!access.allowed) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    if (access.role !== 'editor') {
+      return c.json({ error: CLOUD_DOC_ERROR_CODES.ACCESS_DENIED }, 403);
+    }
+
+    await reconcileStaleCloudDocLiveOps(c.env.DB, storage, docId, c.env).catch(() => {});
+    const row = await findCloudDocLiveOpByOpId(c.env.DB, docId, opId);
+    if (!row) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+
+    let parsedResult: Record<string, unknown> | null = null;
+    if (row.result_json) {
+      try {
+        parsedResult = JSON.parse(row.result_json) as Record<string, unknown>;
+      } catch {
+        parsedResult = null;
+      }
+    }
+    const isSuccess =
+      row.status === 'applied_live'
+      || row.status === 'reconciled_applied'
+      || row.status === 'fallback_phase1';
+    const parsedDoc = parsedResult?.doc as { docVersion?: unknown; saveSeq?: unknown } | undefined;
+    const appliedVersion = typeof parsedDoc?.docVersion === 'number' ? parsedDoc.docVersion : undefined;
+    const appliedSaveSeq = typeof parsedDoc?.saveSeq === 'number' ? parsedDoc.saveSeq : undefined;
+    return c.json({
+      ok: isSuccess,
+      opId: row.op_id,
+      docId: row.doc_id,
+      status: row.status,
+      expectedVersion: Number(row.expected_version),
+      ...(appliedVersion !== undefined ? { appliedVersion } : {}),
+      ...(appliedSaveSeq !== undefined ? { appliedSaveSeq } : {}),
+      ...(parsedResult ? { result: parsedResult } : {}),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    });
+  });
+
   routes.post('/cloud-docs/:id/ops', async (c): Promise<Response> => {
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
@@ -2644,6 +3022,504 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
     }
 
     const envelope = parsed.data;
+    const rolloutReadyPre = await isCloudDocWopiDbLocksReady(c.env.DB);
+    if (!rolloutReadyPre || c.env.CLOUD_DOC_AI_WRITES_ENABLED !== 'true') {
+      return c.json({ error: CLOUD_DOC_ERROR_CODES.AI_WRITES_DRAINING }, 503);
+    }
+
+    await reconcileStaleCloudDocLiveOps(c.env.DB, storage, docId, c.env).catch(() => {});
+
+    const requestDigest = computeOpsRequestDigest(format, docId, envelope);
+    if (envelope.idempotencyKey) {
+      const existingByKey = await findCloudDocLiveOpByIdempotencyKey(c.env.DB, docId, auth.userId, envelope.idempotencyKey);
+      if (existingByKey) {
+        if (existingByKey.request_digest !== requestDigest) {
+          return c.json({ error: CLOUD_DOC_ERROR_CODES.IDEMPOTENCY_CONFLICT }, 409);
+        }
+        return mapLiveOpRowToResponse(c, docId, existingByKey);
+      }
+    }
+
+    const activeOpsPre = await listActiveCloudDocLiveOpsForDoc(c.env.DB, docId);
+    if (activeOpsPre.length > 0) {
+      return c.json(
+        {
+          error: CLOUD_DOC_ERROR_CODES.LIVE_OP_IN_FLIGHT,
+          opId: activeOpsPre[0]!.op_id,
+          status: activeOpsPre[0]!.status,
+        },
+        409,
+      );
+    }
+
+    const eligibleLiveCell = extractEligiblePhase2SingleCellOp(format, envelope);
+
+    if (eligibleLiveCell) {
+      type Phase2Decision =
+        | { kind: 'response'; response: Response }
+        | { kind: 'fallback_phase1' }
+        | {
+            kind: 'dispatched';
+            op: DbCloudDocLiveOpRow;
+            targetPodId: string;
+            targetConnId: string;
+            editorSessionKey: string;
+            editorRoomId: string;
+            editorGeneration: number;
+            dispatchDeadlineAt: number;
+            currentVersion: number;
+          };
+
+      const opId = `op_${randomUUID()}`;
+      const idempotencyKey = envelope.idempotencyKey ?? `ephem_${randomUUID()}`;
+      const collaboraL2Preflight = await resolveCollaboraCalcL2Preflight(c.env);
+      const decision: Phase2Decision = await lockCloudDocCommit(docId, async () => {
+        return runWithCloudDocTx(c.env.DB, async (tx) => {
+          const lockedDoc = await getCloudDocByIdForUpdate(tx, docId);
+          if (!lockedDoc) {
+            return { kind: 'response', response: c.json({ error: 'not_found' }, 404) };
+          }
+          const liveAccess = await resolveCloudDocAccess(tx, docId, auth.userId);
+          if (!liveAccess.allowed) {
+            return { kind: 'response', response: c.json({ error: 'not_found' }, 404) };
+          }
+          if (liveAccess.role !== 'editor') {
+            return { kind: 'response', response: c.json({ error: CLOUD_DOC_ERROR_CODES.ACCESS_DENIED }, 403) };
+          }
+          const liveFormat = getCloudDocOoxmlFormat(lockedDoc.ext);
+          if (!liveFormat) {
+            return { kind: 'response', response: c.json({ error: CLOUD_DOC_ERROR_CODES.UNSUPPORTED_FORMAT }, 400) };
+          }
+          const currentVersion = parseCloudDocVersion(lockedDoc.doc_version);
+          if (currentVersion === null) {
+            return { kind: 'response', response: c.json({ error: 'cloud_doc_invalid_version' }, 500) };
+          }
+          if (envelope.expectedVersion !== undefined && envelope.expectedVersion !== currentVersion) {
+            return {
+              kind: 'response',
+              response: c.json({ error: 'version_conflict', currentVersion }, 409),
+            };
+          }
+
+          const now = Date.now();
+          if (Number(lockedDoc.write_lease_expires_at ?? 0) > now) {
+            return { kind: 'response', response: c.json({ error: CLOUD_DOC_ERROR_CODES.WRITE_IN_PROGRESS }, 409) };
+          }
+
+          if (envelope.idempotencyKey) {
+            const racedByKey = await findCloudDocLiveOpByIdempotencyKey(tx, docId, auth.userId, envelope.idempotencyKey);
+            if (racedByKey) {
+              if (racedByKey.request_digest !== requestDigest) {
+                return { kind: 'response', response: c.json({ error: CLOUD_DOC_ERROR_CODES.IDEMPOTENCY_CONFLICT }, 409) };
+              }
+              return { kind: 'response', response: await mapLiveOpRowToResponse(c, docId, racedByKey) };
+            }
+          }
+
+          const existingActive = await listActiveCloudDocLiveOpsForDoc(tx, docId);
+          if (existingActive.length > 0) {
+            return {
+              kind: 'response',
+              response: c.json(
+                {
+                  error: CLOUD_DOC_ERROR_CODES.LIVE_OP_IN_FLIGHT,
+                  opId: existingActive[0]!.op_id,
+                  status: existingActive[0]!.status,
+                },
+                409,
+              ),
+            };
+          }
+
+          const [activeLocks, activeSessions, liveSockets] = await Promise.all([
+            listActiveWopiLocksForDoc(tx, docId, now),
+            listActiveCloudDocEditorSessions(tx, docId, now),
+            listActiveCloudDocLiveSockets(tx, docId, now),
+          ]);
+
+          const collaboraL2Enabled = collaboraL2Preflight.supported;
+          const resolveRoomIdForSocket = (sock: (typeof liveSockets)[number]): string | null => {
+            if (!sock.editor_room_id) return null;
+            if (sock.engine === 'collabora') {
+              if (!collaboraL2Enabled) return null;
+              const lockMatch = activeLocks.find(
+                (l) => l.lock_instance_id && l.lock_instance_id === sock.editor_room_id,
+              );
+              if (lockMatch?.lock_instance_id) return lockMatch.lock_instance_id;
+              const sessMatch = activeSessions.find(
+                (s) =>
+                  s.engine === 'collabora'
+                  && s.room_id
+                  && s.room_id === sock.editor_room_id,
+              );
+              return sessMatch?.room_id ?? null;
+            }
+            if (sock.engine === 'onlyoffice') {
+              const sessMatch = activeSessions.find(
+                (s) =>
+                  s.session_key === sock.editor_session_key
+                  && s.room_id
+                  && s.room_id === sock.editor_room_id,
+              );
+              return sessMatch?.room_id ?? null;
+            }
+            return null;
+          };
+          const candidateSocket = liveSockets.find((sock) => {
+            if (sock.role !== 'editor' || sock.mode !== 'edit') return false;
+            if (!sock.editor_session_key || sock.editor_generation == null || Number(sock.editor_generation) <= 0) {
+              return false;
+            }
+            return resolveRoomIdForSocket(sock) !== null;
+          });
+
+          if (!candidateSocket) {
+            if (activeLocks.length === 0 && activeSessions.length === 0) {
+              return { kind: 'fallback_phase1' };
+            }
+            return {
+              kind: 'response',
+              response: c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409),
+            };
+          }
+
+          const targetEngine: 'onlyoffice' | 'collabora' =
+            candidateSocket.engine === 'collabora' ? 'collabora' : 'onlyoffice';
+          const editorGeneration = Number(candidateSocket.editor_generation);
+          const editorSessionKey = candidateSocket.editor_session_key!;
+          const editorRoomId = resolveRoomIdForSocket(candidateSocket)!;
+          const dispatchDeadlineAt = now + CLOUD_DOC_LIVE_OP_DISPATCH_TIMEOUT_MS;
+
+          const insertedRow = await insertPendingCloudDocLiveOp(tx, {
+            docId,
+            actorUserId: auth.userId,
+            idempotencyKey,
+            expectedVersion: currentVersion,
+            requestDigest,
+            opId,
+            status: 'pending_dispatch',
+            editorSessionKey,
+            editorRoomId,
+            editorGeneration,
+            targetPodId: candidateSocket.pod_id,
+            targetConnId: candidateSocket.conn_id,
+            dispatchDeadlineAt,
+            resultJson: encodePendingTargetResultJson({
+              sheetName: eligibleLiveCell.sheetName,
+              cellRef: eligibleLiveCell.cellRef,
+              expectedValue: eligibleLiveCell.value,
+              engine: targetEngine,
+              role: liveAccess.isOwner ? 'owner' : 'editor',
+            }),
+            now,
+          });
+
+          return {
+            kind: 'dispatched',
+            op: insertedRow,
+            targetPodId: candidateSocket.pod_id,
+            targetConnId: candidateSocket.conn_id,
+            editorSessionKey,
+            editorRoomId,
+            editorGeneration,
+            dispatchDeadlineAt,
+            currentVersion,
+          };
+        });
+      });
+
+      if (decision.kind === 'response') {
+        return decision.response;
+      }
+
+      if (decision.kind === 'dispatched') {
+        let settled = false;
+        let wakeResolve: (() => void) | null = null;
+        const unsubscribe = hub.subscribeLiveOpEvent(decision.op.op_id, () => {
+          settled = true;
+          wakeResolve?.();
+        });
+
+        try {
+          await hub.dispatchCloudDocLiveOp(c.env.DB, {
+            opId: decision.op.op_id,
+            docId,
+            actorUserId: auth.userId,
+            targetPodId: decision.targetPodId,
+            targetConnId: decision.targetConnId,
+            editorSessionKey: decision.editorSessionKey,
+            editorRoomId: decision.editorRoomId,
+            editorGeneration: decision.editorGeneration,
+            sheetName: eligibleLiveCell.sheetName,
+            cellRef: eligibleLiveCell.cellRef,
+            value: eligibleLiveCell.value,
+            dispatchDeadlineAt: decision.dispatchDeadlineAt,
+          });
+
+          const waitUntil = Date.now() + CLOUD_DOC_LIVE_OP_HTTP_WAIT_MS;
+          while (true) {
+            const latestRow = await findCloudDocLiveOpByOpId(c.env.DB, docId, decision.op.op_id);
+            if (
+              latestRow
+              && latestRow.status !== 'pending_dispatch'
+              && latestRow.status !== 'dispatched'
+              && latestRow.status !== 'outcome_unknown'
+            ) {
+              return mapLiveOpRowToResponse(c, docId, latestRow);
+            }
+            const remainingMs = waitUntil - Date.now();
+            if (remainingMs <= 0) break;
+            if (c.req.raw.signal?.aborted) {
+              return c.body(null, 499 as never);
+            }
+            if (settled) {
+              settled = false;
+              continue;
+            }
+            await new Promise<void>((resolve) => {
+              const stepMs = Math.min(remainingMs, 100);
+              const timer = setTimeout(() => {
+                c.req.raw.signal?.removeEventListener('abort', onAbort);
+                wakeResolve = null;
+                resolve();
+              }, stepMs);
+              const onAbort = () => {
+                clearTimeout(timer);
+                wakeResolve = null;
+                resolve();
+              };
+              if (c.req.raw.signal) {
+                c.req.raw.signal.addEventListener('abort', onAbort, { once: true });
+              }
+              wakeResolve = () => {
+                clearTimeout(timer);
+                c.req.raw.signal?.removeEventListener('abort', onAbort);
+                wakeResolve = null;
+                resolve();
+              };
+            });
+            if (c.req.raw.signal?.aborted) {
+              return c.body(null, 499 as never);
+            }
+          }
+
+          const finalCheck = await findCloudDocLiveOpByOpId(c.env.DB, docId, decision.op.op_id);
+          if (finalCheck) {
+            if (
+              finalCheck.status !== 'pending_dispatch'
+              && finalCheck.status !== 'dispatched'
+              && finalCheck.status !== 'outcome_unknown'
+            ) {
+              return mapLiveOpRowToResponse(c, docId, finalCheck);
+            }
+            if (finalCheck.status === 'dispatched') {
+              await markDispatchedCloudDocLiveOpOutcomeUnknownCas(c.env.DB, {
+                opId: finalCheck.op_id,
+                now: Date.now(),
+              }).catch(() => null);
+            }
+          }
+
+          const latestDoc = await getCloudDocById(c.env.DB, docId).catch(() => null);
+          const currentVersion = (latestDoc ? parseCloudDocVersion(latestDoc.doc_version) : null)
+            ?? decision.currentVersion;
+          const unknownBody: CloudDocOpsResponse = {
+            ok: false,
+            status: 'outcome_unknown',
+            opId: decision.op.op_id,
+            reconcilable: true,
+            currentVersion,
+          };
+          return c.json(unknownBody, 202);
+        } finally {
+          unsubscribe();
+        }
+      }
+      // decision.kind === 'fallback_phase1' falls through to Phase 1 execution below
+    }
+
+    // Phase 1 execution: use durable fallback TX 1 + shared TX 2 when idempotencyKey is supplied,
+    // or fenced single-commit path without idempotencyKey.
+    if (envelope.idempotencyKey) {
+      return lockCloudDocCommit(docId, async () => {
+        const raced = await findCloudDocLiveOpByIdempotencyKey(c.env.DB, docId, auth.userId, envelope.idempotencyKey!);
+        if (raced) {
+          if (raced.request_digest !== requestDigest) {
+            return c.json({ error: CLOUD_DOC_ERROR_CODES.IDEMPOTENCY_CONFLICT }, 409);
+          }
+          return mapLiveOpRowToResponse(c, docId, raced);
+        }
+
+        const opId = `op_${randomUUID()}`;
+        const tx1 = await beginFallbackInProgressTx1({
+          db: c.env.DB,
+          docId,
+          actorUserId: auth.userId,
+          expectedVersion: envelope.expectedVersion,
+          idempotencyKey: envelope.idempotencyKey!,
+          requestDigest,
+          opId,
+          leaseExpiresAt: Date.now() + CLOUD_DOC_LIVE_OP_FALLBACK_LEASE_MS,
+          opsApplied: envelope.ops.length,
+        });
+        if (!tx1.ok) {
+          if (tx1.reason === 'idempotency_hit') {
+            return mapLiveOpRowToResponse(c, docId, tx1.existing);
+          }
+          if (tx1.reason === 'idempotency_conflict') {
+            return c.json({ error: CLOUD_DOC_ERROR_CODES.IDEMPOTENCY_CONFLICT }, 409);
+          }
+          if (tx1.reason === 'not_found') return c.json({ error: 'not_found' }, 404);
+          if (tx1.reason === 'access_denied') return c.json({ error: CLOUD_DOC_ERROR_CODES.ACCESS_DENIED }, 403);
+          if (tx1.reason === 'invalid_version') return c.json({ error: 'cloud_doc_invalid_version' }, 500);
+          if (tx1.reason === 'version_conflict') {
+            return c.json({ error: 'version_conflict', currentVersion: tx1.currentVersion }, 409);
+          }
+          if (tx1.reason === 'write_in_progress') {
+            return c.json({ error: CLOUD_DOC_ERROR_CODES.WRITE_IN_PROGRESS }, 409);
+          }
+          if (tx1.reason === 'live_op_in_flight') {
+            return c.json({ error: CLOUD_DOC_ERROR_CODES.LIVE_OP_IN_FLIGHT }, 409);
+          }
+          return c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409);
+        }
+        const nextVersion = tx1.currentVersion + 1;
+        const stagedStorageKey = tx1.stagedStorageKey;
+
+        const releaseOnFailure = async (errResp: Response) => {
+          await rejectCloudDocLiveOpCas(c.env.DB, {
+            opId,
+            allowedStatuses: ['fallback_in_progress'],
+            resultJson: buildRejectedOpResultJson(opId, 'phase1_fallback_failed', 422),
+            now: Date.now(),
+          }).catch(() => {});
+          await releaseCloudDocWriteLease(c.env.DB, {
+            docId: tx1.current.id,
+            leaseToken: tx1.leaseToken,
+            leaseEpoch: tx1.nextLeaseEpoch,
+          }).catch(() => {});
+          return errResp;
+        };
+
+        if (!(await storage.exists(tx1.current.storage_key))) {
+          await rollbackPreMutationFallbackTx1(c.env.DB, tx1.current.id, opId, tx1.leaseToken).catch(() => {});
+          return c.json({ error: 'cloud_doc_file_missing' }, 404);
+        }
+
+        const liveFormat = getCloudDocOoxmlFormat(tx1.current.ext);
+        if (!liveFormat) {
+          await rollbackPreMutationFallbackTx1(c.env.DB, tx1.current.id, opId, tx1.leaseToken).catch(() => {});
+          return c.json({ error: CLOUD_DOC_ERROR_CODES.UNSUPPORTED_FORMAT }, 400);
+        }
+
+        if (resolveOfficeEngine(c.env) === 'onlyoffice') {
+          const infoState = await checkOnlyOfficeDocumentInfoState(
+            c.env,
+            computeCloudDocDocumentKey(tx1.current.id, tx1.currentVersion),
+          );
+          if (infoState === 'blocked') {
+            await rollbackPreMutationFallbackTx1(c.env.DB, tx1.current.id, opId, tx1.leaseToken).catch(() => {});
+            return c.json({ error: CLOUD_DOC_ERROR_CODES.EDITOR_SESSION_ACTIVE }, 409);
+          }
+        }
+
+        let batch: Awaited<ReturnType<typeof runOfficeCliOps>>;
+        try {
+          batch = await runOfficeCliOps({
+            format: liveFormat,
+            ops: envelope.ops,
+            readInputBytes: () => storage.read(tx1.current.storage_key),
+          });
+        } catch (err) {
+          if (err instanceof OfficeCliError) {
+            return releaseOnFailure(
+              c.body(
+                serializeBoundedErrorJsonResponse(err.code, err.message),
+                err.statusCode,
+                {
+                  'Content-Type': 'application/json; charset=utf-8',
+                  ...(err.code === CLOUD_DOC_ERROR_CODES.OFFICECLI_BUSY ? { 'Retry-After': '2' } : {}),
+                },
+              ),
+            );
+          }
+          return releaseOnFailure(c.json({ error: CLOUD_DOC_ERROR_CODES.OFFICECLI_FAILED }, 502));
+        }
+
+        const autoAiSummary = await deriveAutoAiSummaryFromBytes(tx1.current.ext, batch.outBytes);
+        let writeResult: { sizeBytes: number; sha256: string };
+        try {
+          writeResult = await storage.write(stagedStorageKey, batch.outBytes);
+        } catch {
+          return releaseOnFailure(c.json({ error: 'cloud_doc_storage_error' }, 500));
+        }
+
+        try {
+          const committed = await commitFallbackPhase1WithSharedTx2({
+            db: c.env.DB,
+            doc: tx1.current,
+            opId,
+            leaseToken: tx1.leaseToken,
+            leaseEpoch: tx1.nextLeaseEpoch,
+            expectedVersion: tx1.currentVersion,
+            currentSaveSeq: tx1.currentSaveSeq,
+            newStorageKey: stagedStorageKey,
+            sizeBytes: writeResult.sizeBytes,
+            contentSha256: writeResult.sha256,
+            ...(autoAiSummary !== undefined ? { autoAiSummary } : {}),
+            role: tx1.role,
+            opsApplied: batch.opsApplied,
+            validation: batch.validation,
+          });
+          if (tx1.current.storage_key !== stagedStorageKey) {
+            await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, stagedStorageKey).catch(() => {});
+          }
+          const finalVersion = parseCloudDocVersion(committed.doc.doc_version) ?? nextVersion;
+          const finalSaveSeq = Number(committed.doc.save_seq ?? tx1.currentSaveSeq) || 0;
+          void hub.notifyCloudDocUpdated(c.env.DB, {
+            docId: committed.doc.id,
+            docVersion: finalVersion,
+            saveSeq: finalSaveSeq,
+            contentSha256: writeResult.sha256,
+          }).catch(() => {});
+          const body: CloudDocOpsResponse = {
+            ok: true,
+            doc: rowToCloudDocItem(committed.doc),
+            role: tx1.role,
+            engine: 'officecli',
+            syncMode: 'phase1_batch',
+            opsApplied: batch.opsApplied,
+            bytesWritten: writeResult.sizeBytes,
+            validation: batch.validation,
+          };
+          return c.json(body);
+        } catch (err) {
+          if (isDefinitelyUncommittedDbError(err)) {
+            if (tx1.current.storage_key !== stagedStorageKey) {
+              await storage.delete(stagedStorageKey).catch(() => {});
+            }
+            return releaseOnFailure(c.json({ error: 'cloud_doc_db_error' }, 500));
+          }
+          const recovered = await resolveAmbiguousFallbackTx2({
+            db: c.env.DB,
+            storage,
+            docId,
+            opId,
+            leaseToken: tx1.leaseToken,
+            leaseEpoch: tx1.nextLeaseEpoch,
+            previousStorageKey: tx1.current.storage_key,
+            stagedStorageKey,
+            opsApplied: batch.opsApplied,
+            validation: batch.validation,
+          });
+          if (recovered) {
+            return c.json(recovered, 200);
+          }
+          return c.json({ error: 'cloud_doc_db_error' }, 500);
+        }
+      });
+    }
+
     const outcome = await executeFencedCloudDocWrite<undefined, { opsApplied: number; validation: { ok: true; warnings: string[] } }>(
       c,
       storage,
@@ -2653,6 +3529,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage) {
         expectedVersion: envelope.expectedVersion,
         forbiddenCode: CLOUD_DOC_ERROR_CODES.ACCESS_DENIED,
         enforceAiRolloutGate: true,
+        hub,
         validateBeforeLease: async (_tx, current) => {
           const liveFormat = getCloudDocOoxmlFormat(current.ext);
           if (!liveFormat) {

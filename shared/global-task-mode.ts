@@ -44,6 +44,8 @@ export const GLOBAL_TASK_MODE_MSG = {
   DOC_UNSUBSCRIBE: 'cloud_doc.unsubscribe',
   DOC_SUBSCRIBE_ACK: 'cloud_doc.subscribe_ack',
   CLOUD_DOC_UPDATED: 'cloud_doc.updated',
+  CLOUD_DOC_LIVE_OP: 'cloud_doc.live_op',
+  CLOUD_DOC_LIVE_ACK: 'cloud_doc.live_ack',
   SERVER_DOC_UPDATED: 'server_doc.updated',
   DOC_RESYNC: 'doc.resync',
   DOC_WS_OPEN: 'doc_ws.open',
@@ -199,11 +201,32 @@ export type GlobalTaskClientFrame =
       docId: string;
       editorGeneration?: number;
       editorSessionKey?: string;
+      editorSessionToken?: string;
       engine?: string;
       mode?: 'view' | 'edit';
     }
+  | {
+      type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK;
+      docId: string;
+      opId: string;
+      editorGeneration: number;
+      applied: boolean;
+      reason?: string;
+    }
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE; docId: string }
   | { type: typeof GLOBAL_TASK_MODE_MSG.PING };
+
+export interface CloudDocLiveOpEvent {
+  docId: string;
+  opId: string;
+  editorGeneration: number;
+  editorSessionKey: string;
+  editorRoomId?: string;
+  sheetName: string;
+  cellRef: string;
+  value: string | number;
+  ts: number;
+}
 
 export interface CloudDocUpdatedEvent {
   docId: string;
@@ -228,8 +251,9 @@ export type GlobalTaskServerFrame =
   | { type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_TEXT; event: GlobalTaskBrainTextEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.NOTIFICATION; event: GlobalTaskNotificationEvent }
   | { type: typeof GLOBAL_TASK_MODE_MSG.SERVER_STATE; serverId: string; online: boolean }
-  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number }
+  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number; editorRoomId?: string }
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP } & CloudDocLiveOpEvent)
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED } & ServerDocUpdatedEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN; serverId: string; path: string; ts: number }

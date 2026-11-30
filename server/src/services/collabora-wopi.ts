@@ -6,6 +6,7 @@ import {
   getWopiLockRow,
   isCloudDocWopiDbLocksReady,
   upsertWopiLockRow,
+  type DbWopiLockRow,
 } from '../db/cloud-docs.js';
 import { sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { PayloadTooLargeError, readResponseBytesBounded } from '../util/bounded-stream.js';
@@ -597,7 +598,7 @@ interface WopiLockEntry {
 }
 
 export type WopiLockResult =
-  | { ok: true }
+  | { ok: true; unlockedRow?: DbWopiLockRow | null; lockRow?: DbWopiLockRow | null }
   | { ok: false; status: 400 | 409; currentLock: string };
 
 export class WopiLockManager {
@@ -749,6 +750,7 @@ export class WopiLockManager {
       fileId: string;
       docId: string | null;
       lockId: string;
+      lockInstanceId?: string | null;
       oldLockId?: string | null;
       baseVersion?: number | null;
       currentDocVersion?: number | null;
@@ -780,11 +782,14 @@ export class WopiLockManager {
         fileId: params.fileId,
         docId: params.docId,
         lockId: params.lockId,
+        lockInstanceId: dbRow?.lock_instance_id ?? params.lockInstanceId ?? null,
+        preserveLockInstanceId: true,
         baseVersion: params.baseVersion ?? (dbRow && dbRow.base_version !== null ? Number(dbRow.base_version) : null),
+        preservePutFileState: true,
         expiresAt: now + this.ttlMs,
         updatedAt: now,
       });
-      return { ok: true };
+      return { ok: true, lockRow: dbRow ?? null };
     }
 
     if (existingLockId) {
@@ -798,11 +803,14 @@ export class WopiLockManager {
         fileId: params.fileId,
         docId: params.docId,
         lockId: params.lockId,
+        lockInstanceId: dbRow?.lock_instance_id ?? params.lockInstanceId ?? null,
+        preserveLockInstanceId: true,
         baseVersion: dbRow && dbRow.base_version !== null ? Number(dbRow.base_version) : (params.baseVersion ?? null),
+        preservePutFileState: true,
         expiresAt: now + this.ttlMs,
         updatedAt: now,
       });
-      return { ok: true };
+      return { ok: true, lockRow: dbRow ?? null };
     }
 
     // Stale first LOCK check: if client's WOPI token bound an older docVersion than DB, reject 409.
@@ -818,6 +826,8 @@ export class WopiLockManager {
       fileId: params.fileId,
       docId: params.docId,
       lockId: params.lockId,
+      lockInstanceId: params.lockInstanceId ?? null,
+      preserveLockInstanceId: false,
       baseVersion: params.baseVersion ?? params.currentDocVersion ?? null,
       expiresAt: now + this.ttlMs,
       updatedAt: now,
@@ -847,11 +857,14 @@ export class WopiLockManager {
       fileId,
       docId: dbRow?.doc_id ?? docId,
       lockId,
+      lockInstanceId: dbRow?.lock_instance_id ?? null,
+      preserveLockInstanceId: true,
       baseVersion: dbRow && dbRow.base_version !== null ? Number(dbRow.base_version) : null,
+      preservePutFileState: true,
       expiresAt: now + this.ttlMs,
       updatedAt: now,
     });
-    return { ok: true };
+    return { ok: true, lockRow: dbRow ?? null };
   }
 
   async unlockDb(db: Database, fileId: string, lockId: string): Promise<WopiLockResult> {
@@ -875,7 +888,7 @@ export class WopiLockManager {
     if (legacyLockId !== null) {
       this.unlock(fileId, legacyLockId);
     }
-    return { ok: true };
+    return { ok: true, unlockedRow: dbRow ?? null };
   }
 
   async checkPutLockDb(

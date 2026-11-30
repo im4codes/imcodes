@@ -109,6 +109,7 @@ function createWopiTestDb() {
     file_id: string;
     doc_id: string | null;
     lock_id: string;
+    lock_instance_id?: string | null;
     base_version: number | null;
     expires_at: number;
     updated_at: number;
@@ -119,6 +120,7 @@ function createWopiTestDb() {
     session_id: string;
     engine: string;
     status: string;
+    room_id?: string | null;
     policy_v: number;
     expires_at: number;
     last_seen_at: number;
@@ -134,7 +136,18 @@ function createWopiTestDb() {
       }
       if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1')) {
         const [docId, now] = params as [string, number];
-        return [...editorSessions.values()].filter((r) => r.doc_id === docId && Number(r.expires_at) > now) as unknown as T[];
+        return [...editorSessions.values()].filter((r) => r.doc_id === docId && r.status !== 'closed' && Number(r.expires_at) > now) as unknown as T[];
+      }
+      if (s.startsWith("UPDATE cloud_doc_editor_sessions SET status = 'closed'")) {
+        const [docId, roomId] = params as [string, string];
+        const out: T[] = [];
+        for (const r of editorSessions.values()) {
+          if (r.doc_id === docId && (r.room_id === roomId || r.session_key === roomId || r.engine === roomId) && r.status !== 'closed') {
+            r.status = 'closed';
+            out.push(r as unknown as T);
+          }
+        }
+        return out;
       }
       if (s.includes('FROM cloud_doc_shares WHERE target_kind =')) {
         const [targetKind, targetId] = params as [string, string];
@@ -211,11 +224,23 @@ function createWopiTestDb() {
         const row = wopiLocks.get(fileId);
         return (row ? { ...row } : null) as unknown as T | null;
       }
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2 AND session_id = $3')) {
+        const [docId, sessionKey, sessionId] = params as [string, string, string];
+        const row = editorSessions.get(`${docId}:${sessionKey}:${sessionId}`);
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
+      if (s.includes('FROM cloud_doc_editor_sessions WHERE doc_id = $1 AND session_key = $2') && s.includes('LIMIT 1')) {
+        const [docId, sessionKey] = params as [string, string];
+        const row = [...editorSessions.values()].find(
+          (r) => r.doc_id === docId && r.session_key === sessionKey && r.status !== 'closed' && r.room_id,
+        );
+        return (row ? { ...row } : null) as unknown as T | null;
+      }
       if (s.startsWith('UPDATE cloud_doc_editor_sessions SET status =')) {
         const [docId, sessionKey, sessionId, now] = params as [string, string, string, number];
         const key = `${docId}:${sessionKey}:${sessionId}`;
         const row = editorSessions.get(key);
-        if (row && Number(row.expires_at) > now) {
+        if (row && row.status !== 'closed' && Number(row.expires_at) > now) {
           row.status = 'room_active';
           row.last_seen_at = now;
           return { ...row } as unknown as T;
@@ -316,8 +341,19 @@ function createWopiTestDb() {
         return { changes: 1 };
       }
       if (s.startsWith('INSERT INTO cloud_doc_wopi_locks')) {
-        const [file_id, doc_id, lock_id, base_version, expires_at, updated_at] = params as [string, string | null, string, number | null, number, number];
-        wopiLocks.set(file_id, { file_id, doc_id, lock_id, base_version, expires_at, updated_at });
+        const [file_id, doc_id, lock_id, base_version, expires_at, updated_at, lock_instance_id] = params as [
+          string, string | null, string, number | null, number, number, string | null,
+        ];
+        const prev = wopiLocks.get(file_id);
+        wopiLocks.set(file_id, {
+          file_id,
+          doc_id,
+          lock_id,
+          lock_instance_id: lock_instance_id ?? prev?.lock_instance_id ?? null,
+          base_version,
+          expires_at,
+          updated_at,
+        });
         return { changes: 1 };
       }
       if (s.startsWith('UPDATE cloud_doc_wopi_locks SET base_version = $1')) {
@@ -334,17 +370,19 @@ function createWopiTestDb() {
         return { changes: 1 };
       }
       if (s.startsWith('INSERT INTO cloud_doc_editor_sessions')) {
-        const [doc_id, session_key, session_id, engine, status, policy_v, expires_at, last_seen_at] = params as [
-          string, string, string, string, string, number, number, number,
+        const [doc_id, session_key, session_id, engine, status, room_id, policy_v, expires_at, last_seen_at] = params as [
+          string, string, string, string, string, string | null, number, number, number,
         ];
         const key = `${doc_id}:${session_key}:${session_id}`;
         const prev = editorSessions.get(key);
+        if (prev?.status === 'closed') return { changes: 1 };
         editorSessions.set(key, {
           doc_id,
           session_key,
           session_id,
           engine,
           status: prev?.status === 'room_active' ? 'room_active' : status,
+          room_id: prev?.room_id ?? room_id,
           policy_v,
           expires_at: prev ? Math.max(prev.expires_at, expires_at) : expires_at,
           last_seen_at: prev ? Math.max(prev.last_seen_at, last_seen_at) : last_seen_at,

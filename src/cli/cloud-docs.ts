@@ -41,6 +41,7 @@ import {
   cloudDocEditClient,
   cloudDocInspectClient,
   cloudDocListClient,
+  cloudDocOpStatusClient,
   cloudDocOpsClient,
   cloudDocReadClient,
   cloudDocReplaceFileClient,
@@ -1671,10 +1672,48 @@ export async function runCloudDocsCli(
         ...(bodySummary !== undefined ? { summary: bodySummary } : {}),
       });
       await finishClientResult(res, ctx.flags.json, (ok) => {
+        if (ok.remoteStatus === 'outcome_unknown' || !('doc' in ok)) {
+          const opId = 'opId' in ok ? String(ok.opId) : '';
+          const unknownPayload = { ...ok, status: 'outcome_unknown' };
+          succeed(
+            unknownPayload,
+            `Live op outcome unknown (opId=${opId}); reconcile with: imcodes cloud-docs op-status ${docId} ${opId}`,
+            ctx.flags.json,
+          );
+          return;
+        }
         const extra = ok.syncMode === 'phase1_batch' ? `${ok.opsApplied} ops applied` : `opId=${ok.opId}`;
         succeed(withDocCitation(ok), `${formatDocSummary(ok.doc, 'Applied ops')} (${extra})`, ctx.flags.json);
       });
     });
+
+  const opStatusCmd = addAuthAndFormatOptions(
+    configureCmd(
+      program
+        .command('op-status <docId> <opId>')
+        .description('Check status of a Phase 2 live op or fallback op by opId'),
+    ),
+  );
+  opStatusCmd.action(async (docId: string, opId: string, _opts: Record<string, unknown>, cmd: Command) => {
+    if (!isCloudDocRecordId(docId)) {
+      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Invalid Cloud Doc ID', { json: extractCommonFlags(cmd).json });
+    }
+    if (!opId.trim()) {
+      return fail(MCP_ERROR_REASONS.VALIDATION_FAILED, 'opId is required', { json: extractCommonFlags(cmd).json });
+    }
+    const ctx = await acquireCreds(cmd);
+    if (!ctx) return;
+    const res = await cloudDocOpStatusClient(ctx.creds, { docId, opId: opId.trim() });
+    await finishClientResult(res, ctx.flags.json, (ok) => {
+      const effectiveStatus = ok.remoteStatus ?? ok.status;
+      const payload = { ...ok, status: effectiveStatus };
+      succeed(
+        payload,
+        `opId=${ok.opId} docId=${ok.docId} status=${effectiveStatus} expectedVersion=${ok.expectedVersion}${ok.appliedVersion !== undefined ? ` appliedVersion=${ok.appliedVersion}` : ''}`,
+        ctx.flags.json,
+      );
+    });
+  });
 
   const effectiveArgv = argv.length > 0 ? argv : ['--help'];
   try {

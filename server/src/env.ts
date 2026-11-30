@@ -58,6 +58,10 @@ export interface EnvConfig {
   IMCODES_CLOUD_DOCS_DIR?: string;
   /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
   CLOUD_DOC_AI_WRITES_ENABLED?: string;
+  /** Phase 2 container preflight gate proving Collabora Calc pre-mutation sheet/cell targeting + X-COOL-WOPI-ExtendedData. */
+  COLLABORA_CALC_L2_VERIFIED?: string;
+  /** Attested Collabora productVersion/hash verified by container preflight for L2 Calc writes. */
+  COLLABORA_CALC_L2_VERIFIED_VERSION?: string;
 
   // Optional server-side OpenAI-compatible TTS defaults
   TTS_BASE_URL?: string;

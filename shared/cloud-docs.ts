@@ -370,10 +370,42 @@ export const CLOUD_DOC_ERROR_CODES = {
   OFFICECLI_TIMEOUT: 'officecli_timeout',
   EDITOR_SESSION_ACTIVE: 'editor_session_active',
   LIVE_OP_IN_FLIGHT: 'live_op_in_flight',
+  IDEMPOTENCY_CONFLICT: 'idempotency_conflict',
   AI_WRITES_DRAINING: 'ai_writes_draining_legacy_locks',
   STALE_DOCUMENT_KEY: 'stale_document_key',
   WRITE_IN_PROGRESS: 'write_in_progress',
+  REJECTED_BEFORE_APPLY: 'rejected_before_apply',
+  EXPIRED_UNEXECUTED: 'expired_unexecuted',
+  EXPIRED_UNKNOWN: 'expired_unknown',
+  OUTCOME_UNKNOWN: 'outcome_unknown',
 } as const;
+
+export const ONLYOFFICE_LIVE_PLUGIN_GUID = 'asc.{9F8C2B10-4D3A-4F6B-9E12-494D434F4445}';
+export const ONLYOFFICE_LIVE_PLUGIN_BASE_PATH = '/api/onlyoffice/live-plugin';
+export const CLOUD_DOC_LIVE_OP_DISPATCH_TIMEOUT_MS = 5_000;
+export const CLOUD_DOC_LIVE_OP_ACK_TIMEOUT_MS = 10_000;
+export const CLOUD_DOC_LIVE_OP_HTTP_WAIT_MS = 2_500;
+export const CLOUD_DOC_LIVE_OP_FALLBACK_LEASE_MS = 30_000;
+export const CLOUD_DOC_LIVE_OP_SWEEP_INTERVAL_MS = 15_000;
+
+export const CLOUD_DOC_LIVE_OP_ACTIVE_STATUSES = [
+  'pending_dispatch',
+  'dispatched',
+  'fallback_in_progress',
+  'outcome_unknown',
+] as const;
+
+export const CLOUD_DOC_LIVE_OP_STATUSES = [
+  ...CLOUD_DOC_LIVE_OP_ACTIVE_STATUSES,
+  'applied_live',
+  'fallback_phase1',
+  'reconciled_applied',
+  'expired_unexecuted',
+  'expired_unknown',
+  'rejected',
+] as const;
+
+export type CloudDocLiveOpStatus = (typeof CLOUD_DOC_LIVE_OP_STATUSES)[number];
 
 export type CloudDocShareRole = 'viewer' | 'editor';
 export type CloudDocShareTargetKind = 'doc' | 'folder';
@@ -1154,4 +1186,73 @@ export function resolveTargetElementKind(
     case 'chart': return 'chart';
     default: return null;
   }
+}
+
+export interface Phase2EligibleSingleCellOp {
+  sheetName: string;
+  cellRef: string;
+  value: string | number;
+}
+
+const PHASE2_DISALLOWED_LEADING_CHAR_RE = /^[=+\-@'\t]/;
+// eslint-disable-next-line no-control-regex
+const PHASE2_CONTROL_OR_NEWLINE_RE = /[\r\n\u0000-\u001f\u007f]/;
+const PHASE2_COERCIBLE_TEXT_RE = /^(?:0\d+|\d+(?:\.\d+)?|true|false)$/i;
+const PHASE2_SINGLE_A1_CELL_RE = /^([A-Za-z]{1,3})([1-9][0-9]*)$/;
+
+export function isSafePhase2LiveCellValue(value: unknown): value is string | number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
+  }
+  if (typeof value !== 'string') return false;
+  if (value.length === 0 || value.length > 1000) return false;
+  if (PHASE2_CONTROL_OR_NEWLINE_RE.test(value)) return false;
+  if (PHASE2_DISALLOWED_LEADING_CHAR_RE.test(value)) return false;
+  if (PHASE2_COERCIBLE_TEXT_RE.test(value)) return false;
+  return true;
+}
+
+function xlsxColLettersToIndex(letters: string): number {
+  let idx = 0;
+  for (const ch of letters.toUpperCase()) {
+    idx = idx * 26 + (ch.charCodeAt(0) - 64);
+  }
+  return idx - 1;
+}
+
+export function extractEligiblePhase2SingleCellOp(
+  format: CloudDocOoxmlFormat,
+  envelope: Pick<CloudDocOpsRequest, 'mediation' | 'ops'>,
+): Phase2EligibleSingleCellOp | null {
+  if (format !== 'xlsx') return null;
+  if (envelope.mediation !== 'live_or_save') return null;
+  if (!Array.isArray(envelope.ops) || envelope.ops.length !== 1) return null;
+  const op = envelope.ops[0];
+  if (!op || op.command !== 'set') return null;
+  if (op.find !== undefined || op.replace !== undefined) return null;
+  if (op.targetType !== undefined && op.targetType !== 'cell') return null;
+  if (!op.props || typeof op.props !== 'object' || Array.isArray(op.props)) return null;
+  const propKeys = Object.keys(op.props);
+  if (propKeys.length !== 1 || propKeys[0] !== 'value') return null;
+
+  const parsedPath = parseDomPath(op.path, 'xlsx', 'target');
+  if (!parsedPath.ok || parsedPath.segments.length !== 2) return null;
+  const [sheetName, rawCellRef] = parsedPath.segments;
+  const a1Match = PHASE2_SINGLE_A1_CELL_RE.exec(rawCellRef!);
+  if (!a1Match) return null;
+  const colIdx = xlsxColLettersToIndex(a1Match[1]!);
+  const rowNum = Number.parseInt(a1Match[2]!, 10);
+  if (colIdx < 0 || colIdx > CLOUD_DOC_OOXML_MAX_COL_INDEX || !Number.isSafeInteger(rowNum) || rowNum < 1 || rowNum > 1_048_576) {
+    return null;
+  }
+
+  const rawValue = op.props.value;
+  if (!isSafePhase2LiveCellValue(rawValue)) return null;
+  const normalizedValue = typeof rawValue === 'number' && Object.is(rawValue, -0) ? 0 : rawValue;
+
+  return {
+    sheetName: sheetName!,
+    cellRef: rawCellRef!.toUpperCase(),
+    value: normalizedValue,
+  };
 }

@@ -107,21 +107,31 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
     'created_at', 'updated_at', 'last_opened_at',
   ]],
   ['cloud_doc_wopi_locks', [
-    'file_id', 'doc_id', 'lock_id', 'base_version', 'expires_at', 'updated_at',
+    'file_id', 'doc_id', 'lock_id', 'lock_instance_id', 'base_version', 'put_file_version', 'put_file_storage_key',
+    'put_file_at', 'put_file_seq', 'expires_at', 'updated_at',
   ]],
   ['cloud_doc_editor_sessions', [
-    'doc_id', 'session_key', 'session_id', 'engine', 'status', 'policy_v',
-    'expires_at', 'last_seen_at',
+    'doc_id', 'session_key', 'session_id', 'engine', 'status', 'room_id', 'policy_v',
+    'expires_at', 'last_seen_at', 'closed_at', 'closed_seq', 'put_file_at', 'put_file_seq',
+    'final_committed_version', 'final_storage_key',
   ]],
   ['cloud_doc_live_sockets', [
     'doc_id', 'pod_id', 'conn_id', 'user_id', 'role', 'editor_generation',
-    'editor_session_key', 'engine', 'mode', 'expires_at', 'last_seen_at',
+    'editor_session_key', 'editor_room_id', 'engine', 'mode', 'expires_at', 'last_seen_at',
   ]],
   ['cloud_doc_rollout_state', [
     'id', 'wopi_db_locks_ready', 'updated_at',
   ]],
   ['cloud_doc_ws_tickets', [
     'token_hash', 'claims_json', 'expires_at',
+  ]],
+  ['cloud_doc_live_ops', [
+    'doc_id', 'actor_user_id', 'idempotency_key', 'expected_version', 'request_digest',
+    'op_id', 'status', 'target_pod_id', 'target_conn_id', 'editor_session_key', 'editor_room_id',
+    'editor_generation', 'created_seq', 'dispatch_deadline_at', 'dispatched_ack_deadline_at',
+    'fallback_lease_token', 'fallback_lease_expires_at', 'staged_storage_key',
+    'client_ack_at', 'server_save_confirmed_at', 'room_put_file_version', 'final_committed_version',
+    'final_storage_key', 'room_closed_at', 'result_json', 'created_at', 'updated_at',
   ]],
 ];
 

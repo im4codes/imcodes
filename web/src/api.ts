@@ -3972,6 +3972,9 @@ export interface OnlyOfficeConfigResponse {
   wopiAccessTokenTtl?: number;
   collaboraUrl?: string;
   editorSessionKey?: string;
+  editorSessionToken?: string;
+  editorRoomId?: string;
+  l2Supported?: boolean;
   config?: {
     type?: 'desktop' | 'mobile' | 'embedded';
     documentType: 'word' | 'cell' | 'slide' | 'pdf';

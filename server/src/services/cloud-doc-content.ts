@@ -17,7 +17,7 @@ import {
   type CloudDocContentPayload,
   type CloudDocEditMode,
 } from '../../../shared/cloud-docs.js';
-import { buildBlankDocumentBytes, buildZipArchive, crc32 } from '../routes/onlyoffice.js';
+import { buildBlankDocumentBytes, buildZipArchive, crc32 } from './ooxml-zip.js';
 
 const ZIP_LOCAL_HEADER_SIG = 0x04034b50;
 const ZIP_CENTRAL_HEADER_SIG = 0x02014b50;
@@ -1532,4 +1532,126 @@ export async function applyCloudDocContentEdit(params: {
     );
   }
   return Buffer.from(nextText, 'utf8');
+}
+
+export interface XlsxCellReadResult {
+  sheetExists: boolean;
+  cellExists: boolean;
+  hasFormula: boolean;
+  rawType: string;
+  rawValue: string;
+  value: string | null;
+}
+
+/**
+ * Inspect a single `.xlsx` cell strictly inside the bounded `extractZipEntries` sandbox.
+ */
+export async function readXlsxCellValueFromBytes(
+  bytes: Buffer,
+  sheetName: string,
+  cellRef: string,
+): Promise<XlsxCellReadResult> {
+  const entries = await extractZipEntries(bytes);
+  const sharedStrings = parseSharedStrings(entries.get('xl/sharedStrings.xml'));
+  const sheetSpecs = discoverXlsxSheets(entries);
+  const spec =
+    sheetSpecs.find((s) => s.name === sheetName)
+    ?? sheetSpecs.find((s) => s.name.toLowerCase() === sheetName.toLowerCase());
+  if (!spec) {
+    return {
+      sheetExists: false,
+      cellExists: false,
+      hasFormula: false,
+      rawType: '',
+      rawValue: '',
+      value: null,
+    };
+  }
+
+  const targetRef = cellRef.trim().toUpperCase();
+  const sheetXml = entries.get(spec.path)?.toString('utf8') ?? '';
+  const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+  let match: RegExpExecArray | null;
+  while ((match = cellRe.exec(sheetXml)) !== null) {
+    const attrs = parseXmlAttributes(match[1]);
+    if ((attrs.r ?? '').trim().toUpperCase() !== targetRef) continue;
+    const body = match[2] ?? '';
+    const rawType = attrs.t ?? '';
+    const hasFormula = /<f(?:\s|>|\/)/.test(body);
+    if (rawType === 'inlineStr') {
+      const tParts: string[] = [];
+      const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
+      let t: RegExpExecArray | null;
+      while ((t = tRe.exec(body)) !== null) {
+        tParts.push(unescapeXmlText(t[1]));
+      }
+      const value = tParts.join('');
+      return { sheetExists: true, cellExists: true, hasFormula, rawType, rawValue: value, value };
+    }
+    const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
+    if (!vMatch) {
+      return { sheetExists: true, cellExists: true, hasFormula, rawType, rawValue: '', value: null };
+    }
+    const rawValue = unescapeXmlText(vMatch[1]);
+    if (rawType === 's') {
+      const idx = Number.parseInt(rawValue, 10);
+      const value = Number.isFinite(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx] : '';
+      return { sheetExists: true, cellExists: true, hasFormula, rawType, rawValue, value };
+    }
+    if (rawType === 'b') {
+      return {
+        sheetExists: true,
+        cellExists: true,
+        hasFormula,
+        rawType,
+        rawValue,
+        value: rawValue === '1' ? 'TRUE' : 'FALSE',
+      };
+    }
+    return { sheetExists: true, cellExists: true, hasFormula, rawType, rawValue, value: rawValue };
+  }
+
+  return {
+    sheetExists: true,
+    cellExists: false,
+    hasFormula: false,
+    rawType: '',
+    rawValue: '',
+    value: null,
+  };
+}
+
+/**
+ * Confirm that stored `.xlsx` bytes contain the exact expected safe value (no formula) at `(sheetName, cellRef)`.
+ */
+export async function verifyXlsxCellValueFromBytes(
+  bytes: Buffer,
+  sheetName: string,
+  cellRef: string,
+  expectedValue: string | number,
+): Promise<boolean> {
+  try {
+    const cell = await readXlsxCellValueFromBytes(bytes, sheetName, cellRef);
+    if (!cell.sheetExists || !cell.cellExists || cell.hasFormula || cell.value === null) {
+      return false;
+    }
+    if (typeof expectedValue === 'number') {
+      if (cell.rawType === 's' || cell.rawType === 'inlineStr' || cell.rawType === 'str' || cell.rawType === 'b') {
+        return false;
+      }
+      const rawTrimmed = cell.rawValue.trim();
+      if (!rawTrimmed) return false;
+      const parsed = Number(rawTrimmed);
+      if (!Number.isFinite(parsed)) return false;
+      const normalizedExpected = Object.is(expectedValue, -0) ? 0 : expectedValue;
+      const normalizedParsed = Object.is(parsed, -0) ? 0 : parsed;
+      return normalizedParsed === normalizedExpected;
+    }
+    if (cell.rawType !== 's' && cell.rawType !== 'inlineStr' && cell.rawType !== 'str') {
+      return false;
+    }
+    return cell.value === expectedValue;
+  } catch {
+    return false;
+  }
 }

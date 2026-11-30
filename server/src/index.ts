@@ -634,6 +634,8 @@ export interface BuildAppOptions {
   staticCache?: StaticAssetCache;
   /** Optional directory containing built web assets (app-build.json, index.html, assets/). Defaults to WEB_DIST. */
   webDistDir?: string;
+  /** Optional GlobalTaskHub override for focused tests. */
+  globalTaskHub?: typeof globalTaskHub;
 }
 
 /**
@@ -642,7 +644,7 @@ export interface BuildAppOptions {
  */
 export function buildInternalWopiApp(
   env: Env,
-  options: Pick<BuildAppOptions, 'cloudDocStorage'> = {},
+  options: Pick<BuildAppOptions, 'cloudDocStorage' | 'globalTaskHub'> = {},
 ): Hono<{ Bindings: Env; Variables: { userId: string; role: string } }> {
   const wopiApp = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
   wopiApp.use('*', async (c, next) => {
@@ -652,7 +654,10 @@ export function buildInternalWopiApp(
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
   );
-  wopiApp.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { trustedWopiIngress: true }));
+  wopiApp.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, {
+    trustedWopiIngress: true,
+    hub: options.globalTaskHub ?? globalTaskHub,
+  }));
   return wopiApp;
 }
 
@@ -874,8 +879,10 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
   );
-  app.route('/api', createCloudDocsRoutes(cloudDocStorage));
-  app.route('/api/wopi', createWopiRoutes(cloudDocStorage));
+  const activeHub = options.globalTaskHub ?? globalTaskHub;
+  activeHub.configureCloudDocLiveOps({ db: env.DB, storage: cloudDocStorage, env });
+  app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
+  app.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { hub: activeHub }));
   app.route('/api', documentSharingRoutes);
   app.route('/api', tokenUsageRoutes);
   // Pod-sticky memory routes: serverId is read from the `?serverId=` query

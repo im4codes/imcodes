@@ -395,6 +395,13 @@ async function executeCloudDocsFetch<T extends object>(
     }
 
     const parsed = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    if (typeof parsed.status === 'string') {
+      return {
+        ...(parsed as T),
+        remoteStatus: parsed.status,
+        status: 'ok',
+      } as CloudDocsClientResult<T>;
+    }
     return { status: 'ok', ...(parsed as T) };
   } catch (err) {
     return {
@@ -644,18 +651,44 @@ export async function cloudDocInspectClient(
   );
 }
 
+export type CloudDocOpsClientPayload = CloudDocOpsResponse & { remoteStatus?: string };
+
+export interface CloudDocOpStatusResponse {
+  ok: boolean;
+  opId: string;
+  docId: string;
+  remoteStatus?: string;
+  status: string;
+  expectedVersion: number;
+  appliedVersion?: number;
+  result?: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export async function cloudDocOpsClient(
   creds: CloudDocsHttpCredentials,
   input: { docId: string } & CloudDocOpsRequest,
-): Promise<CloudDocsClientResult<CloudDocOpsResponse>> {
+): Promise<CloudDocsClientResult<CloudDocOpsClientPayload>> {
   const { docId, ...body } = input;
-  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<CloudDocOpsResponse>(
+  return invalidateCacheOnWriteOk(creds.serverId, cloudDocsRequest<CloudDocOpsClientPayload>(
     creds,
     'POST',
     `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_OPS_SUBPATH}`,
     body,
     longRunningClientTimeoutMs(undefined, CLOUD_DOC_DOCBUILDER_DEFAULT_TIMEOUT_MS),
   ));
+}
+
+export async function cloudDocOpStatusClient(
+  creds: CloudDocsHttpCredentials,
+  input: { docId: string; opId: string },
+): Promise<CloudDocsClientResult<CloudDocOpStatusResponse>> {
+  return cloudDocsRequest<CloudDocOpStatusResponse>(
+    creds,
+    'GET',
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(input.docId)}${CLOUD_DOCS_OPS_SUBPATH}/${encodeURIComponent(input.opId)}`,
+  );
 }
 
 export async function cloudDocUploadFileClient(

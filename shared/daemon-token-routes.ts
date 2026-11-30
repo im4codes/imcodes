@@ -119,6 +119,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_CONVERT_SUBPATH}`),
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_INSPECT_SUBPATH}`),
   full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_OPS_SUBPATH}`),
+  full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_OPS_SUBPATH}/:opId`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_DOC_STATE_SUBPATH}`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_FILE_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id/content`),

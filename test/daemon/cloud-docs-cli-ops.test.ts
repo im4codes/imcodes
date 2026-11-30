@@ -13,11 +13,13 @@ describe('Cloud Docs inspect & ops CLI + daemon statOnly includeSha256', () => {
   let baseUrl: string;
   let workDir: string;
   let lastReq: { method: string; url: string; body: string } | null = null;
+  let nextStatus = 200;
   let nextResponse: unknown = {};
 
   beforeEach(async () => {
     workDir = await mkdtemp(join(tmpdir(), 'cdoc-cli-ops-'));
     lastReq = null;
+    nextStatus = 200;
     server = http.createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
@@ -27,7 +29,7 @@ describe('Cloud Docs inspect & ops CLI + daemon statOnly includeSha256', () => {
           url: req.url ?? '/',
           body: Buffer.concat(chunks).toString('utf8'),
         };
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(nextResponse));
       });
     });
@@ -218,5 +220,58 @@ describe('Cloud Docs inspect & ops CLI + daemon statOnly includeSha256', () => {
       size: content.length,
       sha256: expectedHash,
     });
+  });
+
+  it('handles 202 outcome_unknown on ops --mediation live_or_save and checks op-status subcommand', async () => {
+    nextStatus = 202;
+    nextResponse = {
+      ok: false,
+      status: 'outcome_unknown',
+      opId: 'op_p2_unknown_1',
+      reconcilable: true,
+      currentVersion: 4,
+    };
+
+    const opsRes = await runCloudDocsCli([
+      'ops',
+      'cdoc_1234',
+      '--ops-json',
+      JSON.stringify([{ command: 'set', path: '/Sheet1/B2', props: { value: 'LiveCell' } }]),
+      '--mediation',
+      'live_or_save',
+      '--idempotency-key',
+      'req_p2_live_01',
+      '--json',
+      ...authFlags(),
+    ], { loadSharedMachineAuthority: async () => null });
+    expect(opsRes.exitCode).toBe(0);
+    const opsParsed = JSON.parse(opsRes.stdout) as { ok: boolean; status: string; opId: string; reconcilable: boolean };
+    expect(opsParsed.ok).toBe(false);
+    expect(opsParsed.status).toBe('outcome_unknown');
+    expect(opsParsed.opId).toBe('op_p2_unknown_1');
+    expect(opsParsed.reconcilable).toBe(true);
+    expect(lastReq?.method).toBe('POST');
+
+    nextStatus = 200;
+    nextResponse = {
+      ok: true,
+      opId: 'op_p2_unknown_1',
+      docId: 'cdoc_1234',
+      status: 'reconciled_applied',
+      expectedVersion: 4,
+      createdAt: 100,
+      updatedAt: 200,
+    };
+    const statusRes = await runCloudDocsCli(
+      ['op-status', 'cdoc_1234', 'op_p2_unknown_1', '--json', ...authFlags()],
+      { loadSharedMachineAuthority: async () => null },
+    );
+    expect(statusRes.exitCode).toBe(0);
+    const statusParsed = JSON.parse(statusRes.stdout) as { ok: boolean; status: string; opId: string };
+    expect(statusParsed.ok).toBe(true);
+    expect(statusParsed.status).toBe('reconciled_applied');
+    expect(statusParsed.opId).toBe('op_p2_unknown_1');
+    expect(lastReq?.method).toBe('GET');
+    expect(lastReq?.url).toContain('/api/cloud-docs/cdoc_1234/ops/op_p2_unknown_1');
   });
 });

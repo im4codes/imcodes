@@ -10,20 +10,32 @@ import { buildCloudDocStorageKey, type CloudDocStorage } from '../storage/cloud-
 import {
   acquireCloudDocWriteLeaseInTx,
   advanceWopiLockBaseVersion,
+  closeCloudDocEditorSessionsByRoomIdInTx,
   commitCloudDocContentWithLeaseInTx,
-  deleteCloudDocEditorSessionsByEngine,
+  deleteLegacyNullRoomSessionsByEngineInTx,
   getCloudDocByIdForUpdate,
+  getCloudDocEditorSessionById,
+  getWopiLockRow,
   isDefinitelyUncommittedDbError,
+  listActiveCloudDocEditorSessions,
   parseCloudDocVersion,
   queryCloudDocStorageKey,
-  refreshCloudDocEditorSessionsByKey,
+  refreshCloudDocEditorSessionsByRoomId,
+  refreshLegacyNullRoomSessionsByKey,
   releaseCloudDocWriteLease,
   resolveCloudDocAccess,
   upsertCloudDocEditorSession,
   verifyAndActivateCloudDocEditorSession,
   type CloudDocRow,
 } from '../db/cloud-docs.js';
-import { globalTaskHub } from '../services/global-task-hub.js';
+import { globalTaskHub, type GlobalTaskHub } from '../services/global-task-hub.js';
+import {
+  deletePreviousStorageKeyIfNotPinned,
+  markCloudDocLiveOpsRoomClosedSafeInTx,
+  parseWopiExtendedDataOpId,
+  reconcileLiveOpsOnRoomClosed,
+  reconcileLiveOpsOnSaveProofSafeInTx,
+} from '../services/cloud-doc-live-ops.js';
 import { PayloadTooLargeError, readStreamBytesBounded } from '../util/bounded-stream.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
@@ -58,6 +70,8 @@ export interface WopiRoutesOptions {
    * Allows `GetFile` for sessions with `allowDownload=false` so Collabora can still render preview-only docs.
    */
   trustedWopiIngress?: boolean;
+  /** Optional per-pod GlobalTaskHub override (used by multi-pod integration tests). */
+  hub?: GlobalTaskHub;
 }
 
 interface LiveWopiAccessResult {
@@ -283,6 +297,7 @@ export function createWopiRoutes(
   options: WopiRoutesOptions = {},
 ) {
   const trustedWopiIngress = options.trustedWopiIngress === true;
+  const activeHub = options.hub ?? globalTaskHub;
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
   // ── WOPI CheckFileInfo ────────────────────────────────────────────────────
@@ -559,6 +574,7 @@ export function createWopiRoutes(
     }
 
     const requestLock = c.req.header('X-WOPI-Lock');
+    const extendedOpId = parseWopiExtendedDataOpId(c.req.header('X-COOL-WOPI-ExtendedData'));
 
     let nextBytes: Buffer;
     try {
@@ -686,6 +702,7 @@ export function createWopiRoutes(
           }
 
           let committedDoc: CloudDocRow | null = null;
+          let transitionedLiveOps: Awaited<ReturnType<typeof reconcileLiveOpsOnSaveProofSafeInTx>>['transitioned'] = [];
           try {
             const commitRes = await runWithCloudDocTx(c.env.DB, async (tx) => {
               const locked = await getCloudDocByIdForUpdate(tx, tx1.current.id);
@@ -707,8 +724,34 @@ export function createWopiRoutes(
                 sizeBytes: writeResult.sizeBytes,
                 contentSha256: writeResult.sha256,
               });
-              if (committed.status === 'committed' && requestLock) {
-                await advanceWopiLockBaseVersion(tx, claims.fileId, tx1.currentVersion + 1, now);
+              if (committed.status === 'committed') {
+                const activeLockRow = requestLock ? await getWopiLockRow(tx, claims.fileId, now) : null;
+                if (requestLock) {
+                  await advanceWopiLockBaseVersion(
+                    tx,
+                    claims.fileId,
+                    tx1.currentVersion + 1,
+                    now,
+                    committed.doc.storage_key,
+                  );
+                }
+                const wopiSessionKey = claims.sessionKey ?? claims.fileId;
+                const lockRoomId = activeLockRow?.lock_instance_id ?? null;
+                const sessionRow = claims.sessionId
+                  ? await getCloudDocEditorSessionById(tx, committed.doc.id, wopiSessionKey, claims.sessionId)
+                  : null;
+                if (lockRoomId && sessionRow?.status !== 'closed') {
+                  const l2Res = await reconcileLiveOpsOnSaveProofSafeInTx(tx, {
+                    doc: committed.doc,
+                    sessionKey: wopiSessionKey,
+                    roomId: lockRoomId,
+                    correlatedOpId: extendedOpId,
+                    bytes: nextBytes,
+                    engine: 'collabora',
+                    now,
+                  });
+                  transitionedLiveOps = l2Res.transitioned;
+                }
               }
               return committed;
             });
@@ -757,11 +800,18 @@ export function createWopiRoutes(
           }
 
           if (tx1.current.storage_key !== newStorageKey) {
-            await storage.delete(tx1.current.storage_key).catch(() => {});
+            await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, newStorageKey).catch(() => {});
           }
           const finalVersion = parseCloudDocVersion(committedDoc.doc_version) ?? (tx1.currentVersion + 1);
           const finalSaveSeq = Number(committedDoc.save_seq ?? tx1.currentSaveSeq) || 0;
-          void globalTaskHub.notifyCloudDocUpdated(c.env.DB, {
+          for (const opRow of transitionedLiveOps) {
+            void activeHub.notifyCloudDocLiveOpEvent(c.env.DB, {
+              opId: opRow.op_id,
+              docId: opRow.doc_id,
+              status: opRow.status,
+            }).catch(() => {});
+          }
+          void activeHub.notifyCloudDocUpdated(c.env.DB, {
             docId: committedDoc.id,
             docVersion: finalVersion,
             saveSeq: finalSaveSeq,
@@ -846,60 +896,108 @@ export function createWopiRoutes(
     const lockId = c.req.header('X-WOPI-Lock') ?? '';
     const oldLockId = c.req.header('X-WOPI-OldLock');
 
-    return await lockManager.withLockCriticalSection(claims.fileId, async () => {
+    const withDocLockIfCloudUnlock = async (fn: () => Promise<Response>): Promise<Response> => {
+      if (claims.sourceKind === 'cloud_doc' && claims.cloudDocId && override === 'UNLOCK') {
+        return lockCloudDocCommit(claims.cloudDocId, fn);
+      }
+      return fn();
+    };
+
+    return await withDocLockIfCloudUnlock(async () => await lockManager.withLockCriticalSection(claims.fileId, async () => {
       if (claims.sourceKind === 'cloud_doc') {
-        return await runWithCloudDocTx(c.env.DB, async (tx) => {
+        const wopiPostRes = await runWithCloudDocTx(c.env.DB, async (tx) => {
           const lockedRow = await getCloudDocByIdForUpdate(tx, claims.cloudDocId!);
           const authCtx = await verifyLiveWopiAccess(tx, claims, { requireWrite });
-          if (authCtx instanceof Response) return authCtx;
+          if (authCtx instanceof Response) return { res: authCtx, unlocked: false };
 
           const currentDocVersion = parseCloudDocVersion(lockedRow?.doc_version ?? authCtx.cloudDoc?.doc_version);
           switch (override) {
             case 'GET_LOCK': {
               const current = (await lockManager.getLockDb(tx, claims.fileId)) ?? '';
-              return new Response(null, {
-                status: 200,
-                headers: { 'X-WOPI-Lock': current },
-              });
+              return {
+                res: new Response(null, {
+                  status: 200,
+                  headers: { 'X-WOPI-Lock': current },
+                }),
+                unlocked: false,
+              };
             }
             case 'LOCK': {
               if (Number(lockedRow?.write_lease_expires_at ?? 0) > Date.now()) {
-                return new Response(null, {
-                  status: 409,
-                  headers: { 'X-WOPI-Lock': '' },
-                });
+                return {
+                  res: new Response(null, {
+                    status: 409,
+                    headers: { 'X-WOPI-Lock': '' },
+                  }),
+                  unlocked: false,
+                };
+              }
+              const wopiSessionKey = claims.sessionKey ?? claims.fileId;
+              const now = Date.now();
+              let derivedLockInstanceId: string | null = null;
+              let sessionAlreadyClosed = false;
+              let isLegacyNullRoomSession = false;
+              if (claims.sessionId) {
+                const existingSession = await getCloudDocEditorSessionById(
+                  tx,
+                  claims.cloudDocId!,
+                  wopiSessionKey,
+                  claims.sessionId,
+                );
+                if (existingSession?.status === 'closed') {
+                  sessionAlreadyClosed = true;
+                } else if (existingSession?.room_id) {
+                  derivedLockInstanceId = existingSession.room_id;
+                } else if (existingSession) {
+                  // Pre-125 legacy row (room_id IS NULL): keep P1 compatibility without inventing a synthetic room_id.
+                  isLegacyNullRoomSession = true;
+                } else {
+                  const openSessions = await listActiveCloudDocEditorSessions(tx, claims.cloudDocId!, now, wopiSessionKey);
+                  derivedLockInstanceId = openSessions.find((s) => s.room_id)?.room_id ?? randomUUID();
+                }
               }
               const result = await lockManager.lockDb(tx, {
                 fileId: claims.fileId,
                 docId: claims.cloudDocId!,
                 lockId,
+                lockInstanceId: derivedLockInstanceId,
                 oldLockId,
                 baseVersion: claims.baseDocVersion ?? null,
                 currentDocVersion,
               });
               if (!result.ok) {
-                return new Response(null, {
-                  status: result.status,
-                  headers: { 'X-WOPI-Lock': result.currentLock },
-                });
+                return {
+                  res: new Response(null, {
+                    status: result.status,
+                    headers: { 'X-WOPI-Lock': result.currentLock },
+                  }),
+                  unlocked: false,
+                };
               }
-              if (claims.sessionId && claims.sessionKey) {
-                const now = Date.now();
+              if (claims.sessionId && claims.sessionKey && !sessionAlreadyClosed && derivedLockInstanceId) {
                 await upsertCloudDocEditorSession(tx, {
                   docId: claims.cloudDocId!,
                   sessionKey: claims.sessionKey,
                   sessionId: claims.sessionId,
                   engine: 'collabora',
                   status: 'room_active',
+                  roomId: result.lockRow?.lock_instance_id ?? derivedLockInstanceId,
                   expiresAt: now + 4 * 3600_000,
                   lastSeenAt: now,
                 });
+              } else if (claims.sessionId && claims.sessionKey && !sessionAlreadyClosed && isLegacyNullRoomSession) {
+                await refreshLegacyNullRoomSessionsByKey(tx, {
+                  docId: claims.cloudDocId!,
+                  sessionKey: claims.sessionKey,
+                  expiresAt: now + 4 * 3600_000,
+                  now,
+                });
               }
-              return new Response(null, { status: 200 });
+              return { res: new Response(null, { status: 200 }), unlocked: false };
             }
             case 'UNLOCK_AND_RELOCK': {
               if (!oldLockId) {
-                return c.json({ error: 'missing_old_lock' }, 400);
+                return { res: c.json({ error: 'missing_old_lock' }, 400), unlocked: false };
               }
               const result = await lockManager.lockDb(tx, {
                 fileId: claims.fileId,
@@ -908,47 +1006,126 @@ export function createWopiRoutes(
                 oldLockId,
               });
               if (!result.ok) {
-                return new Response(null, {
-                  status: result.status,
-                  headers: { 'X-WOPI-Lock': result.currentLock },
-                });
+                return {
+                  res: new Response(null, {
+                    status: result.status,
+                    headers: { 'X-WOPI-Lock': result.currentLock },
+                  }),
+                  unlocked: false,
+                };
               }
-              return new Response(null, { status: 200 });
+              return { res: new Response(null, { status: 200 }), unlocked: false };
             }
             case 'REFRESH_LOCK': {
               const result = await lockManager.refreshLockDb(tx, claims.fileId, lockId, claims.cloudDocId!);
               if (!result.ok) {
-                return new Response(null, {
-                  status: result.status,
-                  headers: { 'X-WOPI-Lock': result.currentLock },
-                });
+                return {
+                  res: new Response(null, {
+                    status: result.status,
+                    headers: { 'X-WOPI-Lock': result.currentLock },
+                  }),
+                  unlocked: false,
+                };
               }
-              if (claims.sessionKey) {
-                const now = Date.now();
-                await refreshCloudDocEditorSessionsByKey(tx, {
+              const refreshRoomId = result.lockRow?.lock_instance_id ?? null;
+              const now = Date.now();
+              if (refreshRoomId) {
+                await refreshCloudDocEditorSessionsByRoomId(tx, {
                   docId: claims.cloudDocId!,
-                  sessionKey: claims.sessionKey,
+                  roomId: refreshRoomId,
+                  expiresAt: now + 4 * 3600_000,
+                  now,
+                });
+              } else {
+                await refreshLegacyNullRoomSessionsByKey(tx, {
+                  docId: claims.cloudDocId!,
+                  sessionKey: claims.sessionKey ?? claims.fileId,
                   expiresAt: now + 4 * 3600_000,
                   now,
                 });
               }
-              return new Response(null, { status: 200 });
+              return { res: new Response(null, { status: 200 }), unlocked: false };
             }
             case 'UNLOCK': {
               const result = await lockManager.unlockDb(tx, claims.fileId, lockId);
               if (!result.ok) {
-                return new Response(null, {
-                  status: result.status,
-                  headers: { 'X-WOPI-Lock': result.currentLock },
-                });
+                return {
+                  res: new Response(null, {
+                    status: result.status,
+                    headers: { 'X-WOPI-Lock': result.currentLock },
+                  }),
+                  unlocked: false,
+                  closeMarkOk: false,
+                  roomId: null as string | null,
+                };
               }
-              await deleteCloudDocEditorSessionsByEngine(tx, claims.cloudDocId!, 'collabora');
-              return new Response(null, { status: 200 });
+              const now = Date.now();
+              const wopiSessionKey = claims.sessionKey ?? claims.fileId;
+              const unlockedRow = result.unlockedRow ?? null;
+              const lockRoomId = unlockedRow?.lock_instance_id ?? null;
+              if (!lockRoomId) {
+                await deleteLegacyNullRoomSessionsByEngineInTx(tx, {
+                  docId: claims.cloudDocId!,
+                  engine: 'collabora',
+                });
+                return {
+                  res: new Response(null, { status: 200 }),
+                  unlocked: true,
+                  closeMarkOk: false,
+                  roomId: null as string | null,
+                };
+              }
+              const putFileVersion = unlockedRow?.put_file_version != null ? Number(unlockedRow.put_file_version) : null;
+              const putFileStorageKey = unlockedRow?.put_file_storage_key ?? null;
+              const putFileAt = unlockedRow?.put_file_at != null ? Number(unlockedRow.put_file_at) : null;
+              const putFileSeq = unlockedRow?.put_file_seq != null ? Number(unlockedRow.put_file_seq) : null;
+              const claimsSession = claims.sessionId
+                ? await getCloudDocEditorSessionById(tx, claims.cloudDocId!, wopiSessionKey, claims.sessionId)
+                : null;
+              await closeCloudDocEditorSessionsByRoomIdInTx(tx, {
+                docId: claims.cloudDocId!,
+                roomId: lockRoomId,
+                engine: 'collabora',
+                sessionKey: wopiSessionKey,
+                fallbackSessionId: claimsSession?.status === 'closed' ? null : (claims.sessionId ?? null),
+                createFallbackClosedRowIfMissing: claimsSession?.status !== 'closed',
+                closedAt: now,
+                putFileVersion,
+                putFileStorageKey,
+                putFileAt,
+                putFileSeq,
+              });
+              const closeMarkOk = await markCloudDocLiveOpsRoomClosedSafeInTx(tx, {
+                docId: claims.cloudDocId!,
+                sessionKey: wopiSessionKey,
+                roomId: lockRoomId,
+                engine: 'collabora',
+                finalStorageKey: putFileStorageKey,
+                requirePutFileProof: true,
+                now,
+              });
+              return { res: new Response(null, { status: 200 }), unlocked: true, closeMarkOk, roomId: lockRoomId };
             }
             default:
-              return c.json({ error: 'unsupported_wopi_override' }, 400);
+              return { res: c.json({ error: 'unsupported_wopi_override' }, 400), unlocked: false, closeMarkOk: false, roomId: null as string | null };
           }
         });
+        if (wopiPostRes.unlocked && wopiPostRes.closeMarkOk && wopiPostRes.roomId) {
+          const reconciled = await reconcileLiveOpsOnRoomClosed(c.env.DB, storage, {
+            docId: claims.cloudDocId!,
+            sessionKey: claims.sessionKey ?? claims.fileId,
+            roomId: wopiPostRes.roomId,
+            engine: 'collabora',
+          }).catch(() => []);
+          for (const opRow of reconciled) {
+            void activeHub.notifyCloudDocLiveOpEvent(c.env.DB, {
+              opId: opRow.op_id,
+              docId: opRow.doc_id,
+              status: opRow.status,
+            }).catch(() => {});
+          }
+        }
+        return wopiPostRes.res;
       }
 
       // Final live authorization INSIDE the per-file queue right before mutating/reading locks
@@ -966,7 +1143,7 @@ export function createWopiRoutes(
         case 'LOCK': {
           const result = await lockManager.lockDb(c.env.DB, {
             fileId: claims.fileId,
-            docId: null,
+            docId: claims.cloudDocId ?? null,
             lockId,
             oldLockId,
           });
@@ -984,7 +1161,7 @@ export function createWopiRoutes(
           }
           const result = await lockManager.lockDb(c.env.DB, {
             fileId: claims.fileId,
-            docId: null,
+            docId: claims.cloudDocId ?? null,
             lockId,
             oldLockId,
           });
@@ -1019,7 +1196,7 @@ export function createWopiRoutes(
         default:
           return c.json({ error: 'unsupported_wopi_override' }, 400);
       }
-    });
+    }));
   });
 
   return routes;

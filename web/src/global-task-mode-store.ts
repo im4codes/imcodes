@@ -6,6 +6,7 @@ import {
   isGlobalTaskAttentionNeeded,
   isGlobalTaskTerminalStatus,
   isGlobalTaskWithinSyncWindow,
+  type CloudDocLiveOpEvent,
   type CloudDocUpdatedEvent,
   type GlobalTaskBrainSummary,
   type GlobalTaskBrainTextEvent,
@@ -106,13 +107,23 @@ export type StoreListener = (state: GlobalTaskModeState) => void;
 export interface CloudDocSubscriptionMeta {
   editorGeneration?: number;
   editorSessionKey?: string;
+  editorSessionToken?: string;
+  editorRoomId?: string;
+  editorMountId?: string;
   engine?: string;
   mode?: 'view' | 'edit';
 }
 
 export type CloudDocStoreEvent =
-  | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number }
+  | {
+      type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK;
+      docId: string;
+      docVersion: number;
+      saveSeq: number;
+      editorRoomId?: string;
+    }
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP } & CloudDocLiveOpEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
   | { type: 'doc.closed'; code: number; reason: string };
 
@@ -545,6 +556,9 @@ export class GlobalTaskModeStore {
   private brainTextListeners = new Set<BrainTextListener>();
   private notificationListeners = new Set<NotificationListener>();
   private cloudDocSubscriptions = new Map<string, Set<{ meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener }>>();
+  private pendingCloudDocMeta = new Map<string, CloudDocSubscriptionMeta>();
+  private activeCloudDocServerEntry = new Map<string, { meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener }>();
+  private nextCloudDocEditorGeneration = 0;
   private seenBrainEventIds = new Set<string>();
   private seenNotificationEventIds = new Set<string>();
   private activeConsumerCount = 0;
@@ -606,6 +620,33 @@ export class GlobalTaskModeStore {
     };
   }
 
+  allocateCloudDocEditorGeneration(): number {
+    this.nextCloudDocEditorGeneration += 1;
+    return this.nextCloudDocEditorGeneration;
+  }
+
+  private pickPreferredCloudDocEntry(
+    entries: Set<{ meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener }>,
+  ): { meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener } | undefined {
+    const list = [...entries];
+    return (
+      [...list].reverse().find(
+        (e) => e.meta.mode === 'edit' && Boolean(e.meta.editorRoomId) && typeof e.meta.editorGeneration === 'number',
+      )
+      ?? [...list].reverse().find((e) => e.meta.mode === 'edit' && Boolean(e.meta.editorRoomId))
+      ?? [...list].reverse().find((e) => e.meta.mode === 'edit')
+      ?? list[list.length - 1]
+    );
+  }
+
+  private syncActiveCloudDocEntry(
+    docId: string,
+    entry: { meta: CloudDocSubscriptionMeta; listener: CloudDocEventListener },
+  ): void {
+    this.activeCloudDocServerEntry.set(docId, entry);
+    this.sendDocSubscribeFrame(docId, entry.meta);
+  }
+
   subscribeCloudDoc(
     docId: string,
     meta: CloudDocSubscriptionMeta,
@@ -618,24 +659,98 @@ export class GlobalTaskModeStore {
       entries = new Set();
       this.cloudDocSubscriptions.set(cleanDocId, entries);
     }
-    const entry = { meta, listener };
+    const cleanMeta = Object.fromEntries(
+      Object.entries(meta).filter(([, v]) => v !== undefined),
+    ) as CloudDocSubscriptionMeta;
+    const pending = this.pendingCloudDocMeta.get(cleanDocId);
+    const matchesPendingMount = !pending
+      || !pending.editorMountId
+      || !cleanMeta.editorMountId
+      || pending.editorMountId === cleanMeta.editorMountId;
+    const mergedMeta: CloudDocSubscriptionMeta = {
+      ...(matchesPendingMount ? (pending ?? {}) : {}),
+      ...cleanMeta,
+    };
+    if (matchesPendingMount) {
+      this.pendingCloudDocMeta.delete(cleanDocId);
+    }
+    const entry = { meta: mergedMeta, listener };
     entries.add(entry);
     const releaseAcquire = this.acquire();
-    this.sendDocSubscribeFrame(cleanDocId, meta);
+    const preferred = this.pickPreferredCloudDocEntry(entries);
+    if (preferred === entry || !this.activeCloudDocServerEntry.has(cleanDocId)) {
+      if (preferred) {
+        this.syncActiveCloudDocEntry(cleanDocId, preferred);
+      }
+    }
     let cleanedUp = false;
     return () => {
       if (cleanedUp) return;
       cleanedUp = true;
       const set = this.cloudDocSubscriptions.get(cleanDocId);
       if (set) {
+        const wasServerTarget = this.activeCloudDocServerEntry.get(cleanDocId) === entry;
         set.delete(entry);
         if (set.size === 0) {
           this.cloudDocSubscriptions.delete(cleanDocId);
+          this.pendingCloudDocMeta.delete(cleanDocId);
+          this.activeCloudDocServerEntry.delete(cleanDocId);
           this.sendDocUnsubscribeFrame(cleanDocId);
+        } else if (wasServerTarget) {
+          const fallbackEntry = this.pickPreferredCloudDocEntry(set);
+          if (fallbackEntry) {
+            this.syncActiveCloudDocEntry(cleanDocId, fallbackEntry);
+          } else {
+            this.activeCloudDocServerEntry.delete(cleanDocId);
+          }
         }
       }
       releaseAcquire();
     };
+  }
+
+  updateCloudDocSubscriptionMeta(docId: string, meta: CloudDocSubscriptionMeta): void {
+    const cleanDocId = docId.trim();
+    if (!cleanDocId) return;
+    const patch = Object.fromEntries(
+      Object.entries(meta).filter(([, v]) => v !== undefined),
+    ) as CloudDocSubscriptionMeta;
+    const entries = this.cloudDocSubscriptions.get(cleanDocId);
+    if (!entries || entries.size === 0) {
+      const prev = this.pendingCloudDocMeta.get(cleanDocId);
+      const samePendingMount = !prev
+        || !prev.editorMountId
+        || !patch.editorMountId
+        || prev.editorMountId === patch.editorMountId;
+      this.pendingCloudDocMeta.set(cleanDocId, {
+        ...(samePendingMount ? (prev ?? {}) : {}),
+        ...patch,
+      });
+      return;
+    }
+    const targetEntries = patch.editorMountId
+      ? [...entries].filter((entry) => entry.meta.editorMountId === patch.editorMountId)
+      : [...entries];
+    if (targetEntries.length === 0) {
+      const prev = this.pendingCloudDocMeta.get(cleanDocId);
+      const samePendingMount = !prev
+        || !prev.editorMountId
+        || !patch.editorMountId
+        || prev.editorMountId === patch.editorMountId;
+      this.pendingCloudDocMeta.set(cleanDocId, {
+        ...(samePendingMount ? (prev ?? {}) : {}),
+        ...patch,
+      });
+      return;
+    }
+    for (const entry of targetEntries) {
+      entry.meta = { ...entry.meta, ...patch };
+    }
+    const preferred = this.pickPreferredCloudDocEntry(entries);
+    const updatedTarget = targetEntries[targetEntries.length - 1]!;
+    if (preferred === updatedTarget || this.activeCloudDocServerEntry.get(cleanDocId) === updatedTarget) {
+      this.syncActiveCloudDocEntry(cleanDocId, updatedTarget);
+    }
   }
 
   private sendDocSubscribeFrame(docId: string, meta: CloudDocSubscriptionMeta): void {
@@ -646,6 +761,7 @@ export class GlobalTaskModeStore {
         docId,
         ...(meta.editorGeneration !== undefined ? { editorGeneration: meta.editorGeneration } : {}),
         ...(meta.editorSessionKey !== undefined ? { editorSessionKey: meta.editorSessionKey } : {}),
+        ...(meta.editorSessionToken !== undefined ? { editorSessionToken: meta.editorSessionToken } : {}),
         ...(meta.engine !== undefined ? { engine: meta.engine } : {}),
         ...(meta.mode !== undefined ? { mode: meta.mode } : {}),
       }));
@@ -663,6 +779,29 @@ export class GlobalTaskModeStore {
       }));
     } catch {
       // Ignore send errors on closing socket.
+    }
+  }
+
+  sendCloudDocLiveAck(payload: {
+    docId: string;
+    opId: string;
+    editorGeneration: number;
+    applied: boolean;
+    reason?: string;
+  }): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify({
+        type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK,
+        docId: payload.docId,
+        opId: payload.opId,
+        editorGeneration: payload.editorGeneration,
+        applied: payload.applied,
+        ...(payload.reason ? { reason: payload.reason } : {}),
+      }));
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -1094,6 +1233,9 @@ export class GlobalTaskModeStore {
     this.seenBrainEventIds.clear();
     this.seenNotificationEventIds.clear();
     this.cloudDocSubscriptions.clear();
+    this.pendingCloudDocMeta.clear();
+    this.activeCloudDocServerEntry.clear();
+    this.nextCloudDocEditorGeneration = 0;
     this.brainTextOrder = [];
     this.hasExplicitMutedFilter = false;
     try {
@@ -1195,9 +1337,9 @@ export class GlobalTaskModeStore {
         // close event handles reconnect
       }
       for (const [docId, entries] of this.cloudDocSubscriptions.entries()) {
-        const latest = [...entries].pop();
-        if (latest) {
-          this.sendDocSubscribeFrame(docId, latest.meta);
+        const preferred = this.pickPreferredCloudDocEntry(entries);
+        if (preferred) {
+          this.syncActiveCloudDocEntry(docId, preferred);
         }
       }
       if (this.pingTimer) clearInterval(this.pingTimer);
@@ -1346,10 +1488,52 @@ export class GlobalTaskModeStore {
             docId: frame.docId,
             docVersion: frame.docVersion,
             saveSeq: frame.saveSeq,
+            ...(typeof frame.editorRoomId === 'string' && frame.editorRoomId ? { editorRoomId: frame.editorRoomId } : {}),
           });
         } catch {
           // isolate subscriber failures
         }
+      }
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP) {
+      const entries = this.cloudDocSubscriptions.get(frame.docId);
+      const frameRoomId = typeof frame.editorRoomId === 'string' ? frame.editorRoomId.trim() : '';
+      const targetEntry = entries && frameRoomId
+        ? [...entries].find((entry) => {
+            if (entry.meta.mode !== 'edit') return false;
+            if (entry.meta.editorRoomId !== frameRoomId) return false;
+            if (
+              typeof entry.meta.editorGeneration !== 'number'
+              || entry.meta.editorGeneration !== frame.editorGeneration
+            ) {
+              return false;
+            }
+            if (
+              frame.editorSessionKey
+              && entry.meta.editorSessionKey
+              && entry.meta.editorSessionKey !== frame.editorSessionKey
+            ) {
+              return false;
+            }
+            return true;
+          })
+        : undefined;
+      if (!targetEntry) {
+        this.sendCloudDocLiveAck({
+          docId: frame.docId,
+          opId: frame.opId,
+          editorGeneration: frame.editorGeneration,
+          applied: false,
+          reason: 'rejected_before_apply',
+        });
+        return;
+      }
+      try {
+        targetEntry.listener(frame);
+      } catch {
+        // isolate subscriber failures
       }
       return;
     }
