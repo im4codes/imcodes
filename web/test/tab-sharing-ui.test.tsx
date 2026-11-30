@@ -975,4 +975,142 @@ describe('collaborative tab sharing UI', () => {
     );
     expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
   });
+
+  it('filters private device policy toggles by activeServerId, hiding other servers and secondary badges', () => {
+    const onToggle = vi.fn();
+    const entries: any[] = [
+      {
+        id: 'share-1',
+        serverId: 'srv-1',
+        serverName: 'Invited Server 1',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab A',
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a_brain' },
+      },
+    ];
+    const groupServers = [
+      { id: 'srv-grp', name: 'Invited Server 2', isOwner: false, blockMyPrivateDevices: true },
+      { id: 'srv-own', name: 'My Own Machine', isOwner: true, blockMyPrivateDevices: false },
+    ];
+
+    // 1. When activeServerId is "srv-1": only srv-1 toggle is shown, srv-grp and srv-own are hidden.
+    // Because participantServers.length === 1, the secondary server name badge is hidden.
+    const view = render(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-1"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-own"]')).toHaveLength(0);
+    expect(document.querySelector('.shared-private-policy-server')).toBeNull();
+
+    // 2. Dynamic switch to "srv-grp": only srv-grp toggle is shown, srv-1 is hidden.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-grp"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+    expect(document.querySelector('.shared-private-policy-server')).toBeNull();
+
+    // 3. Switch to owned machine "srv-own": 0 policy toggles rendered.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-own"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+
+    // 4. activeServerId={null} or "": 0 policy toggles rendered.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId={null}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('.shared-private-policy-row')).toHaveLength(0);
+
+    // 5. activeServerId={undefined} (DashboardPage behavior): all candidate servers rendered with badges.
+    view.rerender(
+      <SharedEntriesPanel
+        entries={entries}
+        groupServers={groupServers}
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+    expect(document.querySelectorAll('.shared-private-policy-server')).toHaveLength(2);
+  });
+
+  it('forwards activeServerId through MobileSharedEntriesMenu to filter policy toggles', () => {
+    const onToggle = vi.fn();
+    const entries: any[] = [
+      {
+        id: 'share-1',
+        serverId: 'srv-1',
+        serverName: 'Invited Server 1',
+        role: 'participant',
+        status: 'active',
+        blockMyPrivateDevices: false,
+        targetLabel: 'Tab A',
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a_brain' },
+      },
+    ];
+    const groupServers = [
+      { id: 'srv-grp', name: 'Invited Server 2', isOwner: false, blockMyPrivateDevices: false },
+    ];
+
+    const view = render(
+      <MobileSharedEntriesMenu
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-1"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(0);
+    expect(document.querySelector('.shared-private-policy-server')).toBeNull();
+
+    view.rerender(
+      <MobileSharedEntriesMenu
+        entries={entries}
+        groupServers={groupServers}
+        activeServerId="srv-grp"
+        onOpen={() => {}}
+        onRefresh={() => {}}
+        onTogglePrivateDeviceBlock={onToggle}
+      />,
+    );
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-1"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-testid="shared-private-policy-srv-grp"]')).toHaveLength(1);
+  });
 });

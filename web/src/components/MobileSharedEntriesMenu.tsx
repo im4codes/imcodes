@@ -4,6 +4,7 @@ import { SharedEntriesPanel, type GroupParticipantServerSummary } from './Shared
 interface Props {
   entries: SharedEntrySummary[];
   groupServers?: GroupParticipantServerSummary[];
+  activeServerId?: string | null;
   loading?: boolean;
   error?: string | null;
   openingEntryId?: string | null;
@@ -15,6 +16,7 @@ interface Props {
 export function MobileSharedEntriesMenu({
   entries,
   groupServers,
+  activeServerId,
   loading = false,
   error = null,
   openingEntryId = null,
@@ -27,6 +29,7 @@ export function MobileSharedEntriesMenu({
       <SharedEntriesPanel
         entries={entries}
         groupServers={groupServers}
+        activeServerId={activeServerId}
         loading={loading}
         error={error}
         openingEntryId={openingEntryId}

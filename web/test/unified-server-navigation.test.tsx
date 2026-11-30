@@ -499,6 +499,9 @@ describe('Chromium responsive layout and interaction verification', () => {
       format: 'iife',
       jsxFactory: 'h',
       jsxFragment: 'Fragment',
+      loader: {
+        '.css': 'empty',
+      },
       plugins: [
         {
           name: 'mock-i18n',

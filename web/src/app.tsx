@@ -129,7 +129,7 @@ import {
 import { ShareSessionDialog } from './components/ShareSessionDialog.js';
 import { ExternalDocShareSpace } from './components/DocShareDialog.js';
 import { resetOnlyOfficePrewarm, scheduleOnlyOfficePrewarm } from './onlyoffice-preload.js';
-import { SharedEntriesPanel } from './components/SharedEntriesPanel.js';
+import { SharedEntriesPanel, type GroupParticipantServerSummary } from './components/SharedEntriesPanel.js';
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
 import { MobileServerMenuToolbar, type MobileServerMenuTab } from './components/MobileServerMenuToolbar.js';
 import { MobileRemoteDesktopMenuList } from './components/MobileRemoteDesktopMenuList.js';
@@ -3586,10 +3586,39 @@ function InternalMainApp() {
     () => filterRestrictedSharedEntries(sharedEntries),
     [sharedEntries],
   );
-  const groupParticipantServers = useMemo(
-    () => servers.filter((srv) => srv.isOwner === false),
-    [servers],
-  );
+  const groupParticipantServers = useMemo<GroupParticipantServerSummary[]>(() => {
+    const byServer = new Map<string, GroupParticipantServerSummary>();
+    for (const srv of servers) {
+      if (srv.isOwner === false) {
+        byServer.set(srv.id, {
+          id: srv.id,
+          name: srv.name || srv.id,
+          isOwner: false,
+          blockMyPrivateDevices: srv.blockMyPrivateDevices === true,
+        });
+      }
+    }
+    for (const entry of sharedEntries) {
+      if (entry.status !== 'active') continue;
+      if (entry.role !== 'participant' && entry.target.kind !== 'server') continue;
+      if (ownedServerIdsRef.current.has(entry.serverId)) continue;
+      if (!byServer.has(entry.serverId)) {
+        byServer.set(entry.serverId, {
+          id: entry.serverId,
+          name: entry.serverName || entry.serverId,
+          isOwner: false,
+          blockMyPrivateDevices: entry.blockMyPrivateDevices === true,
+        });
+      }
+    }
+    return [...byServer.values()];
+  }, [servers, sharedEntries]);
+  const hasActiveServerPrivatePolicy = useMemo(() => {
+    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) {
+      return false;
+    }
+    return groupParticipantServers.some((srv) => srv.id === selectedServerId);
+  }, [selectedServerId, groupParticipantServers]);
   useEffect(() => {
     if (!serversSynced || !serversLoaded || !serverOrderHydrated || !serverPinnedHydrated || servers.length === 0) return;
     const nextOrder = appendMissingServerOrder(servers, serverOrder);
@@ -11938,6 +11967,7 @@ function InternalMainApp() {
             <SharedEntriesPanel
               entries={restrictedSharedEntries}
               groupServers={groupParticipantServers}
+              activeServerId={selectedServerId}
               loading={sharedEntriesLoading}
               error={sharedEntriesError}
               openingEntryId={openingSharedEntryId}
@@ -12260,10 +12290,11 @@ function InternalMainApp() {
                             </button>
                           );
                         })}
-                        {(restrictedSharedEntries.length > 0 || groupParticipantServers.length > 0 || sharedEntriesError !== null) && (
+                        {(restrictedSharedEntries.length > 0 || hasActiveServerPrivatePolicy || sharedEntriesError !== null) && (
                           <MobileSharedEntriesMenu
                             entries={restrictedSharedEntries}
                             groupServers={groupParticipantServers}
+                            activeServerId={selectedServerId}
                             loading={sharedEntriesLoading}
                             error={sharedEntriesError}
                             openingEntryId={openingSharedEntryId}
@@ -13007,6 +13038,7 @@ function InternalMainApp() {
                   <SharedEntriesPanel
                     entries={restrictedSharedEntries}
                     groupServers={groupParticipantServers}
+                    activeServerId={selectedServerId}
                     loading={sharedEntriesLoading}
                     error={sharedEntriesError}
                     openingEntryId={openingSharedEntryId}

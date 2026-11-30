@@ -17,6 +17,7 @@ export interface GroupParticipantServerSummary {
 interface Props {
   entries: SharedEntrySummary[];
   groupServers?: GroupParticipantServerSummary[];
+  activeServerId?: string | null;
   loading?: boolean;
   error?: string | null;
   openingEntryId?: string | null;
@@ -36,6 +37,7 @@ let nextSharedEntriesPanelId = 0;
 export function SharedEntriesPanel({
   entries,
   groupServers = [],
+  activeServerId,
   loading = false,
   error = null,
   openingEntryId = null,
@@ -80,8 +82,13 @@ export function SharedEntriesPanel({
         blocked: inFlight ?? (srv.blockMyPrivateDevices === true),
       });
     }
-    return [...byServer.values()];
-  }, [entries, groupServers, inFlightOverrides]);
+    const all = [...byServer.values()];
+    if (activeServerId !== undefined) {
+      if (!activeServerId) return [];
+      return all.filter((s) => s.serverId === activeServerId);
+    }
+    return all;
+  }, [entries, groupServers, inFlightOverrides, activeServerId]);
 
   const hasContent = entries.length > 0 || participantServers.length > 0;
   const canCollapse = !loading && hasContent;
