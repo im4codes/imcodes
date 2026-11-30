@@ -676,4 +676,36 @@ describe('global task structured audit summary & extraction', () => {
     }, ['P0']);
     expect(mixedList?.findings.map((f) => f.severity)).toEqual([undefined, undefined, 'P0']);
   });
+
+  it('preserves explicit findings following single-line Validation/Tests/Next steps summaries', () => {
+    for (const prefix of [
+      'Validation: 12 tests passed.',
+      'Tests: 83/83 passed.',
+      'Next steps: deploy after fixing timeout.',
+    ]) {
+      const text = [
+        prefix,
+        '',
+        '- [P0] Incorrect timeout handling',
+        'Evidence: timeout=0 wraps immediately.',
+        'Proposal: Require a strictly positive timeout.',
+      ].join('\n');
+      const extracted = extractAuditFindingsFromVerdict({
+        verb: 'REWORK',
+        counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        noticeText: text,
+        fullNoticeText: text,
+        auditDetails: parseTaskPairAuditDetails(text),
+      }, ['P0']);
+      expect(extracted?.findings).toHaveLength(1);
+      expect(extracted?.findings[0]).toMatchObject({
+        severity: 'P0',
+        blocking: true,
+        summary: 'Incorrect timeout handling',
+        proposal: 'Require a strictly positive timeout.',
+      });
+    }
+  });
 });

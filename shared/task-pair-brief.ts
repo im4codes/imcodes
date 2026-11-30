@@ -183,6 +183,7 @@ function parseUntruncatedTextAudit(rawText: string): {
     if (!line) {
       // Preserve paragraph boundaries inside active findings/fields instead of dropping subsequent paragraphs.
       pendingBlankLine = true;
+      if (!inNonFindingSection) topLevelSection = null;
       continue;
     }
 
@@ -276,8 +277,12 @@ function parseUntruncatedTextAudit(rawText: string): {
         currentField = undefined;
         pendingBlankLine = false;
         sawEmptyHeaderField = false;
-        inNonFindingSection = true;
-        topLevelSection = 'nextStep';
+        if (!cleanVal) {
+          inNonFindingSection = true;
+          topLevelSection = 'nextStep';
+        } else {
+          topLevelSection = null;
+        }
         continue;
       }
       if (/reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见/iu.test(label)) {
@@ -294,7 +299,7 @@ function parseUntruncatedTextAudit(rawText: string): {
         currentField = undefined;
         pendingBlankLine = false;
         sawEmptyHeaderField = false;
-        inNonFindingSection = true;
+        if (!cleanVal) inNonFindingSection = true;
         topLevelSection = null;
         continue;
       }

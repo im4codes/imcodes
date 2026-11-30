@@ -370,5 +370,28 @@ describe('multi-pair aggregate Brain digest notices', () => {
       { severity: 'P1', summary: 'Valid hash-indexed finding' },
     ]);
   });
+
+  it('keeps explicit findings after single-line Validation/Tests/Next steps summaries while preserving summary lines', () => {
+    for (const [labelLine, expectedField] of [
+      ['Validation: 12 tests passed.', 'validation'],
+      ['Tests: 83/83 passed.', 'validation'],
+      ['Next steps: deploy after timeout fix.', 'nextStep'],
+    ] as const) {
+      const parsed = parseTaskPairAuditDetails([
+        labelLine,
+        '',
+        '- [P0] Incorrect timeout handling',
+        'Evidence: timeout=0 wraps immediately.',
+        'Proposal: Require positive timeout.',
+      ].join('\n'));
+      expect(parsed?.findings).toHaveLength(1);
+      expect(parsed?.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'Incorrect timeout handling',
+        proposal: 'Require positive timeout.',
+      });
+      expect(parsed?.[expectedField]).toBeDefined();
+    }
+  });
 });
 

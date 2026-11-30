@@ -302,8 +302,8 @@ describe('pair prompt consistency regressions', () => {
         noticeText: 'X'.repeat(6000),
       },
     }), { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 });
-    expect(oversized).toContain('...(truncated)');
-    expect(oversized.length).toBeLessThan(5500);
+    expect(oversized).toContain('...(truncated; open the pair Global Task Brief or audit record for full text)');
+    expect(oversized.length).toBeLessThan(4800);
   });
 
   it('builds buildPassExecutorNoticeMessage with summary, non-blocking follow-ups, and DONE guidance', () => {
@@ -369,5 +369,58 @@ describe('pair prompt consistency regressions', () => {
       },
     });
     expect(emptyProposalStructured.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
+
+    const countOnlyRework = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'marker',
+    });
+    expect(countOnlyRework.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
+
+    const emptyLabelText = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'marker',
+      turnText: '- [P0] Missing guard\nProposal:\nLocation: src/a.ts:1\n<!-- IMCODES_TASK REWORK tsk_x blocking=P0 p0=1 -->',
+    });
+    expect(emptyLabelText.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
+
+    const multilineTextProposal = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'marker',
+      turnText: '- [P0] Missing guard\nProposal:\n1. Add positive check.\n2. Add causal unit test.',
+    });
+    expect(multilineTextProposal.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(false);
+  });
+
+  it('preserves blocking Location and Proposal in buildReworkNoticeMessage even when Evidence is huge', () => {
+    const notice = buildReworkNoticeMessage(basePair({
+      status: 'rework',
+      lastVerdict: {
+        verb: 'REWORK',
+        counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        structuredDetails: {
+          summary: 'Blocking timeout regression found.',
+          findings: [{
+            severity: 'P0',
+            summary: 'Incorrect timeout handling',
+            location: 'src/timer.ts:45',
+            evidence: 'E'.repeat(6200),
+            proposal: 'Reject non-positive timeout values up front.',
+          }],
+        },
+      },
+    }), { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 });
+    expect(notice).toContain('- [P0] Incorrect timeout handling');
+    expect(notice).toContain('Location: src/timer.ts:45');
+    expect(notice).toContain('Proposal: Reject non-positive timeout values up front.');
+    expect(notice).toContain('open the pair Global Task Brief or audit record for full text');
+    expect(notice.length).toBeLessThan(4800);
   });
 });

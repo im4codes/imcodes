@@ -178,50 +178,154 @@ export function buildParticipantRecoveryMessage(
 }
 
 const MAX_VERDICT_RELAY_CHARS = 4000;
+const VERDICT_RELAY_TRUNCATED_NOTE = '...(truncated; open the pair Global Task Brief or audit record for full text)';
 
-function boundVerdictRelayText(lines: string[], maxChars = MAX_VERDICT_RELAY_CHARS): string[] {
-  const joined = lines.join('\n').trim();
-  if (!joined) return [];
-  if (joined.length <= maxChars) return joined.split('\n');
-  const marker = '\n...(truncated)';
-  const cut = joined.slice(0, Math.max(0, maxChars - marker.length)).trimEnd();
-  return `${cut}${marker}`.split('\n');
+function clipRelayField(value: string, maxChars: number): { text: string; clipped: boolean } {
+  const normalized = value.trim();
+  if (normalized.length <= maxChars) return { text: normalized, clipped: false };
+  const suffix = '...';
+  return {
+    text: `${normalized.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd()}${suffix}`,
+    clipped: true,
+  };
 }
 
 function formatVerdictRelayLines(pair: TaskPairState, mode: 'rework' | 'pass'): string[] {
   const verdict = pair.lastVerdict;
   if (!verdict) return [];
+  const maxTotalChars = mode === 'pass' ? 2000 : MAX_VERDICT_RELAY_CHARS;
+  const contentBudget = Math.max(200, maxTotalChars - VERDICT_RELAY_TRUNCATED_NOTE.length - 1);
   const summary = verdict.structuredDetails?.summary?.trim() || verdict.auditDetails?.summary?.trim();
   const reason = verdict.structuredDetails?.reason?.trim() || verdict.auditDetails?.reason?.trim() || verdict.reason?.trim();
   const findings = verdict.structuredDetails?.findings?.length
     ? verdict.structuredDetails.findings
     : (verdict.auditDetails?.findings ?? []);
-  const lines: string[] = [];
-  if (summary) lines.push(`Summary: ${summary}`);
-  if (reason && reason !== summary) lines.push(`Reason: ${reason}`);
   const blockingSet = new Set(pair.blocking.map((lvl) => lvl.toUpperCase()));
   const selectedFindings = mode === 'pass'
     ? findings.filter((f) => !f.severity || !blockingSet.has(f.severity.toUpperCase()))
-    : findings;
-  if (selectedFindings.length > 0) {
-    if (mode === 'pass') lines.push('Non-blocking follow-ups:');
-    for (const f of selectedFindings.slice(0, 12)) {
-      const sev = f.severity ? `[${f.severity}] ` : '';
-      lines.push(`- ${sev}${f.summary ?? ''}`.trimEnd());
-      if (f.location) lines.push(`  Location: ${f.location}`);
-      if (f.invariant) lines.push(`  Invariant: ${f.invariant}`);
-      if (f.evidence) lines.push(`  Evidence: ${f.evidence}`);
-      if (f.proposal) lines.push(`  Proposal: ${f.proposal}`);
-      if (f.tradeoffs) lines.push(`  Trade-offs: ${f.tradeoffs}`);
-    }
-    if (selectedFindings.length > 12) {
-      lines.push(`...(${selectedFindings.length - 12} more finding(s) in audit record)`);
-    }
-  } else if (lines.length === 0) {
-    const rawFallback = (verdict.fullNoticeText ?? verdict.noticeText)?.trim();
-    if (rawFallback) lines.push(rawFallback);
+    : [...findings].sort((a, b) => {
+        const aBlocking = Boolean(a.severity && blockingSet.has(a.severity.toUpperCase()));
+        const bBlocking = Boolean(b.severity && blockingSet.has(b.severity.toUpperCase()));
+        return Number(bBlocking) - Number(aBlocking);
+      });
+
+  let clippedAny = false;
+  const outLines: string[] = [];
+  let usedChars = 0;
+
+  const tryPush = (line: string): boolean => {
+    const cost = (outLines.length > 0 ? 1 : 0) + line.length;
+    if (usedChars + cost > contentBudget) return false;
+    outLines.push(line);
+    usedChars += cost;
+    return true;
+  };
+
+  if (summary) {
+    const { text, clipped } = clipRelayField(summary, 320);
+    clippedAny ||= clipped;
+    if (!tryPush(`Summary: ${text}`)) clippedAny = true;
   }
-  return boundVerdictRelayText(lines, mode === 'pass' ? 2000 : MAX_VERDICT_RELAY_CHARS);
+  if (reason && reason !== summary) {
+    const { text, clipped } = clipRelayField(reason, 320);
+    clippedAny ||= clipped;
+    if (!tryPush(`Reason: ${text}`)) clippedAny = true;
+  }
+
+  if (selectedFindings.length > 0) {
+    if (mode === 'pass') tryPush('Non-blocking follow-ups:');
+    const capped = selectedFindings.slice(0, 12);
+    if (selectedFindings.length > capped.length) clippedAny = true;
+
+    // Pass 1: allocate essential header, location, proposal, and invariant lines within budget.
+    const findingBlocks: Array<{ lines: string[]; finding: typeof capped[number] }> = [];
+    for (const f of capped) {
+      const blockLines: string[] = [];
+      const sev = f.severity ? `[${f.severity}] ` : '';
+      const head = clipRelayField(f.summary ?? '', 280);
+      clippedAny ||= head.clipped;
+      const headline = `- ${sev}${head.text}`.trimEnd();
+      if (!tryPush(headline)) {
+        clippedAny = true;
+        break;
+      }
+      blockLines.push(headline);
+      if (f.location) {
+        const loc = clipRelayField(f.location, 220);
+        clippedAny ||= loc.clipped;
+        const line = `  Location: ${loc.text}`;
+        if (tryPush(line)) blockLines.push(line);
+        else clippedAny = true;
+      }
+      if (f.proposal) {
+        const prop = clipRelayField(f.proposal, 800);
+        clippedAny ||= prop.clipped;
+        const line = `  Proposal: ${prop.text}`;
+        if (tryPush(line)) blockLines.push(line);
+        else clippedAny = true;
+      }
+      if (f.invariant) {
+        const inv = clipRelayField(f.invariant, 240);
+        clippedAny ||= inv.clipped;
+        const line = `  Invariant: ${inv.text}`;
+        if (tryPush(line)) blockLines.push(line);
+        else clippedAny = true;
+      }
+      findingBlocks.push({ lines: blockLines, finding: f });
+    }
+
+    // Pass 2: spend remaining budget on Evidence and Trade-offs without ever displacing Proposal/Location.
+    if (findingBlocks.length > 0) {
+      const secondaryLines: string[][] = findingBlocks.map(() => []);
+      for (let i = 0; i < findingBlocks.length; i += 1) {
+        const { finding } = findingBlocks[i]!;
+        for (const [label, raw] of [['Evidence', finding.evidence], ['Trade-offs', finding.tradeoffs]] as const) {
+          if (!raw?.trim()) continue;
+          const remaining = contentBudget - usedChars;
+          if (remaining < 48) {
+            clippedAny = true;
+            continue;
+          }
+          const prefix = `  ${label}: `;
+          const maxField = Math.min(600, remaining - prefix.length - 1);
+          if (maxField < 24) {
+            clippedAny = true;
+            continue;
+          }
+          const { text, clipped } = clipRelayField(raw, maxField);
+          clippedAny ||= clipped;
+          const formatted = `${prefix}${text}`;
+          secondaryLines[i]!.push(formatted);
+          usedChars += 1 + formatted.length;
+        }
+      }
+      if (secondaryLines.some((arr) => arr.length > 0)) {
+        const rebuilt: string[] = [];
+        let cursor = 0;
+        for (const line of outLines) {
+          rebuilt.push(line);
+          const block = findingBlocks[cursor];
+          if (block && line === block.lines[block.lines.length - 1]) {
+            rebuilt.push(...secondaryLines[cursor]!);
+            cursor += 1;
+          }
+        }
+        outLines.splice(0, outLines.length, ...rebuilt);
+      }
+    }
+  } else if (outLines.length === 0) {
+    const rawFallback = (verdict.fullNoticeText ?? verdict.noticeText)?.trim();
+    if (rawFallback) {
+      const { text, clipped } = clipRelayField(rawFallback, contentBudget);
+      clippedAny ||= clipped;
+      outLines.push(...text.split('\n'));
+    }
+  }
+
+  if (clippedAny && outLines.length > 0) {
+    outLines.push(VERDICT_RELAY_TRUNCATED_NOTE);
+  }
+  return outLines;
 }
 
 export function buildReworkNoticeMessage(pair: TaskPairState, counts: TaskPairSeverityCounts): string {

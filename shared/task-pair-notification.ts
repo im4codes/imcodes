@@ -212,6 +212,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
     const line = rawLine.trim();
     if (!line) {
       currentField = undefined;
+      if (!inNonFindingSection) topLevelSection = null;
       continue;
     }
     const summaryMatch = line.match(SUMMARY_RE);
@@ -285,15 +286,23 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
       if (/validation|验证|tests?|suite/iu.test(label)) {
         current = undefined;
         currentField = undefined;
-        inNonFindingSection = true;
-        topLevelSection = 'validation';
-        if (value.trim()) validation.push(value);
+        if (value.trim()) {
+          validation.push(value);
+          topLevelSection = null;
+        } else {
+          inNonFindingSection = true;
+          topLevelSection = 'validation';
+        }
       } else if (/next step|下一步/iu.test(label)) {
         current = undefined;
         currentField = undefined;
-        inNonFindingSection = true;
-        topLevelSection = 'nextStep';
-        if (value.trim()) nextSteps.push(value);
+        if (value.trim()) {
+          nextSteps.push(value);
+          topLevelSection = null;
+        } else {
+          inNonFindingSection = true;
+          topLevelSection = 'nextStep';
+        }
       } else if (/reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见/iu.test(label)) {
         current = undefined;
         currentField = undefined;

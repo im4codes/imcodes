@@ -2847,8 +2847,7 @@ function applyVerdict(
     if (!wasRework && pair.executor) intents.push({ kind: 'rework_notice', to: pair.executor, counts: verdict.counts });
     const turnText = ctx?.turnText;
     const hasStructuredProposal = ctx?.structuredAuditDetails?.findings?.some((f) => Boolean(f.proposal?.trim())) ?? false;
-    const hasVerdictBody = Boolean(turnText?.trim() || ctx?.structuredAuditDetails);
-    if (ctx?.writer === pair.auditor && hasVerdictBody && !hasStructuredProposal && !hasAuditorProposal(turnText) && pair.auditor
+    if (ctx?.writer === pair.auditor && !hasStructuredProposal && !hasAuditorProposal(turnText) && pair.auditor
       && pair.auditor !== TASK_PAIR_NO_AUDITOR
       && pair.auditorProposalNudgeRound !== pair.round) {
       pair.auditorProposalNudgeRound = pair.round;
@@ -2860,10 +2859,33 @@ function applyVerdict(
   }
 }
 
-/** Deliberately lightweight: require an explicit solution/recommendation cue. */
+const AUDITOR_PROPOSAL_LABEL_RE = /^\s*(?:[-*•]\s*)?(?:\*\*|__)?(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation)?|suggest(?:ed\s+(?:solution|fix)|ion)|solution|fix|approach|trade[- ]?offs?|建议(?:方案)?|修复(?:建议|方案|方向)|方案|取舍)(?:\*\*|__)?\s*[:：]\s*(.*)$/iu;
+const AUDITOR_PROPOSAL_BOUNDARY_RE = /^\s*(?:(?:#{1,6}\s+\S)|(?:[-*_]{3,}\s*$)|(?:[-*•]|\d+[.)、])?\s*(?:\*\*|__)?(?:location|invariant|evidence|repro(?:duction)?|summary|reason|why|validation|tests?|next\s+steps?|位置|文件|不变量|证据|复现|摘要|原因|验证|测试|下一步)\s*[:：]|(?:[-*•]|\d+[.)、])?\s*(?:\[|【|\(|（)\s*P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*(?:\]|】|\)|）)|(?:[-*•]|\d+[.)、])?\s*(?:\*\*|__)?P[0-4](?:\s*[-#.]\s*\d{1,3}|\s+#?\d{1,3})?\s*[:：\-—])/iu;
+const AUDITOR_PROPOSAL_CUE_RE = /\b(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|trade[- ]?off|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|取舍|修复方向)/iu;
+
+/** Deliberately lightweight: require an explicit non-empty labelled proposal or recommendation cue. */
 export function hasAuditorProposal(text: string | undefined): boolean {
   if (!text) return false;
-  return /\b(?:proposal|proposed?\s+(?:solution|fix|approach)|recommend(?:ation|ed)?|trade[- ]?off|suggest(?:ed|ion)?|approach)\b|(?:方案|建议|取舍|修复方向)/iu.test(text);
+  const cleaned = text.replace(/<!--[\s\S]*?-->/gu, '');
+  const lines = cleaned.replace(/\r\n?/gu, '\n').split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    const labelMatch = line.match(AUDITOR_PROPOSAL_LABEL_RE);
+    if (labelMatch) {
+      const inlineValue = (labelMatch[1] ?? '').replace(/\*\*|__/gu, '').trim();
+      if (inlineValue) return true;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const nextLine = lines[j]!.trim();
+        if (!nextLine) continue;
+        if (AUDITOR_PROPOSAL_BOUNDARY_RE.test(nextLine) || AUDITOR_PROPOSAL_LABEL_RE.test(nextLine)) break;
+        return true;
+      }
+      continue;
+    }
+    if (AUDITOR_PROPOSAL_CUE_RE.test(line)) return true;
+  }
+  return false;
 }
 
 function isTrue(value: string | undefined): boolean {
