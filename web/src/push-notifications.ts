@@ -64,6 +64,15 @@ let resetBadgePromise: Promise<void> | null = null;
 let lastBadgeResetAt = 0;
 let activeAndroidBgAuth: { apiKey: string; serverUrl: string } | null = null;
 let androidBgAuthGeneration = 0;
+let nativePushGeneration = 0;
+let apnsFcmListenerHandles: Array<{ remove?: () => Promise<void> }> = [];
+let lastRegisteredPushTarget: {
+  token: string;
+  platform: PushPlatform;
+  apiKey: string;
+  serverUrl: string;
+  generation: number;
+} | null = null;
 let androidBgLifecycleQueue: Promise<void> = Promise.resolve();
 let androidBgListenersMounted = false;
 let lastAndroidBgStatus: AndroidBackgroundPushStatus | null = null;
@@ -73,6 +82,7 @@ const androidBgStatusListeners = new Set<(status: AndroidBackgroundPushStatus | 
 // Uses apiFetch which prepends baseUrl and includes Bearer token — relative URLs fail in Capacitor.
 import { apiFetch } from './api.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
+import { recordRegisteredPushTarget } from './push-token-registry.js';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (window as any).__imcodesResetBadge = () => {
   void resetPushBadge(true);
@@ -159,12 +169,14 @@ async function mountAndroidBackgroundListeners(plugin: BackgroundPushPluginContr
   if (androidBgListenersMounted) return;
   androidBgListenersMounted = true;
   await plugin.addListener('backgroundPushActionPerformed', (payload) => {
+    if (!activeAndroidBgAuth) return;
     const data: Record<string, string> = {};
     if (typeof payload?.serverId === 'string') data.serverId = payload.serverId;
     if (typeof payload?.session === 'string') data.session = payload.session;
     handleNotificationOpen(data);
   });
   await plugin.addListener('backgroundPushStateChanged', (payload) => {
+    if (!activeAndroidBgAuth) return;
     if (payload && typeof payload.supported === 'boolean') {
       emitAndroidBgStatus(payload as unknown as AndroidBackgroundPushStatus);
     }
@@ -413,9 +425,58 @@ export async function requestAndroidBatteryOptimizationExemption(): Promise<Andr
 }
 
 export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
+  nativePushGeneration += 1;
   androidBgAuthGeneration += 1;
   activeAndroidBgAuth = null;
   pushSupported = false;
+  await removeApnsFcmListeners();
+  await enqueueAndroidBgLifecycle(async () => {
+    const plugin = await getBackgroundPushPlugin();
+    if (!plugin) return;
+    await plugin.stop();
+    emitAndroidBgStatus(await plugin.getStatus().catch(() => null));
+  });
+}
+
+async function removeApnsFcmListeners(): Promise<void> {
+  const handles = apnsFcmListenerHandles;
+  apnsFcmListenerHandles = [];
+  await Promise.allSettled(handles.map((h) => h.remove?.().catch(() => {})));
+}
+
+/**
+ * Tear down push subscriptions/listeners for the current account before switching to another account.
+ * Unregisters any previously registered APNs/FCM token on the old account and stops Android BackgroundPush.
+ */
+export async function preparePushNotificationsForAccountSwitch(): Promise<void> {
+  const target = lastRegisteredPushTarget;
+  lastRegisteredPushTarget = null;
+  nativePushGeneration += 1;
+  androidBgAuthGeneration += 1;
+  activeAndroidBgAuth = null;
+  pushSupported = false;
+  await removeApnsFcmListeners();
+  if (target) {
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
+      try {
+        await fetch(`${target.serverUrl}/api/push/unregister`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${target.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ token: target.token }),
+          ...(controller ? { signal: controller.signal } : {}),
+        }).catch(() => {});
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    } catch {
+      // Unregister is best-effort and must not block account switching offline
+    }
+  }
   await enqueueAndroidBgLifecycle(async () => {
     const plugin = await getBackgroundPushPlugin();
     if (!plugin) return;
@@ -428,6 +489,9 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
   pushSupported = false;
   activeAndroidBgAuth = null;
   androidBgAuthGeneration = 0;
+  nativePushGeneration = 0;
+  apnsFcmListenerHandles = [];
+  lastRegisteredPushTarget = null;
   androidBgLifecycleQueue = Promise.resolve();
   androidBgListenersMounted = false;
   lastAndroidBgStatus = null;
@@ -437,34 +501,52 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
 // ── APNs (iOS) / FCM (International Android) via @capacitor/push-notifications ──
 
 async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string): Promise<void> {
+  const myGen = ++nativePushGeneration;
   // Dynamic import to avoid bundling on web
   // @ts-ignore
   const { PushNotifications } = await import('@capacitor/push-notifications');
+  if (myGen !== nativePushGeneration) return;
 
   const perms = await PushNotifications.checkPermissions();
+  if (myGen !== nativePushGeneration) return;
   if (perms.receive !== 'granted') {
     const req = await PushNotifications.requestPermissions();
+    if (myGen !== nativePushGeneration) return;
     if (req.receive !== 'granted') return;
   }
 
+  await removeApnsFcmListeners();
+  if (myGen !== nativePushGeneration) return;
+
   pushSupported = true;
   await PushNotifications.register();
+  if (myGen !== nativePushGeneration) return;
 
-  PushNotifications.addListener('registration', async (token: { value: string }) => {
+  const regHandle = await PushNotifications.addListener('registration', async (token: { value: string }) => {
+    if (myGen !== nativePushGeneration) return;
     const platform: PushPlatform =
       getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
-    await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl);
+    await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
   });
-
-  PushNotifications.addListener('pushNotificationReceived', (notification: unknown) => {
+  const recvHandle = await PushNotifications.addListener('pushNotificationReceived', (notification: unknown) => {
+    if (myGen !== nativePushGeneration) return;
     console.log('Push received:', notification);
   });
-
-  PushNotifications.addListener('pushNotificationActionPerformed', (action: { notification: { data: unknown } }) => {
+  const actHandle = await PushNotifications.addListener('pushNotificationActionPerformed', (action: { notification: { data: unknown } }) => {
+    if (myGen !== nativePushGeneration) return;
     console.log('Push action:', action);
     const data = action.notification.data as Record<string, string> | undefined;
     handleNotificationOpen(data);
   });
+  if (myGen !== nativePushGeneration) {
+    await Promise.allSettled([
+      regHandle?.remove?.().catch(() => {}),
+      recvHandle?.remove?.().catch(() => {}),
+      actHandle?.remove?.().catch(() => {}),
+    ]);
+    return;
+  }
+  apnsFcmListenerHandles = [regHandle, recvHandle, actHandle].filter(Boolean);
 }
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
@@ -869,8 +951,10 @@ async function registerDeviceToken(
   platform: PushPlatform,
   apiKey: string,
   cfWorkerUrl: string,
+  generation?: number,
 ): Promise<void> {
   try {
+    if (generation !== undefined && generation !== nativePushGeneration) return;
     const includeNotificationTypes = hasUnsyncedPushNotificationEdits();
     const body: {
       token: string;
@@ -880,7 +964,8 @@ async function registerDeviceToken(
     if (includeNotificationTypes) {
       body.notificationTypes = getLocalPushNotificationPreferences();
     }
-    const res = await fetch(`${cfWorkerUrl}/api/push/register`, {
+    const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
+    const res = await fetch(`${normalizedUrl}/api/push/register`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -888,8 +973,24 @@ async function registerDeviceToken(
       },
       body: JSON.stringify(body),
     });
-    if (!includeNotificationTypes && res?.ok) {
-      void fetchPushNotificationSettings();
+    if (res?.ok && (generation === undefined || generation === nativePushGeneration)) {
+      recordRegisteredPushTarget({
+        token,
+        platform,
+        apiKey,
+        serverUrl: normalizedUrl,
+        generation: generation ?? nativePushGeneration,
+      });
+      lastRegisteredPushTarget = {
+        token,
+        platform,
+        apiKey,
+        serverUrl: normalizedUrl,
+        generation: generation ?? nativePushGeneration,
+      };
+      if (!includeNotificationTypes) {
+        void fetchPushNotificationSettings();
+      }
     }
   } catch (err) {
     console.warn('Failed to register push token:', err);

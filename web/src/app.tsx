@@ -61,6 +61,7 @@ import {
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { sessionIdentityProjectKey } from '@shared/session-identity.js';
 import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
+import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import { REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
 import { FS_SESSION_ROOT_PATH } from '../../src/shared/transport/fs.js';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
@@ -409,6 +410,7 @@ import {
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
 import { configure as configureApi, configureExpectedUserId, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh, refreshSessionIfStale, ApiError, configureApiKey, clearApiKey, fetchMe, getApiKey, normalizeLocalWebPreviewPath, listP2pRuns, discoverSharedEntries, openSharedEntry, SharedOpenTimeoutError, listManagedSharesForServer, updateMyServerPrivateDevicePolicy, type SharedEntrySummary, getApiBaseUrl } from './api.js';
 import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount } from './api/multi-account.js';
+import { runTimelineAccountCleanup } from './timeline-account-cleanup.js';
 import { AccountSwitcher } from './components/AccountSwitcher.js';
 import { MAX_MULTI_ACCOUNTS, type SavedAccountInfo } from '@shared/multi-account.js';
 import { isNative, getServerUrl, clearServerUrl } from './native.js';
@@ -423,12 +425,14 @@ import {
 } from './biometric-auth.js';
 import {
   getActiveAccountId,
+  getSavedAccountCredentials,
   listSavedAccounts,
   removeSavedAccount,
   clearAllSavedAccounts,
   switchActiveAccount,
   syncSavedAccountProfile,
 } from './biometric-auth-v3.js';
+import { preparePushNotificationsForAccountSwitch } from './push-account-switch.js';
 import {
   initPushNotifications,
   resetPushBadge,
@@ -1013,6 +1017,7 @@ function detectExternalDocShareRouteToken(): string | null {
 }
 
 export function App() {
+  const [accountRemountKey, setAccountRemountKey] = useState(0);
   const [externalDocShareToken, setExternalDocShareToken] = useState<string | null>(() =>
     detectExternalDocShareRouteToken(),
   );
@@ -1038,10 +1043,10 @@ export function App() {
     return <ExternalDocShareSpace token={externalDocShareToken} />;
   }
 
-  return <InternalMainApp />;
+  return <InternalMainApp key={accountRemountKey} onRemountAccountRoot={() => setAccountRemountKey((k) => k + 1)} />;
 }
 
-function InternalMainApp() {
+function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () => void }) {
   recordPerfRender('App');
   const { t: trans, i18n } = useTranslation();
   const transRef = useRef(trans);
@@ -2299,7 +2304,9 @@ function InternalMainApp() {
         return;
       }
       const authState: AuthState = { userId: user.id, baseUrl };
-      authMutationGenerationRef.current += 1;
+      if (!authRef.current || authRef.current.userId !== authState.userId || authRef.current.baseUrl !== authState.baseUrl) {
+        authMutationGenerationRef.current += 1;
+      }
       configureExpectedUserId(user.id);
       setFileRelayUser(user.id);
       setServerR2RelayEnabled(user.r2RelayEnabled === true);
@@ -4155,24 +4162,51 @@ function InternalMainApp() {
       }
       return;
     }
+    let cancelled = false;
+    const expectedGen = authMutationGenerationRef.current;
+    const expectedUserId = auth.userId;
+    const expectedBaseUrl = auth.baseUrl;
     fetchMe().then((me) => {
+      if (
+        cancelled
+        || !appMountedRef.current
+        || authMutationGenerationRef.current !== expectedGen
+        || authRef.current?.userId !== expectedUserId
+        || authRef.current?.baseUrl !== expectedBaseUrl
+        || me.id !== expectedUserId
+      ) {
+        return;
+      }
       setIsAdmin(me.is_admin);
       setIsDocCollaborator(me.scope === 'doc_collaborator');
       setCurrentUserMe(me as ClientUserMeResponse);
       setUserDisplayName(me.display_name);
       setUsername(me.username);
       setUserHasPassword(me.has_password);
-      if (isNative() && auth.baseUrl) {
-        void syncSavedAccountProfile(auth.baseUrl, {
+      if (isNative() && expectedBaseUrl) {
+        void syncSavedAccountProfile(expectedBaseUrl, {
           userId: me.id,
           username: me.username,
           displayName: me.display_name,
           enterprise: (me as ClientUserMeResponse).enterprise ?? null,
-        }).then(() => refreshSavedAccounts());
+        }).then(() => {
+          if (
+            cancelled
+            || !appMountedRef.current
+            || authMutationGenerationRef.current !== expectedGen
+            || authRef.current?.userId !== expectedUserId
+          ) {
+            return;
+          }
+          return refreshSavedAccounts();
+        });
       } else {
         void refreshSavedAccounts();
       }
     }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [auth, nativeReady, refreshSavedAccounts]);
 
   const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
@@ -8731,6 +8765,14 @@ function InternalMainApp() {
     externalRouteInFlightKeyRef.current = null;
     setOpeningSharedEntryId(null);
     stopProactiveRefresh();
+    if (sessionListRetryRef.current) {
+      clearTimeout(sessionListRetryRef.current);
+      sessionListRetryRef.current = null;
+    }
+    if (daemonOfflineGraceTimerRef.current) {
+      clearTimeout(daemonOfflineGraceTimerRef.current);
+      daemonOfflineGraceTimerRef.current = null;
+    }
     if (wsRef.current) {
       wsRef.current.disconnect();
       wsRef.current = null;
@@ -8744,22 +8786,58 @@ function InternalMainApp() {
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_server_name');
     localStorage.removeItem('rcc_session');
+    localStorage.removeItem('rcc_session_index_v1');
+    localStorage.removeItem('rcc_tab_pinned');
+    localStorage.removeItem('rcc_tab_order');
+    localStorage.removeItem('rcc_push_target');
+    localStorage.removeItem('rcc_push_quote');
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (
+          k.startsWith('rcc_session_')
+          || k.startsWith('rcc_open_subs_')
+          || k.startsWith('rcc_sub_max_')
+          || k.startsWith('rcc_sub_desktop_')
+        ) {
+          localStorage.removeItem(k);
+        }
+      }
+    } catch { /* ignore storage restrictions */ }
+    try {
+      writeHashState(null, null, null);
+      sessionStorage.removeItem(RELOAD_INTENT_STORAGE_KEY);
+      clearTaskModeOpenPersistence();
+    } catch { /* ignore storage/history restrictions */ }
     clearSharedTabRestoreMarker();
     clearMessagePinsCache();
     clearMessagePinNavigation();
     clearCachedServerSessions();
     clearCachedDaemonCapabilities();
+    runTimelineAccountCleanup();
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
     setSharedEntries([]);
     setServers([]);
+    setServersLoaded(false);
+    setServersSynced(false);
     ownedServerIdsRef.current = new Set();
     sharedNavigationServerIdsRef.current = new Set();
     sessionsServerIdRef.current = null;
     sessionsRef.current = [];
+    staleSubSessionsSnapshotRef.current = [];
+    openSubPersistenceSessionRef.current = null;
+    openSubPersistenceServerRef.current = null;
     setSessions([]);
+    setSessionsLoaded(false);
     setActiveSession(null);
+    setOpenSubIds(new Set());
+    setMaximizedSubIds(new Set());
+    incognitoOpenSubWindowsRef.current.clear();
+    incognitoMaximizedSubWindowsRef.current.clear();
+    incognitoActiveSessionByServerRef.current.clear();
+    incognitoMainSessionsByServerRef.current.clear();
+    manualStoppedMainSessionsRef.current.clear();
     setSelectedServerId(null);
     setSelectedShareTarget(null);
     setSelectedSharedEntryId(null);
@@ -8780,6 +8858,9 @@ function InternalMainApp() {
     clearGlobalTaskModeSessionState();
     setManualDashboard(false);
     setAutoEnteringRecent(false);
+    setRemoteDesktopWallOpen(false);
+    setRemoteDesktopWallHostKeys([]);
+    setRemoteDesktopGuestAccess(null);
     setIsAdmin(false);
     setIsDocCollaborator(false);
     setCurrentUserMe(null);
@@ -8793,7 +8874,25 @@ function InternalMainApp() {
     setShowCloudDocs(false);
     setMobileSidebarOpen(false);
     setAddAccountMode(false);
-  }, [setActiveSession]);
+  }, [setActiveSession, setOpenSubIds]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onAccountChanged = () => {
+      if (isNative()) return;
+      resetVolatileSessionState();
+      setAuth(null);
+      authRef.current = null;
+      onRemountAccountRoot?.();
+      try {
+        window.location.reload();
+      } catch {
+        // jsdom / non-reloading test environment
+      }
+    };
+    window.addEventListener('imcodes:account-changed', onAccountChanged);
+    return () => window.removeEventListener('imcodes:account-changed', onAccountChanged);
+  }, [onRemountAccountRoot, resetVolatileSessionState]);
 
   const handleLogout = useCallback(async () => {
     const activeUserId = authRef.current?.userId ?? null;
@@ -8802,7 +8901,7 @@ function InternalMainApp() {
     resetVolatileSessionState();
     if (isNative()) {
       // Stop native push immediately without waiting on remote key revocation I/O.
-      const stopPushPromise = stopAndroidBackgroundPushOnLogout().catch(() => {});
+      const stopPushPromise = preparePushNotificationsForAccountSwitch().catch(() => {});
       // Native: revoke API key server-side, remove active slot from biometric storage
       const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
       try {
@@ -8827,6 +8926,7 @@ function InternalMainApp() {
   const handleSwitchAccount = useCallback(async (targetUserId: string) => {
     setAccountSwitchError(null);
     setSwitchingUserId(targetUserId);
+    stopProactiveRefresh();
     try {
       if (!isNative()) {
         const res = await switchAuthAccount(targetUserId);
@@ -8838,6 +8938,7 @@ function InternalMainApp() {
         localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
         setAuth(nextAuth);
         authRef.current = nextAuth;
+        onRemountAccountRoot?.();
         try {
           window.location.reload();
         } catch {
@@ -8848,44 +8949,54 @@ function InternalMainApp() {
 
       const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
       if (!targetServerUrl) return;
-      const switched = await switchActiveAccount(targetServerUrl, targetUserId);
-      if (!switched) {
+      // Read target credentials WITHOUT mutating active state or global API key before verification succeeds.
+      const creds = await getSavedAccountCredentials(targetServerUrl, targetUserId);
+      if (!creds) {
+        await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
         setAccountSwitchError(trans('account.switch_error_expired'));
         await refreshSavedAccounts();
         return;
       }
-      resetVolatileSessionState();
-      configureApi(targetServerUrl);
-      configureApiKey(switched.apiKey);
-      configureExpectedUserId(targetUserId);
+      let me: { id: string; r2RelayEnabled?: boolean };
       try {
-        const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
-        const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
-        setFileRelayUser(me.id);
-        setServerR2RelayEnabled(me.r2RelayEnabled === true);
-        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
-        setAuth(nextAuth);
-        authRef.current = nextAuth;
-        await refreshSavedAccounts();
+        me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+          bearerToken: creds.apiKey,
+          expectedUserId: targetUserId,
+          skipAuthExpired: true,
+        });
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
           setAccountSwitchError(
             err.status === 403 ? trans('account.switch_error_disabled') : trans('account.switch_error_expired'),
           );
+          await refreshSavedAccounts();
         } else {
           setAccountSwitchError(trans('account.switch_error_generic'));
         }
-        clearApiKey();
-        setAuth(null);
-        authRef.current = null;
-        await refreshSavedAccounts();
+        return;
       }
+
+      // Target verified cleanly — tear down old account push subscriptions/listeners and commit new account atomically.
+      await preparePushNotificationsForAccountSwitch();
+      await switchActiveAccount(targetServerUrl, me.id);
+      resetVolatileSessionState();
+      const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+      configureApi(targetServerUrl);
+      configureApiKey(creds.apiKey);
+      configureExpectedUserId(me.id);
+      setFileRelayUser(me.id);
+      setServerR2RelayEnabled(me.r2RelayEnabled === true);
+      localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+      setAuth(nextAuth);
+      authRef.current = nextAuth;
+      onRemountAccountRoot?.();
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
-      if (status === 403) {
+      const body = err instanceof ApiError && typeof err.body === 'string' ? err.body : '';
+      if (status === 403 || body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED)) {
         setAccountSwitchError(trans('account.switch_error_disabled'));
-      } else if (status === 401) {
+      } else if (status === 401 || body.includes('invalid_token')) {
         setAccountSwitchError(trans('account.switch_error_expired'));
       } else {
         setAccountSwitchError(trans('account.switch_error_generic'));
@@ -8894,7 +9005,7 @@ function InternalMainApp() {
     } finally {
       setSwitchingUserId(null);
     }
-  }, [refreshSavedAccounts, resetVolatileSessionState, trans]);
+  }, [onRemountAccountRoot, refreshSavedAccounts, resetVolatileSessionState, trans]);
 
   const handleSignOutAccount = useCallback(async (targetUserId: string) => {
     const activeUserId = authRef.current?.userId ?? null;
@@ -8915,7 +9026,7 @@ function InternalMainApp() {
   }, [handleLogout, refreshSavedAccounts]);
 
   const handleSignOutAll = useCallback(async () => {
-    const stopPushPromise = isNative() ? stopAndroidBackgroundPushOnLogout().catch(() => {}) : Promise.resolve();
+    const stopPushPromise = isNative() ? preparePushNotificationsForAccountSwitch().catch(() => {}) : Promise.resolve();
     const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
     if (isNative() && targetServerUrl) {
       try {
@@ -8934,6 +9045,11 @@ function InternalMainApp() {
     setAuth(null);
     authRef.current = null;
     setSavedAccounts([]);
+    onRemountAccountRoot?.();
+  }, [onRemountAccountRoot, resetVolatileSessionState]);
+
+  const prepareWebAddAccountReload = useCallback(() => {
+    resetVolatileSessionState();
   }, [resetVolatileSessionState]);
 
   const handleAddAccount = useCallback(() => {
@@ -10213,7 +10329,11 @@ function InternalMainApp() {
     if (activeServerUrl && activeServerUrl !== url) {
       return;
     }
-    if (addAccountMode && authRef.current && authRef.current.userId !== userId) {
+    const isAddAccountSwitch = addAccountMode && authRef.current && authRef.current.userId !== userId;
+    if (isAddAccountSwitch) {
+      if (isNative()) {
+        void preparePushNotificationsForAccountSwitch().catch(() => {});
+      }
       resetVolatileSessionState();
     } else {
       setAddAccountMode(false);
@@ -10229,6 +10349,10 @@ function InternalMainApp() {
     setAuth((prev) => (
       prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState
     ));
+    if (isAddAccountSwitch) {
+      onRemountAccountRoot?.();
+      return;
+    }
     if (r2RelayEnabled === undefined) {
       void apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me').then((me) => {
         if (!appMountedRef.current || authMutationGenerationRef.current !== nextGeneration || me.id !== userId) return;
@@ -13809,6 +13933,7 @@ function InternalMainApp() {
             serverUrl={auth.baseUrl || nativeServerUrl}
             beginAuthAttempt={beginAuthAttempt}
             onLoginSuccess={handleAppLoginSuccess}
+            onBeforeWebComplete={prepareWebAddAccountReload}
             addAccountMode
             onCancelAddAccount={() => setAddAccountMode(false)}
           />

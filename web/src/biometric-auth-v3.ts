@@ -221,6 +221,11 @@ export async function syncSavedAccountProfile(
   const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, profile.userId)!;
   const v3Key = await readStoredValue(keySlot);
   if (!v3Key) {
+    // Auto-adopt legacy v2 only when no v3 account or active slot already exists for this server
+    const activeId = await getActiveAccountId(normalized);
+    if (entries.length > 0 || (activeId && activeId !== profile.userId)) {
+      return;
+    }
     const v2Key = await readStoredValue(scopedCredentialKey(AUTH_KEY_V2_PREFIX, normalized)!);
     if (!v2Key) return;
     const v2KeyId = await readStoredValue(scopedCredentialKey(AUTH_KEY_ID_V2_PREFIX, normalized)!);
@@ -249,6 +254,39 @@ export async function syncSavedAccountProfile(
     ? entries.map((e) => (e.userId === profile.userId ? nextEntry : e))
     : [nextEntry, ...entries].slice(0, MAX_MULTI_ACCOUNTS);
   await writeAccountEntriesV3(normalized, next);
+}
+
+/** Read saved v3 credentials for a user on a server WITHOUT changing active state or v2 mirrors. */
+export async function getSavedAccountCredentials(
+  serverUrl: string | null | undefined,
+  userId: string,
+): Promise<{ apiKey: string; keyId: string | null; account: SavedAccountInfo } | null> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  const cleanUserId = userId.trim();
+  if (!normalized || !cleanUserId) return null;
+
+  const keySlot = scopedAccountCredentialKey(AUTH_KEY_V3_PREFIX, normalized, cleanUserId);
+  const keyIdSlot = scopedAccountCredentialKey(AUTH_KEY_ID_V3_PREFIX, normalized, cleanUserId);
+  if (!keySlot || !keyIdSlot) return null;
+
+  const apiKey = await readStoredValue(keySlot);
+  if (!apiKey) return null;
+  const keyId = await readStoredValue(keyIdSlot);
+  const entries = await readAccountEntriesV3(normalized);
+  const existing = entries.find((entry) => entry.userId === cleanUserId);
+  const activeId = await getActiveAccountId(normalized);
+
+  return {
+    apiKey,
+    keyId,
+    account: {
+      userId: cleanUserId,
+      username: existing?.username ?? null,
+      displayName: existing?.displayName ?? null,
+      isActive: cleanUserId === activeId,
+      enterprise: existing?.enterprise ?? null,
+    },
+  };
 }
 
 /** Switch active v3 account on the specified server URL and synchronize v2 active keys. */

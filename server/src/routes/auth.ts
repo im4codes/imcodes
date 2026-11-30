@@ -1739,6 +1739,55 @@ const logoutSchema = z.object({
   userId: z.string().min(1).max(128).optional(),
 }).optional();
 
+async function revokeVerifiedSlotFamiliesTx(
+  db: Database,
+  candidates: Array<{ expectedUserId: string | null; token: string }>,
+): Promise<void> {
+  const seenTokenHashes = new Set<string>();
+  const verifiedFamilies = new Map<string, { userId: string; familyId: string }>();
+
+  for (const candidate of candidates) {
+    if (!candidate.token) continue;
+    const tokenHash = sha256Hex(candidate.token);
+    if (seenTokenHashes.has(tokenHash)) continue;
+    seenTokenHashes.add(tokenHash);
+
+    const row = await db.queryOne<{ user_id: string; family_id?: string | null }>(
+      'SELECT user_id, family_id FROM refresh_tokens WHERE token_hash = $1',
+      [tokenHash],
+    );
+    if (!row || !row.family_id) continue;
+    if (typeof row.family_id === 'string' && row.family_id.startsWith('doc_collab:')) continue;
+    if (candidate.expectedUserId && row.user_id !== candidate.expectedUserId) continue;
+
+    verifiedFamilies.set(`${row.user_id}\n${row.family_id}`, {
+      userId: row.user_id,
+      familyId: row.family_id,
+    });
+  }
+
+  if (verifiedFamilies.size === 0) return;
+
+  const sortedFamilies = [...verifiedFamilies.values()].sort((a, b) => (
+    a.userId === b.userId ? a.familyId.localeCompare(b.familyId) : a.userId.localeCompare(b.userId)
+  ));
+
+  await withTransaction(db, async (tx) => {
+    const now = Date.now();
+    const lockedUsers = new Set<string>();
+    for (const { userId, familyId } of sortedFamilies) {
+      if (!lockedUsers.has(userId)) {
+        await tx.queryOne<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]);
+        lockedUsers.add(userId);
+      }
+      await tx.execute(
+        'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND family_id = $3 AND used_at IS NULL',
+        [now, userId, familyId],
+      );
+    }
+  });
+}
+
 // POST /api/auth/logout — clear session cookies + invalidate refresh tokens (single account by default, or all)
 authRoutes.post('/logout', async (c) => {
   const activeUserId = await resolveUserId(c);
@@ -1748,24 +1797,24 @@ authRoutes.post('/logout', async (c) => {
   const targetUserId = parsedBody.success ? parsedBody.data?.userId : undefined;
   const isSecure = isSecureCookieRequest(c);
   const existingSlots = parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS));
+  const cookieRefresh = getCookie(c, 'rcc_refresh');
+
+  // Explicit multi-account logout actions ({ all: true } or { userId }) always require
+  // double-submit CSRF verification when cookies are present (never bypassed by Bearer header).
+  if ((logoutAll || targetUserId) && (getCookie(c, COOKIE_SESSION) || existingSlots.length > 0)) {
+    const csrfCookie = getCookie(c, COOKIE_CSRF);
+    const csrfHeader = c.req.header(HEADER_CSRF);
+    if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+      return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
+    }
+  }
 
   // Signing out a specific non-active saved slot must preserve the current session
-  // and pass double-submit CSRF verification when cookie-authenticated.
+  // and revoke ONLY that verified browser token family.
   if (targetUserId && !logoutAll && targetUserId !== activeUserId) {
-    const authHeader = c.req.header('Authorization');
-    if (!authHeader?.startsWith('Bearer ') && (getCookie(c, COOKIE_SESSION) || existingSlots.length > 0)) {
-      const csrfCookie = getCookie(c, COOKIE_CSRF);
-      const csrfHeader = c.req.header(HEADER_CSRF);
-      if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
-        return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
-      }
-    }
     const targetSlot = existingSlots.find((s) => s.u === targetUserId);
     if (targetSlot) {
-      await c.env.DB.execute(
-        'UPDATE refresh_tokens SET used_at = $1 WHERE token_hash = $2 AND user_id = $3 AND used_at IS NULL',
-        [Date.now(), sha256Hex(targetSlot.t), targetUserId],
-      );
+      await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: targetUserId, token: targetSlot.t }]);
     }
     const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
     return c.json({ ok: true, remainingAccounts: remaining.length });
@@ -1783,45 +1832,56 @@ authRoutes.post('/logout', async (c) => {
   // Clear active auth cookies regardless of auth state
   deleteCookie(c, COOKIE_SESSION, { path: '/' });
   deleteCookie(c, 'rcc_refresh', { path: '/' });
-  deleteCookie(c, COOKIE_CSRF, { path: '/' });
 
   if (logoutAll) {
-    const userIdsToRevoke = new Set<string>(existingSlots.map((s) => s.u));
-    if (activeUserId) userIdsToRevoke.add(activeUserId);
-    const now = Date.now();
-    for (const uid of userIdsToRevoke) {
-      await c.env.DB.execute(
-        'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
-        [now, uid],
-      );
+    deleteCookie(c, COOKIE_CSRF, { path: '/' });
+    const candidates: Array<{ expectedUserId: string | null; token: string }> = existingSlots.map((s) => ({
+      expectedUserId: s.u,
+      token: s.t,
+    }));
+    if (cookieRefresh) {
+      candidates.push({ expectedUserId: activeUserId, token: cookieRefresh });
     }
+    await revokeVerifiedSlotFamiliesTx(c.env.DB, candidates);
     clearAllAccountSlotsCookie(c);
     return c.json({ ok: true, remainingAccounts: 0 });
   }
 
-  // Single-account logout: invalidate active account's refresh tokens & remove only its slot
+  // Single-account logout: determine current account safely via active JWT or verified refresh token
   let loggedOutUserId = activeUserId;
-  if (!loggedOutUserId) {
-    const cookieRefresh = getCookie(c, 'rcc_refresh');
-    if (cookieRefresh) {
-      const tokenHash = sha256Hex(cookieRefresh);
-      const row = await c.env.DB.queryOne<{ user_id: string }>(
-        'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
-        [tokenHash, Date.now()],
-      );
-      if (row) loggedOutUserId = row.user_id;
-    }
-  }
-  if (loggedOutUserId) {
-    await c.env.DB.execute(
-      'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
-      [Date.now(), loggedOutUserId],
+  if (!loggedOutUserId && cookieRefresh) {
+    const row = await c.env.DB.queryOne<{ user_id: string }>(
+      'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+      [sha256Hex(cookieRefresh), Date.now()],
     );
-    const remaining = removeAccountSlotCookie(c, loggedOutUserId, isSecure);
-    return c.json({ ok: true, remainingAccounts: remaining.length });
+    if (row) loggedOutUserId = row.user_id;
   }
 
-  return c.json({ ok: true, remainingAccounts: existingSlots.length });
+  if (cookieRefresh) {
+    await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: cookieRefresh }]);
+  } else if (loggedOutUserId) {
+    const slotForUser = existingSlots.find((s) => s.u === loggedOutUserId);
+    if (slotForUser) {
+      await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: slotForUser.t }]);
+    }
+  }
+
+  const remaining = loggedOutUserId
+    ? removeAccountSlotCookie(c, loggedOutUserId, isSecure)
+    : existingSlots;
+
+  // Preserve/refresh CSRF cookie while valid saved accounts remain in rcc_accounts so
+  // the user can click into a remaining saved account without losing CSRF protection.
+  if (remaining.length === 0) {
+    deleteCookie(c, COOKIE_CSRF, { path: '/' });
+  } else {
+    const existingCsrf = getCookie(c, COOKIE_CSRF);
+    setCookie(c, COOKIE_CSRF, existingCsrf || randomHex(32), {
+      httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
+    });
+  }
+
+  return c.json({ ok: true, remainingAccounts: remaining.length });
 });
 
 // GET /api/auth/accounts — list signed-in accounts on this browser (never exposes refresh tokens)
@@ -1851,6 +1911,7 @@ authRoutes.get('/accounts', async (c) => {
 
   const plugin = getLoadedEnterpriseServerPlugin();
   const validSlots: AccountCookieSlot[] = [];
+  let sawConcurrentRotation = false;
   const accounts: Array<{
     userId: string;
     username: string | null;
@@ -1860,14 +1921,36 @@ authRoutes.get('/accounts', async (c) => {
   }> = [];
 
   for (const slot of slots) {
-    const rt = await db.queryOne<{ user_id: string; family_id?: string | null }>(
-      'SELECT user_id, family_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
-      [sha256Hex(slot.t), now],
+    const rt = await db.queryOne<{
+      user_id: string;
+      family_id?: string | null;
+      used_at?: number | null;
+      expires_at?: number;
+    }>(
+      'SELECT user_id, family_id, used_at, expires_at FROM refresh_tokens WHERE token_hash = $1',
+      [sha256Hex(slot.t)],
     );
     const isDocCollab = typeof rt?.family_id === 'string' && rt.family_id.startsWith('doc_collab:');
     if (!rt || rt.user_id !== slot.u || isDocCollab) {
       continue;
     }
+
+    let slotTokenStillActive = rt.used_at === null && (rt.expires_at ?? 0) > now;
+    if (!slotTokenStillActive && rt.used_at !== null && rt.family_id) {
+      const successor = await db.queryOne<{ id: string }>(
+        'SELECT id FROM refresh_tokens WHERE family_id = $1 AND user_id = $2 AND used_at IS NULL AND expires_at > $3 LIMIT 1',
+        [rt.family_id, slot.u, now],
+      );
+      if (successor) {
+        // Concurrent /refresh or /switch-account just rotated this browser family; do not clobber rcc_accounts.
+        slotTokenStillActive = true;
+        sawConcurrentRotation = true;
+      }
+    }
+    if (!slotTokenStillActive) {
+      continue;
+    }
+
     const active = await isUserActive(db, slot.u);
     if (!active) continue;
     const user = await getUserById(db, slot.u);
@@ -1887,26 +1970,33 @@ authRoutes.get('/accounts', async (c) => {
     });
   }
 
-  if (rawAccountsCookie !== undefined && validSlots.length !== slots.length) {
+  if (rawAccountsCookie !== undefined && !sawConcurrentRotation && validSlots.length !== slots.length) {
     writeAccountSlotsCookie(c, validSlots, isSecure);
+  }
+
+  if (validSlots.length > 0 && !getCookie(c, COOKIE_CSRF)) {
+    setCookie(c, COOKIE_CSRF, randomHex(32), {
+      httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
+    });
   }
 
   return c.json({ accounts, maxAccounts: MAX_ACCOUNT_SLOTS });
 });
 
 const switchAccountSchema = z.object({
-  targetUserId: z.string().min(1).max(128),
+  userId: z.string().min(1).max(128).optional(),
+  targetUserId: z.string().min(1).max(128).optional(),
+}).refine((data) => Boolean(data.userId || data.targetUserId), {
+  message: 'userId is required',
 });
 
 // POST /api/auth/switch-account — atomically switch active browser account via HttpOnly rcc_accounts slot
 authRoutes.post('/switch-account', async (c) => {
-  const authHeader = c.req.header('Authorization');
-  if (!authHeader?.startsWith('Bearer ')) {
-    const csrfCookie = getCookie(c, COOKIE_CSRF);
-    const csrfHeader = c.req.header(HEADER_CSRF);
-    if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
-      return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
-    }
+  // Cookie-consuming endpoint: strictly require matching CSRF cookie/header regardless of Authorization header.
+  const csrfCookie = getCookie(c, COOKIE_CSRF);
+  const csrfHeader = c.req.header(HEADER_CSRF);
+  if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+    return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
   }
 
   const body = await c.req.json().catch(() => null);
@@ -1915,7 +2005,7 @@ authRoutes.post('/switch-account', async (c) => {
     return c.json({ error: AUTH_ERROR_CODES.INVALID_BODY }, 400);
   }
 
-  const { targetUserId } = parsed.data;
+  const targetUserId = (parsed.data.userId ?? parsed.data.targetUserId)!;
   const isSecure = isSecureCookieRequest(c);
   const slots = parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS));
   const slot = slots.find((s) => s.u === targetUserId);
@@ -1924,10 +2014,16 @@ authRoutes.post('/switch-account', async (c) => {
   }
 
   const tokenHash = sha256Hex(slot.t);
-  const now = Date.now();
-  const peek = await c.env.DB.queryOne<{ user_id: string; family_id?: string | null }>(
-    'SELECT user_id, family_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
-    [tokenHash, now],
+  // Look up token hash WITHOUT filtering used_at yet so disabled accounts (whose tokens were marked used
+  // by disableUserEndingSessionsTx) still enter the user lock and return 403 account_disabled.
+  const peek = await c.env.DB.queryOne<{
+    user_id: string;
+    family_id?: string | null;
+    used_at?: number | null;
+    expires_at?: number;
+  }>(
+    'SELECT user_id, family_id, used_at, expires_at FROM refresh_tokens WHERE token_hash = $1',
+    [tokenHash],
   );
   const peekIsDocCollab = typeof peek?.family_id === 'string' && peek.family_id.startsWith('doc_collab:');
   if (!peek || peek.user_id !== targetUserId || peekIsDocCollab) {

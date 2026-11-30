@@ -15,6 +15,10 @@ export interface AccountsListResponse {
   maxAccounts: number;
 }
 
+export interface SwitchAccountRequest {
+  userId: string;
+}
+
 export interface SwitchAccountResponse {
   ok: true;
   user: {

@@ -389,6 +389,14 @@ let _refreshRetryAt = 0;
 
 // Cross-tab mutex: prevent multiple tabs from refreshing simultaneously.
 // Uses BroadcastChannel to coordinate — only one tab refreshes at a time.
+let _authCookieQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueAuthCookieOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = _authCookieQueue.then(fn, fn);
+  _authCookieQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 const _refreshChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('imcodes-auth-refresh') : null;
 const REFRESH_LOCK_WAIT_MS = 5_000;
 const REFRESH_LOCK_STALE_MS = 15_000;
@@ -398,7 +406,7 @@ let _crossTabRefreshLocked = false;
 let _crossTabRefreshStartedAt = 0;
 const _crossTabRefreshWaiters = new Set<(ok: boolean) => void>();
 _refreshChannel?.addEventListener('message', (e) => {
-  const message = e.data as { type?: unknown; owner?: unknown; startedAt?: unknown; ok?: unknown } | string;
+  const message = e.data as { type?: unknown; owner?: unknown; startedAt?: unknown; ok?: unknown; userId?: unknown } | string;
   const type = typeof message === 'string' ? message : message?.type;
   if (type === 'refresh-start') {
     if (typeof message !== 'string' && message.owner === _refreshTabId) return;
@@ -415,12 +423,28 @@ _refreshChannel?.addEventListener('message', (e) => {
     for (const resolve of _crossTabRefreshWaiters) resolve(ok);
     _crossTabRefreshWaiters.clear();
   }
+  if (type === 'account-changed') {
+    if (typeof message !== 'string' && message.owner === _refreshTabId) return;
+    stopProactiveRefresh();
+    if (typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('imcodes:account-changed', {
+          detail: { userId: typeof message !== 'string' ? (message.userId ?? null) : null },
+        }));
+      } catch { /* ignore */ }
+    }
+  }
 });
 
 // Track the last successful refresh timestamp to rate-limit proactive refreshes.
 let _lastRefreshAt = 0;
 
-function publishRefreshMessage(message: { type: 'refresh-start'; owner: string; startedAt: number } | { type: 'refresh-done'; owner: string; ok: boolean }): void {
+function publishRefreshMessage(
+  message:
+    | { type: 'refresh-start'; owner: string; startedAt: number }
+    | { type: 'refresh-done'; owner: string; ok: boolean }
+    | { type: 'account-changed'; owner: string; userId: string | null },
+): void {
   try { _refreshChannel?.postMessage(message); } catch { /* a closed channel must not break auth */ }
 }
 
@@ -452,7 +476,7 @@ async function verifyCurrentSession(): Promise<boolean> {
   return false;
 }
 
-async function doRefresh(): Promise<boolean> {
+async function performSingleRefreshHttp(): Promise<boolean> {
   // If another tab is refreshing, wait for its completion message instead of
   // assuming success after a fixed delay. A stale lock is only taken over
   // after a bounded wait and a failed /me confirmation.
@@ -487,40 +511,40 @@ async function doRefresh(): Promise<boolean> {
   let refreshOk = false;
   try {
     const res = await rawFetch('/api/auth/refresh', { method: 'POST' });
-  // 5xx means server is temporarily unavailable, not that the session expired.
-  // Throw so callers can distinguish "no session" (false) from "server down" (throws).
-  if (res.status >= 500) {
-    const body = await res.text().catch(() => '');
-    console.warn(`[auth] doRefresh: server error ${res.status}: ${body}`);
-    _lastRefreshFailure = { status: res.status, body };
-    _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
-    throw new ApiError(res.status, body);
-  }
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    console.warn(`[auth] doRefresh FAILED: ${res.status}: ${body}`);
-    if (res.status !== 401 && res.status !== 403) {
+    // 5xx means server is temporarily unavailable, not that the session expired.
+    // Throw so callers can distinguish "no session" (false) from "server down" (throws).
+    if (res.status >= 500) {
+      const body = await res.text().catch(() => '');
+      console.warn(`[auth] doRefresh: server error ${res.status}: ${body}`);
       _lastRefreshFailure = { status: res.status, body };
-      let retryAfterMs = RETRY_REFRESH_MS;
-      try {
-        const parsed = JSON.parse(body) as { retryAfterMs?: unknown };
-        if (typeof parsed.retryAfterMs === 'number' && Number.isFinite(parsed.retryAfterMs)) {
-          retryAfterMs = Math.max(1000, parsed.retryAfterMs);
-        }
-      } catch { /* body is not JSON */ }
-      _refreshRetryAt = Date.now() + retryAfterMs;
+      _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
+      throw new ApiError(res.status, body);
+    }
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      console.warn(`[auth] doRefresh FAILED: ${res.status}: ${body}`);
+      if (res.status !== 401 && res.status !== 403) {
+        _lastRefreshFailure = { status: res.status, body };
+        let retryAfterMs = RETRY_REFRESH_MS;
+        try {
+          const parsed = JSON.parse(body) as { retryAfterMs?: unknown };
+          if (typeof parsed.retryAfterMs === 'number' && Number.isFinite(parsed.retryAfterMs)) {
+            retryAfterMs = Math.max(1000, parsed.retryAfterMs);
+          }
+        } catch { /* body is not JSON */ }
+        _refreshRetryAt = Date.now() + retryAfterMs;
+      } else {
+        _lastRefreshFailure = null;
+        _refreshRetryAt = 0;
+      }
     } else {
       _lastRefreshFailure = null;
       _refreshRetryAt = 0;
+      _lastRefreshAt = Date.now();
+      console.warn(`[auth] doRefresh OK — token refreshed`);
+      refreshOk = true;
     }
-  } else {
-    _lastRefreshFailure = null;
-    _refreshRetryAt = 0;
-    _lastRefreshAt = Date.now();
-    console.warn(`[auth] doRefresh OK — token refreshed`);
-    refreshOk = true;
-  }
-  return res.ok;
+    return res.ok;
   } catch (error) {
     if (error instanceof ApiError && error.status >= 500) throw error;
     const body = error instanceof Error ? error.message : 'server_unavailable';
@@ -532,6 +556,10 @@ async function doRefresh(): Promise<boolean> {
     _crossTabRefreshStartedAt = 0;
     publishRefreshMessage({ type: 'refresh-done', owner: _refreshTabId, ok: refreshOk });
   }
+}
+
+async function doRefresh(): Promise<boolean> {
+  return enqueueAuthCookieOp(() => performSingleRefreshHttp());
 }
 
 /** Attempt a token refresh. Returns true if successful. Exported for use by WsClient. */
@@ -693,10 +721,14 @@ function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise<void>
   });
 }
 
-type ApiRequestInit = RequestInit & { bearerToken?: string };
+type ApiRequestInit = RequestInit & {
+  bearerToken?: string;
+  expectedUserId?: string | null;
+  skipAuthExpired?: boolean;
+};
 
 async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl): Promise<Response> {
-  const { bearerToken, ...fetchOpts } = opts;
+  const { bearerToken, expectedUserId: explicitExpectedUserId, skipAuthExpired: _skipAuthExpired, ...fetchOpts } = opts;
   const effectiveBearer = bearerToken?.trim() || _apiKey;
   const signal = fetchOpts.signal;
   throwIfAborted(signal);
@@ -710,8 +742,9 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
       if (timezone) headers.set(CLIENT_TIMEZONE_HEADER, timezone);
     } catch { /* restricted or incomplete Intl runtime — cron writes still carry their explicit body value */ }
   }
-  if (_expectedUserId && !headers.has(EXPECTED_USER_ID_HEADER)) {
-    headers.set(EXPECTED_USER_ID_HEADER, _expectedUserId);
+  const effectiveExpectedUserId = explicitExpectedUserId !== undefined ? explicitExpectedUserId : _expectedUserId;
+  if (effectiveExpectedUserId && !headers.has(EXPECTED_USER_ID_HEADER)) {
+    headers.set(EXPECTED_USER_ID_HEADER, effectiveExpectedUserId);
   }
   if (path.startsWith('/api/auth/') && !path.includes('ws-ticket')) {
     try {
@@ -1021,8 +1054,34 @@ export async function apiFetch<T = unknown>(
   path: string,
   opts: ApiRequestInit = {},
 ): Promise<T> {
+  const normalizedPath = normalizeApiPath(path);
+  const isCookieAccountMutation =
+    normalizedPath === '/api/auth/switch-account'
+    || normalizedPath === '/api/auth/logout'
+    || normalizedPath === '/api/auth/accounts';
+  if (isCookieAccountMutation && !(opts.bearerToken?.trim() || _apiKey)) {
+    if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
+      stopProactiveRefresh();
+    }
+    return enqueueAuthCookieOp(async () => {
+      const result = await apiFetchInner<T>(path, opts, { heldAuthCookieQueue: true });
+      if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
+        const switchedUserId = (result as { user?: { id?: string } } | null)?.user?.id ?? null;
+        publishRefreshMessage({ type: 'account-changed', owner: _refreshTabId, userId: switchedUserId });
+      }
+      return result;
+    });
+  }
+  return apiFetchInner<T>(path, opts, { heldAuthCookieQueue: false });
+}
+
+async function apiFetchInner<T = unknown>(
+  path: string,
+  opts: ApiRequestInit = {},
+  internalOpts: { heldAuthCookieQueue: boolean },
+): Promise<T> {
   const startBaseUrl = _baseUrl;
-  const startExpectedUserId = _expectedUserId;
+  const startExpectedUserId = opts.expectedUserId !== undefined ? opts.expectedUserId : _expectedUserId;
   const startAuthEpoch = _authIdentityEpoch;
   throwIfAborted(opts.signal);
 
@@ -1035,7 +1094,7 @@ export async function apiFetch<T = unknown>(
   }
 
   if (res.status === 401) {
-    if (isNonSessionAuthPath(path)) {
+    if (opts.skipAuthExpired || isNonSessionAuthPath(path)) {
       const body = await readResponseTextWithSignal(res, opts.signal);
       throw new ApiError(res.status, body);
     }
@@ -1184,14 +1243,20 @@ export async function apiFetch<T = unknown>(
     throwIfAborted(opts.signal);
     if (body.includes('csrf_rejected')) {
       console.warn(`[auth] CSRF rejected on ${path} — refreshing session for new CSRF cookie`);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      if (opts.expectedUserId === undefined) {
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      }
       if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
+        refreshPromise = (
+          internalOpts.heldAuthCookieQueue ? performSingleRefreshHttp() : doRefresh()
+        ).finally(() => { refreshPromise = null; });
       }
       try {
         const ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
         throwIfAborted(opts.signal);
-        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+        if (opts.expectedUserId === undefined) {
+          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+        }
         if (ok) {
           const retryRes = await rawFetch(path, opts);
           throwIfAborted(opts.signal);
@@ -1213,8 +1278,12 @@ export async function apiFetch<T = unknown>(
     }
     throwIfAborted(opts.signal);
     // The ACCOUNT was disabled (or is pending) while this session was open: the server refuses every credential of it with these codes.
-    // That is the end of the login, not a failure of this one request.
-    if (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING)) {
+    // Never fire global logout when probing another target account (skipAuthExpired / NON_SESSION_AUTH_PATHS).
+    if (
+      !opts.skipAuthExpired
+      && !isNonSessionAuthPath(path)
+      && (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING))
+    ) {
       _onAuthExpired?.(body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
     }
     throw new ApiError(403, body);
@@ -1223,6 +1292,13 @@ export async function apiFetch<T = unknown>(
   if (!res.ok) {
     const body = await readResponseTextWithSignal(res, opts.signal);
     throw new ApiError(res.status, body);
+  }
+
+  if (
+    (opts.expectedUserId === undefined && startExpectedUserId !== null)
+    || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
+  ) {
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
   }
 
   return await readResponseJsonWithSignal<T>(res, opts.signal);

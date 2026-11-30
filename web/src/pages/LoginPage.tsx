@@ -65,6 +65,8 @@ interface Props {
   /** Saved accounts available for 1-click sign-in when currently logged out. */
   savedAccounts?: SavedAccountInfo[];
   onQuickSwitchAccount?: (userId: string) => void | Promise<void>;
+  /** Called right before reloading or redirecting for a web add-account completion. */
+  onBeforeWebComplete?: () => void;
 }
 
 type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password' | 'forgot_password';
@@ -122,10 +124,12 @@ export function LoginPage({
   onCancelAddAccount,
   savedAccounts = [],
   onQuickSwitchAccount,
+  onBeforeWebComplete,
 }: Props) {
   const completeWebLogin = (options?: { markSessionNotStuck?: boolean }) => {
     onLogin?.();
     if (completionMode === 'callback') return;
+    onBeforeWebComplete?.();
     if (options?.markSessionNotStuck) {
       try { sessionStorage.setItem(LOGIN_SESSION_NOT_STUCK_KEY, '1'); } catch { /* ignore */ }
     }
@@ -266,6 +270,7 @@ export function LoginPage({
       params.set(DESKTOP_SETUP_CALLBACK_QUERY_PARAM, desktopCallback);
     }
     try {
+      onBeforeWebComplete?.();
       window.location.href = `/api/auth/${provider}?${params}`;
     } finally {
       // Navigation owns the server-side ceremony. Releasing the local lock is

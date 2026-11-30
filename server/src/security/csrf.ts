@@ -34,8 +34,22 @@ export function csrfMiddleware() {
     if (path.startsWith('/api/auth/passkey/')) { await next(); return; }
 
     // Logout must work even when CSRF token is stale/missing — otherwise
-    // users get stuck in a broken session they can't escape
-    if (path === '/api/auth/logout') { await next(); return; }
+    // users get stuck in a broken session they can't escape. However, explicit
+    // multi-account logout options ({ all: true } or { userId }) touch saved-slot
+    // cookies and MUST pass Origin + double-submit CSRF checks (no Bearer bypass).
+    let isExplicitMultiAccountLogout = false;
+    if (path === '/api/auth/logout') {
+      try {
+        const cloned = c.req.raw.clone();
+        const body = await cloned.json() as { all?: unknown; userId?: unknown } | null;
+        isExplicitMultiAccountLogout = Boolean(
+          body && typeof body === 'object' && (body.all === true || (typeof body.userId === 'string' && body.userId.length > 0)),
+        );
+      } catch {
+        isExplicitMultiAccountLogout = false;
+      }
+      if (!isExplicitMultiAccountLogout) { await next(); return; }
+    }
 
     // Password login sets its own session — no existing session to CSRF-attack
     if (path === '/api/auth/password/login') { await next(); return; }
@@ -68,12 +82,14 @@ export function csrfMiddleware() {
     // The CLI one-liner payload exchange (`install-payload`) posts the same ticket without cookies.
     if (path === '/api/enroll/v2/download' || path === CONTROLLED_NODE_INSTALL_PAYLOAD_PATH) { await next(); return; }
 
-    // Bearer auth (API key, daemon, CLI) skips CSRF — not a browser session
+    const isCookieOnlyAccountOp = path === '/api/auth/switch-account' || isExplicitMultiAccountLogout;
+
+    // Bearer auth (API key, daemon, CLI) skips CSRF — never for cookie-consuming multi-account endpoints
     const authHeader = c.req.header('Authorization');
-    if (authHeader?.startsWith('Bearer ')) { await next(); return; }
+    if (authHeader?.startsWith('Bearer ') && !isCookieOnlyAccountOp) { await next(); return; }
 
     const sessionCookie = getCookie(c, COOKIE_SESSION);
-    const hasSwitchAccountsCookie = path === '/api/auth/switch-account' && Boolean(getCookie(c, COOKIE_ACCOUNTS));
+    const hasSwitchAccountsCookie = isCookieOnlyAccountOp && Boolean(getCookie(c, COOKIE_ACCOUNTS));
     const rawOrigin = c.req.header('Origin') ?? c.req.header('Referer');
 
     if (sessionCookie || hasSwitchAccountsCookie) {

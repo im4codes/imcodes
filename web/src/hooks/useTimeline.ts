@@ -7,6 +7,7 @@ import {
 } from '../incognito-session-registry.js';
 import { createTimelineDisplayProjectionCache } from '../timeline/display-projection-cache.js';
 import { createSignalWriteBatcher } from '../signal-write-batcher.js';
+import { registerTimelineAccountCleanup } from '../timeline-account-cleanup.js';
 import {
   TIMELINE_PREFERENCE_DEPENDENT_TYPES,
   isGuaranteedVisibleTimelineEvent as sharedIsGuaranteedVisibleTimelineEvent,
@@ -2151,6 +2152,11 @@ export function __clearPersistedTimelineSnapshotsForTests(): void {
     // ignore
   }
 }
+
+registerTimelineAccountCleanup(() => {
+  __resetTimelineCacheForTests();
+  __clearPersistedTimelineSnapshotsForTests();
+});
 
 function isHistoryCursorEligibleEvent(ev: TimelineEvent): boolean {
   if (!TIMELINE_HISTORY_CONTENT_TYPE_SET.has(ev.type)) return false;

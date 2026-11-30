@@ -10,6 +10,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
+import { disableUserEndingSessionsTx } from '../src/db/queries.js';
 import { COOKIE_ACCOUNTS, COOKIE_CSRF, COOKIE_SESSION, HEADER_CSRF } from '../../shared/cookie-names.js';
 import { MAX_ACCOUNT_SLOTS, parseAccountSlotsCookie } from '../src/routes/account-slots.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
@@ -75,11 +76,18 @@ function createMultiAccountMemDb() {
         const u = users.get(params[0] as string);
         return (u ? { status: u.status } : null) as T | null;
       }
+      if (s.includes('select sessions_valid_after from users where id =')) {
+        const u = users.get(params[0] as string);
+        return (u ? { sessions_valid_after: u.sessions_valid_after } : null) as T | null;
+      }
       if (s.includes('from users where id =')) {
         return (users.get(params[0] as string) ?? null) as T | null;
       }
       if (s.includes("to_regclass('_migrations')")) {
         return { rel: '_migrations', has_status: true } as T;
+      }
+      if (s.includes("to_regclass('cron_jobs')") || s.includes("to_regclass('cron_executions')")) {
+        return { rel: null } as T;
       }
       if (s.includes('from _migrations')) {
         return { ee_count: 1, dirty_ee_count: 0, min_ee: 1, max_ee: 1 } as T;
@@ -99,13 +107,31 @@ function createMultiAccountMemDb() {
         }
         return null;
       }
+      if (s.includes('from refresh_tokens where family_id = $1 and user_id = $2')) {
+        const familyId = params[0] as string;
+        const uid = params[1] as string;
+        const now = params[2] as number;
+        for (const rt of refreshTokens.values()) {
+          if (rt.family_id === familyId && rt.user_id === uid && rt.used_at === null && rt.expires_at > now) {
+            return { id: rt.id } as unknown as T;
+          }
+        }
+        return null;
+      }
       if (s.includes('from refresh_tokens where token_hash =')) {
         const hash = params[0] as string;
-        const now = params[1] as number;
+        const requiresActive = s.includes('used_at is null and expires_at > $2');
+        const now = requiresActive ? (params[1] as number) : 0;
         for (const rt of refreshTokens.values()) {
-          if (rt.token_hash === hash && rt.used_at === null && rt.expires_at > now) {
-            return { id: rt.id, user_id: rt.user_id, family_id: rt.family_id } as unknown as T;
-          }
+          if (rt.token_hash !== hash) continue;
+          if (requiresActive && (rt.used_at !== null || rt.expires_at <= now)) continue;
+          return {
+            id: rt.id,
+            user_id: rt.user_id,
+            family_id: rt.family_id,
+            used_at: rt.used_at,
+            expires_at: rt.expires_at,
+          } as unknown as T;
         }
         return null;
       }
@@ -144,6 +170,12 @@ function createMultiAccountMemDb() {
           u.password_hash = params[1] as string;
           u.display_name = params[2] as string;
         }
+      } else if (s.startsWith('update users set status = $1, sessions_valid_after =')) {
+        const u = users.get(params[2] as string);
+        if (u) {
+          u.status = params[0] as string;
+          u.sessions_valid_after = Math.max(u.sessions_valid_after, params[1] as number);
+        }
       } else if (s.includes('insert into refresh_tokens')) {
         refreshTokens.set(params[0] as string, {
           id: params[0] as string,
@@ -154,6 +186,18 @@ function createMultiAccountMemDb() {
           created_at: params[5] as number,
           used_at: null,
         });
+      } else if (s.includes('update refresh_tokens set used_at = $1 where user_id = $2 and family_id = $3')) {
+        const now = params[0] as number;
+        const uid = params[1] as string;
+        const familyId = params[2] as string;
+        let changes = 0;
+        for (const rt of refreshTokens.values()) {
+          if (rt.user_id === uid && rt.family_id === familyId && rt.used_at === null) {
+            rt.used_at = now;
+            changes += 1;
+          }
+        }
+        return { changes };
       } else if (s.includes('update refresh_tokens set used_at = $1 where token_hash = $2 and user_id = $3')) {
         const now = params[0] as number;
         const hash = params[1] as string;
@@ -166,11 +210,14 @@ function createMultiAccountMemDb() {
       } else if (s.includes('update refresh_tokens set used_at = $1 where user_id = $2')) {
         const now = params[0] as number;
         const uid = params[1] as string;
+        let changes = 0;
         for (const rt of refreshTokens.values()) {
           if (rt.user_id === uid && rt.used_at === null) {
             rt.used_at = now;
+            changes += 1;
           }
         }
+        return { changes };
       } else if (s.includes('insert into revoked_browser_sessions')) {
         revokedSessions.add(params[0] as string);
       }
@@ -463,8 +510,8 @@ describe('server multi-account HttpOnly cookie slots', () => {
     expect(listJson.accounts.map((a) => a.userId)).toEqual([uidC]);
   });
 
-  it('POST /api/auth/logout supports single-account, inactive-slot, and all: true logout', async () => {
-    const { db } = createMultiAccountMemDb();
+  it('POST /api/auth/logout supports single-account (preserving CSRF for remaining slots), inactive-slot, and all: true logout', async () => {
+    const { db, users, refreshTokens } = createMultiAccountMemDb();
     const app = buildApp(makeEnv(db));
     const jar = new CookieJar();
 
@@ -488,7 +535,7 @@ describe('server multi-account HttpOnly cookie slots', () => {
     expect(jar.get(COOKIE_SESSION)).toBeTruthy();
     expect(parseAccountSlotsCookie(jar.get(COOKIE_ACCOUNTS)).map((s) => s.u)).toEqual([uidC, uidB]);
 
-    // Single logout clears active session C, leaves B in rcc_accounts
+    // Single logout clears active session C, leaves B in rcc_accounts AND keeps COOKIE_CSRF for 1-click quick switch
     const singleLo = await app.request('/api/auth/logout', {
       method: 'POST',
       headers: { Origin: 'http://localhost:3000', Cookie: jar.header() },
@@ -496,12 +543,39 @@ describe('server multi-account HttpOnly cookie slots', () => {
     expect(singleLo.status).toBe(200);
     jar.applySetCookies(singleLo);
     expect(jar.get(COOKIE_SESSION)).toBeUndefined();
+    expect(jar.get(COOKIE_CSRF)).toBeTruthy();
     expect(parseAccountSlotsCookie(jar.get(COOKIE_ACCOUNTS)).map((s) => s.u)).toEqual([uidB]);
 
-    // Re-add CSRF via /switch-account? Wait: switch-account works cleanly once CSRF cookie exists; test all: true
-    // First sign in as A again to test logout all:true clears everything
+    // Direct 1-click switch into remaining slot B succeeds immediately after single logout of C
+    const quickSwitchB = await app.request('/api/auth/switch-account', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: jar.header(),
+        [HEADER_CSRF]: jar.get(COOKIE_CSRF)!,
+      },
+      body: JSON.stringify({ userId: uidB }),
+    });
+    expect(quickSwitchB.status).toBe(200);
+    jar.applySetCookies(quickSwitchB);
+    expect(jar.get(COOKIE_SESSION)).toBeTruthy();
+
+    // Sign in Dave so jar has 2 accounts, then verify logout { all: true } requires CSRF & clears all
     await registerUser(app, jar, 'dave_lo', 'Dave');
     expect(parseAccountSlotsCookie(jar.get(COOKIE_ACCOUNTS)).length).toBe(2);
+
+    const unauthAll = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: jar.header(),
+        Authorization: 'Bearer spoofed-token',
+      },
+      body: JSON.stringify({ all: true }),
+    });
+    expect(unauthAll.status).toBe(403);
 
     const allLo = await app.request('/api/auth/logout', {
       method: 'POST',
@@ -509,12 +583,159 @@ describe('server multi-account HttpOnly cookie slots', () => {
         'Content-Type': 'application/json',
         Origin: 'http://localhost:3000',
         Cookie: jar.header(),
+        [HEADER_CSRF]: jar.get(COOKIE_CSRF)!,
       },
       body: JSON.stringify({ all: true }),
     });
     expect(allLo.status).toBe(200);
     jar.applySetCookies(allLo);
     expect(jar.get(COOKIE_SESSION)).toBeUndefined();
+    expect(jar.get(COOKIE_CSRF)).toBeUndefined();
     expect(jar.get(COOKIE_ACCOUNTS)).toBeUndefined();
+    expect(users.size).toBeGreaterThanOrEqual(4);
+    expect(refreshTokens.size).toBeGreaterThanOrEqual(4);
+  });
+
+  it('counterexamples: forged Bearer cannot bypass CSRF, bulk logout isolates other browser families/victims, disableUserEndingSessionsTx yields 403, and rotated family is not clobbered by GET /accounts', async () => {
+    const { db, users, refreshTokens } = createMultiAccountMemDb();
+    const app = buildApp(makeEnv(db));
+    const jar1 = new CookieJar();
+    const jarOtherBrowser = new CookieJar();
+
+    const uidAlice = await registerUser(app, jar1, 'alice_ce', 'Alice');
+    const uidVictim = await registerUser(app, jar1, 'victim_ce', 'Victim');
+    // Sign Victim out cleanly from jar1 so jar1 only holds Alice, then tamper cookie to claim Victim
+    await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: jar1.header(),
+        [HEADER_CSRF]: jar1.get(COOKIE_CSRF)!,
+      },
+      body: JSON.stringify({ userId: uidVictim }),
+    });
+
+    // Other browser signs into Alice (independent family) and Victim logs in separately
+    const loginAlice2 = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
+      body: JSON.stringify({ username: 'alice_ce', password: 'Password123' }),
+    });
+    expect(loginAlice2.status).toBe(200);
+    jarOtherBrowser.applySetCookies(loginAlice2);
+
+    const jarVictim = new CookieJar();
+    const loginVictim = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000' },
+      body: JSON.stringify({ username: 'victim_ce', password: 'Password123' }),
+    });
+    jarVictim.applySetCookies(loginVictim);
+
+    // P0 #2: spoofed Bearer header without matching CSRF must NOT bypass /switch-account
+    const bearerBypass = await app.request('/api/auth/switch-account', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: jar1.header(),
+        Authorization: 'Bearer not-a-real-token',
+      },
+      body: JSON.stringify({ userId: uidAlice }),
+    });
+    expect(bearerBypass.status).toBe(403);
+
+    // P0 #1: jar1 carries an unverified/forged { u: uidVictim, t: 'forged' } slot alongside Alice;
+    // logout { all: true } must revoke ONLY jar1's verified family, NOT Victim's token and NOT Alice's other browser family
+    const aliceRealSlot = parseAccountSlotsCookie(jar1.get(COOKIE_ACCOUNTS)).find((s) => s.u === uidAlice)!;
+    const tamperedCookieHeader = [
+      `${COOKIE_SESSION}=${encodeURIComponent(jar1.get(COOKIE_SESSION)!)}`,
+      `${COOKIE_CSRF}=${encodeURIComponent(jar1.get(COOKIE_CSRF)!)}`,
+      `rcc_refresh=${encodeURIComponent(jar1.get('rcc_refresh')!)}`,
+      `${COOKIE_ACCOUNTS}=${encodeURIComponent(JSON.stringify([aliceRealSlot, { u: uidVictim, t: 'forged-wrong-token' }]))}`,
+    ].join('; ');
+    const bulkWithForged = await app.request('/api/auth/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: tamperedCookieHeader,
+        [HEADER_CSRF]: jar1.get(COOKIE_CSRF)!,
+      },
+      body: JSON.stringify({ all: true }),
+    });
+    expect(bulkWithForged.status).toBe(200);
+
+    // Other browser's Alice session family AND Victim's session BOTH still refresh cleanly
+    const refreshAlice2 = await app.request('/api/auth/refresh', {
+      method: 'POST',
+      headers: { Cookie: jarOtherBrowser.header(), Origin: 'http://localhost:3000' },
+    });
+    expect(refreshAlice2.status).toBe(200);
+    const refreshVictim = await app.request('/api/auth/refresh', {
+      method: 'POST',
+      headers: { Cookie: jarVictim.header(), Origin: 'http://localhost:3000' },
+    });
+    expect(refreshVictim.status).toBe(200);
+
+    // P0 #3: Real disableUserEndingSessionsTx marks BOTH status='disabled' AND refresh_tokens.used_at;
+    // /switch-account must return 403 account_disabled (not 401) and keep other active slots intact.
+    const jar3 = new CookieJar();
+    const uidActive = await registerUser(app, jar3, 'active_3', 'Active Three');
+    const loginDisabledCandidate = await app.request('/api/auth/password/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:3000', Cookie: jar3.header() },
+      body: JSON.stringify({ username: 'victim_ce', password: 'Password123' }),
+    });
+    jar3.applySetCookies(loginDisabledCandidate);
+    await app.request('/api/auth/switch-account', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: jar3.header(),
+        [HEADER_CSRF]: jar3.get(COOKIE_CSRF)!,
+      },
+      body: JSON.stringify({ userId: uidActive }),
+    }).then((r) => jar3.applySetCookies(r));
+
+    await disableUserEndingSessionsTx(db, uidVictim, Date.now());
+    expect(users.get(uidVictim)?.status).toBe('disabled');
+    expect([...refreshTokens.values()].some((rt) => rt.user_id === uidVictim && rt.used_at !== null)).toBe(true);
+
+    const switchDisabledRes = await app.request('/api/auth/switch-account', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Cookie: jar3.header(),
+        [HEADER_CSRF]: jar3.get(COOKIE_CSRF)!,
+      },
+      body: JSON.stringify({ userId: uidVictim }),
+    });
+    expect(switchDisabledRes.status).toBe(403);
+    const disErr = await switchDisabledRes.json() as { error?: string };
+    expect(disErr.error).toBe('account_disabled');
+    jar3.applySetCookies(switchDisabledRes);
+    expect(parseAccountSlotsCookie(jar3.get(COOKIE_ACCOUNTS)).map((s) => s.u)).toEqual([uidActive]);
+
+    // P0 #4: Stale GET /api/auth/accounts carrying pre-rotation token where same family already rotated must not drop slot
+    const staleSlotSnapshot = jar3.get(COOKIE_ACCOUNTS)!;
+    const refActive = await app.request('/api/auth/refresh', {
+      method: 'POST',
+      headers: { Cookie: jar3.header(), Origin: 'http://localhost:3000' },
+    });
+    expect(refActive.status).toBe(200);
+    const staleAccountsRes = await app.request('/api/auth/accounts', {
+      headers: {
+        Cookie: `${COOKIE_SESSION}=${encodeURIComponent(jar3.get(COOKIE_SESSION)!)}; ${COOKIE_ACCOUNTS}=${encodeURIComponent(staleSlotSnapshot)}`,
+      },
+    });
+    expect(staleAccountsRes.status).toBe(200);
+    const staleList = await staleAccountsRes.json() as { accounts: Array<{ userId: string }> };
+    expect(staleList.accounts.map((a) => a.userId)).toEqual([uidActive]);
+    // Must not send a Set-Cookie deleting or overwriting rcc_accounts on stale concurrent rotation
+    expect(staleAccountsRes.headers.get('set-cookie') ?? '').not.toContain(`${COOKIE_ACCOUNTS}=;`);
   });
 });
