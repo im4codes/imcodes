@@ -1,7 +1,8 @@
 import { ProviderStopConfirmation } from '../provider-stop-confirmation.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { chmod, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { chmodSync, readFileSync, renameSync } from 'node:fs';
+import { chmod, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -270,11 +271,12 @@ async function spawnV1OpencodeServer(options: OpenCodeV1RuntimeStartOptions): Pr
       fail(abortErr);
     };
     const onError = (error: Error) => {
-      fail(new Error(redactSecretText(error.message, [password])));
+      const apiKey = safeString(options.env?.OPENCODE_API_KEY);
+      const secrets = apiKey ? [password, apiKey] : [password];
+      fail(new Error(redactSecretText(error.message, secrets)));
     };
     const onExit = (code: number | null) => {
-      const tail = redactSecretText(output.trim().slice(-400), [password]);
-      fail(new Error(`Server exited with code ${code}${tail ? `\nServer output: ${tail}` : ''}`));
+      fail(new Error(`Server exited with code ${code}`));
     };
     const onChunk = (chunk: Buffer | string) => {
       if (settled) return;
@@ -306,8 +308,7 @@ async function spawnV1OpencodeServer(options: OpenCodeV1RuntimeStartOptions): Pr
       return;
     }
     const timer = setTimeout(() => {
-      const tail = redactSecretText(output.trim().slice(-400), [password]);
-      fail(new Error(`Timeout waiting for OpenCode CLI v1 server to start after ${options.timeout}ms${tail ? `\nServer output: ${tail}` : ''}`));
+      fail(new Error(`Timeout waiting for OpenCode CLI v1 server to start after ${options.timeout}ms`));
     }, options.timeout);
     timer.unref?.();
 
@@ -373,6 +374,52 @@ export const openCodeV1RuntimeHooks: OpenCodeV1RuntimeHooks = {
   },
 };
 
+export interface OpenCodeAuthStoreHooks {
+  readFile: (path: string, encoding: BufferEncoding) => Promise<string>;
+  readFileSync: (path: string, encoding: BufferEncoding) => string;
+  writeFile: (path: string, data: string, options: { encoding: BufferEncoding; mode: number }) => Promise<void>;
+  chmod: (path: string, mode: number) => Promise<void>;
+  renameSync: (oldPath: string, newPath: string) => void;
+  chmodSync: (path: string, mode: number) => void;
+  unlink: (path: string) => Promise<void>;
+}
+
+export const openCodeAuthStoreHooks: OpenCodeAuthStoreHooks = {
+  readFile: (path, encoding) => readFile(path, encoding),
+  readFileSync: (path, encoding) => readFileSync(path, encoding),
+  writeFile: (path, data, options) => writeFile(path, data, options),
+  chmod: (path, mode) => chmod(path, mode),
+  renameSync: (oldPath, newPath) => renameSync(oldPath, newPath),
+  chmodSync: (path, mode) => chmodSync(path, mode),
+  unlink: (path) => unlink(path),
+};
+
+type OpenCodeAuthHealReasonCode =
+  | 'env_var_active'
+  | 'auth_store_malformed'
+  | 'non_api_credential'
+  | 'fallback_model_unavailable'
+  | 'runtime_restart_failed'
+  | 'model_provider_switched'
+  | 'retry_failed';
+
+class OpenCodeAuthHealFailure extends Error {
+  readonly reasonCode: OpenCodeAuthHealReasonCode;
+  readonly credType?: string;
+  readonly httpStatus?: number;
+
+  constructor(
+    reasonCode: OpenCodeAuthHealReasonCode,
+    options?: { credType?: string; httpStatus?: number },
+  ) {
+    super(`opencode_auth_heal_${reasonCode}`);
+    this.name = 'OpenCodeAuthHealFailure';
+    this.reasonCode = reasonCode;
+    this.credType = options?.credType;
+    this.httpStatus = options?.httpStatus;
+  }
+}
+
 type OpenCodePermissionReplyMode = typeof OPENCODE_PERMISSION_REPLY_MODE[keyof typeof OPENCODE_PERMISSION_REPLY_MODE];
 
 interface NormalizedOpenCodePermission {
@@ -415,8 +462,13 @@ interface ActiveOpenCodeV1TurnParams {
   parts: Array<Record<string, unknown>>;
   system?: string;
   model?: { providerID: string; modelID: string };
+  frozenModelId?: string;
+  frozenProviderId?: string;
   variant?: string;
   messageId: string;
+  runtimeOpenCodeApiKey?: string;
+  runtimeAuthPath: string;
+  runtimeAuthSnapshot: OpenCodeAuthSnapshot;
   preTurnAuthSnapshot: OpenCodeAuthSnapshot;
   authHealAttempted: boolean;
 }
@@ -431,6 +483,7 @@ interface OpenCodeSessionState {
   compacting: boolean;
   compactCompletionEmitted: boolean;
   generation: number;
+  activeStreamSeq: number;
   cancelled: boolean;
   completionEmitted: boolean;
   terminalErrorEmitted: boolean;
@@ -444,6 +497,9 @@ interface OpenCodeSessionState {
   priorAttemptAssistantIds: Set<string>;
   activeTurnParams: ActiveOpenCodeV1TurnParams | null;
   extraRedactionSecrets: Set<string>;
+  runtimeOpenCodeApiKey?: string;
+  runtimeAuthPath: string;
+  runtimeAuthSnapshot: OpenCodeAuthSnapshot;
   cronControlActive: boolean;
   silentToolResult: string | null;
   deliveryMessageId: string | null;
@@ -581,12 +637,16 @@ function positiveNumber(value: unknown): number | undefined {
 function errorHttpStatus(error: unknown): number | undefined {
   const pending: unknown[] = [error];
   const seen = new Set<object>();
-  for (let depth = 0; pending.length > 0 && depth < 8; depth++) {
+  for (let depth = 0; pending.length > 0 && depth < 12; depth++) {
     const current = pending.shift();
     if (!current || typeof current !== 'object' || seen.has(current)) continue;
     seen.add(current);
     const record = current as Record<string, unknown>;
     if (typeof record.status === 'number' && Number.isFinite(record.status)) return record.status;
+    if (typeof record.statusCode === 'number' && Number.isFinite(record.statusCode)) return record.statusCode;
+    if (record.error !== undefined) pending.push(record.error);
+    if (record.data !== undefined) pending.push(record.data);
+    if (record.metadata !== undefined) pending.push(record.metadata);
     if (record.cause !== undefined) pending.push(record.cause);
   }
   return undefined;
@@ -660,11 +720,84 @@ function fingerprintOpenCodeAuthEntry(entry: Record<string, unknown>): string {
   return createHash('sha256').update(JSON.stringify(entry)).digest('hex');
 }
 
+function areAuthSnapshotsEquivalent(a: OpenCodeAuthSnapshot, b: OpenCodeAuthSnapshot): boolean {
+  if (a.authPath !== b.authPath || a.status !== b.status) return false;
+  if (a.status === 'present') {
+    return a.credType === b.credType && a.fingerprint === b.fingerprint;
+  }
+  return true;
+}
+
+function canDeleteAttributedOpenCodeApiEntry(
+  runtimeSnapshot: OpenCodeAuthSnapshot,
+  preTurnSnapshot: OpenCodeAuthSnapshot,
+): boolean {
+  return (
+    runtimeSnapshot.status === 'present'
+    && runtimeSnapshot.credType === 'api'
+    && typeof runtimeSnapshot.fingerprint === 'string'
+    && preTurnSnapshot.status === 'present'
+    && preTurnSnapshot.credType === 'api'
+    && preTurnSnapshot.fingerprint === runtimeSnapshot.fingerprint
+  );
+}
+
+type OpenCodeStoreRemovalOutcome = {
+  outcome: 'removed' | 'already_absent' | 'preserved_newer' | 'aborted';
+  secrets: string[];
+};
+
+function evaluateOpenCodeStoreForRemoval(
+  raw: string,
+  runtimeSnapshot: OpenCodeAuthSnapshot,
+  preTurnSnapshot: OpenCodeAuthSnapshot,
+): { kind: 'match'; store: Record<string, unknown>; secrets: string[] } | { kind: 'done'; result: OpenCodeStoreRemovalOutcome } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new OpenCodeAuthHealFailure('auth_store_malformed');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new OpenCodeAuthHealFailure('auth_store_malformed');
+  }
+  const store = parsed as Record<string, unknown>;
+  if (store.opencode === undefined) {
+    return { kind: 'done', result: { outcome: 'already_absent', secrets: [] } };
+  }
+  const secrets = collectOpenCodeAuthEntrySecrets(store.opencode);
+  if (!store.opencode || typeof store.opencode !== 'object' || Array.isArray(store.opencode)) {
+    throw new OpenCodeAuthHealFailure('auth_store_malformed');
+  }
+  const entry = store.opencode as Record<string, unknown>;
+  const currentType = safeString(entry.type)?.toLowerCase();
+  const currentFingerprint = fingerprintOpenCodeAuthEntry(entry);
+
+  // Positive provenance allowlist: delete ONLY when BOTH the running runtime that sent
+  // the failing request AND the pre-turn snapshot AND the current disk entry resolve to the
+  // exact same stored `type === "api"` entry. Any mismatch or unattributed snapshot preserves disk.
+  if (!canDeleteAttributedOpenCodeApiEntry(runtimeSnapshot, preTurnSnapshot)) {
+    if (currentType !== 'api') {
+      const safeCredType = currentType === 'oauth' ? 'oauth' : 'non-api';
+      throw new OpenCodeAuthHealFailure('non_api_credential', { credType: safeCredType });
+    }
+    return { kind: 'done', result: { outcome: 'preserved_newer', secrets } };
+  }
+  if (currentFingerprint !== runtimeSnapshot.fingerprint) {
+    return { kind: 'done', result: { outcome: 'preserved_newer', secrets } };
+  }
+  if (currentType !== 'api') {
+    const safeCredType = currentType === 'oauth' ? 'oauth' : 'non-api';
+    throw new OpenCodeAuthHealFailure('non_api_credential', { credType: safeCredType });
+  }
+  return { kind: 'match', store, secrets };
+}
+
 async function captureOpenCodeAuthSnapshot(authPath: string): Promise<OpenCodeAuthSnapshot> {
   return withOpenCodeAuthStoreLock(authPath, async () => {
     let raw: string;
     try {
-      raw = await readFile(authPath, 'utf8');
+      raw = await openCodeAuthStoreHooks.readFile(authPath, 'utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return { authPath, status: 'missing', secrets: [] };
@@ -698,71 +831,78 @@ async function captureOpenCodeAuthSnapshot(authPath: string): Promise<OpenCodeAu
   });
 }
 
+const MAX_OPENCODE_AUTH_STORE_CAS_ATTEMPTS = 3;
+
 async function removeExpiredOpenCodeApiKeyFromStore(
   authPath: string,
+  runtimeSnapshot: OpenCodeAuthSnapshot,
   preTurnSnapshot: OpenCodeAuthSnapshot,
   shouldAbort?: () => boolean,
-): Promise<{ outcome: 'removed' | 'already_absent' | 'preserved_newer' | 'aborted'; secrets: string[] }> {
+): Promise<OpenCodeStoreRemovalOutcome> {
   return withOpenCodeAuthStoreLock(authPath, async () => {
-    if (shouldAbort?.()) return { outcome: 'aborted', secrets: [] };
-    let raw: string;
-    try {
-      raw = await readFile(authPath, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        return { outcome: 'already_absent', secrets: [] };
+    for (let attempt = 0; attempt < MAX_OPENCODE_AUTH_STORE_CAS_ATTEMPTS; attempt += 1) {
+      if (shouldAbort?.()) return { outcome: 'aborted', secrets: [] };
+      let initialRaw: string;
+      try {
+        initialRaw = await openCodeAuthStoreHooks.readFile(authPath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return { outcome: 'already_absent', secrets: [] };
+        }
+        throw error;
       }
-      throw error;
-    }
-    if (shouldAbort?.()) return { outcome: 'aborted', secrets: [] };
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error(`OpenCode auth store "${authPath}" contains malformed JSON; preserved without modification`);
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error(`OpenCode auth store "${authPath}" is not a JSON object; preserved without modification`);
-    }
-    const store = parsed as Record<string, unknown>;
-    if (store.opencode === undefined) {
-      return { outcome: 'already_absent', secrets: [] };
-    }
-    const secrets = collectOpenCodeAuthEntrySecrets(store.opencode);
-    if (!store.opencode || typeof store.opencode !== 'object' || Array.isArray(store.opencode)) {
-      throw new Error(`Stored "opencode" entry in "${authPath}" has an unsupported format; preserved without modification`);
-    }
-    const entry = store.opencode as Record<string, unknown>;
-    const currentType = safeString(entry.type)?.toLowerCase();
-    if (currentType !== 'api') {
-      throw new Error(
-        `OpenCode ${currentType ?? 'non-api'} credential in "${authPath}" cannot be automatically deleted; re-authenticate OpenCode (\`opencode auth login\` / \`opencode auth logout opencode\`) or switch providers`,
-      );
-    }
-    const currentFingerprint = fingerprintOpenCodeAuthEntry(entry);
-    if (
-      preTurnSnapshot.status === 'missing'
-      || preTurnSnapshot.status === 'absent'
-      || preTurnSnapshot.status === 'invalid'
-      || (preTurnSnapshot.status === 'present' && currentFingerprint !== preTurnSnapshot.fingerprint)
-    ) {
-      return { outcome: 'preserved_newer', secrets };
-    }
-    if (shouldAbort?.()) return { outcome: 'aborted', secrets };
+      if (shouldAbort?.()) return { outcome: 'aborted', secrets: [] };
+      const evaluation = evaluateOpenCodeStoreForRemoval(initialRaw, runtimeSnapshot, preTurnSnapshot);
+      if (evaluation.kind === 'done') {
+        return evaluation.result;
+      }
 
-    const nextStore: Record<string, unknown> = { ...store };
-    delete nextStore.opencode;
-    const tmpPath = join(dirname(authPath), `.auth.json.${process.pid}.${randomUUID()}.tmp`);
-    try {
-      await writeFile(tmpPath, `${JSON.stringify(nextStore, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-      await chmod(tmpPath, 0o600);
-      await rename(tmpPath, authPath);
-      await chmod(authPath, 0o600);
-    } catch (writeErr) {
-      await unlink(tmpPath).catch(() => {});
-      throw writeErr;
+      const nextStore: Record<string, unknown> = { ...evaluation.store };
+      delete nextStore.opencode;
+      const tmpPath = join(dirname(authPath), `.auth.json.${process.pid}.${randomUUID()}.tmp`);
+      try {
+        await openCodeAuthStoreHooks.writeFile(
+          tmpPath,
+          `${JSON.stringify(nextStore, null, 2)}\n`,
+          { encoding: 'utf8', mode: 0o600 },
+        );
+        await openCodeAuthStoreHooks.chmod(tmpPath, 0o600);
+
+        // Synchronous pre-commit verification without yielding to the event loop before renameSync:
+        // if aborted OR auth.json changed externally while preparing tmpPath, never clobber it.
+        if (shouldAbort?.()) {
+          await openCodeAuthStoreHooks.unlink(tmpPath).catch(() => {});
+          return { outcome: 'aborted', secrets: evaluation.secrets };
+        }
+        let latestRaw: string;
+        try {
+          latestRaw = openCodeAuthStoreHooks.readFileSync(authPath, 'utf8');
+        } catch (latestErr) {
+          await openCodeAuthStoreHooks.unlink(tmpPath).catch(() => {});
+          if ((latestErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            return { outcome: 'already_absent', secrets: evaluation.secrets };
+          }
+          throw latestErr;
+        }
+        if (latestRaw !== initialRaw) {
+          await openCodeAuthStoreHooks.unlink(tmpPath).catch(() => {});
+          const recheck = evaluateOpenCodeStoreForRemoval(latestRaw, runtimeSnapshot, preTurnSnapshot);
+          if (recheck.kind === 'done') {
+            return recheck.result;
+          }
+          // Only sibling provider entries or whitespace changed while the attributed opencode
+          // entry stayed identical: retry preparing nextStore against latestRaw so sibling writes survive.
+          continue;
+        }
+        openCodeAuthStoreHooks.renameSync(tmpPath, authPath);
+        openCodeAuthStoreHooks.chmodSync(authPath, 0o600);
+        return { outcome: 'removed', secrets: evaluation.secrets };
+      } catch (writeErr) {
+        await openCodeAuthStoreHooks.unlink(tmpPath).catch(() => {});
+        throw writeErr;
+      }
     }
-    return { outcome: 'removed', secrets };
+    return { outcome: 'preserved_newer', secrets: [] };
   });
 }
 
@@ -943,6 +1083,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   private binaryPath: string | undefined;
   private launchPlan: OpenCodeCliLaunchPlan | undefined;
   private spawnEnv: NodeJS.ProcessEnv | undefined;
+  private providerRuntimeOpenCodeApiKey?: string;
+  private providerRuntimeAuthPath?: string;
   private client: OpenCodeV1ClientLike | null = null;
   private server: OpenCodeV1ServerLike | null = null;
   private lifecycleAbort: AbortController | null = null;
@@ -999,6 +1141,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           throw providerError(PROVIDER_ERROR_CODES.CANCELLED, 'OpenCode v1 CLI connect cancelled', true);
         }
         const timeout = positiveNumber(config.startupTimeoutMs) || 10_000;
+        const runtimeEnv = this.captureEffectiveEnvSnapshot();
+        this.providerRuntimeOpenCodeApiKey = runtimeEnv.openCodeApiKey;
+        this.providerRuntimeAuthPath = runtimeEnv.authPath;
         const started = await openCodeV1RuntimeHooks.start({
           hostname: LOOPBACK_HOST,
           port,
@@ -1006,7 +1151,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           signal: abort.signal,
           ...(this.launchPlan ? { launchPlan: this.launchPlan } : {}),
           ...(this.binaryPath ? { binaryPath: this.binaryPath } : {}),
-          ...(this.spawnEnv ? { env: this.spawnEnv } : {}),
+          env: runtimeEnv.env,
         });
         const url = new URL(started.server.url);
         if (!isLoopbackHostname(url.hostname)) {
@@ -1055,6 +1200,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     await Promise.resolve(this.server?.close()).catch(() => {});
     this.server = null;
     this.client = null;
+    this.providerRuntimeOpenCodeApiKey = undefined;
+    this.providerRuntimeAuthPath = undefined;
     this.modelCache = null;
     this.modelContextWindows.clear();
     this.modelReasoningMeta.clear();
@@ -1142,6 +1289,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       compacting: false,
       compactCompletionEmitted: false,
       generation: 0,
+      activeStreamSeq: 1,
       cancelled: false,
       completionEmitted: false,
       terminalErrorEmitted: false,
@@ -1155,6 +1303,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       priorAttemptAssistantIds: new Set(),
       activeTurnParams: null,
       extraRedactionSecrets: new Set(),
+      runtimeOpenCodeApiKey: sessionRuntime.runtimeOpenCodeApiKey,
+      runtimeAuthPath: sessionRuntime.runtimeAuthPath,
+      runtimeAuthSnapshot: sessionRuntime.runtimeAuthSnapshot,
       cronControlActive: false,
       silentToolResult: null,
       deliveryMessageId: null,
@@ -1218,7 +1369,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         }
       }
       this.registerProviderRoute(providerSessionId, routeId);
-      state.eventLoop = this.consumeEvents(sessionRuntime.stream, sessionRuntime.abort.signal, state);
+      state.eventLoop = this.consumeEvents(sessionRuntime.stream, sessionRuntime.abort.signal, state, state.activeStreamSeq);
     }).catch(async (error) => {
       this.sessions.delete(routeId);
       await this.closeStartedRuntime(sessionRuntime);
@@ -1557,8 +1708,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       await this.compactSession(state);
       return;
     }
-    const model = parseModelIdentity(state.model);
+    const frozenModelId = safeString(state.model);
+    const model = parseModelIdentity(frozenModelId);
     const variant = this.resolvePromptVariant(state);
+    const frozenProviderId = model?.providerID ?? parseModelIdentity(this.modelCache?.value.defaultModel)?.providerID;
     const generation = ++state.generation;
     state.busy = true;
     state.compacting = false;
@@ -1580,7 +1733,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.silentToolResult = null;
     state.deliveryMessageId = null;
     state.currentMessageId = null;
-    state.activeStepProviderId = model?.providerID ?? parseModelIdentity(this.modelCache?.value.defaultModel)?.providerID;
+    state.activeStepProviderId = frozenProviderId;
     state.messageRoles.clear();
     state.pendingParts.clear();
     state.textParts.clear();
@@ -1607,7 +1760,34 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     const preAdmissionAbort = new AbortController();
     state.pendingAdmissionAbort = preAdmissionAbort;
     try {
-      const preTurnAuthSnapshot = await this.captureTurnAuthSnapshot();
+      let preTurnAuthSnapshot = await captureOpenCodeAuthSnapshot(state.runtimeAuthPath);
+      if (preAdmissionAbort.signal.aborted || !this.isCurrent(state, generation) || state.cancelled) return;
+      if (
+        (!frozenProviderId || frozenProviderId === 'opencode')
+        && !state.runtimeOpenCodeApiKey
+        && !areAuthSnapshotsEquivalent(state.runtimeAuthSnapshot, preTurnAuthSnapshot)
+        && (preTurnAuthSnapshot.status === 'present'
+          || preTurnAuthSnapshot.status === 'absent'
+          || preTurnAuthSnapshot.status === 'missing')
+      ) {
+        for (const secret of state.runtimeAuthSnapshot.secrets) state.extraRedactionSecrets.add(secret);
+        for (const secret of preTurnAuthSnapshot.secrets) state.extraRedactionSecrets.add(secret);
+        // Silence the dying runtime stream immediately so background requests on the cached-key
+        // server cannot fail or idle this turn while the replacement server boots.
+        state.activeStreamSeq += 1;
+        state.abort.abort();
+        const synced = await this.restartSessionRuntime(
+          state,
+          generation,
+          preAdmissionAbort.signal,
+          'pre-turn auth store sync',
+        );
+        if (!synced || preAdmissionAbort.signal.aborted || !this.isCurrent(state, generation) || state.cancelled) {
+          return;
+        }
+        preTurnAuthSnapshot = await captureOpenCodeAuthSnapshot(state.runtimeAuthPath);
+      }
+      for (const secret of state.runtimeAuthSnapshot.secrets) state.extraRedactionSecrets.add(secret);
       for (const secret of preTurnAuthSnapshot.secrets) state.extraRedactionSecrets.add(secret);
       if (preAdmissionAbort.signal.aborted || !this.isCurrent(state, generation) || state.cancelled) return;
       this.assertRouteOwner(state);
@@ -1616,8 +1796,13 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         parts,
         ...(system ? { system } : {}),
         ...(model ? { model } : {}),
+        ...(frozenModelId ? { frozenModelId } : {}),
+        ...(frozenProviderId ? { frozenProviderId } : {}),
         ...(variant ? { variant } : {}),
         messageId,
+        ...(state.runtimeOpenCodeApiKey ? { runtimeOpenCodeApiKey: state.runtimeOpenCodeApiKey } : {}),
+        runtimeAuthPath: state.runtimeAuthPath,
+        runtimeAuthSnapshot: state.runtimeAuthSnapshot,
         preTurnAuthSnapshot,
         authHealAttempted: false,
       };
@@ -1631,9 +1816,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       ) {
         return;
       }
-      const sessionProviderId = state.activeStepProviderId
-        ?? parseModelIdentity(state.model)?.providerID
-        ?? parseModelIdentity(this.modelCache?.value.defaultModel)?.providerID;
+      const sessionProviderId = state.activeTurnParams?.frozenProviderId
+        ?? state.activeStepProviderId
+        ?? frozenProviderId;
       if (this.canAttemptExpiredOpenCodeAuthHeal(state, generation, error, sessionProviderId)) {
         const healResult = await this.initiateExpiredOpenCodeAuthHeal(state, error, true);
         if (healResult === 'healed' || healResult === 'aborted') return;
@@ -1650,7 +1835,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       this.emitStatus(state.routeId, { status: null, label: null });
       throw error && typeof error === 'object' && 'code' in error && 'recoverable' in error
         ? error
-        : this.normalizeError(error, 'prompt submission', sessionProviderId, secrets);
+        : this.normalizeError(error, 'prompt submission', sessionProviderId, secrets, state.runtimeOpenCodeApiKey);
     } finally {
       if (state.pendingAdmissionAbort === preAdmissionAbort) {
         state.pendingAdmissionAbort = null;
@@ -2077,18 +2262,27 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     stream: AsyncIterable<Record<string, any>>,
     signal: AbortSignal,
     sourceState: OpenCodeSessionState,
+    streamSeq: number,
   ): Promise<void> {
     try {
       for await (const event of stream) {
-        if (signal.aborted) return;
-        this.handleEvent(sourceState, event);
+        if (signal.aborted || streamSeq !== sourceState.activeStreamSeq) return;
+        this.handleEvent(sourceState, event, streamSeq);
       }
-      if (!signal.aborted) throw new Error('OpenCode event stream ended');
+      if (!signal.aborted && streamSeq === sourceState.activeStreamSeq) {
+        throw new Error('OpenCode event stream ended');
+      }
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || streamSeq !== sourceState.activeStreamSeq) return;
       const sessionProviderId = sourceState.activeStepProviderId
         ?? parseModelIdentity(sourceState.model)?.providerID;
-      const normalized = this.normalizeError(error, 'events', sessionProviderId, [...sourceState.extraRedactionSecrets]);
+      const normalized = this.normalizeError(
+        error,
+        'events',
+        sessionProviderId,
+        [...sourceState.extraRedactionSecrets],
+        sourceState.runtimeOpenCodeApiKey,
+      );
       if (this.isRouteOwner(sourceState) && sourceState.busy) {
         this.failOnce(sourceState, normalized);
       }
@@ -2208,6 +2402,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     server: OpenCodeV1ServerLike;
     abort: AbortController;
     stream: AsyncIterable<Record<string, any>>;
+    runtimeOpenCodeApiKey?: string;
+    runtimeAuthPath: string;
+    runtimeAuthSnapshot: OpenCodeAuthSnapshot;
   }> {
     const abort = new AbortController();
     const onExternalAbort = () => abort.abort();
@@ -2215,6 +2412,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       if (externalSignal.aborted) abort.abort();
       else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
+    const runtimeEnv = this.captureEffectiveEnvSnapshot();
+    const runtimeAuthSnapshot = await captureOpenCodeAuthSnapshot(runtimeEnv.authPath);
     const port = await reserveLoopbackPort();
     const mcpServers = getDefaultMcpServers(config);
     let started: Awaited<ReturnType<OpenCodeV1RuntimeHooks['start']>> | null = null;
@@ -2238,7 +2437,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         signal: abort.signal,
         ...(this.launchPlan ? { launchPlan: this.launchPlan } : {}),
         ...(this.binaryPath ? { binaryPath: this.binaryPath } : {}),
-        ...(this.spawnEnv ? { env: this.spawnEnv } : {}),
+        env: runtimeEnv.env,
         config: {
           share: 'disabled',
           mcp,
@@ -2256,11 +2455,19 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         query: { directory: cwd },
         signal: abort.signal,
       });
-      return { client: started.client, server: started.server, abort, stream: subscription.stream };
+      return {
+        client: started.client,
+        server: started.server,
+        abort,
+        stream: subscription.stream,
+        ...(runtimeEnv.openCodeApiKey ? { runtimeOpenCodeApiKey: runtimeEnv.openCodeApiKey } : {}),
+        runtimeAuthPath: runtimeEnv.authPath,
+        runtimeAuthSnapshot,
+      };
     } catch (error) {
       abort.abort();
       await Promise.resolve(started?.server.close()).catch(() => {});
-      throw this.normalizeError(error, 'session server startup');
+      throw this.normalizeError(error, 'session server startup', undefined, [], runtimeEnv.openCodeApiKey);
     } finally {
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
@@ -2314,7 +2521,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     this.providerToRoute.set(providerSessionId, routeId);
   }
 
-  private handleEvent(sourceState: OpenCodeSessionState, event: Record<string, any>): void {
+  private handleEvent(sourceState: OpenCodeSessionState, event: Record<string, any>, streamSeq?: number): void {
+    if (streamSeq !== undefined && streamSeq !== sourceState.activeStreamSeq) return;
     const providerSessionId = sessionIdFromEvent(event);
     if (!providerSessionId || providerSessionId !== sourceState.providerSessionId) return;
     if (!this.isRouteOwner(sourceState)) return;
@@ -2352,8 +2560,14 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           return;
         }
         if (status?.type === 'idle') {
+          if (!state.cancelled) {
+            if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
+            if (state.authHealPhase === 'retry-dispatched') {
+              void this.reconcileRetryOnIdle(state, state.generation, 'session.status', streamSeq);
+              return;
+            }
+          }
           this.recordStopProof(state, { kind: 'session-idle' });
-          if (this.shouldDeferIdleDuringAuthHeal(state)) return;
           this.completeOnce(state, 'session.status');
           return;
         }
@@ -2368,13 +2582,34 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         }
         return;
       case 'session.idle':
+        if (state.compacting) {
+          this.recordStopProof(state, { kind: 'session-idle' });
+          return;
+        }
+        if (!state.cancelled) {
+          if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
+          if (state.authHealPhase === 'retry-dispatched') {
+            void this.reconcileRetryOnIdle(state, state.generation, 'session.idle', streamSeq);
+            return;
+          }
+        }
         this.recordStopProof(state, { kind: 'session-idle' });
-        if (state.compacting || this.shouldDeferIdleDuringAuthHeal(state)) return;
         this.completeOnce(state, 'session.idle');
         return;
       case 'session.error': {
+        const errMsgId = safeString(event.properties?.messageID);
+        if (!state.cancelled) {
+          if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
+          if (
+            errMsgId
+            && (state.priorAttemptUserMessageIds.has(errMsgId) || state.priorAttemptAssistantIds.has(errMsgId))
+          ) {
+            return;
+          }
+        }
         this.recordStopProof(state, { kind: 'session-error' });
-        const sessionProviderId = state.activeStepProviderId
+        const sessionProviderId = state.activeTurnParams?.frozenProviderId
+          ?? state.activeStepProviderId
           ?? parseModelIdentity(state.model)?.providerID
           ?? parseModelIdentity(this.modelCache?.value.defaultModel)?.providerID;
         this.handleTurnFailure(state, event.properties?.error, 'session', sessionProviderId);
@@ -2405,12 +2640,14 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     if (!messageId || !role) return false;
     if (role === 'user') {
       if (state.priorAttemptUserMessageIds.has(messageId)) return false;
+      if (
+        (state.authHealInFlight || state.authHealPhase === 'preparing')
+        && messageId !== state.deliveryMessageId
+      ) {
+        return false;
+      }
       state.messageRoles.set(messageId, role);
       state.pendingParts.delete(messageId);
-      if (state.authHealPhase === 'retry-dispatched' && messageId === state.deliveryMessageId) {
-        state.authHealPhase = 'retry-active';
-        state.authHealRetryAcked = true;
-      }
       return false;
     }
     if (
@@ -2420,13 +2657,21 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       state.pendingParts.delete(messageId);
       return false;
     }
-    if (state.authHealInFlight || state.authHealPhase === 'preparing') {
+    const isCorrelatedHealRetryAssistant = parentId !== undefined && parentId === state.deliveryMessageId;
+    if (
+      (state.authHealInFlight || state.authHealPhase === 'preparing')
+      && !isCorrelatedHealRetryAssistant
+    ) {
       state.pendingParts.delete(messageId);
       return false;
     }
-    if (state.authHealPhase === 'retry-dispatched' && parentId === state.deliveryMessageId) {
+    if (
+      (state.authHealPhase === 'retry-dispatched' || state.authHealPhase === 'preparing')
+      && isCorrelatedHealRetryAssistant
+    ) {
       state.authHealPhase = 'retry-active';
       state.authHealRetryAcked = true;
+      state.authHealInFlight = false;
     }
     state.messageRoles.set(messageId, role);
     const pendingParts = state.pendingParts.get(messageId);
@@ -2460,7 +2705,6 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     const messageId = safeString(part.messageID);
     if (!messageId) return;
     if (state.priorAttemptAssistantIds.has(messageId)) return;
-    if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
     const role = state.messageRoles.get(messageId);
     if (role === 'user') return;
     if (role !== 'assistant') {
@@ -2469,6 +2713,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       state.pendingParts.set(messageId, pendingParts);
       return;
     }
+    if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
     this.processAssistantPart(state, part, delta);
   }
 
@@ -2720,7 +2965,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         return;
       }
       if (source === 'message.updated' || state.missingFinalRecoveryInFlight) return;
-      if (!state.missingFinalRecoveryAttempted) {
+      if (!state.missingFinalRecoveryAttempted && !state.activeTurnParams?.authHealAttempted) {
         this.recoverMissingFinalOnce(state);
         return;
       }
@@ -2770,6 +3015,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       || state.cancelled
       || state.missingFinalRecoveryAttempted
       || state.missingFinalRecoveryInFlight
+      || state.activeTurnParams?.authHealAttempted
     ) return;
     state.missingFinalRecoveryAttempted = true;
     state.missingFinalRecoveryInFlight = true;
@@ -2916,6 +3162,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       return false;
     }
 
+    const nextStreamSeq = ++state.activeStreamSeq;
     const previous = {
       abort: state.abort,
       server: state.server,
@@ -2924,8 +3171,11 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.client = replacement.client;
     state.server = replacement.server;
     state.abort = replacement.abort;
+    state.runtimeOpenCodeApiKey = replacement.runtimeOpenCodeApiKey;
+    state.runtimeAuthPath = replacement.runtimeAuthPath;
+    state.runtimeAuthSnapshot = replacement.runtimeAuthSnapshot;
     state.nativeAgentFence = fenceOf(nativeAgentsFenced);
-    state.eventLoop = this.consumeEvents(replacement.stream, replacement.abort.signal, state);
+    state.eventLoop = this.consumeEvents(replacement.stream, replacement.abort.signal, state, nextStreamSeq);
     previous.abort.abort();
     await Promise.resolve(previous.server.close()).catch(() => {});
     void previous.eventLoop.catch(() => {});
@@ -2936,24 +3186,92 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     return true;
   }
 
-  private getEffectiveEnv(): NodeJS.ProcessEnv {
-    return this.spawnEnv ?? process.env;
+  private captureEffectiveEnvSnapshot(): {
+    env: NodeJS.ProcessEnv;
+    openCodeApiKey?: string;
+    authPath: string;
+  } {
+    const env: NodeJS.ProcessEnv = this.spawnEnv ? { ...this.spawnEnv } : { ...process.env };
+    const openCodeApiKey = safeString(env.OPENCODE_API_KEY);
+    const authPath = resolveOpenCodeAuthFilePath(env);
+    return {
+      env,
+      ...(openCodeApiKey ? { openCodeApiKey } : {}),
+      authPath,
+    };
   }
 
-  private getEffectiveOpenCodeApiKey(): string | undefined {
-    const env = this.getEffectiveEnv();
-    return safeString(env.OPENCODE_API_KEY);
+  private getProviderActiveOpenCodeApiKey(): string | undefined {
+    return this.providerRuntimeOpenCodeApiKey ?? safeString((this.spawnEnv ?? process.env).OPENCODE_API_KEY);
   }
 
-  private async captureTurnAuthSnapshot(): Promise<OpenCodeAuthSnapshot> {
-    const authPath = resolveOpenCodeAuthFilePath(this.getEffectiveEnv());
-    return captureOpenCodeAuthSnapshot(authPath);
-  }
-
-  private shouldDeferIdleDuringAuthHeal(state: OpenCodeSessionState): boolean {
-    return state.authHealInFlight
-      || state.authHealPhase === 'preparing'
-      || (state.authHealPhase === 'retry-dispatched' && !state.authHealRetryAcked);
+  private async reconcileRetryOnIdle(
+    state: OpenCodeSessionState,
+    generation: number,
+    source: string,
+    streamSeq?: number,
+  ): Promise<void> {
+    if (
+      (streamSeq !== undefined && streamSeq !== state.activeStreamSeq)
+      || !this.isCurrent(state, generation)
+      || state.cancelled
+      || state.completionEmitted
+      || state.terminalErrorEmitted
+      || !state.busy
+      || state.authHealPhase !== 'retry-dispatched'
+      || !state.deliveryMessageId
+      || typeof state.client.session?.messages !== 'function'
+    ) {
+      return;
+    }
+    const retryUserMsgId = state.deliveryMessageId;
+    try {
+      const res = await withOpenCodeRequestTimeout(
+        state.client.session.messages({
+          path: { id: state.providerSessionId },
+          query: { directory: state.cwd, limit: 100 },
+          throwOnError: true,
+        }),
+        'auth-heal retry reconciliation',
+      );
+      if (
+        (streamSeq !== undefined && streamSeq !== state.activeStreamSeq)
+        || !this.isCurrent(state, generation)
+        || state.cancelled
+        || state.completionEmitted
+        || state.terminalErrorEmitted
+        || !state.busy
+        || state.authHealPhase !== 'retry-dispatched'
+      ) {
+        return;
+      }
+      const rows = Array.isArray(res?.data) ? res.data : [];
+      const assistant = [...rows].reverse().find((msg) => (
+        msg?.info?.role === 'assistant'
+        && safeString(msg.info.parentID) === retryUserMsgId
+        && isTerminalAssistantMessage(msg.info)
+      ));
+      if (!assistant) {
+        // No correlated terminal assistant message for the retry yet; ignore stale idle cleanly.
+        return;
+      }
+      state.authHealPhase = 'retry-active';
+      state.authHealRetryAcked = true;
+      if (assistant.info?.error) {
+        this.recordStopProof(state, { kind: 'session-error' });
+        const sessionProviderId = safeString(assistant.info.providerID)
+          ?? state.activeTurnParams?.frozenProviderId
+          ?? state.activeStepProviderId
+          ?? parseModelIdentity(state.model)?.providerID;
+        this.handleTurnFailure(state, assistant.info.error, 'retry message', sessionProviderId);
+        return;
+      }
+      this.processPromptResult(state, assistant);
+      this.recordStopProof(state, { kind: 'session-idle' });
+      this.completeOnce(state, source);
+    } catch {
+      // Transient reconciliation error: ignore stale idle so active retry continues.
+    }
   }
 
   private canAttemptExpiredOpenCodeAuthHeal(
@@ -2983,8 +3301,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     if (!state.busy || state.completionEmitted || state.terminalErrorEmitted || state.cancelled) return;
     if (state.authHealInFlight || state.authHealPhase === 'preparing') return;
     const secrets = [...state.extraRedactionSecrets];
-    const activeEnvKey = this.getEffectiveOpenCodeApiKey();
-    if (activeEnvKey) secrets.push(activeEnvKey);
+    if (state.runtimeOpenCodeApiKey) secrets.push(state.runtimeOpenCodeApiKey);
     const turnParams = state.activeTurnParams;
     if (
       turnParams
@@ -2995,10 +3312,10 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         void this.initiateExpiredOpenCodeAuthHeal(state, rawError, false);
         return;
       }
-      this.failOnce(state, this.formatPostHealExpiredAuthError(rawError, secrets));
+      this.failOnce(state, this.formatPostHealExpiredAuthError(rawError, turnParams.runtimeOpenCodeApiKey));
       return;
     }
-    this.failOnce(state, this.normalizeError(rawError, operation, sessionProviderId, secrets));
+    this.failOnce(state, this.normalizeError(rawError, operation, sessionProviderId, secrets, state.runtimeOpenCodeApiKey));
   }
 
   private async submitPromptWithAcceptanceCheck(
@@ -3071,6 +3388,12 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     }
   }
 
+  private shouldDeferIdleDuringAuthHeal(state: OpenCodeSessionState): boolean {
+    return state.authHealInFlight
+      || state.authHealPhase === 'preparing'
+      || (state.authHealPhase === 'retry-dispatched' && !state.authHealRetryAcked);
+  }
+
   private async refreshSessionAuthRuntime(
     state: OpenCodeSessionState,
     healGeneration: number,
@@ -3100,29 +3423,79 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       ]);
       if (aborted()) return false;
     }
-    if (typeof state.client.instance?.dispose !== 'function') {
-      return true;
-    }
 
-    return this.restartSessionRuntime(state, healGeneration, healAbort.signal, 'auth-heal credential refresh');
+    try {
+      return await this.restartSessionRuntime(state, healGeneration, healAbort.signal, 'auth-heal credential refresh');
+    } catch (error) {
+      if (aborted()) return false;
+      throw new OpenCodeAuthHealFailure('runtime_restart_failed', { httpStatus: errorHttpStatus(error) });
+    }
   }
 
-  private formatPostHealExpiredAuthError(rawError: unknown, extraSecrets: readonly string[]): ProviderError {
-    const activeEnvKey = this.getEffectiveOpenCodeApiKey();
-    const secrets = activeEnvKey ? [...extraSecrets, activeEnvKey] : extraSecrets;
-    const rawMsg = redactSecretText(errorMessage(rawError), secrets);
-    if (activeEnvKey) {
+  private formatSafeExpiredAuthError(options: {
+    envActive: boolean;
+    httpStatus?: number;
+    reasonCode?: OpenCodeAuthHealReasonCode;
+    credType?: string;
+    postHeal?: boolean;
+  }): ProviderError {
+    const statusText = options.httpStatus !== undefined ? `HTTP ${options.httpStatus} api_key_expired` : 'api_key_expired';
+    if (options.envActive) {
       return providerError(
         PROVIDER_ERROR_CODES.AUTH_FAILED,
-        `OpenCode API key in OPENCODE_API_KEY environment variable is expired or invalid (${rawMsg}); stored auth.json credentials were preserved. Check or unset OPENCODE_API_KEY and retry.`,
+        `OpenCode API key in OPENCODE_API_KEY environment variable is expired or invalid (${statusText}); stored auth.json credentials were preserved. Check or unset OPENCODE_API_KEY without modifying other provider credentials, or run \`opencode auth login\`.`,
+        false,
+      );
+    }
+    if (options.reasonCode === 'non_api_credential') {
+      const credLabel = options.credType === 'oauth' ? 'oauth' : 'non-api';
+      return providerError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `OpenCode ${credLabel} credential in auth.json (~/.local/share/opencode/auth.json) failed (${statusText}) and cannot be automatically deleted. Check OPENCODE_API_KEY or re-authenticate OpenCode (\`opencode auth login\`).`,
+        false,
+      );
+    }
+    if (options.reasonCode === 'auth_store_malformed') {
+      return providerError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) is expired (${statusText}), and auth.json could not be parsed safely so it was preserved without modification. Check OPENCODE_API_KEY or re-authenticate OpenCode (\`opencode auth login\`).`,
+        false,
+      );
+    }
+    if (options.reasonCode === 'fallback_model_unavailable') {
+      return providerError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) was cleared after ${statusText}, but fallback model "${DEFAULT_OPENCODE_MODEL_ID}" is unavailable. Check OPENCODE_API_KEY or re-authenticate OpenCode (\`opencode auth login\`).`,
+        false,
+      );
+    }
+    if (options.reasonCode === 'runtime_restart_failed') {
+      return providerError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) failed (${statusText}) and restarting the OpenCode session server to refresh credentials failed. Check OPENCODE_API_KEY or re-authenticate OpenCode (\`opencode auth login\`).`,
+        false,
+      );
+    }
+    if (options.postHeal || options.reasonCode === 'retry_failed') {
+      return providerError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) is expired or invalid and automatic credential cleanup did not recover it (${statusText}). Check OPENCODE_API_KEY in the environment or re-authenticate OpenCode (\`opencode auth login\`).`,
         false,
       );
     }
     return providerError(
       PROVIDER_ERROR_CODES.AUTH_FAILED,
-      `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) is expired or invalid and automatic credential cleanup did not recover it (${rawMsg}). Check OPENCODE_API_KEY in the environment or re-authenticate OpenCode (\`opencode auth login\`).`,
+      `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) is expired (${statusText}). If OPENCODE_API_KEY is unset, run \`opencode auth login\` (or clear the stored "opencode" entry) without modifying other provider credentials.`,
       false,
     );
+  }
+
+  private formatPostHealExpiredAuthError(rawError: unknown, activeEnvKey?: string): ProviderError {
+    return this.formatSafeExpiredAuthError({
+      envActive: Boolean(activeEnvKey),
+      httpStatus: errorHttpStatus(rawError),
+      postHeal: true,
+    });
   }
 
   private async initiateExpiredOpenCodeAuthHeal(
@@ -3151,49 +3524,70 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       || state.cancelled
       || !this.isRouteOwner(state)
     );
+    const hasLiveProviderSwitchedAway = () => {
+      const liveId = safeString(state.model);
+      if (!liveId) return false;
+      const parsed = parseModelIdentity(liveId);
+      if (!parsed) return false;
+      return parsed.providerID !== (turnParams.frozenProviderId ?? 'opencode');
+    };
 
     try {
       this.emitStatus(state.routeId, {
         status: 'retrying',
         label: 'Expired OpenCode key detected; clearing credential and retrying…',
       });
-      const activeEnvKey = this.getEffectiveOpenCodeApiKey();
-      if (activeEnvKey) {
-        state.extraRedactionSecrets.add(activeEnvKey);
-        throw new Error(
-          'OPENCODE_API_KEY is active in the environment and cannot be attributed to a removable stored opencode credential; stored auth.json credentials were preserved',
-        );
+      const boundEnvKey = turnParams.runtimeOpenCodeApiKey;
+      if (boundEnvKey) {
+        state.extraRedactionSecrets.add(boundEnvKey);
+        throw new OpenCodeAuthHealFailure('env_var_active');
+      }
+      if (hasLiveProviderSwitchedAway()) {
+        throw new OpenCodeAuthHealFailure('model_provider_switched');
       }
 
       const storeResult = await removeExpiredOpenCodeApiKeyFromStore(
-        turnParams.preTurnAuthSnapshot.authPath,
+        turnParams.runtimeAuthPath,
+        turnParams.runtimeAuthSnapshot,
         turnParams.preTurnAuthSnapshot,
         aborted,
       );
       for (const secret of storeResult.secrets) state.extraRedactionSecrets.add(secret);
       if (storeResult.outcome === 'aborted' || aborted()) return 'aborted';
+      if (hasLiveProviderSwitchedAway()) {
+        throw new OpenCodeAuthHealFailure('model_provider_switched');
+      }
 
       const runtimeRefreshed = await this.refreshSessionAuthRuntime(state, healGeneration, healAbort, aborted);
       if (!runtimeRefreshed || aborted()) return 'aborted';
+      if (hasLiveProviderSwitchedAway()) {
+        throw new OpenCodeAuthHealFailure('model_provider_switched');
+      }
 
       this.modelCache = null;
       const refreshed = await this.listModels(true);
       if (aborted()) return 'aborted';
+      if (hasLiveProviderSwitchedAway()) {
+        throw new OpenCodeAuthHealFailure('model_provider_switched');
+      }
 
-      const previousModel = state.model;
-      const stillAvailable = previousModel ? refreshed.models.some((m) => m.id === previousModel) : false;
+      // Freeze to turnParams.frozenModelId / DEFAULT_OPENCODE_MODEL_ID; never read live state.model.
+      const frozenModelId = turnParams.frozenModelId;
+      const stillAvailable = frozenModelId ? refreshed.models.some((m) => m.id === frozenModelId) : false;
+      let retryModel = stillAvailable ? parseModelIdentity(frozenModelId) ?? turnParams.model : undefined;
       if (!stillAvailable) {
         const hasDefaultOpenCodeModel = refreshed.models.some((m) => m.id === DEFAULT_OPENCODE_MODEL_ID);
         if (!hasDefaultOpenCodeModel) {
-          throw new Error(
-            `OpenCode fallback model "${DEFAULT_OPENCODE_MODEL_ID}" is unavailable after clearing expired credentials`,
-          );
+          throw new OpenCodeAuthHealFailure('fallback_model_unavailable');
         }
         state.model = DEFAULT_OPENCODE_MODEL_ID;
+        retryModel = parseModelIdentity(DEFAULT_OPENCODE_MODEL_ID);
+      }
+      if (retryModel && retryModel.providerID !== (turnParams.frozenProviderId ?? 'opencode')) {
+        throw new OpenCodeAuthHealFailure('model_provider_switched');
       }
       this.emitSessionInfo(state);
 
-      const retryModel = parseModelIdentity(state.model) ?? turnParams.model;
       const retryMessageId = openCodeAuthHealRetryMessageId(state.providerSessionId, turnParams.messageId);
       state.deliveryMessageId = retryMessageId;
       state.currentMessageId = null;
@@ -3208,46 +3602,61 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       state.lastUsageMessageId = null;
 
       this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
-      state.authHealPhase = 'retry-dispatched';
-      state.authHealRetryAcked = false;
-      state.authHealInFlight = false;
 
-      await this.submitPromptWithAcceptanceCheck(
-        state,
-        healGeneration,
-        {
-          messageId: retryMessageId,
-          ...(retryModel ? { model: retryModel } : {}),
-          ...(turnParams.variant ? { variant: turnParams.variant } : {}),
-          ...(turnParams.system ? { system: turnParams.system } : {}),
-          parts: turnParams.parts,
-        },
-        healAbort.signal,
-        false,
-      );
+      if (hasLiveProviderSwitchedAway()) {
+        throw new OpenCodeAuthHealFailure('model_provider_switched');
+      }
+
+      try {
+        await this.submitPromptWithAcceptanceCheck(
+          state,
+          healGeneration,
+          {
+            messageId: retryMessageId,
+            ...(retryModel ? { model: retryModel } : {}),
+            ...(turnParams.variant ? { variant: turnParams.variant } : {}),
+            ...(turnParams.system ? { system: turnParams.system } : {}),
+            parts: turnParams.parts,
+          },
+          healAbort.signal,
+          false,
+        );
+      } catch (submitErr) {
+        if (aborted()) return 'aborted';
+        throw new OpenCodeAuthHealFailure('retry_failed', {
+          httpStatus: errorHttpStatus(submitErr),
+        });
+      }
       if (aborted()) return 'aborted';
-      state.authHealRetryAcked = true;
+      if (state.authHealPhase === 'preparing') {
+        state.authHealPhase = 'retry-dispatched';
+      }
+      state.authHealInFlight = false;
       return 'healed';
     } catch (healError) {
       state.authHealInFlight = false;
       state.authHealPhase = 'none';
       if (aborted()) return 'aborted';
-      const secrets = [...state.extraRedactionSecrets];
-      const activeEnvKey = this.getEffectiveOpenCodeApiKey();
-      if (activeEnvKey) secrets.push(activeEnvKey);
-      const healMsg = redactSecretText(errorMessage(healError), secrets);
-      const rawMsg = redactSecretText(errorMessage(rawError), secrets);
-      const formatted = activeEnvKey
-        ? providerError(
-          PROVIDER_ERROR_CODES.AUTH_FAILED,
-          `OPENCODE_API_KEY environment variable is active and expired (${rawMsg}); stored credentials in auth.json were preserved (${healMsg}). Unset or update OPENCODE_API_KEY and retry.`,
-          false,
-        )
-        : providerError(
-          PROVIDER_ERROR_CODES.AUTH_FAILED,
-          `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) is expired or invalid and automatic recovery failed (${healMsg}; original: ${rawMsg}). Check OPENCODE_API_KEY or re-authenticate OpenCode (\`opencode auth login\`).`,
-          false,
+      if (healError instanceof OpenCodeAuthHealFailure && healError.reasonCode === 'model_provider_switched') {
+        const cancelledErr = providerError(
+          PROVIDER_ERROR_CODES.CANCELLED,
+          'OpenCode recovery cancelled because the session provider was switched mid-recovery.',
+          true,
         );
+        if (returnErrorInsteadOfFailOnce) return cancelledErr;
+        this.failOnce(state, cancelledErr);
+        return cancelledErr;
+      }
+      const boundEnvKey = turnParams.runtimeOpenCodeApiKey;
+      const healFailure = healError instanceof OpenCodeAuthHealFailure ? healError : undefined;
+      const rawStatus = errorHttpStatus(rawError);
+      const formatted = this.formatSafeExpiredAuthError({
+        envActive: Boolean(boundEnvKey),
+        httpStatus: rawStatus ?? healFailure?.httpStatus ?? errorHttpStatus(healError),
+        reasonCode: healFailure?.reasonCode ?? 'retry_failed',
+        credType: healFailure?.credType,
+        postHeal: true,
+      });
       if (returnErrorInsteadOfFailOnce) return formatted;
       this.failOnce(state, formatted);
       return formatted;
@@ -3307,12 +3716,13 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     operation: string,
     sessionProviderId?: string,
     extraSecrets: readonly string[] = [],
+    runtimeOpenCodeApiKey?: string,
   ): ProviderError {
     if (error && typeof error === 'object' && 'code' in error && 'recoverable' in error && 'message' in error) {
       return error as ProviderError;
     }
     const status = errorHttpStatus(error);
-    const activeEnvKey = this.getEffectiveOpenCodeApiKey();
+    const activeEnvKey = runtimeOpenCodeApiKey ?? this.getProviderActiveOpenCodeApiKey();
     const secrets = activeEnvKey ? [...extraSecrets, activeEnvKey] : [...extraSecrets];
     const message = redactSecretText(errorMessage(error), secrets);
     const lower = message.toLowerCase();
@@ -3324,21 +3734,17 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       );
     }
     if (isExpiredOpenCodeAuthError(error, sessionProviderId)) {
-      if (activeEnvKey) {
-        return providerError(
-          PROVIDER_ERROR_CODES.AUTH_FAILED,
-          `OpenCode API key in OPENCODE_API_KEY environment variable is expired (${message}); stored credentials in auth.json were preserved. Unset or update OPENCODE_API_KEY without modifying other provider credentials.`,
-          false,
-        );
-      }
-      return providerError(
-        PROVIDER_ERROR_CODES.AUTH_FAILED,
-        `OpenCode API key stored in auth.json (~/.local/share/opencode/auth.json) is expired (${message}). If OPENCODE_API_KEY is unset, run \`opencode auth login\` (or clear the stored "opencode" entry) without modifying other provider credentials.`,
-        false,
-      );
+      return this.formatSafeExpiredAuthError({
+        envActive: Boolean(activeEnvKey),
+        httpStatus: status,
+      });
     }
     if (lower.includes('providerautherror') || lower.includes('unauthorized') || lower.includes('authentication') || status === 401 || status === 403 || lower.includes('401')) {
-      return providerError(PROVIDER_ERROR_CODES.AUTH_FAILED, `OpenCode ${operation} failed: ${message}`, false);
+      return providerError(
+        PROVIDER_ERROR_CODES.AUTH_FAILED,
+        `OpenCode ${operation} authentication failed${status !== undefined ? ` (HTTP ${status})` : ''}. Check provider credentials and retry.`,
+        false,
+      );
     }
     if ((lower.includes('rate') && lower.includes('limit')) || lower.includes('free usage limit') || status === 429 || lower.includes('429')) {
       return providerError(PROVIDER_ERROR_CODES.RATE_LIMITED, `OpenCode ${operation} failed: ${message}`, true);

@@ -3,7 +3,12 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, st
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OpenCodeV1CliProvider, openCodeV1RuntimeHooks } from '../../src/agent/providers/opencode-v1-compat.js';
+import {
+  OpenCodeV1CliProvider,
+  openCodeAuthStoreHooks,
+  openCodeV1RuntimeHooks,
+} from '../../src/agent/providers/opencode-v1-compat.js';
+import logger from '../../src/util/logger.js';
 import { resetOpenCodeCliCache } from '../../src/agent/providers/opencode-cli.js';
 import { DEFAULT_OPENCODE_MODEL_ID } from '../../src/shared/models/options.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
@@ -63,6 +68,7 @@ function makeFakeExecutable(dir: string, name: string, script = '#!/bin/sh\necho
 describe('OpenCodeV1CliProvider expired API key self-healing', () => {
   const tempDirs: string[] = [];
   const originalV1Start = openCodeV1RuntimeHooks.start;
+  const originalStoreHooks = { ...openCodeAuthStoreHooks };
   let savedXdg: string | undefined;
   let savedOpenCodeApiKey: string | undefined;
 
@@ -87,48 +93,61 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     paidClaudeBeforeHeal?: boolean;
   }) {
     const queues: Array<ReturnType<typeof createAsyncQueue<Record<string, any>>>> = [];
+    const queueBySessionId = new Map<string, ReturnType<typeof createAsyncQueue<Record<string, any>>>>();
     const promptCalls: Array<Record<string, any>> = [];
+    const recoveryPromptCalls: Array<Record<string, any>> = [];
     let paidClaudeAvailable = options?.paidClaudeBeforeHeal ?? false;
     let sessionSeq = 0;
+    let startCalls = 0;
+
+    const baseSessionCreate = vi.fn(async () => ({ data: { id: `oc-v1-heal-ses-${++sessionSeq}`, title: 'heal-test' } }));
+    const baseSessionGet = vi.fn(async (opts?: { path?: { id?: string } }) => ({ data: { id: opts?.path?.id ?? 'oc-v1-heal-ses-1' } }));
+    const baseSessionMessages = vi.fn(async () => ({ data: [] }));
+    const baseSessionPrompt = vi.fn(async (opts: Record<string, any>) => {
+      recoveryPromptCalls.push(opts);
+      return { data: {} };
+    });
+    const baseSessionPromptAsync = vi.fn(async (opts: Record<string, any>) => {
+      promptCalls.push(opts);
+      return { data: undefined };
+    });
+    const baseProviderList = vi.fn(async () => ({
+      data: {
+        connected: ['opencode', 'minimax'],
+        default: { opencode: 'big-pickle', minimax: 'MiniMax-M2.5' },
+        all: [
+          {
+            id: 'opencode',
+            name: 'OpenCode Zen',
+            models: {
+              ...(paidClaudeAvailable ? { 'paid-claude': { id: 'paid-claude', name: 'Paid Claude' } } : {}),
+              'big-pickle': { id: 'big-pickle', name: 'Big Pickle', limit: { context: 200_000 } },
+            },
+          },
+          {
+            id: 'minimax',
+            name: 'MiniMax',
+            models: {
+              'MiniMax-M2.5': { id: 'MiniMax-M2.5', name: 'MiniMax M2.5' },
+            },
+          },
+        ],
+      },
+    }));
 
     const client: any = {
       session: {
-        create: vi.fn(async () => ({ data: { id: `oc-v1-heal-ses-${++sessionSeq}`, title: 'heal-test' } })),
-        get: vi.fn(async (opts?: { path?: { id?: string } }) => ({ data: { id: opts?.path?.id ?? 'oc-v1-heal-ses-1' } })),
+        create: baseSessionCreate,
+        get: baseSessionGet,
         list: vi.fn(async () => ({ data: [] })),
         message: vi.fn(async () => ({ data: null })),
-        messages: vi.fn(async () => ({ data: [] })),
-        prompt: vi.fn(async () => ({ data: {} })),
-        promptAsync: vi.fn(async (opts: Record<string, any>) => {
-          promptCalls.push(opts);
-          return { data: undefined };
-        }),
+        messages: baseSessionMessages,
+        prompt: baseSessionPrompt,
+        promptAsync: baseSessionPromptAsync,
         abort: vi.fn(async () => ({ data: true })),
       },
       provider: {
-        list: vi.fn(async () => ({
-          data: {
-            connected: ['opencode', 'minimax'],
-            default: { opencode: 'big-pickle', minimax: 'MiniMax-M2.5' },
-            all: [
-              {
-                id: 'opencode',
-                name: 'OpenCode Zen',
-                models: {
-                  ...(paidClaudeAvailable ? { 'paid-claude': { id: 'paid-claude', name: 'Paid Claude' } } : {}),
-                  'big-pickle': { id: 'big-pickle', name: 'Big Pickle', limit: { context: 200_000 } },
-                },
-              },
-              {
-                id: 'minimax',
-                name: 'MiniMax',
-                models: {
-                  'MiniMax-M2.5': { id: 'MiniMax-M2.5', name: 'MiniMax M2.5' },
-                },
-              },
-            ],
-          },
-        })),
+        list: baseProviderList,
       },
       event: {
         subscribe: vi.fn(async () => {
@@ -141,63 +160,67 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     };
 
     if (options?.withInstanceDispose) {
-      let startCalls = 0;
       client.instance = {
         dispose: vi.fn(async () => ({ data: true })),
       };
-      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
-        startCalls += 1;
-        const myQueues: Array<ReturnType<typeof createAsyncQueue<Record<string, any>>>> = [];
-        // On session runtime reconnect (#3+: connect=1, createSession=2, restartSessionRuntime=3),
-        // simulate fresh server process reading the cleaned auth store (paid-claude gone, big-pickle intact).
-        if (startCalls >= 3) {
-          paidClaudeAvailable = false;
-        }
-        opts.signal.addEventListener('abort', () => {
-          myQueues.forEach((q) => q.close());
-        }, { once: true });
-        const scopedClient = {
-          ...client,
-          event: {
-            subscribe: vi.fn(async () => {
-              const q = createAsyncQueue<Record<string, any>>();
-              queues.push(q);
-              myQueues.push(q);
-              return { stream: q.stream };
-            }),
-          },
-        };
-        return {
-          client: scopedClient,
-          server: {
-            url: `http://127.0.0.1:${42900 + startCalls}`,
-            close: vi.fn(async () => {
-              myQueues.forEach((q) => q.close());
-            }),
-          },
-        };
-      });
-    } else {
-      openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
-        opts.signal.addEventListener('abort', () => {
-          queues.forEach((q) => q.close());
-        }, { once: true });
-        return {
-          client,
-          server: {
-            url: 'http://127.0.0.1:42900',
-            close: vi.fn(async () => {
-              queues.forEach((q) => q.close());
-            }),
-          },
-        };
-      });
     }
+
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      startCalls += 1;
+      const myQueues: Array<ReturnType<typeof createAsyncQueue<Record<string, any>>>> = [];
+      let myLastQueue: ReturnType<typeof createAsyncQueue<Record<string, any>>> | undefined;
+      if (options?.withInstanceDispose && startCalls >= 3) {
+        paidClaudeAvailable = false;
+      }
+      opts.signal.addEventListener('abort', () => {
+        myQueues.forEach((q) => q.close());
+      }, { once: true });
+      const scopedSession = {
+        ...client.session,
+        create: async (...args: any[]) => {
+          const res = await client.session.create(...args);
+          const id = res?.data?.id;
+          if (id && myLastQueue) queueBySessionId.set(id, myLastQueue);
+          return res;
+        },
+        get: async (getOpts?: any, ...rest: any[]) => {
+          const res = await client.session.get(getOpts, ...rest);
+          const id = res?.data?.id ?? getOpts?.path?.id;
+          if (id && myLastQueue) queueBySessionId.set(id, myLastQueue);
+          return res;
+        },
+      };
+      const scopedClient: any = {
+        ...client,
+        session: scopedSession,
+        event: {
+          subscribe: vi.fn(async () => {
+            const q = createAsyncQueue<Record<string, any>>();
+            queues.push(q);
+            myQueues.push(q);
+            myLastQueue = q;
+            return { stream: q.stream };
+          }),
+        },
+      };
+      return {
+        client: scopedClient,
+        server: {
+          url: `http://127.0.0.1:${42900 + startCalls}`,
+          close: vi.fn(async () => {
+            myQueues.forEach((q) => q.close());
+          }),
+        },
+      };
+    });
 
     return {
       client,
       promptCalls,
+      recoveryPromptCalls,
+      getStartCalls: () => startCalls,
       getActiveQueue: () => queues.at(-1)!,
+      getQueueForSession: (sessionId: string) => queueBySessionId.get(sessionId)!,
       getAllQueues: () => queues,
       setPaidClaudeAvailable: (val: boolean) => { paidClaudeAvailable = val; },
     };
@@ -212,6 +235,7 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
 
   afterEach(() => {
     openCodeV1RuntimeHooks.start = originalV1Start;
+    Object.assign(openCodeAuthStoreHooks, originalStoreHooks);
     if (savedXdg === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = savedXdg;
     if (savedOpenCodeApiKey === undefined) delete process.env.OPENCODE_API_KEY;
@@ -396,7 +420,8 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
     expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({ minimax: { type: 'api', key: 'sk-keep-minimax' } });
 
-    q.push({
+    const q2 = h.getActiveQueue();
+    q2.push({
       type: 'message.updated',
       properties: {
         info: {
@@ -409,11 +434,11 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
         },
       },
     });
-    q.push({
+    q2.push({
       type: 'message.part.updated',
       properties: { part: { id: 'p-2', sessionID: 'oc-v1-heal-ses-1', messageID: 'msg-ok-2', type: 'text', text: 'Recovered via msg.updated' } },
     });
-    q.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
     await vi.waitFor(() => expect(completes).toEqual(['Recovered via msg.updated']));
 
     // Case 2: promptAsync throws 401 api_key_expired directly during send()
@@ -435,7 +460,8 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     expect(h.promptCalls).toHaveLength(4);
     expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({ minimax: { type: 'api', key: 'sk-keep-minimax' } });
 
-    q.push({
+    const q3 = h.getActiveQueue();
+    q3.push({
       type: 'message.updated',
       properties: {
         info: {
@@ -448,11 +474,11 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
         },
       },
     });
-    q.push({
+    q3.push({
       type: 'message.part.updated',
       properties: { part: { id: 'p-3', sessionID: 'oc-v1-heal-ses-1', messageID: 'msg-ok-3', type: 'text', text: 'Recovered prompt throw' } },
     });
-    q.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    q3.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
     await vi.waitFor(() => expect(completes).toEqual(['Recovered via msg.updated', 'Recovered prompt throw']));
     expect(errors).toEqual([]);
     await provider.disconnect();
@@ -609,12 +635,12 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     // 1. Retry also fails with 401 -> strictly 1 retry (2 prompt calls total) and actionable stored-auth message
     const r1 = await provider.createSession({ sessionKey: 'v1-cap', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
     await provider.send(r1, 'cap check');
-    h.getActiveQueue().push({
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
       type: 'session.error',
       properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired sk-cap-1' } },
     });
     await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
-    h.getActiveQueue().push({
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
       type: 'session.error',
       properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired still fails' } },
     });
@@ -629,7 +655,7 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     const malformed = '{not-valid-json';
     writeTempAuthStore(xdg, malformed);
     await provider.send(r1, 'malformed check');
-    h.getActiveQueue().push({
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
       type: 'session.error',
       properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
     });
@@ -643,7 +669,7 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     const listGate = deferred<any>();
     await provider.send(r1, 'cancel mid-heal');
     h.client.provider.list.mockImplementationOnce(() => listGate.promise);
-    h.getActiveQueue().push({
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
       type: 'session.error',
       properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
     });
@@ -784,14 +810,12 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
 
     await p1.connect({ binaryPath: v1Bin });
     const r1 = await p1.createSession({ sessionKey: 'conc-1', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
-    const q1 = h.getActiveQueue();
     await p2.connect({ binaryPath: v1Bin });
     const r2 = await p2.createSession({ sessionKey: 'conc-2', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
-    const q2 = h.getActiveQueue();
 
     await Promise.all([p1.send(r1, 'conc turn 1'), p2.send(r2, 'conc turn 2')]);
-    q1.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } } });
-    q2.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-2', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } } });
+    h.getQueueForSession('oc-v1-heal-ses-1').push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } } });
+    h.getQueueForSession('oc-v1-heal-ses-2').push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-2', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } } });
 
     await vi.waitFor(() => expect(h.promptCalls).toHaveLength(4));
     expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({
@@ -800,12 +824,14 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     });
     expect(statSync(authPath).mode & 0o777).toBe(0o600);
 
-    q1.push({ type: 'message.updated', properties: { info: { id: 'm-c1', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[2]!.body.messageID, role: 'assistant' } } });
-    q1.push({ type: 'message.part.updated', properties: { part: { id: 'p-c1', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-c1', type: 'text', text: 'CONC_1' } } });
-    q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
-    q2.push({ type: 'message.updated', properties: { info: { id: 'm-c2', sessionID: 'oc-v1-heal-ses-2', parentID: h.promptCalls[3]!.body.messageID, role: 'assistant' } } });
-    q2.push({ type: 'message.part.updated', properties: { part: { id: 'p-c2', sessionID: 'oc-v1-heal-ses-2', messageID: 'm-c2', type: 'text', text: 'CONC_2' } } });
-    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-2' } });
+    const q1After = h.getQueueForSession('oc-v1-heal-ses-1');
+    const q2After = h.getQueueForSession('oc-v1-heal-ses-2');
+    q1After.push({ type: 'message.updated', properties: { info: { id: 'm-c1', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[2]!.body.messageID, role: 'assistant' } } });
+    q1After.push({ type: 'message.part.updated', properties: { part: { id: 'p-c1', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-c1', type: 'text', text: 'CONC_1' } } });
+    q1After.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    q2After.push({ type: 'message.updated', properties: { info: { id: 'm-c2', sessionID: 'oc-v1-heal-ses-2', parentID: h.promptCalls[3]!.body.messageID, role: 'assistant' } } });
+    q2After.push({ type: 'message.part.updated', properties: { part: { id: 'p-c2', sessionID: 'oc-v1-heal-ses-2', messageID: 'm-c2', type: 'text', text: 'CONC_2' } } });
+    q2After.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-2' } });
     await vi.waitFor(() => expect([c1, c2]).toEqual([['CONC_1'], ['CONC_2']]));
 
     // 2. endSession mid-heal aborts cleanly without dispatching orphan retry
@@ -813,7 +839,7 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     const gate = deferred<any>();
     await p1.send(r1, 'close mid-heal');
     h.client.provider.list.mockImplementationOnce(() => gate.promise);
-    q1.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } } });
+    h.getQueueForSession('oc-v1-heal-ses-1').push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } } });
     await vi.waitFor(() => expect(h.client.provider.list).toHaveBeenCalledTimes(4));
     await p1.endSession(r1);
     gate.resolve({ data: { connected: ['opencode'], default: { opencode: 'big-pickle' }, all: [{ id: 'opencode', name: 'OpenCode', models: { 'big-pickle': { id: 'big-pickle' } } }] } });
@@ -822,5 +848,418 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
 
     await p1.disconnect();
     await p2.disconnect();
+  });
+
+  it('P0-1 counterexample: real opencode 1.18.4 CLI across 2 turns + bound runtime env never deletes newer B when runtime cached A', async () => {
+    const realBin = existsSync('/opt/homebrew/bin/opencode')
+      ? '/opt/homebrew/bin/opencode'
+      : '/home/dev/.opencode/bin/opencode';
+    if (existsSync(realBin)) {
+      const root = mkTemp('oc-v1-real-2turn-');
+      const xdg = join(root, 'xdg');
+      const authPath = writeTempAuthStore(xdg, {
+        opencode: { type: 'api', key: 'sk-turn1-cached-a' },
+        minimax: { type: 'api', key: 'sk-keep-mm-2turn' },
+      });
+
+      const seenAuths: string[] = [];
+      let rejectKeyA = false;
+      const upstream = createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { if (body.length < 400) body += c.toString(); });
+        req.on('end', () => {
+          const auth = req.headers.authorization ?? '';
+          seenAuths.push(auth);
+          if (rejectKeyA && auth === 'Bearer sk-turn1-cached-a') {
+            res.statusCode = 401;
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ error: { type: 'api_key_expired', message: 'Key A expired' } }));
+            return;
+          }
+          if (req.url?.includes('/responses')) {
+            res.statusCode = 200;
+            res.setHeader('content-type', 'text/event-stream');
+            res.end([
+              `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_2t', status: 'in_progress' } })}\n\n`,
+              `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { id: 'item_2t', type: 'message', role: 'assistant', status: 'in_progress', content: [] } })}\n\n`,
+              `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', item_id: 'item_2t', output_index: 0, content_index: 0, delta: `OK:${auth}` })}\n\n`,
+              `event: response.output_text.done\ndata: ${JSON.stringify({ type: 'response.output_text.done', item_id: 'item_2t', output_index: 0, content_index: 0, text: `OK:${auth}` })}\n\n`,
+              `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_2t', status: 'completed', usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 } } })}\n\n`,
+            ].join(''));
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('content-type', 'text/event-stream');
+          res.end([
+            `data: ${JSON.stringify({ id: 'chatcmpl_2t', object: 'chat.completion.chunk', model: 'big-pickle', choices: [{ index: 0, delta: { role: 'assistant', content: `OK:${auth}` }, finish_reason: null }] })}\n\n`,
+            `data: ${JSON.stringify({ id: 'chatcmpl_2t', object: 'chat.completion.chunk', model: 'big-pickle', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } })}\n\n`,
+            'data: [DONE]\n\n',
+          ].join(''));
+        });
+      });
+      await new Promise<void>((res) => upstream.listen(0, '127.0.0.1', () => res()));
+      const addr = upstream.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      writeFileSync(join(root, 'opencode.json'), JSON.stringify({
+        $schema: 'https://opencode.ai/config.json',
+        provider: { opencode: { options: { baseURL: `http://127.0.0.1:${port}/v1` } } },
+      }), 'utf8');
+
+      const realProvider = new OpenCodeV1CliProvider({
+        binaryPath: realBin,
+        env: { ...process.env, XDG_DATA_HOME: xdg },
+      });
+      const completes: string[] = [];
+      const errors: any[] = [];
+      realProvider.onComplete((_sid, msg) => completes.push(msg.content));
+      realProvider.onError((_sid, err) => errors.push(err));
+      try {
+        await realProvider.connect({ binaryPath: realBin });
+        const route = await realProvider.createSession({ sessionKey: 'v1-real-2t', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+        // Turn 1 runs and causes running opencode serve to cache Key A in memory
+        await realProvider.send(route, 'turn 1 with A');
+        await vi.waitFor(() => expect(completes).toHaveLength(1), { timeout: 15_000 });
+        expect(seenAuths.at(-1)).toBe('Bearer sk-turn1-cached-a');
+
+        // Between turns: A expires upstream and user replaces auth.json on disk with valid Key B
+        rejectKeyA = true;
+        writeTempAuthStore(xdg, {
+          opencode: { type: 'api', key: 'sk-turn2-valid-b' },
+          minimax: { type: 'api', key: 'sk-keep-mm-2turn' },
+        });
+
+        await realProvider.send(route, 'turn 2 with B');
+        await vi.waitFor(() => expect(completes).toHaveLength(2), { timeout: 15_000 });
+        expect(errors).toEqual([]);
+        expect(seenAuths.at(-1)).toBe('Bearer sk-turn2-valid-b');
+        expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({
+          opencode: { type: 'api', key: 'sk-turn2-valid-b' },
+          minimax: { type: 'api', key: 'sk-keep-mm-2turn' },
+        });
+      } finally {
+        await realProvider.disconnect();
+        await new Promise<void>((res) => upstream.close(() => res()));
+      }
+    }
+
+    // Runtime-captured OPENCODE_API_KEY takes precedence over post-spawn mutations to process.env
+    const root2 = mkTemp('oc-v1-env-bound-');
+    const xdg2 = join(root2, 'xdg');
+    const authPath2 = writeTempAuthStore(xdg2, { opencode: { type: 'api', key: 'sk-disk-keep-env' } });
+    const v1Bin = makeFakeExecutable(join(root2, 'bin'), 'opencode');
+    const h = makeV1Harness();
+    process.env.XDG_DATA_HOME = xdg2;
+    process.env.OPENCODE_API_KEY = 'sk-inherited-at-spawn';
+    const provider2 = new OpenCodeV1CliProvider({ binaryPath: v1Bin });
+    const errs2: any[] = [];
+    provider2.onError((_sid, err) => errs2.push(err));
+    await provider2.connect({ binaryPath: v1Bin });
+    const rEnv = await provider2.createSession({ sessionKey: 'v1-env-bound', cwd: root2, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    // Mutate parent process.env AFTER child server already inherited OPENCODE_API_KEY
+    delete process.env.OPENCODE_API_KEY;
+    await provider2.send(rEnv, 'after parent env deleted');
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(errs2).toHaveLength(1));
+    expect(errs2[0].message).toContain('OPENCODE_API_KEY');
+    expect(JSON.parse(readFileSync(authPath2, 'utf8'))).toEqual({ opencode: { type: 'api', key: 'sk-disk-keep-env' } });
+    await provider2.disconnect();
+  }, 25_000);
+
+  it('P0-2 counterexample: aborts rename on cancel during temp write, preserves concurrent opencode+sibling edits, and rejects non-object snapshots', async () => {
+    const root = mkTemp('oc-v1-toctou-');
+    const xdg = join(root, 'xdg');
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness();
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const errors: any[] = [];
+    const completes: string[] = [];
+    provider.onError((_s, e) => errors.push(e));
+    provider.onComplete((_s, m) => completes.push(m.content));
+    await provider.connect({ binaryPath: v1Bin });
+
+    // 1. Intercept writeFile during temp prep: update opencode & minimax AND cancel -> renameSync never called, updates preserved
+    const authPath = writeTempAuthStore(xdg, {
+      opencode: { type: 'api', key: 'sk-expired-race-1' },
+      minimax: { type: 'api', key: 'sk-mm-v1' },
+    });
+    const r1 = await provider.createSession({ sessionKey: 'v1-race-cancel', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    await provider.send(r1, 'trigger temp write race cancel');
+
+    let renameCallCount = 0;
+    const origRenameSync = openCodeAuthStoreHooks.renameSync;
+    const origWriteFile = openCodeAuthStoreHooks.writeFile;
+    openCodeAuthStoreHooks.renameSync = (...args) => {
+      renameCallCount += 1;
+      return origRenameSync(...args);
+    };
+    const writeGate = deferred<void>();
+    openCodeAuthStoreHooks.writeFile = async (path, data, opts) => {
+      await origWriteFile(path, data, opts);
+      if (path.includes('.auth.json.')) {
+        writeTempAuthStore(xdg, {
+          opencode: { type: 'api', key: 'sk-user-wrote-new' },
+          minimax: { type: 'api', key: 'sk-mm-user-v2' },
+        });
+        await provider.cancel(r1);
+        writeGate.resolve();
+      }
+    };
+
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await writeGate.promise;
+    await vi.waitFor(() => expect(errors.some((e) => e.code === PROVIDER_ERROR_CODES.CANCELLED)).toBe(true));
+    expect(renameCallCount).toBe(0);
+    expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({
+      opencode: { type: 'api', key: 'sk-user-wrote-new' },
+      minimax: { type: 'api', key: 'sk-mm-user-v2' },
+    });
+    openCodeAuthStoreHooks.writeFile = origWriteFile;
+    openCodeAuthStoreHooks.renameSync = origRenameSync;
+
+    // 2. Sibling-only update during writeFile (without opencode changing) preserves sibling update via CAS retry
+    writeTempAuthStore(xdg, {
+      opencode: { type: 'api', key: 'sk-expired-sibling-cas' },
+      minimax: { type: 'api', key: 'sk-mm-before-cas' },
+    });
+    const r2 = await provider.createSession({ sessionKey: 'v1-race-sibling', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    await provider.send(r2, 'trigger sibling CAS');
+    let injectedSiblingUpdate = false;
+    openCodeAuthStoreHooks.writeFile = async (path, data, opts) => {
+      await origWriteFile(path, data, opts);
+      if (!injectedSiblingUpdate && path.includes('.auth.json.')) {
+        injectedSiblingUpdate = true;
+        writeTempAuthStore(xdg, {
+          opencode: { type: 'api', key: 'sk-expired-sibling-cas' },
+          minimax: { type: 'api', key: 'sk-mm-updated-during-write' },
+        });
+      }
+    };
+    h.getQueueForSession('oc-v1-heal-ses-2').push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-2', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(3));
+    expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({
+      minimax: { type: 'api', key: 'sk-mm-updated-during-write' },
+    });
+    openCodeAuthStoreHooks.writeFile = origWriteFile;
+
+    // 3. Prior non-object opencode entry -> replaced with { type: 'api' } mid-turn -> never deleted
+    writeTempAuthStore(xdg, { opencode: 'corrupted-non-object-string', minimax: { type: 'api', key: 'sk-mm' } });
+    const r3 = await provider.createSession({ sessionKey: 'v1-non-obj', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    await provider.send(r3, 'trigger non-object check');
+    writeTempAuthStore(xdg, {
+      opencode: { type: 'api', key: 'sk-written-after-non-object' },
+      minimax: { type: 'api', key: 'sk-mm' },
+    });
+    h.getQueueForSession('oc-v1-heal-ses-3').push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-3', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(5));
+    expect(JSON.parse(readFileSync(authPath, 'utf8'))).toEqual({
+      opencode: { type: 'api', key: 'sk-written-after-non-object' },
+      minimax: { type: 'api', key: 'sk-mm' },
+    });
+
+    await provider.disconnect();
+  });
+
+  it('P0-3 counterexample: isolates old SSE events & stop-proof even without instance.dispose, reconciles idle via messages, and never triggers missing-final after retry', async () => {
+    const root = mkTemp('oc-v1-sse-iso-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-sse-iso-1' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ withInstanceDispose: false });
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    const errors: any[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+    provider.onError((_s, e) => errors.push(e));
+    await provider.connect({ binaryPath: v1Bin });
+
+    const r1 = await provider.createSession({ sessionKey: 'v1-sse-iso', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    const q1 = h.getQueueForSession('oc-v1-heal-ses-1');
+    await provider.send(r1, 'trigger sse isolation');
+    const firstMsgId = h.promptCalls[0]!.body.messageID as string;
+
+    // Hold Attempt-2 promptAsync so we can inject stale events before & after ACK
+    const prompt2Gate = deferred<void>();
+    h.client.session.promptAsync.mockImplementationOnce(async (opts: Record<string, any>) => {
+      h.promptCalls.push(opts);
+      await prompt2Gate.promise;
+      return { data: undefined };
+    });
+
+    q1.push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', messageID: firstMsgId, error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+
+    // Wait for Attempt 2 promptAsync to start (runtime already restarted onto a new SSE stream despite no instance.dispose)
+    await vi.waitFor(() => expect(h.promptCalls).toHaveLength(2));
+    expect(h.getStartCalls()).toBeGreaterThanOrEqual(3);
+    const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+    expect(q2).not.toBe(q1);
+
+    // Push late stale events on OLD queue q1 AND pre-ACK events on NEW queue q2 during preparing
+    q1.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 500, message: 'late old stream error' } } });
+    q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    q2.push({ type: 'session.error', properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 500, message: 'premature pre-ack error' } } });
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(errors).toEqual([]);
+    expect(completes).toEqual([]);
+    expect(h.recoveryPromptCalls).toEqual([]);
+
+    // Resolve prompt2 -> enters retry-dispatched. Push stale session.idle BEFORE any Attempt-2 assistant message exists
+    prompt2Gate.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(h.client.session.messages).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(completes).toEqual([]);
+    expect(errors).toEqual([]);
+    expect(h.recoveryPromptCalls).toEqual([]);
+
+    // Now Attempt-2 assistant completes with empty content -> MUST fail cleanly WITHOUT sending missing-final recovery prompt
+    const retryMsgId = h.promptCalls[1]!.body.messageID as string;
+    q2.push({
+      type: 'message.updated',
+      properties: { info: { id: 'msg-retry-empty', sessionID: 'oc-v1-heal-ses-1', parentID: retryMsgId, role: 'assistant', finish: 'stop' } },
+    });
+    q2.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0].code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+    expect(h.recoveryPromptCalls).toEqual([]);
+
+    await provider.disconnect();
+  });
+
+  it('P0-4 counterexample: freezes opencode turn model/provider and cancels cleanly without sending prompt/attachments to switched provider', async () => {
+    const root = mkTemp('oc-v1-model-freeze-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-freeze-1' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ paidClaudeBeforeHeal: true });
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const errors: any[] = [];
+    const completes: string[] = [];
+    provider.onError((_s, e) => errors.push(e));
+    provider.onComplete((_s, m) => completes.push(m.content));
+    await provider.connect({ binaryPath: v1Bin });
+
+    const r1 = await provider.createSession({ sessionKey: 'v1-freeze', cwd: root, agentId: 'opencode/paid-claude' });
+    const secretFile = join(root, 'secret.txt');
+    writeFileSync(secretFile, 'top-secret', 'utf8');
+    await provider.send(r1, 'sensitive opencode prompt', [{ type: 'file', mime: 'text/plain', daemonPath: secretFile, originalName: 'secret.txt' }]);
+
+    const listGate = deferred<any>();
+    h.client.provider.list.mockImplementationOnce(() => listGate.promise);
+    h.getQueueForSession('oc-v1-heal-ses-1').push({
+      type: 'session.error',
+      properties: { sessionID: 'oc-v1-heal-ses-1', error: { status: 401, code: 'api_key_expired', message: 'api_key_expired' } },
+    });
+
+    await vi.waitFor(() => expect(h.client.provider.list).toHaveBeenCalledTimes(2));
+    // Switch provider mid-heal while listModels(true) is hanging
+    provider.setSessionAgentId(r1, 'minimax/MiniMax-M2.5');
+    listGate.resolve({
+      data: {
+        connected: ['opencode', 'minimax'],
+        default: { opencode: 'big-pickle', minimax: 'MiniMax-M2.5' },
+        all: [
+          { id: 'opencode', name: 'OpenCode', models: { 'big-pickle': { id: 'big-pickle', name: 'Big Pickle' } } },
+          { id: 'minimax', name: 'MiniMax', models: { 'MiniMax-M2.5': { id: 'MiniMax-M2.5', name: 'MiniMax M2.5' } } },
+        ],
+      },
+    });
+
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0].code).toBe(PROVIDER_ERROR_CODES.CANCELLED);
+    // ZERO prompts sent to minimax
+    expect(h.promptCalls).toHaveLength(1);
+    expect(h.promptCalls.some((c) => c.body?.model?.providerID === 'minimax')).toBe(false);
+
+    // Next user turn uses newly selected minimax cleanly
+    await provider.send(r1, 'explicit turn on minimax');
+    expect(h.promptCalls[1]!.body.model).toEqual({ providerID: 'minimax', modelID: 'MiniMax-M2.5' });
+    const qAfter = h.getQueueForSession('oc-v1-heal-ses-1');
+    qAfter.push({ type: 'message.updated', properties: { info: { id: 'm-mm', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[1]!.body.messageID, role: 'assistant' } } });
+    qAfter.push({ type: 'message.part.updated', properties: { part: { id: 'p-mm', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-mm', type: 'text', text: 'MINIMAX_OK' } } });
+    qAfter.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+    await vi.waitFor(() => expect(completes).toEqual(['MINIMAX_OK']));
+
+    await provider.disconnect();
+  });
+
+  it('P0-5 counterexample: zero leakage of short keys, escaped keys, rotated uncollected keys, or startup text in errors and logs', async () => {
+    const root = mkTemp('oc-v1-zero-leak-');
+    const xdg = join(root, 'xdg');
+    const shortKey = 'k1';
+    const escapedKey = 'a"b\\c';
+    const escapedInJson = JSON.stringify(escapedKey).slice(1, -1); // a\"b\\c
+    const uncollectedNewKey = 'sk-rotated-uncollected-xyz';
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: shortKey } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness();
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const errors: any[] = [];
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const errorSpy = vi.spyOn(logger, 'error');
+    provider.onError((_s, e) => errors.push(e));
+
+    try {
+      await provider.connect({ binaryPath: v1Bin });
+      const r1 = await provider.createSession({ sessionKey: 'v1-leak-check', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+      await provider.send(r1, 'trigger leak check');
+
+      // Rotate disk key AFTER preTurnAuthSnapshot was captured so uncollectedNewKey was never sampled
+      writeTempAuthStore(xdg, { opencode: { type: 'api', key: uncollectedNewKey } });
+
+      // Make replacement runtime startup fail with stderr containing shortKey, escapedKey, and uncollectedNewKey
+      const origStart = openCodeV1RuntimeHooks.start;
+      openCodeV1RuntimeHooks.start = vi.fn(async () => {
+        throw new Error(`Server exited with code 1\nServer output: secret=${shortKey} esc=${escapedInJson} raw=${escapedKey} new=${uncollectedNewKey}`);
+      });
+
+      h.getQueueForSession('oc-v1-heal-ses-1').push({
+        type: 'session.error',
+        properties: {
+          sessionID: 'oc-v1-heal-ses-1',
+          error: {
+            name: 'APIError',
+            data: {
+              statusCode: 401,
+              message: `api_key_expired short=${shortKey} esc=${escapedInJson} new=${uncollectedNewKey}`,
+              responseBody: `{"error":{"type":"api_key_expired","key":"${escapedInJson}","extra":"${shortKey}","rotated":"${uncollectedNewKey}"}}`,
+            },
+          },
+        },
+      });
+
+      await vi.waitFor(() => expect(errors).toHaveLength(1));
+      openCodeV1RuntimeHooks.start = origStart;
+
+      const serializedErr = `${errors[0].message}\n${JSON.stringify(errors[0].details ?? {})}`;
+      const serializedLogs = JSON.stringify([warnSpy.mock.calls, errorSpy.mock.calls]);
+      for (const secretFragment of [shortKey, escapedKey, escapedInJson, uncollectedNewKey, 'Server output']) {
+        expect(serializedErr).not.toContain(secretFragment);
+        expect(serializedLogs).not.toContain(secretFragment);
+      }
+      expect(errors[0].code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+      expect(errors[0].message).toContain('HTTP 401');
+      expect(errors[0].message).toContain('auth.json');
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      await provider.disconnect();
+    }
   });
 });
