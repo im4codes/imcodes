@@ -472,8 +472,11 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
   it('emits dynamic CSP frame-src only when COLLABORA_PUBLIC_URL has an external origin', async () => {
     const { db } = createWopiTestDb();
     const storage = new LocalCloudDocStorage(tmpStorageDir);
+    const webDistDir = path.join(tmpStorageDir, 'web-dist');
+    fs.mkdirSync(webDistDir, { recursive: true });
+    fs.writeFileSync(path.join(webDistDir, 'index.html'), '<!DOCTYPE html><html><body>mock</body></html>', 'utf8');
 
-    const sameOriginApp = buildApp(makeEnv(db, tmpStorageDir), { cloudDocStorage: storage });
+    const sameOriginApp = buildApp(makeEnv(db, tmpStorageDir), { cloudDocStorage: storage, webDistDir });
     const sameRes = await sameOriginApp.request('/');
     const sameCsp = sameRes.headers.get('Content-Security-Policy') ?? '';
     expect(sameCsp).toContain("default-src 'self'");
@@ -481,7 +484,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
 
     const externalOriginApp = buildApp(
       makeEnv(db, tmpStorageDir, { COLLABORA_PUBLIC_URL: 'https://collabora.cdn.example.com/subpath' }),
-      { cloudDocStorage: storage },
+      { cloudDocStorage: storage, webDistDir },
     );
     const extRes = await externalOriginApp.request('/');
     const extCsp = extRes.headers.get('Content-Security-Policy') ?? '';

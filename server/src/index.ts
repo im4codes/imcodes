@@ -627,6 +627,8 @@ export interface BuildAppOptions {
   cloudDocStorage?: CloudDocStorage;
   /** Optional static asset cache instance or limits (for focused tests). */
   staticCache?: StaticAssetCache;
+  /** Optional directory containing built web assets (app-build.json, index.html, assets/). Defaults to WEB_DIST. */
+  webDistDir?: string;
 }
 
 /**
@@ -651,6 +653,7 @@ export function buildInternalWopiApp(
 
 export function buildApp(env: Env, options: BuildAppOptions = {}) {
   const app = new Hono<{ Bindings: Env }>();
+  const webDist = options.webDistDir ?? WEB_DIST;
   const staticCache = options.staticCache ?? new StaticAssetCache();
   const durableRemoteDesktopEndpointEligible = createPostgresRemoteDesktopEndpointEligibility({ db: env.DB });
   const unattendedPasswordProofService = options.unattendedPasswordProofService
@@ -915,7 +918,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   });
 
   app.get('/api/app-build', async (c) => {
-    const res = await serveStaticFromCache(c, staticCache, join(WEB_DIST, 'app-build.json'), {
+    const res = await serveStaticFromCache(c, staticCache, join(webDist, 'app-build.json'), {
       immutable: false,
       cacheControlOverride: 'no-store',
     });
@@ -987,7 +990,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
       return c.json({ error: 'not_found' }, 404);
     }
 
-    const filePath = resolveSafeAssetPath(WEB_DIST, reqPath);
+    const filePath = resolveSafeAssetPath(webDist, reqPath);
     if (!filePath) {
       return c.text('Not found', 404);
     }
@@ -1007,7 +1010,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     if (isRemoteDesktopAppAssetPath(reqPath)) return c.text('Not found', 404);
 
     // SPA fallback
-    const fallback = await serveStaticFromCache(c, staticCache, join(WEB_DIST, 'index.html'), {
+    const fallback = await serveStaticFromCache(c, staticCache, join(webDist, 'index.html'), {
       immutable: false,
       extraHeaders: { ...SECURITY_HEADERS },
     });

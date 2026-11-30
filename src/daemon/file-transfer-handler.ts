@@ -507,8 +507,8 @@ function sendDownloadError(
   const response: FileDownloadError = {
     type: 'file.download_error',
     downloadId,
-    message: errMsg === 'file_too_large'
-      ? 'file_too_large'
+    message: errMsg === FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE
+      ? FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE
       : entry?.source === 'local'
         ? sanitizeLocalDownloadError(err)
         : (errMsg.includes('ENOENT') ? 'not_found' : errMsg),
@@ -1448,7 +1448,7 @@ export async function handleFileDownloadStream(cmd: Record<string, unknown>, ser
       ? Math.trunc(rawMaxBytes)
       : null;
     if (maxBytes !== null && target.size > maxBytes) {
-      throw new Error('file_too_large');
+      throw new Error(FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE);
     }
     if (offset > target.size) {
       throw new Error('range_not_satisfiable');
@@ -1485,7 +1485,7 @@ export async function handleFileDownloadStream(cmd: Record<string, unknown>, ser
       for await (const chunk of createReadStream(readPath, offset > 0 ? { start: offset } : undefined)) {
         loaded += (chunk as Buffer).byteLength;
         if (maxBytes !== null && loaded > maxBytes) {
-          throw new Error('file_too_large');
+          throw new Error(FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE);
         }
         if (r2Relay && Date.now() - lastPublished >= R2_RELAY_LIMITS.PROGRESS_INTERVAL_MS) {
           lastPublished = Date.now(); emitProgress();

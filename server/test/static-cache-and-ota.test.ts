@@ -517,4 +517,14 @@ describe('static asset cache, landing cache, path traversal guard, and OTA strea
       expect(cache.retainedByteSum()).toBe(cache.byteSize);
     }
   });
+
+  it('buildApp respects options.webDistDir when provided', async () => {
+    const { buildApp } = indexMod;
+    const customDist = makeTempDir('imcodes-custom-web-dist-');
+    writeFileSync(join(customDist, 'index.html'), '<!DOCTYPE html><html><body>custom</body></html>', 'utf8');
+    const app = buildApp(makeEnv(), { webDistDir: customDist });
+    const res = await app.request('/');
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('<!DOCTYPE html><html><body>custom</body></html>');
+  });
 });
