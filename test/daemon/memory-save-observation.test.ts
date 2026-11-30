@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
@@ -195,7 +196,7 @@ describe('save_observation atomic replacesRef and active state', () => {
 
     const content = JSON.parse((callResult.content[0] as any).text);
     expect(content.status).toBe('error');
-    expect(content.reason).toBe('projection_unavailable');
+    expect(content.reason).toBe(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE);
     // Writer MUST NOT be called!
     expect(mockWriter).not.toHaveBeenCalled();
 
