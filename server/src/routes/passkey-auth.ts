@@ -16,6 +16,7 @@ import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { DOC_RELAY_TICKET_ID_PREFIX, issueAuthNonce, logAuthAudit, scheduleAuthNonceCleanup } from './auth.js';
+import { isSecureCookieRequest, upsertAccountSlotCookie } from './account-slots.js';
 import { z } from 'zod';
 import logger from '../util/logger.js';
 
@@ -55,11 +56,12 @@ async function resolveAuthedUserId(c: Context<HonoEnv>): Promise<string | null> 
   return resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
 }
 
-function setSessionCookies(c: Context<HonoEnv>, accessToken: string, refreshToken: string): void {
-  const isSecure = c.env.NODE_ENV === 'production';
+function setSessionCookies(c: Context<HonoEnv>, userId: string, accessToken: string, refreshToken: string): void {
+  const isSecure = isSecureCookieRequest(c);
   setCookie(c, COOKIE_SESSION, accessToken, { httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600 });
   setCookie(c, 'rcc_refresh', refreshToken, { httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400 });
   setCookie(c, 'rcc_csrf', randomHex(32), { httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400 });
+  upsertAccountSlotCookie(c, userId, refreshToken, isSecure);
 }
 
 /**
@@ -467,7 +469,7 @@ passkeyRoutes.post('/register/complete', async (c) => {
     return { ok: true as const, token };
   });
   if (!sessionTx.ok) return c.json({ error: sessionTx.code }, 403);
-  setSessionCookies(c, sessionTx.token, refreshToken);
+  setSessionCookies(c, userId, sessionTx.token, refreshToken);
 
   return c.json({ ok: true, userId });
 });
@@ -617,7 +619,7 @@ passkeyRoutes.post('/login/complete', async (c) => {
     return { ok: true as const, token };
   });
   if (!sessionTx.ok) return c.json({ error: sessionTx.code }, 403);
-  setSessionCookies(c, sessionTx.token, refreshToken);
+  setSessionCookies(c, user.id, sessionTx.token, refreshToken);
 
   return c.json({ ok: true });
 });

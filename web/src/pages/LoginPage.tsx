@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
 import { useTranslation } from 'react-i18next';
+import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { startRegistration, startAuthentication } from '@simplewebauthn/browser';
 import {
   exchangeNonceWithRetry,
@@ -57,6 +58,13 @@ interface Props {
    * DID stick never flashes this message.
    */
   sessionNotStuck?: boolean;
+  /** True when adding a secondary account while another account session is active. */
+  addAccountMode?: boolean;
+  /** Cancel callback in addAccountMode — must return without tearing down active session. */
+  onCancelAddAccount?: () => void;
+  /** Saved accounts available for 1-click sign-in when currently logged out. */
+  savedAccounts?: SavedAccountInfo[];
+  onQuickSwitchAccount?: (userId: string) => void | Promise<void>;
 }
 
 type LoginMode = 'buttons' | 'register' | 'password' | 'password_register' | 'change_password' | 'forgot_password';
@@ -110,6 +118,10 @@ export function LoginPage({
   showGithub = true,
   emailAuthEnabled: emailAuthEnabledProp,
   sessionNotStuck = false,
+  addAccountMode = false,
+  onCancelAddAccount,
+  savedAccounts = [],
+  onQuickSwitchAccount,
 }: Props) {
   const completeWebLogin = (options?: { markSessionNotStuck?: boolean }) => {
     onLogin?.();
@@ -308,10 +320,18 @@ export function LoginPage({
           if (!attempt.isCurrent()) return;
           const { configureApiKey } = await import('../api.js');
           const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+          const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
           await storeAuthKey(exchanged.apiKey, serverUrl);
           if (!attempt.isCurrent()) return;
           configureApiKey(exchanged.apiKey);
           await storeAuthKeyId(exchanged.keyId, serverUrl);
+          if (!attempt.isCurrent()) return;
+          await storeAccountCredentials({
+            serverUrl,
+            userId: exchanged.userId,
+            apiKey: exchanged.apiKey,
+            keyId: exchanged.keyId,
+          });
           if (!attempt.isCurrent()) return;
           onLoginSuccess?.(exchanged.userId, serverUrl);
           resolved = true;
@@ -323,10 +343,18 @@ export function LoginPage({
         if (!attempt.isCurrent()) return;
         const { configureApiKey } = await import('../api.js');
         const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+        const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
         await storeAuthKey(key, serverUrl);
         if (!attempt.isCurrent()) return;
         configureApiKey(key);
         await storeAuthKeyId(keyId, serverUrl);
+        if (!attempt.isCurrent()) return;
+        await storeAccountCredentials({
+          serverUrl,
+          userId,
+          apiKey: key,
+          keyId,
+        });
         if (!attempt.isCurrent()) return;
         onLoginSuccess?.(userId, serverUrl);
         resolved = true;
@@ -419,10 +447,19 @@ export function LoginPage({
       } else if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
         const { configureApiKey } = await import('../api.js');
         const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+        const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
         await storeAuthKey(res.apiKey, serverUrl);
         if (!attempt.isCurrent()) return;
         configureApiKey(res.apiKey);
         await storeAuthKeyId(res.keyId, serverUrl);
+        if (!attempt.isCurrent()) return;
+        await storeAccountCredentials({
+          serverUrl,
+          userId: res.userId,
+          apiKey: res.apiKey,
+          keyId: res.keyId,
+          username: username.trim() || null,
+        });
         if (!attempt.isCurrent()) return;
         setPendingNativeAccessToken(null);
         if (res.passwordMustChange) {
@@ -514,10 +551,20 @@ export function LoginPage({
       if (native && serverUrl && res.apiKey && res.userId && res.keyId) {
         const { configureApiKey } = await import('../api.js');
         const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+        const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
         await storeAuthKey(res.apiKey, serverUrl);
         if (!attempt.isCurrent()) return;
         configureApiKey(res.apiKey);
         await storeAuthKeyId(res.keyId, serverUrl);
+        if (!attempt.isCurrent()) return;
+        await storeAccountCredentials({
+          serverUrl,
+          userId: res.userId,
+          apiKey: res.apiKey,
+          keyId: res.keyId,
+          username: username.trim() || null,
+          displayName: displayName.trim() || null,
+        });
         if (!attempt.isCurrent()) return;
         onLoginSuccess?.(res.userId, serverUrl!);
       } else {
@@ -615,10 +662,19 @@ export function LoginPage({
         if (res?.apiKey && res.keyId && res.userId) {
           const { apiFetch, configureApiKey } = await import('../api.js');
           const { storeAuthKey, storeAuthKeyId } = await import('../biometric-auth.js');
+          const { storeAccountCredentials } = await import('../biometric-auth-v3.js');
           await storeAuthKey(res.apiKey, serverUrl);
           if (!attempt.isCurrent()) return;
           configureApiKey(res.apiKey);
           await storeAuthKeyId(res.keyId, serverUrl);
+          if (!attempt.isCurrent()) return;
+          await storeAccountCredentials({
+            serverUrl,
+            userId: res.userId,
+            apiKey: res.apiKey,
+            keyId: res.keyId,
+            username: username.trim() || null,
+          });
           if (!attempt.isCurrent()) return;
           setPendingNativeAccessToken(null);
           const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
@@ -661,9 +717,48 @@ export function LoginPage({
           />
           <h1>IM.codes</h1>
           <p class="login-subtitle">
-            {t('login.subtitle')}
+            {addAccountMode ? t('account.add_account_subtitle') : t('login.subtitle')}
           </p>
         </div>
+
+        {addAccountMode && onCancelAddAccount && (
+          <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+            <button
+              type="button"
+              class="btn btn-ghost"
+              data-testid="add-account-cancel-btn"
+              onClick={onCancelAddAccount}
+              disabled={loading}
+              style={{ fontSize: 13 }}
+            >
+              {t('common.cancel')}
+            </button>
+          </div>
+        )}
+
+        {!addAccountMode && savedAccounts.length > 0 && onQuickSwitchAccount && (
+          <div style={{ marginBottom: 16, padding: 10, borderRadius: 8, background: 'rgba(15, 23, 42, 0.6)', border: '1px solid #334155' }}>
+            <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('account.saved_accounts_signin')}</div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {savedAccounts.map((acc) => (
+                <button
+                  key={acc.userId}
+                  type="button"
+                  class="btn btn-secondary"
+                  data-testid={`quick-switch-${acc.userId}`}
+                  disabled={loading}
+                  onClick={() => { void onQuickSwitchAccount(acc.userId); }}
+                  style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}
+                >
+                  <span>{acc.displayName?.trim() || acc.username?.trim() || acc.userId}</span>
+                  {acc.enterprise?.enterpriseName && (
+                    <span style={{ fontSize: 11, color: '#94a3b8' }}>{acc.enterprise.enterpriseName}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {error && (
           <div style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>

@@ -1702,7 +1702,22 @@
     "delete_btn": "Eliminar cuenta",
     "delete_confirm_prompt": "Escribe DELETE para confirmar la eliminacion de la cuenta:",
     "delete_confirm": "Eliminar permanentemente",
-    "delete_error": "Error al eliminar la cuenta. Por favor, intentalo de nuevo."
+    "delete_error": "Error al eliminar la cuenta. Por favor, intentalo de nuevo.",
+    "accounts_title": "Cuentas",
+    "switch_account": "Cambiar de cuenta",
+    "switch_count_hint": "{{count}} cuentas iniciadas",
+    "active_badge": "Activa",
+    "add_account": "Agregar cuenta",
+    "add_account_subtitle": "Inicia sesión para agregar otra cuenta en este servidor",
+    "sign_out": "Cerrar sesión",
+    "sign_out_account": "Cerrar sesión de esta cuenta",
+    "sign_out_all": "Cerrar todas las sesiones",
+    "no_saved_accounts": "No hay cuentas guardadas",
+    "max_accounts_reached": "Máximo de {{max}} cuentas alcanzado",
+    "saved_accounts_signin": "Cuentas guardadas en este servidor",
+    "switch_error_disabled": "La cuenta está deshabilitada o requiere cambiar la contraseña.",
+    "switch_error_expired": "La sesión guardada expiró. Inicia sesión de nuevo.",
+    "switch_error_generic": "Error al cambiar de cuenta. Inténtalo de nuevo."
   },
   "voice": {
     "listening": "Escuchando...",
@@ -2726,7 +2741,8 @@
     "voice_hotwords_hint": "Un término por línea, o erróneo => correcto (máx. 60 términos, 1000 caracteres).",
     "voice_hotwords_count": "{{count}} / {{max}} términos",
     "voice_hotwords_share_toggle": "Enviar palabras clave a dispositivos de voz compartidos por otros",
-    "voice_hotwords_share_desc": "Desactivado por defecto por privacidad. Tus propios dispositivos y el ASR del servidor siempre las reciben."
+    "voice_hotwords_share_desc": "Desactivado por defecto por privacidad. Tus propios dispositivos y el ASR del servidor siempre las reciben.",
+    "accounts_heading": "Cuentas iniciadas"
   },
   "capabilities": {
     "eyebrow": "Capacidades de IA portátiles",

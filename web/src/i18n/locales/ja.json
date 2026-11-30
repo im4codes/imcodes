@@ -1702,7 +1702,22 @@
     "delete_btn": "アカウントを削除",
     "delete_confirm_prompt": "アカウント削除を確認するには DELETE と入力してください：",
     "delete_confirm": "完全に削除",
-    "delete_error": "アカウントの削除に失敗しました。もう一度お試しください。"
+    "delete_error": "アカウントの削除に失敗しました。もう一度お試しください。",
+    "accounts_title": "アカウント",
+    "switch_account": "アカウントを切り替え",
+    "switch_count_hint": "{{count}}件のアカウントにサインイン中",
+    "active_badge": "使用中",
+    "add_account": "アカウントを追加",
+    "add_account_subtitle": "このサーバーに別のアカウントを追加するにはサインインしてください",
+    "sign_out": "サインアウト",
+    "sign_out_account": "このアカウントをサインアウト",
+    "sign_out_all": "すべてのアカウントからサインアウト",
+    "no_saved_accounts": "保存されたアカウントはありません",
+    "max_accounts_reached": "上限（{{max}}件）に達しました",
+    "saved_accounts_signin": "このサーバーの保存済みアカウント",
+    "switch_error_disabled": "アカウントが無効化されているか、パスワード変更が必要です。",
+    "switch_error_expired": "セッションの有効期限が切れました。再度サインインしてください。",
+    "switch_error_generic": "アカウントの切り替えに失敗しました。もう一度お試しください。"
   },
   "voice": {
     "listening": "聞き取り中...",
@@ -2726,7 +2741,8 @@
     "voice_hotwords_hint": "1行に1語、または 誤認識 => 正解（最大60語・1000文字）。",
     "voice_hotwords_count": "{{count}} / {{max}} 語",
     "voice_hotwords_share_toggle": "他人が共有する音声デバイスにキーワードを送信",
-    "voice_hotwords_share_desc": "プライバシー保護のためデフォルトは無効です。自身の端末およびサーバーASRには常に送信されます。"
+    "voice_hotwords_share_desc": "プライバシー保護のためデフォルトは無効です。自身の端末およびサーバーASRには常に送信されます。",
+    "accounts_heading": "サインイン中のアカウント"
   },
   "capabilities": {
     "eyebrow": "ポータブル AI 機能",

@@ -1702,7 +1702,22 @@
     "delete_btn": "删除账号",
     "delete_confirm_prompt": "输入 DELETE 确认删除账号：",
     "delete_confirm": "永久删除",
-    "delete_error": "删除账号失败，请重试。"
+    "delete_error": "删除账号失败，请重试。",
+    "accounts_title": "账号",
+    "switch_account": "切换账号",
+    "switch_count_hint": "已登录 {{count}} 个账号",
+    "active_badge": "当前",
+    "add_account": "添加账号",
+    "add_account_subtitle": "登录以在此服务器上添加另一个账号",
+    "sign_out": "退出登录",
+    "sign_out_account": "退出此账号",
+    "sign_out_all": "退出全部账号",
+    "no_saved_accounts": "暂无已保存账号",
+    "max_accounts_reached": "最多保存 {{max}} 个账号",
+    "saved_accounts_signin": "此服务器已保存的账号",
+    "switch_error_disabled": "该账号已被禁用或需要先修改密码。",
+    "switch_error_expired": "该账号登录凭证已过期，请重新登录。",
+    "switch_error_generic": "切换账号失败，请重试。"
   },
   "voice": {
     "listening": "正在聆听...",
@@ -2726,7 +2741,8 @@
     "voice_hotwords_hint": "每行一个词，或使用 误识词 => 正确词（最多 60 词，1000 字符）。",
     "voice_hotwords_count": "{{count}} / {{max}} 词",
     "voice_hotwords_share_toggle": "向他人共享的语音设备发送项目热词",
-    "voice_hotwords_share_desc": "为保护项目词汇隐私默认关闭；本机、自己账号的共享设备与服务端 ASR 默认发送。"
+    "voice_hotwords_share_desc": "为保护项目词汇隐私默认关闭；本机、自己账号的共享设备与服务端 ASR 默认发送。",
+    "accounts_heading": "已登录账号"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",

@@ -408,6 +408,9 @@ import {
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
 import { WsClient, type P2pWorkflowRequestScope } from './ws-client.js';
 import { configure as configureApi, configureExpectedUserId, apiFetch, onAuthExpired, startProactiveRefresh, stopProactiveRefresh, refreshSessionIfStale, ApiError, configureApiKey, clearApiKey, fetchMe, getApiKey, normalizeLocalWebPreviewPath, listP2pRuns, discoverSharedEntries, openSharedEntry, SharedOpenTimeoutError, listManagedSharesForServer, updateMyServerPrivateDevicePolicy, type SharedEntrySummary, getApiBaseUrl } from './api.js';
+import { fetchAuthAccounts, switchAuthAccount, logoutAuthAccount } from './api/multi-account.js';
+import { AccountSwitcher } from './components/AccountSwitcher.js';
+import { MAX_MULTI_ACCOUNTS, type SavedAccountInfo } from '@shared/multi-account.js';
 import { isNative, getServerUrl, clearServerUrl } from './native.js';
 import { recordPerfRender } from './perf-render-debug.js';
 import { isExpandedMobileViewport, isMobileDevice, subscribeDeviceLayoutChange } from './mobile-device.js';
@@ -418,6 +421,14 @@ import {
   clearAuthKeyId,
   initializeServerScopedAuth,
 } from './biometric-auth.js';
+import {
+  getActiveAccountId,
+  listSavedAccounts,
+  removeSavedAccount,
+  clearAllSavedAccounts,
+  switchActiveAccount,
+  syncSavedAccountProfile,
+} from './biometric-auth-v3.js';
 import {
   initPushNotifications,
   resetPushBadge,
@@ -536,9 +547,15 @@ import {
   type AppUpdateRequiredDetail,
 } from './app-update.js';
 
-async function clearStoredAuthForServer(serverUrl?: string | null): Promise<void> {
+async function clearStoredAuthForServer(serverUrl?: string | null, userId?: string | null): Promise<void> {
   try { await clearAuthKey(serverUrl); } catch { /* local revocation is best-effort */ }
   try { await clearAuthKeyId(serverUrl); } catch { /* local revocation is best-effort */ }
+  if (serverUrl) {
+    const resolvedUserId = userId || await getActiveAccountId(serverUrl).catch(() => null);
+    if (resolvedUserId) {
+      try { await removeSavedAccount(serverUrl, resolvedUserId); } catch { /* local revocation is best-effort */ }
+    }
+  }
 }
 
 const DashboardPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DashboardPage.js')).then((m) => ({ default: m.DashboardPage })));
@@ -1282,6 +1299,7 @@ function InternalMainApp() {
     if (options?.preserveCredentials !== true) {
       clearCachedServerSessions();
     }
+    const activeAuthUserId = authRef.current?.userId ?? null;
     // A shared hash is only a navigation intent. Everything learned under the
     // expired identity is discarded before asynchronous credential cleanup.
     setAuth(null);
@@ -1350,7 +1368,7 @@ function InternalMainApp() {
       // let it settle first so this cleanup is guaranteed to be the last writer.
       await Promise.allSettled([...staleAuthAttempts, stopPushPromise]);
       if (!options?.preserveCredentials) {
-        await clearStoredAuthForServer(options?.credentialServerUrl);
+        await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId);
       }
     } finally {
       releaseCleanupGate();
@@ -4087,6 +4105,42 @@ function InternalMainApp() {
   // Fetch current user info on auth
   const [isDocCollaborator, setIsDocCollaborator] = useState(false);
   const [currentUserMe, setCurrentUserMe] = useState<ClientUserMeResponse | null>(null);
+  const [savedAccounts, setSavedAccounts] = useState<SavedAccountInfo[]>([]);
+  const [maxSavedAccounts, setMaxSavedAccounts] = useState<number>(MAX_MULTI_ACCOUNTS);
+  const [addAccountMode, setAddAccountMode] = useState(false);
+  const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
+  const [accountSwitchError, setAccountSwitchError] = useState<string | null>(null);
+
+  const refreshSavedAccounts = useCallback(async () => {
+    if (isNative()) {
+      const targetUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      if (!targetUrl) {
+        setSavedAccounts([]);
+        return;
+      }
+      const list = await listSavedAccounts(targetUrl).catch(() => [] as SavedAccountInfo[]);
+      setSavedAccounts(list);
+      setMaxSavedAccounts(MAX_MULTI_ACCOUNTS);
+      return;
+    }
+    try {
+      const res = await fetchAuthAccounts();
+      if (Array.isArray(res?.accounts)) {
+        setSavedAccounts(res.accounts);
+        if (typeof res.maxAccounts === 'number' && res.maxAccounts > 0) {
+          setMaxSavedAccounts(res.maxAccounts);
+        }
+      }
+    } catch {
+      // Ignore network/mock failures on auxiliary account slot lookup
+    }
+  }, []);
+
+  useEffect(() => {
+    setAddAccountMode(false);
+    setAccountSwitchError(null);
+  }, [auth?.userId, auth?.baseUrl]);
+
   useEffect(() => {
     if (!auth) {
       setIsAdmin(false);
@@ -4096,6 +4150,9 @@ function InternalMainApp() {
       setUserDisplayName(null);
       setUsername(null);
       setUserHasPassword(false);
+      if (nativeReady) {
+        void refreshSavedAccounts();
+      }
       return;
     }
     fetchMe().then((me) => {
@@ -4105,8 +4162,18 @@ function InternalMainApp() {
       setUserDisplayName(me.display_name);
       setUsername(me.username);
       setUserHasPassword(me.has_password);
+      if (isNative() && auth.baseUrl) {
+        void syncSavedAccountProfile(auth.baseUrl, {
+          userId: me.id,
+          username: me.username,
+          displayName: me.display_name,
+          enterprise: (me as ClientUserMeResponse).enterprise ?? null,
+        }).then(() => refreshSavedAccounts());
+      } else {
+        void refreshSavedAccounts();
+      }
     }).catch(() => {});
-  }, [auth]);
+  }, [auth, nativeReady, refreshSavedAccounts]);
 
   const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
   const canAccessEnterpriseConsole = Boolean(
@@ -8649,9 +8716,7 @@ function InternalMainApp() {
   const sidebarPanelRef = useRef<HTMLDivElement>(null);
   const closeSidebar = useCallback(() => setMobileSidebarOpen(false), []);
 
-  const handleLogout = useCallback(async () => {
-    // User intent to leave is authoritative immediately; a shared-open response
-    // that settles while logout I/O is pending must not restore the old route.
+  const resetVolatileSessionState = useCallback(() => {
     authMutationGenerationRef.current += 1;
     ownedServerEpochRef.current += 1;
     wsAuthoritativeServerEpochRef.current = null;
@@ -8665,28 +8730,16 @@ function InternalMainApp() {
     externalRouteGenerationRef.current += 1;
     externalRouteInFlightKeyRef.current = null;
     setOpeningSharedEntryId(null);
-    if (isNative()) {
-      // Stop native push immediately without waiting on remote key revocation I/O.
-      const stopPushPromise = stopAndroidBackgroundPushOnLogout().catch(() => {});
-      // Native: revoke API key server-side, clear biometric storage
-      const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
-      try {
-        const keyId = await getAuthKeyId(credentialServerUrl);
-        if (keyId) {
-          await apiFetch(`/api/auth/user/me/keys/${keyId}`, { method: 'DELETE' }).catch(() => {});
-        }
-      } catch { /* ignore */ }
-      // Local authority revocation must continue even if Secure Storage is
-      // unavailable. In particular, server switching must never carry the old
-      // in-memory/localStorage identity into ServerSetupPage.
-      await stopPushPromise;
-      await clearStoredAuthForServer(credentialServerUrl);
-      clearApiKey();
-    } else {
-      try {
-        await apiFetch('/api/auth/logout', { method: 'POST' });
-      } catch { /* ignore — clear local state regardless */ }
+    stopProactiveRefresh();
+    if (wsRef.current) {
+      wsRef.current.disconnect();
+      wsRef.current = null;
     }
+    setConnected(false);
+    setConnecting(false);
+    setDaemonOnline(false);
+    setLatencyMs(null);
+    setDaemonStats(null);
     localStorage.removeItem('rcc_auth');
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_server_name');
@@ -8699,8 +8752,6 @@ function InternalMainApp() {
     configureExpectedUserId(null);
     setFileRelayUser(null);
     setServerR2RelayEnabled(false);
-    setAuth(null);
-    authRef.current = null;
     setSharedEntries([]);
     setServers([]);
     ownedServerIdsRef.current = new Set();
@@ -8714,7 +8765,6 @@ function InternalMainApp() {
     setSelectedSharedEntryId(null);
     setSharedReturnServer(null);
     setShowSharedReturnGuide(false);
-    setSharedEntries([]);
     setSharedEntriesError(null);
     setDiscussions([]);
     setRepoContexts(new Map());
@@ -8730,7 +8780,168 @@ function InternalMainApp() {
     clearGlobalTaskModeSessionState();
     setManualDashboard(false);
     setAutoEnteringRecent(false);
-  }, [auth?.baseUrl, nativeServerUrl, setActiveSession]);
+    setIsAdmin(false);
+    setIsDocCollaborator(false);
+    setCurrentUserMe(null);
+    setUserDisplayName(null);
+    setUsername(null);
+    setUserHasPassword(false);
+    setShowSettingsPage(false);
+    setShowAdminPage(false);
+    setShowEnterpriseConsole(false);
+    setShowDiscussionsPage(false);
+    setShowCloudDocs(false);
+    setMobileSidebarOpen(false);
+    setAddAccountMode(false);
+  }, [setActiveSession]);
+
+  const handleLogout = useCallback(async () => {
+    const activeUserId = authRef.current?.userId ?? null;
+    // User intent to leave is authoritative immediately; a shared-open response
+    // that settles while logout I/O is pending must not restore the old route.
+    resetVolatileSessionState();
+    if (isNative()) {
+      // Stop native push immediately without waiting on remote key revocation I/O.
+      const stopPushPromise = stopAndroidBackgroundPushOnLogout().catch(() => {});
+      // Native: revoke API key server-side, remove active slot from biometric storage
+      const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
+      try {
+        const keyId = await getAuthKeyId(credentialServerUrl);
+        if (keyId) {
+          await apiFetch(`/api/auth/user/me/keys/${keyId}`, { method: 'DELETE' }).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      await stopPushPromise;
+      await clearStoredAuthForServer(credentialServerUrl, activeUserId);
+      clearApiKey();
+    } else {
+      try {
+        await apiFetch('/api/auth/logout', { method: 'POST' });
+      } catch { /* ignore — clear local state regardless */ }
+    }
+    setAuth(null);
+    authRef.current = null;
+    await refreshSavedAccounts();
+  }, [auth?.baseUrl, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState]);
+
+  const handleSwitchAccount = useCallback(async (targetUserId: string) => {
+    setAccountSwitchError(null);
+    setSwitchingUserId(targetUserId);
+    try {
+      if (!isNative()) {
+        const res = await switchAuthAccount(targetUserId);
+        const baseUrl = window.location.origin;
+        const nextAuth: AuthState = { userId: res.user.id, baseUrl };
+        resetVolatileSessionState();
+        configureExpectedUserId(res.user.id);
+        setFileRelayUser(res.user.id);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth(nextAuth);
+        authRef.current = nextAuth;
+        try {
+          window.location.reload();
+        } catch {
+          // jsdom / non-reloading test environment
+        }
+        return;
+      }
+
+      const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      if (!targetServerUrl) return;
+      const switched = await switchActiveAccount(targetServerUrl, targetUserId);
+      if (!switched) {
+        setAccountSwitchError(trans('account.switch_error_expired'));
+        await refreshSavedAccounts();
+        return;
+      }
+      resetVolatileSessionState();
+      configureApi(targetServerUrl);
+      configureApiKey(switched.apiKey);
+      configureExpectedUserId(targetUserId);
+      try {
+        const me = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+        const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+        setFileRelayUser(me.id);
+        setServerR2RelayEnabled(me.r2RelayEnabled === true);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth(nextAuth);
+        authRef.current = nextAuth;
+        await refreshSavedAccounts();
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+          setAccountSwitchError(
+            err.status === 403 ? trans('account.switch_error_disabled') : trans('account.switch_error_expired'),
+          );
+        } else {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+        }
+        clearApiKey();
+        setAuth(null);
+        authRef.current = null;
+        await refreshSavedAccounts();
+      }
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
+      if (status === 403) {
+        setAccountSwitchError(trans('account.switch_error_disabled'));
+      } else if (status === 401) {
+        setAccountSwitchError(trans('account.switch_error_expired'));
+      } else {
+        setAccountSwitchError(trans('account.switch_error_generic'));
+      }
+      await refreshSavedAccounts();
+    } finally {
+      setSwitchingUserId(null);
+    }
+  }, [refreshSavedAccounts, resetVolatileSessionState, trans]);
+
+  const handleSignOutAccount = useCallback(async (targetUserId: string) => {
+    const activeUserId = authRef.current?.userId ?? null;
+    if (activeUserId && targetUserId === activeUserId) {
+      await handleLogout();
+      return;
+    }
+    setAccountSwitchError(null);
+    if (isNative()) {
+      const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+      if (targetServerUrl) {
+        await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+      }
+    } else {
+      await logoutAuthAccount({ userId: targetUserId }).catch(() => {});
+    }
+    await refreshSavedAccounts();
+  }, [handleLogout, refreshSavedAccounts]);
+
+  const handleSignOutAll = useCallback(async () => {
+    const stopPushPromise = isNative() ? stopAndroidBackgroundPushOnLogout().catch(() => {}) : Promise.resolve();
+    const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
+    if (isNative() && targetServerUrl) {
+      try {
+        const keyId = await getAuthKeyId(targetServerUrl);
+        if (keyId) {
+          await apiFetch(`/api/auth/user/me/keys/${keyId}`, { method: 'DELETE' }).catch(() => {});
+        }
+      } catch { /* ignore */ }
+      await stopPushPromise;
+      await clearAllSavedAccounts(targetServerUrl).catch(() => {});
+      clearApiKey();
+    } else {
+      await logoutAuthAccount({ all: true }).catch(() => {});
+    }
+    resetVolatileSessionState();
+    setAuth(null);
+    authRef.current = null;
+    setSavedAccounts([]);
+  }, [resetVolatileSessionState]);
+
+  const handleAddAccount = useCallback(() => {
+    setAccountSwitchError(null);
+    setShowSettingsPage(false);
+    setMobileSidebarOpen(false);
+    setAddAccountMode(true);
+  }, []);
 
   // Native only: suspend the current server locally and return to the picker.
   // Stored credentials remain isolated under that server URL, so selecting it
@@ -10002,6 +10213,11 @@ function InternalMainApp() {
     if (activeServerUrl && activeServerUrl !== url) {
       return;
     }
+    if (addAccountMode && authRef.current && authRef.current.userId !== userId) {
+      resetVolatileSessionState();
+    } else {
+      setAddAccountMode(false);
+    }
     const authState: AuthState = { userId, baseUrl: url };
     const nextGeneration = authMutationGenerationRef.current + 1;
     authMutationGenerationRef.current = nextGeneration;
@@ -10019,6 +10235,7 @@ function InternalMainApp() {
         setServerR2RelayEnabled(me.r2RelayEnabled === true);
       }).catch(() => { /* fail-closed false already set */ });
     }
+    void refreshSavedAccounts();
   };
 
   if (!nativeReady || !splashDone) {
@@ -10063,6 +10280,8 @@ function InternalMainApp() {
         sessionNotStuck={sessionNotStuck}
         onLoginSuccess={handleAppLoginSuccess}
         onChangeServer={isNative() ? handleChangeServer : undefined}
+        savedAccounts={savedAccounts}
+        onQuickSwitchAccount={handleSwitchAccount}
       />
     );
   }
@@ -12213,6 +12432,20 @@ function InternalMainApp() {
 
             {/* Pinned panels — server-bound panels filtered by current server; follow-current panels wait until target server hydrates */}
             {renderSidebarPinnedPanels()}
+            <div style={{ marginTop: 'auto', padding: '10px 12px 6px', borderTop: '1px solid #1e293b' }}>
+              <AccountSwitcher
+                compact
+                accounts={savedAccounts}
+                activeUserId={auth?.userId ?? null}
+                maxAccounts={maxSavedAccounts}
+                switchingUserId={switchingUserId}
+                error={accountSwitchError}
+                onSwitchAccount={handleSwitchAccount}
+                onAddAccount={handleAddAccount}
+                onSignOutAccount={handleSignOutAccount}
+                onSignOutAll={handleSignOutAll}
+              />
+            </div>
           </Sidebar>
         </>
       )}
@@ -12339,6 +12572,20 @@ function InternalMainApp() {
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
             <LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle />
+          </div>
+          <div style={{ marginBottom: 8 }}>
+            <AccountSwitcher
+              compact
+              accounts={savedAccounts}
+              activeUserId={auth?.userId ?? null}
+              maxAccounts={maxSavedAccounts}
+              switchingUserId={switchingUserId}
+              error={accountSwitchError}
+              onSwitchAccount={handleSwitchAccount}
+              onAddAccount={handleAddAccount}
+              onSignOutAccount={handleSignOutAccount}
+              onSignOutAll={handleSignOutAll}
+            />
           </div>
           <button class="btn btn-secondary" style={{ width: '100%', fontSize: 11 }} onClick={handleLogout}>
             Log Out
@@ -13343,6 +13590,20 @@ function InternalMainApp() {
                   >⌚</button>
                 </div>
               )}
+              <div style={{ marginBottom: 8 }}>
+                <AccountSwitcher
+                  compact
+                  accounts={savedAccounts}
+                  activeUserId={auth?.userId ?? null}
+                  maxAccounts={maxSavedAccounts}
+                  switchingUserId={switchingUserId}
+                  error={accountSwitchError}
+                  onSwitchAccount={handleSwitchAccount}
+                  onAddAccount={handleAddAccount}
+                  onSignOutAccount={handleSignOutAccount}
+                  onSignOutAll={handleSignOutAll}
+                />
+              </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                 <LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle />
                 <span style={{ fontSize: 10, color: '#475569' }}>
@@ -13522,6 +13783,34 @@ function InternalMainApp() {
               setUsername(next.username);
               setUserHasPassword(next.hasPassword);
             }}
+            accounts={savedAccounts}
+            activeUserId={auth?.userId ?? null}
+            maxAccounts={maxSavedAccounts}
+            switchingUserId={switchingUserId}
+            accountSwitchError={accountSwitchError}
+            onSwitchAccount={handleSwitchAccount}
+            onAddAccount={handleAddAccount}
+            onSignOutAccount={handleSignOutAccount}
+            onSignOutAll={handleSignOutAll}
+          />
+        </div>
+      )}
+
+      {addAccountMode && (
+        <div
+          data-testid="add-account-overlay"
+          style={{
+            position: 'fixed', inset: 0, zIndex: 10000,
+            width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
+            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
+          }}
+        >
+          <LoginPage
+            serverUrl={auth.baseUrl || nativeServerUrl}
+            beginAuthAttempt={beginAuthAttempt}
+            onLoginSuccess={handleAppLoginSuccess}
+            addAccountMode
+            onCancelAddAccount={() => setAddAccountMode(false)}
           />
         </div>
       )}

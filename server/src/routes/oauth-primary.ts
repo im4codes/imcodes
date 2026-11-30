@@ -8,6 +8,7 @@ import { createUser, getSetting, getUserByPlatformId, updateUserStatus, upsertPl
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import { isSecureCookieRequest, upsertAccountSlotCookie } from './account-slots.js';
 import logger from '../util/logger.js';
 
 export type PrimaryOAuthProvider = 'github' | 'google';
@@ -334,7 +335,7 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
       accessToken = sessionTx.token;
     }
 
-    const isSecure = c.env.NODE_ENV === 'production';
+    const isSecure = isSecureCookieRequest(c);
 
     setCookie(c, 'rcc_session', accessToken, {
       httpOnly: true,
@@ -357,6 +358,7 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
       path: '/',
       maxAge: 30 * 86400,
     });
+    upsertAccountSlotCookie(c, userId, refreshRaw, isSecure);
 
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');

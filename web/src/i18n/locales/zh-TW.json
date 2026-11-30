@@ -1702,7 +1702,22 @@
     "delete_btn": "刪除帳號",
     "delete_confirm_prompt": "輸入 DELETE 確認刪除帳號：",
     "delete_confirm": "永久刪除",
-    "delete_error": "刪除帳號失敗，請重試。"
+    "delete_error": "刪除帳號失敗，請重試。",
+    "accounts_title": "帳號",
+    "switch_account": "切換帳號",
+    "switch_count_hint": "已登入 {{count}} 個帳號",
+    "active_badge": "目前",
+    "add_account": "新增帳號",
+    "add_account_subtitle": "登入以在此伺服器上新增另一個帳號",
+    "sign_out": "登出",
+    "sign_out_account": "登出此帳號",
+    "sign_out_all": "登出全部帳號",
+    "no_saved_accounts": "尚無已儲存帳號",
+    "max_accounts_reached": "最多可儲存 {{max}} 個帳號",
+    "saved_accounts_signin": "此伺服器已儲存的帳號",
+    "switch_error_disabled": "該帳號已被停用或需要先變更密碼。",
+    "switch_error_expired": "該帳號登入憑證已過期，請重新登入。",
+    "switch_error_generic": "切換帳號失敗，請重試。"
   },
   "voice": {
     "listening": "正在聆聽...",
@@ -2726,7 +2741,8 @@
     "voice_hotwords_hint": "每行一個詞，或使用 誤識詞 => 正確詞（最多 60 詞，1000 字元）。",
     "voice_hotwords_count": "{{count}} / {{max}} 詞",
     "voice_hotwords_share_toggle": "向他人共享的語音裝置傳送專案熱詞",
-    "voice_hotwords_share_desc": "為保護專案詞彙隱私預設關閉；本機、自己帳號的共享裝置與伺服器端 ASR 預設傳送。"
+    "voice_hotwords_share_desc": "為保護專案詞彙隱私預設關閉；本機、自己帳號的共享裝置與伺服器端 ASR 預設傳送。",
+    "accounts_heading": "已登入帳號"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",

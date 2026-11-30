@@ -17,7 +17,7 @@ import { CONTROLLED_NODE_INSTALL_PAYLOAD_PATH } from '../../../shared/controlled
 import { getCookie } from 'hono/cookie';
 import type { Env } from '../env.js';
 import logger from '../util/logger.js';
-import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '../../../shared/cookie-names.js';
+import { COOKIE_SESSION, COOKIE_CSRF, COOKIE_ACCOUNTS, HEADER_CSRF } from '../../../shared/cookie-names.js';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
@@ -73,9 +73,10 @@ export function csrfMiddleware() {
     if (authHeader?.startsWith('Bearer ')) { await next(); return; }
 
     const sessionCookie = getCookie(c, COOKIE_SESSION);
+    const hasSwitchAccountsCookie = path === '/api/auth/switch-account' && Boolean(getCookie(c, COOKIE_ACCOUNTS));
     const rawOrigin = c.req.header('Origin') ?? c.req.header('Referer');
 
-    if (sessionCookie) {
+    if (sessionCookie || hasSwitchAccountsCookie) {
       // Cookie-authenticated browser request:
       // 1. Require origin presence (missing origin → 403 in production)
       // 2. Exact origin match (no prefix matching — prevents subdomain bypass)

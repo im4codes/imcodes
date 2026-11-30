@@ -1702,7 +1702,22 @@
     "delete_btn": "Delete Account",
     "delete_confirm_prompt": "Type DELETE to confirm account deletion:",
     "delete_confirm": "Permanently Delete",
-    "delete_error": "Failed to delete account. Please try again."
+    "delete_error": "Failed to delete account. Please try again.",
+    "accounts_title": "Accounts",
+    "switch_account": "Switch account",
+    "switch_count_hint": "{{count}} accounts signed in",
+    "active_badge": "Active",
+    "add_account": "Add account",
+    "add_account_subtitle": "Sign in to add another account on this server",
+    "sign_out": "Sign out",
+    "sign_out_account": "Sign out this account",
+    "sign_out_all": "Sign out all accounts",
+    "no_saved_accounts": "No saved accounts",
+    "max_accounts_reached": "Max {{max}} accounts reached",
+    "saved_accounts_signin": "Saved accounts on this server",
+    "switch_error_disabled": "Account is disabled or requires password change.",
+    "switch_error_expired": "Saved session expired. Please sign in again.",
+    "switch_error_generic": "Failed to switch account. Please try again."
   },
   "voice": {
     "listening": "Listening...",
@@ -2726,7 +2741,8 @@
     "voice_hotwords_hint": "One term per line, or misheard => target (max 60 terms, 1000 chars).",
     "voice_hotwords_count": "{{count}} / {{max}} terms",
     "voice_hotwords_share_toggle": "Send keywords to voice devices shared by others",
-    "voice_hotwords_share_desc": "Off by default for privacy. Your own devices and server ASR always receive keywords."
+    "voice_hotwords_share_desc": "Off by default for privacy. Your own devices and server ASR always receive keywords.",
+    "accounts_heading": "Signed-in Accounts"
   },
   "capabilities": {
     "eyebrow": "Portable AI capabilities",

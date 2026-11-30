@@ -58,6 +58,7 @@ import {
  */
 
 import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '@shared/cookie-names.js';
+import type { AccountsListResponse, SwitchAccountResponse } from '@shared/multi-account.js';
 import {
   CLIENT_CAPABILITIES_HEADER,
   CLIENT_TIMEZONE_HEADER,
@@ -923,6 +924,7 @@ const NON_SESSION_AUTH_PATHS = new Set([
   '/api/auth/password/reset',
   '/api/auth/token-exchange',
   '/api/auth/logout',
+  '/api/auth/switch-account',
   '/api/auth/passkey/native',
 ]);
 
@@ -2520,6 +2522,26 @@ export async function passwordSetupWithPasskey(
   return apiFetch('/api/auth/passkey/password/setup', {
     method: 'POST',
     body: JSON.stringify({ username, newPassword, challengeId, response }),
+  });
+}
+
+export async function fetchAuthAccounts(): Promise<AccountsListResponse> {
+  return apiFetch<AccountsListResponse>('/api/auth/accounts');
+}
+
+export async function switchAuthAccount(targetUserId: string): Promise<SwitchAccountResponse> {
+  return apiFetch<SwitchAccountResponse>('/api/auth/switch-account', {
+    method: 'POST',
+    body: JSON.stringify({ targetUserId }),
+  });
+}
+
+export async function logoutAuthAccount(
+  options?: { all?: boolean; userId?: string },
+): Promise<{ ok: boolean; remainingAccounts?: number }> {
+  return apiFetch<{ ok: boolean; remainingAccounts?: number }>('/api/auth/logout', {
+    method: 'POST',
+    ...(options ? { body: JSON.stringify(options) } : {}),
   });
 }
 

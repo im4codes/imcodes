@@ -70,6 +70,8 @@ import {
 } from '../desktop-notifications.js';
 import { GuidePage } from './GuidePage.js';
 import { PasskeyManager } from '../components/PasskeyManager.js';
+import { AccountSwitcher } from '../components/AccountSwitcher.js';
+import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
 import { OfflineVoiceModelSection } from '../components/OfflineVoiceModelSection.js';
@@ -166,6 +168,15 @@ interface Props {
   onBack: () => void;
   onDisplayNameChanged: (name: string) => void;
   onUserAuthUpdated: (next: { username: string | null; hasPassword: boolean }) => void;
+  accounts?: SavedAccountInfo[];
+  activeUserId?: string | null;
+  maxAccounts?: number;
+  switchingUserId?: string | null;
+  accountSwitchError?: string | null;
+  onSwitchAccount?: (userId: string) => void | Promise<void>;
+  onAddAccount?: () => void;
+  onSignOutAccount?: (userId: string) => void | Promise<void>;
+  onSignOutAll?: () => void | Promise<void>;
 }
 
 export function SettingsPage({
@@ -187,6 +198,15 @@ export function SettingsPage({
   onBack,
   onDisplayNameChanged,
   onUserAuthUpdated,
+  accounts = [],
+  activeUserId = null,
+  maxAccounts,
+  switchingUserId = null,
+  accountSwitchError = null,
+  onSwitchAccount,
+  onAddAccount,
+  onSignOutAccount,
+  onSignOutAll,
 }: Props) {
   const { t, i18n } = useTranslation();
   const currentLang = i18n?.language;
@@ -1736,6 +1756,25 @@ export function SettingsPage({
                   </div>
                 )}
               </div>
+
+              {onSwitchAccount && onAddAccount && onSignOutAccount && onSignOutAll && (
+                <div class="settings-card">
+                  <h2 class="settings-card-heading">
+                    {t('settings.accounts_heading')}
+                  </h2>
+                  <AccountSwitcher
+                    accounts={accounts}
+                    activeUserId={activeUserId}
+                    maxAccounts={maxAccounts}
+                    switchingUserId={switchingUserId}
+                    error={accountSwitchError}
+                    onSwitchAccount={onSwitchAccount}
+                    onAddAccount={onAddAccount}
+                    onSignOutAccount={onSignOutAccount}
+                    onSignOutAll={onSignOutAll}
+                  />
+                </div>
+              )}
 
               <footer class="settings-legal-footer">
                 <a

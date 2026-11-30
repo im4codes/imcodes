@@ -26,7 +26,17 @@ import { alignedSessionIssuedAt, evaluateUserAccess, isUserActive, loadUserAcces
 import { isUserStatusActive } from '../../../shared/user-status.js';
 import { publishAccountRevocationTx, revokeAccountEverywhere } from '../ws/account-watch.js';
 import { WsBridge } from '../ws/bridge.js';
-import { COOKIE_SESSION, COOKIE_CSRF, HEADER_CSRF } from '../../../shared/cookie-names.js';
+import { COOKIE_SESSION, COOKIE_CSRF, COOKIE_ACCOUNTS, HEADER_CSRF } from '../../../shared/cookie-names.js';
+import {
+  clearAllAccountSlotsCookie,
+  isSecureCookieRequest,
+  MAX_ACCOUNT_SLOTS,
+  parseAccountSlotsCookie,
+  removeAccountSlotCookie,
+  upsertAccountSlotCookie,
+  writeAccountSlotsCookie,
+  type AccountCookieSlot,
+} from './account-slots.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { validatePasswordComplexity, USERNAME_REGEX } from '../../../shared/password-rules.js';
@@ -678,7 +688,7 @@ authRoutes.post('/refresh', async (c) => {
       'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
       [newRefreshId, row.user_id, newRefreshHash, row.family_id, txNow + 30 * 24 * 3600 * 1000, txNow],
     );
-    return { ok: true as const, tokenId: row.id, accessToken };
+    return { ok: true as const, tokenId: row.id, userId: row.user_id, accessToken, isDocCollabRefresh };
   });
 
   if (!txResult.ok) {
@@ -691,7 +701,7 @@ authRoutes.post('/refresh', async (c) => {
   logger.info({ tokenId: txResult.tokenId }, '[refresh] token consumed, issuing new pair');
   const accessToken = txResult.accessToken;
 
-  const isSecure = c.env.NODE_ENV === 'production';
+  const isSecure = isSecureCookieRequest(c);
 
   if (cookieRefresh) {
     setCookie(c, COOKIE_SESSION, accessToken, {
@@ -700,6 +710,9 @@ authRoutes.post('/refresh', async (c) => {
     setCookie(c, 'rcc_refresh', newRefresh, {
       httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
     });
+    if (!txResult.isDocCollabRefresh) {
+      upsertAccountSlotCookie(c, txResult.userId, newRefresh, isSecure);
+    }
     // Re-set CSRF cookie with same value to extend its lifetime.
     // We don't rotate the value (that would break other tabs), just refresh maxAge.
     const existingCsrf = getCookie(c, COOKIE_CSRF);
@@ -798,6 +811,7 @@ authRoutes.delete('/user/me', async (c) => {
   deleteCookie(c, COOKIE_SESSION, { path: '/' });
   deleteCookie(c, 'rcc_refresh', { path: '/' });
   deleteCookie(c, COOKIE_CSRF, { path: '/' });
+  removeAccountSlotCookie(c, userId, isSecureCookieRequest(c));
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   logger.info({ userId, ip }, '[auth] account deleted');
@@ -1180,7 +1194,7 @@ authRoutes.post('/password/register', async (c) => {
   }
 
   // Issue session
-  const isSecure = (c.req.header('x-forwarded-proto') ?? c.req.url).includes('https');
+  const isSecure = isSecureCookieRequest(c);
   const accessToken = signJwt({ sub: userId, type: ACCOUNT_SESSION_JWT_TYPE }, c.env.JWT_SIGNING_KEY, 4 * 3600);
   const refreshRaw = randomHex(32);
   const refreshHash = sha256Hex(refreshRaw);
@@ -1198,6 +1212,7 @@ authRoutes.post('/password/register', async (c) => {
   setCookie(c, COOKIE_CSRF, randomHex(16), {
     httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
   });
+  upsertAccountSlotCookie(c, userId, refreshRaw, isSecure);
 
   // Native apps need API key
   let apiKey: string | undefined;
@@ -1385,7 +1400,7 @@ authRoutes.post('/password/login', async (c) => {
   }
 
   const { accessToken, passwordMustChange, deferredNative } = loginTx;
-  const isSecure = c.env.NODE_ENV === 'production';
+  const isSecure = isSecureCookieRequest(c);
   if (!deferredNative) {
     setCookie(c, COOKIE_SESSION, accessToken, {
       httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600,
@@ -1396,6 +1411,7 @@ authRoutes.post('/password/login', async (c) => {
     setCookie(c, COOKIE_CSRF, randomHex(32), {
       httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
     });
+    upsertAccountSlotCookie(c, user.id, refreshRaw, isSecure);
   }
 
   await logAuthAudit(c, { userId: user.id, action: 'auth.password_login', ip }, c.env.DB);
@@ -1694,7 +1710,7 @@ authRoutes.post('/password/change', async (c) => {
   });
 
   if (changeTx.accessToken && changeTx.refreshRaw) {
-    const isSecure = c.env.NODE_ENV === 'production';
+    const isSecure = isSecureCookieRequest(c);
     setCookie(c, COOKIE_SESSION, changeTx.accessToken, {
       httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600,
     });
@@ -1705,6 +1721,7 @@ authRoutes.post('/password/change', async (c) => {
     setCookie(c, COOKIE_CSRF, existingCsrf || randomHex(32), {
       httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
     });
+    upsertAccountSlotCookie(c, userId, changeTx.refreshRaw, isSecure);
   }
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
@@ -1717,9 +1734,42 @@ authRoutes.post('/password/change', async (c) => {
   return c.json(responseBody);
 });
 
-// POST /api/auth/logout — clear session cookies + invalidate refresh tokens
+const logoutSchema = z.object({
+  all: z.boolean().optional(),
+  userId: z.string().min(1).max(128).optional(),
+}).optional();
+
+// POST /api/auth/logout — clear session cookies + invalidate refresh tokens (single account by default, or all)
 authRoutes.post('/logout', async (c) => {
-  const userId = await resolveUserId(c);
+  const activeUserId = await resolveUserId(c);
+  const rawBody = await c.req.json().catch(() => undefined);
+  const parsedBody = logoutSchema.safeParse(rawBody);
+  const logoutAll = parsedBody.success && parsedBody.data?.all === true;
+  const targetUserId = parsedBody.success ? parsedBody.data?.userId : undefined;
+  const isSecure = isSecureCookieRequest(c);
+  const existingSlots = parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS));
+
+  // Signing out a specific non-active saved slot must preserve the current session
+  // and pass double-submit CSRF verification when cookie-authenticated.
+  if (targetUserId && !logoutAll && targetUserId !== activeUserId) {
+    const authHeader = c.req.header('Authorization');
+    if (!authHeader?.startsWith('Bearer ') && (getCookie(c, COOKIE_SESSION) || existingSlots.length > 0)) {
+      const csrfCookie = getCookie(c, COOKIE_CSRF);
+      const csrfHeader = c.req.header(HEADER_CSRF);
+      if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+        return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
+      }
+    }
+    const targetSlot = existingSlots.find((s) => s.u === targetUserId);
+    if (targetSlot) {
+      await c.env.DB.execute(
+        'UPDATE refresh_tokens SET used_at = $1 WHERE token_hash = $2 AND user_id = $3 AND used_at IS NULL',
+        [Date.now(), sha256Hex(targetSlot.t), targetUserId],
+      );
+    }
+    const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
+    return c.json({ ok: true, remainingAccounts: remaining.length });
+  }
 
   // The access JWT remains cryptographically valid after its cookie is removed.
   // Persist exact-session revocation before clearing it so pending native codes
@@ -1730,20 +1780,271 @@ authRoutes.post('/logout', async (c) => {
     c.req.header('cookie'),
   );
 
-  // Clear all auth cookies regardless of auth state
+  // Clear active auth cookies regardless of auth state
   deleteCookie(c, COOKIE_SESSION, { path: '/' });
   deleteCookie(c, 'rcc_refresh', { path: '/' });
   deleteCookie(c, COOKIE_CSRF, { path: '/' });
 
-  // Invalidate all active refresh tokens for the user
-  if (userId) {
-    await c.env.DB.execute(
-      'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
-      [Date.now(), userId],
-    );
+  if (logoutAll) {
+    const userIdsToRevoke = new Set<string>(existingSlots.map((s) => s.u));
+    if (activeUserId) userIdsToRevoke.add(activeUserId);
+    const now = Date.now();
+    for (const uid of userIdsToRevoke) {
+      await c.env.DB.execute(
+        'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
+        [now, uid],
+      );
+    }
+    clearAllAccountSlotsCookie(c);
+    return c.json({ ok: true, remainingAccounts: 0 });
   }
 
-  return c.json({ ok: true });
+  // Single-account logout: invalidate active account's refresh tokens & remove only its slot
+  let loggedOutUserId = activeUserId;
+  if (!loggedOutUserId) {
+    const cookieRefresh = getCookie(c, 'rcc_refresh');
+    if (cookieRefresh) {
+      const tokenHash = sha256Hex(cookieRefresh);
+      const row = await c.env.DB.queryOne<{ user_id: string }>(
+        'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+        [tokenHash, Date.now()],
+      );
+      if (row) loggedOutUserId = row.user_id;
+    }
+  }
+  if (loggedOutUserId) {
+    await c.env.DB.execute(
+      'UPDATE refresh_tokens SET used_at = $1 WHERE user_id = $2 AND used_at IS NULL',
+      [Date.now(), loggedOutUserId],
+    );
+    const remaining = removeAccountSlotCookie(c, loggedOutUserId, isSecure);
+    return c.json({ ok: true, remainingAccounts: remaining.length });
+  }
+
+  return c.json({ ok: true, remainingAccounts: existingSlots.length });
+});
+
+// GET /api/auth/accounts — list signed-in accounts on this browser (never exposes refresh tokens)
+authRoutes.get('/accounts', async (c) => {
+  const db = c.env.DB;
+  const isSecure = isSecureCookieRequest(c);
+  const activeUserId = await resolveUserId(c);
+  const rawAccountsCookie = getCookie(c, COOKIE_ACCOUNTS);
+  let slots = parseAccountSlotsCookie(rawAccountsCookie);
+  const now = Date.now();
+
+  // Seamless upgrade adoption: if logged in via single-account cookies before rcc_accounts existed
+  if (rawAccountsCookie === undefined && activeUserId) {
+    const cookieRefresh = getCookie(c, 'rcc_refresh');
+    if (cookieRefresh) {
+      const rt = await db.queryOne<{ user_id: string; family_id?: string | null }>(
+        'SELECT user_id, family_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+        [sha256Hex(cookieRefresh), now],
+      );
+      const isDocCollab = typeof rt?.family_id === 'string' && rt.family_id.startsWith('doc_collab:');
+      if (rt && rt.user_id === activeUserId && !isDocCollab) {
+        slots = [{ u: activeUserId, t: cookieRefresh }];
+        upsertAccountSlotCookie(c, activeUserId, cookieRefresh, isSecure);
+      }
+    }
+  }
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const validSlots: AccountCookieSlot[] = [];
+  const accounts: Array<{
+    userId: string;
+    username: string | null;
+    displayName: string | null;
+    isActive: boolean;
+    enterprise: EnterpriseUserSummary | null;
+  }> = [];
+
+  for (const slot of slots) {
+    const rt = await db.queryOne<{ user_id: string; family_id?: string | null }>(
+      'SELECT user_id, family_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+      [sha256Hex(slot.t), now],
+    );
+    const isDocCollab = typeof rt?.family_id === 'string' && rt.family_id.startsWith('doc_collab:');
+    if (!rt || rt.user_id !== slot.u || isDocCollab) {
+      continue;
+    }
+    const active = await isUserActive(db, slot.u);
+    if (!active) continue;
+    const user = await getUserById(db, slot.u);
+    if (!user || user.status !== 'active' || user.password_must_change) {
+      continue;
+    }
+    const enterprise = plugin?.getUserEnterpriseInfo
+      ? await plugin.getUserEnterpriseInfo(db, slot.u)
+      : null;
+    validSlots.push(slot);
+    accounts.push({
+      userId: user.id,
+      username: user.username ?? null,
+      displayName: user.display_name ?? null,
+      isActive: user.id === activeUserId,
+      enterprise: enterprise ?? null,
+    });
+  }
+
+  if (rawAccountsCookie !== undefined && validSlots.length !== slots.length) {
+    writeAccountSlotsCookie(c, validSlots, isSecure);
+  }
+
+  return c.json({ accounts, maxAccounts: MAX_ACCOUNT_SLOTS });
+});
+
+const switchAccountSchema = z.object({
+  targetUserId: z.string().min(1).max(128),
+});
+
+// POST /api/auth/switch-account — atomically switch active browser account via HttpOnly rcc_accounts slot
+authRoutes.post('/switch-account', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader?.startsWith('Bearer ')) {
+    const csrfCookie = getCookie(c, COOKIE_CSRF);
+    const csrfHeader = c.req.header(HEADER_CSRF);
+    if (!csrfCookie || !csrfHeader || csrfCookie !== csrfHeader) {
+      return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
+    }
+  }
+
+  const body = await c.req.json().catch(() => null);
+  const parsed = switchAccountSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: AUTH_ERROR_CODES.INVALID_BODY }, 400);
+  }
+
+  const { targetUserId } = parsed.data;
+  const isSecure = isSecureCookieRequest(c);
+  const slots = parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS));
+  const slot = slots.find((s) => s.u === targetUserId);
+  if (!slot) {
+    return c.json({ error: 'invalid_token' }, 401);
+  }
+
+  const tokenHash = sha256Hex(slot.t);
+  const now = Date.now();
+  const peek = await c.env.DB.queryOne<{ user_id: string; family_id?: string | null }>(
+    'SELECT user_id, family_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+    [tokenHash, now],
+  );
+  const peekIsDocCollab = typeof peek?.family_id === 'string' && peek.family_id.startsWith('doc_collab:');
+  if (!peek || peek.user_id !== targetUserId || peekIsDocCollab) {
+    removeAccountSlotCookie(c, targetUserId, isSecure);
+    return c.json({ error: 'invalid_token' }, 401);
+  }
+
+  const preLockout = await checkAuthLockout(c.env.DB, `user:${targetUserId}`);
+  if (preLockout.locked) {
+    return c.json({
+      error: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS,
+      retryAfterMs: preLockout.lockedUntil ? preLockout.lockedUntil - Date.now() : 0,
+    }, 429);
+  }
+
+  const newRefresh = randomHex(32);
+  const newRefreshHash = sha256Hex(newRefresh);
+  const newRefreshId = randomHex(16);
+
+  // Lock users row before updating refresh_tokens (same lock order as /refresh and /password/change)
+  const txResult = await withTransaction(c.env.DB, async (tx) => {
+    const lockedUser = await tx.queryOne<{
+      id: string;
+      username: string | null;
+      display_name: string | null;
+      status: string;
+      sessions_valid_after: string | number;
+      password_must_change?: boolean | null;
+    }>(
+      'SELECT id, username, display_name, status, sessions_valid_after, password_must_change FROM users WHERE id = $1 FOR UPDATE',
+      [targetUserId],
+    );
+    if (!lockedUser || lockedUser.status !== 'active') {
+      return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.ACCOUNT_DISABLED, prune: true };
+    }
+    if (lockedUser.password_must_change) {
+      return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED, prune: true };
+    }
+
+    const userLockout = await checkAuthLockout(tx, `user:${lockedUser.id}`);
+    if (userLockout.locked) {
+      return {
+        ok: false as const,
+        status: 429 as const,
+        error: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS,
+        retryAfterMs: userLockout.lockedUntil ? userLockout.lockedUntil - Date.now() : 0,
+        prune: false,
+      };
+    }
+
+    const txNow = Date.now();
+    const row = await tx.queryOne<{ id: string; user_id: string; family_id: string }>(
+      'UPDATE refresh_tokens SET used_at = $1 WHERE token_hash = $2 AND used_at IS NULL AND expires_at > $1 RETURNING id, user_id, family_id',
+      [txNow, tokenHash],
+    );
+    if (!row || row.user_id !== targetUserId || (typeof row.family_id === 'string' && row.family_id.startsWith('doc_collab:'))) {
+      return { ok: false as const, status: 401 as const, error: 'invalid_token', prune: true };
+    }
+
+    const iat = alignedSessionIssuedAt(Number(lockedUser.sessions_valid_after ?? 0) || 0, txNow);
+    const accessToken = signJwt(
+      { sub: row.user_id, type: ACCOUNT_SESSION_JWT_TYPE, iat },
+      c.env.JWT_SIGNING_KEY,
+      4 * 3600,
+    );
+    await tx.execute(
+      'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+      [newRefreshId, row.user_id, newRefreshHash, row.family_id, txNow + 30 * 24 * 3600 * 1000, txNow],
+    );
+    return {
+      ok: true as const,
+      accessToken,
+      user: {
+        id: lockedUser.id,
+        username: lockedUser.username ?? null,
+        displayName: lockedUser.display_name ?? null,
+      },
+    };
+  });
+
+  if (!txResult.ok) {
+    if (txResult.prune) {
+      removeAccountSlotCookie(c, targetUserId, isSecure);
+    }
+    if (txResult.status === 429) {
+      return c.json({ error: txResult.error, retryAfterMs: txResult.retryAfterMs }, 429);
+    }
+    return c.json({ error: txResult.error }, txResult.status);
+  }
+
+  setCookie(c, COOKIE_SESSION, txResult.accessToken, {
+    httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 4 * 3600,
+  });
+  setCookie(c, 'rcc_refresh', newRefresh, {
+    httpOnly: true, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
+  });
+  const existingCsrf = getCookie(c, COOKIE_CSRF);
+  setCookie(c, COOKIE_CSRF, existingCsrf || randomHex(32), {
+    httpOnly: false, secure: isSecure, sameSite: 'Lax', path: '/', maxAge: 30 * 86400,
+  });
+  upsertAccountSlotCookie(c, targetUserId, newRefresh, isSecure);
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const enterprise = plugin?.getUserEnterpriseInfo
+    ? await plugin.getUserEnterpriseInfo(c.env.DB, targetUserId)
+    : null;
+
+  const ip = c.get('clientIp' as never) as string ?? 'unknown';
+  await logAuthAudit(c, { userId: targetUserId, action: 'auth.switch_account', ip }, c.env.DB);
+
+  return c.json({
+    ok: true,
+    user: {
+      ...txResult.user,
+      enterprise: enterprise ?? null,
+    },
+  });
 });
 
 // ── Keyless Central OAuth Relay for Document Collaborators (GitHub & Google) ──
