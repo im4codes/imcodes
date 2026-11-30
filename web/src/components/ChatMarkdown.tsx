@@ -724,31 +724,18 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
     }
     if (parsedText === text || timerRef.current !== null) return;
     const now = Date.now();
-    const deadlineAt = lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS;
-    const wait = deadlineAt - now;
+    const wait = lastAppliedAtRef.current + STREAMING_MARKDOWN_REFRESH_MS - now;
     if (wait <= 0) {
       // Throttle window already elapsed: commit synchronously instead of deferring through timers.
       lastAppliedAtRef.current = now;
       setParsedText(text);
       return;
     }
-    const scheduleFlush = (remaining: number) => {
-      // Step in bounded fractions (<=16ms, tapering to <=2ms near the deadline) so browser
-      // timer coalescing/slack cannot overshoot the 100ms refresh budget.
-      const delay = remaining > 6 ? Math.min(16, Math.max(1, Math.floor(remaining / 3))) : Math.min(2, remaining);
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        const firedAt = Date.now();
-        const left = deadlineAt - firedAt;
-        if (left > 0) {
-          scheduleFlush(left);
-          return;
-        }
-        lastAppliedAtRef.current = firedAt;
-        setParsedText(latestTextRef.current);
-      }, delay);
-    };
-    scheduleFlush(wait);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      lastAppliedAtRef.current = Date.now();
+      setParsedText(latestTextRef.current);
+    }, wait);
   }, [text, streaming, parsedText]);
   useLayoutEffect(() => cancelPending, []);
   const skipRichTextEnhancement = shouldSkipRichTextEnhancement(text);
