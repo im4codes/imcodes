@@ -1,5 +1,6 @@
 -- 125_cloud_doc_live_ops.sql
 -- Phase 2 L2 recoverable single-cell live rendering ops state machine and exclusive in-flight guard.
+-- imcodes:no-transaction
 
 CREATE SEQUENCE IF NOT EXISTS cloud_doc_live_room_seq;
 
@@ -38,15 +39,15 @@ CREATE TABLE IF NOT EXISTS cloud_doc_live_ops (
   PRIMARY KEY (doc_id, actor_user_id, idempotency_key)
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_cloud_doc_active_live_op
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_cloud_doc_active_live_op
   ON cloud_doc_live_ops (doc_id)
   WHERE status IN ('pending_dispatch', 'dispatched', 'fallback_in_progress', 'outcome_unknown');
 
-CREATE INDEX IF NOT EXISTS idx_cloud_doc_live_ops_active_sweep
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cloud_doc_live_ops_active_sweep
   ON cloud_doc_live_ops (updated_at, op_id)
   WHERE status IN ('pending_dispatch', 'dispatched', 'fallback_in_progress', 'outcome_unknown');
 
-CREATE INDEX IF NOT EXISTS idx_cloud_doc_live_ops_outcome_unknown
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cloud_doc_live_ops_outcome_unknown
   ON cloud_doc_live_ops (updated_at, op_id)
   WHERE status = 'outcome_unknown';
 
@@ -70,7 +71,7 @@ ALTER TABLE cloud_doc_editor_sessions
 ALTER TABLE cloud_doc_editor_sessions
   ADD COLUMN IF NOT EXISTS final_storage_key TEXT;
 
-CREATE INDEX IF NOT EXISTS idx_cloud_doc_editor_sessions_room
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_cloud_doc_editor_sessions_room
   ON cloud_doc_editor_sessions (doc_id, room_id)
   WHERE room_id IS NOT NULL;
 
