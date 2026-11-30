@@ -250,6 +250,7 @@ import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
+import { resolveEnterprisePanelLabel, resolveEnterprisePanelTitle } from './enterprise/contract.js';
 import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
@@ -4093,6 +4094,8 @@ function InternalMainApp() {
     && currentUserMe
     && enterprisePlugin.canAccessPanel?.(currentUserMe),
   );
+  const enterprisePanelLabel = resolveEnterprisePanelLabel(enterprisePlugin, trans);
+  const enterprisePanelTitle = resolveEnterprisePanelTitle(enterprisePlugin, trans);
 
   // ── Discussions ─────────────────────────────────────────────────────────────
   const [showDiscussionsPage, setShowDiscussionsPage] = useState(false);
@@ -11930,8 +11933,9 @@ function InternalMainApp() {
                   data-testid="desktop-enterprise-console-btn"
                   style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
                   onClick={() => setShowEnterpriseConsole(true)}
+                  title={enterprisePanelTitle}
                 >
-                  {enterprisePlugin.panelLabel ?? 'Enterprise'}
+                  {enterprisePanelLabel}
                 </button>
               )}
               {!selectedShareTarget && matchingWs && (
@@ -12979,7 +12983,7 @@ function InternalMainApp() {
                     class="mobile-sidebar-hdr-btn"
                     data-testid="mobile-enterprise-console-btn"
                     onClick={() => { setShowEnterpriseConsole(true); closeSidebar(); }}
-                    title={enterprisePlugin.panelLabel ?? 'Enterprise'}
+                    title={enterprisePanelTitle}
                   >ENT</button>
                 )}
                 {selectedServerId && (
