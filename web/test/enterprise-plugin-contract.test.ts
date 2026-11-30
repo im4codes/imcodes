@@ -128,7 +128,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     ).toThrow(/readable directory/);
   });
 
-  it('scopes OTA storage per (normalizedServerOrigin, edition) and rejects mismatched editions', async () => {
+  it('scopes OTA storage per (normalizedServerOrigin, edition), accepts cross-edition enterprise/public OTA on universal shell, and rejects invalid editions', async () => {
     const storedByKey = new Map<string, string>();
     preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
       value: storedByKey.get(key) ?? null,
@@ -166,7 +166,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       'deck_ota_version:public:https://alpha.example.com',
     );
 
-    // Legacy remote manifest omitting edition works when local edition is 'public'
+    // Legacy remote manifest omitting edition defaults to 'public' and installs cleanly
     await initUpdateManager();
     await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7'));
     expect(downloadMock).toHaveBeenCalledTimes(1);
@@ -200,8 +200,9 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('3'));
     expect(downloadMock).toHaveBeenCalledTimes(2);
 
-    // Mismatched explicit edition ('enterprise' manifest vs local 'public') must refuse OTA install
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // Universal 'public' shell connecting to an 'enterprise' server accepts & installs enterprise OTA under :enterprise:<origin>
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-99' });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === '/app-build.json') {
         return {
@@ -225,20 +226,19 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resume({ isActive: true });
-    await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('mismatched edition')));
-    expect(downloadMock).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('99'));
+    expect(downloadMock).toHaveBeenCalledTimes(3);
 
-    // Local enterprise edition refuses legacy manifest omitting edition (which defaults to 'public')
-    vi.resetModules();
-    vi.stubGlobal('__IMCODES_EDITION__', 'enterprise');
+    // Invalid/unknown manifest edition fails closed (warns, refuses install)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === '/app-build.json') {
         return {
           ok: true,
           json: async () => ({
-            buildId: 'ent-1',
+            buildId: 'b1',
             buildTime: '2026-05-01T00:00:00.000Z',
-            edition: 'enterprise',
+            edition: 'public',
           }),
         };
       }
@@ -249,13 +249,13 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
           sha256: 'sha100',
           url: '/api/updates/bundle.zip',
           buildTime: '2026-05-06T00:00:00.000Z',
+          edition: 'bogus',
         }),
       };
     }));
-    const { initUpdateManager: initEnterpriseOta } = await import('../src/update-manager.js');
-    await initEnterpriseOta();
-    await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('local=enterprise')));
-    expect(downloadMock).toHaveBeenCalledTimes(2);
+    resume({ isActive: true });
+    await waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining('invalid edition')));
+    expect(downloadMock).toHaveBeenCalledTimes(3);
   });
 
   it('isolates active OTA /app-build.json provenance, rejected versions, and mid-download server switches across alpha -> beta', async () => {

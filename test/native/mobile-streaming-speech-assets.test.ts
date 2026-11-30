@@ -2851,6 +2851,26 @@ let didResetNewer = AppDelegate.reconcileCachedOtaBundles(
 require(!didResetNewer, "valid newer OTA snapshot should not be reset")
 require(defaults.string(forKey: "serverBasePath") == newerDir.path, "valid newer serverBasePath altered")
 require(fm.fileExists(atPath: newerDir.path), "valid newer snapshot deleted")
+
+// 3. Valid cross-edition enterprise OTA snapshot with OLDER buildTime than public builtin must also be retained
+let entDir = snapshotsDir.appendingPathComponent("validEntOlder77", isDirectory: true)
+try fm.createDirectory(at: entDir, withIntermediateDirectories: true)
+try Data("<html>ent</html>".utf8).write(to: entDir.appendingPathComponent("index.html"))
+try Data(#"{"buildId":"7777bbbb","buildTime":"2026-04-18T00:00:00.000Z","edition":"enterprise"}"#.utf8).write(to: entDir.appendingPathComponent("app-build.json"))
+defaults.set(entDir.path, forKey: "serverBasePath")
+defaults.set("validEntOlder77", forKey: "pastVersion")
+defaults.set(try JSONSerialization.data(withJSONObject: ["id": "validEntOlder77", "version": "77", "status": "success"]), forKey: "validEntOlder77_info")
+
+let didResetEnt = AppDelegate.reconcileCachedOtaBundles(
+    defaults: defaults,
+    fileManager: fm,
+    builtinPublicURL: builtinPublic,
+    libraryURL: libraryDir,
+    nativeBuildVersion: "1.2"
+)
+require(!didResetEnt, "valid cross-edition enterprise snapshot should not be reset")
+require(defaults.string(forKey: "serverBasePath") == entDir.path, "valid cross-edition enterprise serverBasePath altered")
+require(fm.fileExists(atPath: entDir.path), "valid cross-edition enterprise snapshot deleted")
 print("OTA_RECONCILE:PASS")
 `;
   const swiftFile = join(root, 'OtaReconcileTest.swift');

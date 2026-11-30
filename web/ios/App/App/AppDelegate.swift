@@ -377,7 +377,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
            let manifest = Self.readBuildManifest(in: builtinPublic),
            let payloadData = try? JSONSerialization.data(withJSONObject: [
                "buildId": manifest.buildId,
-               "buildTime": manifest.buildTime
+               "buildTime": manifest.buildTime,
+               "edition": manifest.edition
            ]),
            let payloadJson = String(data: payloadData, encoding: .utf8) {
             scripts.append("window.__IMCODES_NATIVE_BUILD_INFO__ = \(payloadJson);")
@@ -821,6 +822,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         let buildId: String
         let buildTime: String
         let timestamp: Date
+        let edition: String
     }
 
     static func parseIso8601Date(_ raw: String) -> Date? {
@@ -850,8 +852,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         guard let timestamp = parseIso8601Date(rawTime) else {
             return nil
         }
+        let rawEdition = (json["edition"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let edition: String
+        if let rawEdition, !rawEdition.isEmpty {
+            guard rawEdition == "public" || rawEdition == "enterprise" else {
+                return nil
+            }
+            edition = rawEdition
+        } else {
+            edition = "public"
+        }
         let buildId = (json["buildId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return BuildManifestInfo(buildId: buildId, buildTime: rawTime, timestamp: timestamp)
+        return BuildManifestInfo(buildId: buildId, buildTime: rawTime, timestamp: timestamp, edition: edition)
     }
 
     @discardableResult
@@ -879,6 +891,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             guard fileManager.fileExists(atPath: indexURL.path),
                   let otaManifest = readBuildManifest(in: bundleDir, fileManager: fileManager) else {
                 return false
+            }
+            // Allow valid cross-edition OTA bundles (e.g. enterprise bundle on public app shell)
+            // even when the app's public builtin has a newer buildTime; enforce timestamp ordering
+            // within the same edition so App Store upgrades purge older same-edition snapshots.
+            if otaManifest.edition != builtinManifest.edition {
+                return true
             }
             return otaManifest.timestamp > builtinManifest.timestamp
         }

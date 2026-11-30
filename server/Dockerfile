@@ -48,8 +48,12 @@ RUN mkdir -p /app/updates \
  && cd web/dist && zip -r /app/updates/bundle.zip . \
  && cd /app \
  && SHA=$(sha256sum /app/updates/bundle.zip | cut -d' ' -f1) \
+ && EFFECTIVE_OTA_VERSION="${OTA_VERSION}"; \
+    if ! printf '%s' "$EFFECTIVE_OTA_VERSION" | grep -Eq '^[1-9][0-9]*$'; then \
+      EFFECTIVE_OTA_VERSION=$(date -u +%s); \
+    fi \
  && printf '{"version":%s,"sha256":"%s","url":"/api/updates/bundle.zip","buildTime":"%s","edition":"public"}\n' \
-      "${OTA_VERSION}" "${SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      "${EFFECTIVE_OTA_VERSION}" "${SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
       > /app/updates/manifest.json
 
 # ── Stage 1.5: Stable embedding-model cache ──────────────────────────────────

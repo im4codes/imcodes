@@ -39,9 +39,9 @@ const localeDefaultServers = parseLocaleDefaultServers(
 const enterpriseEdition = resolveEnterpriseEdition();
 const enterpriseWebEntry = resolveEnterpriseWebEntry(__dirname);
 const enterpriseFsAllowDirs = resolveEnterpriseFsAllowDirs();
-const buildTime = process.env.BUILD_TIME ?? new Date().toISOString();
-const webBuildId = process.env.WEB_BUILD_ID
-  ?? createHash('sha256')
+const buildTime = process.env.BUILD_TIME?.trim() || new Date().toISOString();
+const webBuildId = process.env.WEB_BUILD_ID?.trim()
+  || createHash('sha256')
     .update(`${process.env.npm_package_version ?? '0.0.0'}|${buildTime}|${pushVariant}|${pushRegion}|${enterpriseEdition}`)
     .digest('hex')
     .slice(0, 12);

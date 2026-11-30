@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '@testing-library/preact';
 
 const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
+const REPO_ROOT = join(WEB_ROOT, '..');
 
 const isNativeMock = vi.fn();
 const getServerUrlMock = vi.fn();
@@ -88,6 +90,8 @@ describe('update manager', () => {
   });
 
   afterEach(() => {
+    delete (globalThis as any).__IMCODES_EDITION__;
+    delete (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -447,5 +451,416 @@ describe('update manager', () => {
     await second.initUpdateManager();
     expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
     expect(globalThis.sessionStorage?.getItem('deck_ota_reset_guard:stale6175')).toBeNull();
+  });
+
+  it('supports universal public App shell OTA across public <-> enterprise servers, reconciles enterprise OTA safely on newer public builtins, and enforces same-edition & fail-closed guards', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    // 1. Public builtin (Nov 30) connecting to enterprise server (Nov 29 OTA) downloads & applies enterprise bundle
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-nov30',
+      buildTime: '2026-11-30T10:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-v5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'pub-native-nov30',
+            buildTime: '2026-11-30T10:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 5,
+          sha256: 'ent-sha5',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T08:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v5' }));
+    expect(downloadMock).toHaveBeenCalledWith({
+      url: 'https://ent.example.com/api/updates/bundle.zip',
+      version: '5',
+    });
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('5');
+    expect(JSON.parse(storedByKey.get('deck_ota_bundle_meta:bundle-ent-v5')!)).toEqual({
+      origin: 'https://ent.example.com',
+      edition: 'enterprise',
+      version: 5,
+      buildTime: '2026-11-29T08:00:00.000Z',
+    });
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!)).toEqual({
+      origin: 'https://ent.example.com',
+      edition: 'enterprise',
+      version: 5,
+      bundleId: 'bundle-ent-v5',
+    });
+
+    // 2. Cold boot inside active enterprise OTA bundle (Nov 29) when public builtin is Nov 30:
+    //    reconcileActiveOtaBundle MUST keep it active (no reset/poison!), confirm v5, and NOT re-download in a loop.
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-nov30',
+      buildTime: '2026-11-30T10:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-ent-v5', version: '5' }, native: '1.5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-build-5',
+            buildTime: '2026-11-29T08:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 5,
+          sha256: 'ent-sha5',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T08:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+
+    const { initUpdateManager: initOnEnterpriseOta } = await import('../src/update-manager.js');
+    await initOnEnterpriseOta();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+
+    // Same-edition downgrade on enterprise server (v6 older Nov 28 <= active Nov 29) must still be skipped
+    const resumeOnEnt = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-build-5',
+            buildTime: '2026-11-29T08:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 6,
+          sha256: 'ent-older-6',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-28T08:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    resumeOnEnt({ isActive: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+
+    // 3a. Switch back from enterprise OTA to public server whose OTA is OLDER than public builtin (Nov 25 <= Nov 30):
+    //     must roll back to public builtin cleanly and clear enterprise origin cache.
+    getServerUrlMock.mockResolvedValue('https://pub-old.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-build-5',
+            buildTime: '2026-11-29T08:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 12,
+          sha256: 'pub-old-12',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-25T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resumeOnEnt({ isActive: true });
+    await waitFor(() => expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false }));
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('');
+
+    // 3b. Switch back from enterprise OTA to public server whose OTA is NEWER than public builtin (Dec 1 > Nov 30):
+    //     on resume from enterprise OTA -> directly downloads & applies public OTA and clears enterprise cache;
+    //     on cold start inside stale enterprise OTA -> resets back to builtin first and next boot installs public OTA.
+    vi.resetModules();
+    resetBundleMock.mockClear();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    storedByKey.set('deck_ota_version:enterprise:https://ent.example.com', '5');
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-ent-v5',
+      JSON.stringify({ origin: 'https://ent.example.com', edition: 'enterprise', version: 5, buildTime: '2026-11-29T08:00:00.000Z' }),
+    );
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({ origin: 'https://ent.example.com', edition: 'enterprise', version: 5, bundleId: 'bundle-ent-v5' }),
+    );
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-nov30',
+      buildTime: '2026-11-30T10:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-ent-v5', version: '5' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-build-5',
+            buildTime: '2026-11-29T08:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 5,
+          sha256: 'ent-sha5',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T08:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initEntToNewPub } = await import('../src/update-manager.js');
+    await initEntToNewPub();
+    const resumeToNewPub = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://pub-new.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-pub-v20' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-build-5',
+            buildTime: '2026-11-29T08:00:00.000Z',
+            edition: 'enterprise',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 20,
+          sha256: 'pub-new-20',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resumeToNewPub({ isActive: true });
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-pub-v20' }));
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('');
+    expect(storedByKey.get('deck_ota_version:public:https://pub-new.example.com')).toBe('20');
+
+    // Return to ent.example.com while running on public builtin (even if Preferences had old v5):
+    // compiledEdition ('public') !== remoteEdition ('enterprise'), so activeMatchesCurrentServer is false and v5 re-installs cleanly!
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    storedByKey.set('deck_ota_version:enterprise:https://ent.example.com', '5');
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-v5-reapply' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'pub-native-nov30',
+            buildTime: '2026-11-30T10:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 5,
+          sha256: 'ent-sha5',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T08:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initBackToEnt } = await import('../src/update-manager.js');
+    await initBackToEnt();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v5-reapply' }));
+
+    // 4. Fail closed on manifest.version <= 0, corrupt/unknown edition, or self-inconsistent active bundle edition
+    vi.resetModules();
+    downloadMock.mockClear();
+    resetBundleMock.mockClear();
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'pub-native-nov30', buildTime: '2026-11-30T10:00:00.000Z', edition: 'public' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 0,
+          sha256: 'zero',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-02T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initZeroVersion } = await import('../src/update-manager.js');
+    await initZeroVersion();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+
+    // Corrupt app-build.json edition on boot (public JS with bogus/mismatched app-build edition) rejects & poisons
+    vi.resetModules();
+    deleteBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    notifyAppReadyMock.mockClear();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'corrupt-bundle', version: '42' }, native: '1.5' });
+    storedByKey.set(
+      'deck_ota_bundle_meta:corrupt-bundle',
+      JSON.stringify({ origin: 'https://alpha.example.com', edition: 'enterprise', version: 42 }),
+    );
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ buildId: 'corrupt', buildTime: '2026-12-05T00:00:00.000Z', edition: 'enterprise' }),
+    })));
+    const { initUpdateManager: initCorrupt } = await import('../src/update-manager.js');
+    await initCorrupt();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'corrupt-bundle' });
+    expect(notifyAppReadyMock).not.toHaveBeenCalled();
+
+    // 5. Poison isolation across (originA, 'enterprise') vs (originA, 'public') and (originB, 'enterprise'):
+    //    poisoning v42 on (https://alpha.example.com, 'enterprise') must NOT block v42 on (https://alpha.example.com, 'public') or (https://beta.example.com, 'enterprise').
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-alpha-pub-42' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'pub-native-nov30', buildTime: '2026-11-30T10:00:00.000Z', edition: 'public' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 42,
+          sha256: 'alpha-pub-42',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-05T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initPoisonIsolation } = await import('../src/update-manager.js');
+    await initPoisonIsolation();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('42'));
+
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-beta-ent-42' });
+    const resumePoison = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'pub-native-nov30', buildTime: '2026-11-30T10:00:00.000Z', edition: 'public' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 42,
+          sha256: 'beta-ent-42',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-05T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    resumePoison({ isActive: true });
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:enterprise:https://beta.example.com')).toBe('42'));
+  });
+
+  it('ensures vite.config.ts never defaults BUILD_TIME to empty string and server/Dockerfile avoids version: 0 on manual builds while keeping explicit OTA_VERSION', () => {
+    const viteConfig = readFileSync(join(WEB_ROOT, 'vite.config.ts'), 'utf8');
+    expect(viteConfig).toMatch(/process\.env\.BUILD_TIME\?\.trim\(\)\s*\|\|\s*new Date\(\)\.toISOString\(\)/);
+
+    const dockerfile = readFileSync(join(REPO_ROOT, 'server/Dockerfile'), 'utf8');
+    expect(dockerfile).toContain('EFFECTIVE_OTA_VERSION="${OTA_VERSION}"');
+    expect(dockerfile).toContain('EFFECTIVE_OTA_VERSION=$(date -u +%s)');
+
+    const runShellVersionSnippet = (otaVersion: string): { version: number } => {
+      const out = execFileSync(
+        'sh',
+        [
+          '-c',
+          'EFFECTIVE_OTA_VERSION="${OTA_VERSION}"; if ! printf "%s" "$EFFECTIVE_OTA_VERSION" | grep -Eq "^[1-9][0-9]*$"; then EFFECTIVE_OTA_VERSION=$(date -u +%s); fi; printf \'{"version":%s}\' "$EFFECTIVE_OTA_VERSION"',
+        ],
+        { env: { ...process.env, OTA_VERSION: otaVersion }, encoding: 'utf8' },
+      );
+      return JSON.parse(out) as { version: number };
+    };
+
+    expect(runShellVersionSnippet('0').version).toBeGreaterThan(0);
+    expect(runShellVersionSnippet('').version).toBeGreaterThan(0);
+    expect(runShellVersionSnippet('7965').version).toBe(7965);
   });
 });

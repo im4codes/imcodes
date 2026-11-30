@@ -280,9 +280,11 @@ function readStoredBuiltinBuildInfo(): LocalAppBuildInfo | null {
 
 function writeStoredBuiltinBuildInfo(info: LocalAppBuildInfo): void {
   try {
+    const edition = normalizeEnterpriseEdition(info.edition);
     globalThis.localStorage?.setItem(BUILTIN_BUILD_STORAGE_KEY, JSON.stringify({
       buildId: info.buildId,
       buildTime: extractBuildTime(info),
+      ...(edition ? { edition } : {}),
     }));
   } catch {
     // Best-effort persistence
@@ -428,9 +430,16 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   const bundleMeta = await readBundleProvenance(activeId, Preferences);
   const activeBuild = await fetchLocalBuildInfo();
   const activeMs = parseBuildTimeMs(activeBuild);
-  const builtinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
+  const storedBuiltin = readStoredBuiltinBuildInfo();
+  const builtinMs = parseBuildTimeMs(storedBuiltin);
+  const builtinEdition = normalizeEnterpriseEdition(storedBuiltin?.edition) ?? 'public';
   const compiledEdition = resolveCompiledEnterpriseEdition();
-  const activeEdition = normalizeEnterpriseEdition(activeBuild?.edition) ?? bundleMeta?.edition ?? null;
+  const hasExplicitActiveBuildEdition = typeof activeBuild?.edition === 'string' && activeBuild.edition.trim().length > 0;
+  const parsedActiveBuildEdition = hasExplicitActiveBuildEdition
+    ? normalizeEnterpriseEdition(activeBuild?.edition?.trim())
+    : null;
+  const invalidActiveBuildEdition = hasExplicitActiveBuildEdition && parsedActiveBuildEdition === null;
+  const activeEdition = parsedActiveBuildEdition ?? bundleMeta?.edition ?? compiledEdition;
   const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
   const originMismatched = Boolean(bundleMeta?.origin && currentOrigin && bundleMeta.origin !== currentOrigin);
   const cap = (globalThis as any).Capacitor;
@@ -438,10 +447,14 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
     && !cap.isPluginAvailable(STREAMING_SPEECH_PLUGIN_NAME)
     && !cap.isPluginAvailable('SpeechRecognition');
 
-  const editionMismatched = activeEdition !== null && activeEdition !== compiledEdition;
+  // Detect corrupt/tampered bundles whose app-build.json or provenance contradicts the running bundle's compiled JS.
+  const editionMismatched = invalidActiveBuildEdition
+    || (parsedActiveBuildEdition !== null && parsedActiveBuildEdition !== compiledEdition)
+    || (bundleMeta?.edition !== undefined && bundleMeta.edition !== compiledEdition);
+  const sameEditionAsBuiltin = activeEdition === builtinEdition;
   const isIncompatible = rejectedBundleIds.has(activeId)
     || Number.isNaN(activeMs)
-    || (!Number.isNaN(builtinMs) && activeMs <= builtinMs)
+    || (sameEditionAsBuiltin && !Number.isNaN(builtinMs) && activeMs <= builtinMs)
     || editionMismatched
     || missingSpeechBridge;
 
@@ -495,13 +508,13 @@ async function reconcileActiveOtaBundle(CapacitorUpdater: any): Promise<boolean>
   ) {
     try {
       await Preferences.set({
-        key: otaVersionStorageKey(currentOrigin, compiledEdition),
+        key: otaVersionStorageKey(currentOrigin, bundleMeta.edition),
         value: String(confirmedVersion),
       });
       await writeActiveOtaOwner(
         {
           origin: currentOrigin,
-          edition: compiledEdition,
+          edition: bundleMeta.edition,
           version: confirmedVersion,
           bundleId: activeId,
         },
@@ -676,15 +689,21 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const remoteEdition: EnterpriseEdition | null = hasExplicitRemoteEdition
     ? normalizeEnterpriseEdition(manifest.edition?.trim())
     : 'public';
-  if (remoteEdition !== compiledEdition) {
-    console.warn(`[OTA] Skipping mismatched edition manifest (local=${compiledEdition}, remote=${String(manifest.edition ?? 'public')})`);
+  if (!remoteEdition) {
+    console.warn(`[OTA] Skipping invalid edition manifest (remote=${String(manifest.edition ?? '')})`);
     await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation);
     return;
   }
 
-  // Read stored installed version scoped to (normalizedServerOrigin, edition),
-  // but apply it as a download-suppression gate only when builtin or a provenance-matching bundle is active.
-  const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, compiledEdition);
+  if (typeof manifest.version !== 'number' || !Number.isFinite(manifest.version) || manifest.version <= 0) {
+    console.warn(`[OTA] Skipping unversioned OTA manifest (version=${String(manifest.version ?? '')})`);
+    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation);
+    return;
+  }
+
+  // Read stored installed version scoped to (normalizedServerOrigin, remoteEdition),
+  // applying it as a download-suppression gate only when the active bundle already matches that target.
+  const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, remoteEdition);
   const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
   const storedVersion = parseVersionNumber(storedStr);
 
@@ -701,58 +720,57 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     return;
   }
   const activeMatchesCurrentServer = Boolean(
-    isCurrentlyBuiltin
-    || (activeMeta !== null && activeMeta.origin === normalizedServerOrigin && activeMeta.edition === compiledEdition),
+    (isCurrentlyBuiltin && compiledEdition === remoteEdition)
+    || (activeMeta !== null && activeMeta.origin === normalizedServerOrigin && activeMeta.edition === remoteEdition),
   );
   const activeBelongsToOtherOrigin = !activeMatchesCurrentServer;
 
   if (activeMatchesCurrentServer && manifest.version <= storedVersion) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation, activeId);
+    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
     return;
   }
 
   const { value: rejectedStr } = await Preferences.get({
-    key: otaRejectedVersionStorageKey(normalizedServerOrigin, compiledEdition),
+    key: otaRejectedVersionStorageKey(normalizedServerOrigin, remoteEdition),
   });
   const rejectedVersion = parseRejectedOtaVersion(rejectedStr);
   if (manifest.version <= rejectedVersion) {
-    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation, activeId);
+    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
     return;
   }
 
-  let baselineMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
-  if (!activeBelongsToOtherOrigin) {
-    const localBuild = await fetchLocalBuildInfo();
-    const localEdition = resolveLocalEdition(localBuild);
-    if (remoteEdition !== localEdition) {
-      console.warn(`[OTA] Skipping mismatched edition manifest (local=${localEdition}, remote=${String(manifest.edition ?? 'public')})`);
-      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation, activeId);
-      return;
+  const localBuild = await fetchLocalBuildInfo();
+  const localEdition = resolveLocalEdition(localBuild);
+  const localMs = parseBuildTimeMs(localBuild);
+  if (isBuiltinActive && localBuild && !Number.isNaN(localMs)) {
+    const storedBuiltinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
+    if (Number.isNaN(storedBuiltinMs) || localMs > storedBuiltinMs) {
+      writeStoredBuiltinBuildInfo({ ...localBuild, edition: localEdition });
     }
-
-    // Compare against local bundled /app-build.json buildTime so an older server OTA
-    // snapshot never overwrites a newer native build or same-server active OTA bundle.
-    const localMs = parseBuildTimeMs(localBuild);
-    if (isBuiltinActive && localBuild && !Number.isNaN(localMs)) {
-      const storedBuiltinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
-      if (Number.isNaN(storedBuiltinMs) || localMs > storedBuiltinMs) {
-        writeStoredBuiltinBuildInfo(localBuild);
-      }
-    }
-    const builtinMs = parseBuildTimeMs(readStoredBuiltinBuildInfo());
-    baselineMs = !Number.isNaN(localMs) && !Number.isNaN(builtinMs)
-      ? Math.max(localMs, builtinMs)
-      : (!Number.isNaN(localMs) ? localMs : builtinMs);
   }
 
-  if (!Number.isNaN(baselineMs)) {
-    const remoteMs = typeof manifest.buildTime === 'string' && manifest.buildTime.trim()
-      ? Date.parse(manifest.buildTime.trim())
-      : Number.NaN;
-    if (Number.isNaN(remoteMs) || remoteMs <= baselineMs) {
-      await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, compiledEdition, generation, activeId);
-      return;
-    }
+  const storedBuiltin = readStoredBuiltinBuildInfo();
+  const builtinMs = parseBuildTimeMs(storedBuiltin);
+  const builtinEdition = normalizeEnterpriseEdition(storedBuiltin?.edition) ?? 'public';
+
+  // Enforce anti-downgrade timestamps per edition:
+  // - Same origin + same edition compares against the active bundle (localMs) and matching builtin.
+  // - Cross-edition / cross-origin transitions compare against builtinMs only when target === builtinEdition,
+  //   so switching back from enterprise OTA to an older public server resets cleanly to the newer public builtin.
+  let baselineMs = Number.NaN;
+  if (!activeBelongsToOtherOrigin && remoteEdition === localEdition && !Number.isNaN(localMs)) {
+    baselineMs = localMs;
+  }
+  if (remoteEdition === builtinEdition && !Number.isNaN(builtinMs)) {
+    baselineMs = Number.isNaN(baselineMs) ? builtinMs : Math.max(baselineMs, builtinMs);
+  }
+
+  const remoteMs = typeof manifest.buildTime === 'string' && manifest.buildTime.trim()
+    ? Date.parse(manifest.buildTime.trim())
+    : Number.NaN;
+  if (Number.isNaN(remoteMs) || (!Number.isNaN(baselineMs) && remoteMs <= baselineMs)) {
+    await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+    return;
   }
 
   // Verify selected server hasn't changed while fetching manifest/build info
@@ -809,7 +827,7 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
       CapacitorUpdater,
       Preferences,
       normalizedServerOrigin,
-      compiledEdition,
+      remoteEdition,
       activeId,
     );
     for (const item of priorOrigins) {
