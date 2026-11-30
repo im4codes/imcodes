@@ -937,6 +937,28 @@ export const TASK_PAIR_SPLIT_UNRELATED_TOKEN =
   'split_unrelated_tasks_into_separate_pairs_never_mix_unrelated_work_in_one_pair' as const;
 
 /**
+ * Owner rule: when downstream or follow-up work must wait for upstream pairs
+ * to finish or merge, Brain MUST immediately create the dependent pair(s) via
+ * pair_create(dependsOn=[...]) rather than verbally deferring creation, durably
+ * queuing them so work is never forgotten across compactions and restarts.
+ */
+export const TASK_PAIR_EAGER_DEPENDS_ON_RULE: string =
+  'Eager dependent task creation (Brain): whenever follow-up work must wait '
+  + 'for upstream pairs to finish or merge (e.g. file overlap, migration '
+  + 'sequencing, phased delivery), Brain MUST immediately create the downstream '
+  + 'pair(s) via pair_create(dependsOn=[...]) rather than verbally promising to create '
+  + 'them later; dependent tasks are durably queued by the scheduler until upstream '
+  + 'pairs reach accepted DONE, preventing forgotten follow-ups across context '
+  + 'compactions and restarts.';
+
+export const TASK_PAIR_EAGER_DEPENDS_ON_SHORT_RULE: string =
+  'When follow-up work must wait for upstream pairs, create it immediately via pair_create(dependsOn=[...]) instead of deferring verbally so it stays durably queued.';
+
+/** Compact snake_case token used by the Brain duty tables in supervision-prompts.ts. */
+export const TASK_PAIR_EAGER_DEPENDS_ON_TOKEN =
+  'eager_depends_on_create_immediately_when_waiting_for_upstream_pairs' as const;
+
+/**
  * Built-in rule: single pairs rely on daemon pair heartbeats (never create
  * per-pair cron_create_self nudges). Brain/AI drives long-cycle and multi-phase
  * execution continuously via reactive wakeups and pair notifications; the
@@ -3087,6 +3109,7 @@ export function buildTaskPairMarkerContract(): string {
     TASK_PAIR_SCOPE_DECISION_RULE,
     SESSION_HISTORY_SUPERVISION_GUIDANCE,
     'Waiting costs no model turns: use pair_pause mode=manual for a manual hold, or mode=dependencies with same-project dependsOn ids; pair_resume clears only the manual hold. Dependencies wait for Brain-accepted DONE, not PASS. Paused pairs retain their stage/material/workspace; do not keep replying that you are waiting. pair_create also accepts dependsOn.',
+    TASK_PAIR_EAGER_DEPENDS_ON_RULE,
     `Automatic pairing policy: multi-step, cross-file, test/real-machine, integration, performance, security or substantial code/engineering tasks use an executor plus auditor and heartbeat; small edits and queries use one executor with no auditor. ${TASK_PAIR_NON_CODE_NO_AUDIT_RULE} ${TASK_PAIR_ECONOMY_POOL_RULE} Explicit user choices always win. With an empty or unconfigured pool the daemon uses idle sub-sessions of the Brain in the SAME provider family that run the secondary model of that family (Anthropic Sonnet, OpenAI Sol, DeepSeek Pro; never another vendor, never the flagship), and pair_create auto-creates missing same-family secondary-tier sub-sessions up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}); executor and auditor are different sessions, and when the cap or quota blocks provisioning the daemon tells you how to fix it (create a sub-session, name executor/auditor, or execution_pool_set). Prefer configured Luna→Sol, then Haiku→Sonnet, then DeepSeek Flash→Pro tiers.`,
     TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
     TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
