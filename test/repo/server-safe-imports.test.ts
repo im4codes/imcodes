@@ -63,18 +63,14 @@ export function verifyServerDockerfileBuildBoundary(dockerfileText: string): voi
     throw new Error('Missing RUN instruction for cd server && npm run build');
   }
   const serverBuildInst = instructions[serverBuildIdx]!;
-  const lnIdx = serverBuildInst.args.indexOf('ln -s /app/server/node_modules /app/node_modules');
-  const buildIdx = serverBuildInst.args.indexOf('cd server && npm run build');
-  const rmIdx = serverBuildInst.args.search(/rm\s+(-f\s+)?\/app\/node_modules/);
+  const normalizedArgs = serverBuildInst.args.replace(/\s+/g, ' ').trim();
+  const commandChainRegex =
+    /^ln -s \/app\/server\/node_modules \/app\/node_modules && cd server && npm run build && rm (-f )?\/app\/node_modules$/;
 
-  if (lnIdx === -1) {
-    throw new Error('Server build RUN instruction must create /app/node_modules symlink');
-  }
-  if (rmIdx === -1) {
-    throw new Error('Server build RUN instruction must remove /app/node_modules symlink in the same RUN');
-  }
-  if (!(lnIdx < buildIdx && buildIdx < rmIdx)) {
-    throw new Error('Server build RUN instruction must execute ln -s, build, and rm in sequential order');
+  if (!commandChainRegex.test(normalizedArgs)) {
+    throw new Error(
+      'Server build RUN instruction must execute ln -s /app/server/node_modules /app/node_modules && cd server && npm run build && rm /app/node_modules in a strict && success chain'
+    );
   }
 
   const webCopyIdx = instructions.findIndex(
@@ -123,25 +119,28 @@ describe('server Dockerfile build boundary', () => {
     expect(() => verifyServerDockerfileBuildBoundary(dockerfile)).not.toThrow();
   });
 
-  it('rejects counterexamples where symlink cleanup is split into separate RUN or moved after web build', () => {
+  it('rejects counterexamples where symlink cleanup is conditional on failure (|| rm), split into separate RUN, or omitted', () => {
     const dockerfile = readFileSync(join(process.cwd(), 'server', 'Dockerfile'), 'utf8');
-    // Counterexample 1: cleanup split into separate RUN after web build
+    const expectedError =
+      'Server build RUN instruction must execute ln -s /app/server/node_modules /app/node_modules && cd server && npm run build && rm /app/node_modules in a strict && success chain';
+
+    // Counterexample 1: cleanup conditional on failure (|| rm)
+    const orRmDockerfile = dockerfile.replace('&& rm /app/node_modules', '|| rm /app/node_modules');
+    expect(() => verifyServerDockerfileBuildBoundary(orRmDockerfile)).toThrow(expectedError);
+
+    // Counterexample 2: cleanup split into separate RUN after web build
     const splitLateCleanup = dockerfile.replace(
       /RUN ln -s [^\n]+\n && cd server[^\n]+\n && rm [^\n]+/,
       'RUN ln -s /app/server/node_modules /app/node_modules && cd server && npm run build\nRUN cd web && npm run build\nRUN rm /app/node_modules'
     );
-    expect(() => verifyServerDockerfileBuildBoundary(splitLateCleanup)).toThrow(
-      'Server build RUN instruction must remove /app/node_modules symlink in the same RUN'
-    );
+    expect(() => verifyServerDockerfileBuildBoundary(splitLateCleanup)).toThrow(expectedError);
 
-    // Counterexample 2: cleanup omitted entirely
+    // Counterexample 3: cleanup omitted entirely
     const omittedCleanup = dockerfile.replace(
       /RUN ln -s [^\n]+\n && cd server[^\n]+\n && rm [^\n]+/,
       'RUN ln -s /app/server/node_modules /app/node_modules && cd server && npm run build'
     );
-    expect(() => verifyServerDockerfileBuildBoundary(omittedCleanup)).toThrow(
-      'Server build RUN instruction must remove /app/node_modules symlink in the same RUN'
-    );
+    expect(() => verifyServerDockerfileBuildBoundary(omittedCleanup)).toThrow(expectedError);
   });
 
   it('ensures third-party packages imported by shared/ are declared in server/package.json runtime dependencies', () => {
