@@ -314,6 +314,7 @@ import {
   resolvePreferredSharedEntryForServer,
   resolvePreferredSharedEntryPlan,
   resolveRestrictedSubSessionClick,
+  resolveRevokedSharedEntryRecoveryPlan,
   shareRoleRank,
   shareTargetsEqual,
 } from './shared-server-tabs.js';
@@ -6130,15 +6131,21 @@ function InternalMainApp() {
     if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) return;
     if (!sharedEntriesLoaded || !selectedShareTarget || !selectedSharedEntryId) return;
     if (!activeSharedEntryConfirmedRevoked) return;
-    const fallback = resolvePreferredSharedEntryForServer(
-      sharedEntries,
-      selectedServerId,
-      lastSharedEntryIdByServerRef.current.get(selectedServerId) ?? null,
-      null,
-      deniedSharedEntryIds,
-    );
-    if (fallback) {
-      void handleOpenSharedEntry(fallback, { isFallbackRecovery: true });
+    const recoveryExcluded = new Set<string>([...deniedSharedEntryIds, selectedSharedEntryId]);
+    const plan = resolveRevokedSharedEntryRecoveryPlan({
+      entries: sharedEntries,
+      serverId: selectedServerId,
+      activeTarget: selectedShareTarget,
+      activeSessionName: activeSessionRef.current,
+      preferredEntryId: lastSharedEntryIdByServerRef.current.get(selectedServerId) ?? null,
+      excludedEntryIds: recoveryExcluded,
+    });
+    if (plan) {
+      void handleOpenSharedEntry(plan.entry, {
+        isFallbackRecovery: true,
+        preferredSessionName: plan.preferredSessionName,
+        fallbackEntry: plan.fallbackEntry,
+      });
     } else {
       exitRevokedSharedServer();
     }

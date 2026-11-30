@@ -17767,4 +17767,128 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(screen.getByText('tabs-select-deck_first_sibling_brain')).toBeTruthy();
     expect(screen.getByText('tabs-select-deck_soft_dev_rules_brain')).toBeTruthy();
   }, 20_000);
+
+  it('preserves active Beta tab when upgraded server grant is later revoked leaving Gamma first and Beta main, then falls back generically if Beta is also revoked', async () => {
+    const serverAll = {
+      id: 'share-server-all',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Shared Server',
+      target: { kind: 'server' as const, serverId: 'srv-shared' },
+    };
+    const gammaMain = {
+      id: 'share-main-gamma',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Gamma',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_gamma_brain' },
+    };
+    const betaMain = {
+      id: 'share-main-beta',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Beta',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+    };
+
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-main-beta');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    let discoveryStep = 0;
+    discoverSharedEntriesMock.mockImplementation(async () => {
+      discoveryStep += 1;
+      if (discoveryStep === 1) return [gammaMain, betaMain, serverAll];
+      if (discoveryStep === 2) return [gammaMain, betaMain];
+      return [gammaMain];
+    });
+    const openCalls: Array<{ kind: string; sessionName?: string }> = [];
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; serverId: string; sessionName?: string }) => {
+      openCalls.push(target);
+      if (target.kind === 'server') {
+        return {
+          server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target,
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: [serverAll.id, betaMain.id],
+            primaryShareId: serverAll.id,
+            authorizedAt: Date.now(),
+          },
+          sessions: [
+            { sessionName: 'deck_gamma_brain', title: 'Gamma', state: 'idle', agentType: 'codex-sdk' },
+            { sessionName: 'deck_beta_brain', title: 'Beta', state: 'running', agentType: 'agy-sdk' },
+          ],
+          subSessions: [],
+        };
+      }
+      const sessName = target.sessionName ?? 'deck_gamma_brain';
+      const entryId = sessName === 'deck_beta_brain' ? betaMain.id : gammaMain.id;
+      return {
+        server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target,
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [entryId],
+          primaryShareId: entryId,
+          authorizedAt: Date.now(),
+        },
+        sessions: [
+          { sessionName: sessName, title: sessName, state: 'running', agentType: 'agy-sdk' },
+        ],
+        subSessions: [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+    expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+    expect(openCalls).toEqual([{ kind: 'server', serverId: 'srv-shared' }]);
+
+    const realDateNow = Date.now;
+    let fakeNow = realDateNow() + 20_000;
+    Date.now = () => fakeNow;
+    try {
+      // Discovery #2 removes serverAll while keeping [gammaMain, betaMain]:
+      // must retry betaMain directly, keep Beta active, and persist share-main-beta in URL hash.
+      openCalls.length = 0;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(openCalls).toEqual([
+        { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+      ]));
+      expect(await screen.findByTestId('session-pane-deck_beta_brain')).toBeTruthy();
+      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-shared/deck_beta_brain?shared=share-main-beta');
+
+      // Discovery #3 removes betaMain too -> generic fallback opens remaining gammaMain.
+      fakeNow += 20_000;
+      openCalls.length = 0;
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(() => expect(openCalls).toEqual([
+        { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_gamma_brain' },
+      ]));
+      expect(await screen.findByTestId('session-pane-deck_gamma_brain')).toBeTruthy();
+      expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true');
+      expect(window.location.hash).toBe('#/srv-shared/deck_gamma_brain?shared=share-main-gamma');
+    } finally {
+      Date.now = realDateNow;
+    }
+  }, 20_000);
 });

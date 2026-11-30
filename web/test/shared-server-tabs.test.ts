@@ -15,6 +15,7 @@ import {
   resolvePreferredSharedEntryForServer,
   resolvePreferredSharedEntryPlan,
   resolveRestrictedSubSessionClick,
+  resolveRevokedSharedEntryRecoveryPlan,
 } from '../src/shared-server-tabs.js';
 
 function makeMainEntry(overrides: Partial<SharedEntrySummary> & { id: string; sessionName: string }): SharedEntrySummary {
@@ -664,5 +665,29 @@ describe('shared-server-tabs projection & routing', () => {
       fallbackEntry: null,
       preferredSessionName: 'deck_rules_brain',
     });
+
+    // Post-upgrade server revocation preserves exact active main tab even when another main grant appears first
+    const gammaFirst = makeMainEntry({ id: 'g-gamma', sessionName: 'deck_gamma_brain', role: 'participant' });
+    expect(resolveRevokedSharedEntryRecoveryPlan({
+      entries: [gammaFirst, mainPart],
+      serverId: 'srv-shared',
+      activeTarget: { kind: 'server', serverId: 'srv-shared' },
+      activeSessionName: 'deck_rules_brain',
+      preferredEntryId: 'srv-part',
+      excludedEntryIds: deniedServer,
+    })).toEqual({
+      entry: mainPart,
+      fallbackEntry: null,
+      preferredSessionName: 'deck_rules_brain',
+    });
+    // When exact active main is also gone, falls back cleanly to generic sibling entry
+    expect(resolveRevokedSharedEntryRecoveryPlan({
+      entries: [gammaFirst],
+      serverId: 'srv-shared',
+      activeTarget: { kind: 'main', serverId: 'srv-shared', sessionName: 'deck_rules_brain' },
+      activeSessionName: 'deck_rules_brain',
+      preferredEntryId: mainPart.id,
+      excludedEntryIds: new Set(['srv-part', mainPart.id]),
+    })?.entry.id).toBe('g-gamma');
   });
 });

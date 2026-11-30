@@ -39,6 +39,20 @@ export function preferCoveringServerEntry(
   return resolved;
 }
 
+function findBestMainEntryForSession(
+  activeEntries: readonly SharedEntrySummary[],
+  sessionName: string,
+): SharedEntrySummary | null {
+  let best: SharedEntrySummary | null = null;
+  for (const entry of activeEntries) {
+    if (entry.target.kind !== 'main' || entry.target.sessionName !== sessionName) continue;
+    if (!best || shareRoleRank(entry.role) > shareRoleRank(best.role)) {
+      best = entry;
+    }
+  }
+  return best;
+}
+
 /**
  * Resolve the active share entry matching a URL hash (`#/<serverId>/<sessionName?>`).
  * Prefers an active covering `server` entry over an overlapping narrower `main` entry
@@ -52,13 +66,7 @@ export function findSharedEntryForHash(
 ): SharedEntrySummary | null {
   const candidates = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
   if (sessionName) {
-    let bestMain: SharedEntrySummary | null = null;
-    for (const entry of candidates) {
-      if (entry.target.kind !== 'main' || entry.target.sessionName !== sessionName) continue;
-      if (!bestMain || shareRoleRank(entry.role) > shareRoleRank(bestMain.role)) {
-        bestMain = entry;
-      }
-    }
+    const bestMain = findBestMainEntryForSession(candidates, sessionName);
     if (bestMain) return preferCoveringServerEntry(candidates, bestMain, excludedEntryIds);
 
     let bestSub: SharedEntrySummary | null = null;
@@ -132,13 +140,7 @@ export function findSharedEntryForServerTab(
   excludedEntryIds?: ReadonlySet<string>,
 ): SharedEntrySummary | null {
   const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
-  let bestMain: SharedEntrySummary | null = null;
-  for (const entry of active) {
-    if (entry.target.kind !== 'main' || entry.target.sessionName !== sessionName) continue;
-    if (!bestMain || shareRoleRank(entry.role) > shareRoleRank(bestMain.role)) {
-      bestMain = entry;
-    }
-  }
+  const bestMain = findBestMainEntryForSession(active, sessionName);
   if (bestMain) return bestMain;
 
   let bestSub: SharedEntrySummary | null = null;
@@ -210,13 +212,7 @@ export function resolveHashSharedEntryPlan(params: {
   if (rawEntry && rawEntry.target.kind === 'main' && entry.id !== rawEntry.id) {
     fallbackEntry = rawEntry;
   } else if (entry.target.kind === 'server' && sessionName) {
-    let bestMain: SharedEntrySummary | null = null;
-    for (const candidate of active) {
-      if (candidate.target.kind !== 'main' || candidate.target.sessionName !== sessionName) continue;
-      if (!bestMain || shareRoleRank(candidate.role) > shareRoleRank(bestMain.role)) {
-        bestMain = candidate;
-      }
-    }
+    const bestMain = findBestMainEntryForSession(active, sessionName);
     if (bestMain && bestMain.id !== entry.id) {
       fallbackEntry = bestMain;
     }
@@ -227,6 +223,38 @@ export function resolveHashSharedEntryPlan(params: {
     fallbackEntry,
     preferredSessionName: sessionName ?? (rawEntry?.target.kind === 'main' ? rawEntry.target.sessionName : null),
   };
+}
+
+/**
+ * Recover when the active share grant is confirmed revoked/expired: if a whole-server
+ * grant was revoked while viewing an active main tab that still has an exact active
+ * `main` grant on the same server, preserve that tab cleanly; otherwise fall back
+ * through `resolvePreferredSharedEntryPlan`.
+ */
+export function resolveRevokedSharedEntryRecoveryPlan(params: {
+  entries: readonly SharedEntrySummary[];
+  serverId: string | null | undefined;
+  activeTarget: ShareTarget;
+  activeSessionName: string | null | undefined;
+  preferredEntryId: string | null | undefined;
+  excludedEntryIds?: ReadonlySet<string>;
+}): SharedEntryOpenPlan | null {
+  const { entries, serverId, activeTarget, activeSessionName, preferredEntryId, excludedEntryIds } = params;
+  if (!serverId) return null;
+  const active = filterActiveSharedEntriesForServer(entries, serverId, excludedEntryIds);
+  if (active.length === 0) return null;
+  if (activeTarget.kind === 'server' && activeSessionName) {
+    const exactMain = findBestMainEntryForSession(active, activeSessionName);
+    if (exactMain) {
+      const upgraded = preferCoveringServerEntry(active, exactMain, excludedEntryIds) ?? exactMain;
+      return {
+        entry: upgraded,
+        fallbackEntry: upgraded.id !== exactMain.id ? exactMain : null,
+        preferredSessionName: activeSessionName,
+      };
+    }
+  }
+  return resolvePreferredSharedEntryPlan(active, serverId, preferredEntryId, null, excludedEntryIds);
 }
 
 /**
