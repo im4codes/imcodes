@@ -850,4 +850,152 @@ describe('ShareSessionDialog security warnings', () => {
       confirmSpy.mockRestore();
     }
   });
+
+  it('preserves existingServerShares counts, covered-by-server hint, and prior loaded lists when listSharesForTarget fails', async () => {
+    const serverGrant: ShareGrantSummary = {
+      id: 'srv-share-1',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'participant',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const tabGrant: ShareGrantSummary = {
+      id: 'tab-share-1',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+
+    // Case 1: Initial Whole-server fetch fails after manifest loaded -> preserve (1) count & coveredByServer hint.
+    apiMocks.listSharesForTarget.mockImplementation(async (_serverId, reqTarget) => {
+      if (reqTarget.kind === 'server') {
+        throw new Error('network_unavailable');
+      }
+      return [tabGrant];
+    });
+
+    render(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        existingServerShares={[serverGrant]}
+        existingServerSharesLoaded={true}
+        onClose={vi.fn()}
+      />
+    );
+
+    const serverRadio = screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement;
+    const tabRadio = screen.getByRole('radio', { name: /Current session tab/ }) as HTMLInputElement;
+    expect(serverRadio.checked).toBe(true);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByTestId('share-target-count-server').textContent).toBe('(1)');
+
+    // Switching to current-tab still displays coveredByServer hint backed by existingServerShares.
+    fireEvent.click(tabRadio);
+    expect(await screen.findByText('Bob')).toBeTruthy();
+    expect(screen.getByTestId('share-target-count-server').textContent).toBe('(1)');
+    expect(screen.getByTestId('share-covered-by-server-hint')).toBeTruthy();
+
+    // Case 2: Returning to a previously loaded target when reload fails preserves its prior loaded rows & count.
+    apiMocks.listSharesForTarget.mockImplementationOnce(async () => {
+      throw new Error('tab_reload_failed');
+    });
+    // Trigger reload for server (still fails) -> still preserves (1), now trigger tab reload failure after switching away & back:
+    fireEvent.click(serverRadio);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('tab_reload_failed'));
+    apiMocks.listSharesForTarget.mockImplementationOnce(async () => {
+      throw new Error('tab_reload_failed_2');
+    });
+    fireEvent.click(tabRadio);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('tab_reload_failed_2'));
+    expect(screen.getByText('Bob')).toBeTruthy();
+    expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
+
+    // Case 3: Successful empty response DOES update count to 0.
+    apiMocks.listSharesForTarget.mockResolvedValueOnce([]);
+    fireEvent.click(serverRadio);
+    await waitFor(() => expect(screen.queryByTestId('share-target-count-server')).toBeNull());
+  });
+
+  it('releases blockPrivateDevices policySaving after same-server tab switch and ignores late policy saves after cross-server switch', async () => {
+    const defer = <T,>() => {
+      let resolve!: (val: T) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const sameServerSave = defer<{ ok: boolean; serverId: string; blockPrivateDevices: boolean }>();
+    const crossServerSave = defer<{ ok: boolean; serverId: string; blockPrivateDevices: boolean }>();
+
+    apiMocks.getMyServerPrivateDevicePolicy.mockImplementation(async (serverId: string) => ({
+      ok: true,
+      serverId,
+      blockPrivateDevices: serverId === 'srv-2',
+    }));
+
+    const view = render(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        onClose={vi.fn()}
+      />
+    );
+
+    const checkbox = () => (
+      screen.getByTestId('share-private-device-toggle').querySelector('input[type="checkbox"]') as HTMLInputElement
+    );
+    await waitFor(() => expect(checkbox().disabled).toBe(false));
+    expect(checkbox().checked).toBe(false);
+
+    // Case 1: Start save on srv-1 main-session, then switch sessionName on the SAME srv-1 before save finishes.
+    apiMocks.updateMyServerPrivateDevicePolicy.mockImplementationOnce(() => sameServerSave.promise);
+    fireEvent.click(checkbox());
+    expect(checkbox().disabled).toBe(true);
+    expect(checkbox().checked).toBe(true);
+
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={{ ...defaultTarget, sessionName: 'second-session', tabLabel: 'Tab 2' }}
+        onClose={vi.fn()}
+      />
+    );
+
+    sameServerSave.resolve({ ok: true, serverId: 'srv-1', blockPrivateDevices: true });
+    await waitFor(() => expect(checkbox().disabled).toBe(false));
+    expect(checkbox().checked).toBe(true);
+
+    // Case 2: Start save on srv-1, then switch serverId to srv-2 -> resets busy state immediately, loads srv-2 policy (true),
+    // and rejects/ignores late failure from srv-1 without reverting srv-2 or raising srv-1 error.
+    apiMocks.updateMyServerPrivateDevicePolicy.mockImplementationOnce(() => crossServerSave.promise);
+    fireEvent.click(checkbox());
+    expect(checkbox().disabled).toBe(true);
+    expect(checkbox().checked).toBe(false);
+
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={{ ...defaultTarget, serverId: 'srv-2', sessionName: 'srv2-main', tabLabel: 'Srv 2 Tab' }}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(checkbox().disabled).toBe(false);
+      expect(checkbox().checked).toBe(true);
+    });
+
+    crossServerSave.reject(new Error('srv1_policy_failed'));
+    await waitFor(() => expect(apiMocks.getMyServerPrivateDevicePolicy).toHaveBeenCalledWith('srv-2'));
+    expect(checkbox().checked).toBe(true);
+    expect(checkbox().disabled).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 });

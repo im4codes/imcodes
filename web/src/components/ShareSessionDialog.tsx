@@ -149,6 +149,8 @@ export function ShareSessionDialog({
   const scopeEpochRef = useRef(0);
   const submitGenerationRef = useRef(0);
   const updatingGenRef = useRef(0);
+  const policyEpochRef = useRef(0);
+  const policySaveGenRef = useRef(0);
   const hasManualTargetChoiceRef = useRef(false);
   const defaultTargetResolvedRef = useRef(isManifestReady);
   const mutationEpochByKeyRef = useRef<Record<string, number>>({});
@@ -300,12 +302,8 @@ export function ShareSessionDialog({
       }
     } catch (err) {
       if (generation !== loadGenerationRef.current) return;
-      if (requestKey && (mutationEpochByKeyRef.current[requestKey] ?? 0) === startMutationEpoch) {
-        setSharesByTarget((prev) => ({
-          ...prev,
-          [requestKey]: [],
-        }));
-      }
+      // Preserve any previously loaded/mutated target cache or unloaded fallback
+      // to `existingServerShares` on fetch errors so failure never appears as 0 grants.
       setError(formatShareError(err));
     } finally {
       if (generation === loadGenerationRef.current) {
@@ -319,9 +317,19 @@ export function ShareSessionDialog({
   }, [loadShares]);
 
   useEffect(() => {
-    if (variant === 'machine' || typeof getMyServerPrivateDevicePolicy !== 'function') return;
+    policyEpochRef.current += 1;
+    policySaveGenRef.current += 1;
+    setPolicySaving(false);
+    setBlockPrivateDevices(false);
+    if (variant === 'machine' || typeof getMyServerPrivateDevicePolicy !== 'function') {
+      setPolicyLoading(false);
+      return;
+    }
     const req = getMyServerPrivateDevicePolicy(target.serverId);
-    if (!req || typeof req.then !== 'function') return;
+    if (!req || typeof req.then !== 'function') {
+      setPolicyLoading(false);
+      return;
+    }
     let cancelled = false;
     setPolicyLoading(true);
     void req
@@ -343,21 +351,23 @@ export function ShareSessionDialog({
 
   const handleTogglePrivateDevices = useCallback(async () => {
     if (policySaving || policyLoading || typeof updateMyServerPrivateDevicePolicy !== 'function') return;
-    const requestScopeEpoch = scopeEpochRef.current;
+    const requestServerId = target.serverId;
+    const requestPolicyEpoch = policyEpochRef.current;
+    const saveGen = ++policySaveGenRef.current;
     const next = !blockPrivateDevices;
     setPolicySaving(true);
     setError(null);
     setBlockPrivateDevices(next);
     try {
-      const res = await updateMyServerPrivateDevicePolicy(target.serverId, next);
-      if (requestScopeEpoch !== scopeEpochRef.current) return;
+      const res = await updateMyServerPrivateDevicePolicy(requestServerId, next);
+      if (requestPolicyEpoch !== policyEpochRef.current) return;
       setBlockPrivateDevices(res.blockPrivateDevices === true);
     } catch (err) {
-      if (requestScopeEpoch !== scopeEpochRef.current) return;
+      if (requestPolicyEpoch !== policyEpochRef.current) return;
       setBlockPrivateDevices(!next);
       setError(formatShareError(err));
     } finally {
-      if (requestScopeEpoch === scopeEpochRef.current) {
+      if (requestPolicyEpoch === policyEpochRef.current && saveGen === policySaveGenRef.current) {
         setPolicySaving(false);
       }
     }
