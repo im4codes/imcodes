@@ -11,10 +11,10 @@
  *     so the next freeze call short-circuits (i.e., slug-N is preserved
  *     across restart)
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   P2P_RUN_STATE_DIR_ENV,
@@ -43,6 +43,15 @@ afterEach(() => {
   rmSync(repoRoot, { recursive: true, force: true });
 });
 
+async function waitForPersistedIdentity(runId: string): Promise<void> {
+  const dir = join(runStateRoot, runId);
+  await vi.waitFor(() => {
+    const files = readdirSync(dir);
+    expect(files).toContain('identity.json');
+    expect(files.filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  }, { timeout: 5000 });
+}
+
 describe('artifact identity persistence', () => {
   it('writes identity.json after freezing an explicit_paths contract', async () => {
     const identity = await freezeP2pArtifactIdentity({
@@ -52,8 +61,8 @@ describe('artifact identity persistence', () => {
     });
     expect(identity.convention).toBe('explicit_paths');
     const filePath = join(runStateRoot, 'run-explicit-1', 'identity.json');
-    // Persistence is fire-and-forget; allow a microtask tick to settle.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Persistence is fire-and-forget; wait for atomic rename to complete.
+    await waitForPersistedIdentity('run-explicit-1');
     const persisted = JSON.parse(readFileSync(filePath, 'utf8')) as { schemaVersion: number; identity: unknown };
     expect(persisted.schemaVersion).toBe(1);
     expect(persisted.identity).toMatchObject({ convention: 'explicit_paths', openspecArtifactPaths: ['proposal.md'] });
@@ -65,7 +74,7 @@ describe('artifact identity persistence', () => {
       repoRoot,
       runId: 'run-rehydrate-1',
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitForPersistedIdentity('run-rehydrate-1');
     // Simulate restart: drop in-memory state without touching the disk file.
     __resetP2pArtifactIdentitiesForTests();
     expect(getFrozenP2pArtifactIdentity('run-rehydrate-1')).toBeUndefined();
@@ -82,7 +91,7 @@ describe('artifact identity persistence', () => {
       repoRoot,
       runId: 'run-stable-id',
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await waitForPersistedIdentity('run-stable-id');
     __resetP2pArtifactIdentitiesForTests();
     await loadPersistedFrozenP2pArtifactIdentities();
     const second = await freezeP2pArtifactIdentity({
