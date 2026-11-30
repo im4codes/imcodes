@@ -153,7 +153,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 7,
-          sha256: 'sha7',
+          sha256: '7'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-05-02T00:00:00.000Z',
         }),
@@ -189,7 +189,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 3,
-          sha256: 'sha3',
+          sha256: '3'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-05-02T00:00:00.000Z',
           edition: 'public',
@@ -218,7 +218,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 99,
-          sha256: 'sha99',
+          sha256: '9'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-05-05T00:00:00.000Z',
           edition: 'enterprise',
@@ -246,7 +246,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 100,
-          sha256: 'sha100',
+          sha256: '1'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-05-06T00:00:00.000Z',
           edition: 'bogus',
@@ -290,7 +290,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 10,
-          sha256: 'alpha-10',
+          sha256: 'a'.repeat(64),
           url: '/api/updates/alpha.zip',
           buildTime: '2026-05-03T00:00:00.000Z',
           edition: 'public',
@@ -326,7 +326,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 11,
-          sha256: 'alpha-downgrade',
+          sha256: 'd'.repeat(64),
           url: '/api/updates/alpha-old.zip',
           buildTime: '2026-05-02T00:00:00.000Z',
           edition: 'public',
@@ -355,7 +355,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 4,
-          sha256: 'beta-4',
+          sha256: 'b'.repeat(64),
           url: '/api/updates/beta.zip',
           buildTime: '2026-05-02T00:00:00.000Z',
           edition: 'public',
@@ -368,6 +368,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     expect(downloadMock).toHaveBeenLastCalledWith({
       url: 'https://beta.example.com/api/updates/beta.zip',
       version: '4',
+      checksum: 'b'.repeat(64),
     });
 
     // 4. Cold start with stale incompatible alpha bundle while beta is selected must poison ONLY alpha, never beta
@@ -439,7 +440,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 20,
-          sha256: 'alpha-20',
+          sha256: 'c'.repeat(64),
           url: '/api/updates/alpha20.zip',
           buildTime: '2026-05-11T00:00:00.000Z',
           edition: 'public',
@@ -482,7 +483,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 7,
-          sha256: 'alpha-7',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/alpha7.zip',
           buildTime: '2026-05-03T00:00:00.000Z',
           edition: 'public',
@@ -521,7 +522,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 7,
-          sha256: 'alpha-7',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/alpha7.zip',
           buildTime: '2026-05-03T00:00:00.000Z',
           edition: 'public',
@@ -566,7 +567,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 30,
-          sha256: 'alpha-30',
+          sha256: 'f'.repeat(64),
           url: '/api/updates/alpha30.zip',
           buildTime: '2026-05-05T00:00:00.000Z',
           edition: 'public',
@@ -623,7 +624,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 7,
-          sha256: 'alpha-7',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/alpha7.zip',
           buildTime: '2026-05-03T00:00:00.000Z',
           edition: 'public',
@@ -654,7 +655,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 7,
-          sha256: 'alpha-7',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/alpha7.zip',
           buildTime: '2026-05-03T00:00:00.000Z',
           edition: 'public',
@@ -697,7 +698,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 7,
-          sha256: 'alpha-7',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/alpha7.zip',
           buildTime: '2026-05-03T00:00:00.000Z',
           edition: 'public',
@@ -788,7 +789,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         ok: true,
         json: async () => ({
           version: 6,
-          sha256: 'beta-6',
+          sha256: '6'.repeat(64),
           url: '/api/updates/beta6.zip',
           buildTime: '2026-05-02T00:00:00.000Z',
         }),
@@ -800,6 +801,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://beta.example.com/api/updates/beta6.zip',
       version: '6',
+      checksum: '6'.repeat(64),
     });
     expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-v6' });
   });

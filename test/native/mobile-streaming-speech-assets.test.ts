@@ -2871,6 +2871,35 @@ let didResetEnt = AppDelegate.reconcileCachedOtaBundles(
 require(!didResetEnt, "valid cross-edition enterprise snapshot should not be reset")
 require(defaults.string(forKey: "serverBasePath") == entDir.path, "valid cross-edition enterprise serverBasePath altered")
 require(fm.fileExists(atPath: entDir.path), "valid cross-edition enterprise snapshot deleted")
+
+// 4. Explicit bad edition values (null, non-string number, empty string, unknown string) or non-object JSON root must fail closed
+let badCases: [(String, String)] = [
+    ("badEditionNull", #"{"buildId":"b1","buildTime":"2026-04-20T00:00:00.000Z","edition":null}"#),
+    ("badEditionNum", #"{"buildId":"b2","buildTime":"2026-04-20T00:00:00.000Z","edition":42}"#),
+    ("badEditionEmpty", #"{"buildId":"b3","buildTime":"2026-04-20T00:00:00.000Z","edition":""}"#),
+    ("badEditionUnknown", #"{"buildId":"b4","buildTime":"2026-04-20T00:00:00.000Z","edition":"staging"}"#),
+    ("badRootNull", "null"),
+]
+for (dirName, jsonText) in badCases {
+    let dir = snapshotsDir.appendingPathComponent(dirName, isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    try Data("<html>bad</html>".utf8).write(to: dir.appendingPathComponent("index.html"))
+    try Data(jsonText.utf8).write(to: dir.appendingPathComponent("app-build.json"))
+    require(AppDelegate.readBuildManifest(in: dir, fileManager: fm) == nil, "\\(dirName) must return nil from readBuildManifest")
+}
+let didResetBad = AppDelegate.reconcileCachedOtaBundles(
+    defaults: defaults,
+    fileManager: fm,
+    builtinPublicURL: builtinPublic,
+    libraryURL: libraryDir,
+    nativeBuildVersion: "1.2"
+)
+require(didResetBad, "invalid explicit edition snapshots must be purged")
+for (dirName, _) in badCases {
+    let dir = snapshotsDir.appendingPathComponent(dirName, isDirectory: true)
+    require(!fm.fileExists(atPath: dir.path), "\\(dirName) snapshot should be deleted")
+}
+require(fm.fileExists(atPath: entDir.path), "valid enterprise snapshot must remain intact")
 print("OTA_RECONCILE:PASS")
 `;
   const swiftFile = join(root, 'OtaReconcileTest.swift');

@@ -6,6 +6,7 @@ import { remoteDesktopAppManifestPlugin } from './vite-plugin-remote-desktop-app
 import { transformCssFontSizes } from './src/global-font-css';
 import { parseLocaleDefaultServers } from '../shared/locale-default-servers';
 import {
+  resolveBuildTime,
   resolveEnterpriseEdition,
   resolveEnterpriseFsAllowDirs,
   resolveEnterpriseWebEntry,
@@ -39,7 +40,7 @@ const localeDefaultServers = parseLocaleDefaultServers(
 const enterpriseEdition = resolveEnterpriseEdition();
 const enterpriseWebEntry = resolveEnterpriseWebEntry(__dirname);
 const enterpriseFsAllowDirs = resolveEnterpriseFsAllowDirs();
-const buildTime = process.env.BUILD_TIME?.trim() || new Date().toISOString();
+const buildTime = resolveBuildTime();
 const webBuildId = process.env.WEB_BUILD_ID?.trim()
   || createHash('sha256')
     .update(`${process.env.npm_package_version ?? '0.0.0'}|${buildTime}|${pushVariant}|${pushRegion}|${enterpriseEdition}`)

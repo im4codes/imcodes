@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '@testing-library/preact';
+import { resolveBuildTime } from '../enterprise-alias.js';
 
 const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
 const REPO_ROOT = join(WEB_ROOT, '..');
@@ -81,7 +83,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 2,
-          sha256: 'abc',
+          sha256: 'a'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-05-11T00:00:00.000Z',
         }),
@@ -120,6 +122,7 @@ describe('update manager', () => {
     expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://deck.test/api/updates/bundle.zip',
       version: '2',
+      checksum: 'a'.repeat(64),
     });
     expect(preferencesSetMock).toHaveBeenCalledWith({
       key: 'deck_ota_version:public:https://deck.test',
@@ -178,7 +181,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'stale-ota',
+          sha256: 'b'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-11T12:33:09.000Z',
         }),
@@ -211,7 +214,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'equal-ota',
+          sha256: 'c'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-11T20:44:00.000Z',
         }),
@@ -238,7 +241,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'valid-ota',
+          sha256: 'd'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-11T21:00:00.000Z',
         }),
@@ -291,7 +294,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 6175,
-          sha256: 'stale-6175',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-11T12:33:09.000Z',
         }),
@@ -355,7 +358,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 6175,
-          sha256: 'stale-6175',
+          sha256: 'e'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-11T12:33:09.000Z',
         }),
@@ -387,7 +390,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 6176,
-          sha256: 'fresh-6176',
+          sha256: 'f'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-12T10:00:00.000Z',
         }),
@@ -397,6 +400,7 @@ describe('update manager', () => {
     await waitFor(() => expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://deck.test/api/updates/bundle.zip',
       version: '6176',
+      checksum: 'f'.repeat(64),
     }));
 
     // Verify iOS native bootstrap reconciliation contract in AppDelegate.swift
@@ -487,7 +491,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'ent-sha5',
+          sha256: '1'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-29T08:00:00.000Z',
           edition: 'enterprise',
@@ -501,17 +505,20 @@ describe('update manager', () => {
     expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://ent.example.com/api/updates/bundle.zip',
       version: '5',
+      checksum: '1'.repeat(64),
     });
     expect(storedByKey.get('deck_ota_version:enterprise:https://ent.example.com')).toBe('5');
     expect(JSON.parse(storedByKey.get('deck_ota_bundle_meta:bundle-ent-v5')!)).toEqual({
       origin: 'https://ent.example.com',
       edition: 'enterprise',
+      versionSource: 'ci',
       version: 5,
       buildTime: '2026-11-29T08:00:00.000Z',
     });
     expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!)).toEqual({
       origin: 'https://ent.example.com',
       edition: 'enterprise',
+      versionSource: 'ci',
       version: 5,
       bundleId: 'bundle-ent-v5',
     });
@@ -545,7 +552,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'ent-sha5',
+          sha256: '1'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-29T08:00:00.000Z',
           edition: 'enterprise',
@@ -577,7 +584,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 6,
-          sha256: 'ent-older-6',
+          sha256: '2'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-28T08:00:00.000Z',
           edition: 'enterprise',
@@ -606,7 +613,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 12,
-          sha256: 'pub-old-12',
+          sha256: '3'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-25T00:00:00.000Z',
           edition: 'public',
@@ -657,7 +664,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'ent-sha5',
+          sha256: '1'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-29T08:00:00.000Z',
           edition: 'enterprise',
@@ -684,7 +691,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 20,
-          sha256: 'pub-new-20',
+          sha256: '4'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-12-01T00:00:00.000Z',
           edition: 'public',
@@ -722,7 +729,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 5,
-          sha256: 'ent-sha5',
+          sha256: '1'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-11-29T08:00:00.000Z',
           edition: 'enterprise',
@@ -751,7 +758,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 0,
-          sha256: 'zero',
+          sha256: '5'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-12-02T00:00:00.000Z',
           edition: 'enterprise',
@@ -803,7 +810,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 42,
-          sha256: 'alpha-pub-42',
+          sha256: '6'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-12-05T00:00:00.000Z',
           edition: 'public',
@@ -828,7 +835,7 @@ describe('update manager', () => {
         ok: true,
         json: async () => ({
           version: 42,
-          sha256: 'beta-ent-42',
+          sha256: '7'.repeat(64),
           url: '/api/updates/bundle.zip',
           buildTime: '2026-12-05T00:00:00.000Z',
           edition: 'enterprise',
@@ -839,28 +846,578 @@ describe('update manager', () => {
     await waitFor(() => expect(storedByKey.get('deck_ota_version:enterprise:https://beta.example.com')).toBe('42'));
   });
 
-  it('ensures vite.config.ts never defaults BUILD_TIME to empty string and server/Dockerfile avoids version: 0 on manual builds while keeping explicit OTA_VERSION', () => {
-    const viteConfig = readFileSync(join(WEB_ROOT, 'vite.config.ts'), 'utf8');
-    expect(viteConfig).toMatch(/process\.env\.BUILD_TIME\?\.trim\(\)\s*\|\|\s*new Date\(\)\.toISOString\(\)/);
+  it('rejects non-object roots, explicit bad edition/versionSource values, and corrupt stored provenance while failing over on server switch', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
 
-    const dockerfile = readFileSync(join(REPO_ROOT, 'server/Dockerfile'), 'utf8');
-    expect(dockerfile).toContain('EFFECTIVE_OTA_VERSION="${OTA_VERSION}"');
-    expect(dockerfile).toContain('EFFECTIVE_OTA_VERSION=$(date -u +%s)');
+    // 1. Explicit bad remote manifest payloads (null root, edition: 42, edition: null, edition: '') while running stale alpha OTA
+    //    must never parse as 'public' AND must trigger safe cross-origin rollback back to builtin!
+    const badManifests: unknown[] = [
+      null,
+      { version: 10, sha256: 'a'.repeat(64), url: '/api/updates/bundle.zip', buildTime: '2026-12-01T00:00:00.000Z', edition: 42 },
+      { version: 10, sha256: 'a'.repeat(64), url: '/api/updates/bundle.zip', buildTime: '2026-12-01T00:00:00.000Z', edition: null },
+      { version: 10, sha256: 'a'.repeat(64), url: '/api/updates/bundle.zip', buildTime: '2026-12-01T00:00:00.000Z', edition: '' },
+      { version: 10, sha256: 'a'.repeat(64), url: '/api/updates/bundle.zip', buildTime: '2026-12-01T00:00:00.000Z', versionSource: 'nightly' },
+    ];
 
-    const runShellVersionSnippet = (otaVersion: string): { version: number } => {
-      const out = execFileSync(
-        'sh',
-        [
-          '-c',
-          'EFFECTIVE_OTA_VERSION="${OTA_VERSION}"; if ! printf "%s" "$EFFECTIVE_OTA_VERSION" | grep -Eq "^[1-9][0-9]*$"; then EFFECTIVE_OTA_VERSION=$(date -u +%s); fi; printf \'{"version":%s}\' "$EFFECTIVE_OTA_VERSION"',
-        ],
-        { env: { ...process.env, OTA_VERSION: otaVersion }, encoding: 'utf8' },
+    for (const [idx, badManifest] of badManifests.entries()) {
+      vi.resetModules();
+      resetBundleMock.mockClear();
+      downloadMock.mockClear();
+      storedByKey.clear();
+      storedByKey.set('deck_ota_version:public:https://alpha.example.com', '5');
+      storedByKey.set(
+        'deck_ota_bundle_meta:bundle-alpha-5',
+        JSON.stringify({ origin: 'https://alpha.example.com', edition: 'public', version: 5, buildTime: '2026-11-29T00:00:00.000Z' }),
       );
-      return JSON.parse(out) as { version: number };
-    };
+      storedByKey.set(
+        'deck_ota_active_owner',
+        JSON.stringify({ origin: 'https://alpha.example.com', edition: 'public', version: 5, bundleId: 'bundle-alpha-5' }),
+      );
+      currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-alpha-5', version: '5' }, native: '1.5' });
+      getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/app-build.json') {
+          return { ok: true, json: async () => ({ buildId: 'alpha-5', buildTime: '2026-11-29T00:00:00.000Z', edition: 'public' }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            version: 5,
+            sha256: 'b'.repeat(64),
+            url: '/api/updates/bundle.zip',
+            buildTime: '2026-11-29T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }));
+      const { initUpdateManager } = await import('../src/update-manager.js');
+      await initUpdateManager();
 
-    expect(runShellVersionSnippet('0').version).toBeGreaterThan(0);
-    expect(runShellVersionSnippet('').version).toBeGreaterThan(0);
-    expect(runShellVersionSnippet('7965').version).toBe(7965);
+      const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+      getServerUrlMock.mockResolvedValue(`https://bad-${idx}.example.com`);
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/app-build.json') {
+          return { ok: true, json: async () => ({ buildId: 'alpha-5', buildTime: '2026-11-29T00:00:00.000Z', edition: 'public' }) };
+        }
+        return { ok: true, json: async () => badManifest };
+      }));
+      resume({ isActive: true });
+      await waitFor(() => expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false }));
+      expect(downloadMock).not.toHaveBeenCalled();
+    }
+
+    // 2. Corrupt active /app-build.json (root null or explicit edition 42/null/'') and corrupt stored bundle provenance
+    //    must fail closed on startup reconciliation (reset + delete) instead of misidentifying as unprovenanced/public.
+    const corruptBootCases: Array<{ buildJson: unknown; metaRaw?: string }> = [
+      { buildJson: null },
+      { buildJson: { buildId: 'b1', buildTime: '2026-12-05T00:00:00.000Z', edition: 42 } },
+      { buildJson: { buildId: 'b2', buildTime: '2026-12-05T00:00:00.000Z', edition: null } },
+      { buildJson: { buildId: 'b3', buildTime: '2026-12-05T00:00:00.000Z', edition: '' } },
+      {
+        buildJson: { buildId: 'b4', buildTime: '2026-12-05T00:00:00.000Z', edition: 'public' },
+        metaRaw: '{"origin":"https://alpha.example.com","edition":42}',
+      },
+    ];
+    for (const [idx, c] of corruptBootCases.entries()) {
+      vi.resetModules();
+      resetBundleMock.mockClear();
+      deleteBundleMock.mockClear();
+      notifyAppReadyMock.mockClear();
+      storedByKey.clear();
+      const bundleId = `corrupt-boot-${idx}`;
+      if (c.metaRaw) {
+        storedByKey.set(`deck_ota_bundle_meta:${bundleId}`, c.metaRaw);
+      }
+      currentBundleMock.mockResolvedValue({ bundle: { id: bundleId, version: '9' }, native: '1.5' });
+      getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => c.buildJson })));
+      const { initUpdateManager } = await import('../src/update-manager.js');
+      await initUpdateManager();
+      expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+      expect(deleteBundleMock).toHaveBeenCalledWith({ id: bundleId });
+      expect(notifyAppReadyMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it('forwards normalized SHA-256 checksum to CapacitorUpdater.download, rejects invalid hashes, and rolls back safely on mismatch', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    // 1. Uppercase 64-hex sha256 is normalized lowercase and passed as checksum on both public and enterprise downloads
+    const upperSha = 'AB'.repeat(32);
+    const lowerSha = upperSha.toLowerCase();
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ent-sha' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 8,
+          sha256: upperSha,
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(downloadMock).toHaveBeenCalledWith({
+      url: 'https://ent.example.com/api/updates/bundle.zip',
+      version: '8',
+      checksum: lowerSha,
+    }));
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-sha' }));
+
+    // 2. Non-hex or short sha256 fails closed before download
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    getServerUrlMock.mockResolvedValue('https://bad-sha.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 9,
+          sha256: 'not-a-64-hex-sha',
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+
+    // 3. When CapacitorUpdater.download rejects with checksum mismatch during cross-edition server switch (ent -> pub),
+    //    must NOT call set(), must NOT store target owner/version, and MUST safely roll back off stale ent bundle!
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    storedByKey.clear();
+    storedByKey.set('deck_ota_version:enterprise:https://ent.example.com', '8');
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-ent-sha',
+      JSON.stringify({ origin: 'https://ent.example.com', edition: 'enterprise', version: 8, buildTime: '2026-12-01T00:00:00.000Z' }),
+    );
+    storedByKey.set(
+      'deck_ota_active_owner',
+      JSON.stringify({ origin: 'https://ent.example.com', edition: 'enterprise', version: 8, bundleId: 'bundle-ent-sha' }),
+    );
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-1',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-ent-sha', version: '8' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://ent.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'ent-8', buildTime: '2026-12-01T00:00:00.000Z', edition: 'enterprise' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 8,
+          sha256: lowerSha,
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: initEntActive } = await import('../src/update-manager.js');
+    await initEntActive();
+
+    const resumeSwitch = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://pub-mismatch.example.com');
+    downloadMock.mockRejectedValueOnce(new Error('Checksum verification failed'));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'ent-8', buildTime: '2026-12-01T00:00:00.000Z', edition: 'enterprise' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 30,
+          sha256: 'c'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-05T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resumeSwitch({ isActive: true });
+    await waitFor(() => expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_version:public:https://pub-mismatch.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+  });
+
+  it('serializes owner/preferences mutations so a delayed stale active_owner write cannot clobber a newer server switch', async () => {
+    const storedByKey = new Map<string, string>();
+    let releaseDelayedOwnerWrite!: () => void;
+    let ownerWriteADeferred = false;
+
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (key === 'deck_ota_active_owner' && value.includes('bundle-A') && !ownerWriteADeferred) {
+        ownerWriteADeferred = true;
+        await new Promise<void>((resolve) => {
+          releaseDelayedOwnerWrite = resolve;
+        });
+      }
+      storedByKey.set(key, value);
+    });
+
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    downloadMock
+      .mockResolvedValueOnce({ id: 'bundle-A' })
+      .mockResolvedValueOnce({ id: 'bundle-B' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 10,
+          sha256: '8'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(ownerWriteADeferred).toBe(true));
+
+    // Switch to B while A is paused waiting on its deck_ota_active_owner Preferences.set!
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 20,
+          sha256: '9'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-02T00:00:00.000Z',
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+
+    // Now resolve A's delayed Preferences.set; A must clean up ONLY bundle-A and yield lock so B commits intact.
+    releaseDelayedOwnerWrite();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-B' }));
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:enterprise:https://beta.example.com')).toBe('20'));
+
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-A' });
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!)).toEqual({
+      origin: 'https://beta.example.com',
+      edition: 'enterprise',
+      versionSource: 'ci',
+      version: 20,
+      bundleId: 'bundle-B',
+    });
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
+  });
+
+  it('isolates manual fallback versionSource from CI commit-count OTA versions, allows newer CI upgrades, blocks older CI, and keeps dedup/poison isolated', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    // 1. Install manual fallback build (version: 1796001800, versionSource: 'fallback', Nov 29 10:00)
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-nov01',
+      buildTime: '2026-11-01T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://manual-then-ci.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-fallback-1' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-nov01', buildTime: '2026-11-01T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 1796001800,
+          versionSource: 'fallback',
+          sha256: '1'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T10:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:fallback:public:https://manual-then-ci.example.com')).toBe('1796001800'));
+
+    // 2. Re-boot on active manual fallback build serving same fallback version -> NO re-download loop;
+    //    receiving an OLDER CI build (Nov 29 08:00 <= Nov 29 10:00) -> blocked by timestamp anti-downgrade.
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-fallback-1', version: '1796001800' }, native: '1.5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'fallback-1', buildTime: '2026-11-29T10:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 1796001800,
+          versionSource: 'fallback',
+          sha256: '1'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T10:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initOnFallback } = await import('../src/update-manager.js');
+    await initOnFallback();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+
+    const resumeFallback = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'fallback-1', buildTime: '2026-11-29T10:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7964,
+          versionSource: 'ci',
+          sha256: '2'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T08:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resumeFallback({ isActive: true });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(downloadMock).not.toHaveBeenCalled();
+
+    // 3. Same origin later publishes NEWER CI build (v7965, Nov 29 12:00 > Nov 29 10:00):
+    //    numeric 7965 < 1796001800 MUST NOT block cross-sequence upgrade!
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ci-7965' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'fallback-1', buildTime: '2026-11-29T10:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7965,
+          sha256: '3'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-11-29T12:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resumeFallback({ isActive: true });
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ci-7965' }));
+    expect(storedByKey.get('deck_ota_version:public:https://manual-then-ci.example.com')).toBe('7965');
+    expect(storedByKey.get('deck_ota_version:fallback:public:https://manual-then-ci.example.com')).toBe('');
+
+    // 4. Poisoned manual fallback bundle (v1800000000) does NOT block subsequent CI release (v7966) on the same origin!
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    storedByKey.clear();
+    storedByKey.set(
+      'deck_ota_bundle_meta:bad-fallback',
+      JSON.stringify({
+        origin: 'https://poison-seq.example.com',
+        edition: 'public',
+        versionSource: 'fallback',
+        version: 1800000000,
+      }),
+    );
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-nov30',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bad-fallback', version: '1800000000' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://poison-seq.example.com');
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ buildId: 'bad-fb', buildTime: '2026-11-29T00:00:00.000Z', edition: 'public' }),
+    })));
+    const { initUpdateManager: initPoisonFallback } = await import('../src/update-manager.js');
+    await initPoisonFallback();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://poison-seq.example.com')).toContain('1800000000');
+
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-ci-7966' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-nov30', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7966,
+          versionSource: 'ci',
+          sha256: '4'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initAfterFallbackPoison } = await import('../src/update-manager.js');
+    await initAfterFallbackPoison();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ci-7966' }));
+    expect(storedByKey.get('deck_ota_version:public:https://poison-seq.example.com')).toBe('7966');
+  });
+
+  it('validates resolveBuildTime for empty/invalid BUILD_TIME and executes the exact server/Dockerfile OTA manifest RUN block for success and fail-closed errors', () => {
+    const fixedNow = () => new Date('2026-11-30T12:34:56.789Z');
+    expect(resolveBuildTime({}, fixedNow)).toBe('2026-11-30T12:34:56.789Z');
+    expect(resolveBuildTime({ BUILD_TIME: '' }, fixedNow)).toBe('2026-11-30T12:34:56.789Z');
+    expect(resolveBuildTime({ BUILD_TIME: '   ' }, fixedNow)).toBe('2026-11-30T12:34:56.789Z');
+    expect(resolveBuildTime({ BUILD_TIME: 'not-an-iso-timestamp' }, fixedNow)).toBe('2026-11-30T12:34:56.789Z');
+    expect(resolveBuildTime({ BUILD_TIME: '2026-11-30' }, fixedNow)).toBe('2026-11-30T12:34:56.789Z');
+    expect(resolveBuildTime({ BUILD_TIME: '2026-11-30T01:02:03Z' }, fixedNow)).toBe('2026-11-30T01:02:03Z');
+
+    const viteConfig = readFileSync(join(WEB_ROOT, 'vite.config.ts'), 'utf8');
+    expect(viteConfig).toContain('resolveBuildTime()');
+
+    // Extract the EXACT RUN step from server/Dockerfile so any script regression is caught directly.
+    const dockerfile = readFileSync(join(REPO_ROOT, 'server/Dockerfile'), 'utf8');
+    const runMatch = dockerfile.match(/# Generate OTA update bundle \+ manifest\nARG OTA_VERSION=0\nRUN ([\s\S]*?> \/app\/updates\/manifest\.json\.tmp;[\s\S]*?mv \/app\/updates\/manifest\.json\.tmp \/app\/updates\/manifest\.json)/);
+    expect(runMatch?.[1]).toBeTruthy();
+
+    const tempRoot = mkdtempSync(join(tmpdir(), 'imcodes-ota-dockerfile-'));
+    try {
+      const shimBin = join(tempRoot, 'bin');
+      mkdirSync(shimBin, { recursive: true });
+      // Provide sha256sum shim on macOS hosts lacking coreutils sha256sum
+      const shaShim = join(shimBin, 'sha256sum');
+      writeFileSync(shaShim, '#!/bin/sh\nexec shasum -a 256 "$@"\n', 'utf8');
+      chmodSync(shaShim, 0o755);
+
+      const badShaBin = join(tempRoot, 'badbin');
+      mkdirSync(badShaBin, { recursive: true });
+      const badShaShim = join(badShaBin, 'sha256sum');
+      writeFileSync(badShaShim, '#!/bin/sh\necho ""\n', 'utf8');
+      chmodSync(badShaShim, 0o755);
+
+      const prepareDockerScript = (appDir: string): string => {
+        const joined = runMatch![1]!.replace(/\\\n\s*/g, ' ');
+        return joined.replaceAll('/app', appDir);
+      };
+
+      // 1. Success cases: omitted/empty/'0' -> positive fallback + versionSource='fallback'; explicit '7965' -> 7965 + versionSource='ci'
+      for (const [label, otaVersion, expectedSource, expectedVersion] of [
+        ['empty', '', 'fallback', null],
+        ['zero', '0', 'fallback', null],
+        ['ci', '7965', 'ci', 7965],
+      ] as const) {
+        const workApp = join(tempRoot, `ok-${label}`);
+        mkdirSync(join(workApp, 'web', 'dist'), { recursive: true });
+        writeFileSync(join(workApp, 'web', 'dist', 'index.html'), '<html>ok</html>', 'utf8');
+        execFileSync('sh', ['-c', prepareDockerScript(workApp)], {
+          cwd: workApp,
+          env: { ...process.env, OTA_VERSION: otaVersion, PATH: `${process.env.PATH}:${shimBin}` },
+          encoding: 'utf8',
+        });
+        const manifest = JSON.parse(readFileSync(join(workApp, 'updates', 'manifest.json'), 'utf8')) as {
+          version: number;
+          versionSource: string;
+          sha256: string;
+          buildTime: string;
+          edition: string;
+        };
+        expect(manifest.versionSource).toBe(expectedSource);
+        if (expectedVersion === null) {
+          expect(manifest.version).toBeGreaterThan(0);
+        } else {
+          expect(manifest.version).toBe(expectedVersion);
+        }
+        expect(manifest.sha256).toMatch(/^[0-9a-f]{64}$/);
+        expect(Date.parse(manifest.buildTime)).not.toBeNaN();
+        expect(manifest.edition).toBe('public');
+        expect(existsSync(join(workApp, 'updates', 'bundle.zip'))).toBe(true);
+      }
+
+      // 2. Failure cases: missing web/dist OR empty sha256sum output MUST exit non-zero and NEVER emit manifest.json!
+      const missingDistApp = join(tempRoot, 'fail-missing-dist');
+      mkdirSync(missingDistApp, { recursive: true });
+      expect(() =>
+        execFileSync('sh', ['-c', prepareDockerScript(missingDistApp)], {
+          cwd: missingDistApp,
+          env: { ...process.env, OTA_VERSION: '7965', PATH: `${process.env.PATH}:${shimBin}` },
+          encoding: 'utf8',
+          stdio: 'pipe',
+        }),
+      ).toThrow();
+      expect(existsSync(join(missingDistApp, 'updates', 'manifest.json'))).toBe(false);
+
+      const badShaApp = join(tempRoot, 'fail-bad-sha');
+      mkdirSync(join(badShaApp, 'web', 'dist'), { recursive: true });
+      writeFileSync(join(badShaApp, 'web', 'dist', 'index.html'), '<html>ok</html>', 'utf8');
+      expect(() =>
+        execFileSync('sh', ['-c', prepareDockerScript(badShaApp)], {
+          cwd: badShaApp,
+          env: { ...process.env, OTA_VERSION: '7965', PATH: `${badShaBin}:${process.env.PATH}` },
+          encoding: 'utf8',
+          stdio: 'pipe',
+        }),
+      ).toThrow();
+      expect(existsSync(join(badShaApp, 'updates', 'manifest.json'))).toBe(false);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });

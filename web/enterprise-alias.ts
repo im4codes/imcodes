@@ -4,8 +4,21 @@ import type { EnterpriseEdition } from '../shared/enterprise-contract.js';
 
 const ENTRY_CANDIDATES = ['index.ts', 'index.tsx', 'index.js', 'index.mjs'] as const;
 
+const ISO_8601_BUILD_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
 export function resolveEnterpriseEdition(env: NodeJS.ProcessEnv = process.env): EnterpriseEdition {
   return env.IMCODES_EDITION === 'enterprise' ? 'enterprise' : 'public';
+}
+
+export function resolveBuildTime(
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => Date = () => new Date(),
+): string {
+  const trimmed = env.BUILD_TIME?.trim();
+  if (trimmed && ISO_8601_BUILD_TIME_RE.test(trimmed) && !Number.isNaN(Date.parse(trimmed))) {
+    return trimmed;
+  }
+  return now().toISOString();
 }
 
 export function resolveEnterpriseWebEntry(

@@ -852,13 +852,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         guard let timestamp = parseIso8601Date(rawTime) else {
             return nil
         }
-        let rawEdition = (json["edition"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let edition: String
-        if let rawEdition, !rawEdition.isEmpty {
-            guard rawEdition == "public" || rawEdition == "enterprise" else {
+        if let rawEditionValue = json["edition"] {
+            guard let editionString = rawEditionValue as? String,
+                  editionString == "public" || editionString == "enterprise" else {
                 return nil
             }
-            edition = rawEdition
+            edition = editionString
         } else {
             edition = "public"
         }

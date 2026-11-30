@@ -44,17 +44,24 @@ RUN cd web && npm run build
 
 # Generate OTA update bundle + manifest
 ARG OTA_VERSION=0
-RUN mkdir -p /app/updates \
- && cd web/dist && zip -r /app/updates/bundle.zip . \
- && cd /app \
- && SHA=$(sha256sum /app/updates/bundle.zip | cut -d' ' -f1) \
- && EFFECTIVE_OTA_VERSION="${OTA_VERSION}"; \
-    if ! printf '%s' "$EFFECTIVE_OTA_VERSION" | grep -Eq '^[1-9][0-9]*$'; then \
+RUN set -eu; \
+    mkdir -p /app/updates; \
+    (cd web/dist && zip -r /app/updates/bundle.zip .); \
+    test -s /app/updates/bundle.zip; \
+    SHA=$(sha256sum /app/updates/bundle.zip | cut -d' ' -f1); \
+    printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{64}$'; \
+    if printf '%s' "${OTA_VERSION}" | grep -Eq '^[1-9][0-9]*$'; then \
+      EFFECTIVE_OTA_VERSION="${OTA_VERSION}"; \
+      VERSION_SOURCE="ci"; \
+    else \
       EFFECTIVE_OTA_VERSION=$(date -u +%s); \
-    fi \
- && printf '{"version":%s,"sha256":"%s","url":"/api/updates/bundle.zip","buildTime":"%s","edition":"public"}\n' \
-      "${EFFECTIVE_OTA_VERSION}" "${SHA}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-      > /app/updates/manifest.json
+      VERSION_SOURCE="fallback"; \
+    fi; \
+    BUILD_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ); \
+    printf '{"version":%s,"versionSource":"%s","sha256":"%s","url":"/api/updates/bundle.zip","buildTime":"%s","edition":"public"}\n' \
+      "${EFFECTIVE_OTA_VERSION}" "${VERSION_SOURCE}" "${SHA}" "${BUILD_TS}" \
+      > /app/updates/manifest.json.tmp; \
+    mv /app/updates/manifest.json.tmp /app/updates/manifest.json
 
 # ── Stage 1.5: Stable embedding-model cache ──────────────────────────────────
 # The 73MB @huggingface/transformers model layer used to invalidate on every
