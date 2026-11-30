@@ -17,7 +17,7 @@ export const OBSERVATION_CLASSES = [
 
 export type ObservationClass = (typeof OBSERVATION_CLASSES)[number];
 
-export const OBSERVATION_STATES = ['candidate', 'active', 'superseded', 'rejected', 'promoted'] as const;
+export const OBSERVATION_STATES = ['candidate', 'active', 'superseded', 'rejected', 'promoted', 'archived'] as const;
 export type ObservationState = (typeof OBSERVATION_STATES)[number];
 
 export type JsonPrimitive = string | number | boolean | null;

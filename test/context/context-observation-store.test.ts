@@ -501,4 +501,111 @@ describe('post-1.1 context namespace and observation store', () => {
     expect(listContextObservations({ projectionId: 'proj-initial-1' })).toEqual([]);
     expect(listContextObservations({ namespaceIds: [nsRow.id], withoutProjection: true }).map((r) => r.id)).toEqual([linked.id]);
   });
+
+  it('preserves prior candidate/archived state when state is omitted, allows explicit state changes, and preserves active on candidate retry', () => {
+    const nsRow = ensureContextNamespace(namespace, 100);
+
+    // 1. Candidate record with state omitted on rewrite remains candidate (does not become active)
+    const cand = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-cand-state',
+      content: { text: 'candidate observation text' },
+      state: 'candidate',
+      now: 100,
+    });
+    expect(cand.state).toBe('candidate');
+
+    const candRewrite = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-cand-state',
+      content: { text: 'candidate observation text' },
+      // state omitted: must preserve prior candidate state!
+      now: 150,
+    });
+    expect(candRewrite.id).toBe(cand.id);
+    expect(candRewrite.state).toBe('candidate');
+
+    // 2. Archived record with state omitted on rewrite remains archived (does not resurrect to active)
+    const archived = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-arch-state',
+      content: { text: 'archived observation text' },
+      state: 'archived',
+      now: 200,
+    });
+    expect(archived.state).toBe('archived');
+
+    const archivedRewrite = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-arch-state',
+      content: { text: 'archived observation text' },
+      // state omitted: must preserve prior archived state!
+      now: 250,
+    });
+    expect(archivedRewrite.id).toBe(archived.id);
+    expect(archivedRewrite.state).toBe('archived');
+
+    // 3. Explicit state change from candidate to active and then to archived works
+    const promotedToActive = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-cand-state',
+      content: { text: 'candidate observation text' },
+      state: 'active',
+      now: 300,
+    });
+    expect(promotedToActive.state).toBe('active');
+
+    const explicitlyArchived = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-cand-state',
+      content: { text: 'candidate observation text' },
+      state: 'archived',
+      now: 350,
+    });
+    expect(explicitlyArchived.state).toBe('archived');
+
+    // 4. Active record rewritten with state: 'candidate' (e.g. idempotent retry) preserves active state
+    const active = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-active-protect',
+      content: { text: 'active observation text' },
+      state: 'active',
+      now: 400,
+    });
+    expect(active.state).toBe('active');
+
+    const activeRetryWithCandidate = writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-active-protect',
+      content: { text: 'active observation text' },
+      state: 'candidate',
+      now: 450,
+    });
+    expect(activeRetryWithCandidate.id).toBe(active.id);
+    expect(activeRetryWithCandidate.state).toBe('active');
+  });
 });

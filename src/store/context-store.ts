@@ -1192,7 +1192,9 @@ function upsertContextObservationForDb(database: DatabaseSyncInstance, input: Co
     | { id: string; source_event_ids_json: string; created_at: number; projection_id: string | null; state: string }
     | undefined;
   const mergedSourceIds = mergeSourceIds(parseJson<string[]>(prior?.source_event_ids_json, []), sourceEventIds);
-  const state = input.state ?? (prior?.state as ObservationState | undefined) ?? 'active';
+  const state = (input.state === 'candidate' && (prior?.state === 'active' || prior?.state === 'promoted'))
+    ? (prior.state as ObservationState)
+    : (input.state ?? (prior?.state as ObservationState | undefined) ?? 'active');
   database.prepare(`
     INSERT INTO context_observations (
       id, namespace_id, scope, class, origin, fingerprint, content_json, text_hash,
@@ -1204,7 +1206,11 @@ function upsertContextObservationForDb(database: DatabaseSyncInstance, input: Co
       content_json = excluded.content_json,
       source_event_ids_json = excluded.source_event_ids_json,
       projection_id = COALESCE(excluded.projection_id, context_observations.projection_id),
-      state = excluded.state,
+      state = CASE
+        WHEN excluded.state = 'candidate' AND context_observations.state IN ('active', 'promoted')
+          THEN context_observations.state
+        ELSE excluded.state
+      END,
       confidence = excluded.confidence,
       updated_at = excluded.updated_at
   `).run(
@@ -6063,37 +6069,70 @@ function mapJobRecord(row: Record<string, unknown>, namespace: ContextNamespace)
 }
 
 const RECENT_SUMMARY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DURABLE_CANDIDATE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
+const STALE_CANDIDATE_OBSERVATION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 /**
  * Archive stale local memories:
  * - recent_summary older than 30 days with hit_count=0 → status='archived'
- * - durable_memory_candidate NEVER auto-archived
+ * - durable_memory_candidate older than 90 days with hit_count=0 → status='archived'
+ * - orphan context_observations with state='candidate' older than 30 days → state='archived'
  * - Age measured from last_used_at (falls back to updated_at if never used)
  */
 export function pruneLocalMemory(now = Date.now()): { archived: number } {
   clearPanelReadCache();
   const database = ensureDb();
-  const cutoff = now - RECENT_SUMMARY_MAX_AGE_MS;
+  const summaryCutoff = now - RECENT_SUMMARY_MAX_AGE_MS;
+  const durableCutoff = now - DURABLE_CANDIDATE_MAX_AGE_MS;
+  const observationCutoff = now - STALE_CANDIDATE_OBSERVATION_MAX_AGE_MS;
 
-  const result = database.prepare(`
+  const summaryResult = database.prepare(`
     UPDATE context_processed_local
     SET status = 'archived'
     WHERE class = 'recent_summary'
       AND status = 'active'
       AND hit_count = 0
       AND COALESCE(last_used_at, updated_at) < ?
-  `).run(cutoff);
+  `).run(summaryCutoff);
 
-  const archived = (result as { changes: number }).changes ?? 0;
+  const durableResult = database.prepare(`
+    UPDATE context_processed_local
+    SET status = 'archived'
+    WHERE class = 'durable_memory_candidate'
+      AND status = 'active'
+      AND hit_count = 0
+      AND COALESCE(last_used_at, updated_at) < ?
+  `).run(durableCutoff);
+
+  const observationResult = database.prepare(`
+    UPDATE context_observations
+    SET state = 'archived'
+    WHERE state = 'candidate'
+      AND projection_id IS NULL
+      AND updated_at < ?
+  `).run(observationCutoff);
+
+  const archived = ((summaryResult as { changes: number }).changes ?? 0)
+    + ((durableResult as { changes: number }).changes ?? 0)
+    + ((observationResult as { changes: number }).changes ?? 0);
   return { archived };
 }
 
 /**
  * Restore a previously archived projection back to active status.
  */
-export function restoreArchivedMemory(id: string): boolean {
+export function restoreArchivedMemory(id: string, now = Date.now()): boolean {
   clearPanelReadCache();
   const database = ensureDb();
+  const row = database.prepare('SELECT class FROM context_processed_local WHERE id = ?').get(id) as { class?: string } | undefined;
+  if (row?.class === 'durable_memory_candidate') {
+    const result = database.prepare(`
+      UPDATE context_processed_local
+      SET status = 'active', updated_at = ?
+      WHERE id = ? AND status = 'archived'
+    `).run(now, id);
+    return ((result as { changes: number }).changes ?? 0) > 0;
+  }
   const result = database.prepare(`
     UPDATE context_processed_local
     SET status = 'active'

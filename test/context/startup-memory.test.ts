@@ -5,8 +5,14 @@ import {
   buildStartupBootstrapSelection,
   selectStartupMemoryByPolicy,
   selectStartupMemoryItems,
+  selectStartupObservationItems,
 } from '../../src/context/startup-memory.js';
-import { writeProcessedProjection } from '../../src/store/context-store.js';
+import {
+  writeProcessedProjection,
+  ensureContextNamespace,
+  writeContextObservation,
+  activateContextObservation,
+} from '../../src/store/context-store.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 
 describe('startup memory selection', () => {
@@ -183,5 +189,63 @@ describe('startup memory selection', () => {
       { id: 'skill-too-large', source: 'skill', reason: 'source_quota' },
       { id: 'recent-too-large', source: 'recent', reason: 'source_quota' },
     ]);
+  });
+
+  it('includes matching user global private preferences in startup observations and excludes for different user', async () => {
+    const now = Date.now();
+    // 1. Global user_private namespace (no projectId)
+    const userGlobalNs = ensureContextNamespace({
+      scope: 'user_private',
+      userId: 'user-1',
+      name: 'preferences',
+    }, now);
+
+    const prefObs = writeContextObservation({
+      namespaceId: userGlobalNs.id,
+      scope: 'user_private',
+      class: 'preference',
+      origin: 'user_note',
+      fingerprint: 'fp-pref-1',
+      content: { text: 'I prefer concise markdown replies' },
+      state: 'candidate',
+      now,
+    });
+    // Active observation is eligible
+    activateContextObservation(prefObs.id, now);
+
+    // 2. Project-scoped observation for repo-1
+    const repo1Ns = ensureContextNamespace({
+      scope: 'personal',
+      projectId: 'repo-1',
+      userId: 'user-1',
+    }, now);
+    const repo1Obs = writeContextObservation({
+      namespaceId: repo1Ns.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-fact-1',
+      content: { text: 'repo-1 uses Vitest' },
+      state: 'candidate',
+      now,
+    });
+    activateContextObservation(repo1Obs.id, now);
+
+    // Query with matching user on repo-1: should see both repo-1 fact and global user preference
+    const itemsForUser1 = await selectStartupObservationItems({
+      scope: 'personal',
+      projectId: 'repo-1',
+      userId: 'user-1',
+    });
+    expect(itemsForUser1.map((item) => item.id)).toContain(prefObs.id);
+    expect(itemsForUser1.map((item) => item.id)).toContain(repo1Obs.id);
+
+    // Query with different user on repo-1: should NOT see user-1 global preference
+    const itemsForUser2 = await selectStartupObservationItems({
+      scope: 'personal',
+      projectId: 'repo-1',
+      userId: 'user-2',
+    });
+    expect(itemsForUser2.map((item) => item.id)).not.toContain(prefObs.id);
   });
 });

@@ -2977,27 +2977,28 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'replacesRef']);
       const replacesRef = stringArg(args, 'replacesRef');
+      let pendingReplaces: { kind: 'observation' | 'projection'; id: string } | null = null;
+      let scopedCallerForReplaces: ReturnType<typeof scopedCallerForDeps> | null = null;
       if (replacesRef) {
         const scopedCaller = scopedCallerForDeps(caller, deps);
+        scopedCallerForReplaces = scopedCaller;
         const resolvedReplaces = await resolveMemoryRefArg({ ref: replacesRef }, scopedCaller.namespace);
-        if (isMemoryRefTarget(resolvedReplaces)) {
-          if (resolvedReplaces.kind === 'observation') {
-            const observation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [resolvedReplaces.id]);
-            if (observation) {
-              const scopeError = await checkObservationMutationScope(observation, scopedCaller);
-              if (scopeError) return scopeError;
-              await getContextStoreClient().run('deleteContextObservation', [resolvedReplaces.id]).catch(() => {});
-              publishRuntimeMemoryCacheInvalidation({ kind: 'observation', observationId: resolvedReplaces.id, namespace: scopedCaller.namespace });
-            }
-          } else {
-            const projection = scopedCaller.isParticipantTurn
-              ? await loadManageableProjection(resolvedReplaces.id, scopedCaller, getProcessedProjectionById)
-              : undefined;
-            if (projection && isToolResultValue(projection)) return projection;
-            try {
-              await deleteMemory(resolvedReplaces.id);
-            } catch {}
-            publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: resolvedReplaces.id, namespace: scopedCaller.namespace });
+        if (!isMemoryRefTarget(resolvedReplaces)) {
+          return resolvedReplaces;
+        }
+        if (resolvedReplaces.kind === 'observation') {
+          const observation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [resolvedReplaces.id]);
+          if (observation) {
+            const scopeError = await checkObservationMutationScope(observation, scopedCaller);
+            if (scopeError) return scopeError;
+            pendingReplaces = { kind: 'observation', id: resolvedReplaces.id };
+          }
+        } else {
+          const projection = await getProcessedProjectionById(resolvedReplaces.id);
+          if (projection) {
+            const manageable = await loadManageableProjection(resolvedReplaces.id, scopedCaller, getProcessedProjectionById);
+            if (isToolResultValue(manageable)) return manageable;
+            pendingReplaces = { kind: 'projection', id: resolvedReplaces.id };
           }
         }
       }
@@ -3005,12 +3006,53 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const result = await saveObservationTool(pickAllowedMcpArgs(args, ['content', 'tags', 'turnId', 'idempotencyKey']), memoryCallerInstance) as unknown as ToolResult;
       if (result && typeof result === 'object' && 'status' in result && result.status === 'ok' && 'observationId' in result) {
         const observationId = String(result.observationId);
-        await getContextStoreClient().run('activateContextObservation', [observationId]).catch(() => {});
+        let activated = false;
+        try {
+          activated = await getContextStoreClient().run<boolean>('activateContextObservation', [observationId]);
+        } catch {
+          activated = false;
+        }
+        const currentObservation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [observationId]);
+        const isCurrentlyActive = currentObservation?.state === 'active' || currentObservation?.state === 'promoted';
+        if (!activated) {
+          if (isCurrentlyActive) {
+            (result as Record<string, unknown>).state = currentObservation?.state;
+          }
+          if (replacesRef) {
+            return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to activate observation; replacement not finished');
+          }
+          return result;
+        }
+        (result as Record<string, unknown>).state = 'active';
         publishRuntimeMemoryCacheInvalidation({
           kind: 'observation',
           observationId,
           namespace: memoryCallerInstance.namespace,
         });
+        if (pendingReplaces && scopedCallerForReplaces) {
+          const isSelfReplacement = pendingReplaces.kind === 'observation' && pendingReplaces.id === observationId;
+          if (!isSelfReplacement) {
+            if (pendingReplaces.kind === 'observation') {
+              try {
+                const deleted = await getContextStoreClient().run<boolean>('deleteContextObservation', [pendingReplaces.id]);
+                if (deleted) {
+                  publishRuntimeMemoryCacheInvalidation({ kind: 'observation', observationId: pendingReplaces.id, namespace: scopedCallerForReplaces.namespace });
+                }
+              } catch {
+                return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced observation');
+              }
+            } else {
+              try {
+                const deleted = await deleteMemory(pendingReplaces.id);
+                if (deleted) {
+                  publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: pendingReplaces.id, namespace: scopedCallerForReplaces.namespace });
+                }
+              } catch {
+                return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced projection');
+              }
+            }
+          }
+        }
       }
       return result;
     },

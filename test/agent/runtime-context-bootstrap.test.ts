@@ -999,4 +999,96 @@ describe('resolveTransportContextBootstrap', () => {
       runSpy.mockRestore();
     }
   });
+
+  it('when memory_injection_set is disabled: global user_private preferences and project memories disappear while Managed Skills remain injected', async () => {
+    vi.stubEnv(memoryFeatureFlagEnvKey(MEMORY_FEATURE_FLAGS_BY_NAME.skills), '1');
+
+    tempProjectDir = await mkdtemp(join(tmpdir(), 'runtime-skill-injection-toggle-'));
+    const skillDir = join(tempProjectDir, '.imc', 'skills', 'testing');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(join(tempProjectDir, '.imc', 'skills', SKILL_REGISTRY_FILE_NAME), JSON.stringify({
+      schemaVersion: SKILL_REGISTRY_SCHEMA_VERSION,
+      generatedAt: 1000,
+      entries: [{
+        schemaVersion: SKILL_REGISTRY_SCHEMA_VERSION,
+        key: 'testing/always-skill',
+        layer: 'project_escape_hatch',
+        metadata: {
+          schemaVersion: 1,
+          name: 'always-skill',
+          category: 'testing',
+          description: 'Skill that remains injected even when memory injection is disabled.',
+        },
+        path: join(skillDir, 'always-skill.md'),
+        displayPath: '.imc/skills/testing/always-skill.md',
+        uri: makeSkillUri('project_escape_hatch', 'testing/always-skill'),
+        fingerprint: 'always-skill-fp',
+        updatedAt: 1000,
+      }],
+    }, null, 2));
+
+    const namespace = {
+      scope: 'personal' as const,
+      projectId: 'github.com/acme/repo',
+      userId: 'owner-1',
+    };
+    const nsRow = ensureContextNamespace(namespace);
+
+    // 1. Write project observation
+    writeContextObservation({
+      namespaceId: nsRow.id,
+      scope: 'personal',
+      class: 'fact',
+      origin: 'agent_learned',
+      fingerprint: 'fp-proj-obs',
+      content: { text: 'Project fact that must disappear when injection is off' },
+      state: 'active',
+      now: Date.now(),
+    });
+
+    // 2. Write global user_private preference
+    const globalNs = ensureContextNamespace({ scope: 'user_private', userId: 'owner-1' });
+    writeContextObservation({
+      namespaceId: globalNs.id,
+      scope: 'user_private',
+      class: 'note',
+      origin: 'agent_learned',
+      fingerprint: 'fp-global-pref',
+      content: { text: 'Global user preference that must disappear when injection is off' },
+      state: 'active',
+      now: Date.now(),
+    });
+
+    // 3. Normal bootstrap with memory injection enabled (default)
+    const enabledBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempProjectDir,
+      transportConfig: { sharedContextNamespace: namespace },
+    });
+    expect(enabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
+    expect(enabledBootstrap.startupMemory?.injectedText).toContain('Project fact that must disappear');
+    expect(enabledBootstrap.startupMemory?.injectedText).toContain('Global user preference that must disappear');
+
+    // 4. Disable memory injection
+    await setMemoryInjectionEnabled(namespace, false);
+
+    const disabledBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempProjectDir,
+      transportConfig: { sharedContextNamespace: namespace },
+    });
+    // Managed Skills remain injected!
+    expect(disabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
+    // Global user preference & project fact have disappeared!
+    expect(disabledBootstrap.startupMemory?.injectedText).not.toContain('Project fact that must disappear');
+    expect(disabledBootstrap.startupMemory?.injectedText).not.toContain('Global user preference that must disappear');
+
+    // 5. Re-enable memory injection restores memory
+    await setMemoryInjectionEnabled(namespace, true);
+    const reenabledBootstrap = await resolveTransportContextBootstrap({
+      projectDir: tempProjectDir,
+      transportConfig: { sharedContextNamespace: namespace },
+    });
+    expect(reenabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
+    expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Project fact that must disappear');
+    expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Global user preference that must disappear');
+  });
 });
