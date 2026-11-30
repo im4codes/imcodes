@@ -1,4 +1,6 @@
 import type { Database } from '../db/client.js';
+import type { DbCronJob } from '../db/queries.js';
+import { verifySharedCronCreatorStillAuthorized } from '../cron/shared-cron-auth.js';
 import {
   expandTeamWithAncestors,
   expandTeamWithDescendants,
@@ -124,48 +126,6 @@ export async function isWholeServerShareUser(
   if (!serverId || !userId || typeof (db as { query?: unknown })?.query !== 'function') {
     return false;
   }
-  if (isTeamHierarchyPluginActive()) {
-    const mgRows = await db.query<{ team_id: string }>(
-      'SELECT team_id FROM machine_groups WHERE server_id = $1',
-      [serverId],
-    );
-    const expandedTeamIds = await expandTeamWithDescendants(
-      db,
-      mgRows.map((row) => row.team_id),
-    );
-    const result = await db.query<{ shared?: boolean }>(
-      `SELECT (
-         EXISTS (
-           SELECT 1 FROM server_shares
-            WHERE server_id = $1
-              AND revoked_at IS NULL
-              AND (expires_at IS NULL OR expires_at > $2)
-         )
-         OR EXISTS (
-           SELECT 1 FROM session_shares
-            WHERE server_id = $1
-              AND revoked_at IS NULL
-              AND (expires_at IS NULL OR expires_at > $2)
-         )
-         OR EXISTS (
-           SELECT 1 FROM sub_session_shares
-            WHERE server_id = $1
-              AND revoked_at IS NULL
-              AND (expires_at IS NULL OR expires_at > $2)
-         )
-         OR EXISTS (
-           SELECT 1
-             FROM servers s
-             JOIN team_members tm ON tm.team_id = ANY($3::text[])
-            WHERE s.id = $1
-              AND tm.user_id <> s.user_id
-         )
-       ) AS shared`,
-      [serverId, now, expandedTeamIds],
-    ) as unknown;
-    const rows = Array.isArray(result) ? result : (result as { rows?: Array<{ shared?: boolean }> })?.rows;
-    return Boolean(rows?.[0]?.shared);
-  }
   const result = await db.query<{ shared?: boolean }>(
     `SELECT EXISTS (
        SELECT 1
@@ -183,6 +143,44 @@ export async function isWholeServerShareUser(
   return Boolean(rows?.[0]?.shared);
 }
 
+type CandidateSharedCronJobRow = DbCronJob & {
+  prov_creator_user_id: string;
+  prov_shared: boolean;
+};
+
+async function pauseUnauthorizedSharedCronCandidates(
+  db: Database,
+  candidates: CandidateSharedCronJobRow[],
+  now: number,
+): Promise<void> {
+  if (!Array.isArray(candidates) || candidates.length === 0) return;
+  const jobIdsToPause: string[] = [];
+  for (const row of candidates) {
+    const auth = await verifySharedCronCreatorStillAuthorized(
+      db,
+      row,
+      now,
+      {
+        creator_user_id: row.prov_creator_user_id,
+        shared: Boolean(row.prov_shared),
+      },
+      { isWholeServerShareUser },
+    );
+    if (!auth.authorized) {
+      jobIdsToPause.push(row.id);
+    }
+  }
+  if (jobIdsToPause.length === 0) return;
+  await db.execute(
+    `UPDATE cron_jobs
+        SET status = 'paused',
+            updated_at = $2
+      WHERE status IN ('active', 'idle')
+        AND id = ANY($1::text[])`,
+    [jobIdsToPause, now],
+  );
+}
+
 /**
  * Immediately pause shared-provenance cron jobs when a share or team grant is revoked.
  * Dispatch also re-checks authorization as a second line of defense.
@@ -193,7 +191,23 @@ export async function pauseRevokedSharedCronJobs(
 ): Promise<void> {
   if (typeof (db as { execute?: unknown })?.execute !== 'function') return;
   const now = input.now ?? Date.now();
+  const enterpriseHooksActive = isTeamHierarchyPluginActive() || isEffectiveTeamMembershipPluginActive();
+
   if (input.serverId && input.userId) {
+    if (enterpriseHooksActive && typeof (db as { query?: unknown })?.query === 'function') {
+      const candidates = await db.query<CandidateSharedCronJobRow>(
+        `SELECT DISTINCT j.*, p.creator_user_id AS prov_creator_user_id, p.shared AS prov_shared
+           FROM cron_jobs j
+           JOIN cron_job_provenance p ON p.job_id = j.id
+          WHERE j.status IN ('active', 'idle')
+            AND p.server_id = $1
+            AND p.creator_user_id = $2
+            AND p.shared = TRUE`,
+        [input.serverId, input.userId],
+      );
+      await pauseUnauthorizedSharedCronCandidates(db, candidates, now);
+      return;
+    }
     await db.execute(
       `UPDATE cron_jobs
           SET status = 'paused',
@@ -211,55 +225,20 @@ export async function pauseRevokedSharedCronJobs(
   }
   const revokedTeamIds = normalizeBoundaryTeamIds(input.teamId, input.teamIds);
   if (revokedTeamIds.length > 0 && input.userId) {
-    if (isTeamHierarchyPluginActive() || isEffectiveTeamMembershipPluginActive()) {
+    if (enterpriseHooksActive) {
       const expandedRevokedTeamIds = await expandTeamWithAncestors(db, revokedTeamIds);
-      if (isEffectiveTeamMembershipPluginActive()) {
-        const { allTeamIds: remainingTeamIds } = await resolveEffectiveTeamIds(db, input.userId);
-        await db.execute(
-          `UPDATE cron_jobs
-              SET status = 'paused',
-                  updated_at = $3
-            WHERE status IN ('active', 'idle')
-              AND id IN (
-                SELECT p.job_id
-                  FROM cron_job_provenance p
-                  JOIN machine_groups mg ON mg.server_id = p.server_id
-                 WHERE mg.team_id = ANY($1::text[])
-                   AND p.creator_user_id = $2
-                   AND p.shared = TRUE
-                   AND NOT EXISTS (
-                     SELECT 1
-                       FROM machine_groups mg_keep
-                      WHERE mg_keep.server_id = p.server_id
-                        AND mg_keep.team_id = ANY($4::text[])
-                   )
-              )`,
-          [expandedRevokedTeamIds, input.userId, now, remainingTeamIds],
-        );
-      } else {
-        await db.execute(
-          `UPDATE cron_jobs
-              SET status = 'paused',
-                  updated_at = $3
-            WHERE status IN ('active', 'idle')
-              AND id IN (
-                SELECT p.job_id
-                  FROM cron_job_provenance p
-                  JOIN machine_groups mg ON mg.server_id = p.server_id
-                 WHERE mg.team_id = ANY($1::text[])
-                   AND p.creator_user_id = $2
-                   AND p.shared = TRUE
-                   AND NOT EXISTS (
-                     SELECT 1
-                       FROM machine_groups mg_keep
-                       JOIN team_members tm ON tm.team_id = mg_keep.team_id
-                      WHERE mg_keep.server_id = p.server_id
-                        AND tm.user_id = $2
-                   )
-              )`,
-          [expandedRevokedTeamIds, input.userId, now],
-        );
-      }
+      const candidates = await db.query<CandidateSharedCronJobRow>(
+        `SELECT DISTINCT j.*, p.creator_user_id AS prov_creator_user_id, p.shared AS prov_shared
+           FROM cron_jobs j
+           JOIN cron_job_provenance p ON p.job_id = j.id
+           JOIN machine_groups mg ON mg.server_id = p.server_id
+          WHERE j.status IN ('active', 'idle')
+            AND mg.team_id = ANY($1::text[])
+            AND p.creator_user_id = $2
+            AND p.shared = TRUE`,
+        [expandedRevokedTeamIds, input.userId],
+      );
+      await pauseUnauthorizedSharedCronCandidates(db, candidates, now);
       return;
     }
     await db.execute(

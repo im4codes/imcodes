@@ -64,7 +64,7 @@ import {
   TURN_AUTHORITY_REVOKE_CAPABILITY_V1,
   isTurnAuthorityRevokeMessage,
 } from '../../../shared/shared-machine-authority.js';
-import { resolveServerRole } from '../security/authorization.js';
+import { resolveServerRole, resolveServerWebSocketAccess } from '../security/authorization.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../../shared/terminal-protocol.js';
 import { SUPERVISION_TASK_CONSOLE_MSG } from '../../../shared/supervision-task-console.js';
@@ -7520,12 +7520,16 @@ export class WsBridge {
     }
   }
 
-  /** A node's group association changed: revoke lost reads immediately, preserving other live coverage. */
-  async revalidateMachineGroupAccess(): Promise<void> {
-    await Promise.all([this.controlledBrowserReads.revalidate(), this.remoteDesktopRouter.revalidateUser()]);
+  /** A node's group association changed: revoke lost reads and standard sockets immediately, preserving other live coverage. */
+  async revalidateMachineGroupAccess(dbOverride?: Database): Promise<void> {
+    await Promise.all([
+      this.controlledBrowserReads.revalidate(),
+      this.remoteDesktopRouter.revalidateUser(),
+      this.revalidateStandardBrowserSockets(undefined, dbOverride),
+    ]);
   }
 
-  async revalidateShareSocketsForUser(userId: string): Promise<void> {
+  async revalidateShareSocketsForUser(userId: string, dbOverride?: Database): Promise<void> {
     // Synchronous, before any await: from here no socket's cached coverage serves a command.
     this.shareCoverageEpoch += 1;
     // Controlled-node desktop sessions use the same server_shares grant but are
@@ -7538,8 +7542,41 @@ export class WsBridge {
     await Promise.all([
       remoteDesktopRevalidation,
       this.controlledBrowserReads.revalidate(userId),
+      this.revalidateStandardBrowserSockets(userId, dbOverride),
       ...sockets.map((ws) => this.revalidateShareSocket(ws)),
     ]);
+  }
+
+  private async revalidateStandardBrowserSockets(userId?: string, dbOverride?: Database): Promise<void> {
+    const activeDb = dbOverride ?? this.db;
+    if (!activeDb) return;
+    const candidates: Array<{ ws: WebSocket; userId: string }> = [];
+    for (const ws of this.browserSockets) {
+      if (this.browserShareStates.has(ws)) continue;
+      if (this.controlledTargetBrowserSockets.has(ws)) continue;
+      const socketUserId = this.browserUserIds.get(ws)?.trim();
+      if (!socketUserId) continue;
+      if (userId && socketUserId !== userId) continue;
+      candidates.push({ ws, userId: socketUserId });
+    }
+    if (candidates.length === 0) return;
+    const uniqueUsers = [...new Set(candidates.map((entry) => entry.userId))];
+    for (const uid of uniqueUsers) {
+      let access: Awaited<ReturnType<typeof resolveServerWebSocketAccess>>;
+      try {
+        access = await resolveServerWebSocketAccess(activeDb, this.serverId, uid);
+      } catch (err) {
+        logger.warn({ err, serverId: this.serverId, userId: uid }, 'Standard browser WS revalidation failed');
+        continue;
+      }
+      if (access) continue;
+      for (const entry of candidates) {
+        if (entry.userId !== uid) continue;
+        if (this.browserUserIds.get(entry.ws) !== uid) continue;
+        this.cleanupBrowserSocket(entry.ws);
+        try { entry.ws.close(1008, 'machine_group_revoked'); } catch { /* ignore */ }
+      }
+    }
   }
 
   remoteDesktopSessionsForUser(userId: string) {

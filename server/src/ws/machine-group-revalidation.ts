@@ -26,8 +26,8 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
   }
   await Promise.all([
     ...targets.map((serverId) => scope.actorId
-      ? WsBridge.find(serverId)?.revalidateShareSocketsForUser(scope.actorId)
-      : WsBridge.find(serverId)?.revalidateMachineGroupAccess()),
+      ? WsBridge.find(serverId)?.revalidateShareSocketsForUser(scope.actorId, db)
+      : WsBridge.find(serverId)?.revalidateMachineGroupAccess(db)),
     globalTaskHub.handleMachineGroupInvalidation(db, scope),
   ]);
 }

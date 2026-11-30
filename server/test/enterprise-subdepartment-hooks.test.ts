@@ -32,8 +32,11 @@ import {
   canManageOwnPrivateDevicePolicy,
   findBlockedPrivateDeviceServerIds,
   isSharedOrContributedServer,
+  isWholeServerShareUser,
   pauseRevokedSharedCronJobs,
 } from '../src/security/server-share-boundary.js';
+import { verifySharedCronCreatorStillAuthorized } from '../src/cron/shared-cron-auth.js';
+import type { DbCronJob } from '../src/db/queries.js';
 import {
   listUserTeamsForCloudDocs,
   resolveCloudDocAccess,
@@ -133,10 +136,41 @@ interface SimDocumentShare {
   updated_at: number;
 }
 
-interface SimCronJob {
-  id: string;
+interface SimCronJob extends DbCronJob {
   status: 'active' | 'idle' | 'paused';
   updated_at: number;
+}
+
+interface SimServerShare {
+  id: string;
+  server_id: string;
+  target_user_id: string;
+  role: 'viewer' | 'participant';
+  exec_granted: boolean;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+}
+
+interface SimSessionShare {
+  id: string;
+  server_id: string;
+  session_name: string;
+  target_user_id: string;
+  role: 'viewer' | 'participant';
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+}
+
+interface SimSessionRow {
+  server_id: string;
+  name: string;
+  project_name: string;
 }
 
 interface SimCronProvenance {
@@ -280,13 +314,41 @@ function createRelationalTestState() {
   ];
 
   const cronJobs = new Map<string, SimCronJob>([
-    ['cron_rd', { id: 'cron_rd', status: 'active', updated_at: 1 }],
-    ['cron_fe', { id: 'cron_fe', status: 'active', updated_at: 1 }],
+    ['cron_rd', {
+      id: 'cron_rd', user_id: 'owner_rd', server_id: 'srv_rd_full', name: 'RD cron',
+      cron_expr: '0 * * * *', action: JSON.stringify({ type: 'send', target: 'deck_proj_a_brain', message: 'hi' }),
+      status: 'active', last_run_at: null, next_run_at: null, created_at: 1, updated_at: 1,
+      project_name: 'proj_a', target_role: 'brain', target_session_name: 'deck_proj_a_brain',
+      expires_at: null, timezone: null,
+    }],
+    ['cron_rd_proj_b', {
+      id: 'cron_rd_proj_b', user_id: 'owner_rd', server_id: 'srv_rd_full', name: 'RD proj B cron',
+      cron_expr: '0 * * * *', action: JSON.stringify({ type: 'send', target: 'deck_proj_b_brain', message: 'hi' }),
+      status: 'active', last_run_at: null, next_run_at: null, created_at: 1, updated_at: 1,
+      project_name: 'proj_b', target_role: 'brain', target_session_name: 'deck_proj_b_brain',
+      expires_at: null, timezone: null,
+    }],
+    ['cron_fe', {
+      id: 'cron_fe', user_id: 'owner_fe', server_id: 'srv_fe_ctrl', name: 'FE cron',
+      cron_expr: '0 * * * *', action: JSON.stringify({ type: 'send', target: 'deck_fe_brain', message: 'hi' }),
+      status: 'active', last_run_at: null, next_run_at: null, created_at: 1, updated_at: 1,
+      project_name: 'fe', target_role: 'brain', target_session_name: 'deck_fe_brain',
+      expires_at: null, timezone: null,
+    }],
   ]);
 
   const cronProvenance: SimCronProvenance[] = [
     { job_id: 'cron_rd', server_id: 'srv_rd_full', creator_user_id: 'alice', shared: true },
+    { job_id: 'cron_rd_proj_b', server_id: 'srv_rd_full', creator_user_id: 'alice', shared: true },
     { job_id: 'cron_fe', server_id: 'srv_fe_ctrl', creator_user_id: 'alice', shared: true },
+  ];
+
+  const serverShares: SimServerShare[] = [];
+  const sessionShares: SimSessionShare[] = [];
+  const sessions: SimSessionRow[] = [
+    { server_id: 'srv_rd_full', name: 'deck_proj_a_brain', project_name: 'proj_a' },
+    { server_id: 'srv_rd_full', name: 'deck_proj_b_brain', project_name: 'proj_b' },
+    { server_id: 'srv_fe_ctrl', name: 'deck_fe_brain', project_name: 'fe' },
   ];
 
   const privateBlocks: SimPrivateBlock[] = [
@@ -570,6 +632,122 @@ function createRelationalTestState() {
       return (ok ? [{ present: 1 }] : []) as unknown as T[];
     }
 
+    if (sql.includes('SELECT node_role, user_id,') && sql.includes('FROM servers WHERE id = $1 AND revoked_at IS NULL')) {
+      const serverId = params[0] as string;
+      const actorId = params[1] as string;
+      const s = servers.get(serverId);
+      if (!s || s.revoked_at !== null) return [];
+      return [{
+        node_role: s.node_role,
+        user_id: s.user_id,
+        owner_status: users.get(s.user_id)?.status ?? null,
+        actor_status: users.get(actorId)?.status ?? null,
+      }] as unknown as T[];
+    }
+
+    if (sql.includes('FROM server_shares ss JOIN servers s ON s.id = ss.server_id') && sql.includes('AS shared')) {
+      const serverId = params[0] as string;
+      const userId = params[1] as string;
+      const now = params[2] as number;
+      const s = servers.get(serverId);
+      const found = Boolean(s && s.user_id !== userId && serverShares.some(
+        (sh) => sh.server_id === serverId && sh.target_user_id === userId
+          && sh.revoked_at === null && (sh.expires_at === null || sh.expires_at > now),
+      ));
+      return [{ shared: found }] as unknown as T[];
+    }
+
+    if (sql.includes('SELECT (SELECT u.status FROM users u WHERE u.id = $1) AS actor_status')) {
+      const userId = params[0] as string;
+      const serverId = params[1] as string;
+      const s = servers.get(serverId);
+      return [{
+        actor_status: users.get(userId)?.status ?? null,
+        owner_status: s ? (users.get(s.user_id)?.status ?? null) : null,
+      }] as unknown as T[];
+    }
+
+    if (sql.includes('SELECT EXISTS (SELECT 1 FROM servers WHERE id = $1) AS exists')) {
+      return [{ exists: servers.has(params[0] as string) }] as unknown as T[];
+    }
+
+    if (sql.includes('SELECT EXISTS (SELECT 1 FROM sessions WHERE server_id = $1 AND name = $2) AS exists')) {
+      const serverId = params[0] as string;
+      const name = params[1] as string;
+      return [{ exists: sessions.some((s) => s.server_id === serverId && s.name === name) }] as unknown as T[];
+    }
+
+    if (sql.includes('SELECT project_name FROM sessions WHERE server_id = $1 AND name = $2 LIMIT 1')) {
+      const serverId = params[0] as string;
+      const name = params[1] as string;
+      const sess = sessions.find((s) => s.server_id === serverId && s.name === name);
+      return (sess ? [{ project_name: sess.project_name }] : []) as unknown as T[];
+    }
+
+    if (sql.includes("SELECT 'server' AS target_kind") && sql.includes('FROM server_shares') && !sql.includes('UNION ALL')) {
+      const now = params[0] as number;
+      const userId = params[1] as string;
+      const serverId = params[2] as string;
+      return serverShares
+        .filter((sh) => sh.server_id === serverId && sh.target_user_id === userId && sh.revoked_at === null && (sh.expires_at === null || sh.expires_at > now))
+        .map((sh) => ({ target_kind: 'server', ...sh, session_name: null, sub_session_id: null })) as unknown as T[];
+    }
+
+    if (sql.includes("SELECT 'main' AS target_kind") && sql.includes('FROM session_shares') && !sql.includes('UNION ALL')) {
+      const now = params[0] as number;
+      const userId = params[1] as string;
+      const serverId = params[2] as string;
+      const sessionName = params[3] as string;
+      return sessionShares
+        .filter((sh) => sh.server_id === serverId && sh.target_user_id === userId && sh.session_name === sessionName && sh.revoked_at === null && (sh.expires_at === null || sh.expires_at > now))
+        .map((sh) => ({ target_kind: 'main', ...sh, sub_session_id: null })) as unknown as T[];
+    }
+
+    if (sql.includes("SELECT 'subsession' AS target_kind") && sql.includes('FROM sub_session_shares') && !sql.includes('UNION ALL')) {
+      return [] as unknown as T[];
+    }
+
+    if (sql.includes(') shares WHERE target_user_id = $2')) {
+      const now = params[0] as number;
+      const userId = params[1] as string;
+      const srv = serverShares
+        .filter((sh) => sh.target_user_id === userId && sh.revoked_at === null && (sh.expires_at === null || sh.expires_at > now))
+        .map((sh) => ({ target_kind: 'server', ...sh, session_name: null, sub_session_id: null }));
+      const sess = sessionShares
+        .filter((sh) => sh.target_user_id === userId && sh.revoked_at === null && (sh.expires_at === null || sh.expires_at > now))
+        .map((sh) => ({ target_kind: 'main', ...sh, sub_session_id: null }));
+      return [...srv, ...sess] as unknown as T[];
+    }
+
+    if (sql.includes('SELECT DISTINCT j.*, p.creator_user_id AS prov_creator_user_id, p.shared AS prov_shared FROM cron_jobs j')) {
+      if (sql.includes('AND p.server_id = $1')) {
+        const serverId = params[0] as string;
+        const userId = params[1] as string;
+        return cronProvenance
+          .filter((p) => p.server_id === serverId && p.creator_user_id === userId && p.shared)
+          .map((p) => {
+            const job = cronJobs.get(p.job_id);
+            return job && (job.status === 'active' || job.status === 'idle')
+              ? { ...job, prov_creator_user_id: p.creator_user_id, prov_shared: p.shared }
+              : null;
+          })
+          .filter((row): row is NonNullable<typeof row> => row !== null) as unknown as T[];
+      }
+      const teamIds = (params[0] as string[]) ?? [];
+      const userId = params[1] as string;
+      const seenJobIds = new Set<string>();
+      const out: Array<SimCronJob & { prov_creator_user_id: string; prov_shared: boolean }> = [];
+      for (const p of cronProvenance) {
+        if (!p.shared || p.creator_user_id !== userId) continue;
+        if (!machineGroups.some((mg) => mg.server_id === p.server_id && teamIds.includes(mg.team_id))) continue;
+        const job = cronJobs.get(p.job_id);
+        if (!job || (job.status !== 'active' && job.status !== 'idle') || seenJobIds.has(job.id)) continue;
+        seenJobIds.add(job.id);
+        out.push({ ...job, prov_creator_user_id: p.creator_user_id, prov_shared: p.shared });
+      }
+      return out as unknown as T[];
+    }
+
     if (sql.includes('SELECT DISTINCT actor.id AS actor_id') && sql.includes('FROM servers s')) {
       const serverId = params[0] as string;
       const actors = (params[1] as string[]) ?? [];
@@ -775,6 +953,20 @@ function createRelationalTestState() {
     async execute(sql: string, params: unknown[] = []): Promise<{ changes: number; lastInsertRowid: number }> {
       recordedQueries.push({ sql, params });
       if (sql.includes('UPDATE cron_jobs') && sql.includes("SET status = 'paused'")) {
+        if (sql.includes('AND id = ANY($1::text[])')) {
+          const ids = (params[0] as string[]) ?? [];
+          const now = params[1] as number;
+          let changes = 0;
+          for (const id of ids) {
+            const job = cronJobs.get(id);
+            if (job && (job.status === 'active' || job.status === 'idle')) {
+              job.status = 'paused';
+              job.updated_at = now;
+              changes++;
+            }
+          }
+          return { changes, lastInsertRowid: 0 };
+        }
         const expandedRevoked = (params[0] as string[]) ?? [];
         const userId = params[1] as string;
         const now = params[2] as number;
@@ -852,8 +1044,11 @@ function createRelationalTestState() {
 
   return {
     db,
+    teams,
     teamMembers,
     cronJobs,
+    serverShares,
+    sessionShares,
     recordedQueries,
     createPlugin,
   };
@@ -862,6 +1057,7 @@ function createRelationalTestState() {
 describe('Enterprise sub-department inheritance hooks', () => {
   afterEach(() => {
     __setLoadedEnterpriseServerPluginForTests(null);
+    WsBridge.disposeAll();
     vi.restoreAllMocks();
   });
 
@@ -1012,20 +1208,6 @@ describe('Enterprise sub-department inheritance hooks', () => {
     });
     expect(vmList.map((m) => m.id)).toEqual(['vm_rd_2']);
 
-    // WS invalidation & globalTaskHub across ancestor teams
-    const revalidateMock = vi.fn(async () => {});
-    const fakeBridge = { revalidateShareSocketsForUser: revalidateMock, revalidateMachineGroupAccess: vi.fn(async () => {}) };
-    vi.spyOn(WsBridge, 'getAll').mockReturnValue(new Map([['srv_rd_full', fakeBridge as never]]));
-    vi.spyOn(WsBridge, 'find').mockImplementation((id) => (id === 'srv_rd_full' ? fakeBridge as never : undefined));
-    const hubSpy = vi.spyOn(globalTaskHub, 'handleMachineGroupInvalidation').mockResolvedValue();
-
-    await mutateAndRevalidateMachineGroupAccess(state.db, { teamId: 'dept_fe', actorId: 'alice' }, async () => {});
-    expect(revalidateMock).toHaveBeenCalledWith('alice');
-    expect(hubSpy).toHaveBeenCalledTimes(1);
-
-    await applyMachineGroupInvalidation(state.db, { teamIds: ['dept_fe', 'dept_be'], actorId: 'alice' });
-    expect(revalidateMock).toHaveBeenCalledTimes(2);
-
     // Job dispatch locks team_members across descendants of parent machine group
     state.recordedQueries.length = 0;
     await lockSharedAuthorizationRowsForClaim(state.db, 'srv_rd_full', ['alice']);
@@ -1039,11 +1221,141 @@ describe('Enterprise sub-department inheritance hooks', () => {
     await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 2000 });
     expect(state.cronJobs.get('cron_fe')?.status).toBe('paused');
     expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
+    expect(state.cronJobs.get('cron_rd_proj_b')?.status).toBe('active');
 
-    // Now remove alice from dept_be as well -> last path to dept_rd is gone, cron_rd is paused!
+    // Now remove alice from dept_be as well -> last path to dept_rd is gone, cron_rd & cron_rd_proj_b paused!
     state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_be' && tm.user_id === 'alice'), 1);
     await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_be', userId: 'alice', now: 3000 });
     expect(state.cronJobs.get('cron_rd')?.status).toBe('paused');
+    expect(state.cronJobs.get('cron_rd_proj_b')?.status).toBe('paused');
+  });
+
+  it('keeps isWholeServerShareUser strictly bound to active server_shares for inherited cron dispatch (P0 #1)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+
+    state.serverShares.push({
+      id: 'ss_carol', server_id: 'srv_rd_full', target_user_id: 'carol',
+      role: 'participant', exec_granted: false, created_by: 'owner_rd',
+      created_at: 100, updated_at: 100, expires_at: null, revoked_at: null,
+    });
+
+    // Real owner and inherited sub-department member must NOT be misclassified as whole-server share users
+    expect(await isWholeServerShareUser(state.db, 'srv_rd_full', 'owner_rd', 1000)).toBe(false);
+    expect(await isWholeServerShareUser(state.db, 'srv_rd_full', 'alice', 1000)).toBe(false);
+    // Actual whole-server share participant IS detected
+    expect(await isWholeServerShareUser(state.db, 'srv_rd_full', 'carol', 1000)).toBe(true);
+    // Downstream effect: inherited member alice dispatches shared cron normally via group path without share_shares lookup
+    const cronRd = state.cronJobs.get('cron_rd')!;
+    const auth = await verifySharedCronCreatorStillAuthorized(
+      state.db,
+      cronRd,
+      1000,
+      { creator_user_id: 'alice', shared: true },
+      { isWholeServerShareUser },
+    );
+    expect(auth).toEqual({ authorized: true });
+  });
+
+  it('revalidates and closes standard FULL WsBridge connections on inherited group revocation and hierarchy moves (P0 #2)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+
+    const makeWs = () => ({
+      readyState: 1,
+      send: vi.fn(),
+      close: vi.fn(),
+      on: vi.fn(),
+    });
+
+    const bridge = WsBridge.get('srv_rd_full');
+    const hubSpy = vi.spyOn(globalTaskHub, 'handleMachineGroupInvalidation').mockResolvedValue();
+
+    // alice has two paths to dept_rd: dept_fe and dept_be.
+    state.teamMembers.push({ team_id: 'dept_be', user_id: 'alice', role: 'member' });
+
+    const wsAlice = makeWs();
+    const wsOwner = makeWs();
+    const wsCarol = makeWs();
+    bridge.handleBrowserConnection(wsAlice as never, 'alice', state.db);
+    bridge.handleBrowserConnection(wsOwner as never, 'owner_rd', state.db);
+    bridge.handleBrowserConnection(wsCarol as never, 'carol', state.db);
+    expect(bridge.browserCount).toBe(3);
+
+    // 1. Remove dept_fe only -> sibling dept_be still grants access; wsAlice stays open!
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_fe' && tm.user_id === 'alice'), 1);
+    await mutateAndRevalidateMachineGroupAccess(state.db, { teamId: 'dept_fe', actorId: 'alice' }, async () => {});
+    expect(wsAlice.close).not.toHaveBeenCalled();
+    expect(wsOwner.close).not.toHaveBeenCalled();
+    expect(wsCarol.close).not.toHaveBeenCalled();
+    expect(bridge.browserCount).toBe(3);
+    expect(hubSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Remove last path dept_be with actorId -> ONLY wsAlice is cleaned up & closed; wsCarol & wsOwner stay open and receive broadcasts!
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_be' && tm.user_id === 'alice'), 1);
+    await mutateAndRevalidateMachineGroupAccess(state.db, { teamId: 'dept_be', actorId: 'alice' }, async () => {});
+    expect(wsAlice.close).toHaveBeenCalledWith(1008, 'machine_group_revoked');
+    expect(wsOwner.close).not.toHaveBeenCalled();
+    expect(wsCarol.close).not.toHaveBeenCalled();
+    expect(bridge.browserCount).toBe(2);
+
+    wsAlice.send.mockClear();
+    wsCarol.send.mockClear();
+    bridge.broadcastToBrowsers(JSON.stringify({ type: 'ping' }));
+    expect(wsAlice.send).not.toHaveBeenCalled();
+    expect(wsCarol.send).toHaveBeenCalledTimes(1);
+
+    // 3. Omitted actorId (e.g., team hierarchy move) revalidates all standard sockets on ancestor FULL server!
+    state.teamMembers.push({ team_id: 'dept_fe', user_id: 'alice', role: 'admin' });
+    const wsAliceMoved = makeWs();
+    bridge.handleBrowserConnection(wsAliceMoved as never, 'alice', state.db);
+    expect(bridge.browserCount).toBe(3);
+
+    // Move dept_fe out from under dept_rd, then invalidate without actorId
+    state.teams.get('dept_fe')!.parent_team_id = null;
+    await applyMachineGroupInvalidation(state.db, { teamIds: ['dept_fe', 'dept_rd'] });
+    expect(wsAliceMoved.close).toHaveBeenCalledWith(1008, 'machine_group_revoked');
+    expect(wsOwner.close).not.toHaveBeenCalled();
+    expect(wsCarol.close).not.toHaveBeenCalled();
+    expect(bridge.browserCount).toBe(2);
+  });
+
+  it('preserves shared crons during team revocation when whole-server or matching session participant shares remain valid (P0 #3)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+
+    // Case A: alice holds an active whole-server participant share on srv_rd_full expiring at 5000
+    state.serverShares.push({
+      id: 'ss_alice_srv', server_id: 'srv_rd_full', target_user_id: 'alice',
+      role: 'participant', exec_granted: false, created_by: 'owner_rd',
+      created_at: 100, updated_at: 100, expires_at: 5000, revoked_at: null,
+    });
+    // Revoke alice's last team path (dept_fe) at now=2000 -> cron_fe pauses, cron_rd & cron_rd_proj_b stay active!
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_fe' && tm.user_id === 'alice'), 1);
+    await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 2000 });
+    expect(state.cronJobs.get('cron_fe')?.status).toBe('paused');
+    expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
+    expect(state.cronJobs.get('cron_rd_proj_b')?.status).toBe('active');
+
+    // Now the independent server_shares grant expires at now=6000 -> both srv_rd_full crons have no path left and pause!
+    await pauseRevokedSharedCronJobs(state.db, { serverId: 'srv_rd_full', userId: 'alice', now: 6000 });
+    expect(state.cronJobs.get('cron_rd')?.status).toBe('paused');
+    expect(state.cronJobs.get('cron_rd_proj_b')?.status).toBe('paused');
+
+    // Case B: scope-matched main session_shares grant preserves matching session cron while pausing uncovered session cron
+    state.serverShares.length = 0;
+    state.teamMembers.push({ team_id: 'dept_fe', user_id: 'alice', role: 'admin' });
+    state.cronJobs.get('cron_rd')!.status = 'active';
+    state.cronJobs.get('cron_rd_proj_b')!.status = 'active';
+    state.sessionShares.push({
+      id: 'sess_alice_a', server_id: 'srv_rd_full', session_name: 'deck_proj_a_brain',
+      target_user_id: 'alice', role: 'participant', created_by: 'owner_rd',
+      created_at: 100, updated_at: 100, expires_at: null, revoked_at: null,
+    });
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_fe' && tm.user_id === 'alice'), 1);
+    await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 7000 });
+    expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
+    expect(state.cronJobs.get('cron_rd_proj_b')?.status).toBe('paused');
   });
 
   it('enriches GET /api/team via plugin and stays unchanged in public edition', async () => {
