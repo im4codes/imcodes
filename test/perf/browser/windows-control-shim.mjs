@@ -35,15 +35,20 @@ export function validateServerUrl(rawUrl) {
   if (parsed.search || parsed.hash) {
     throw new Error("Invalid IMC_WIN_SERVER_URL: query parameters and hashes are not permitted");
   }
-  const basePath = parsed.pathname.replace(/\/+$/, "");
-  return `${parsed.protocol}//${parsed.host}${basePath}`;
+  if (parsed.pathname.startsWith("//")) {
+    throw new Error("Invalid IMC_WIN_SERVER_URL: double-slash path prefix is not permitted");
+  }
+  const basePath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = basePath;
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 export function buildSessionsUrl(serverBaseUrl, serverId) {
   const validated = validateServerUrl(serverBaseUrl);
   const parsed = new URL(validated);
-  const basePath = parsed.pathname.replace(/\/+$/, "");
-  return new URL(`${basePath}/api/server/${encodeURIComponent(serverId)}/sessions`, `${parsed.protocol}//${parsed.host}`).toString();
+  const basePath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = `${basePath}/api/server/${encodeURIComponent(serverId)}/sessions`;
+  return parsed.toString();
 }
 
 let validatedServerUrl = null;

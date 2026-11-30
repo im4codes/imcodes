@@ -56,10 +56,11 @@ test("validateServerUrl enforces HTTP(S) URL and does not leak input", async () 
       assert.ok(!err.message.includes(secret), "error must not leak query parameters");
       return true;
     });
-    assert.throws(() => validateServerUrl(`not_a_valid_url_${secret}`), (err) => {
+    assert.throws(() => validateServerUrl("not_a_valid_url_" + secret), (err) => {
       assert.ok(!err.message.includes(secret), "error must not leak raw input");
       return true;
     });
+    assert.throws(() => validateServerUrl("http://127.0.0.1:21480//secondary.example.com/prefix"), /double-slash path prefix is not permitted/);
   } finally {
     delete process.env.IMC_WIN_SHIM_UNIT_TEST;
   }
@@ -112,7 +113,35 @@ test("sessionReady skips fetch when unconfigured and routes to target URL when c
     const configured = await sessionReady({ daemonPid: 999, serverLinkReady: true, fetch: stubFetch });
     assert.equal(configured, true);
     assert.equal(fetchCalled, true);
+    assert.equal(new URL(requestedUrl).origin, "http://127.0.0.1:21480");
     assert.equal(new URL(requestedUrl).pathname, "/api/server/imc_shell_real_server/sessions");
+
+    // Regular path prefix preserves configured origin
+    fetchCalled = false;
+    requestedUrl = "";
+    const prefixConfigured = await sessionReady({
+      targetUrl: "http://127.0.0.1:21480/prefix",
+      daemonPid: 999,
+      serverLinkReady: true,
+      fetch: stubFetch,
+    });
+    assert.equal(prefixConfigured, true);
+    assert.equal(fetchCalled, true);
+    assert.equal(new URL(requestedUrl).origin, "http://127.0.0.1:21480");
+    assert.equal(new URL(requestedUrl).pathname, "/prefix/api/server/imc_shell_real_server/sessions");
+
+    // Double-slash prefix is rejected before issuing fetch request without mutating destination origin
+    fetchCalled = false;
+    requestedUrl = "";
+    const doubleSlashConfigured = await sessionReady({
+      targetUrl: "http://127.0.0.1:21480//secondary.example.com/prefix",
+      daemonPid: 999,
+      serverLinkReady: true,
+      fetch: stubFetch,
+    });
+    assert.equal(doubleSlashConfigured, false);
+    assert.equal(fetchCalled, false);
+    assert.equal(requestedUrl, "");
   } finally {
     delete process.env.IMC_WIN_SHIM_UNIT_TEST;
     delete process.env.IMC_WIN_SERVER_URL;
