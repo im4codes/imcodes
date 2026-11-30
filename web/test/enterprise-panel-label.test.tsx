@@ -2,7 +2,6 @@
  * @vitest-environment jsdom
  */
 import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/preact';
 import {
   type EnterpriseWebPlugin,
   resolveEnterprisePanelLabel,
@@ -125,48 +124,5 @@ describe('Enterprise console toolbar label and tooltip localization', () => {
       expect(label, `locale ${locale} label`).toBe(bundle.navLabel);
       expect(title, `locale ${locale} title`).toBe(bundle.title);
     }
-  });
-
-  it('renders desktop and mobile buttons with localized label and title in DOM', () => {
-    const plugin: Pick<EnterpriseWebPlugin, 'panelLabel' | 'panelLabelKey'> = {};
-    const trans = (key: string, options?: { defaultValue?: string }) => {
-      if (key === 'enterprise.navLabel') return '企业';
-      if (key === 'enterprise.title') return '企业控制台';
-      return options?.defaultValue ?? key;
-    };
-
-    const enterprisePanelLabel = resolveEnterprisePanelLabel(plugin, trans);
-    const enterprisePanelTitle = resolveEnterprisePanelTitle(plugin, trans);
-
-    // Desktop button simulation matching web/src/app.tsx
-    render(
-      <button
-        type="button"
-        class="btn desktop-enterprise-console-btn"
-        data-testid="desktop-enterprise-console-btn"
-        style={{ background: '#334155', color: '#e2e8f0', fontSize: 12 }}
-        title={enterprisePanelTitle}
-      >
-        {enterprisePanelLabel}
-      </button>,
-    );
-
-    const desktopBtn = screen.getByTestId('desktop-enterprise-console-btn');
-    expect(desktopBtn.textContent).toBe('企业');
-    expect(desktopBtn.getAttribute('title')).toBe('企业控制台');
-
-    // Mobile button simulation matching web/src/app.tsx
-    render(
-      <button
-        type="button"
-        class="mobile-sidebar-hdr-btn"
-        data-testid="mobile-enterprise-console-btn"
-        title={enterprisePanelTitle}
-      >ENT</button>,
-    );
-
-    const mobileBtn = screen.getByTestId('mobile-enterprise-console-btn');
-    expect(mobileBtn.textContent).toBe('ENT');
-    expect(mobileBtn.getAttribute('title')).toBe('企业控制台');
   });
 });

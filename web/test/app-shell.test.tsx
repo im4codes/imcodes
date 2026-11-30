@@ -51,7 +51,17 @@ const {
   loginState,
   syncedPrefs,
   apiConfigState,
+  enterpriseMockState,
+  auditI18nKeys,
 } = vi.hoisted(() => ({
+  enterpriseMockState: {
+    enabled: false,
+    panelLabel: undefined as string | undefined,
+    panelLabelKey: undefined as string | undefined,
+    canAccessPanel: vi.fn((_me: unknown) => true),
+    EnterpriseConsole: (() => null) as any,
+  },
+  auditI18nKeys: {} as Record<string, string>,
   apiConfigState: {
     baseUrl: 'http://localhost',
   },
@@ -144,10 +154,15 @@ function textComponent(name: string) {
 }
 
 const auditStableT = vi.hoisted(() => (key: string, opt?: { defaultValue?: string }) => {
+  if (auditI18nKeys[key] !== undefined) return auditI18nKeys[key];
+  if (key.startsWith('enterprise.')) return opt?.defaultValue ?? key;
   if (key === 'mobile_menu.change_server') return opt?.defaultValue ?? '⇄ Switch Cloud Server';
   if (key === 'mobile_menu.home') return opt?.defaultValue ?? '← Home';
   return key;
 });
+vi.mock('@enterprise', () => ({
+  enterprisePlugin: enterpriseMockState,
+}));
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
   useTranslation: () => ({
@@ -1520,6 +1535,12 @@ beforeEach(() => {
     return {};
   });
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+  enterpriseMockState.enabled = false;
+  enterpriseMockState.panelLabel = undefined;
+  enterpriseMockState.panelLabelKey = undefined;
+  enterpriseMockState.canAccessPanel = vi.fn((_me: unknown) => true);
+  enterpriseMockState.EnterpriseConsole = (() => null) as any;
+  for (const k in auditI18nKeys) delete auditI18nKeys[k];
 });
 
 afterEach(() => {
@@ -11518,6 +11539,83 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
     expect(pane.getAttribute('data-is-active')).toBe('true');
   }, 15000);
+
+  it('localizes desktop enterprise console button label & title and mobile button title via App shell', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.EnterpriseConsole = (() => <div data-testid="enterprise-console-root">Console</div>) as any;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+    auditI18nKeys['enterprise.navLabel'] = '企业';
+    auditI18nKeys['enterprise.title'] = '企业控制台';
+
+    const { App } = await importApp();
+    const desktopView = render(<App />);
+
+    const desktopBtn = await screen.findByTestId('desktop-enterprise-console-btn');
+    expect(desktopBtn.textContent).toBe('企业');
+    expect(desktopBtn.getAttribute('title')).toBe('企业控制台');
+    desktopView.unmount();
+    cleanup();
+
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      render(<App />);
+      const mobileBtn = await screen.findByTestId('mobile-enterprise-console-btn');
+      expect(mobileBtn.textContent).toBe('ENT');
+      expect(mobileBtn.getAttribute('title')).toBe('企业控制台');
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  });
+
+  it('falls back through navLabel -> title -> panelLabel -> Enterprise in App shell when translations vary', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.EnterpriseConsole = (() => <div>Console</div>) as any;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+
+    // 1. Older plugin without navLabel: falls back to enterprise.title
+    auditI18nKeys['enterprise.title'] = '企业控制台';
+    const { App } = await importApp();
+    const view1 = render(<App />);
+
+    const desktopBtn = await screen.findByTestId('desktop-enterprise-console-btn');
+    expect(desktopBtn.textContent).toBe('企业控制台');
+    expect(desktopBtn.getAttribute('title')).toBe('企业控制台');
+    view1.unmount();
+    cleanup();
+
+    // 2. Custom panelLabelKey translation
+    delete auditI18nKeys['enterprise.title'];
+    auditI18nKeys['custom.enterprise.nav'] = '组织中心';
+    enterpriseMockState.panelLabelKey = 'custom.enterprise.nav';
+    const view2 = render(<App />);
+
+    const desktopBtnCustom = await screen.findByTestId('desktop-enterprise-console-btn');
+    expect(desktopBtnCustom.textContent).toBe('组织中心');
+    expect(desktopBtnCustom.getAttribute('title')).toBe('组织中心');
+    view2.unmount();
+    cleanup();
+
+    // 3. Mobile sidebar respects fallback title
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      render(<App />);
+      const mobileBtn = await screen.findByTestId('mobile-enterprise-console-btn');
+      expect(mobileBtn.textContent).toBe('ENT');
+      expect(mobileBtn.getAttribute('title')).toBe('组织中心');
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  });
 
   it('routes task context cleanly across a server switch from Task Mode Open session without attaching to the old server pane', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
