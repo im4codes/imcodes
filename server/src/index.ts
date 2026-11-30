@@ -9,6 +9,7 @@ import { isEffectiveTeamMembershipPluginActive } from './security/effective-team
 import {
   applyMachineGroupInvalidation,
   failClosedMachineGroupConnections,
+  getMachineGroupInvalidationPodEpoch,
   mutateAndRevalidateMachineGroupAccess,
 } from './ws/machine-group-revalidation.js';
 import { globalTaskHub } from './services/global-task-hub.js';
@@ -1322,23 +1323,59 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
       }
 
-      let websocketAccess: Awaited<ReturnType<typeof resolveServerWebSocketAccess>>;
+      const userId = payload.sub as string;
+      const recheckTeamAuth = isEffectiveTeamMembershipPluginActive();
+      const maxGroupAuthAttempts = 3;
+      let websocketAccess: Awaited<ReturnType<typeof resolveServerWebSocketAccess>> = null;
+      let authPodEpoch = 0;
+      let epochStabilized = true;
       try {
-        websocketAccess = await resolveServerWebSocketAccess(env.DB, serverId, payload.sub as string);
-        if (!websocketAccess) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
+        for (let attempt = 0; attempt < maxGroupAuthAttempts; attempt++) {
+          epochStabilized = true;
+          const beforeEpoch = getMachineGroupInvalidationPodEpoch();
+          const candidate = await resolveServerWebSocketAccess(env.DB, serverId, userId);
+          if (!candidate) {
+            websocketAccess = null;
+            break;
+          }
+          const isStandardGroup = candidate.kind === 'standard' && candidate.role !== 'owner';
+          if (!recheckTeamAuth || !isStandardGroup) {
+            websocketAccess = candidate;
+            break;
+          }
+          if (!machineGroupInvalidationReady(env.DB)) {
+            socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
+          }
+          if (getMachineGroupInvalidationPodEpoch() === beforeEpoch) {
+            websocketAccess = candidate;
+            authPodEpoch = beforeEpoch;
+            break;
+          }
+          epochStabilized = false;
+        }
       } catch {
         socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n'); socket.destroy(); return;
       }
-      const standardGroupAuthorized = websocketAccess.kind === 'standard' && websocketAccess.role !== 'owner';
-      if (standardGroupAuthorized && isEffectiveTeamMembershipPluginActive() && !machineGroupInvalidationReady(env.DB)) {
+      if (!epochStabilized) {
         socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return;
       }
+      if (!websocketAccess) {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+      }
+      const standardGroupAuthorized = websocketAccess.kind === 'standard' && websocketAccess.role !== 'owner';
 
-      const userId = payload.sub as string;
       if (!WsBridge.find(serverId)?.isDaemonConnected()) {
         daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
+        if (
+          standardGroupAuthorized
+          && recheckTeamAuth
+          && (getMachineGroupInvalidationPodEpoch() !== authPodEpoch || !machineGroupInvalidationReady(env.DB))
+        ) {
+          try { ws.close(1008, 'machine_group_authority_changed'); } catch { /* ignore */ }
+          return;
+        }
         WsBridge.get(serverId).handleBrowserConnection(
           ws,
           userId,

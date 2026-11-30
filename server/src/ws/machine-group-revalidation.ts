@@ -9,8 +9,17 @@ import {
   isEffectiveTeamMembershipPluginActive,
 } from '../security/effective-team-membership.js';
 
+let podMachineGroupInvalidationEpoch = 0;
+
+/** Pod-local synchronous generation incremented at the start of every invalidation or fail-closed fence. */
+export function getMachineGroupInvalidationPodEpoch(): number {
+  return podMachineGroupInvalidationEpoch;
+}
+
 /** Only this pod's existing bridges, for targets actually associated with the changed group. */
 export async function applyMachineGroupInvalidation(db: Database, scope: MachineGroupInvalidationScope): Promise<void> {
+  // Advance unconditionally before any await or bridge check so in-flight WS upgrades observe the invalidation even when no bridge exists yet.
+  podMachineGroupInvalidationEpoch += 1;
   const local = [...WsBridge.getAll().keys()];
   let targets: string[] = [];
   if (scope.serverId) {
@@ -38,6 +47,7 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
 }
 
 export function failClosedMachineGroupConnections(): void {
+  podMachineGroupInvalidationEpoch += 1;
   for (const bridge of WsBridge.getAll().values()) bridge.failClosedMachineGroupAccess();
 }
 

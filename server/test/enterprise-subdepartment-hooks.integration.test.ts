@@ -488,4 +488,154 @@ describe('Enterprise sub-department PG two-connection & runtime invalidation int
       await db.execute('DELETE FROM machine_group_invalidations WHERE id = $1', [`evt-subdept-${runId}`]).catch(() => {});
     }
   }, 15_000);
+
+  it('rejects in-flight WS upgrade when revocation + receipt complete between stale membership read and socket registration (Round 4 P0)', async () => {
+    __setLoadedEnterpriseServerPluginForTests(createHierarchyPlugin());
+    const now = Date.now();
+    await db.execute('DELETE FROM machine_groups WHERE server_id = $1 AND team_id = $2', [fullServerId, deptExtra]);
+    await db.execute('DELETE FROM team_members WHERE user_id = $1', [aliceId]);
+    await db.execute(
+      "INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'member', $3)",
+      [deptFe, aliceId, now],
+    );
+
+    let pauseNextGroupRead = false;
+    let groupReadPaused!: () => void;
+    const groupReadPausedPromise = new Promise<void>((r) => { groupReadPaused = r; });
+    let releaseGroupRead!: () => void;
+    const releaseGroupReadPromise = new Promise<void>((r) => { releaseGroupRead = r; });
+
+    const latchedDb = {
+      ...db,
+      transaction: db.transaction.bind(db),
+      queryOne: db.queryOne.bind(db),
+      execute: db.execute.bind(db),
+      query: async <T>(sql: string, params: unknown[] = []): Promise<T[]> => {
+        const rows = await db.query<T>(sql, params);
+        // Fires AFTER resolveEffectiveTeamMemberships already read stale membership in resolveServerGroupMembershipRole.
+        if (pauseNextGroupRead && sql === 'SELECT team_id FROM machine_groups WHERE server_id = $1' && params[0] === fullServerId) {
+          pauseNextGroupRead = false;
+          groupReadPaused();
+          await releaseGroupReadPromise;
+        }
+        return rows;
+      },
+    } as unknown as Database;
+
+    const runtime = new MachineGroupInvalidationRuntime(
+      latchedDb,
+      (scope) => applyMachineGroupInvalidation(latchedDb, scope),
+      failClosedMachineGroupConnections,
+    );
+    await runtime.start();
+
+    const env = {
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+      JWT_SIGNING_KEY: jwtKey,
+      BOT_ENCRYPTION_KEY: jwtKey,
+      DB: latchedDb,
+      SERVER_URL: 'http://127.0.0.1',
+      ALLOWED_ORIGINS: 'http://127.0.0.1',
+      NODE_ENV: 'development',
+    } as Env;
+    const app = buildApp(env);
+    const http = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: 0 });
+    setupWebSocketUpgrade(http, env);
+    if (!http.listening) await new Promise<void>((resolve) => http.once('listening', resolve));
+    const port = (http.address() as { port: number }).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const openSockets: WebSocket[] = [];
+
+    try {
+      // Connect owner socket only so WsBridge exists while alice has NOT registered yet.
+      const ownerTicketRes = await fetch(`${baseUrl}/api/auth/ws-ticket`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${signJwt({ sub: ownerId, type: ACCOUNT_SESSION_JWT_TYPE }, jwtKey, 3600)}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ serverId: fullServerId }),
+      });
+      expect(ownerTicketRes.status).toBe(200);
+      const { ticket: ownerTicket } = (await ownerTicketRes.json()) as { ticket: string };
+      const ownerWs = new WebSocket(`ws://127.0.0.1:${port}/api/server/${fullServerId}/ws?ticket=${encodeURIComponent(ownerTicket)}`, {
+        origin: 'http://127.0.0.1',
+      });
+      openSockets.push(ownerWs);
+      const ownerFrames: Record<string, unknown>[] = [];
+      ownerWs.on('message', (raw) => ownerFrames.push(JSON.parse(String(raw))));
+      await new Promise<void>((resolve, reject) => {
+        ownerWs.once('open', resolve);
+        ownerWs.once('error', reject);
+      });
+
+      const bridge = WsBridge.get(fullServerId);
+      await wait(() => bridge.browserCount === 1);
+
+      // Mint WS ticket while alice is still a member, then pause her WS upgrade's resolveServerWebSocketAccess
+      // RIGHT AFTER membership read (at machine_groups read).
+      const aliceTicketRes = await fetch(`${baseUrl}/api/auth/ws-ticket`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${signJwt({ sub: aliceId, type: ACCOUNT_SESSION_JWT_TYPE }, jwtKey, 3600)}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ serverId: fullServerId }),
+      });
+      expect(aliceTicketRes.status).toBe(200);
+      const { ticket: aliceTicket } = (await aliceTicketRes.json()) as { ticket: string };
+
+      pauseNextGroupRead = true;
+      const aliceFrames: Record<string, unknown>[] = [];
+      let aliceOpened = false;
+      const aliceUpgradeStatusPromise = new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/api/server/${fullServerId}/ws?ticket=${encodeURIComponent(aliceTicket)}`, {
+          origin: 'http://127.0.0.1',
+        });
+        openSockets.push(ws);
+        ws.on('message', (raw) => aliceFrames.push(JSON.parse(String(raw))));
+        ws.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
+        ws.once('open', () => { aliceOpened = true; resolve(101); });
+        ws.once('error', () => {});
+        setTimeout(() => reject(new Error('alice_upgrade_timeout')), 8000);
+      });
+
+      await groupReadPausedPromise;
+
+      // Revoke alice's membership and complete durable invalidation + receipt WHILE stale auth check is suspended!
+      await mutateMachineGroupAccess(
+        latchedDb,
+        { teamId: deptFe, actorId: aliceId },
+        async (tx) => {
+          await tx.execute('DELETE FROM team_members WHERE team_id = $1 AND user_id = $2', [deptFe, aliceId]);
+        },
+        (scope) => applyMachineGroupInvalidation(latchedDb, scope),
+      );
+      const receiptRow = await db.queryOne<{ complete: boolean }>(
+        'SELECT recipients <@ acknowledgements AS complete FROM machine_group_invalidations WHERE actor_id = $1 ORDER BY created_at DESC LIMIT 1',
+        [aliceId],
+      );
+      expect(receiptRow?.complete).toBe(true);
+
+      // Now release stale machine_groups read (which still saw old membership -> returns standard/member).
+      releaseGroupRead();
+      const status = await aliceUpgradeStatusPromise;
+      expect(aliceOpened).toBe(false);
+      expect(status).toBe(403);
+      expect(bridge.browserCount).toBe(1);
+
+      ownerFrames.length = 0;
+      (bridge as unknown as { broadcastToBrowsers(json: string): void }).broadcastToBrowsers(
+        JSON.stringify({ type: 'session.event', session: 'deck_p1_brain', marker: 'post-revoke-race' }),
+      );
+      await wait(() => ownerFrames.some((f) => f.marker === 'post-revoke-race'));
+      expect(aliceFrames).toEqual([]);
+    } finally {
+      releaseGroupRead?.();
+      for (const s of openSockets) s.terminate();
+      await runtime.stop();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+      await db.execute('DELETE FROM machine_group_invalidations WHERE actor_id = $1', [aliceId]).catch(() => {});
+    }
+  }, 15_000);
 });

@@ -52,6 +52,7 @@ import { lockSharedAuthorizationRowsForClaim } from '../src/cron/job-dispatch.js
 import {
   applyMachineGroupInvalidation,
   failClosedMachineGroupConnections,
+  getMachineGroupInvalidationPodEpoch,
   mutateAndRevalidateMachineGroupAccess,
 } from '../src/ws/machine-group-revalidation.js';
 import {
@@ -1740,5 +1741,22 @@ describe('Enterprise sub-department inheritance hooks', () => {
     expect(state.recordedQueries.some((q) => q.sql.includes('machine_group_invalidation_epoch') && q.sql.includes('FOR SHARE'))).toBe(true);
     expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
     expect(state.cronJobs.get('cron_fe')?.status).toBe('paused');
+  });
+
+  it('advances pod invalidation epoch synchronously on apply and fail-closed fence even when no WsBridge exists (Round 4 P0)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+    WsBridge.disposeAll();
+    expect(WsBridge.getAll().size).toBe(0);
+
+    const e0 = getMachineGroupInvalidationPodEpoch();
+    const applyPromise = applyMachineGroupInvalidation(state.db, { teamId: 'dept_fe', actorId: 'alice' });
+    // Incremented synchronously before the first await!
+    expect(getMachineGroupInvalidationPodEpoch()).toBeGreaterThan(e0);
+    await applyPromise;
+
+    const e1 = getMachineGroupInvalidationPodEpoch();
+    failClosedMachineGroupConnections();
+    expect(getMachineGroupInvalidationPodEpoch()).toBeGreaterThan(e1);
   });
 });
