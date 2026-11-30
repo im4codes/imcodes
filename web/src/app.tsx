@@ -297,7 +297,7 @@ import {
   getSubSessionAccentColorMap,
 } from './subsession-accent-colors.js';
 import { hasPinnedPanelServerProvenance, type PanelRenderContext } from './components/PinnedPanelRegistry.js';
-import { canSharedActorControlSession, isShareScopedState, shareTargetKey, type ShareDialogTarget, type ShareGrantSummary, type ShareRole, type SharedStateSummary, type ShareTarget } from './tab-sharing-ui.js';
+import { canSharedActorControlSession, isShareGrantActive, isShareScopedState, shareTargetKey, type ShareDialogTarget, type ShareGrantSummary, type ShareRole, type SharedStateSummary, type ShareTarget } from './tab-sharing-ui.js';
 import {
   clearSharedTabRestoreMarker,
   findRememberedSharedEntry,
@@ -886,7 +886,7 @@ function sharedEntryFallbackFromHash(
 }
 
 function buildSharedOutStateFromShares(shares: ShareGrantSummary[]): SharedStateSummary | null {
-  const activeShares = shares.filter((share) => share.status === 'active');
+  const activeShares = shares.filter((share) => isShareGrantActive(share));
   if (activeShares.length === 0) return null;
   return {
     status: 'active',
@@ -904,7 +904,7 @@ function buildSharedOutStateFromShares(shares: ShareGrantSummary[]): SharedState
 function indexManagedSharedStates(shares: ShareGrantSummary[]): Map<string, SharedStateSummary> {
   const grouped = new Map<string, ShareGrantSummary[]>();
   for (const share of shares) {
-    if (share.status !== 'active') continue;
+    if (!isShareGrantActive(share)) continue;
     const key = shareTargetKey(share.target);
     if (!key) continue;
     const existing = grouped.get(key);
@@ -1195,7 +1195,12 @@ function InternalMainApp() {
       },
     };
   }, []);
-  const [managedShares, setManagedShares] = useState<ShareGrantSummary[]>([]);
+  const [managedSharesState, setManagedSharesState] = useState<{
+    serverId: string | null;
+    loaded: boolean;
+    shares: ShareGrantSummary[];
+  }>({ serverId: null, loaded: false, shares: [] });
+  const managedShares = managedSharesState.shares;
   // In-memory-only incognito preservation across server switches & reconnects.
   // Never written to localStorage / sessionStorage / IndexedDB.
   const incognitoOpenSubWindowsRef = useRef<Map<string, Set<string>>>(new Map());
@@ -1324,7 +1329,7 @@ function InternalMainApp() {
     setSharedHashRestorePending(preserveSharedRoute);
     setSharedEntries([]);
     setSharedEntriesError(null);
-    setManagedShares([]);
+    setManagedSharesState({ serverId: null, loaded: false, shares: [] });
     setManualDashboard(false);
     dashboardReturnWorkspaceRef.current = null;
     pendingDashboardTabCandidateRef.current = null;
@@ -2916,16 +2921,21 @@ function InternalMainApp() {
     const generation = ++managedSharesGenerationRef.current;
     const targetServerId = selectedServerId;
     if (!auth || !targetServerId || selectedShareTarget) {
-      setManagedShares([]);
+      setManagedSharesState({ serverId: null, loaded: false, shares: [] });
       return;
     }
+    setManagedSharesState((prev) => (
+      prev.serverId === targetServerId
+        ? prev
+        : { serverId: targetServerId, loaded: false, shares: [] }
+    ));
     try {
       const shares = await listManagedSharesForServer(targetServerId);
       if (generation !== managedSharesGenerationRef.current || selectedServerIdRef.current !== targetServerId) return;
-      setManagedShares(shares);
+      setManagedSharesState({ serverId: targetServerId, loaded: true, shares });
     } catch {
       if (generation !== managedSharesGenerationRef.current || selectedServerIdRef.current !== targetServerId) return;
-      setManagedShares([]);
+      setManagedSharesState({ serverId: targetServerId, loaded: false, shares: [] });
     }
   }, [auth, selectedServerId, selectedShareTarget]);
 
@@ -5906,7 +5916,7 @@ function InternalMainApp() {
         pendingServerSwitchScrollRef.current = opened.server.id;
         setDiscussions([]);
         setRepoContexts(new Map());
-        setManagedShares([]);
+        setManagedSharesState({ serverId: null, loaded: false, shares: [] });
       }
       setSharedActiveDispatchIds(openedDispatchIds);
 
@@ -8814,7 +8824,7 @@ function InternalMainApp() {
     }
     setRepoContexts(restoredRepoContexts ? new Map(restoredRepoContexts) : new Map());
     repoContextsOwnerServerIdRef.current = nextServerId ?? null;
-    setManagedShares([]);
+    setManagedSharesState({ serverId: nextServerId ?? null, loaded: false, shares: [] });
     return initialSwitchSessions;
   }, [resetServerScopedOverlaysAndTargets, setActiveSession]);
 
@@ -13756,7 +13766,14 @@ function InternalMainApp() {
       {shareDialogTarget && (
         <ShareSessionDialog
           target={shareDialogTarget}
-          existingServerShares={managedShares}
+          existingServerShares={
+            managedSharesState.serverId === shareDialogTarget.serverId
+              ? managedSharesState.shares
+              : []
+          }
+          existingServerSharesLoaded={
+            managedSharesState.serverId === shareDialogTarget.serverId && managedSharesState.loaded
+          }
           onClose={() => setShareDialogTarget(null)}
           onSharesChanged={() => void refreshManagedShares()}
         />

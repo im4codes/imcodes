@@ -1094,8 +1094,12 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
   },
 }));
 vi.mock('../src/components/ShareSessionDialog.js', () => ({
-  ShareSessionDialog: ({ onClose, onSharesChanged }: any) => (
-    <div>
+  ShareSessionDialog: ({ onClose, onSharesChanged, existingServerShares, existingServerSharesLoaded }: any) => (
+    <div
+      data-testid="share-session-dialog"
+      data-shares-loaded={String(existingServerSharesLoaded)}
+      data-shares-count={String(existingServerShares?.length ?? 0)}
+    >
       share-session-dialog
       <button onClick={onSharesChanged}>share-session-refresh</button>
       <button onClick={onClose}>share-session-close</button>
@@ -17989,4 +17993,77 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Date.now = realDateNow;
     }
   }, 20_000);
+
+  it('tracks existingServerSharesLoaded across deferred load and excludes expired managed shares from outgoing badge state', async () => {
+    const expiredServerGrant = {
+      id: 'srv-grant-exp',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: Date.now() - 30_000,
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const expiredSubGrant = {
+      id: 'sub-grant-exp',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'participant',
+      status: 'active',
+      expiresAt: Date.now() - 60_000,
+      target: { kind: 'subsession', serverId: 'srv-1', subSessionId: 'sub-exp' },
+    };
+    const activeServerGrant = {
+      id: 'srv-grant-1',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: Date.now() + 60_000,
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+
+    let resolveShares!: (value: any[]) => void;
+    listManagedSharesForServerMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveShares = resolve;
+    }));
+    useSubSessionsState.subSessions = [{
+      id: 'sub-exp',
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_alpha_exp',
+      parentSession: 'deck_alpha_brain',
+      label: 'Sub Exp',
+      type: 'claude-code',
+      state: 'idle',
+      runtimeType: 'process',
+    }];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    const { App } = await importApp();
+    render(<App />);
+    await waitFor(() => expect(listManagedSharesForServerMock).toHaveBeenCalledWith('srv-1'));
+
+    fireEvent.click(screen.getByText('subbar-open-sub-exp'));
+    fireEvent.click(await screen.findByText('sub-window-share-sub-exp'));
+
+    const dialog = screen.getByTestId('share-session-dialog');
+    expect(dialog.getAttribute('data-shares-loaded')).toBe('false');
+    expect(dialog.getAttribute('data-shares-count')).toBe('0');
+
+    resolveShares([expiredServerGrant, expiredSubGrant]);
+    await waitFor(() => {
+      expect(screen.getByTestId('share-session-dialog').getAttribute('data-shares-loaded')).toBe('true');
+      expect(screen.getByTestId('share-session-dialog').getAttribute('data-shares-count')).toBe('2');
+    });
+
+    // Expired active-status server & sub-session shares must NOT produce outgoing shared state.
+    expect(screen.getByTestId('sub-session-window-sub-exp').getAttribute('data-shared-outgoing')).toBe('false');
+
+    // Refreshing with a valid non-expired share activates outgoing shared state.
+    listManagedSharesForServerMock.mockResolvedValue([activeServerGrant]);
+    fireEvent.click(screen.getByText('share-session-refresh'));
+    await waitFor(() => {
+      expect(screen.getByTestId('sub-session-window-sub-exp').getAttribute('data-shared-outgoing')).toBe('true');
+    });
+  });
 });

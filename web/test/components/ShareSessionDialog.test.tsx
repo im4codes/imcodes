@@ -502,4 +502,352 @@ describe('ShareSessionDialog security warnings', () => {
     expect(screen.queryByTestId('share-covered-by-server-hint')).toBeNull();
     expect(screen.queryByTestId('share-list-scope')).toBeNull();
   });
+
+  it('defaults to whole-server when existingServerShares arrives after mount, while preserving manual user selection', async () => {
+    const serverGrant: ShareGrantSummary = {
+      id: 'srv-share-late',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'participant',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+      targetLabel: null,
+    };
+    const tabGrant: ShareGrantSummary = {
+      id: 'tab-share-late',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+      targetLabel: null,
+    };
+
+    apiMocks.listSharesForTarget.mockImplementation(async (_serverId, reqTarget) => (
+      reqTarget.kind === 'server' ? [serverGrant] : [tabGrant]
+    ));
+
+    // Case 1: Opens before manifest arrives (loaded=false, empty list), then manifest arrives -> switches to Whole server.
+    const view = render(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        existingServerShares={[]}
+        existingServerSharesLoaded={false}
+        onClose={vi.fn()}
+      />
+    );
+    expect((screen.getByRole('radio', { name: /Current session tab/ }) as HTMLInputElement).checked).toBe(true);
+
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        existingServerShares={[serverGrant]}
+        existingServerSharesLoaded={true}
+        onClose={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect((screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement).checked).toBe(true);
+    });
+    expect(await screen.findByText('Alice')).toBeTruthy();
+
+    // Case 2: Late manifest without explicit existingServerSharesLoaded prop ([] -> [serverGrant]) also resolves once.
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={{ ...defaultTarget, serverId: 'srv-2', sessionName: 'sess-2' }}
+        existingServerShares={[]}
+        onClose={vi.fn()}
+      />
+    );
+    expect((screen.getByRole('radio', { name: /Current session tab/ }) as HTMLInputElement).checked).toBe(true);
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={{ ...defaultTarget, serverId: 'srv-2', sessionName: 'sess-2' }}
+        existingServerShares={[{ ...serverGrant, target: { kind: 'server', serverId: 'srv-2' } }]}
+        onClose={vi.fn()}
+      />
+    );
+    await waitFor(() => {
+      expect((screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement).checked).toBe(true);
+    });
+
+    // Case 3: User manually selects a scope BEFORE late manifest arrives -> preserve user's manual selection.
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={{ ...defaultTarget, serverId: 'srv-3', sessionName: 'sess-3' }}
+        existingServerShares={[]}
+        existingServerSharesLoaded={false}
+        onClose={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole('radio', { name: /Whole server/ }));
+    expect((screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement).checked).toBe(true);
+
+    view.rerender(
+      <ShareSessionDialog
+        variant="session"
+        target={{ ...defaultTarget, serverId: 'srv-3', sessionName: 'sess-3' }}
+        existingServerShares={[{ ...tabGrant, target: { kind: 'main', serverId: 'srv-3', sessionName: 'sess-3' } }]}
+        existingServerSharesLoaded={true}
+        onClose={vi.fn()}
+      />
+    );
+    expect((screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
+  });
+
+  it('treats managed-API active grants with past expiresAt (number, numeric string, ISO, 0) as expired in defaults, counts, hints, and rows', async () => {
+    const pastMs = Date.now() - 60_000;
+    const futureMs = Date.now() + 60_000;
+    const expiredServerNumber: ShareGrantSummary = {
+      id: 'srv-exp-num',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: pastMs,
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const expiredServerNumericString: ShareGrantSummary = {
+      id: 'srv-exp-str',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: String(pastMs),
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const expiredTabIso: ShareGrantSummary = {
+      id: 'tab-exp-iso',
+      targetUserId: 'carol',
+      targetUserDisplayName: 'Carol',
+      role: 'participant',
+      status: 'active',
+      expiresAt: '2020-01-01T00:00:00.000Z',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const expiredTabZero: ShareGrantSummary = {
+      id: 'tab-exp-zero',
+      targetUserId: 'dave',
+      targetUserDisplayName: 'Dave',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: 0,
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const activeTabNullExpiry: ShareGrantSummary = {
+      id: 'tab-active-null',
+      targetUserId: 'erin',
+      targetUserDisplayName: 'Erin',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: null,
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const activeTabFutureExpiry: ShareGrantSummary = {
+      id: 'tab-active-future',
+      targetUserId: 'frank',
+      targetUserDisplayName: 'Frank',
+      role: 'viewer',
+      status: 'active',
+      expiresAt: futureMs,
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+
+    // Only expired active-status server grants initially -> stays on current-tab with zero counts & no hint.
+    apiMocks.listSharesForTarget.mockImplementation(async (_serverId, reqTarget) => (
+      reqTarget.kind === 'server'
+        ? [expiredServerNumber, expiredServerNumericString]
+        : [expiredTabIso, expiredTabZero, activeTabNullExpiry, activeTabFutureExpiry]
+    ));
+
+    render(
+      <ShareSessionDialog
+        variant="session"
+        target={defaultTarget}
+        existingServerShares={[expiredServerNumber, expiredServerNumericString]}
+        existingServerSharesLoaded={true}
+        onClose={vi.fn()}
+      />
+    );
+
+    const tabRadio = screen.getByRole('radio', { name: /Current session tab/ }) as HTMLInputElement;
+    const serverRadio = screen.getByRole('radio', { name: /Whole server/ }) as HTMLInputElement;
+    expect(tabRadio.checked).toBe(true);
+    expect(serverRadio.checked).toBe(false);
+    expect(screen.queryByTestId('share-target-count-server')).toBeNull();
+    expect(screen.queryByTestId('share-covered-by-server-hint')).toBeNull();
+
+    // After per-target fetch: 2 expired + 2 non-expired tab grants -> count must be (2), NOT (4).
+    expect(await screen.findByText('Erin')).toBeTruthy();
+    expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(2)');
+    expect(screen.getAllByText('share.status.expired').length).toBe(2);
+    expect(screen.getAllByText('share.status.active').length).toBe(2);
+    const carolSelect = screen.getByLabelText('share.manage.roleFor(user=Carol)') as HTMLSelectElement;
+    expect(carolSelect.disabled).toBe(true);
+    const erinSelect = screen.getByLabelText('share.manage.roleFor(user=Erin)') as HTMLSelectElement;
+    expect(erinSelect.disabled).toBe(false);
+
+    // Switch to Whole server: per-target fetch returns only expired server grants -> count stays absent (0).
+    fireEvent.click(serverRadio);
+    expect(await screen.findByText('Alice')).toBeTruthy();
+    expect(screen.queryByTestId('share-target-count-server')).toBeNull();
+    expect(screen.getAllByText('share.status.expired').length).toBe(2);
+  });
+
+  it('isolates async create/update/revoke/fetch completions per full target key across scope switches, target prop changes, and stale GETs', async () => {
+    const serverAlice: ShareGrantSummary = {
+      id: 'srv-alice',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    const tabBob: ShareGrantSummary = {
+      id: 'tab-bob',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const tabDan: ShareGrantSummary = {
+      id: 'tab-dan',
+      targetUserId: 'dan',
+      targetUserDisplayName: 'Dan',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const srv2Zoe: ShareGrantSummary = {
+      id: 'srv2-zoe',
+      targetUserId: 'zoe',
+      targetUserDisplayName: 'Zoe',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-2', sessionName: 'other-session' },
+    };
+
+    const defer = <T,>() => {
+      let resolve!: (val: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    const initialTabGet = defer<ShareGrantSummary[]>();
+    const createDeferred = defer<ShareGrantSummary>();
+    const revokeDeferred = defer<ShareGrantSummary>();
+    const roleDeferred = defer<ShareGrantSummary>();
+    let tabGetCount = 0;
+
+    apiMocks.listSharesForTarget.mockImplementation(async (serverId, reqTarget) => {
+      if (serverId === 'srv-2') return [srv2Zoe];
+      if (reqTarget.kind === 'server') return [serverAlice];
+      tabGetCount += 1;
+      if (tabGetCount === 1) return initialTabGet.promise;
+      return [tabBob];
+    });
+    apiMocks.createShare.mockImplementation(() => createDeferred.promise);
+    apiMocks.revokeShare.mockImplementation(() => revokeDeferred.promise);
+    apiMocks.updateShare.mockImplementation(() => roleDeferred.promise);
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    try {
+      const view = render(
+        <ShareSessionDialog
+          variant="session"
+          target={defaultTarget}
+          existingServerShares={[tabBob]}
+          existingServerSharesLoaded={true}
+          onClose={vi.fn()}
+        />
+      );
+
+      // Race 1: Mutation finishes BEFORE initial in-flight GET settles; stale GET arrives after create -> must NOT clobber Dan.
+      fireEvent.input(screen.getByLabelText('share.recipient.label'), { target: { value: 'dan' } });
+      fireEvent.click(screen.getByRole('button', { name: 'share.create' }));
+      await waitFor(() => expect(apiMocks.createShare).toHaveBeenCalledTimes(1));
+      createDeferred.resolve(tabDan);
+      expect(await screen.findByText('Dan')).toBeTruthy();
+
+      initialTabGet.resolve([tabBob]);
+      await waitFor(() => expect(screen.getByText('Bob')).toBeTruthy());
+      expect(screen.getByText('Dan')).toBeTruthy();
+      expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(2)');
+
+      // Race 2: Submit createShare on current-tab, switch to Whole server BEFORE create resolves, let Whole server load [Alice], then resolve create -> Alice list must NOT show Dan!
+      const secondCreateDeferred = defer<ShareGrantSummary>();
+      const tabEve: ShareGrantSummary = {
+        id: 'tab-eve',
+        targetUserId: 'eve',
+        targetUserDisplayName: 'Eve',
+        role: 'viewer',
+        status: 'active',
+        target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+      };
+      apiMocks.createShare.mockImplementationOnce(() => secondCreateDeferred.promise);
+      fireEvent.input(screen.getByLabelText('share.recipient.label'), { target: { value: 'eve' } });
+      fireEvent.click(screen.getByRole('button', { name: 'share.create' }));
+      await waitFor(() => expect(apiMocks.createShare).toHaveBeenCalledTimes(2));
+
+      fireEvent.click(screen.getByRole('radio', { name: /Whole server/ }));
+      expect(await screen.findByText('Alice')).toBeTruthy();
+
+      secondCreateDeferred.resolve(tabEve);
+      await waitFor(() => {
+        expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(3)');
+      });
+      // Server list stays pure: Alice present, Eve NOT leaked into server view, server count stays (1).
+      expect(screen.getByText('Alice')).toBeTruthy();
+      expect(screen.queryByText('Eve')).toBeNull();
+      expect(screen.getByTestId('share-target-count-server').textContent).toBe('(1)');
+
+      // Race 3: On current-tab start revoke for Bob & switch to Whole server BEFORE revoke completes -> server list stays [Alice] & current-tab count drops cleanly.
+      fireEvent.click(screen.getByRole('radio', { name: /Current session tab/ }));
+      expect(await screen.findByText('Bob')).toBeTruthy();
+      const bobRowBtn = screen.getAllByRole('button', { name: 'share.manage.revoke' })[0];
+      fireEvent.click(bobRowBtn);
+      await waitFor(() => expect(apiMocks.revokeShare).toHaveBeenCalledTimes(1));
+
+      fireEvent.click(screen.getByRole('radio', { name: /Whole server/ }));
+      expect(await screen.findByText('Alice')).toBeTruthy();
+
+      revokeDeferred.resolve({ ...tabBob, status: 'revoked' });
+      await waitFor(() => {
+        expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
+      });
+      expect(screen.getByText('Alice')).toBeTruthy();
+      expect(screen.queryByText('Bob')).toBeNull();
+
+      // Race 4: While updateShare for Alice on srv-1 is in flight, switch mounted target prop to srv-2 -> srv-2 view [Zoe] stays clean.
+      const aliceSelect = screen.getByLabelText('share.manage.roleFor(user=Alice)') as HTMLSelectElement;
+      fireEvent.input(aliceSelect, { target: { value: 'participant' } });
+      await waitFor(() => expect(apiMocks.updateShare).toHaveBeenCalledWith('srv-1', 'srv-alice', { role: 'participant' }));
+
+      view.rerender(
+        <ShareSessionDialog
+          variant="session"
+          target={{ ...defaultTarget, serverId: 'srv-2', sessionName: 'other-session', tabLabel: 'Other tab' }}
+          existingServerShares={[srv2Zoe]}
+          existingServerSharesLoaded={true}
+          onClose={vi.fn()}
+        />
+      );
+      expect(await screen.findByText('Zoe')).toBeTruthy();
+
+      roleDeferred.resolve({ ...serverAlice, role: 'participant' });
+      await waitFor(() => expect(screen.getByText('Zoe')).toBeTruthy());
+      expect(screen.queryByText('Alice')).toBeNull();
+      expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
 });
