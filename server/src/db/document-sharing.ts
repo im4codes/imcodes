@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { verifyAuthenticationResponse } from '@simplewebauthn/server';
+import type { verifyAuthenticationResponse as VerifyAuthenticationResponse } from '@simplewebauthn/server';
 import type { Database } from './client.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import { resolveServerMembershipRole } from '../security/authorization.js';
@@ -868,8 +868,9 @@ export async function verifyAndBindExternalShareDevice(
       return { ok: false, status: 403, error: 'wrong_passkey' };
     }
     try {
+      const { verifyAuthenticationResponse } = await import('@simplewebauthn/server');
       const verification = await verifyAuthenticationResponse({
-        response: input.passkeyResponse as unknown as Parameters<typeof verifyAuthenticationResponse>[0]['response'],
+        response: input.passkeyResponse as unknown as Parameters<typeof VerifyAuthenticationResponse>[0]['response'],
         expectedChallenge: challengeRow.challenge,
         expectedOrigin: input.origin ?? 'http://localhost',
         expectedRPID: input.rpId ?? 'localhost',
