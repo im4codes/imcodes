@@ -16,7 +16,7 @@ import { refreshMacosAideskApp, startMacosAideskAppRefresh, type AideskAppRefres
 
 const APP = '/Library/Application Support/aidesk/aiDesk.to by IM.codes.app';
 const EXE = `${APP}/Contents/MacOS/aidesk-agent`;
-const user = { name: 'k', uid: 501, gid: 20, home: '/Users/k', tempDir: '/tmp' };
+const user = { name: 'dev', uid: 501, gid: 20, home: '/Users/dev', tempDir: '/tmp' };
 
 describe('which processes are the menu-bar app', () => {
   it('matches the app executable (whose path has spaces) with no arguments, --aidesk-background, --aidesk-open-panel or a launch serial token, for this uid only', () => {

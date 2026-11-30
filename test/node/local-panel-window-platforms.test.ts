@@ -131,7 +131,7 @@ describe('Linux adapter', () => {
 });
 
 describe('macOS adapter', () => {
-  const user = { name: 'k', uid: 501, gid: 20, home: '/Users/k', tempDir: '/var/folders/x/T/' };
+  const user = { name: 'dev', uid: 501, gid: 20, home: '/Users/dev', tempDir: '/var/folders/x/T/' };
   function mac(over: Partial<Parameters<typeof createMacosLocalPanelWindowPlatform>[0]> = {}) {
     const started: Array<{ user?: string; file: string; args: readonly string[] }> = [];
     const inSession: Array<{ file: string; args: readonly string[] }> = [];
@@ -161,10 +161,10 @@ describe('macOS adapter', () => {
       '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     ]);
     await platform.launchAppMode('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
-    expect(started[0]).toMatchObject({ user: 'k', file: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });
+    expect(started[0]).toMatchObject({ user: 'dev', file: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });
     expect(started[0]!.args.join(' ')).toContain('--user-data-dir=/Users/dev/.imcodes/local-panel/browser-profile');
     expect(await mac({ resolveUser: async () => { throw new Error('no console user'); } }).platform.hasDesktop()).toBe(false);
-    expect(await mac({ uid: () => 501, env: { HOME: '/Users/k' }, resolveUser: async () => { throw new Error('unused'); } }).platform.hasDesktop()).toBe(true);
+    expect(await mac({ uid: () => 501, env: { HOME: '/Users/dev' }, resolveUser: async () => { throw new Error('unused'); } }).platform.hasDesktop()).toBe(true);
   });
 
   it('an absolute profile override moves the macOS browser profile too', async () => {
@@ -216,7 +216,7 @@ describe('macOS adapter', () => {
     expect(await asRoot.platform.launchNative(app)).toBe(true);
     expect(asRoot.inSession[0]).toEqual({ file: '/usr/bin/open', args: [app, '--args', '--aidesk-background', '--aidesk-open-panel'] });
     expect(asRoot.started).toEqual([]);
-    const asUser = mac({ uid: () => 501, env: { HOME: '/Users/k' }, resolveUser: async () => { throw new Error('unused'); } });
+    const asUser = mac({ uid: () => 501, env: { HOME: '/Users/dev' }, resolveUser: async () => { throw new Error('unused'); } });
     expect(await asUser.platform.launchNative(app)).toBe(true);
     expect(asUser.runs.some((run) => run.file === '/usr/bin/open' && run.args.join(' ').includes('--aidesk-open-panel'))).toBe(true);
   });

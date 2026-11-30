@@ -27,7 +27,7 @@ describe('participant-privacy-guard', () => {
   });
 
   describe('isParticipantSensitivePath', () => {
-    const opts = { homeDir: '/home/k', cwd: '/home/dev/projects/app' };
+    const opts = { homeDir: '/home/dev', cwd: '/home/dev/projects/app' };
 
     it.each([
       '~/.ssh/id_ed25519',
@@ -131,7 +131,7 @@ describe('participant-privacy-guard', () => {
   });
 
   describe('findSensitivePathInToolRequest', () => {
-    const opts = { homeDir: '/home/k', cwd: '/home/dev/projects/app' };
+    const opts = { homeDir: '/home/dev', cwd: '/home/dev/projects/app' };
 
     it('detects sensitive paths across description, inputPreview JSON, shell commands, and raw input', () => {
       expect(findSensitivePathInToolRequest({

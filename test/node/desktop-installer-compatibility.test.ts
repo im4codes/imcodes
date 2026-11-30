@@ -505,13 +505,13 @@ describe('Phase A dual-path compatibility probe and 5-scenario state machine', (
   });
 
   it('rejects system/default state roots in isolated guard while allowing Windows temp directories under user profile', () => {
-    expect(() => assertSafeIsolatedTargetPath('/var/lib/imcodes-node/credential.json', 'linux', '/home/k')).toThrow(
+    expect(() => assertSafeIsolatedTargetPath('/var/lib/imcodes-node/credential.json', 'linux', '/home/dev')).toThrow(
       /unsafe_installer_target_inside_system_root/,
     );
-    expect(() => assertSafeIsolatedTargetPath('/home/dev/.imcodes/server.json', 'linux', '/home/k')).toThrow(
+    expect(() => assertSafeIsolatedTargetPath('/home/dev/.imcodes/server.json', 'linux', '/home/dev')).toThrow(
       /unsafe_installer_target_inside_system_root/,
     );
-    expect(() => assertSafeIsolatedTargetPath('/opt/imcodes/daemon-runtime', 'linux', '/home/k')).toThrow(
+    expect(() => assertSafeIsolatedTargetPath('/opt/imcodes/daemon-runtime', 'linux', '/home/dev')).toThrow(
       /unsafe_installer_target_inside_system_root/,
     );
     expect(() =>

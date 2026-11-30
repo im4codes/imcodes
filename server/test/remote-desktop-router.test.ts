@@ -211,7 +211,7 @@ async function authorize(
 
 describe('RemoteDesktopRouter', () => {
   it('admits a node that cannot take input to View instead of failing every attempt', async () => {
-    // workstation.example.com: Screen Recording granted, Accessibility not. Its v3
+    // pro.example.win: Screen Recording granted, Accessibility not. Its v3
     // profile has capture but no input, and it refuses a Control PREPARE.
     const mac = [
       REMOTE_DESKTOP_SESSION_CAPABILITY,

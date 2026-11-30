@@ -558,7 +558,7 @@ describe('handleWebCommand memory context timeline', () => {
           requestId: 'resolve-gitlab-ssh-port',
           success: true,
           status: 'resolved',
-          canonicalRepoId: '10.20.30.211/org/sample-repo',
+          canonicalRepoId: '10.20.30.211/hermit/ai_purchase2',
         }));
       });
     } finally {

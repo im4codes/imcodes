@@ -25,7 +25,7 @@ describe('GitOriginRepositoryIdentityService', () => {
 
     expect(identity).toMatchObject({
       kind: 'git-origin',
-      key: '10.20.30.211/org/sample-repo',
+      key: '10.20.30.211/hermit/ai_purchase2',
       host: '10.20.30.211',
       owner: 'hermit',
       repo: 'ai_purchase2',

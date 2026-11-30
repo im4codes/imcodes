@@ -1744,7 +1744,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     });
 
     // Connected to matching bound origin -> localServerId included
-    await shell.addAndSelectServer('https://deck.example.com', 'Zhinet');
+    await shell.addAndSelectServer('https://deck.example.com', 'Example Server');
     const matchingInfo = await shell.voice.getRemoteProviderInfo();
     expect(matchingInfo).toMatchObject({
       deviceName: 'M3 Laptop',

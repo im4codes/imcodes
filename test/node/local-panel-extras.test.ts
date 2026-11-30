@@ -70,8 +70,8 @@ describe('the server-connection line of the panel', () => {
   it('keeps a well-formed host[:port] with a known reason', () => {
     expect(sanitizeRemoteDesktopLocalExtras({ serverConnection: { target: 'deck.example.com', reason: 'tcp_timeout' } }))
       .toEqual({ serverConnection: { target: 'deck.example.com', reason: 'tcp_timeout' } });
-    expect(sanitizeRemoteDesktopLocalExtras({ serverConnection: { target: 'proxy.example.com:8443', reason: 'dns' } }).serverConnection)
-      .toEqual({ target: 'proxy.example.com:8443', reason: 'dns' });
+    expect(sanitizeRemoteDesktopLocalExtras({ serverConnection: { target: 'im-proxy.example.com:8443', reason: 'dns' } }).serverConnection)
+      .toEqual({ target: 'im-proxy.example.com:8443', reason: 'dns' });
   });
 
   it.each([

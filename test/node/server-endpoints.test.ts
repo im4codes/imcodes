@@ -24,7 +24,7 @@ import {
 } from '../../src/node/server-endpoints.js';
 
 const PRIMARY = 'https://deck.example.com';
-const PROXY = 'https://proxy.example.com';
+const PROXY = 'https://im-proxy.example.com';
 const OTHER = 'https://backup.example';
 const dirs: string[] = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))); });
@@ -62,7 +62,7 @@ describe('origin validation (one definition for enrollment, the list, the CLI an
   });
 
   it('a list is normalized, de-duplicated, bounded and drops what is invalid', () => {
-    expect(normalizeControlledNodeEndpointList([PROXY, 'http://x.example', PROXY, 'https://proxy.example.com', OTHER]))
+    expect(normalizeControlledNodeEndpointList([PROXY, 'http://x.example', PROXY, 'https://IM-PROXY.example.com', OTHER]))
       .toEqual([PROXY, OTHER]);
     const many = Array.from({ length: 9 }, (_, i) => `https://h${i}.example`);
     expect(normalizeControlledNodeEndpointList(many)).toHaveLength(CONTROLLED_NODE_ENDPOINTS.MAX_ALTERNATES);

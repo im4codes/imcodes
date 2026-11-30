@@ -16,7 +16,7 @@ afterEach(cleanup);
 
 const NOW = Date.now();
 const server = (id: string, name: string, extra: Record<string, unknown> = {}) => ({ id, name, status: 'online', lastHeartbeatAt: NOW, createdAt: NOW, ...extra });
-const NAMES = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'workstation.example.com', '山东老孙', '投屏电视', 'mac-studio-pro', 'mac-mini-pro', 'Prod'];
+const NAMES = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'pro.example.win', '山东老孙', '投屏电视', 'mac-studio-pro', 'mac-mini-pro', 'Prod'];
 
 const labelOf = (button: Element) => [...button.querySelectorAll('.server-icon-line')].map((line) => line.textContent).join('/');
 

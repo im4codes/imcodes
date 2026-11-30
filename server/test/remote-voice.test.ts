@@ -838,7 +838,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       sessionId: 'leak-err-1',
       code: 'helper_error',
     });
-    expect(JSON.stringify(clientErr1)).not.toContain('/Users/k');
+    expect(JSON.stringify(clientErr1)).not.toContain('/Users/dev');
     expect(JSON.stringify(clientErr1)).not.toContain('k-studio.local');
     expect(JSON.stringify(clientErr1)).not.toContain('RTX4090');
 

@@ -25,17 +25,17 @@ async function run(args: string[], options: { elevated?: boolean; path?: string 
 
 describe('imcodes-node set-server-url', () => {
   it('adds an https origin as an alternate address, idempotently', async () => {
-    const first = await run(['https://proxy.example.com']);
+    const first = await run(['https://im-proxy.example.com']);
     expect(first.code).toBe(0);
-    expect(first.out).toContain('https://proxy.example.com');
-    expect((await readEndpointState(first.path)).pinned).toEqual(['https://proxy.example.com']);
-    const again = await run(['https://proxy.example.com/'], { path: first.path });
+    expect(first.out).toContain('https://im-proxy.example.com');
+    expect((await readEndpointState(first.path)).pinned).toEqual(['https://im-proxy.example.com']);
+    const again = await run(['https://im-proxy.example.com/'], { path: first.path });
     expect(again.code).toBe(0);
-    expect((await readEndpointState(first.path)).pinned).toEqual(['https://proxy.example.com']);
+    expect((await readEndpointState(first.path)).pinned).toEqual(['https://im-proxy.example.com']);
   });
 
   it('refuses every write without Administrator/root, and writes nothing', async () => {
-    const result = await run(['https://proxy.example.com'], { elevated: false });
+    const result = await run(['https://im-proxy.example.com'], { elevated: false });
     expect(result.code).toBe(1);
     expect(result.err).toContain('Administrator/root');
     expect((await readEndpointState(result.path)).pinned).toEqual([]);

@@ -236,7 +236,7 @@ describe('DaemonRemoteDesktopControl', () => {
     });
 
     it('asks a Mac with Screen Recording but not Accessibility for the grant instead of opening it', async () => {
-      // workstation.example.com: it could only be watched, and it is offered only once
+      // pro.example.win: it could only be watched, and it is offered only once
       // both permissions are in.
       const mac = {
         ...node,

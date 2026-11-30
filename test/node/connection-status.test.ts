@@ -7,7 +7,7 @@ import {
 } from '../../src/node/connection-status.js';
 
 const PRIMARY = 'https://deck.example.com';
-const PROXY = 'https://proxy.example.com:8443';
+const PROXY = 'https://im-proxy.example.com:8443';
 
 function rig(advertised: string[] = []) {
   let clock = 1_800_000_000_000;
@@ -62,10 +62,10 @@ describe('connection tracker', () => {
     const { tracker, persisted } = rig([PROXY]);
     for (let i = 0; i < 3; i += 1) tracker.onDiagnostic(lost('connect_timeout'));
     expect(tracker.currentOrigin()).toBe(PROXY);
-    expect(tracker.status().target).toBe('proxy.example.com:8443');
+    expect(tracker.status().target).toBe('im-proxy.example.com:8443');
     tracker.onDiagnostic({ type: 'socket_opened' });
     tracker.onAuthenticatedAck({ type: 'heartbeat_ack' });
-    expect(tracker.status()).toMatchObject({ state: 'connected', target: 'proxy.example.com:8443' });
+    expect(tracker.status()).toMatchObject({ state: 'connected', target: 'im-proxy.example.com:8443' });
     expect(persisted.at(-1)).toMatchObject({ lastGood: PROXY });
   });
 
