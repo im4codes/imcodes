@@ -1504,18 +1504,19 @@ async function attachSessionListeners(
 interface FallbackResolveResult {
   recognizer: NativeSpeechRecognition | null;
   error: string | null;
+  skippedPermissionPrompt?: boolean;
 }
 
 function resolveUsableFallbackRecognizer(
   primary: NativeSpeechRecognition,
-  requestPermission = true,
+  requestPermission: boolean | (() => boolean) = true,
 ): Promise<NativeSpeechRecognition | null> {
   return resolveUsableFallbackRecognizerDetailed(primary, requestPermission).then((res) => res.recognizer);
 }
 
 function resolveUsableFallbackRecognizerDetailed(
   primary: NativeSpeechRecognition,
-  requestPermission = true,
+  requestPermission: boolean | (() => boolean) = true,
 ): Promise<FallbackResolveResult> {
   if (isPcAppNativeSpeech()) return Promise.resolve({ recognizer: null, error: null });
   return resolveUsableFallbackRecognizerInner(primary, requestPermission);
@@ -1523,7 +1524,7 @@ function resolveUsableFallbackRecognizerDetailed(
 
 async function resolveUsableFallbackRecognizerInner(
   primary: NativeSpeechRecognition,
-  requestPermission = true,
+  requestPermission: boolean | (() => boolean) = true,
 ): Promise<FallbackResolveResult> {
   if (getVoiceRecognitionEngine() === 'system') return { recognizer: null, error: null };
   const fallback = getPlatformFallbackSpeechRecognition();
@@ -1545,7 +1546,10 @@ async function resolveUsableFallbackRecognizerInner(
       ).catch(() => ({ speechRecognition: undefined }));
       granted = checked?.speechRecognition === 'granted';
     }
-    if (!granted && !requestPermission) return { recognizer: null, error: null };
+    const allowRequest = typeof requestPermission === 'function' ? requestPermission() : requestPermission;
+    if (!granted && !allowRequest) {
+      return { recognizer: null, error: null, skippedPermissionPrompt: true };
+    }
     const [perms, avail] = await Promise.all([
       granted
         ? Promise.resolve({ speechRecognition: 'granted' })
@@ -2182,12 +2186,22 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       if (session.primed && session.deferAudioPause && isActivePlaybackToPreserveOnPrime()) {
         throw new SilentSpeculativeAbortError();
       }
+      if (!session.primed && session.deferAudioPause) {
+        session.deferAudioPause = false;
+        pauseBackgroundAudio();
+      }
+      const canPassHotwords = canAcceptHotwordsForRecognition(target);
+      const ownerHotwords = canPassHotwords
+        ? (session.owner.hotwords?.asrTerms ?? session.owner.hotwords?.terms)
+        : undefined;
+      const effectiveOpts: Record<string, unknown> = {
+        ...opts,
+        ...(ownerHotwords && ownerHotwords.length > 0 ? { hotwords: ownerHotwords } : {}),
+      };
       session.startInvoked = true;
-      session.startedHotwordsKey = serializeHotwordsTerms(
-        Array.isArray(opts.hotwords) ? (opts.hotwords as string[]) : undefined,
-      );
+      session.startedHotwordsKey = serializeHotwordsTerms(canPassHotwords ? ownerHotwords : undefined);
       const startCall = withTimeout(
-        target.start(opts),
+        target.start(effectiveOpts),
         NATIVE_START_TIMEOUT_MS,
         'Speech recognition timed out',
       );
@@ -2216,16 +2230,10 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       });
     };
 
-    const ownerHotwords = session.owner.hotwords?.asrTerms ?? session.owner.hotwords?.terms;
-    const canPassHotwords = canAcceptHotwordsForRecognition(recognition);
-    session.startedHotwordsKey = serializeHotwordsTerms(canPassHotwords ? ownerHotwords : undefined);
     const initialStartOpts = {
       ...startOpts,
       ...(session.initialPcmBase64 && (isPcAppNativeSpeech() || recognition !== getPlatformFallbackSpeechRecognition())
         ? { initialPcmBase64: session.initialPcmBase64 }
-        : {}),
-      ...(canPassHotwords && ownerHotwords && ownerHotwords.length > 0
-        ? { hotwords: ownerHotwords }
         : {}),
     };
     try {
@@ -2248,7 +2256,17 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         : null;
       const startMsg = startErr instanceof Error ? startErr.message : String(startErr ?? '');
       if (!/permission|denied|not allowed/i.test(startMsg)) {
-        const fallback = await resolveUsableFallbackRecognizer(recognition, !session.primed);
+        let fallbackResult = await resolveUsableFallbackRecognizerDetailed(
+          recognition,
+          () => !session.primed && isSessionStarting(),
+        );
+        if (!fallbackResult.recognizer && fallbackResult.skippedPermissionPrompt && !session.primed && isSessionStarting()) {
+          fallbackResult = await resolveUsableFallbackRecognizerDetailed(
+            recognition,
+            () => !session.primed && isSessionStarting(),
+          );
+        }
+        const fallback = fallbackResult.recognizer;
         if (fallback && isSessionStarting()) {
           console.warn('[voice] custom offline speech start failed, falling back to platform recognizer:', startMsg);
           await withTimeout(
@@ -2290,6 +2308,9 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
               'Timed out stopping failed recognizer',
             ).catch(() => {});
             throw new SilentSpeculativeAbortError();
+          }
+          if (fallbackResult.error) {
+            throw new Error(fallbackResult.error);
           }
           throw startErr;
         }

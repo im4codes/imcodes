@@ -2809,6 +2809,80 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('auditor async native permission adoption: uses confirmed hold live hotwords (BetaTerm) instead of stale primed AlphaTerm when adopted while checkPermissions is pending', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: () => true,
+      getPlatform: () => 'ios',
+    };
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    hotwordsMod.resetVoiceHotwordsScopeForTesting();
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-a', 'AlphaTerm');
+    hotwordsMod.setProjectVoiceHotwordsRaw('proj-b', 'BetaTerm');
+    try {
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      const pendingCheck = deferred<{ speechRecognition: 'granted' }>();
+      streamingApi.checkPermissions.mockReturnValueOnce(pendingCheck.promise);
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-a' })).toBe(true);
+      await waitFor(() => expect(streamingApi.addListener).toHaveBeenCalledTimes(4));
+      await new Promise((r) => setTimeout(r, 0));
+      expect(streamingApi.start).not.toHaveBeenCalled();
+
+      const holdP = VoiceInput.startListening(vi.fn(), undefined, undefined, { projectKey: 'proj-b' });
+      pendingCheck.resolve({ speechRecognition: 'granted' });
+      await expect(holdP).resolves.toBe(true);
+
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      expect(streamingApi.start.mock.calls[0]?.[0]?.hotwords).toEqual(['BetaTerm']);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('auditor async native permission adoption: requests fallback permission and starts when hold confirms while silent fallback checkPermissions is still pending on prompt', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      getPlatform: () => 'ios',
+    };
+    try {
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      const pendingFallbackCheck = deferred<{ speechRecognition: 'prompt' }>();
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine glitch'));
+      speechApi.checkPermissions.mockReturnValueOnce(pendingFallbackCheck.promise);
+      speechApi.requestPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(speechApi.checkPermissions).toHaveBeenCalledTimes(1));
+      expect(speechApi.requestPermissions).not.toHaveBeenCalled();
+
+      // User confirms hold WHILE silent fallback checkPermissions is still pending
+      const holdP = VoiceInput.startListening(vi.fn());
+      pendingFallbackCheck.resolve({ speechRecognition: 'prompt' });
+      await expect(holdP).resolves.toBe(true);
+
+      expect(speechApi.requestPermissions).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
   it('normalizes raw voice waveform levels with noise-floor cutoff and perceptual boost for mobile RMS', () => {
     expect(VoiceInput.normalizeVoiceWaveformLevel(Number.NaN)).toBe(0);
     expect(VoiceInput.normalizeVoiceWaveformLevel(-0.5)).toBe(0);
