@@ -2293,9 +2293,19 @@ describe('Web Mobile final drain', () => {
 
       // 4. Online remote voice WITHOUT known-granted mic permission -> false
       vi.stubGlobal('navigator', {
+        mediaDevices: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
         permissions: { query: vi.fn(async () => ({ state: 'prompt' })) },
         language: 'en-US',
         languages: ['en-US'],
+      });
+      vi.stubGlobal('AudioContext', class {
+        sampleRate = 16_000;
+        state = 'running';
+        destination = {};
+        close = vi.fn(async () => {});
+        createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+        createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+        createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
       });
       remoteClient.resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'dev-mac-1',
@@ -2380,14 +2390,16 @@ describe('Web Mobile final drain', () => {
     });
 
     try {
-      // 1. Un-adopted deferAudioPause tap must NOT interrupt or suppress active TTS.
+      // 1. When active TTS is playing and no non-preemptive Web Audio pre-roll is available/granted,
+      //    pointerdown deferAudioPause MUST NOT call native speechApi.start (which stops native TTS);
+      //    only confirmed hold (startListening) stops TTS.
       speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
       speechApi.available.mockResolvedValueOnce({ available: true });
       await VoiceInput.prewarm({ requestPermission: false });
       await expect(tts.speakText('Background reply playing', { messageId: 'bg-1', lang: 'en-US' })).resolves.toEqual({ started: true });
-      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
-      await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
-      listeners.listeningState?.({ status: 'started' });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(speechApi.start).not.toHaveBeenCalled();
       expect(tts.isTtsVoiceCaptureActive()).toBe(false);
       expect(tts.getTtsState().status).toBe('speaking');
       VoiceInput.cancelVoiceGesturePrime();
@@ -2395,7 +2407,58 @@ describe('Web Mobile final drain', () => {
       expect(tts.isTtsVoiceCaptureActive()).toBe(false);
       expect(tts.getTtsState().status).toBe('speaking');
 
-      // 2. Active native capture immediately stops TTS, suppresses new speakText calls, and releases on stop/error.
+      // 1b. With StreamingSpeech + granted Web Audio, pointerdown during active TTS uses non-preemptive
+      //     Web Audio pre-roll ONLY (native streamingApi.start is NOT called until hold confirms, keeping TTS intact),
+      //     and confirmed startListening() stops TTS and forwards initialPcmBase64 to streamingApi.start.
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      (globalThis as any).Capacitor = {
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      let webAudioCb: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null = null;
+      const stopWebTrack = vi.fn();
+      const closeWebCtx = vi.fn(async () => {});
+      const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopWebTrack }] }));
+      vi.stubGlobal('navigator', {
+        mediaDevices: { getUserMedia },
+        permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+        language: 'en-US',
+        languages: ['en-US'],
+      });
+      vi.stubGlobal('AudioContext', class {
+        sampleRate = 16_000;
+        state = 'running';
+        destination = {};
+        close = closeWebCtx;
+        createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+        createScriptProcessor = () => ({
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          set onaudioprocess(fn: typeof webAudioCb) { webAudioCb = fn; },
+          get onaudioprocess() { return webAudioCb; },
+        });
+        createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+      });
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      await waitFor(() => expect(remoteClient.hasGrantedWebAudioCapture()).toBe(true));
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+      expect(streamingApi.start).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      webAudioCb?.({ inputBuffer: { getChannelData: () => new Float32Array(800).fill(0.25) } });
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      expect(streamingApi.start.mock.calls[0]?.[0]?.initialPcmBase64).toEqual(expect.any(String));
+      await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
+      await VoiceInput.stopListening();
+      remoteClient.resetRemoteVoiceClientForTesting();
+      (globalThis as any).Capacitor = { isNativePlatform: () => true };
+
+      // 2. New background TTS starts cleanly once idle -> active capture stops TTS, suppresses new speakText calls, and releases on stop/error.
+      await expect(tts.speakText('Second background reply', { messageId: 'bg-1b', lang: 'en-US' })).resolves.toEqual({ started: true });
       await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
       expect(tts.isTtsVoiceCaptureActive()).toBe(true);
       await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
@@ -2439,6 +2502,104 @@ describe('Web Mobile final drain', () => {
       await VoiceInput.stopListening({ abort: true });
       await tts.__resetTtsForTests();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (P0 #3): rapid tap -> tap -> hold unbinds unstarted queued prime synchronously without NATIVE_ABORT_DRAIN_MS circular hang', async () => {
+    vi.useFakeTimers();
+    try {
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const stop1Deferred = deferred<void>();
+      speechApi.stop.mockImplementationOnce(() => stop1Deferred.promise);
+
+      // Tap #1 starts immediately on speechApi.start
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      VoiceInput.cancelVoiceGesturePrime();
+
+      // Tap #2 queues behind slow stop1 (does NOT invoke speechApi.start yet) and cancels quickly
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      VoiceInput.cancelVoiceGesturePrime();
+
+      // Hold #3 waits ONLY on stop1Deferred, not on a self-referential 1500ms drain of cancelled Tap #2
+      const start3Promise = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      stop1Deferred.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(start3Promise).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counterexample (P0 #4): prewarmed primary offline/downloading fallback keys primaryRecognition for t=0 prime and adoption without double start', async () => {
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.available.mockResolvedValueOnce({ available: false });
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    expect(streamingApi.start).not.toHaveBeenCalled();
+    listeners.listeningState?.({ status: 'started' });
+    listeners.partialResults?.({ matches: ['兜底首字'] });
+
+    const results: Array<{ text: string; isFinal: boolean }> = [];
+    await expect(
+      VoiceInput.startListening((text, isFinal) => results.push({ text, isFinal })),
+    ).resolves.toBe(true);
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    expect(results).toEqual([{ text: '兜底首字', isFinal: false }]);
+    await VoiceInput.stopListening({ abort: true });
+  });
+
+  it('counterexample (P0 #2 native): invalidates native prime cache on TTL expiry and synchronously clears stale grant on forceRefresh', async () => {
+    vi.useFakeTimers();
+    try {
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 1. Advance past 5-minute TTL -> expires cached t=0 prime and schedules passive refresh
+      const refreshPerms = deferred<{ speechRecognition: 'granted' | 'denied' }>();
+      speechApi.checkPermissions.mockReturnValueOnce(refreshPerms.promise);
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      vi.advanceTimersByTime(5 * 60 * 1000 + 1);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      await vi.advanceTimersByTimeAsync(0);
+      refreshPerms.resolve({ speechRecognition: 'granted' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 2. Foreground forceRefresh synchronously clears stale grant WHILE checkPermissions is pending;
+      //    revoked permission stays false after check completes.
+      const revokedPerms = deferred<{ speechRecognition: 'granted' | 'denied' }>();
+      speechApi.checkPermissions.mockReturnValueOnce(revokedPerms.promise);
+      const refreshP = VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      revokedPerms.resolve({ speechRecognition: 'denied' });
+      await refreshP;
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+    } finally {
+      vi.useRealTimers();
     }
   });
 

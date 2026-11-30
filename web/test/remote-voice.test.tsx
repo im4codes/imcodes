@@ -79,7 +79,12 @@ import {
   REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS,
   acquireRemoteMicStream,
   formatMicCaptureErrorReason,
+  hasGrantedWebAudioCapture,
+  isNativeRawPcmPermissionKnownGranted,
   isRemoteMicPermissionKnownGranted,
+  isWebMicPermissionKnownGranted,
+  markNativeRawPcmPermissionKnownGranted,
+  markWebMicPermissionKnownGranted,
   primeRemoteVoiceCapture,
   probeRemoteMicPermission,
   refreshRemoteVoiceProviders,
@@ -4972,6 +4977,198 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       configureExpectedUserId(null);
       configureApi('');
       resetVoiceHotwordsScopeForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (P0 #1 remote+native): preserves active TTS on deferAudioPause taps without calling startRawPcmCapture, using non-preemptive Web Audio pre-roll when granted', async () => {
+    const tts = await import('../src/tts.js');
+    await tts.__resetTtsForTests();
+    vi.stubGlobal('speechSynthesis', { speak: vi.fn(), cancel: vi.fn() });
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      onend: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) { this.text = text; }
+    });
+    const fakeAudio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const startRawPcmCapture = vi.fn(async () => {});
+    const stopRawPcmCapture = vi.fn(async () => {});
+    Object.assign(streamingBridge, { startRawPcmCapture, stopRawPcmCapture });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+    streamingBridge.available.mockResolvedValue({ available: true });
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now(),
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
+    markNativeRawPcmPermissionKnownGranted(true);
+    try {
+      await expect(tts.speakText('Remote TTS playing', { messageId: 'tts-remote-1', lang: 'en-US' })).resolves.toEqual({ started: true });
+
+      // A. Native granted ONLY (WebAudio not granted) -> must NOT prime at t=0 during active TTS
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+
+      // B. WebAudio ALSO granted -> primeVoiceGesture({ deferAudioPause: true }) captures via non-preemptive WebAudio ONLY,
+      //    keeping startRawPcmCapture uncalled and TTS speaking; confirmed startListening() adopts pre-roll PCM and stops TTS.
+      markWebMicPermissionKnownGranted(true);
+      expect(hasGrantedWebAudioCapture()).toBe(true);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(fakeAudio.getUserMedia).toHaveBeenCalledTimes(1));
+      expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      fakeAudio.emitSamples(new Float32Array(1_600).fill(0.3));
+
+      const startP = VoiceInput.startListening(vi.fn());
+      await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const frame = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: frame.sessionId });
+      await expect(startP).resolves.toBe(true);
+      await waitFor(() => expect(ws.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true));
+      const stopP = VoiceInput.stopListening({ abort: true });
+      ws.emitMessage({ type: 'voice.session.end', sessionId: frame.sessionId });
+      await stopP;
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      await tts.__resetTtsForTests();
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (P0 #2 remote+native): separates native/Web permissions, re-validates native grant on allowPrompt=false, and clears stale grant on forceRefresh', async () => {
+    const fakeAudio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const startRawPcmCapture = vi.fn(async () => {
+      throw Object.assign(new Error('"StreamingSpeech.startRawPcmCapture()" is not implemented on ios'), { code: 'UNIMPLEMENTED' });
+    });
+    const stopRawPcmCapture = vi.fn(async () => {});
+    Object.assign(streamingBridge, { startRawPcmCapture, stopRawPcmCapture });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now(),
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
+    try {
+      // A. Native checkPermissions='granted' sets native flag ONLY; WebView flag remains ungranted,
+      //    so allowPrompt=false prime rejection of startRawPcmCapture MUST NOT prompt via getUserMedia().
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(async () => ({ state: 'prompt' })),
+      };
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      await probeRemoteMicPermission({ forceRefresh: true });
+      expect(isNativeRawPcmPermissionKnownGranted()).toBe(true);
+      expect(isWebMicPermissionKnownGranted()).toBe(false);
+
+      const errors: Array<{ reason: string; isPermissionDenied?: boolean }> = [];
+      expect(
+        primeRemoteVoiceCapture({
+          allowPrompt: false,
+          onError: (reason, isPermissionDenied) => errors.push({ reason, isPermissionDenied }),
+        }),
+      ).toBe(true);
+      await waitFor(() => expect(startRawPcmCapture).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(errors.length).toBeGreaterThan(0));
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+
+      // Reset raw-PCM unsupported sticky state for B & C checks
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      startRawPcmCapture.mockReset().mockResolvedValue(undefined);
+      Object.assign(streamingBridge, { startRawPcmCapture, stopRawPcmCapture });
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(async () => ({ state: 'prompt' })),
+      };
+
+      // B. Pre-start checkPermissions revocation on allowPrompt=false aborts WITHOUT calling startRawPcmCapture
+      markNativeRawPcmPermissionKnownGranted(true);
+      streamingBridge.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'denied' });
+      const revokedErrors: Array<{ reason: string; isPermissionDenied?: boolean }> = [];
+      expect(
+        primeRemoteVoiceCapture({
+          allowPrompt: false,
+          onError: (reason, isPermissionDenied) => revokedErrors.push({ reason, isPermissionDenied }),
+        }),
+      ).toBe(true);
+      await waitFor(() => expect(revokedErrors.length).toBe(1));
+      expect(revokedErrors[0]?.isPermissionDenied).toBe(true);
+      expect(revokedErrors[0]?.reason).toMatch(/NotAllowedError|Permission denied/);
+      expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(isNativeRawPcmPermissionKnownGranted()).toBe(false);
+
+      // C. probeRemoteMicPermission({ forceRefresh: true }) clears cached grant synchronously while async probe is pending
+      markNativeRawPcmPermissionKnownGranted(true);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      let resolveProbe!: (v: { speechRecognition: string }) => void;
+      streamingBridge.checkPermissions.mockReturnValueOnce(
+        new Promise<{ speechRecognition: string }>((res) => { resolveProbe = res; }),
+      );
+      const refreshP = probeRemoteMicPermission({ forceRefresh: true });
+      expect(isNativeRawPcmPermissionKnownGranted()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      resolveProbe({ speechRecognition: 'denied' });
+      await refreshP;
+      expect(isNativeRawPcmPermissionKnownGranted()).toBe(false);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
       vi.unstubAllGlobals();
     }
   });

@@ -726,7 +726,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     }));
   });
 
-  it('integrates real SessionControls + real VoiceInput on Capacitor native: skips native audio churn on short taps, adopts hold with haptic + first-syllable send, and refreshes prewarm on visibilitychange', async () => {
+  it('integrates real SessionControls + real VoiceInput on Capacitor native: primes prewarmed t=0 capture without audio pause or haptic on short taps, adopts hold without restart + pauses audio, and refreshes prewarm on visibilitychange', async () => {
     for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
     nativeBridge.available.mockReset().mockResolvedValue({ available: true });
     nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
@@ -780,12 +780,13 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
       const input = document.querySelector('.controls-input') as HTMLElement;
 
-      // 1. Short tap (<145ms): skips native bridge start/stop & permission re-checks, focusing immediately with zero audio churn
+      // 1. Short tap (<145ms): prewarmed native starts at t=0 with zero permission re-check, zero DOM audio pause, and zero haptic;
+      //    releasing early silently stops capture and focuses composer immediately
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 160, clientY: 500, pointerId: 21, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).not.toHaveBeenCalled();
+      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
       expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(2);
       expect(audioPause).not.toHaveBeenCalled();
 
@@ -794,8 +795,8 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         clientX: 160, clientY: 500, pointerId: 21, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).not.toHaveBeenCalled();
-      expect(nativeBridge.stop).not.toHaveBeenCalled();
+      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.stop).toHaveBeenCalledTimes(1);
       expect(document.activeElement).toBe(input);
       expect(input.getAttribute('contenteditable')).toBe('true');
       expect(audioPause).not.toHaveBeenCalled();
@@ -806,16 +807,17 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       fireEvent.blur(input);
       await vi.advanceTimersByTimeAsync(0);
 
-      // 2. Hold past 175ms: activates native capture once on hold, triggers performHaptic, pauses audio, shows HUD in 'recording', and release sends!
+      // 2. Hold past 175ms: starts native capture once at t=0, adopts at 175ms without restarting, triggers performHaptic, pauses audio, shows HUD in 'recording', and release sends!
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 160, clientY: 500, pointerId: 22, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).not.toHaveBeenCalled();
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
+      expect(audioPause).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(175);
       await vi.advanceTimersByTimeAsync(0);
-      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
       nativeListeners.listeningState?.({ status: 'started' });
       nativeListeners.partialResults?.({ matches: ['安卓秒录'], isFinal: false });
       await vi.advanceTimersByTimeAsync(0);

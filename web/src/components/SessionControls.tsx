@@ -692,9 +692,9 @@ function computeVoiceHoldDropOffsetPx(
   return delta > 24 ? Math.min(delta, 560) : null;
 }
 
-function prewarmVoiceInput(options?: { requestPermission?: boolean }): void {
+function prewarmVoiceInput(options?: { requestPermission?: boolean; forceRefresh?: boolean }): void {
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, 'prewarm')) return;
-  const fn = (VoiceInput as { prewarm?: (opts?: { requestPermission?: boolean }) => Promise<void> }).prewarm;
+  const fn = (VoiceInput as { prewarm?: (opts?: { requestPermission?: boolean; forceRefresh?: boolean }) => Promise<void> }).prewarm;
   if (typeof fn === 'function') {
     void fn(options);
   }
@@ -10001,7 +10001,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (typeof document === 'undefined') return;
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        prewarmVoiceInput({ requestPermission: false });
+        prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
