@@ -145,6 +145,8 @@ upsert_env_keys() {
 remove_env_key() {
   local file="$1"
   local k="$2"
+  local orig_perm
+  orig_perm="$(stat -c '%a' "$file" 2>/dev/null || stat -f '%Lp' "$file" 2>/dev/null || true)"
   local tmp
   tmp="$(mktemp)"
   awk -v k="$k" '
@@ -153,7 +155,564 @@ remove_env_key() {
   ' "$file" > "$tmp"
   cat "$tmp" > "$file"
   rm -f "$tmp"
-  chmod 600 "$file"
+  if [ -n "$orig_perm" ]; then
+    chmod "$orig_perm" "$file" 2>/dev/null || chmod 600 "$file"
+  else
+    chmod 600 "$file"
+  fi
+}
+
+upgrade_collabora_compose() {
+  local compose_file="$1"
+  local base_compose="${2:-}"
+  local env_file="${3:-}"
+  local target_dir
+  target_dir="$(dirname "$compose_file")"
+  local orig_perm
+  orig_perm="$(stat -c '%a' "$compose_file" 2>/dev/null || stat -f '%Lp' "$compose_file" 2>/dev/null || true)"
+  local tmp
+  if ! tmp="$(mktemp "${target_dir}/.docker-compose.collabora.yml.candidate.XXXXXX")"; then
+    echo "Error: failed to create candidate file; preserving $compose_file." >&2
+    exit 1
+  fi
+  if [ -n "$orig_perm" ]; then
+    if ! chmod "$orig_perm" "$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      echo "Error: failed to set original permissions $orig_perm on candidate file; preserving $compose_file." >&2
+      exit 1
+    fi
+  fi
+  if awk '
+    function parse_extra_line(rem, info,    sq, dq, first_char, val, trailing, len, escaped, end_idx, k, ch, c_idx) {
+      sq = sprintf("%c", 39);
+      dq = sprintf("%c", 34);
+      info["is_block"] = 0;
+      info["quote"] = "none";
+      info["val"] = "";
+      info["trailing"] = "";
+      info["has_welcome"] = 0;
+
+      if (rem ~ /^[>|]/) {
+        info["is_block"] = 1;
+        info["quote"] = "block";
+        return;
+      }
+
+      first_char = substr(rem, 1, 1);
+      if (first_char == dq) {
+        info["quote"] = "double";
+        len = length(rem);
+        escaped = 0;
+        end_idx = 0;
+        for (k = 2; k <= len; k++) {
+          ch = substr(rem, k, 1);
+          if (escaped) {
+            escaped = 0;
+          } else if (ch == "\\") {
+            escaped = 1;
+          } else if (ch == dq) {
+            end_idx = k;
+            break;
+          }
+        }
+        if (end_idx > 0) {
+          val = substr(rem, 2, end_idx - 2);
+          trailing = substr(rem, end_idx + 1);
+        } else {
+          val = substr(rem, 2);
+          trailing = "";
+        }
+      } else if (first_char == sq) {
+        info["quote"] = "single";
+        len = length(rem);
+        end_idx = 0;
+        for (k = 2; k <= len; k++) {
+          ch = substr(rem, k, 1);
+          if (ch == sq) {
+            if (k < len && substr(rem, k + 1, 1) == sq) {
+              k++;
+            } else {
+              end_idx = k;
+              break;
+            }
+          }
+        }
+        if (end_idx > 0) {
+          val = substr(rem, 2, end_idx - 2);
+          trailing = substr(rem, end_idx + 1);
+        } else {
+          val = substr(rem, 2);
+          trailing = "";
+        }
+      } else {
+        info["quote"] = "none";
+        val = rem;
+        trailing = "";
+        if (val ~ /^#/) {
+          val = "";
+          trailing = " " rem;
+        } else {
+          c_idx = match(val, /[[:space:]]+#/);
+          if (c_idx > 0) {
+            trailing = substr(val, c_idx);
+            val = substr(val, 1, c_idx - 1);
+          }
+        }
+      }
+
+      if (trailing != "" && trailing !~ /^[[:space:]]/) {
+        trailing = " " trailing;
+      }
+
+      gsub(/[[:space:]]*\$\{COLLABORA_EXTRA_PARAMS:-?[^}]*\}/, "", val);
+      sub(/[[:space:]]+$/, "", val);
+      sub(/^[[:space:]]+/, "", val);
+      info["val"] = val;
+      info["trailing"] = trailing;
+      if (val ~ /(^|[[:space:]])--o:welcome\.enable=false($|[[:space:]])/) {
+        info["has_welcome"] = 1;
+      } else {
+        info["has_welcome"] = 0;
+      }
+    }
+
+    BEGIN {
+      sq = sprintf("%c", 39);
+      dq = sprintf("%c", 34);
+      in_services = 0;
+      in_collab = 0;
+      collab_indent = -1;
+      in_env = 0;
+      env_indent = -1;
+      in_vol = 0;
+      vol_indent = -1;
+      has_welcome = 0;
+      has_css_mount = 0;
+      has_js_mount = 0;
+      vol_section_seen = 0;
+      in_extra_block_pass1 = 0;
+      extra_block_indent_pass1 = -1;
+    }
+
+    {
+      lines[NR] = $0;
+      raw = $0;
+      trimmed = raw;
+      sub(/^[[:space:]]+/, "", trimmed);
+
+      if (trimmed == "" || trimmed ~ /^#/) {
+        next;
+      }
+
+      match(raw, /^[[:space:]]*/);
+      indent = RLENGTH;
+
+      if (indent == 0 && trimmed ~ /^services:[[:space:]]*$/) {
+        in_services = 1;
+        in_collab = 0;
+        next;
+      }
+      if (indent == 0 && trimmed !~ /^services:/) {
+        in_services = 0;
+        in_collab = 0;
+      }
+
+      if (in_services && !in_collab && trimmed ~ /^collabora:[[:space:]]*$/) {
+        in_collab = 1;
+        collab_indent = indent;
+        next;
+      }
+
+      if (in_collab) {
+        if (indent <= collab_indent) {
+          in_collab = 0;
+          in_env = 0;
+          in_vol = 0;
+        } else {
+          if (trimmed ~ /^environment:[[:space:]]*$/) {
+            in_env = 1;
+            env_indent = indent;
+            in_vol = 0;
+            next;
+          }
+          if (trimmed ~ /^volumes:[[:space:]]*$/) {
+            in_vol = 1;
+            vol_indent = indent;
+            in_env = 0;
+            next;
+          }
+
+          if (in_env) {
+            if (indent <= env_indent) {
+              in_env = 0;
+              in_extra_block_pass1 = 0;
+            } else if (trimmed ~ /^extra_params:[[:space:]]*/) {
+              rem = trimmed;
+              sub(/^extra_params:[[:space:]]*/, "", rem);
+              delete extra_info_p1;
+              parse_extra_line(rem, extra_info_p1);
+              if (extra_info_p1["is_block"]) {
+                in_extra_block_pass1 = 1;
+                extra_block_indent_pass1 = indent;
+              } else if (extra_info_p1["has_welcome"]) {
+                has_welcome = 1;
+              }
+            } else if (in_extra_block_pass1) {
+              if (indent > extra_block_indent_pass1) {
+                clean_line = trimmed;
+                gsub(/[[:space:]]*\$\{COLLABORA_EXTRA_PARAMS:-?[^}]*\}/, "", clean_line);
+                if (clean_line ~ /(^|[[:space:]])--o:welcome\.enable=false($|[[:space:]])/) {
+                  has_welcome = 1;
+                }
+              } else {
+                in_extra_block_pass1 = 0;
+              }
+            }
+          }
+
+          if (in_vol) {
+            if (indent <= vol_indent) {
+              in_vol = 0;
+            } else if (trimmed ~ /^-/) {
+              if (trimmed ~ /branding-custom\.css/ && trimmed ~ /\/usr\/share\/coolwsd\/browser\/dist\/branding\.css:ro/) {
+                has_css_mount = 1;
+              }
+              if (trimmed ~ /branding-custom\.js/ && trimmed ~ /\/usr\/share\/coolwsd\/browser\/dist\/branding\.js:ro/) {
+                has_js_mount = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    END {
+      if (collab_indent == -1) {
+        exit 2;
+      }
+
+      in_services = 0;
+      in_collab = 0;
+      in_env = 0;
+      in_vol = 0;
+      vol_section_seen = 0;
+      in_extra_block = 0;
+      extra_block_indent = -1;
+      extra_cont_indent = -1;
+      sq = sprintf("%c", 39);
+      dq = sprintf("%c", 34);
+
+      for (i = 1; i <= NR; i++) {
+        l = lines[i];
+        raw = l;
+        trimmed = raw;
+        sub(/^[[:space:]]+/, "", trimmed);
+
+        if (trimmed == "" || trimmed ~ /^#/) {
+          print l;
+          continue;
+        }
+
+        match(raw, /^[[:space:]]*/);
+        cur_indent = RLENGTH;
+
+        if (in_extra_block) {
+          if (cur_indent > extra_block_indent) {
+            if (extra_cont_indent == -1) {
+              extra_cont_indent = cur_indent;
+            }
+            clean_line = trimmed;
+            gsub(/[[:space:]]*\$\{COLLABORA_EXTRA_PARAMS:-?[^}]*\}/, "", clean_line);
+            if (clean_line ~ /(^|[[:space:]])--o:welcome\.enable=false($|[[:space:]])/) {
+              has_welcome = 1;
+            }
+            gsub(/[[:space:]]*\$\{COLLABORA_EXTRA_PARAMS:-?[^}]*\}/, "", l);
+            print l;
+            continue;
+          } else {
+            if (!has_welcome) {
+              if (extra_cont_indent == -1) {
+                extra_cont_indent = extra_block_indent + 2;
+              }
+              indent_str = sprintf("%*s", extra_cont_indent, "");
+              print indent_str "--o:welcome.enable=false";
+              has_welcome = 1;
+            }
+            in_extra_block = 0;
+          }
+        }
+
+        if (cur_indent == 0 && trimmed ~ /^services:[[:space:]]*$/) {
+          in_services = 1;
+          in_collab = 0;
+          print l;
+          continue;
+        }
+        if (cur_indent == 0 && trimmed !~ /^services:/) {
+          if (in_vol && (!has_css_mount || !has_js_mount)) {
+            indent_str = sprintf("%*s", vol_indent + 2, "");
+            if (!has_css_mount) {
+              print indent_str "- ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+              has_css_mount = 1;
+            }
+            if (!has_js_mount) {
+              print indent_str "- ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+              has_js_mount = 1;
+            }
+          }
+          if (in_collab && !vol_section_seen) {
+            indent_str = sprintf("%*s", collab_indent + 2, "");
+            print indent_str "volumes:";
+            print indent_str "  - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+            print indent_str "  - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+            has_css_mount = 1;
+            has_js_mount = 1;
+          }
+          in_services = 0;
+          in_collab = 0;
+        }
+
+        if (in_services && !in_collab && trimmed ~ /^collabora:[[:space:]]*$/) {
+          in_collab = 1;
+          print l;
+          continue;
+        }
+
+        if (trimmed ~ /^COLLABORA_HIDE_BRANDING:[[:space:]]*/) {
+          continue;
+        }
+
+        if (in_collab) {
+          if (cur_indent <= collab_indent) {
+            if (in_vol && (!has_css_mount || !has_js_mount)) {
+              indent_str = sprintf("%*s", vol_indent + 2, "");
+              if (!has_css_mount) {
+                print indent_str "- ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+                has_css_mount = 1;
+              }
+              if (!has_js_mount) {
+                print indent_str "- ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+                has_js_mount = 1;
+              }
+            }
+            if (!vol_section_seen) {
+              indent_str = sprintf("%*s", collab_indent + 2, "");
+              print indent_str "volumes:";
+              print indent_str "  - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+              print indent_str "  - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+              has_css_mount = 1;
+              has_js_mount = 1;
+            }
+            in_collab = 0;
+            in_env = 0;
+            in_vol = 0;
+          } else {
+            if (in_vol && cur_indent <= vol_indent) {
+              indent_str = sprintf("%*s", vol_indent + 2, "");
+              if (!has_css_mount) {
+                print indent_str "- ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+                has_css_mount = 1;
+              }
+              if (!has_js_mount) {
+                print indent_str "- ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+                has_js_mount = 1;
+              }
+              in_vol = 0;
+            }
+
+            if (trimmed ~ /^environment:[[:space:]]*$/) {
+              in_env = 1;
+              in_vol = 0;
+              print l;
+              continue;
+            }
+            if (trimmed ~ /^volumes:[[:space:]]*$/) {
+              in_vol = 1;
+              vol_indent = cur_indent;
+              in_env = 0;
+              vol_section_seen = 1;
+              print l;
+              continue;
+            }
+
+            if (in_env) {
+              if (cur_indent <= env_indent) {
+                in_env = 0;
+              } else if (trimmed ~ /^extra_params:[[:space:]]*/) {
+                lead_spaces = sprintf("%*s", cur_indent, "");
+                rem = trimmed;
+                sub(/^extra_params:[[:space:]]*/, "", rem);
+                delete extra_info_p2;
+                parse_extra_line(rem, extra_info_p2);
+
+                if (extra_info_p2["is_block"]) {
+                  in_extra_block = 1;
+                  extra_block_indent = cur_indent;
+                  extra_cont_indent = -1;
+                  print l;
+                  continue;
+                } else if (!has_welcome) {
+                  val = extra_info_p2["val"];
+                  trailing = extra_info_p2["trailing"];
+                  new_val = (val == "" ? "--o:welcome.enable=false" : val " --o:welcome.enable=false");
+
+                  if (extra_info_p2["quote"] == "double") {
+                    l = lead_spaces "extra_params: \"" new_val "\"" trailing;
+                  } else if (extra_info_p2["quote"] == "single") {
+                    l = lead_spaces "extra_params: " sq new_val sq trailing;
+                  } else {
+                    l = lead_spaces "extra_params: " new_val trailing;
+                  }
+                  has_welcome = 1;
+                } else {
+                  val = extra_info_p2["val"];
+                  trailing = extra_info_p2["trailing"];
+                  if (extra_info_p2["quote"] == "double") {
+                    l = lead_spaces "extra_params: \"" val "\"" trailing;
+                  } else if (extra_info_p2["quote"] == "single") {
+                    l = lead_spaces "extra_params: " sq val sq trailing;
+                  } else {
+                    l = lead_spaces "extra_params: " val trailing;
+                  }
+                }
+                print l;
+                continue;
+              }
+            }
+
+            if (in_vol) {
+              if (trimmed ~ /^-/) {
+                if (trimmed ~ /branding-custom\.css/) {
+                  indent_str = sprintf("%*s", cur_indent, "");
+                  print indent_str "- ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+                  has_css_mount = 1;
+                  if (!has_js_mount) {
+                    print indent_str "- ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+                    has_js_mount = 1;
+                  }
+                  continue;
+                }
+                if (trimmed ~ /branding-custom\.js/) {
+                  indent_str = sprintf("%*s", cur_indent, "");
+                  print indent_str "- ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+                  has_js_mount = 1;
+                  continue;
+                }
+              }
+            }
+          }
+        }
+
+        print l;
+      }
+
+      if (in_extra_block) {
+        if (!has_welcome) {
+          if (extra_cont_indent == -1) {
+            extra_cont_indent = extra_block_indent + 2;
+          }
+          indent_str = sprintf("%*s", extra_cont_indent, "");
+          print indent_str "--o:welcome.enable=false";
+          has_welcome = 1;
+        }
+        in_extra_block = 0;
+      }
+
+      if (in_vol && (!has_css_mount || !has_js_mount)) {
+        indent_str = sprintf("%*s", vol_indent + 2, "");
+        if (!has_css_mount) {
+          print indent_str "- ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+          has_css_mount = 1;
+        }
+        if (!has_js_mount) {
+          print indent_str "- ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+          has_js_mount = 1;
+        }
+      }
+
+      if (in_collab && !vol_section_seen) {
+        indent_str = sprintf("%*s", collab_indent + 2, "");
+        print indent_str "volumes:";
+        print indent_str "  - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro";
+        print indent_str "  - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro";
+        has_css_mount = 1;
+        has_js_mount = 1;
+      }
+    }
+  ' "$compose_file" > "$tmp"; then
+    # Candidate validation using compose config if available
+    if [ -n "$base_compose" ] && [ -f "$base_compose" ] && command -v docker >/dev/null 2>&1; then
+      local env_args=()
+      if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+        env_args=(--env-file "$env_file")
+      fi
+      local compose_exec=(docker compose)
+      if [ -n "${COMPOSE_CMD[*]:-}" ]; then
+        compose_exec=("${COMPOSE_CMD[@]}")
+      fi
+
+      local rendered
+      if ! rendered="$("${compose_exec[@]}" "${env_args[@]}" -f "$base_compose" -f "$tmp" config 2>/dev/null)"; then
+        rm -f "$tmp"
+        echo "Error: candidate configuration failed compose config validation; preserving $compose_file." >&2
+        exit 1
+      fi
+      if [ -z "$rendered" ] || ! printf '%s\n' "$rendered" | grep -q 'collabora:'; then
+        rm -f "$tmp"
+        echo "Error: candidate configuration does not contain collabora service; preserving $compose_file." >&2
+        exit 1
+      fi
+      if ! printf '%s\n' "$rendered" | grep -Eq '(^|[[:space:]'\''"])--o:welcome\.enable=false($|[[:space:]'\''"])'; then
+        rm -f "$tmp"
+        echo "Error: candidate configuration missing --o:welcome.enable=false in Collabora parameters; preserving $compose_file." >&2
+        exit 1
+      fi
+      if ! printf '%s\n' "$rendered" | grep -q '/usr/share/coolwsd/browser/dist/branding\.css'; then
+        rm -f "$tmp"
+        echo "Error: candidate configuration missing branding.css volume mount in Collabora; preserving $compose_file." >&2
+        exit 1
+      fi
+      if ! printf '%s\n' "$rendered" | grep -q '/usr/share/coolwsd/browser/dist/branding\.js'; then
+        rm -f "$tmp"
+        echo "Error: candidate configuration missing branding.js volume mount in Collabora; preserving $compose_file." >&2
+        exit 1
+      fi
+    fi
+
+    if ! grep -q -- '--o:welcome\.enable=false' "$tmp" || \
+       ! grep -q 'branding-custom\.css:/usr/share/coolwsd/browser/dist/branding\.css:ro' "$tmp" || \
+       ! grep -q 'branding-custom\.js:/usr/share/coolwsd/browser/dist/branding\.js:ro' "$tmp"; then
+      rm -f "$tmp"
+      echo "Error: candidate configuration verification failed; preserving $compose_file." >&2
+      exit 1
+    fi
+
+    local cand_perm
+    cand_perm="$(stat -c '%a' "$tmp" 2>/dev/null || stat -f '%Lp' "$tmp" 2>/dev/null || true)"
+    if [ -n "$orig_perm" ] && [ "$cand_perm" != "$orig_perm" ]; then
+      if ! chmod "$orig_perm" "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        echo "Error: failed to enforce permissions $orig_perm on candidate file; preserving $compose_file." >&2
+        exit 1
+      fi
+    fi
+
+    if ! mv -f "$tmp" "$compose_file"; then
+      rm -f "$tmp"
+      echo "Error: failed to atomically replace $compose_file; preserving original." >&2
+      exit 1
+    fi
+
+    if [ -n "$orig_perm" ]; then
+      if ! chmod "$orig_perm" "$compose_file" 2>/dev/null; then
+        echo "Error: failed to enforce permissions on $compose_file." >&2
+        exit 1
+      fi
+    fi
+  else
+    rm -f "$tmp"
+    echo "Error: failed to parse or safely upgrade Collabora overlay in $compose_file." >&2
+    exit 1
+  fi
 }
 
 resolve_compose_public_port() {
@@ -257,7 +816,8 @@ stop_and_remove_service() {
 # silently overriding the explicit --engine choice or .env settings during compose calls.
 unset OFFICE_ENGINE ONLYOFFICE_ENABLED COLLABORA_ENABLED \
   COLLABORA_PUBLIC_URL COLLABORA_INTERNAL_URL \
-  COLLABORA_WOPI_HOST_URL COLLABORA_WOPI_INTERNAL_HOST COLLABORA_WOPI_INTERNAL_PORT
+  COLLABORA_WOPI_HOST_URL COLLABORA_WOPI_INTERNAL_HOST COLLABORA_WOPI_INTERNAL_PORT \
+  COLLABORA_HIDE_BRANDING COLLABORA_EXTRA_PARAMS COLLABORA_BRANDING_TARGET
 
 if [ "$ENGINE" = "onlyoffice" ]; then
   if [ -f "$COLLABORA_COMPOSE_FILE" ]; then
@@ -334,6 +894,15 @@ if [ "$COLLABORA_WOPI_INTERNAL_HOST" = "0.0.0.0" ]; then
   COLLABORA_WOPI_INTERNAL_HOST=""
 fi
 
+mkdir -p "$TARGET_DIR/deploy/collabora"
+for asset in branding-custom.css branding-custom.js; do
+  if [ -f "$REPO_ROOT/deploy/collabora/$asset" ]; then
+    if [ "$TARGET_DIR" != "$REPO_ROOT" ] || [ ! -f "$TARGET_DIR/deploy/collabora/$asset" ]; then
+      cp "$REPO_ROOT/deploy/collabora/$asset" "$TARGET_DIR/deploy/collabora/$asset"
+    fi
+  fi
+done
+
 if [ ! -f "$COLLABORA_COMPOSE_FILE" ]; then
   if [ -f "$REPO_ROOT/docker-compose.collabora.yml" ]; then
     cp "$REPO_ROOT/docker-compose.collabora.yml" "$COLLABORA_COMPOSE_FILE"
@@ -341,6 +910,8 @@ if [ ! -f "$COLLABORA_COMPOSE_FILE" ]; then
     echo "Error: docker-compose.collabora.yml not found." >&2
     exit 1
   fi
+else
+  upgrade_collabora_compose "$COLLABORA_COMPOSE_FILE" "$COMPOSE_FILE" "$ENV_FILE"
 fi
 
 if [ ! -f "$CADDY_FILE" ]; then
@@ -391,6 +962,11 @@ upsert_env_keys "$ENV_FILE" \
   ONLYOFFICE_ENABLED false \
   COLLABORA_ENABLED true
 
+# Migrate/clean up any legacy toggle keys
+remove_env_key "$ENV_FILE" COLLABORA_HIDE_BRANDING
+remove_env_key "$ENV_FILE" COLLABORA_EXTRA_PARAMS
+remove_env_key "$ENV_FILE" COLLABORA_BRANDING_TARGET
+
 if [ -n "$COLLABORA_PUBLIC_URL" ]; then
   upsert_env_keys "$ENV_FILE" COLLABORA_PUBLIC_URL "$COLLABORA_PUBLIC_URL"
 fi
@@ -421,3 +997,4 @@ fi
 
 echo ""
 echo "Collabora Online (WOPI) is enabled at: ${COLLABORA_PUBLIC_URL:-https://${CLEAN_DOMAIN}/collabora}"
+echo "Collabora branding & welcome dialog are disabled by default (MPL-2.0 compliant)."

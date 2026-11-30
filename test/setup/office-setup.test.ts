@@ -1,8 +1,9 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
@@ -23,13 +24,21 @@ describe('Dual Office Engine (ONLYOFFICE + Collabora) deployment config', () => 
       services: {
         server: { environment: Record<string, string> };
         onlyoffice: { profiles: string[] };
-        collabora: { image: string; environment: Record<string, string> };
+        collabora: { image: string; environment: Record<string, string>; volumes: string[] };
       };
     };
 
     expect(collaboraCompose.services.collabora.image).toBe('collabora/code:latest');
     expect(collaboraCompose.services.collabora.environment.extra_params).toContain('--o:net.service_root=/collabora');
     expect(collaboraCompose.services.collabora.environment.extra_params).toContain('--o:ssl.termination=true');
+    expect(collaboraCompose.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+    expect(collaboraCompose.services.collabora.environment.extra_params).not.toContain('home_mode.enable');
+    expect(collaboraCompose.services.collabora.volumes).toContain(
+      './deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro',
+    );
+    expect(collaboraCompose.services.collabora.volumes).toContain(
+      './deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro',
+    );
     expect(collaboraCompose.services.onlyoffice.profiles).toContain('onlyoffice-disabled');
     expect(collaboraCompose.services.server.environment.OFFICE_ENGINE).toBe('collabora');
     expect(collaboraCompose.services.server.environment.COLLABORA_WOPI_HOST_URL).toBe('${COLLABORA_WOPI_HOST_URL:-http://server:${COLLABORA_WOPI_INTERNAL_PORT:-19139}}');
@@ -66,6 +75,51 @@ describe('Dual Office Engine (ONLYOFFICE + Collabora) deployment config', () => 
     expect(envExample).toContain('COLLABORA_INTERNAL_URL=');
     expect(envExample).toContain('COLLABORA_WOPI_HOST_URL=');
     expect(envExample).toContain('COLLABORA_WOPI_INTERNAL_PORT=19139');
+    expect(envExample).not.toContain('COLLABORA_HIDE_BRANDING');
+
+    const brandingCss = readFileSync(join(repoRoot, 'deploy/collabora/branding-custom.css'), 'utf8');
+    expect(brandingCss).toContain('Mozilla Public');
+    expect(brandingCss).toContain('License, v. 2.0');
+    expect(brandingCss).toContain('MPL-2.0');
+    expect(brandingCss).toContain('#toolbar-logo');
+    expect(brandingCss).toContain('#product-logo');
+    expect(brandingCss).toContain('#integrator-logo');
+    expect(brandingCss).not.toContain('.document-logo');
+    expect(brandingCss).not.toContain('#document-header > a');
+    expect(brandingCss).not.toContain('.iframe-welcome');
+    expect(brandingCss).not.toContain('#iframe-welcome');
+
+    const brandingJs = readFileSync(join(repoRoot, 'deploy/collabora/branding-custom.js'), 'utf8');
+    expect(brandingJs).toContain('Mozilla Public');
+    expect(brandingJs).toContain('License, v. 2.0');
+    expect(brandingJs).toContain('MPL-2.0');
+    expect(brandingJs).toContain('window.autoShowWelcome = false');
+    expect(brandingJs).toContain('window.enableWelcomeMessage = false');
+
+    // Browser context: stock vs custom branding welcome suppression
+    const htmlSnippet = `<!DOCTYPE html><html><head></head><body>
+      <input type="hidden" id="initial-variables" data-auto-show-welcome="true" data-enable-welcome-message="true" />
+      <div id="document-header"><a class="document-logo" role="img"></a></div>
+      <script>
+        var init = document.getElementById('initial-variables');
+        window.autoShowWelcome = init.dataset.autoShowWelcome === 'true';
+        window.enableWelcomeMessage = init.dataset.enableWelcomeMessage === 'true';
+      </script>
+    </body></html>`;
+
+    // Stock behavior: autoShowWelcome remains true
+    const stockDom = new JSDOM(htmlSnippet, { runScripts: 'dangerously' });
+    expect(stockDom.window.autoShowWelcome).toBe(true);
+    expect(stockDom.window.enableWelcomeMessage).toBe(true);
+
+    // Custom behavior: branding-custom.js overrides runtime window flags and updates initial-variables dataset
+    const customDom = new JSDOM(htmlSnippet + `<script>${brandingJs}</script>`, { runScripts: 'dangerously' });
+    expect(customDom.window.autoShowWelcome).toBe(false);
+    expect(customDom.window.enableWelcomeMessage).toBe(false);
+    const updatedInit = customDom.window.document.getElementById('initial-variables');
+    expect(updatedInit?.dataset.autoShowWelcome).toBe('false');
+    expect(updatedInit?.dataset.enableWelcomeMessage).toBe('false');
+    expect(customDom.window.document.querySelector('.document-logo')).not.toBeNull();
   });
 
   it('setup-office.sh handles bidirectional switching, idempotent absence, hard failure when running old container stop fails, and ignores caller shell env', () => {
@@ -99,6 +153,29 @@ if [ "$1" = "compose" ] && [[ "$*" == *" stop "* ]]; then
     echo "Error response from daemon: cannot stop $svc" >&2
     exit 1
   fi
+fi
+if [ "$1" = "compose" ] && [[ "$*" == *" config"* ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == *".candidate."* ]] && [ -f "$arg" ]; then
+      cand_mode="$(stat -c '%a' "$arg" 2>/dev/null || stat -f '%Lp' "$arg" 2>/dev/null || true)"
+      echo "CANDIDATE_MODE=$cand_mode" >> "$LOG"
+    fi
+  done
+  if [[ "$*" == *"FAIL_CONFIG"* ]] || grep -q 'INVALID_YAML_TRIGGER' "$@" 2>/dev/null; then
+    echo "yaml: syntax error" >&2
+    exit 1
+  fi
+  echo "services:"
+  echo "  collabora:"
+  echo "    image: collabora/code:latest"
+  echo "    environment:"
+  echo "      extra_params: --o:welcome.enable=false"
+  echo "    volumes:"
+  echo "      - source: ./deploy/collabora/branding-custom.css"
+  echo "        target: /usr/share/coolwsd/browser/dist/branding.css"
+  echo "      - source: ./deploy/collabora/branding-custom.js"
+  echo "        target: /usr/share/coolwsd/browser/dist/branding.js"
+  exit 0
 fi
 exit 0
 `,
@@ -374,5 +451,559 @@ exit 0
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('setup-office.sh --engine=collabora installs branding assets and idempotently upgrades older overlays while preserving customizations', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-setup-collab-'));
+    const bin = join(tmpRoot, 'bin');
+    const project = join(tmpRoot, 'project');
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(project, { recursive: true });
+
+    try {
+      const dockerLog = join(tmpRoot, 'docker.log');
+      const fakeDocker = join(bin, 'docker');
+      writeFileSync(
+        fakeDocker,
+        `#!/usr/bin/env bash
+LOG="${dockerLog}"
+if [ "$1" = "compose" ] && [[ "$*" == *"ps -aq "* ]]; then
+  exit 0
+fi
+if [ "$1" = "compose" ] && [[ "$*" == *" config"* ]]; then
+  for arg in "$@"; do
+    if [[ "$arg" == *".candidate."* ]] && [ -f "$arg" ]; then
+      cand_mode="$(stat -c '%a' "$arg" 2>/dev/null || stat -f '%Lp' "$arg" 2>/dev/null || true)"
+      echo "CANDIDATE_MODE=$cand_mode" >> "$LOG"
+    fi
+  done
+  for arg in "$@"; do
+    if [ -f "$arg" ] && grep -q 'INVALID_YAML_TRIGGER' "$arg" 2>/dev/null; then
+      echo "yaml: syntax error" >&2
+      exit 1
+    fi
+  done
+  REAL_DOCKER="$(which -a docker 2>/dev/null | grep -v "$0" | head -n 1 || true)"
+  if [ -n "$REAL_DOCKER" ] && [ -x "$REAL_DOCKER" ]; then
+    "$REAL_DOCKER" "$@"
+    exit $?
+  fi
+  node -e '
+    const fs = require("fs");
+    const yaml = require("yaml");
+    const args = process.argv.slice(1);
+    let merged = { services: {} };
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "-f" && args[i + 1]) {
+        const doc = yaml.parse(fs.readFileSync(args[i + 1], "utf8"));
+        if (doc && doc.services) Object.assign(merged.services, doc.services);
+      }
+    }
+    console.log(yaml.stringify(merged));
+  ' "$@"
+  exit $?
+fi
+exit 0
+`,
+      );
+      chmodSync(fakeDocker, 0o755);
+
+      const scriptPath = join(repoRoot, 'scripts/setup-office.sh');
+      const envPath = join(project, '.env');
+      const composePath = join(project, 'docker-compose.yml');
+      const caddyPath = join(project, 'Caddyfile');
+      const collabComposePath = join(project, 'docker-compose.collabora.yml');
+      const brandingCssPath = join(project, 'deploy/collabora/branding-custom.css');
+      const brandingJsPath = join(project, 'deploy/collabora/branding-custom.js');
+
+      // 1. Fresh install in project directory
+      writeFileSync(
+        envPath,
+        'DOMAIN=office.example.com\nPOSTGRES_PASSWORD=pg\nJWT_SIGNING_KEY=jwt\n',
+      );
+      writeFileSync(
+        composePath,
+        'services:\n  server:\n    image: imcodes/server:latest\n  onlyoffice:\n    image: onlyoffice/documentserver:latest\n  caddy:\n    image: caddy:2-alpine\n',
+      );
+      writeFileSync(caddyPath, 'office.example.com {\n\treverse_proxy server:19138\n}\n');
+
+      const resFresh = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resFresh.status, resFresh.stderr).toBe(0);
+      expect(existsSync(brandingCssPath)).toBe(true);
+      expect(existsSync(brandingJsPath)).toBe(true);
+
+      const parsedFresh = parse(readFileSync(collabComposePath, 'utf8')) as {
+        services: {
+          collabora: { environment: Record<string, string>; volumes: string[] };
+        };
+      };
+      expect(parsedFresh.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+      expect(parsedFresh.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro',
+      );
+      expect(parsedFresh.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro',
+      );
+
+      // 2. Legacy overlay upgrade with previous round variables & /tmp fallback target:
+      // Project has older docker-compose.collabora.yml with COLLABORA_BRANDING_TARGET and COLLABORA_EXTRA_PARAMS
+      const legacyOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+      ONLYOFFICE_ENABLED: "false"
+      COLLABORA_ENABLED: "true"
+      COLLABORA_PUBLIC_URL: "\${COLLABORA_PUBLIC_URL:-https://\${DOMAIN}/collabora}"
+  collabora:
+    image: collabora/code:latest
+    restart: unless-stopped
+    cap_add:
+      - MKNOD
+    environment:
+      aliasgroup1: "https://\${DOMAIN}:443,http://server:\${COLLABORA_WOPI_INTERNAL_PORT:-19139}"
+      server_name: "\${DOMAIN}"
+      DONT_GEN_SSL_CERT: "true"
+      extra_params: "--o:ssl.enable=false --o:ssl.termination=true --o:net.service_root=/collabora\${COLLABORA_EXTRA_PARAMS:-}"
+    volumes:
+      - ./deploy/collabora/branding-custom.css:\${COLLABORA_BRANDING_TARGET:-/tmp/collabora-branding.css}:ro
+`;
+      writeFileSync(collabComposePath, legacyOverlay);
+      writeFileSync(
+        envPath,
+        'DOMAIN=office.example.com\nPOSTGRES_PASSWORD=pg\nJWT_SIGNING_KEY=jwt\nCOLLABORA_HIDE_BRANDING=true\nCOLLABORA_EXTRA_PARAMS=" --o:welcome.enable=false"\nCOLLABORA_BRANDING_TARGET=/tmp/foo\n',
+      );
+
+      const resUpgrade = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resUpgrade.status, resUpgrade.stderr).toBe(0);
+
+      const parsedUpgraded = parse(readFileSync(collabComposePath, 'utf8')) as typeof parsedFresh;
+      expect(parsedUpgraded.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+      expect(parsedUpgraded.services.collabora.environment.extra_params).not.toContain('COLLABORA_EXTRA_PARAMS');
+      expect(parsedUpgraded.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro',
+      );
+      expect(parsedUpgraded.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro',
+      );
+      expect(parsedUpgraded.services.collabora.volumes.some((v) => v.includes('/tmp'))).toBe(false);
+
+      const envUpgraded = readFileSync(envPath, 'utf8');
+      expect(envUpgraded).not.toContain('COLLABORA_HIDE_BRANDING=');
+      expect(envUpgraded).not.toContain('COLLABORA_EXTRA_PARAMS=');
+      expect(envUpgraded).not.toContain('COLLABORA_BRANDING_TARGET=');
+
+      // 3. Single-quoted extra_params, comments, and user customization preservation:
+      // Overlay uses single quotes, has misleading comments, custom fonts volume, and custom server env
+      const customOverlay = `# Misleading comments that should not fool parser:
+# extra_params: "--o:welcome.enable=false"
+# volumes:
+#   - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+      USER_CUSTOM_FLAG: "active"
+  collabora:
+    image: collabora/code:latest
+    volumes:
+      - /custom/fonts:/usr/share/fonts:ro
+    environment:
+      server_name: "\${DOMAIN}"
+      extra_params: '--o:ssl.enable=false --o:ssl.termination=true --o:net.service_root=/collabora --o:custom.tune=42'
+`;
+      writeFileSync(collabComposePath, customOverlay);
+      const resCustom = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resCustom.status, resCustom.stderr).toBe(0);
+
+      const parsedCustom = parse(readFileSync(collabComposePath, 'utf8')) as {
+        services: {
+          server: { environment: Record<string, string> };
+          collabora: { environment: Record<string, string>; volumes: string[] };
+        };
+      };
+      expect(parsedCustom.services.server.environment.USER_CUSTOM_FLAG).toBe('active');
+      expect(parsedCustom.services.collabora.environment.extra_params).toContain('--o:custom.tune=42');
+      expect(parsedCustom.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+      expect(parsedCustom.services.collabora.volumes).toContain('/custom/fonts:/usr/share/fonts:ro');
+      expect(parsedCustom.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro',
+      );
+      expect(parsedCustom.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro',
+      );
+
+      // 4. Idempotency on re-run:
+      const beforeRerun = readFileSync(collabComposePath, 'utf8');
+      const resRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resRerun.status, resRerun.stderr).toBe(0);
+      expect(readFileSync(collabComposePath, 'utf8')).toBe(beforeRerun);
+
+      // 5. Folded scalar (>-) extra_params with inner quotes and tags, preserving 0600 file mode:
+      const foldedOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      server_name: "\${DOMAIN}"
+      extra_params: >-
+        --o:ssl.enable=false
+        --o:logging.file[@enable]="true"
+        --o:server_name=example.test #tag
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/tmp/legacy-branding.css:ro
+`;
+      writeFileSync(collabComposePath, foldedOverlay);
+      chmodSync(collabComposePath, 0o600);
+
+      const resFolded = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resFolded.status, resFolded.stderr).toBe(0);
+
+      // Verify file mode 0600 is strictly preserved
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+
+      const parsedFolded = parse(readFileSync(collabComposePath, 'utf8')) as {
+        services: {
+          collabora: { environment: Record<string, string>; volumes: string[] };
+        };
+      };
+      expect(parsedFolded.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+      expect(parsedFolded.services.collabora.environment.extra_params).toContain('--o:ssl.enable=false');
+      expect(parsedFolded.services.collabora.environment.extra_params).toContain('--o:logging.file[@enable]="true"');
+      expect(parsedFolded.services.collabora.environment.extra_params).toContain('--o:server_name=example.test #tag');
+      expect(parsedFolded.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro',
+      );
+      expect(parsedFolded.services.collabora.volumes).toContain(
+        './deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro',
+      );
+
+      // Verify re-running is idempotent and preserves 0600 mode
+      const foldedContentBefore = readFileSync(collabComposePath, 'utf8');
+      const resFoldedRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resFoldedRerun.status, resFoldedRerun.stderr).toBe(0);
+      expect(readFileSync(collabComposePath, 'utf8')).toBe(foldedContentBefore);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+
+      // 6. Single-quoted and double-quoted extra_params containing #tag with 0600 permission preservation:
+      writeFileSync(dockerLog, '');
+      const dqTagOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      extra_params: "--o:ssl.enable=false --o:server_name=example.test #tag" # external comment
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+      - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro
+`;
+      writeFileSync(collabComposePath, dqTagOverlay);
+      chmodSync(collabComposePath, 0o600);
+
+      const resDq = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resDq.status, resDq.stderr).toBe(0);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+      expect(readFileSync(dockerLog, 'utf8')).toContain('CANDIDATE_MODE=600');
+
+      const parsedDq = parse(readFileSync(collabComposePath, 'utf8')) as typeof parsedFolded;
+      expect(parsedDq.services.collabora.environment.extra_params).toContain('--o:server_name=example.test #tag');
+      expect(parsedDq.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+
+      // Single-quoted #tag with 0600 mode
+      writeFileSync(dockerLog, '');
+      const sqTagOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      extra_params: '--o:ssl.enable=false --o:server_name=example.test #tag' # external comment
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+      - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro
+`;
+      writeFileSync(collabComposePath, sqTagOverlay);
+      chmodSync(collabComposePath, 0o600);
+
+      const resSq = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resSq.status, resSq.stderr).toBe(0);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+      expect(readFileSync(dockerLog, 'utf8')).toContain('CANDIDATE_MODE=600');
+
+      const parsedSq = parse(readFileSync(collabComposePath, 'utf8')) as typeof parsedFolded;
+      expect(parsedSq.services.collabora.environment.extra_params).toContain('--o:server_name=example.test #tag');
+      expect(parsedSq.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+
+      // 7. Unquoted extra_params containing internal quotes with 0600 permission preservation:
+      writeFileSync(dockerLog, '');
+      const unquotedInnerQuotesOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      extra_params: --o:ssl.enable=false --o:logging.file[@enable]="true"
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+      - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro
+`;
+      writeFileSync(collabComposePath, unquotedInnerQuotesOverlay);
+      chmodSync(collabComposePath, 0o600);
+
+      const resUnquoted = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resUnquoted.status, resUnquoted.stderr).toBe(0);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+      expect(readFileSync(dockerLog, 'utf8')).toContain('CANDIDATE_MODE=600');
+
+      const unquotedMigratedContent = readFileSync(collabComposePath, 'utf8');
+      expect(unquotedMigratedContent).toContain('extra_params: --o:ssl.enable=false --o:logging.file[@enable]="true" --o:welcome.enable=false');
+
+      // Verify real Compose rendering
+      const checkRealDocker = spawnSync('docker', ['info'], { encoding: 'utf8' });
+      if (checkRealDocker.status === 0) {
+        const resRender = spawnSync(
+          'docker',
+          ['compose', '-f', composePath, '-f', collabComposePath, 'config'],
+          { encoding: 'utf8' },
+        );
+        expect(resRender.status, resRender.stderr).toBe(0);
+        const parsedRender = parse(resRender.stdout) as typeof parsedFolded;
+        expect(parsedRender.services.collabora.environment.extra_params).toBe(
+          '--o:ssl.enable=false --o:logging.file[@enable]="true" --o:welcome.enable=false',
+        );
+      } else {
+        const parsedLocal = parse(unquotedMigratedContent) as typeof parsedFolded;
+        expect(parsedLocal.services.collabora.environment.extra_params).toBe(
+          '--o:ssl.enable=false --o:logging.file[@enable]="true" --o:welcome.enable=false',
+        );
+      }
+
+      // Re-running is idempotent and preserves 0600 mode
+      const resUnquotedRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resUnquotedRerun.status, resUnquotedRerun.stderr).toBe(0);
+      expect(readFileSync(collabComposePath, 'utf8')).toBe(unquotedMigratedContent);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+
+      // 8. Quoted extra_params with trailing comment containing welcome param text:
+      writeFileSync(dockerLog, '');
+      const commentWithWelcomeOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      extra_params: "--o:ssl.enable=false" # can add --o:welcome.enable=false
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+      - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro
+`;
+      writeFileSync(collabComposePath, commentWithWelcomeOverlay);
+      chmodSync(collabComposePath, 0o600);
+
+      const resComment = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resComment.status, resComment.stderr).toBe(0);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+      expect(readFileSync(dockerLog, 'utf8')).toContain('CANDIDATE_MODE=600');
+
+      const commentMigratedContent = readFileSync(collabComposePath, 'utf8');
+      expect(commentMigratedContent).toContain('extra_params: "--o:ssl.enable=false --o:welcome.enable=false" # can add --o:welcome.enable=false');
+
+      // Verify real Compose rendering
+      if (checkRealDocker.status === 0) {
+        const resRender2 = spawnSync(
+          'docker',
+          ['compose', '-f', composePath, '-f', collabComposePath, 'config'],
+          { encoding: 'utf8' },
+        );
+        expect(resRender2.status, resRender2.stderr).toBe(0);
+        const parsedRender2 = parse(resRender2.stdout) as typeof parsedFolded;
+        expect(parsedRender2.services.collabora.environment.extra_params).toBe(
+          '--o:ssl.enable=false --o:welcome.enable=false',
+        );
+      } else {
+        const parsedLocal2 = parse(commentMigratedContent) as typeof parsedFolded;
+        expect(parsedLocal2.services.collabora.environment.extra_params).toBe(
+          '--o:ssl.enable=false --o:welcome.enable=false',
+        );
+      }
+
+      // Re-running is idempotent and preserves 0600 mode
+      const resCommentRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resCommentRerun.status, resCommentRerun.stderr).toBe(0);
+      expect(readFileSync(collabComposePath, 'utf8')).toBe(commentMigratedContent);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+
+      // 9. Empty extra_params with trailing comment:
+      writeFileSync(dockerLog, '');
+      const emptyValCommentOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      extra_params: # additional coolwsd arguments
+    volumes:
+      - ./deploy/collabora/branding-custom.css:/usr/share/coolwsd/browser/dist/branding.css:ro
+      - ./deploy/collabora/branding-custom.js:/usr/share/coolwsd/browser/dist/branding.js:ro
+`;
+      writeFileSync(collabComposePath, emptyValCommentOverlay);
+      chmodSync(collabComposePath, 0o600);
+
+      const resEmptyVal = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resEmptyVal.status, resEmptyVal.stderr).toBe(0);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+      expect(readFileSync(dockerLog, 'utf8')).toContain('CANDIDATE_MODE=600');
+
+      const emptyValMigratedContent = readFileSync(collabComposePath, 'utf8');
+      expect(emptyValMigratedContent).toContain('extra_params: --o:welcome.enable=false # additional coolwsd arguments');
+
+      // Verify real Compose rendering: rendered value must be exactly '--o:welcome.enable=false'
+      if (checkRealDocker.status === 0) {
+        const resRender3 = spawnSync(
+          'docker',
+          ['compose', '-f', composePath, '-f', collabComposePath, 'config'],
+          { encoding: 'utf8' },
+        );
+        expect(resRender3.status, resRender3.stderr).toBe(0);
+        const parsedRender3 = parse(resRender3.stdout) as typeof parsedFolded;
+        expect(parsedRender3.services.collabora.environment.extra_params).toBe(
+          '--o:welcome.enable=false',
+        );
+      } else {
+        const parsedLocal3 = parse(emptyValMigratedContent) as typeof parsedFolded;
+        expect(parsedLocal3.services.collabora.environment.extra_params).toBe(
+          '--o:welcome.enable=false',
+        );
+      }
+
+      // Re-running is idempotent and preserves 0600 mode
+      const resEmptyValRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resEmptyValRerun.status, resEmptyValRerun.stderr).toBe(0);
+      expect(readFileSync(collabComposePath, 'utf8')).toBe(emptyValMigratedContent);
+      expect(statSync(collabComposePath).mode & 0o777).toBe(0o600);
+
+      // 10. Candidate validation failure preserves original compose file:
+      const invalidOverlay = `services:
+  server:
+    environment:
+      OFFICE_ENGINE: "collabora"
+  collabora:
+    image: collabora/code:latest
+    environment:
+      extra_params: "--o:ssl.enable=false"
+      INVALID_YAML_TRIGGER: true
+`;
+      writeFileSync(collabComposePath, invalidOverlay);
+      const resInvalid = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resInvalid.status).not.toBe(0);
+      expect(readFileSync(collabComposePath, 'utf8')).toBe(invalidOverlay);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('validates docker compose config schema with real compose files', () => {
+    const checkDocker = spawnSync('docker', ['info'], { encoding: 'utf8' });
+    if (checkDocker.status !== 0) return;
+
+    const res = spawnSync(
+      'docker',
+      ['compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.collabora.yml', 'config'],
+      {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        env: { ...process.env, DOMAIN: 'test.example.com', POSTGRES_PASSWORD: 'pw', JWT_SIGNING_KEY: 'jwt' },
+      },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    const parsed = parse(res.stdout) as {
+      services: {
+        server: { environment: Record<string, string> };
+        collabora: {
+          environment: Record<string, string>;
+          volumes: Array<{ source: string; target: string; read_only: boolean }>;
+        };
+      };
+    };
+    expect(parsed.services.collabora.environment.extra_params).toContain('--o:welcome.enable=false');
+    expect(parsed.services.collabora.environment.extra_params).not.toContain('home_mode.enable');
+    const brandingCssMount = parsed.services.collabora.volumes.find(
+      (v) => v.target === '/usr/share/coolwsd/browser/dist/branding.css',
+    );
+    expect(brandingCssMount).toBeDefined();
+    expect(brandingCssMount?.read_only).toBe(true);
+
+    const brandingJsMount = parsed.services.collabora.volumes.find(
+      (v) => v.target === '/usr/share/coolwsd/browser/dist/branding.js',
+    );
+    expect(brandingJsMount).toBeDefined();
+    expect(brandingJsMount?.read_only).toBe(true);
   });
 });

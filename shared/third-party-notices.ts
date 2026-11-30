@@ -28,7 +28,7 @@ export const THIRD_PARTY_NOTICES: ReadonlyArray<ThirdPartyNotice> = Object.freez
     sourceMirrorUrl: 'https://github.com/CollaboraOnline/online.mirror',
     licenseUrl: 'https://www.mozilla.org/en-US/MPL/2.0/',
     usage: 'Integrated for online collaborative document viewing and editing (Collabora Online / CODE container service).',
-    modifiedFilesDisclosure: 'When custom branding or UI override files (such as deploy/collabora/branding-custom.css) are distributed with deployments, such modifications are made available under MPL-2.0 in the IM.codes repository per MPL-2.0 Section 3.',
+    modifiedFilesDisclosure: 'When custom branding or UI override files (such as deploy/collabora/branding-custom.css and deploy/collabora/branding-custom.js) are distributed with deployments, such modifications are made available under MPL-2.0 in the IM.codes repository per MPL-2.0 Section 3.',
   },
   {
     id: 'officecli',

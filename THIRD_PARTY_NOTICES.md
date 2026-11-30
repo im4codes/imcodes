@@ -9,7 +9,7 @@ This repository contains and integrates third-party open-source software compone
 - **Source Mirror:** [Collabora Online Source Mirror](https://github.com/CollaboraOnline/online.mirror) (Gerrit upstream: `https://gerrit.libreoffice.org/c/online`)
 - **License:** [Mozilla Public License 2.0 (MPL-2.0)](https://www.mozilla.org/en-US/MPL/2.0/)
 - **Usage:** Integrated for online collaborative document viewing and editing (Collabora Online / CODE container service).
-- **Modified Source Disclosure (MPL-2.0 §3):** When custom branding or UI override files (such as `deploy/collabora/branding-custom.css`) are distributed with deployments, such modifications are made available under MPL-2.0 in the IM.codes repository per MPL-2.0 Section 3.
+- **Modified Source Disclosure (MPL-2.0 §3):** When custom branding or UI override files (such as `deploy/collabora/branding-custom.css` and `deploy/collabora/branding-custom.js`) are distributed with deployments, such modifications are made available under MPL-2.0 in the IM.codes repository per MPL-2.0 Section 3.
 
 ### iOfficeAI/OfficeCLI
 - **Project:** [iOfficeAI/OfficeCLI](https://github.com/iOfficeAI/OfficeCLI)
