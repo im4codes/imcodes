@@ -901,10 +901,15 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const manifestBuildTime = typeof rawManifestJson.buildTime === 'string' ? rawManifestJson.buildTime.trim() : undefined;
 
   // Read stored installed version scoped to (normalizedServerOrigin, remoteEdition, remoteVersionSource),
-  // applying it as a numeric dedup gate only when active bundle matches the same origin, edition, and sequence.
+  // combined with verified active provenance version when the active bundle matches the same origin, edition, and sequence.
   const prefsVersionKey = otaVersionStorageKey(normalizedServerOrigin, remoteEdition, remoteVersionSource);
-  const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
-  const storedVersion = parseVersionNumber(storedStr);
+  let storedVersion = 0;
+  try {
+    const { value: storedStr } = await Preferences.get({ key: prefsVersionKey });
+    storedVersion = parseVersionNumber(storedStr);
+  } catch {
+    storedVersion = 0;
+  }
 
   const activeId = await readCurrentBundleId(CapacitorUpdater);
   if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
@@ -933,7 +938,16 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
     ),
   );
 
-  if (activeMatchesSameSequence && manifestVersion <= storedVersion) {
+  const verifiedActiveVersion = activeMatchesSameSequence
+    && activeMeta !== null
+    && typeof activeMeta.version === 'number'
+    && Number.isFinite(activeMeta.version)
+    && activeMeta.version > 0
+    ? activeMeta.version
+    : 0;
+  const effectiveInstalledVersion = Math.max(storedVersion, verifiedActiveVersion);
+
+  if (activeMatchesSameSequence && manifestVersion <= effectiveInstalledVersion) {
     await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
     return;
   }

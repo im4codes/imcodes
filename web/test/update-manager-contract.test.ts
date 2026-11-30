@@ -1481,6 +1481,119 @@ describe('update manager', () => {
     expect(downloadMock).not.toHaveBeenCalled();
   });
 
+  it('deduplicates across three cold starts and blocks numeric downgrades via verified provenance even when deck_ota_version writes persistently fail and manifest buildTime is later than bundle buildTime, while still allowing upgrades', async () => {
+    const storedByKey = new Map<string, string>();
+    let remoteManifestVersion = 7;
+    let remoteManifestBuildTime = '2026-11-29T12:05:00.000Z';
+    let remoteManifestSha = 'a'.repeat(64);
+
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (key.startsWith('deck_ota_version:')) {
+        throw new Error('Persistent Preferences error writing deck_ota_version');
+      }
+      storedByKey.set(key, value);
+    });
+
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-native-1',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://ent-persist-dedup.example.com');
+
+    // Cold boot 1: public builtin -> downloads & applies enterprise v7 once even when deck_ota_version write fails
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'enterprise-7' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'pub-native-1', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: remoteManifestVersion,
+          sha256: remoteManifestSha,
+          url: '/api/updates/bundle.zip',
+          buildTime: remoteManifestBuildTime,
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: coldBoot1 } = await import('../src/update-manager.js');
+    await coldBoot1();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' }));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
+    expect(deleteBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.has('deck_ota_version:enterprise:https://ent-persist-dedup.example.com')).toBe(false);
+
+    // Cold boot 2: running enterprise-7 (app-build.json buildTime 12:00Z is EARLIER than manifest 12:05Z),
+    // and deck_ota_version STILL fails to write in reconcileActiveOtaBundle -> must NOT re-download or re-set!
+    vi.resetModules();
+    downloadMock.mockClear();
+    setBundleMock.mockClear();
+    deleteBundleMock.mockClear();
+    resetBundleMock.mockClear();
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'enterprise-7', version: '7' }, native: '1.5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'ent-7', buildTime: '2026-11-29T12:00:00.000Z', edition: 'enterprise' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: remoteManifestVersion,
+          sha256: remoteManifestSha,
+          url: '/api/updates/bundle.zip',
+          buildTime: remoteManifestBuildTime,
+          edition: 'enterprise',
+        }),
+      };
+    }));
+    const { initUpdateManager: coldBoot2 } = await import('../src/update-manager.js');
+    await coldBoot2();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.has('deck_ota_version:enterprise:https://ent-persist-dedup.example.com')).toBe(false);
+
+    // Cold boot 3a: still on v7 with manifest buildTime > local buildTime and persistent write failure -> still no download/set
+    vi.resetModules();
+    const { initUpdateManager: coldBoot3Same } = await import('../src/update-manager.js');
+    await coldBoot3Same();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // Cold boot 3b: server drops numeric version to 6 (even with newer timestamp 12:08Z) -> numeric downgrade blocked by provenance.version=7
+    vi.resetModules();
+    remoteManifestVersion = 6;
+    remoteManifestBuildTime = '2026-11-29T12:08:00.000Z';
+    const { initUpdateManager: coldBootDowngrade } = await import('../src/update-manager.js');
+    await coldBootDowngrade();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // Cold boot 3c: server advances to v8 (newer buildTime 12:10Z) -> upgrades cleanly to enterprise-8 even while deck_ota_version still fails
+    vi.resetModules();
+    remoteManifestVersion = 8;
+    remoteManifestBuildTime = '2026-11-29T12:10:00.000Z';
+    remoteManifestSha = 'b'.repeat(64);
+    downloadMock.mockResolvedValueOnce({ id: 'enterprise-8' });
+    const { initUpdateManager: coldBootUpgrade } = await import('../src/update-manager.js');
+    await coldBootUpgrade();
+    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-8' }));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(storedByKey.get('deck_ota_bundle_meta:enterprise-8')!).version).toBe(8);
+  });
+
   it('validates resolveBuildTime for empty/invalid BUILD_TIME and executes the exact server/Dockerfile OTA manifest RUN block for success and fail-closed errors', () => {
     const fixedNow = () => new Date('2026-11-30T12:34:56.789Z');
     expect(resolveBuildTime({}, fixedNow)).toBe('2026-11-30T12:34:56.789Z');
