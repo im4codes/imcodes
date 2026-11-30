@@ -98,6 +98,17 @@ export function ShareSessionDialog({
 }: Props) {
   const { t } = useTranslation();
   const fixedTargetKey = shareTargetKey(fixedTarget);
+  // ControlledNodesPanel refreshes presence in the background and recreates
+  // its inline target objects on every render. Preserve the first object per
+  // target identity so equivalence-preserving rerenders never retrigger `loadShares`.
+  const fixedTargetRef = useRef<{ key: string | null; target: ShareTarget | undefined }>({
+    key: fixedTargetKey,
+    target: fixedTarget,
+  });
+  if (fixedTargetRef.current.key !== fixedTargetKey) {
+    fixedTargetRef.current = { key: fixedTargetKey, target: fixedTarget };
+  }
+  const stableFixedTarget = fixedTargetRef.current.target;
   const currentTabTarget = useMemo<ShareTarget>(() => buildCurrentTabShareTarget(target), [
     target.serverId,
     target.sessionName,
@@ -110,7 +121,7 @@ export function ShareSessionDialog({
   const dialogScopeIdentity = `${fixedTargetKey ?? ''}|${currentTabKey ?? ''}|${serverKey ?? ''}`;
 
   const [targetChoice, setTargetChoice] = useState<TargetChoice>(() => (
-    resolveInitialTargetChoice(fixedTarget, existingServerShares, currentTabKey, serverKey)
+    resolveInitialTargetChoice(stableFixedTarget, existingServerShares, currentTabKey, serverKey)
   ));
   const [machineSection, setMachineSection] = useState<MachineShareSection>(initialMachineSection);
   const [role, setRole] = useState<ShareRole>('viewer');
@@ -133,8 +144,8 @@ export function ShareSessionDialog({
   const hasRemoteDesktopSection = variant === 'machine' && remoteDesktopAccess !== undefined;
 
   const selectedTarget = useMemo<ShareTarget>(() => (
-    fixedTarget ?? (targetChoice === 'server' ? serverTarget : currentTabTarget)
-  ), [fixedTarget, fixedTargetKey, targetChoice, serverTarget, currentTabTarget]);
+    stableFixedTarget ?? (targetChoice === 'server' ? serverTarget : currentTabTarget)
+  ), [stableFixedTarget, targetChoice, serverTarget, currentTabTarget]);
   const selectedTargetKey = shareTargetKey(selectedTarget);
 
   useEffect(() => {
@@ -145,8 +156,8 @@ export function ShareSessionDialog({
     setShares([]);
     setSyncedActiveCounts({});
     setError(null);
-    setTargetChoice(resolveInitialTargetChoice(fixedTarget, existingServerShares, currentTabKey, serverKey));
-  }, [dialogScopeIdentity, fixedTarget, existingServerShares, currentTabKey, serverKey]);
+    setTargetChoice(resolveInitialTargetChoice(stableFixedTarget, existingServerShares, currentTabKey, serverKey));
+  }, [dialogScopeIdentity, stableFixedTarget, existingServerShares, currentTabKey, serverKey]);
 
   useEffect(() => {
     setSyncedActiveCounts({});
