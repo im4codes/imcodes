@@ -3600,8 +3600,11 @@ function InternalMainApp() {
     }
     for (const entry of sharedEntries) {
       if (entry.status !== 'active') continue;
-      if (entry.role !== 'participant' && entry.target.kind !== 'server') continue;
-      if (ownedServerIdsRef.current.has(entry.serverId)) continue;
+      if (entry.role !== 'participant') continue;
+      const serverInfo = servers.find((s) => s.id === entry.serverId);
+      if (serverInfo && serverInfo.isOwner !== false) {
+        continue;
+      }
       if (!byServer.has(entry.serverId)) {
         byServer.set(entry.serverId, {
           id: entry.serverId,
@@ -3614,11 +3617,15 @@ function InternalMainApp() {
     return [...byServer.values()];
   }, [servers, sharedEntries]);
   const hasActiveServerPrivatePolicy = useMemo(() => {
-    if (!selectedServerId || ownedServerIdsRef.current.has(selectedServerId)) {
+    if (!selectedServerId) {
+      return false;
+    }
+    const serverInfo = servers.find((s) => s.id === selectedServerId);
+    if (serverInfo && serverInfo.isOwner !== false) {
       return false;
     }
     return groupParticipantServers.some((srv) => srv.id === selectedServerId);
-  }, [selectedServerId, groupParticipantServers]);
+  }, [selectedServerId, servers, groupParticipantServers]);
   useEffect(() => {
     if (!serversSynced || !serversLoaded || !serverOrderHydrated || !serverPinnedHydrated || servers.length === 0) return;
     const nextOrder = appendMissingServerOrder(servers, serverOrder);
@@ -11967,7 +11974,7 @@ function InternalMainApp() {
             <SharedEntriesPanel
               entries={restrictedSharedEntries}
               groupServers={groupParticipantServers}
-              activeServerId={selectedServerId}
+              activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
               loading={sharedEntriesLoading}
               error={sharedEntriesError}
               openingEntryId={openingSharedEntryId}
@@ -12294,7 +12301,7 @@ function InternalMainApp() {
                           <MobileSharedEntriesMenu
                             entries={restrictedSharedEntries}
                             groupServers={groupParticipantServers}
-                            activeServerId={selectedServerId}
+                            activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
                             loading={sharedEntriesLoading}
                             error={sharedEntriesError}
                             openingEntryId={openingSharedEntryId}
@@ -13038,7 +13045,7 @@ function InternalMainApp() {
                   <SharedEntriesPanel
                     entries={restrictedSharedEntries}
                     groupServers={groupParticipantServers}
-                    activeServerId={selectedServerId}
+                    activeServerId={hasActiveServerPrivatePolicy ? selectedServerId : null}
                     loading={sharedEntriesLoading}
                     error={sharedEntriesError}
                     openingEntryId={openingSharedEntryId}

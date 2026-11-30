@@ -48,7 +48,7 @@ export function SharedEntriesPanel({
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState(loadSharedEntriesPanelCollapsed);
   const [inFlightOverrides, setInFlightOverrides] = useState<Record<string, boolean>>({});
-  const [savingServerId, setSavingServerId] = useState<string | null>(null);
+  const [savingServerIds, setSavingServerIds] = useState<Record<string, boolean>>({});
   const [policyError, setPolicyError] = useState<string | null>(null);
   const bodyId = useRef<string | null>(null);
   if (bodyId.current === null) {
@@ -57,10 +57,18 @@ export function SharedEntriesPanel({
   }
 
   const participantServers = useMemo(() => {
+    const ownedIds = new Set<string>();
+    for (const srv of groupServers) {
+      if (srv.isOwner === true) {
+        ownedIds.add(srv.id);
+      }
+    }
+
     const byServer = new Map<string, { serverId: string; serverName: string; blocked: boolean }>();
     for (const entry of entries) {
       if (entry.status !== 'active') continue;
-      if (entry.role !== 'participant' && entry.target.kind !== 'server') continue;
+      if (entry.role !== 'participant') continue;
+      if (ownedIds.has(entry.serverId)) continue;
       if (byServer.has(entry.serverId)) continue;
       const inFlight = Object.prototype.hasOwnProperty.call(inFlightOverrides, entry.serverId)
         ? inFlightOverrides[entry.serverId]
@@ -94,8 +102,8 @@ export function SharedEntriesPanel({
   const canCollapse = !loading && hasContent;
 
   const togglePrivateDevicePolicy = async (serverId: string, nextBlocked: boolean): Promise<void> => {
-    if (savingServerId) return;
-    setSavingServerId(serverId);
+    if (savingServerIds[serverId]) return;
+    setSavingServerIds((prev) => ({ ...prev, [serverId]: true }));
     setPolicyError(null);
     setInFlightOverrides((prev) => ({ ...prev, [serverId]: nextBlocked }));
     try {
@@ -108,7 +116,11 @@ export function SharedEntriesPanel({
         delete next[serverId];
         return next;
       });
-      setSavingServerId(null);
+      setSavingServerIds((prev) => {
+        const next = { ...prev };
+        delete next[serverId];
+        return next;
+      });
     }
   };
 
@@ -199,7 +211,7 @@ export function SharedEntriesPanel({
                     <input
                       type="checkbox"
                       checked={srv.blocked}
-                      disabled={savingServerId === srv.serverId}
+                      disabled={Boolean(savingServerIds[srv.serverId])}
                       onChange={() => void togglePrivateDevicePolicy(srv.serverId, !srv.blocked)}
                     />
                     <span class="shared-private-policy-text">
