@@ -193,6 +193,7 @@ import {
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
 import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
+import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
 import { TaskPairEventChip } from './TaskPairEventChip.js';
 import { parseTaskPairNotification, taskPairNotificationKey } from '@shared/task-pair-notification.js';
 import {
@@ -296,9 +297,9 @@ interface Props {
   /** Compact floating mini chats hide the docked task-pair status bar. */
   hideTaskPairPanel?: boolean;
   /** Pass down task navigation overlay collapse intent to target session panel. */
-  pendingCollapseOverlay?: boolean;
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
   /** Notified when target session panel consumes pending collapse intent. */
-  onPendingCollapseConsumed?: () => void;
+  onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Submit an inline timeline answer for a trailing pending ask.question event. */
   onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
 }

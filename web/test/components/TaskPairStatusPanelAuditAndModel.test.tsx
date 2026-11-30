@@ -322,6 +322,7 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
           title: 'Modal integration',
           status: 'rework',
         },
+        taskPanelCollapseNonce: expect.any(Number),
       });
       expect(screen.queryByTestId('global-task-brief-hud')).toBeNull();
 
@@ -637,6 +638,7 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
           title: 'Timeline only rework',
           status: 'rework',
         },
+        taskPanelCollapseNonce: expect.any(Number),
       });
 
       // Case C: Timeline history includes an earlier role='brain' event (no globalTaskModeStore, no snapshot)
@@ -701,6 +703,7 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
           title: 'Timeline with brain event',
           status: 'rework',
         },
+        taskPanelCollapseNonce: expect.any(Number),
       });
     } finally {
       window.removeEventListener('deck:navigate', onNavigate);

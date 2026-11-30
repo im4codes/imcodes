@@ -59,8 +59,9 @@ import {
 } from '../task-pair-panel-order.js';
 import {
   cleanLegacyTaskPairPanelKeysOnce,
-  consumePendingTaskPanelCollapseIfCovering,
+  consumePendingTaskPanelCollapse,
   getPendingTaskPanelCollapse,
+  isCoveringTaskPairPanelLayout,
   isNarrowScopedPaneWidth,
   isPhoneScreen,
   matchesPendingTaskPanelCollapse,
@@ -72,6 +73,7 @@ import {
   TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
   usesVisitScopedChoice,
   writeServerWideChoice,
+  type PendingTaskPanelCollapseTarget,
 } from '../task-pair-panel-state.js';
 import { UI_SCALE_EVENT } from '../ui-scale.js';
 
@@ -185,7 +187,7 @@ export function TaskPairStatusPanel({
   visible = true,
   canCloseTasks = true,
   sessionName,
-  pendingCollapseOverlay = false,
+  pendingCollapseOverlay = null,
   onPendingCollapseConsumed,
 }: {
   events: readonly TimelineEvent[];
@@ -197,8 +199,8 @@ export function TaskPairStatusPanel({
   visible?: boolean;
   canCloseTasks?: boolean;
   sessionName?: string | null;
-  pendingCollapseOverlay?: boolean;
-  onPendingCollapseConsumed?: () => void;
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  onPendingCollapseConsumed?: (nonce?: number) => void;
 }) {
   const { t } = useTranslation();
   const [isMobile, setIsMobile] = useState(isMobileLayout);
@@ -210,28 +212,47 @@ export function TaskPairStatusPanel({
   const [phone, setPhone] = useState(phoneNow);
   const visitScoped = usesVisitScopedChoice({ phone, scopeSessionId, collapsedVisitKey });
   const targetSessionIdentifier = sessionName ?? scopeSessionId ?? undefined;
-  const isPendingCollapseForCurrentSession = Boolean(
-    pendingCollapseOverlay
-    || matchesPendingTaskPanelCollapse(getPendingTaskPanelCollapse(), serverId, targetSessionIdentifier),
+  const targetPendingCollapse: PendingTaskPanelCollapseTarget | null = (
+    typeof pendingCollapseOverlay === 'object' && pendingCollapseOverlay !== null
+      ? pendingCollapseOverlay
+      : (matchesPendingTaskPanelCollapse(getPendingTaskPanelCollapse(), serverId, targetSessionIdentifier)
+          ? getPendingTaskPanelCollapse()
+          : null)
   );
+  const activePendingCollapse: PendingTaskPanelCollapseTarget | null = targetPendingCollapse ?? (
+    pendingCollapseOverlay === true
+      ? { serverId: serverId ?? null, sessionName: targetSessionIdentifier ?? '', nonce: 0 }
+      : null
+  );
+  const consumedNoncesRef = useRef<Set<number>>(new Set());
   const [choice, setChoice] = useState<boolean | undefined>(() => {
     if (usesVisitScopedChoice({ phone: phoneNow(), scopeSessionId, collapsedVisitKey })) {
       return undefined;
     }
-    const stored = readServerWideChoice({ serverId, mobile: isMobileLayout() });
-    if (isMobileLayout() && isPendingCollapseForCurrentSession) {
-      const didConsume = consumePendingTaskPanelCollapseIfCovering({
+    const initialIsMobile = isMobileLayout();
+    const initialIsExpanded = isExpandedMobileViewport();
+    const stored = readServerWideChoice({ serverId, mobile: initialIsMobile });
+    const layoutDecided = !scopeSessionId || (initialIsMobile && !initialIsExpanded);
+    if (layoutDecided && activePendingCollapse) {
+      consumedNoncesRef.current.add(activePendingCollapse.nonce);
+      const initialCovering = isCoveringTaskPairPanelLayout({
+        isMobile: initialIsMobile,
+        isExpandedMobile: initialIsExpanded,
+        scopeSessionId,
+      });
+      consumePendingTaskPanelCollapse({
         serverId,
         sessionName: targetSessionIdentifier,
-        isCovering: true,
+        nonce: activePendingCollapse.nonce,
+        isCovering: initialCovering,
         onCollapse: () => {
-          writeServerWideChoice({ serverId, mobile: true, collapsed: true });
+          writeServerWideChoice({ serverId, mobile: initialIsMobile, collapsed: true });
         },
       });
-      if (didConsume) {
-        onPendingCollapseConsumed?.();
+      onPendingCollapseConsumed?.(activePendingCollapse.nonce);
+      if (initialCovering) {
+        return true;
       }
-      return true;
     }
     return stored;
   });
@@ -275,24 +296,45 @@ export function TaskPairStatusPanel({
   useEffect(() => {
     if (lastScopeKey.current === scopeKey) return;
     lastScopeKey.current = scopeKey;
-    if (isMobile && isPendingCollapseForCurrentSession) {
-      const didConsume = consumePendingTaskPanelCollapseIfCovering({
+    const currentCovering = isCoveringTaskPairPanelLayout({
+      isMobile,
+      isExpandedMobile,
+      scopeSessionId,
+      narrowScoped,
+    });
+    if (activePendingCollapse && !consumedNoncesRef.current.has(activePendingCollapse.nonce)) {
+      consumedNoncesRef.current.add(activePendingCollapse.nonce);
+      consumePendingTaskPanelCollapse({
         serverId,
         sessionName: targetSessionIdentifier,
-        isCovering: true,
+        nonce: activePendingCollapse.nonce,
+        isCovering: currentCovering,
         onCollapse: () => {
-          writeServerWideChoice({ serverId, mobile: true, collapsed: true });
+          writeServerWideChoice({ serverId, mobile: isMobile, collapsed: true });
         },
       });
-      if (didConsume) {
-        onPendingCollapseConsumed?.();
+      onPendingCollapseConsumed?.(activePendingCollapse.nonce);
+      if (currentCovering) {
+        setChoice(true);
+      } else {
+        setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
       }
-      setChoice(true);
     } else {
       setChoice(visitScoped ? undefined : readServerWideChoice({ serverId, mobile: isMobile }));
     }
     setNarrowVisitChoice(undefined);
-  }, [scopeKey, serverId, isMobile, visitScoped, isPendingCollapseForCurrentSession, targetSessionIdentifier]);
+  }, [
+    scopeKey,
+    serverId,
+    isMobile,
+    isExpandedMobile,
+    scopeSessionId,
+    narrowScoped,
+    visitScoped,
+    activePendingCollapse,
+    targetSessionIdentifier,
+    onPendingCollapseConsumed,
+  ]);
   const lastSnapshotScopeRef = useRef<SnapshotScopeMeta | undefined>((() => {
     const detail = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
     if (!isAcceptedPanelSnapshot(detail, serverId)) return undefined;
@@ -516,29 +558,70 @@ export function TaskPairStatusPanel({
   const isFullscreen = isMobile && !isExpandedMobile && !scopeSessionId && !collapsed;
   const isOverlay = narrowScoped && !collapsed && !isFullscreen;
   useEffect(() => {
-    const onCollapse = () => {
-      if (isFullscreen || isOverlay || usesInlineMobileFit) {
+    const onCollapse = (e: Event) => {
+      const eventNonce = (e as CustomEvent)?.detail?.nonce as number | undefined;
+      const currentCovering = isCoveringTaskPairPanelLayout({
+        isMobile,
+        isExpandedMobile,
+        scopeSessionId,
+        narrowScoped,
+      });
+      if (eventNonce !== undefined) {
+        consumedNoncesRef.current.add(eventNonce);
+        consumePendingTaskPanelCollapse({
+          serverId,
+          sessionName: targetSessionIdentifier,
+          nonce: eventNonce,
+          isCovering: currentCovering,
+          onCollapse: () => persistCollapsed(true),
+        });
+        onPendingCollapseConsumed?.(eventNonce);
+      } else if (currentCovering) {
         persistCollapsed(true);
       }
     };
     window.addEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
     return () => window.removeEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
-  }, [isFullscreen, isOverlay, usesInlineMobileFit, persistCollapsed]);
+  }, [
+    isMobile,
+    isExpandedMobile,
+    scopeSessionId,
+    narrowScoped,
+    serverId,
+    targetSessionIdentifier,
+    persistCollapsed,
+    onPendingCollapseConsumed,
+  ]);
   useLayoutEffect(() => {
-    if (isFullscreen || isOverlay || usesInlineMobileFit) {
-      if (isPendingCollapseForCurrentSession) {
-        const didConsume = consumePendingTaskPanelCollapseIfCovering({
-          serverId,
-          sessionName: targetSessionIdentifier,
-          isCovering: true,
-          onCollapse: () => persistCollapsed(true),
-        });
-        if (didConsume) {
-          onPendingCollapseConsumed?.();
-        }
-      }
+    if (!activePendingCollapse || consumedNoncesRef.current.has(activePendingCollapse.nonce)) {
+      return;
     }
-  }, [isFullscreen, isOverlay, usesInlineMobileFit, isPendingCollapseForCurrentSession, persistCollapsed, serverId, targetSessionIdentifier, onPendingCollapseConsumed]);
+    consumedNoncesRef.current.add(activePendingCollapse.nonce);
+    const currentCovering = isCoveringTaskPairPanelLayout({
+      isMobile,
+      isExpandedMobile,
+      scopeSessionId,
+      narrowScoped,
+    });
+    consumePendingTaskPanelCollapse({
+      serverId,
+      sessionName: targetSessionIdentifier,
+      nonce: activePendingCollapse.nonce,
+      isCovering: currentCovering,
+      onCollapse: () => persistCollapsed(true),
+    });
+    onPendingCollapseConsumed?.(activePendingCollapse.nonce);
+  }, [
+    activePendingCollapse,
+    isMobile,
+    isExpandedMobile,
+    scopeSessionId,
+    narrowScoped,
+    serverId,
+    targetSessionIdentifier,
+    persistCollapsed,
+    onPendingCollapseConsumed,
+  ]);
   const shouldPortalToAnchor = Boolean(mobileAnchor && !isExpandedDocked && (isMobile || collapsed));
   const panelWidth = useTaskPairPanelWidth(panelRef, !isMobile && !collapsed && hasRows, Boolean(scopeSessionId || collapsedVisitKey));
   const syncTopActive = !collapsed && (!isMobile || isExpandedDocked);
@@ -1052,14 +1135,22 @@ export function TaskPairStatusPanel({
           onJumpToSession={(srvId, targetSession, taskContext) => {
             setAuditModalTarget(null);
             if (!targetSession.trim()) return;
-            if (isFullscreen || isOverlay || usesInlineMobileFit) persistCollapsed(true);
-            recordPendingTaskPanelCollapse({ serverId: srvId, sessionName: targetSession });
-            window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+            const currentCovering = isCoveringTaskPairPanelLayout({
+              isMobile,
+              isExpandedMobile,
+              scopeSessionId,
+              narrowScoped,
+            });
+            if (currentCovering) persistCollapsed(true);
+            const collapseNonce = Date.now();
+            recordPendingTaskPanelCollapse({ serverId: srvId, sessionName: targetSession, nonce: collapseNonce });
+            window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
             window.dispatchEvent(new CustomEvent('deck:navigate', {
               detail: {
                 ...(srvId ? { serverId: srvId } : {}),
                 session: targetSession,
                 ...(taskContext ? { taskContext } : {}),
+                taskPanelCollapseNonce: collapseNonce,
               },
             }));
           }}
@@ -1081,8 +1172,8 @@ export function TaskPairStatusPanelHost(props: {
   visible?: boolean;
   canCloseTasks?: boolean;
   sessionName?: string | null;
-  pendingCollapseOverlay?: boolean;
-  onPendingCollapseConsumed?: () => void;
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
+  onPendingCollapseConsumed?: (nonce?: number) => void;
 }) {
   const initialSnapshot = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
   const [active, setActive] = useState(() => hasPairActivity(props.events, props.serverId));

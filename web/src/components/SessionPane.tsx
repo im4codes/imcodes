@@ -42,6 +42,7 @@ import type { SessionSettingsOpenIntent } from '../session-settings-open-intent.
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { usePendingTaskQuote, type PendingTaskQuotePayload } from '../hooks/usePendingTaskQuote.js';
+import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
 
 function isExecutionCloneTemplateLike(sub: { executionCloneKind?: string | null; parentRunId?: string | null }): boolean {
   return sub.executionCloneKind === EXECUTION_CLONE_KIND || typeof sub.parentRunId === 'string';
@@ -161,9 +162,9 @@ export interface SessionPaneProps {
   /** Gate version-sensitive panels when the loaded frontend is stale. */
   onVersionSensitiveAction?: (featureLabel: string, action: () => void) => void;
   /** Pass down task navigation overlay collapse intent to target session panel. */
-  pendingCollapseOverlay?: boolean;
+  pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
   /** Notified when target session panel consumes pending collapse intent. */
-  onPendingCollapseConsumed?: () => void;
+  onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Allow opening DocShare controls from embedded FileBrowser instances (false for shared-in callers). */
   canManageFileShares?: boolean;
 }

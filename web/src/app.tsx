@@ -5010,6 +5010,7 @@ function InternalMainApp() {
     session: string;
     quote?: string;
     taskQuote?: PendingTaskQuotePayload;
+    collapseTarget?: PendingTaskPanelCollapseTarget;
     collapseOverlay?: boolean;
   };
   const [pendingNav, setPendingNavState] = useState<PendingNavigationTarget | null>(() => {
@@ -9265,9 +9266,9 @@ function InternalMainApp() {
 
   const [pendingTaskPanelCollapse, setPendingTaskPanelCollapse] = useState<PendingTaskPanelCollapseTarget | null>(null);
   const taskPanelCollapseNonceRef = useRef(0);
-  const consumePendingTaskPanelCollapse = useCallback(() => {
-    clearPendingTaskPanelCollapse();
-    setPendingTaskPanelCollapse(null);
+  const consumePendingTaskPanelCollapse = useCallback((nonce?: number) => {
+    clearPendingTaskPanelCollapse(nonce);
+    setPendingTaskPanelCollapse((prev) => (nonce === undefined || prev?.nonce === nonce ? null : prev));
   }, []);
 
   const resolveNavigationSubSession = useCallback((sessionName: string, candidates: readonly SubSession[]) => {
@@ -9313,9 +9314,22 @@ function InternalMainApp() {
   const navigateToSession = useCallback((
     session: string,
     quote?: string,
-    options?: { scrollToBottom?: boolean; taskQuote?: PendingTaskQuotePayload; collapseOverlay?: boolean },
+    options?: {
+      scrollToBottom?: boolean;
+      taskQuote?: PendingTaskQuotePayload;
+      collapseTarget?: PendingTaskPanelCollapseTarget;
+      collapseOverlay?: boolean;
+    },
   ) => {
     const target = resolveNavigationSubSession(session, subSessionsRef.current);
+    const resolvedCollapseTarget: PendingTaskPanelCollapseTarget | null = options?.collapseTarget
+      ?? (options?.collapseOverlay
+        ? {
+            serverId: selectedServerIdRef.current ?? null,
+            sessionName: session,
+            nonce: ++taskPanelCollapseNonceRef.current,
+          }
+        : null);
     if (target.isSubSession) {
       const sub = target.sub;
       if (!sub) {
@@ -9325,18 +9339,12 @@ function InternalMainApp() {
           session,
           quote,
           ...(options?.taskQuote ? { taskQuote: options.taskQuote } : {}),
-          ...(options?.collapseOverlay ? { collapseOverlay: options.collapseOverlay } : {}),
+          ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
         setPendingTaskQuote(null);
-        if (options?.collapseOverlay) {
-          taskPanelCollapseNonceRef.current += 1;
-          const targetCollapse = {
-            serverId: selectedServerIdRef.current ?? null,
-            sessionName: session,
-            nonce: taskPanelCollapseNonceRef.current,
-          };
-          recordPendingTaskPanelCollapse(targetCollapse);
-          setPendingTaskPanelCollapse(targetCollapse);
+        if (resolvedCollapseTarget) {
+          recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+          setPendingTaskPanelCollapse(resolvedCollapseTarget);
         } else {
           clearPendingTaskPanelCollapse();
           setPendingTaskPanelCollapse(null);
@@ -9380,15 +9388,9 @@ function InternalMainApp() {
     } else {
       setPendingTaskQuote(null);
     }
-    if (options?.collapseOverlay) {
-      taskPanelCollapseNonceRef.current += 1;
-      const targetCollapse = {
-        serverId: selectedServerIdRef.current ?? null,
-        sessionName: session,
-        nonce: taskPanelCollapseNonceRef.current,
-      };
-      recordPendingTaskPanelCollapse(targetCollapse);
-      setPendingTaskPanelCollapse(targetCollapse);
+    if (resolvedCollapseTarget) {
+      recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+      setPendingTaskPanelCollapse(resolvedCollapseTarget);
     } else {
       clearPendingTaskPanelCollapse();
       setPendingTaskPanelCollapse(null);
@@ -9431,6 +9433,7 @@ function InternalMainApp() {
     const target = resolveNavigationSubSession(pendingNav.session, subSessions);
     const navOptions = {
       ...(pendingNav.taskQuote ? { taskQuote: pendingNav.taskQuote } : {}),
+      ...(pendingNav.collapseTarget ? { collapseTarget: pendingNav.collapseTarget } : {}),
       ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
     };
     if (target.isSubSession) {
@@ -9493,7 +9496,7 @@ function InternalMainApp() {
     targetSession?: string | null,
     quote?: string,
     taskQuote?: PendingTaskQuotePayload,
-    collapseOverlay?: boolean,
+    collapseTargetOrOverlay?: PendingTaskPanelCollapseTarget | boolean,
   ) => {
     const sid = typeof targetServerId === 'string' && targetServerId.trim() ? targetServerId : null;
     const session = typeof targetSession === 'string' && targetSession.trim() ? targetSession : null;
@@ -9506,6 +9509,18 @@ function InternalMainApp() {
     dismissNotificationBlockingViews();
 
     const scopedServerId = sid ?? selectedServerIdRef.current ?? undefined;
+    const resolvedCollapseTarget: PendingTaskPanelCollapseTarget | null = (
+      typeof collapseTargetOrOverlay === 'object' && collapseTargetOrOverlay !== null
+        ? collapseTargetOrOverlay
+        : (collapseTargetOrOverlay === true && session
+          ? {
+              serverId: scopedServerId ?? null,
+              sessionName: session,
+              nonce: ++taskPanelCollapseNonceRef.current,
+            }
+          : null)
+    );
+
     if (needsServerSwitch || (scopedServerId && !sessionsLoadedRef.current)) {
       setPendingTaskQuote(null);
       if (session) {
@@ -9514,17 +9529,11 @@ function InternalMainApp() {
           session,
           quote,
           ...(taskQuote ? { taskQuote } : {}),
-          ...(collapseOverlay ? { collapseOverlay } : {}),
+          ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
-        if (collapseOverlay) {
-          taskPanelCollapseNonceRef.current += 1;
-          const targetCollapse = {
-            serverId: scopedServerId ?? null,
-            sessionName: session,
-            nonce: taskPanelCollapseNonceRef.current,
-          };
-          recordPendingTaskPanelCollapse(targetCollapse);
-          setPendingTaskPanelCollapse(targetCollapse);
+        if (resolvedCollapseTarget) {
+          recordPendingTaskPanelCollapse(resolvedCollapseTarget);
+          setPendingTaskPanelCollapse(resolvedCollapseTarget);
         } else {
           clearPendingTaskPanelCollapse();
           setPendingTaskPanelCollapse(null);
@@ -9544,7 +9553,7 @@ function InternalMainApp() {
     if (session) {
       navigateToSession(session, quote, {
         ...(taskQuote ? { taskQuote } : {}),
-        ...(collapseOverlay ? { collapseOverlay } : {}),
+        ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
       });
     } else {
       setPendingTaskQuote(null);
@@ -9563,26 +9572,29 @@ function InternalMainApp() {
   // Push notification tap → navigate to the right server + session.
   useEffect(() => {
     const handler = (e: Event) => {
-      const { serverId: sid, session, quote, taskContext } = (e as CustomEvent).detail ?? {};
+      const { serverId: sid, session, quote, taskContext, taskPanelCollapseNonce } = (e as CustomEvent).detail ?? {};
       let nextTaskQuote: PendingTaskQuotePayload | undefined;
       const cleanTitle = (taskContext as GlobalTaskJumpContext | undefined)?.title?.trim() ?? '';
-      let shouldCollapse = false;
+      let collapseTarget: PendingTaskPanelCollapseTarget | undefined;
       if (cleanTitle) {
         const quoteText = formatTaskJumpQuote(cleanTitle, i18n?.resolvedLanguage || i18n?.language);
         taskQuoteNonceRef.current += 1;
         nextTaskQuote = { quote: quoteText, nonce: taskQuoteNonceRef.current };
-        shouldCollapse = true;
         if (typeof session === 'string' && session.trim()) {
-          taskPanelCollapseNonceRef.current += 1;
-          const collapseTarget = {
+          const collapseNonce = (typeof taskPanelCollapseNonce === 'number')
+            ? taskPanelCollapseNonce
+            : ++taskPanelCollapseNonceRef.current;
+          collapseTarget = {
             serverId: typeof sid === 'string' && sid.trim() ? sid.trim() : (selectedServerIdRef.current ?? null),
             sessionName: session.trim(),
-            nonce: taskPanelCollapseNonceRef.current,
+            nonce: collapseNonce,
           };
           recordPendingTaskPanelCollapse(collapseTarget);
           setPendingTaskPanelCollapse(collapseTarget);
+          window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
+        } else {
+          window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
         }
-        window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
       } else {
         clearPendingTaskPanelCollapse();
         setPendingTaskPanelCollapse(null);
@@ -9592,7 +9604,7 @@ function InternalMainApp() {
         session as string | undefined,
         quote as string | undefined,
         nextTaskQuote,
-        shouldCollapse,
+        collapseTarget,
       );
     };
     window.addEventListener('deck:navigate', handler);
@@ -9640,16 +9652,16 @@ function InternalMainApp() {
     } else {
       setPendingTaskQuote(null);
     }
-    taskPanelCollapseNonceRef.current += 1;
-    const collapseTarget = {
+    const collapseNonce = ++taskPanelCollapseNonceRef.current;
+    const collapseTarget: PendingTaskPanelCollapseTarget = {
       serverId: targetServerId,
       sessionName: targetSessionName,
-      nonce: taskPanelCollapseNonceRef.current,
+      nonce: collapseNonce,
     };
     recordPendingTaskPanelCollapse(collapseTarget);
     setPendingTaskPanelCollapse(collapseTarget);
-    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
-    navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote, true);
+    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
+    navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote, collapseTarget);
   }, [dismissNotificationBlockingViews, i18n?.language, i18n?.resolvedLanguage, navigateToTargetServerAndSession]);
 
   const handlePairSplit = useCallback((detail: {
@@ -12808,7 +12820,7 @@ function InternalMainApp() {
                   pendingTaskPanelCollapse,
                   selectedServerId,
                   s.name,
-                )}
+                ) ? pendingTaskPanelCollapse : null}
                 onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
                 pendingSharedUpload={
                   pendingSharedUpload
@@ -14045,7 +14057,7 @@ function InternalMainApp() {
                 pendingTaskPanelCollapse,
                 selectedServerId,
                 sub.sessionName,
-              )}
+              ) ? pendingTaskPanelCollapse : null}
               onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
               onVersionSensitiveAction={runVersionSensitiveAction}
             />

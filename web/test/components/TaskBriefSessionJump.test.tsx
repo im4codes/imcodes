@@ -47,20 +47,26 @@ const screenDescriptors = {
   height: Object.getOwnPropertyDescriptor(window.screen, 'height'),
 };
 
-type Device = 'phone' | 'desktop';
+type Device = 'phone' | 'desktop' | 'tablet';
 function setDevice(device: Device) {
-  const mobile = device === 'phone';
+  const isTablet = device === 'tablet';
+  const mobile = device === 'phone' || isTablet;
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     value: () => ({ matches: mobile, media: '', addEventListener: () => {}, removeEventListener: () => {} }),
   });
-  Object.defineProperty(window, 'innerWidth', { configurable: true, value: device === 'phone' ? 390 : 1280 });
-  Object.defineProperty(window.screen, 'width', { configurable: true, value: device === 'phone' ? 390 : 2560 });
-  Object.defineProperty(window.screen, 'height', { configurable: true, value: device === 'phone' ? 844 : 1440 });
+  const width = device === 'phone' ? 390 : isTablet ? 820 : 1280;
+  const height = device === 'phone' ? 844 : isTablet ? 1180 : 1440;
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
+  Object.defineProperty(window.screen, 'width', { configurable: true, value: width });
+  Object.defineProperty(window.screen, 'height', { configurable: true, value: height });
   vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
     device === 'phone'
       ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'
-      : 'Mozilla/5.0 (X11; Linux x86_64)',
+      : isTablet
+        ? 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)'
+        : 'Mozilla/5.0 (X11; Linux x86_64)',
   );
 }
 
@@ -188,6 +194,7 @@ describe('Task Brief Modal Open Session jump and panel collapse', () => {
           title: 'Jump test task',
           status: 'rework',
         },
+        taskPanelCollapseNonce: expect.any(Number),
       });
     } finally {
       window.removeEventListener('deck:navigate', onNavigate);
@@ -369,6 +376,196 @@ describe('Task Brief Modal Open Session jump and panel collapse', () => {
     expect(desktopPanel).toBeTruthy();
     // Desktop docked is NOT covering, so it remains open (is-collapsed is false)
     expect(desktopPanel.classList.contains('is-collapsed')).toBe(false);
+  });
+
+  it('single click expands mobile panel after jump from an already-open panel (no swallowed click)', () => {
+    setDevice('phone');
+    const host = document.createElement('div');
+    host.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    host.appendChild(titlebar);
+    document.body.appendChild(host);
+    const anchorRef = { current: titlebar };
+    const mountTarget = document.createElement('div');
+    host.appendChild(mountTarget);
+
+    const liveEvents = [
+      {
+        eventId: 'e-1',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-mobile', title: 'Mobile task', toStatus: 'working', executor: 'deck_sub_m' },
+      },
+    ] as never[];
+
+    try {
+      render(
+        <TaskPairStatusPanelHost
+          events={liveEvents}
+          serverId="srv-mobile"
+          sessionName="deck_main"
+          mobileAnchorRef={anchorRef}
+        />,
+        { container: mountTarget },
+      );
+      const mobilePanel = titlebar.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(mobilePanel).toBeTruthy();
+
+      // Initially expand to fullscreen
+      const toggle = titlebar.querySelector('.task-pair-status-compact') as HTMLElement;
+      fireEvent.click(toggle);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(true);
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(false);
+
+      // Now navigation happens in the same session with a collapse intent nonce
+      const collapseNonce = 12345;
+      recordPendingTaskPanelCollapse({ serverId: 'srv-mobile', sessionName: 'deck_main', nonce: collapseNonce });
+      act(() => {
+        window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
+      });
+
+      // Panel is collapsed
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(true);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(false);
+
+      // Crucial assertion: exactly ONE click on the toggle must expand the panel immediately!
+      fireEvent.click(titlebar.querySelector('.task-pair-status-compact') as HTMLElement);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(true);
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(false);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('single click expands mobile panel after jump from an already-collapsed panel (no swallowed click)', () => {
+    setDevice('phone');
+    const host = document.createElement('div');
+    host.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    host.appendChild(titlebar);
+    document.body.appendChild(host);
+    const anchorRef = { current: titlebar };
+    const mountTarget = document.createElement('div');
+    host.appendChild(mountTarget);
+
+    // Initial state: panel is already collapsed
+    writeServerWideChoice({ serverId: 'srv-mobile-col', mobile: true, collapsed: true });
+
+    const liveEvents = [
+      {
+        eventId: 'e-1',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-mobile-col', title: 'Mobile task col', toStatus: 'working', executor: 'deck_sub_m' },
+      },
+    ] as never[];
+
+    try {
+      render(
+        <TaskPairStatusPanelHost
+          events={liveEvents}
+          serverId="srv-mobile-col"
+          sessionName="deck_main"
+          mobileAnchorRef={anchorRef}
+        />,
+        { container: mountTarget },
+      );
+      const mobilePanel = titlebar.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(true);
+
+      // Now navigation happens to this already-collapsed session
+      const collapseNonce = 54321;
+      recordPendingTaskPanelCollapse({ serverId: 'srv-mobile-col', sessionName: 'deck_main', nonce: collapseNonce });
+      act(() => {
+        window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
+      });
+
+      // Panel remains collapsed
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(true);
+
+      // Crucial assertion: a single click on the toggle MUST expand it on first try (not swallowed by unconsumed intent!)
+      fireEvent.click(titlebar.querySelector('.task-pair-status-compact') as HTMLElement);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(true);
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(false);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('wide mobile tablet (820px) main session panel with saved expanded state remains expanded upon delayed mount and does not overwrite storage', async () => {
+    setDevice('tablet');
+    const host = document.createElement('div');
+    host.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    host.appendChild(titlebar);
+    document.body.appendChild(host);
+    const anchorRef = { current: titlebar };
+    const mountTarget = document.createElement('div');
+    host.appendChild(mountTarget);
+
+    // 1. Target server 'srv-tablet' has saved expanded preference (collapsed: false)
+    writeServerWideChoice({ serverId: 'srv-tablet', mobile: true, collapsed: false });
+    expect(readServerWideChoice({ serverId: 'srv-tablet', mobile: true })).toBe(false);
+
+    // 2. Navigation records pending collapse for srv-tablet:deck_gamma_brain
+    const collapseNonce = 99887;
+    recordPendingTaskPanelCollapse({ serverId: 'srv-tablet', sessionName: 'deck_gamma_brain', nonce: collapseNonce });
+
+    try {
+      // 3. Mount host waiting for delayed snapshot
+      render(
+        <TaskPairStatusPanelHost
+          events={[]}
+          serverId="srv-tablet"
+          sessionName="deck_gamma_brain"
+          mobileAnchorRef={anchorRef}
+        />,
+        { container: mountTarget },
+      );
+
+      // Panel is not active yet
+      expect(host.querySelector('[data-testid="task-pair-status-panel"]')).toBeNull();
+
+      // 4. Delayed snapshot arrives
+      const snapshotDetail = {
+        serverId: 'srv-tablet',
+        tasks: [
+          {
+            taskId: 'tsk_tablet_task',
+            title: 'Tablet Task',
+            updatedAt: 6000,
+            pair: {
+              status: 'working',
+              round: 1,
+              brain: 'deck_gamma_brain',
+              executor: 'deck_sub_exec',
+              auditor: 'deck_sub_aud',
+            },
+          },
+        ],
+      };
+      act(() => {
+        window.dispatchEvent(new CustomEvent('supervision:task-pairs', { detail: snapshotDetail }));
+      });
+
+      // Panel is now mounted!
+      const panel = host.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel).toBeTruthy();
+
+      // Crucial assertion: On 820px tablet main session, panel docks side-by-side and is NOT covering!
+      // It must remain expanded (is-collapsed is false, is-fullscreen is false, is-overlay is false), NOT forced collapsed!
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+      expect(panel.classList.contains('is-fullscreen')).toBe(false);
+      expect(panel.classList.contains('is-overlay')).toBe(false);
+
+      // Crucial assertion: localStorage remains expanded (false), NOT overwritten to true!
+      expect(readServerWideChoice({ serverId: 'srv-tablet', mobile: true })).toBe(false);
+    } finally {
+      host.remove();
+    }
   });
 
   it('formatTaskJumpQuote generates consistent task quote prefix', () => {

@@ -54,9 +54,11 @@ export function recordPendingTaskPanelCollapse(target: {
   };
 }
 
-/** Clear any pending task panel collapse intent. */
-export function clearPendingTaskPanelCollapse(): void {
-  pendingCollapseTarget = null;
+/** Clear any pending task panel collapse intent (optionally matching nonce). */
+export function clearPendingTaskPanelCollapse(nonce?: number): void {
+  if (nonce === undefined || (pendingCollapseTarget && pendingCollapseTarget.nonce === nonce)) {
+    pendingCollapseTarget = null;
+  }
 }
 
 /** Get the currently recorded pending collapse target (if any). */
@@ -85,12 +87,43 @@ export function matchesPendingTaskPanelCollapse(
 }
 
 /**
- * Consume the pending collapse intent if it matches the current server/session and the panel is in a covering layout.
- * Returns true if the panel was collapsed as a result of consuming this intent.
+ * Single source of truth for whether a task pair panel layout is a covering layout
+ * (i.e. obscures the chat composer when open, and should be collapsed when navigating to a task).
+ *
+ * Rules:
+ * - Desktop docked main chat (`!isMobile && !scopeSessionId`): NOT covering (docked side-by-side).
+ * - Wide mobile tablet main chat (`isMobile && isExpandedMobile && !scopeSessionId`): NOT covering (docked side-by-side).
+ * - Narrow mobile phone main chat (`isMobile && !isExpandedMobile && !scopeSessionId`): COVERING (fullscreen overlay).
+ * - Phone scoped sub-session (`isMobile && !isExpandedMobile && scopeSessionId`): COVERING (inline fit).
+ * - Narrow scoped sub-session (`narrowScoped` < 680px): COVERING (overlay).
+ * - Wide desktop scoped sub-session (`!isMobile && !narrowScoped`): NOT covering (docked 300px sidebar).
  */
-export function consumePendingTaskPanelCollapseIfCovering(input: {
+export function isCoveringTaskPairPanelLayout(opts: {
+  isMobile: boolean;
+  isExpandedMobile: boolean;
+  scopeSessionId?: string | null;
+  narrowScoped?: boolean;
+}): boolean {
+  if (!opts.scopeSessionId) {
+    return opts.isMobile && !opts.isExpandedMobile;
+  }
+  if (opts.isMobile) {
+    if (!opts.isExpandedMobile) return true;
+    return Boolean(opts.narrowScoped);
+  }
+  return Boolean(opts.narrowScoped);
+}
+
+/**
+ * Consume the pending collapse intent if it matches the current server/session and nonce.
+ * If isCovering is true, executes onCollapse().
+ * In all matching cases (even if not covering or already collapsed), clears the pending collapse target
+ * so the intent is never left unconsumed to swallow a subsequent user expand click.
+ */
+export function consumePendingTaskPanelCollapse(input: {
   serverId?: string | null;
   sessionName?: string | null;
+  nonce?: number;
   isCovering: boolean;
   onCollapse: () => void;
 }): boolean {
@@ -98,12 +131,26 @@ export function consumePendingTaskPanelCollapseIfCovering(input: {
   if (!matchesPendingTaskPanelCollapse(pendingCollapseTarget, input.serverId, input.sessionName)) {
     return false;
   }
-  if (!input.isCovering) {
+  if (input.nonce !== undefined && pendingCollapseTarget.nonce !== input.nonce) {
     return false;
   }
   pendingCollapseTarget = null;
-  input.onCollapse();
+  if (input.isCovering) {
+    input.onCollapse();
+  }
   return true;
+}
+
+/**
+ * Backward compatibility wrapper.
+ */
+export function consumePendingTaskPanelCollapseIfCovering(input: {
+  serverId?: string | null;
+  sessionName?: string | null;
+  isCovering: boolean;
+  onCollapse: () => void;
+}): boolean {
+  return consumePendingTaskPanelCollapse(input);
 }
 
 /**
