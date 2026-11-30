@@ -154,6 +154,7 @@ function parseUntruncatedTextAudit(rawText: string): {
   let sawEmptyHeaderField = false;
   let inCodeFence = false;
   let inNonFindingSection = false;
+  let indentedNonFindingParentSpaces: number | null = null;
   let topLevelSection: 'summary' | 'reason' | 'nextStep' | null = null;
   let summary: string | undefined;
   const reasons: string[] = [];
@@ -183,11 +184,17 @@ function parseUntruncatedTextAudit(rawText: string): {
     if (!line) {
       // Preserve paragraph boundaries inside active findings/fields instead of dropping subsequent paragraphs.
       pendingBlankLine = true;
+      indentedNonFindingParentSpaces = null;
       if (!inNonFindingSection) topLevelSection = null;
       continue;
     }
 
     const leadingSpaces = rawLine.match(/^([ \t]*)/u)?.[1].replace(/\t/gu, '  ').length ?? 0;
+    if (indentedNonFindingParentSpaces !== null && leadingSpaces <= indentedNonFindingParentSpaces) {
+      indentedNonFindingParentSpaces = null;
+      if (!inNonFindingSection) topLevelSection = null;
+    }
+    const suppressFindings = inNonFindingSection || indentedNonFindingParentSpaces !== null;
 
     const summaryMatch = line.match(AUDIT_SUMMARY_LINE_RE);
     if (summaryMatch) {
@@ -198,6 +205,7 @@ function parseUntruncatedTextAudit(rawText: string): {
       pendingBlankLine = false;
       sawEmptyHeaderField = false;
       inNonFindingSection = false;
+      indentedNonFindingParentSpaces = null;
       topLevelSection = 'summary';
       continue;
     }
@@ -210,6 +218,7 @@ function parseUntruncatedTextAudit(rawText: string): {
         pendingBlankLine = false;
         sawEmptyHeaderField = false;
         inNonFindingSection = false;
+        indentedNonFindingParentSpaces = null;
         topLevelSection = null;
         if (sectionInfo.isHeading) proseLines.push(sectionInfo.key);
         continue;
@@ -220,6 +229,7 @@ function parseUntruncatedTextAudit(rawText: string): {
         pendingBlankLine = false;
         sawEmptyHeaderField = false;
         inNonFindingSection = true;
+        indentedNonFindingParentSpaces = null;
         topLevelSection = sectionInfo.section === 'nextStep'
           ? 'nextStep'
           : sectionInfo.section === 'summary'
@@ -228,18 +238,18 @@ function parseUntruncatedTextAudit(rawText: string): {
         if (sectionInfo.isHeading) proseLines.push(sectionInfo.key);
         continue;
       }
-      if (sectionInfo.kind === 'rule' || inNonFindingSection) {
+      if (sectionInfo.kind === 'rule' || suppressFindings) {
         current = undefined;
         currentField = undefined;
         pendingBlankLine = false;
         sawEmptyHeaderField = false;
-        topLevelSection = null;
+        if (!suppressFindings) topLevelSection = null;
         if (sectionInfo.kind === 'other_heading') proseLines.push(sectionInfo.key);
         continue;
       }
     }
 
-    if (!inNonFindingSection) {
+    if (!suppressFindings) {
       const taggedMatch = line.match(AUDIT_TAGGED_FINDING_RE);
       const bareMatch = taggedMatch ? null : line.match(AUDIT_BARE_FINDING_RE);
       if (taggedMatch || bareMatch) {
@@ -279,8 +289,10 @@ function parseUntruncatedTextAudit(rawText: string): {
         sawEmptyHeaderField = false;
         if (!cleanVal) {
           inNonFindingSection = true;
+          indentedNonFindingParentSpaces = null;
           topLevelSection = 'nextStep';
         } else {
+          indentedNonFindingParentSpaces = leadingSpaces;
           topLevelSection = null;
         }
         continue;
@@ -299,14 +311,19 @@ function parseUntruncatedTextAudit(rawText: string): {
         currentField = undefined;
         pendingBlankLine = false;
         sawEmptyHeaderField = false;
-        if (!cleanVal) inNonFindingSection = true;
+        if (!cleanVal) {
+          inNonFindingSection = true;
+          indentedNonFindingParentSpaces = null;
+        } else {
+          indentedNonFindingParentSpaces = leadingSpaces;
+        }
         topLevelSection = null;
         continue;
       }
     }
 
     const numMatch = line.match(AUDIT_NUMBERED_ITEM_RE);
-    if (numMatch && !inNonFindingSection) {
+    if (numMatch && !suppressFindings) {
       const isNestedSubStep = Boolean(
         current
         && currentField
@@ -330,7 +347,7 @@ function parseUntruncatedTextAudit(rawText: string): {
     }
 
     const bulletMatch = line.match(AUDIT_BULLET_ITEM_RE);
-    if (bulletMatch && !inNonFindingSection) {
+    if (bulletMatch && !suppressFindings) {
       const isNestedBullet = Boolean(
         current
         && currentField

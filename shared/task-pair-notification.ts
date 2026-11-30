@@ -202,6 +202,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
   let current: TaskPairAuditFinding | undefined;
   let currentField: keyof TaskPairAuditFinding | undefined;
   let inNonFindingSection = false;
+  let indentedNonFindingParentSpaces: number | null = null;
   let topLevelSection: 'validation' | 'nextStep' | null = null;
   let summary: string | undefined;
   const validation: string[] = [];
@@ -212,15 +213,23 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
     const line = rawLine.trim();
     if (!line) {
       currentField = undefined;
+      indentedNonFindingParentSpaces = null;
       if (!inNonFindingSection) topLevelSection = null;
       continue;
     }
+    const leadingSpaces = rawLine.match(/^([ \t]*)/u)?.[1].replace(/\t/gu, '  ').length ?? 0;
+    if (indentedNonFindingParentSpaces !== null && leadingSpaces <= indentedNonFindingParentSpaces) {
+      indentedNonFindingParentSpaces = null;
+      if (!inNonFindingSection) topLevelSection = null;
+    }
+    const suppressFindings = inNonFindingSection || indentedNonFindingParentSpaces !== null;
     const summaryMatch = line.match(SUMMARY_RE);
     if (summaryMatch) {
       summary = cleanDetailText(summaryMatch[1]);
       current = undefined;
       currentField = undefined;
       inNonFindingSection = false;
+      indentedNonFindingParentSpaces = null;
       topLevelSection = null;
       continue;
     }
@@ -228,6 +237,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
     if (sectionInfo) {
       if (sectionInfo.kind === 'finding') {
         inNonFindingSection = false;
+        indentedNonFindingParentSpaces = null;
         topLevelSection = null;
         current = undefined;
         currentField = undefined;
@@ -235,6 +245,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
       }
       if (sectionInfo.kind === 'non_finding') {
         inNonFindingSection = true;
+        indentedNonFindingParentSpaces = null;
         topLevelSection = sectionInfo.section === 'validation'
           ? 'validation'
           : sectionInfo.section === 'nextStep'
@@ -244,7 +255,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
         currentField = undefined;
         continue;
       }
-      if (sectionInfo.kind === 'rule' || inNonFindingSection) {
+      if (sectionInfo.kind === 'rule' || suppressFindings) {
         current = undefined;
         currentField = undefined;
         if (sectionInfo.kind === 'other_heading') {
@@ -258,7 +269,7 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
         continue;
       }
     }
-    if (!inNonFindingSection) {
+    if (!suppressFindings) {
       const findingMatch = line.match(FINDING_RE);
       const bareMatch = findingMatch ? null : line.match(BARE_FINDING_RE);
       const findingWord = (findingMatch || bareMatch) ? null : line.match(FINDING_WORD_RE);
@@ -288,9 +299,11 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
         currentField = undefined;
         if (value.trim()) {
           validation.push(value);
-          topLevelSection = null;
+          indentedNonFindingParentSpaces = leadingSpaces;
+          topLevelSection = 'validation';
         } else {
           inNonFindingSection = true;
+          indentedNonFindingParentSpaces = null;
           topLevelSection = 'validation';
         }
       } else if (/next step|下一步/iu.test(label)) {
@@ -298,14 +311,17 @@ export function parseTaskPairAuditDetails(text: unknown): TaskPairAuditDetails |
         currentField = undefined;
         if (value.trim()) {
           nextSteps.push(value);
-          topLevelSection = null;
+          indentedNonFindingParentSpaces = leadingSpaces;
+          topLevelSection = 'nextStep';
         } else {
           inNonFindingSection = true;
+          indentedNonFindingParentSpaces = null;
           topLevelSection = 'nextStep';
         }
       } else if (/reason|why|原因|返工原因|未通过原因|主要问题|审计意见|返工意见|审查意见/iu.test(label)) {
         current = undefined;
         currentField = undefined;
+        indentedNonFindingParentSpaces = null;
         topLevelSection = null;
         if (value.trim()) reasons.push(value);
       }

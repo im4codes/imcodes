@@ -395,6 +395,29 @@ describe('pair prompt consistency regressions', () => {
       turnText: '- [P0] Missing guard\nProposal:\n1. Add positive check.\n2. Add causal unit test.',
     });
     expect(multilineTextProposal.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(false);
+
+    const tradeoffsOnlyStructured = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'mcp',
+      turnText: '- [P0] Missing guard\n  Trade-offs: Requires a restart.',
+      structuredAuditDetails: {
+        findings: [{ severity: 'P0', summary: 'Missing guard', tradeoffs: 'Requires a restart.' }],
+      },
+    });
+    expect(tradeoffsOnlyStructured.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
+
+    const evidenceOnlyText = applyTaskPairMarker(pair, verdict, {
+      writer: pair.auditor!,
+      fallbackBrain: pair.brain,
+      now: 2,
+      source: 'marker',
+      turnText: '- [P0] Missing guard\nEvidence: No proposed fix was provided.\n  Continuation also lacks a suggested approach.',
+    });
+    expect(evidenceOnlyText.intents.some((intent) => intent.kind === 'auditor_proposal_nudge')).toBe(true);
+    expect(hasAuditorProposal('Evidence: No proposed fix was provided.')).toBe(false);
+    expect(hasAuditorProposal('Trade-offs: Requires a restart.')).toBe(false);
   });
 
   it('preserves blocking Location and Proposal in buildReworkNoticeMessage even when Evidence is huge', () => {

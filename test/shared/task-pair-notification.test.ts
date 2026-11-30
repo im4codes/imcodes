@@ -393,5 +393,34 @@ describe('multi-pair aggregate Brain digest notices', () => {
       expect(parsed?.[expectedField]).toBeDefined();
     }
   });
+
+  it('ignores indented sub-items under inline Validation/Tests/Next steps lead-ins while parsing following top-level P0 findings', () => {
+    for (const [leadIn, expectedField] of [
+      ['Validation: The following checks passed.', 'validation'],
+      ['Tests: Ran the following checks.', 'validation'],
+      ['Next steps: Track the following actions.', 'nextStep'],
+    ] as const) {
+      const onlyIndented = parseTaskPairAuditDetails([
+        leadIn,
+        '  - (P0) Existing login smoke passed',
+        '  ### 【P0-1】 Nested verification heading',
+      ].join('\n'));
+      expect(onlyIndented?.findings ?? []).toEqual([]);
+      expect(onlyIndented?.[expectedField]).toContain('Existing login smoke passed');
+
+      const withTopLevel = parseTaskPairAuditDetails([
+        leadIn,
+        '  - (P0) Existing login smoke passed',
+        '- [P0] Top-level defect after indented item',
+        'Proposal: Resolve top-level defect.',
+      ].join('\n'));
+      expect(withTopLevel?.findings).toHaveLength(1);
+      expect(withTopLevel?.findings[0]).toMatchObject({
+        severity: 'P0',
+        summary: 'Top-level defect after indented item',
+        proposal: 'Resolve top-level defect.',
+      });
+    }
+  });
 });
 

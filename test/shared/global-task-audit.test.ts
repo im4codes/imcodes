@@ -708,4 +708,50 @@ describe('global task structured audit summary & extraction', () => {
       });
     }
   });
+
+  it('skips indented child items under inline Validation/Tests/Next steps lead-ins while keeping subsequent top-level findings', () => {
+    for (const leadIn of [
+      'Validation: The following checks passed.',
+      'Tests: Ran the following checks.',
+      'Next steps: Track the following follow-ups.',
+    ]) {
+      const onlyIndented = [
+        leadIn,
+        '  - (P0) Existing login smoke passed',
+        '  ### 【P0-1】 Nested verification heading',
+      ].join('\n');
+      const passClean = extractAuditFindingsFromVerdict({
+        verb: 'PASS',
+        counts: { P0: 0, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        noticeText: onlyIndented,
+        fullNoticeText: onlyIndented,
+        auditDetails: parseTaskPairAuditDetails(onlyIndented),
+      }, ['P0']);
+      expect(passClean?.findings).toEqual([]);
+
+      const withTopLevelAfter = [
+        leadIn,
+        '  - (P0) Existing login smoke passed',
+        '- [P0] Top-level blocking finding immediately after indented validation',
+        'Proposal: Fix the top-level invariant.',
+      ].join('\n');
+      const reworkExtracted = extractAuditFindingsFromVerdict({
+        verb: 'REWORK',
+        counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+        judgement: 'consistent',
+        round: 1,
+        noticeText: withTopLevelAfter,
+        fullNoticeText: withTopLevelAfter,
+        auditDetails: parseTaskPairAuditDetails(withTopLevelAfter),
+      }, ['P0']);
+      expect(reworkExtracted?.findings).toHaveLength(1);
+      expect(reworkExtracted?.findings[0]).toMatchObject({
+        severity: 'P0',
+        blocking: true,
+        summary: 'Top-level blocking finding immediately after indented validation',
+      });
+    }
+  });
 });
