@@ -369,6 +369,7 @@ function createRelationalTestState() {
   ];
 
   const recordedQueries: Array<{ sql: string; params: unknown[] }> = [];
+  let onQueryHook: ((sql: string, params: unknown[]) => void) | null = null;
 
   const getAncestors = (teamId: string): string[] => {
     const out: string[] = [];
@@ -462,6 +463,7 @@ function createRelationalTestState() {
   const queryImpl = async <T = Record<string, unknown>>(rawSql: string, params: unknown[] = []): Promise<T[]> => {
     const sql = rawSql.replace(/\s+/g, ' ').trim();
     recordedQueries.push({ sql, params });
+    if (onQueryHook) onQueryHook(sql, params);
 
     if (sql.includes('FROM team_members tm') && sql.includes('JOIN teams t') && sql.includes('WHERE tm.user_id = $1')) {
       const userId = params[0] as string;
@@ -719,6 +721,46 @@ function createRelationalTestState() {
       return [...srv, ...sess] as unknown as T[];
     }
 
+    if (sql.includes('SELECT DISTINCT j.id FROM cron_jobs j')) {
+      if (sql.includes('AND p.server_id = $1')) {
+        const serverId = params[0] as string;
+        const userId = params[1] as string;
+        const ids = [...new Set(
+          cronProvenance
+            .filter((p) => p.server_id === serverId && p.creator_user_id === userId && p.shared)
+            .filter((p) => {
+              const job = cronJobs.get(p.job_id);
+              return Boolean(job && (job.status === 'active' || job.status === 'idle'));
+            })
+            .map((p) => p.job_id),
+        )];
+        return ids.map((id) => ({ id })) as unknown as T[];
+      }
+      const teamIds = (params[0] as string[]) ?? [];
+      const userId = params[1] as string;
+      const ids = [...new Set(
+        cronProvenance
+          .filter((p) => p.shared && p.creator_user_id === userId)
+          .filter((p) => machineGroups.some((mg) => mg.server_id === p.server_id && teamIds.includes(mg.team_id)))
+          .filter((p) => {
+            const job = cronJobs.get(p.job_id);
+            return Boolean(job && (job.status === 'active' || job.status === 'idle'));
+          })
+          .map((p) => p.job_id),
+      )];
+      return ids.map((id) => ({ id })) as unknown as T[];
+    }
+
+    if (sql === 'SELECT * FROM cron_jobs WHERE id = $1 FOR UPDATE') {
+      const job = cronJobs.get(params[0] as string);
+      return (job ? [{ ...job }] : []) as unknown as T[];
+    }
+
+    if (sql === 'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE') {
+      const prov = cronProvenance.find((p) => p.job_id === (params[0] as string));
+      return (prov ? [{ creator_user_id: prov.creator_user_id, shared: prov.shared }] : []) as unknown as T[];
+    }
+
     if (sql.includes('SELECT DISTINCT j.*, p.creator_user_id AS prov_creator_user_id, p.shared AS prov_shared FROM cron_jobs j')) {
       if (sql.includes('AND p.server_id = $1')) {
         const serverId = params[0] as string;
@@ -953,6 +995,17 @@ function createRelationalTestState() {
     async execute(sql: string, params: unknown[] = []): Promise<{ changes: number; lastInsertRowid: number }> {
       recordedQueries.push({ sql, params });
       if (sql.includes('UPDATE cron_jobs') && sql.includes("SET status = 'paused'")) {
+        if (sql.includes('WHERE id = $1 AND status IN') || sql.replace(/\s+/g, ' ').includes("WHERE id = $1 AND status IN ('active', 'idle')")) {
+          const jobId = params[0] as string;
+          const now = params[1] as number;
+          const job = cronJobs.get(jobId);
+          if (job && (job.status === 'active' || job.status === 'idle')) {
+            job.status = 'paused';
+            job.updated_at = now;
+            return { changes: 1, lastInsertRowid: 0 };
+          }
+          return { changes: 0, lastInsertRowid: 0 };
+        }
         if (sql.includes('AND id = ANY($1::text[])')) {
           const ids = (params[0] as string[]) ?? [];
           const now = params[1] as number;
@@ -1047,9 +1100,13 @@ function createRelationalTestState() {
     teams,
     teamMembers,
     cronJobs,
+    cronProvenance,
     serverShares,
     sessionShares,
     recordedQueries,
+    setOnQueryHook: (hook: ((sql: string, params: unknown[]) => void) | null) => {
+      onQueryHook = hook;
+    },
     createPlugin,
   };
 }
@@ -1356,6 +1413,112 @@ describe('Enterprise sub-department inheritance hooks', () => {
     await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 7000 });
     expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
     expect(state.cronJobs.get('cron_rd_proj_b')?.status).toBe('paused');
+  });
+
+  it('adds zero extra standard-socket DB queries in public mode, legacy plugins, and standalone tab-share revalidation (Round 2 P0 #1)', async () => {
+    const state = createRelationalTestState();
+    const makeWs = () => ({ readyState: 1, send: vi.fn(), close: vi.fn(), on: vi.fn() });
+    const bridge = WsBridge.get('srv_rd_full');
+    const wsAlice = makeWs();
+    bridge.handleBrowserConnection(wsAlice as never, 'alice', state.db);
+    vi.spyOn(globalTaskHub, 'handleMachineGroupInvalidation').mockResolvedValue();
+
+    // 1. No plugin loaded (public edition): revalidateShareSocketsForUser, revalidateMachineGroupAccess,
+    //    and applyMachineGroupInvalidation execute ZERO standard-socket resolveServerWebSocketAccess queries.
+    __setLoadedEnterpriseServerPluginForTests(null);
+    state.recordedQueries.length = 0;
+    await bridge.revalidateShareSocketsForUser('alice');
+    await bridge.revalidateMachineGroupAccess();
+    await applyMachineGroupInvalidation(state.db, { teamId: 'dept_fe', actorId: 'alice' });
+    expect(state.recordedQueries.some((q) => q.sql.includes('SELECT node_role, user_id,'))).toBe(false);
+
+    // 2. Legacy plugin without resolveEffectiveTeamMemberships: still ZERO extra standard-socket queries.
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'legacy-no-subdept',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
+      registerRoutes: () => {},
+    });
+    state.recordedQueries.length = 0;
+    await bridge.revalidateShareSocketsForUser('alice');
+    await bridge.revalidateMachineGroupAccess();
+    await applyMachineGroupInvalidation(state.db, { teamId: 'dept_fe', actorId: 'alice' });
+    expect(state.recordedQueries.some((q) => q.sql.includes('SELECT node_role, user_id,'))).toBe(false);
+
+    // 3. Even with hierarchy plugin loaded, standalone tab-sharing route call revalidateShareSocketsForUser('alice')
+    //    does NOT trigger standard FULL socket DB queries.
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+    state.recordedQueries.length = 0;
+    await bridge.revalidateShareSocketsForUser('alice');
+    expect(state.recordedQueries.some((q) => q.sql.includes('SELECT node_role, user_id,'))).toBe(false);
+    expect(wsAlice.close).not.toHaveBeenCalled();
+  });
+
+  it('fences standard FULL sockets fail-closed and rejects invalidation on DB error so receipts never ack (Round 2 P0 #2)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+    const makeWs = () => ({ readyState: 1, send: vi.fn(), close: vi.fn(), on: vi.fn() });
+    const bridge = WsBridge.get('srv_rd_full');
+    const wsAlice = makeWs();
+    const wsOwner = makeWs();
+    bridge.handleBrowserConnection(wsAlice as never, 'alice', state.db);
+    bridge.handleBrowserConnection(wsOwner as never, 'owner_rd', state.db);
+    vi.spyOn(globalTaskHub, 'handleMachineGroupInvalidation').mockResolvedValue();
+
+    // Remove alice's last team path, then simulate a transient DB read failure inside resolveServerWebSocketAccess
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_fe' && tm.user_id === 'alice'), 1);
+    state.setOnQueryHook((sql) => {
+      if (sql.includes('SELECT node_role, user_id,')) {
+        throw new Error('simulated_db_failure');
+      }
+    });
+
+    await expect(
+      applyMachineGroupInvalidation(state.db, { teamId: 'dept_fe', actorId: 'alice' }),
+    ).rejects.toThrow('simulated_db_failure');
+
+    // Stale candidate socket was immediately fenced & closed; broadcast cannot reach it; owner socket stays intact.
+    expect(wsAlice.close).toHaveBeenCalledWith(1008, 'machine_group_revalidation_failed');
+    expect(wsOwner.close).not.toHaveBeenCalled();
+    expect(bridge.browserCount).toBe(1);
+    wsAlice.send.mockClear();
+    wsOwner.send.mockClear();
+    bridge.broadcastToBrowsers(JSON.stringify({ type: 'ping' }));
+    expect(wsAlice.send).not.toHaveBeenCalled();
+    expect(wsOwner.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-checks locked cron_jobs + provenance + team_members in tx so concurrent owner takeover or sibling restore is never overwritten (Round 2 P0 #3)', async () => {
+    const state = createRelationalTestState();
+    __setLoadedEnterpriseServerPluginForTests(state.createPlugin());
+
+    // 1. Concurrent owner takeover between candidate query and FOR UPDATE lock (matching cron-api.ts:1001-1012, 1179-1182):
+    //    remove alice from dept_fe, discover candidate cron_rd, then simulate owner taking over and deleting provenance right at lock acquisition.
+    state.teamMembers.splice(state.teamMembers.findIndex((tm) => tm.team_id === 'dept_fe' && tm.user_id === 'alice'), 1);
+    let tookOver = false;
+    state.setOnQueryHook((sql, params) => {
+      if (!tookOver && sql === 'SELECT * FROM cron_jobs WHERE id = $1 FOR UPDATE' && params[0] === 'cron_rd') {
+        tookOver = true;
+        const idx = state.cronProvenance.findIndex((p) => p.job_id === 'cron_rd');
+        if (idx >= 0) state.cronProvenance.splice(idx, 1);
+      }
+    });
+    await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 8000 });
+    expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
+    expect(state.cronJobs.get('cron_fe')?.status).toBe('paused');
+
+    // 2. Concurrent sibling team restoration right before/during lock acquisition:
+    //    restore cron_rd shared provenance and revoke dept_fe, then inject sibling dept_be membership at FOR UPDATE lock time.
+    state.setOnQueryHook(null);
+    state.cronProvenance.push({ job_id: 'cron_rd', server_id: 'srv_rd_full', creator_user_id: 'alice', shared: true });
+    let siblingRestored = false;
+    state.setOnQueryHook((sql, params) => {
+      if (!siblingRestored && sql === 'SELECT * FROM cron_jobs WHERE id = $1 FOR UPDATE' && params[0] === 'cron_rd') {
+        siblingRestored = true;
+        state.teamMembers.push({ team_id: 'dept_be', user_id: 'alice', role: 'member' });
+      }
+    });
+    await pauseRevokedSharedCronJobs(state.db, { teamId: 'dept_fe', userId: 'alice', now: 9000 });
+    expect(state.cronJobs.get('cron_rd')?.status).toBe('active');
   });
 
   it('enriches GET /api/team via plugin and stays unchanged in public edition', async () => {

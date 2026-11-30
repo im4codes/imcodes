@@ -16,8 +16,44 @@ import {
   isExternalCliRestrictedPersistedCronAction,
 } from '../../../shared/cron-types.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../../shared/imcodes-send.js';
+import { expandTeamWithDescendants } from '../security/effective-team-membership.js';
 
 export type CronProvenanceRow = { creator_user_id: string; shared: boolean };
+
+export async function lockSharedAuthorizationRowsForClaim(
+  tx: Database,
+  serverId: string,
+  userIds: string[],
+): Promise<void> {
+  if (userIds.length === 0 || typeof (tx as { query?: unknown })?.query !== 'function') return;
+  await tx.query(
+    'SELECT id FROM server_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
+    [serverId, userIds],
+  );
+  await tx.query(
+    'SELECT id FROM session_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
+    [serverId, userIds],
+  );
+  await tx.query(
+    'SELECT id FROM sub_session_shares WHERE server_id = $1 AND target_user_id = ANY($2::text[]) FOR SHARE',
+    [serverId, userIds],
+  );
+  // Lock machine_groups first, then team_members, matching the global claim lock order after *_shares.
+  const groupRows = await tx.query<{ team_id?: string }>(
+    'SELECT team_id FROM machine_groups WHERE server_id = $1 FOR SHARE',
+    [serverId],
+  );
+  const teamIds = Array.isArray(groupRows)
+    ? [...new Set(groupRows.map((row) => row.team_id).filter((id): id is string => typeof id === 'string' && id.length > 0))]
+    : [];
+  if (teamIds.length > 0) {
+    const lockTeamIds = await expandTeamWithDescendants(tx, teamIds);
+    await tx.query(
+      'SELECT team_id, user_id FROM team_members WHERE team_id = ANY($1::text[]) AND user_id = ANY($2::text[]) FOR SHARE',
+      [lockTeamIds, userIds],
+    );
+  }
+}
 
 export type SharedCronDispatchAuth =
   | { authorized: false }

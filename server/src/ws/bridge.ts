@@ -7520,16 +7520,12 @@ export class WsBridge {
     }
   }
 
-  /** A node's group association changed: revoke lost reads and standard sockets immediately, preserving other live coverage. */
-  async revalidateMachineGroupAccess(dbOverride?: Database): Promise<void> {
-    await Promise.all([
-      this.controlledBrowserReads.revalidate(),
-      this.remoteDesktopRouter.revalidateUser(),
-      this.revalidateStandardBrowserSockets(undefined, dbOverride),
-    ]);
+  /** A node's group association changed: revoke lost reads immediately, preserving other live coverage. */
+  async revalidateMachineGroupAccess(): Promise<void> {
+    await Promise.all([this.controlledBrowserReads.revalidate(), this.remoteDesktopRouter.revalidateUser()]);
   }
 
-  async revalidateShareSocketsForUser(userId: string, dbOverride?: Database): Promise<void> {
+  async revalidateShareSocketsForUser(userId: string): Promise<void> {
     // Synchronous, before any await: from here no socket's cached coverage serves a command.
     this.shareCoverageEpoch += 1;
     // Controlled-node desktop sessions use the same server_shares grant but are
@@ -7542,12 +7538,17 @@ export class WsBridge {
     await Promise.all([
       remoteDesktopRevalidation,
       this.controlledBrowserReads.revalidate(userId),
-      this.revalidateStandardBrowserSockets(userId, dbOverride),
       ...sockets.map((ws) => this.revalidateShareSocket(ws)),
     ]);
   }
 
-  private async revalidateStandardBrowserSockets(userId?: string, dbOverride?: Database): Promise<void> {
+  /**
+   * Revalidate ordinary non-share FULL browser sockets against live server WS access.
+   * Used only on machine-group invalidation when hierarchical team membership hooks are active.
+   * On DB lookup failure, fences every affected user's candidate sockets before rethrowing so
+   * stale sockets cannot keep receiving broadcasts and durable invalidation is never receipted.
+   */
+  async revalidateStandardBrowserSockets(userId?: string, dbOverride?: Database): Promise<void> {
     const activeDb = dbOverride ?? this.db;
     if (!activeDb) return;
     const candidates: Array<{ ws: WebSocket; userId: string }> = [];
@@ -7561,12 +7562,20 @@ export class WsBridge {
     }
     if (candidates.length === 0) return;
     const uniqueUsers = [...new Set(candidates.map((entry) => entry.userId))];
+    let firstFailure: unknown = null;
     for (const uid of uniqueUsers) {
       let access: Awaited<ReturnType<typeof resolveServerWebSocketAccess>>;
       try {
         access = await resolveServerWebSocketAccess(activeDb, this.serverId, uid);
       } catch (err) {
-        logger.warn({ err, serverId: this.serverId, userId: uid }, 'Standard browser WS revalidation failed');
+        logger.warn({ err, serverId: this.serverId, userId: uid }, 'Standard browser WS revalidation failed; fencing candidate sockets');
+        if (firstFailure === null) firstFailure = err;
+        for (const entry of candidates) {
+          if (entry.userId !== uid) continue;
+          if (this.browserUserIds.get(entry.ws) !== uid) continue;
+          this.cleanupBrowserSocket(entry.ws);
+          try { entry.ws.close(1008, 'machine_group_revalidation_failed'); } catch { /* ignore */ }
+        }
         continue;
       }
       if (access) continue;
@@ -7576,6 +7585,9 @@ export class WsBridge {
         this.cleanupBrowserSocket(entry.ws);
         try { entry.ws.close(1008, 'machine_group_revoked'); } catch { /* ignore */ }
       }
+    }
+    if (firstFailure !== null) {
+      throw firstFailure;
     }
   }
 

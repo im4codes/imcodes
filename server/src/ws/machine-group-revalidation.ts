@@ -6,6 +6,7 @@ import type { MachineGroupInvalidationScope } from '../../../shared/machine-grou
 import {
   collectMachineGroupScopeTeamIds,
   expandTeamWithAncestors,
+  isEffectiveTeamMembershipPluginActive,
 } from '../security/effective-team-membership.js';
 
 /** Only this pod's existing bridges, for targets actually associated with the changed group. */
@@ -24,10 +25,14 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
       )).map((row) => row.server_id);
     }
   }
+  const revalidateStandard = isEffectiveTeamMembershipPluginActive();
   await Promise.all([
     ...targets.map((serverId) => scope.actorId
-      ? WsBridge.find(serverId)?.revalidateShareSocketsForUser(scope.actorId, db)
-      : WsBridge.find(serverId)?.revalidateMachineGroupAccess(db)),
+      ? WsBridge.find(serverId)?.revalidateShareSocketsForUser(scope.actorId)
+      : WsBridge.find(serverId)?.revalidateMachineGroupAccess()),
+    ...(revalidateStandard
+      ? targets.map((serverId) => WsBridge.find(serverId)?.revalidateStandardBrowserSockets(scope.actorId, db))
+      : []),
     globalTaskHub.handleMachineGroupInvalidation(db, scope),
   ]);
 }

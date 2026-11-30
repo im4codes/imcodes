@@ -1,6 +1,9 @@
 import type { Database } from '../db/client.js';
 import type { DbCronJob } from '../db/queries.js';
-import { verifySharedCronCreatorStillAuthorized } from '../cron/shared-cron-auth.js';
+import {
+  lockSharedAuthorizationRowsForClaim,
+  verifySharedCronCreatorStillAuthorized,
+} from '../cron/shared-cron-auth.js';
 import {
   expandTeamWithAncestors,
   expandTeamWithDescendants,
@@ -143,42 +146,66 @@ export async function isWholeServerShareUser(
   return Boolean(rows?.[0]?.shared);
 }
 
-type CandidateSharedCronJobRow = DbCronJob & {
-  prov_creator_user_id: string;
-  prov_shared: boolean;
-};
-
 async function pauseUnauthorizedSharedCronCandidates(
   db: Database,
-  candidates: CandidateSharedCronJobRow[],
+  candidateJobIds: string[],
+  expectedCreatorUserId: string,
   now: number,
 ): Promise<void> {
-  if (!Array.isArray(candidates) || candidates.length === 0) return;
-  const jobIdsToPause: string[] = [];
-  for (const row of candidates) {
+  const uniqueIds = [...new Set(candidateJobIds.filter((id) => typeof id === 'string' && id.length > 0))];
+  if (uniqueIds.length === 0) return;
+
+  const pauseSingleJob = async (tx: Database, jobId: string): Promise<void> => {
+    // Follow the canonical cron write lock order: cron_jobs FOR UPDATE -> cron_job_provenance FOR UPDATE -> *_shares -> machine_groups -> team_members FOR SHARE.
+    const lockedJob = typeof (tx as { queryOne?: unknown })?.queryOne === 'function'
+      ? await tx.queryOne<DbCronJob>('SELECT * FROM cron_jobs WHERE id = $1 FOR UPDATE', [jobId])
+      : null;
+    if (!lockedJob || (lockedJob.status !== 'active' && lockedJob.status !== 'idle')) {
+      return;
+    }
+    const lockedProv = await tx.queryOne<{ creator_user_id: string; shared: boolean }>(
+      'SELECT creator_user_id, shared FROM cron_job_provenance WHERE job_id = $1 FOR UPDATE',
+      [jobId],
+    );
+    if (
+      !lockedProv
+      || !lockedProv.shared
+      || lockedProv.creator_user_id !== expectedCreatorUserId
+      || lockedProv.creator_user_id === lockedJob.user_id
+    ) {
+      return;
+    }
+    await lockSharedAuthorizationRowsForClaim(tx, lockedJob.server_id, [expectedCreatorUserId]);
     const auth = await verifySharedCronCreatorStillAuthorized(
-      db,
-      row,
+      tx,
+      lockedJob,
       now,
       {
-        creator_user_id: row.prov_creator_user_id,
-        shared: Boolean(row.prov_shared),
+        creator_user_id: lockedProv.creator_user_id,
+        shared: Boolean(lockedProv.shared),
       },
       { isWholeServerShareUser },
     );
-    if (!auth.authorized) {
-      jobIdsToPause.push(row.id);
+    if (auth.authorized) {
+      return;
+    }
+    await tx.execute(
+      `UPDATE cron_jobs
+          SET status = 'paused',
+              updated_at = $2
+        WHERE id = $1
+          AND status IN ('active', 'idle')`,
+      [jobId, now],
+    );
+  };
+
+  for (const jobId of uniqueIds) {
+    if (typeof (db as { transaction?: unknown })?.transaction === 'function') {
+      await db.transaction(async (tx) => pauseSingleJob(tx, jobId));
+    } else {
+      await pauseSingleJob(db, jobId);
     }
   }
-  if (jobIdsToPause.length === 0) return;
-  await db.execute(
-    `UPDATE cron_jobs
-        SET status = 'paused',
-            updated_at = $2
-      WHERE status IN ('active', 'idle')
-        AND id = ANY($1::text[])`,
-    [jobIdsToPause, now],
-  );
 }
 
 /**
@@ -195,8 +222,8 @@ export async function pauseRevokedSharedCronJobs(
 
   if (input.serverId && input.userId) {
     if (enterpriseHooksActive && typeof (db as { query?: unknown })?.query === 'function') {
-      const candidates = await db.query<CandidateSharedCronJobRow>(
-        `SELECT DISTINCT j.*, p.creator_user_id AS prov_creator_user_id, p.shared AS prov_shared
+      const candidates = await db.query<{ id: string }>(
+        `SELECT DISTINCT j.id
            FROM cron_jobs j
            JOIN cron_job_provenance p ON p.job_id = j.id
           WHERE j.status IN ('active', 'idle')
@@ -205,7 +232,7 @@ export async function pauseRevokedSharedCronJobs(
             AND p.shared = TRUE`,
         [input.serverId, input.userId],
       );
-      await pauseUnauthorizedSharedCronCandidates(db, candidates, now);
+      await pauseUnauthorizedSharedCronCandidates(db, candidates.map((row) => row.id), input.userId, now);
       return;
     }
     await db.execute(
@@ -227,8 +254,8 @@ export async function pauseRevokedSharedCronJobs(
   if (revokedTeamIds.length > 0 && input.userId) {
     if (enterpriseHooksActive) {
       const expandedRevokedTeamIds = await expandTeamWithAncestors(db, revokedTeamIds);
-      const candidates = await db.query<CandidateSharedCronJobRow>(
-        `SELECT DISTINCT j.*, p.creator_user_id AS prov_creator_user_id, p.shared AS prov_shared
+      const candidates = await db.query<{ id: string }>(
+        `SELECT DISTINCT j.id
            FROM cron_jobs j
            JOIN cron_job_provenance p ON p.job_id = j.id
            JOIN machine_groups mg ON mg.server_id = p.server_id
@@ -238,7 +265,7 @@ export async function pauseRevokedSharedCronJobs(
             AND p.shared = TRUE`,
         [expandedRevokedTeamIds, input.userId],
       );
-      await pauseUnauthorizedSharedCronCandidates(db, candidates, now);
+      await pauseUnauthorizedSharedCronCandidates(db, candidates.map((row) => row.id), input.userId, now);
       return;
     }
     await db.execute(
