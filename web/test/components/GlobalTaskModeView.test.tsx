@@ -4116,4 +4116,267 @@ describe('GlobalTaskModeView', () => {
     const sendCalls = fetchSpy.mock.calls.filter(([input]) => String(input).includes('/session/send'));
     expect(sendCalls).toEqual([]);
   });
+
+  it('updates open context menu on role downgrade, closes stale close-confirm and brief modal on revocation, and ignores out-of-scope UPSERTs (R3 P0-2)', async () => {
+    const { clearGlobalTaskModeSessionState } = await import('../../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    fetchSpy.mockClear();
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          { id: 'srv-a', name: 'Server A', online: true, accessScope: 'owner', shareRole: 'owner' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_a_brain',
+            projectName: 'proj-a',
+            label: 'Alpha',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_b_brain',
+            projectName: 'proj-b',
+            label: 'Beta',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-a',
+            brainSession: 'deck_a_brain',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_a_open',
+            title: 'Task Alpha',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-b',
+            brainSession: 'deck_b_brain',
+            brainLabel: 'Beta',
+            taskId: 'tsk_b_revoke',
+            title: 'Task Beta',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 0, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 500,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'owner',
+            shareRole: 'owner',
+          },
+        ],
+      });
+    });
+
+    // 1) Open context menu on owner task tsk_a_open (Cancel visible) -> downgrade srv-a to participant -> Cancel vanishes while Reply stays!
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_a_open'), { clientX: 50, clientY: 50 });
+    expect(screen.getByTestId('task-mode-ctx-cancel-tsk_a_open')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-ctx-reply-tsk_a_open')).toBeTruthy();
+
+    // Also open Close Confirm on tsk_a_open, then downgrade owner -> participant: Confirm dialog closes immediately!
+    fireEvent.click(screen.getByTestId('task-mode-ctx-cancel-tsk_a_open'));
+    expect(screen.getByTestId('task-pair-close-confirm-dialog')).toBeTruthy();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 1_000,
+        servers: [
+          { id: 'srv-a', name: 'Server A', online: true, accessScope: 'server_share', shareRole: 'participant' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_a_brain',
+            projectName: 'proj-a',
+            label: 'Alpha',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_b_brain',
+            projectName: 'proj-b',
+            label: 'Beta',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-a',
+            brainSession: 'deck_a_brain',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_a_open',
+            title: 'Task Alpha',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-b',
+            brainSession: 'deck_b_brain',
+            brainLabel: 'Beta',
+            taskId: 'tsk_b_revoke',
+            title: 'Task Beta',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 0, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 500,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId('task-pair-close-confirm-dialog')).toBeNull());
+    // Re-open context menu as participant: Reply still works (positive control), Cancel stays absent
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_a_open'), { clientX: 50, clientY: 50 });
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_a_open')).toBeNull();
+    expect(screen.getByTestId('task-mode-ctx-reply-tsk_a_open')).toBeTruthy();
+
+    // 2) Open Brief Modal on tsk_b_revoke, then narrow access to session_share [deck_a_brain] only -> Brief Modal closes & stale UPSERT is dropped!
+    fireEvent.click(screen.getByTestId('task-mode-brief-btn-tsk_b_revoke'));
+    expect(screen.getByTestId('global-task-brief-hud')).toBeTruthy();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now + 2_000,
+        servers: [
+          { id: 'srv-a', name: 'Server A', online: true, accessScope: 'session_share', shareRole: 'participant' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            sessionName: 'deck_a_brain',
+            projectName: 'proj-a',
+            label: 'Alpha',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-a',
+            serverName: 'Server A',
+            serverOnline: true,
+            projectName: 'proj-a',
+            brainSession: 'deck_a_brain',
+            brainLabel: 'Alpha',
+            taskId: 'tsk_a_open',
+            title: 'Task Alpha',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: now - 5_000,
+            updatedAt: now - 1_000,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(screen.queryByTestId('global-task-brief-hud')).toBeNull());
+    // Out-of-scope UPSERT for deck_b_brain MUST NOT re-add tsk_b_revoke!
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-a',
+          serverName: 'Server A',
+          serverOnline: true,
+          projectName: 'proj-b',
+          brainSession: 'deck_b_brain',
+          brainLabel: 'Beta',
+          taskId: 'tsk_b_revoke',
+          title: 'Task Beta',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 2, implemented: 0, audited: 0 },
+          createdAt: now - 5_000,
+          updatedAt: now + 3_000,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      });
+    });
+    expect(screen.queryByTestId('task-mode-card-tsk_b_revoke')).toBeNull();
+    expect(screen.getByTestId('task-mode-card-tsk_a_open')).toBeTruthy();
+    expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes('/task-pairs/') && String(u).includes('/close'))).toEqual([]);
+  });
 });

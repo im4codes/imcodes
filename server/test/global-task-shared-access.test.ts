@@ -1588,4 +1588,240 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     expect(httpSnap.stats?.m1.completedCount).toBe(56);
     expect(httpSnap.brains.map((b) => b.sessionName).sort()).toEqual(['deck_projA_brain', 'deck_projB_brain', 'deck_projC_brain']);
   });
+
+  it('guards final snapshot & UPSERT sends with expiry/generation fences without cancelling in-flight filter/revocation snapshots (R3 P0-1)', async () => {
+    const baseNow = 1_760_000_000_000;
+    vi.useFakeTimers({ now: baseNow });
+    try {
+      // Part A: Initial snapshot whose DB query crosses natural TTL expiry MUST be rejected (not committed) even without an expiry timer!
+      memDb.sessionShares = [
+        {
+          id: 'shr-exp-inflight',
+          server_id: 'srv-full',
+          session_name: 'deck_projA_brain',
+          target_user_id: 'member-proj-part',
+          role: 'participant',
+          created_by: 'owner-1',
+          created_at: baseNow - 1_000,
+          expires_at: baseNow + 2_000,
+          revoked_at: null,
+        },
+      ];
+      let releaseSlowSnap!: () => void;
+      let holdFirstSummary = true;
+      const baseQuery = db.query.bind(db);
+      const expiringDb: Database = {
+        ...db,
+        query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+          if (holdFirstSummary && sql.toLowerCase().includes('from global_task_pair_summaries') && sql.toLowerCase().includes('is_terminal = false')) {
+            holdFirstSummary = false;
+            await new Promise<void>((resolve) => { releaseSlowSnap = resolve; });
+          }
+          return baseQuery<T>(sql, params);
+        },
+      };
+      const expHub = new GlobalTaskHub();
+      const expFrames: GlobalTaskServerFrame[] = [];
+      const pendingInit = expHub.handleConnection(makeMockSocket(expFrames), 'member-proj-part', expiringDb);
+      await vi.waitFor(() => expect(typeof releaseSlowSnap).toBe('function'));
+      // Advance clock past TTL BEFORE slow initial snapshot query returns
+      vi.setSystemTime(baseNow + 2_500);
+      releaseSlowSnap();
+      await pendingInit;
+      await vi.waitFor(() => expect(expFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toBe(true));
+      // Stale expired snapshot was discarded; only post-expiry empty snapshot committed!
+      expect(expFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toHaveLength(1);
+      const latestExpSnap = expFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)!;
+      expect(latestExpSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? latestExpSnap.servers : null).toEqual([]);
+      await expHub.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Part B: Pending SET_FILTER / revocation snapshot is NOT swallowed by concurrent broadcastTaskUpsert,
+    // AND broadcastTaskUpsert drops stale frames when access changes OR dependency projection completes after revocation!
+    const now = Date.now();
+    memDb.sessionShares = [
+      {
+        id: 'shr-pA-live',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-proj-part',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'shr-srv-part-live',
+        server_id: 'srv-full',
+        target_user_id: 'member-server-part',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      } as unknown as never,
+    ];
+    memDb.serverShares = [
+      {
+        id: 'shr-srv-part-live',
+        server_id: 'srv-full',
+        target_user_id: 'member-server-part',
+        role: 'participant',
+        exec_granted: false,
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    memDb.sessionShares = [
+      {
+        id: 'shr-pA-live',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-proj-part',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-full',
+      taskId: 'tsk_dep_hidden',
+      projectName: 'project-beta',
+      brainSession: 'deck_projB_brain',
+      brainLabel: 'Beta',
+      title: 'Hidden Dep',
+      status: 'working',
+      createdAt: now - 2_000,
+      updatedAt: now - 1_000,
+    });
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-full',
+      taskId: 'tsk_broadcast_dep',
+      projectName: 'project-alpha',
+      brainSession: 'deck_projA_brain',
+      brainLabel: 'Alpha',
+      title: 'Waiting Task',
+      status: 'queued',
+      scheduling: { dependsOn: ['tsk_dep_hidden'] },
+      createdAt: now - 2_000,
+      updatedAt: now - 500,
+    });
+
+    // Gate SET_FILTER snapshot mid-query while broadcastTaskUpsert triggers concurrent verify + dep projection!
+    let releaseFilterSnap: (() => void) | null = null;
+    let releaseDepQuery: (() => void) | null = null;
+    let stallFilterQuery = false;
+    let stallDepQuery = false;
+    const baseQuery2 = db.query.bind(db);
+    const stagedDb: Database = {
+      ...db,
+      query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+        const norm = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (stallFilterQuery && norm.includes('from sessions where server_id in')) {
+          stallFilterQuery = false;
+          await new Promise<void>((resolve) => { releaseFilterSnap = resolve; });
+        }
+        if (stallDepQuery && norm.includes('select server_id, task_id, status') && norm.includes('from global_task_pair_summaries')) {
+          stallDepQuery = false;
+          await new Promise<void>((resolve) => { releaseDepQuery = resolve; });
+        }
+        return baseQuery2<T>(sql, params);
+      },
+    };
+    const hub = new GlobalTaskHub();
+    const msgHandlers = new Map<WebSocket, (raw: string) => void>();
+    const makeTrackingSocket = (frames: GlobalTaskServerFrame[]) => {
+      const ws = {
+        readyState: WebSocket.OPEN,
+        send: vi.fn((data: string) => { frames.push(JSON.parse(data) as GlobalTaskServerFrame); }),
+        on: vi.fn((ev: string, cb: (raw: string) => void) => {
+          if (ev === 'message') msgHandlers.set(ws as unknown as WebSocket, cb);
+        }),
+        once: vi.fn(),
+        close: vi.fn(),
+      } as unknown as WebSocket;
+      return ws;
+    };
+    const scopedFrames: GlobalTaskServerFrame[] = [];
+    const ownerFrames: GlobalTaskServerFrame[] = [];
+    const scopedWs = makeTrackingSocket(scopedFrames);
+    await hub.handleConnection(scopedWs, 'member-proj-part', stagedDb);
+    await hub.handleConnection(makeTrackingSocket(ownerFrames), 'owner-1', stagedDb);
+    scopedFrames.length = 0;
+    ownerFrames.length = 0;
+
+    // 1) Owner sends SET_FILTER -> pending filtered snapshot is held in-flight
+    stallFilterQuery = true;
+    msgHandlers.get(makeTrackingSocket([]))?.('');
+    // Trigger SET_FILTER via scopedWs too!
+    msgHandlers.get(scopedWs)!(JSON.stringify({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: [],
+      mutedProjectKeys: ['srv-full\u0000deck_projB_brain'],
+    }));
+    await vi.waitFor(() => expect(typeof releaseFilterSnap).toBe('function'));
+
+    // 2) While SET_FILTER snapshot is loading AND dep projection for UPSERT stalls, broadcastTaskUpsert runs:
+    //    - broadcast re-verify MUST NOT cancel the pending SET_FILTER snapshot!
+    //    - Then revoke member-proj-part's share DURING dep projection await -> scoped user MUST NOT receive stale UPSERT, while allowed owner STILL receives UPSERT!
+    const rowToSend = (await getGlobalTaskSummaryForServerTask(stagedDb, 'srv-full', 'tsk_broadcast_dep'))!;
+    stallDepQuery = true;
+    const pendingUpsert = hub.broadcastTaskUpsert(rowToSend);
+    await vi.waitFor(() => expect(typeof releaseDepQuery).toBe('function'));
+
+    // Revoke scoped user while dep projection for broadcastTaskUpsert is still awaiting!
+    memDb.sessionShares = [];
+    await hub.notifyAccessChanged(stagedDb, { userId: 'member-proj-part', serverId: 'srv-full' });
+
+    // Unblock both the delayed dep projection and the delayed filter snapshot
+    releaseDepQuery!();
+    await pendingUpsert;
+    releaseFilterSnap!();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Scoped user did NOT receive the stale pre-revocation UPSERT (only post-revocation empty SNAPSHOT)!
+    expect(scopedFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT)).toHaveLength(0);
+    // Allowed owner DID receive the UPSERT (positive control)
+    expect(ownerFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT)).toHaveLength(1);
+
+    // 3) Re-grant share, initiate SET_FILTER snapshot while ANOTHER non-revocation broadcastTaskUpsert completes concurrently -> SET_FILTER snapshot STILL completes and sends!
+    memDb.sessionShares = [
+      {
+        id: 'shr-pA-2',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-proj-part',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: Date.now(),
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    await hub.notifyAccessChanged(stagedDb, { userId: 'member-proj-part', serverId: 'srv-full' });
+    scopedFrames.length = 0;
+
+    releaseFilterSnap = null;
+    stallFilterQuery = true;
+    msgHandlers.get(scopedWs)!(JSON.stringify({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: [],
+      mutedProjectKeys: ['srv-full\u0000deck_projA_brain'],
+    }));
+    await vi.waitFor(() => expect(typeof releaseFilterSnap).toBe('function'));
+    await hub.broadcastTaskUpsert(rowToSend);
+    releaseFilterSnap!();
+    await vi.waitFor(() => expect(scopedFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toBe(true));
+    const deliveredFilterSnap = scopedFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)!;
+    // Project A was muted by SET_FILTER, so the pending SET_FILTER snapshot wasn't swallowed and excludes Project A tasks!
+    expect(deliveredFilterSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? deliveredFilterSnap.tasks : null).toEqual([]);
+    await hub.stop();
+  });
 });

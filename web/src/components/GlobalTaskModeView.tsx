@@ -920,10 +920,24 @@ export function GlobalTaskModeView({
     if (brainMeta) {
       return canSendWithShareRole(resolveEffectiveShareRole(brainMeta.shareRole, serverMeta.shareRole));
     }
-    if (serverMeta.shareRole === 'viewer' || serverMeta.accessScope === 'session_share') return false;
+    if (serverMeta.shareRole === 'viewer' || serverMeta.accessScope === 'session_share' || serverMeta.accessScope === 'org_oversight') {
+      return false;
+    }
     if (state.brains.some((b) => b.serverId === serverId)) return false;
     return canSendWithShareRole(resolveEffectiveShareRole(undefined, serverMeta.shareRole));
   }, [brainsByKey, serversById, state.brains]);
+
+  const isTaskCloseable = useCallback((task: GlobalTaskSummaryRow | null | undefined): boolean => {
+    if (!task || task.isTerminal) return false;
+    const serverMeta = serversById.get(task.serverId);
+    if (!serverMeta) return false;
+    const brainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
+    if (!brainMeta && (serverMeta.accessScope === 'session_share' || serverMeta.accessScope === 'org_oversight')) {
+      return false;
+    }
+    const role = resolveEffectiveShareRole(brainMeta?.shareRole ?? task.shareRole, serverMeta.shareRole);
+    return canCloseWithShareRole(role);
+  }, [brainsByKey, serversById]);
 
   useEffect(() => {
     if (composerTarget && !isBrainSendable(composerTarget.serverId, composerTarget.sessionName)) {
@@ -937,7 +951,22 @@ export function GlobalTaskModeView({
     if (addModalOpen && hasViewerOnlyScope) {
       setAddModalOpen(false);
     }
-  }, [addModalOpen, composerTarget, hasViewerOnlyScope, isBrainSendable, voiceTarget]);
+    if (cardContextMenu && !state.tasks.some((item) => item.serverId === cardContextMenu.task.serverId && item.taskId === cardContextMenu.task.taskId)) {
+      setCardContextMenu(null);
+    }
+    if (closeConfirmTarget) {
+      const liveCloseTask = state.tasks.find(
+        (item) => item.serverId === closeConfirmTarget.serverId && item.taskId === closeConfirmTarget.taskId,
+      );
+      if (!isTaskCloseable(liveCloseTask)) {
+        setCloseConfirmTarget(null);
+        setCloseError(null);
+      }
+    }
+    if (briefModalState && !state.tasks.some((item) => item.serverId === briefModalState.task.serverId && item.taskId === briefModalState.task.taskId)) {
+      setBriefModalState(null);
+    }
+  }, [addModalOpen, briefModalState, cardContextMenu, closeConfirmTarget, composerTarget, hasViewerOnlyScope, isBrainSendable, isTaskCloseable, state.tasks, voiceTarget]);
 
   const quickDispatchBrains = useMemo(
     () => resolveQuickDispatchBrains(
@@ -1315,6 +1344,14 @@ export function GlobalTaskModeView({
   const handleConfirmCloseTask = useCallback(async () => {
     const target = closeConfirmTarget;
     if (!target || closeSending) return;
+    const liveTask = state.tasks.find(
+      (item) => item.serverId === target.serverId && item.taskId === target.taskId,
+    );
+    if (!isTaskCloseable(liveTask)) {
+      setCloseConfirmTarget(null);
+      setCloseError(null);
+      return;
+    }
     setCloseSending(true);
     setCloseError(null);
     try {
@@ -1335,7 +1372,7 @@ export function GlobalTaskModeView({
     } finally {
       setCloseSending(false);
     }
-  }, [closeConfirmTarget, closeSending, t]);
+  }, [closeConfirmTarget, closeSending, isTaskCloseable, state.tasks, t]);
 
   const startCardSwipe = useCallback((
     key: string,
@@ -2621,14 +2658,19 @@ export function GlobalTaskModeView({
       )}
 
       {cardContextMenu && (() => {
-        const ctxTask = cardContextMenu.task;
-        const ctxBrainLabel = resolveTaskBrainLabel(ctxTask);
-        const ctxRole = resolveEffectiveShareRole(
-          ctxTask.shareRole ?? brainsByKey.get(brainKey(ctxTask.serverId, ctxTask.brainSession))?.shareRole,
-          serversById.get(ctxTask.serverId)?.shareRole,
+        const ctxTask = state.tasks.find(
+          (item) => item.serverId === cardContextMenu.task.serverId && item.taskId === cardContextMenu.task.taskId,
         );
-        const ctxCanSend = canSendWithShareRole(ctxRole);
-        const ctxCanClose = canCloseWithShareRole(ctxRole);
+        if (!ctxTask) return null;
+        const ctxBrainLabel = resolveTaskBrainLabel(ctxTask);
+        const ctxServerMeta = serversById.get(ctxTask.serverId);
+        const ctxBrainMeta = brainsByKey.get(brainKey(ctxTask.serverId, ctxTask.brainSession));
+        const ctxRole = resolveEffectiveShareRole(
+          ctxBrainMeta?.shareRole ?? ctxTask.shareRole,
+          ctxServerMeta?.shareRole,
+        );
+        const ctxCanSend = isBrainSendable(ctxTask.serverId, ctxTask.brainSession) && canSendWithShareRole(ctxRole);
+        const ctxCanClose = isTaskCloseable(ctxTask) && canCloseWithShareRole(ctxRole);
         const ctxReplySnapshot: TaskModeTargetSnapshot = {
           serverId: ctxTask.serverId,
           serverName: ctxTask.serverName,
@@ -2707,8 +2749,10 @@ export function GlobalTaskModeView({
       />
 
       {briefModalState && (() => {
-        const liveTask = state.tasks.find((item) => item.serverId === briefModalState.task.serverId && item.taskId === briefModalState.task.taskId)
-          ?? briefModalState.task;
+        const liveTask = state.tasks.find(
+          (item) => item.serverId === briefModalState.task.serverId && item.taskId === briefModalState.task.taskId,
+        );
+        if (!liveTask) return null;
         const { statusLabel, executorDisplay, auditorDisplay } = resolveTaskDisplayLabels(liveTask);
         return (
           <GlobalTaskBriefModal

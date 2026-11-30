@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GLOBAL_TASK_MODE_MSG,
+  GLOBAL_TASK_SNAPSHOT_PATH,
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   GLOBAL_TASK_TICKET_PATH,
   GLOBAL_TASK_WS_PATH,
@@ -1301,5 +1302,198 @@ describe('task mode open-state persistence', () => {
     store.setAuthScope({ userId: 'user-A', baseUrl: 'https://cloud.a.test' }, { sync: false });
     expect(store.getState().mutedServerIds).toEqual(['srv-A']);
     expect(store.getState().mutedProjectKeys).toEqual(['srv-A:projA']);
+  });
+
+  it('drops out-of-scope UPSERT alongside BRAIN_TEXT while keeping pinnedBrains preferences and owner/allowed UPSERTs (R3 P0-2)', async () => {
+    MockWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-p02-upsert' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    const store = new GlobalTaskModeStore();
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    store.togglePinnedBrain({ serverId: 'srv-1', sessionName: 'deck_proj_b', label: 'ProjB', projectName: 'projB' });
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+
+    const now = Date.now();
+    // Narrowed to session_share with ONLY deck_proj_a; full owner server srv-owner keeps owner access
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now,
+      servers: [
+        { id: 'srv-1', name: 'Shared Host', online: true, accessScope: 'session_share', shareRole: 'participant' },
+        { id: 'srv-owner', name: 'Owner Host', online: true, accessScope: 'owner', shareRole: 'owner' },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_proj_a', label: 'ProjA', projectName: 'projA', accessScope: 'session_share', shareRole: 'participant' }),
+      ],
+      tasks: [],
+    });
+
+    // Negative controls: UPSERT for revoked deck_proj_b on srv-1 AND unknown server srv-revoked are DROPPED
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-1', brainSession: 'deck_proj_b', taskId: 'tsk_revoked_b' }),
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-revoked', brainSession: 'deck_any', taskId: 'tsk_revoked_srv' }),
+    });
+    expect(store.getState().tasks).toEqual([]);
+
+    // Positive controls: allowed session_share UPSERT and owner UPSERT apply; pinnedBrains preference stays intact
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-1', brainSession: 'deck_proj_a', taskId: 'tsk_allowed_a' }),
+    });
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-owner', brainSession: 'deck_new_own', taskId: 'tsk_owner_new' }),
+    });
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_allowed_a', 'tsk_owner_new']);
+    expect(store.getState().pinnedBrains.map((p) => p.sessionName)).toEqual(['deck_proj_b']);
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('falls back to fenced HTTP snapshot when WS is closed or send throws and rejects out-of-order HTTP stats (R3 P0-3)', async () => {
+    MockWebSocket.instances = [];
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    let resolveReq1!: (res: Response) => void;
+    let resolveReq2!: (res: Response) => void;
+    let resolveReq3!: (res: Response) => void;
+    const requestedUrls: string[] = [];
+    const abortedSignals: boolean[] = [];
+    let callIdx = 0;
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return Promise.resolve(new Response(JSON.stringify({ ticket: 'tok-p03-http' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      if (url.includes(GLOBAL_TASK_SNAPSHOT_PATH)) {
+        requestedUrls.push(url);
+        const idx = ++callIdx;
+        const idxZero = idx - 1;
+        abortedSignals[idxZero] = false;
+        init?.signal?.addEventListener('abort', () => { abortedSignals[idxZero] = true; });
+        return new Promise<Response>((resolve) => {
+          if (idx === 1) resolveReq1 = resolve;
+          else if (idx === 2) resolveReq2 = resolve;
+          else resolveReq3 = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    // Keep WS closed OR force send failure on open WS: both fall back cleanly to HTTP snapshot!
+    ws.send = () => { throw new Error('ws send failed'); };
+    ws.simulateOpen();
+
+    const projB = brainKey('srv-1', 'deck_b');
+    const projC = brainKey('srv-1', 'deck_c');
+    // Toggle 1 -> wait until HTTP request 1 is in-flight over fetch, then immediately Toggle 2 -> aborts req1!
+    store.setMutedProjectKeys([projB]);
+    await vi.waitFor(() => expect(requestedUrls.length).toBe(1));
+    store.setMutedProjectKeys([projB, projC]);
+
+    await vi.waitFor(() => expect(requestedUrls.length).toBe(2));
+    expect(abortedSignals[0]).toBe(true);
+
+    // Response 2 (newer filter) arrives FIRST with authoritative stats h24=4
+    resolveReq2(new Response(JSON.stringify({
+      ts: 2_000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a', label: 'A', projectName: 'a' }),
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_b', label: 'B', projectName: 'b' }),
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_c', label: 'C', projectName: 'c' }),
+      ],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_new_filter' })],
+      stats: {
+        h24: { completedCount: 4, avgDurationMs: 12_000 },
+        h48: { completedCount: 4, avgDurationMs: 12_000 },
+        w1: { completedCount: 8, avgDurationMs: 12_000 },
+        m1: { completedCount: 16, avgDurationMs: 12_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    await vi.waitFor(() => expect(store.getState().stats?.h24.completedCount).toBe(4));
+
+    // Late Response 1 (stale filter) arrives OUT OF ORDER with stats h24=99 -> MUST be rejected!
+    resolveReq1(new Response(JSON.stringify({
+      ts: 1_000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_c', taskId: 'tsk_stale_filter' })],
+      stats: {
+        h24: { completedCount: 99, avgDurationMs: 99_000 },
+        h48: { completedCount: 99, avgDurationMs: 99_000 },
+        w1: { completedCount: 99, avgDurationMs: 99_000 },
+        m1: { completedCount: 99, avgDurationMs: 99_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getState().stats?.h24.completedCount).toBe(4);
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_new_filter']);
+    // Closed-WS toggle also falls back to HTTP snapshot & ignores late HTTP after WS reconnect snapshot
+    ws.simulateUnexpectedClose();
+    store.setMutedProjectKeys([projB]);
+    await vi.waitFor(() => expect(requestedUrls.length).toBe(3));
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(2), { timeout: 3_000 });
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 3_000,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a', label: 'A', projectName: 'a' })],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_ws_won' })],
+      stats: {
+        h24: { completedCount: 7, avgDurationMs: 5_000 },
+        h48: { completedCount: 7, avgDurationMs: 5_000 },
+        w1: { completedCount: 7, avgDurationMs: 5_000 },
+        m1: { completedCount: 7, avgDurationMs: 5_000 },
+      },
+    });
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_ws_won']);
+    expect(store.getState().stats?.h24.completedCount).toBe(7);
+    resolveReq3(new Response(JSON.stringify({
+      ts: 2_500,
+      servers: [{ id: 'srv-1', name: 'Host 1', online: true }],
+      brains: [],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_late_http' })],
+      stats: {
+        h24: { completedCount: 88, avgDurationMs: 88_000 },
+        h48: { completedCount: 88, avgDurationMs: 88_000 },
+        w1: { completedCount: 88, avgDurationMs: 88_000 },
+        m1: { completedCount: 88, avgDurationMs: 88_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_ws_won']);
+    expect(store.getState().stats?.h24.completedCount).toBe(7);
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
   });
 });

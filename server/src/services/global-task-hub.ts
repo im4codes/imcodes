@@ -87,13 +87,27 @@ interface ClientSubscription {
   userId: string;
   db: Database;
   sessionEpoch: number;
-  accessRevision: number;
+  accessGeneration: number;
+  authEpoch: number;
+  snapshotSeq: number;
+  filterRevision: number;
+  publishedFilterRevision: number;
+  inFlightSnapshot: { accessGeneration: number; filterRevision: number } | null;
   initialSnapshotSent: boolean;
   accessByServer: Map<string, ClientServerAccessEntry>;
+  publishedAccessByServer: Map<string, ClientServerAccessEntry>;
   mutedServerIds: Set<string>;
   mutedProjectKeys: Set<string>;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   docSubs: Map<string, CloudDocSubMeta>;
+}
+
+interface VerifiedRecipientAccess {
+  sub: ClientSubscription;
+  entry: ClientServerAccessEntry;
+  authEpoch: number;
+  accessGeneration: number;
+  earliestExpiresAt: number | null;
 }
 
 function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]): Map<string, ClientServerAccessEntry> {
@@ -574,9 +588,15 @@ export class GlobalTaskHub {
       userId,
       db,
       sessionEpoch,
-      accessRevision: 0,
+      accessGeneration: 0,
+      authEpoch: 0,
+      snapshotSeq: 0,
+      filterRevision: 0,
+      publishedFilterRevision: -1,
+      inFlightSnapshot: null,
       initialSnapshotSent: false,
       accessByServer: new Map(),
+      publishedAccessByServer: new Map(),
       mutedServerIds: new Set<string>(),
       mutedProjectKeys: new Set<string>(),
       expiryTimer: null,
@@ -615,6 +635,7 @@ export class GlobalTaskHub {
           }
         }
         sub.mutedProjectKeys = nextMutedProjects;
+        sub.filterRevision += 1;
         void this.sendSnapshotToClient(sub).catch((err) => {
           logger.warn({ err, userId }, 'Failed to refresh snapshot after set_filter');
         });
@@ -875,31 +896,60 @@ export class GlobalTaskHub {
     sub.expiryTimer = setTimeout(() => {
       sub.expiryTimer = null;
       if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) return;
-      void this.syncSubscriptionsBatch([sub], true, true).catch(() => {});
+      void this.syncSubscriptionsBatch([sub], true, true, true).catch(() => {});
     }, delay);
     sub.expiryTimer.unref?.();
   }
 
-  private async sendSnapshotToClient(sub: ClientSubscription, expectedRevision?: number): Promise<void> {
+  private async sendSnapshotToClient(
+    sub: ClientSubscription,
+    opts?: { expectedAccessGeneration?: number },
+  ): Promise<void> {
     if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
-    const rev = expectedRevision ?? ++sub.accessRevision;
-    if (sub.accessRevision !== rev) return;
-    const { snapshot, accesses, earliestExpiresAt } = await listGlobalTaskSnapshotWithAccessForUser(
-      sub.db,
-      sub.userId,
-      [...sub.mutedServerIds],
-      [...sub.mutedProjectKeys],
-    );
-    if (sub.accessRevision !== rev || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) {
-      return;
+    const expectedAccessGen = opts?.expectedAccessGeneration ?? sub.accessGeneration;
+    if (sub.accessGeneration !== expectedAccessGen) return;
+    const mySnapshotSeq = ++sub.snapshotSeq;
+    const capturedFilterRev = sub.filterRevision;
+    sub.inFlightSnapshot = { accessGeneration: expectedAccessGen, filterRevision: capturedFilterRev };
+    try {
+      const { snapshot, accesses, earliestExpiresAt } = await listGlobalTaskSnapshotWithAccessForUser(
+        sub.db,
+        sub.userId,
+        [...sub.mutedServerIds],
+        [...sub.mutedProjectKeys],
+      );
+      if (
+        !this.clients.has(sub.ws)
+        || sub.ws.readyState !== WebSocket.OPEN
+        || sub.snapshotSeq !== mySnapshotSeq
+        || sub.accessGeneration !== expectedAccessGen
+        || sub.filterRevision !== capturedFilterRev
+      ) {
+        return;
+      }
+      if (earliestExpiresAt !== null && Date.now() >= earliestExpiresAt) {
+        void this.syncSubscriptionsBatch([sub], true, true, true).catch(() => {});
+        return;
+      }
+      const nextMap = toClientAccessMap(accesses);
+      sub.accessByServer = nextMap;
+      sub.publishedAccessByServer = cloneClientAccessMap(nextMap);
+      sub.publishedFilterRevision = capturedFilterRev;
+      sub.initialSnapshotSent = true;
+      this.scheduleClientExpiryTimer(sub, earliestExpiresAt);
+      safeSendWs(sub.ws, {
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ...snapshot,
+      });
+    } finally {
+      if (
+        sub.snapshotSeq === mySnapshotSeq
+        && sub.inFlightSnapshot?.accessGeneration === expectedAccessGen
+        && sub.inFlightSnapshot?.filterRevision === capturedFilterRev
+      ) {
+        sub.inFlightSnapshot = null;
+      }
     }
-    sub.accessByServer = toClientAccessMap(accesses);
-    sub.initialSnapshotSent = true;
-    this.scheduleClientExpiryTimer(sub, earliestExpiresAt);
-    safeSendWs(sub.ws, {
-      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
-      ...snapshot,
-    });
   }
 
   /**
@@ -958,7 +1008,7 @@ export class GlobalTaskHub {
   async refreshUserAuthorization(userId: string, pushSnapshotIfChanged = true): Promise<void> {
     const subs = [...this.clients.values()].filter((sub) => sub.userId === userId);
     if (subs.length === 0) return;
-    await this.syncSubscriptionsBatch(subs, pushSnapshotIfChanged, pushSnapshotIfChanged);
+    await this.syncSubscriptionsBatch(subs, pushSnapshotIfChanged, pushSnapshotIfChanged, true);
   }
 
   /**
@@ -996,7 +1046,7 @@ export class GlobalTaskHub {
       return true;
     });
     if (targets.length === 0) return;
-    await this.syncSubscriptionsBatch(targets, true, true);
+    await this.syncSubscriptionsBatch(targets, true, true, true);
   }
 
   async refreshLiveSubscriptions(dbOverride?: Database): Promise<void> {
@@ -1006,43 +1056,59 @@ export class GlobalTaskHub {
     if (dbOverride) {
       for (const sub of subs) sub.db = dbOverride;
     }
-    await this.syncSubscriptionsBatch(subs, true, true);
+    await this.syncSubscriptionsBatch(subs, true, true, true);
   }
 
   private async syncSubscriptionsBatch(
     subs: ClientSubscription[],
     pushSnapshotOnLoss: boolean,
     pushSnapshotOnGain: boolean,
-  ): Promise<void> {
-    const revBySub = new Map<ClientSubscription, number>();
+    authoritativeInvalidation = true,
+  ): Promise<Map<ClientSubscription, Omit<VerifiedRecipientAccess, 'entry'>>> {
+    const verified = new Map<ClientSubscription, Omit<VerifiedRecipientAccess, 'entry'>>();
+    const checkMeta = new Map<ClientSubscription, { authEpoch: number; accessGeneration: number }>();
     for (const sub of subs) {
       if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
-      revBySub.set(sub, ++sub.accessRevision);
+      const nextGen = authoritativeInvalidation ? ++sub.accessGeneration : sub.accessGeneration;
+      const nextEpoch = ++sub.authEpoch;
+      checkMeta.set(sub, { authEpoch: nextEpoch, accessGeneration: nextGen });
     }
 
     const authCache = new Map<
       string,
-      { allowed: boolean; accessMap: Map<string, ClientServerAccessEntry>; earliestExpiresAt: number | null }
+      { allowed: boolean; accessMap: Map<string, ClientServerAccessEntry>; earliestExpiresAt: number | null; resolvedAt: number }
     >();
     for (const sub of subs) {
-      const expectedRev = revBySub.get(sub);
-      if (expectedRev === undefined) continue;
-      if (sub.accessRevision !== expectedRev || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
+      const meta = checkMeta.get(sub);
+      if (!meta) continue;
+      if (
+        sub.authEpoch !== meta.authEpoch
+        || sub.accessGeneration !== meta.accessGeneration
+        || sub.ws.readyState !== WebSocket.OPEN
+        || !this.clients.has(sub.ws)
+      ) {
+        continue;
+      }
 
       let resolved = authCache.get(sub.userId);
       if (!resolved) {
         const userAccess = await loadUserAccess(sub.db, sub.userId);
         const decision = evaluateUserAccess(userAccess, undefined);
         if (!decision.ok) {
-          resolved = { allowed: false, accessMap: new Map(), earliestExpiresAt: null };
+          resolved = { allowed: false, accessMap: new Map(), earliestExpiresAt: null, resolvedAt: Date.now() };
         } else {
           const { accesses, earliestExpiresAt } = await resolveGlobalTaskAccessDetailsForUser(sub.db, sub.userId);
-          resolved = { allowed: true, accessMap: toClientAccessMap(accesses), earliestExpiresAt };
+          resolved = { allowed: true, accessMap: toClientAccessMap(accesses), earliestExpiresAt, resolvedAt: Date.now() };
         }
         authCache.set(sub.userId, resolved);
       }
 
-      if (sub.accessRevision !== expectedRev || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) {
+      if (
+        sub.authEpoch !== meta.authEpoch
+        || sub.accessGeneration !== meta.accessGeneration
+        || sub.ws.readyState !== WebSocket.OPEN
+        || !this.clients.has(sub.ws)
+      ) {
         continue;
       }
 
@@ -1053,14 +1119,46 @@ export class GlobalTaskHub {
         continue;
       }
 
-      const { lost, gained } = diffClientAccessMaps(sub.accessByServer, resolved.accessMap);
-      const needsInitialSnapshot = !sub.initialSnapshotSent;
+      if (resolved.earliestExpiresAt !== null && Date.now() >= resolved.earliestExpiresAt) {
+        void this.syncSubscriptionsBatch([sub], true, true, true).catch(() => {});
+        continue;
+      }
+
+      const { lost, gained } = diffClientAccessMaps(sub.publishedAccessByServer, resolved.accessMap);
       sub.accessByServer = cloneClientAccessMap(resolved.accessMap);
       this.scheduleClientExpiryTimer(sub, resolved.earliestExpiresAt);
-      if (needsInitialSnapshot || (lost && pushSnapshotOnLoss) || (gained && pushSnapshotOnGain)) {
-        await this.sendSnapshotToClient(sub, expectedRev);
+
+      const filterDirty = sub.publishedFilterRevision !== sub.filterRevision;
+      const needsSnapshot = !sub.initialSnapshotSent
+        || filterDirty
+        || (lost && pushSnapshotOnLoss)
+        || (gained && pushSnapshotOnGain);
+      const alreadyLoadingMatchingSnapshot = !authoritativeInvalidation
+        && sub.inFlightSnapshot !== null
+        && sub.inFlightSnapshot.accessGeneration === meta.accessGeneration
+        && sub.inFlightSnapshot.filterRevision === sub.filterRevision;
+
+      if (needsSnapshot && !alreadyLoadingMatchingSnapshot) {
+        await this.sendSnapshotToClient(sub, { expectedAccessGeneration: meta.accessGeneration });
       }
+
+      if (
+        sub.authEpoch !== meta.authEpoch
+        || sub.accessGeneration !== meta.accessGeneration
+        || sub.ws.readyState !== WebSocket.OPEN
+        || !this.clients.has(sub.ws)
+      ) {
+        continue;
+      }
+
+      verified.set(sub, {
+        sub,
+        authEpoch: meta.authEpoch,
+        accessGeneration: meta.accessGeneration,
+        earliestExpiresAt: resolved.earliestExpiresAt,
+      });
     }
+    return verified;
   }
 
   async notifyTaskUpdated(
@@ -1860,11 +1958,27 @@ export class GlobalTaskHub {
     }
   }
 
+  private canDeliverVerifiedRecipient(
+    rec: VerifiedRecipientAccess,
+    serverId: string,
+    respectMuted: boolean,
+    brainSession?: string,
+  ): boolean {
+    const { sub, entry } = rec;
+    if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) return false;
+    if (sub.authEpoch !== rec.authEpoch || sub.accessGeneration !== rec.accessGeneration) return false;
+    if (rec.earliestExpiresAt !== null && Date.now() >= rec.earliestExpiresAt) return false;
+    if (respectMuted && sub.mutedServerIds.has(serverId)) return false;
+    if (respectMuted && brainSession && sub.mutedProjectKeys.has(`${serverId}\u0000${brainSession}`)) return false;
+    if (brainSession !== undefined && !isBrainSessionAllowed(entry, brainSession)) return false;
+    return true;
+  }
+
   private async collectAuthorizedRecipients(
     serverId: string,
     respectMuted: boolean,
     brainSession?: string,
-  ): Promise<Array<{ sub: ClientSubscription; entry: ClientServerAccessEntry }>> {
+  ): Promise<VerifiedRecipientAccess[]> {
     const candidates = [...this.clients.values()].filter((sub) => {
       if (sub.ws.readyState !== WebSocket.OPEN) return false;
       const entry = sub.accessByServer.get(serverId);
@@ -1875,19 +1989,18 @@ export class GlobalTaskHub {
     if (candidates.length === 0) return [];
 
     // Re-verify live DB access for every candidate user before delivering any event
-    // so share/team revocation, disabled owner, or account disablement stops pushes
-    // immediately even across pods or direct DB updates, and purges stale client caches.
-    await this.syncSubscriptionsBatch(candidates, true, false);
+    // without cancelling in-flight snapshot queries at the same accessGeneration/filterRevision.
+    const verifiedMap = await this.syncSubscriptionsBatch(candidates, true, false, false);
 
-    const out: Array<{ sub: ClientSubscription; entry: ClientServerAccessEntry }> = [];
+    const out: VerifiedRecipientAccess[] = [];
     for (const sub of candidates) {
-      if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) continue;
-      if (respectMuted && sub.mutedServerIds.has(serverId)) continue;
-      if (respectMuted && brainSession && sub.mutedProjectKeys.has(`${serverId}\u0000${brainSession}`)) continue;
+      const check = verifiedMap.get(sub);
+      if (!check) continue;
       const entry = sub.accessByServer.get(serverId);
       if (!entry) continue;
-      if (brainSession !== undefined && !isBrainSessionAllowed(entry, brainSession)) continue;
-      out.push({ sub, entry });
+      const rec: VerifiedRecipientAccess = { ...check, entry };
+      if (!this.canDeliverVerifiedRecipient(rec, serverId, respectMuted, brainSession)) continue;
+      out.push(rec);
     }
     return out;
   }
@@ -1925,13 +2038,19 @@ export class GlobalTaskHub {
     }
 
     for (let i = 0; i < recipients.length; i += 1) {
-      const { sub, entry } = recipients[i]!;
+      const rec = recipients[i]!;
+      if (!this.canDeliverVerifiedRecipient(rec, task.serverId, true, task.brainSession)) {
+        if (rec.earliestExpiresAt !== null && Date.now() >= rec.earliestExpiresAt) {
+          void this.applyAccessChanged({ userId: rec.sub.userId, serverId: task.serverId }).catch(() => {});
+        }
+        continue;
+      }
       const baseTask = depResolvedForRecipient?.[i] ?? task;
       const frame: GlobalTaskServerFrame = {
         type: GLOBAL_TASK_MODE_MSG.UPSERT,
-        task: decorateTaskForClientAccess(baseTask, entry),
+        task: decorateTaskForClientAccess(baseTask, rec.entry),
       };
-      safeSendWs(sub.ws, frame);
+      safeSendWs(rec.sub.ws, frame);
     }
   }
 
@@ -1939,8 +2058,9 @@ export class GlobalTaskHub {
     const recipients = await this.collectAuthorizedRecipients(event.serverId, true, event.sessionName);
     if (recipients.length === 0) return;
     const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT, event };
-    for (const { sub } of recipients) {
-      safeSendWs(sub.ws, frame);
+    for (const rec of recipients) {
+      if (!this.canDeliverVerifiedRecipient(rec, event.serverId, true, event.sessionName)) continue;
+      safeSendWs(rec.sub.ws, frame);
     }
   }
 
@@ -1948,8 +2068,9 @@ export class GlobalTaskHub {
     const recipients = await this.collectAuthorizedRecipients(serverId, false);
     if (recipients.length === 0) return;
     const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.SERVER_STATE, serverId, online };
-    for (const { sub } of recipients) {
-      safeSendWs(sub.ws, frame);
+    for (const rec of recipients) {
+      if (!this.canDeliverVerifiedRecipient(rec, serverId, false)) continue;
+      safeSendWs(rec.sub.ws, frame);
     }
   }
 
