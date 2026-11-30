@@ -2658,4 +2658,46 @@ describe('SharedContextManagementPanel', () => {
     expect((await screen.findByLabelText('sharedContext.management.processingModeAuto')).getAttribute('aria-pressed')).toBe('true');
   });
 
+  it('enforces flex-shrink: 0 on hero, tabbar, and section cards to prevent vertical compression/clipping in constrained floating panels', async () => {
+    fetchSharedContextRuntimeConfigMock.mockResolvedValue({
+      snapshot: {
+        persisted: { modelSelectionMode: 'auto', primaryContextPreset: 'Current Preset' },
+        effective: { modelSelectionMode: 'auto', primaryContextPreset: 'Current Preset' },
+        envPrimaryOverrideActive: false,
+        envBackupOverrideActive: false,
+        defaultPrimaryContextBackend: 'codex-sdk',
+        defaultPrimaryContextModel: 'gpt-6-luna',
+      },
+    });
+
+    render(<SharedContextManagementPanel serverId="srv_test" />);
+    await flush();
+
+    // 1. Verify CSS rule in styles.css
+    const { existsSync, readFileSync } = await import('node:fs');
+    const cssPath = existsSync('src/styles.css') ? 'src/styles.css' : 'web/src/styles.css';
+    const css = readFileSync(cssPath, 'utf8');
+    const shellChildrenBlock = css.match(/\.shared-context-shell-tech\s*>\s*\*\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(shellChildrenBlock).toMatch(/flex-shrink:\s*0/);
+
+    // 2. Verify inline style flex-shrink: 0 on hero and tabbar
+    const hero = document.querySelector('.shared-context-hero-tech') as HTMLElement;
+    expect(hero).toBeTruthy();
+    expect(hero.style.flexShrink).toBe('0');
+
+    const tabbar = document.querySelector('.shared-context-tabbar-tech') as HTMLElement;
+    expect(tabbar).toBeTruthy();
+    expect(tabbar.style.flexShrink).toBe('0');
+
+    // 3. Verify all direct rendered children inside shell have flex-shrink: 0
+    const shell = document.querySelector('.shared-context-shell-tech') as HTMLElement;
+    expect(shell).toBeTruthy();
+    const children = Array.from(shell.children) as HTMLElement[];
+    expect(children.length).toBeGreaterThan(2);
+    for (const child of children) {
+      if (child.style.display !== 'none' && child.style.position !== 'absolute') {
+        expect(child.style.flexShrink, `Child ${child.className || child.tagName} must enforce flexShrink 0`).toBe('0');
+      }
+    }
+  });
 });

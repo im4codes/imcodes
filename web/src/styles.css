@@ -7395,6 +7395,7 @@ html.native-ios-mac .chat-dl-btn {
 .shared-context-shell-tech > * {
   position: relative;
   z-index: 1;
+  flex-shrink: 0;
 }
 .shared-context-hero-tech {
   position: relative;

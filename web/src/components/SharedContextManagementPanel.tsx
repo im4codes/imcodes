@@ -161,6 +161,7 @@ const sectionStyle = {
   background: `linear-gradient(180deg, rgba(15,23,42,0.90), rgba(8,13,22,0.86))`,
   boxShadow: DT.shadow.sm,
   backdropFilter: 'blur(18px)',
+  flexShrink: 0,
 } as const;
 
 const heroStyle = {
@@ -170,6 +171,7 @@ const heroStyle = {
   border: `1px solid ${DT.border.strong}`,
   boxShadow: DT.shadow.accent,
   overflow: 'hidden',
+  flexShrink: 0,
 } as const;
 
 const rowStyle = {
@@ -277,6 +279,7 @@ const tabBarStyle = {
   overflow: 'visible',
   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 0 18px rgba(34,211,238,0.08)',
   backdropFilter: 'blur(16px)',
+  flexShrink: 0,
 } as const;
 
 const tabBadgeStyle = {
