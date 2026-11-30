@@ -104,6 +104,8 @@ let _nativeMicPermissionEpoch = 0;
 let _webMicPermissionKnownGranted: boolean | null = null;
 let _webMicPermissionCheckedAt = 0;
 let _webMicPermissionEpoch = 0;
+let _observedWebPermissionStatus: PermissionStatus | null = null;
+let _observedWebPermissionHandler: (() => void) | null = null;
 let _preferredBuiltInMicDeviceId: string | null = null;
 let _primedCapture: PrimedRemoteVoiceCapture | null = null;
 
@@ -166,6 +168,12 @@ export function isNativeRawPcmPermissionKnownGranted(): boolean {
 }
 
 export function isWebMicPermissionKnownGranted(): boolean {
+  if (
+    _observedWebPermissionStatus
+    && (_observedWebPermissionStatus.state === 'denied' || _observedWebPermissionStatus.state === 'prompt')
+  ) {
+    return false;
+  }
   return isPermissionFresh(_webMicPermissionKnownGranted, _webMicPermissionCheckedAt);
 }
 
@@ -209,6 +217,53 @@ export function markRemoteMicPermissionKnownGranted(granted: boolean): void {
   markWebMicPermissionKnownGranted(granted);
 }
 
+function detachObservedWebPermissionStatus(): void {
+  const prev = _observedWebPermissionStatus;
+  const prevHandler = _observedWebPermissionHandler;
+  _observedWebPermissionStatus = null;
+  _observedWebPermissionHandler = null;
+  if (!prev || !prevHandler) return;
+  try {
+    if (typeof prev.removeEventListener === 'function') {
+      prev.removeEventListener('change', prevHandler);
+    } else if (prev.onchange === prevHandler) {
+      prev.onchange = null;
+    }
+  } catch { /* best effort */ }
+}
+
+function applyWebPermissionState(state: string | undefined): void {
+  if (state === 'granted') {
+    _webMicPermissionEpoch += 1;
+    _webMicPermissionKnownGranted = true;
+    _webMicPermissionCheckedAt = Date.now();
+  } else if (state === 'denied' || state === 'prompt') {
+    _webMicPermissionEpoch += 1;
+    _webMicPermissionKnownGranted = false;
+    _webMicPermissionCheckedAt = 0;
+  }
+}
+
+function syncObservedWebPermissionStatus(status: PermissionStatus): void {
+  applyWebPermissionState(status?.state);
+  if (_observedWebPermissionStatus === status) return;
+  detachObservedWebPermissionStatus();
+  const handler = () => {
+    applyWebPermissionState(status?.state);
+  };
+  try {
+    if (typeof status.addEventListener === 'function') {
+      status.addEventListener('change', handler);
+    } else {
+      status.onchange = handler;
+    }
+    _observedWebPermissionStatus = status;
+    _observedWebPermissionHandler = handler;
+  } catch {
+    // Some WebViews expose read-only PermissionStatus without listeners.
+  }
+}
+
 export function invalidateRemoteMicPermissionCache(): void {
   _nativeMicPermissionEpoch += 1;
   _webMicPermissionEpoch += 1;
@@ -221,6 +276,7 @@ export function invalidateRemoteMicPermissionCache(): void {
 export function resetRemoteVoiceClientForTesting(next?: Partial<RemoteVoiceClientState>): void {
   cancelRemoteVoiceCapturePrime();
   resetNativeRawPcmCaptureSupportForTesting();
+  detachObservedWebPermissionStatus();
   invalidateRemoteMicPermissionCache();
   _preferredBuiltInMicDeviceId = null;
   _refreshEpoch += 1;
@@ -616,6 +672,8 @@ export interface PrimeRemoteVoiceCaptureOptions {
   allowPrompt?: boolean;
   /** Restrict passive prime to Web Audio only (never invoke preemptive native capture bridge). */
   captureMode?: 'auto' | 'web_only';
+  /** Re-evaluated before async native capture bridge calls when prime has not yet been adopted by a hold. */
+  shouldPreservePlaybackOnPrime?: () => boolean;
   /** Fired once local mic / native raw PCM capture begins recording into the pre-roll queue. */
   onCaptureStarted?: () => void;
   /** Fired with live audio levels while pre-rolling before WS session adoption. */
@@ -811,6 +869,7 @@ async function startNativeRawPcmCaptureWithTimeout(
   shouldStart: () => boolean,
   allowPrompt: boolean,
 ): Promise<boolean> {
+  if (!shouldStart()) return false;
   if (!allowPrompt && typeof nativeState.bridge.checkPermissions === 'function') {
     const checked = await withBoundedTimeout(
       nativeState.bridge.checkPermissions(),
@@ -823,6 +882,7 @@ async function startNativeRawPcmCaptureWithTimeout(
       throw Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' });
     }
   }
+  if (!shouldStart()) return false;
   const listenerP = nativeState.bridge.addListener(STREAMING_SPEECH_RAW_PCM_EVENT, onChunk);
   nativeState.listenerPromise = listenerP;
   await withBoundedTimeout(
@@ -1065,12 +1125,8 @@ export async function probeRemoteMicPermission(options?: { forceRefresh?: boolea
         return Promise.resolve(query.call(permissions, { name: 'microphone' as PermissionName }))
           .then((status) => {
             if (webProbeEpoch !== _webMicPermissionEpoch) return;
-            if (status?.state === 'granted') {
-              _webMicPermissionKnownGranted = true;
-              _webMicPermissionCheckedAt = Date.now();
-            } else if (status?.state === 'denied' || status?.state === 'prompt') {
-              _webMicPermissionKnownGranted = false;
-              _webMicPermissionCheckedAt = 0;
+            if (status) {
+              syncObservedWebPermissionStatus(status);
             }
           })
           .catch(() => {
@@ -1181,65 +1237,106 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
   _primedCapture = prime;
 
   const startWebPrime = (): Promise<MediaStream | null> => {
-    prime.webAttempted = true;
-    return acquireRemoteMicStream(nav!.mediaDevices, _preferredBuiltInMicDeviceId, () => !prime.cancelled)
-      .then((acquired) => {
-        markWebMicPermissionKnownGranted(true);
-        if (_preferredBuiltInMicDeviceId === null) {
-          void refreshPreferredBuiltInMicDeviceId();
-        }
-        if (prime.cancelled) {
-          stopMediaStreamTracks(acquired);
-          return null;
-        }
-        const audioGraph = buildRemoteAudioGraph(AC!, acquired, prime.sink);
-        if (prime.stopOnReady) {
-          teardownRemoteAudioGraph(audioGraph, true, enqueuePrimeSamples);
-          prime.graph = null;
-          prime.sink.active = false;
-          prime.captureEnded = true;
+    const startWithAcquiredMic = (): Promise<MediaStream | null> => {
+      if (prime.cancelled) {
+        return Promise.resolve(null);
+      }
+      prime.webAttempted = true;
+      return acquireRemoteMicStream(nav!.mediaDevices, _preferredBuiltInMicDeviceId, () => !prime.cancelled)
+        .then((acquired) => {
+          markWebMicPermissionKnownGranted(true);
+          if (_preferredBuiltInMicDeviceId === null) {
+            void refreshPreferredBuiltInMicDeviceId();
+          }
+          if (prime.cancelled) {
+            stopMediaStreamTracks(acquired);
+            return null;
+          }
+          const audioGraph = buildRemoteAudioGraph(AC!, acquired, prime.sink);
+          if (prime.stopOnReady) {
+            teardownRemoteAudioGraph(audioGraph, true, enqueuePrimeSamples);
+            prime.graph = null;
+            prime.sink.active = false;
+            prime.captureEnded = true;
+            prime.captureReady = true;
+            if (prime.adopted) {
+              prime.onAdoptedReady?.(prime);
+            }
+            return acquired;
+          }
+          prime.graph = audioGraph;
           prime.captureReady = true;
           if (prime.adopted) {
             prime.onAdoptedReady?.(prime);
+          } else {
+            prime.onCaptureStarted?.();
+            if (prime.hasLevel) {
+              prime.onLevel?.(prime.lastLevel);
+            }
           }
           return acquired;
-        }
-        prime.graph = audioGraph;
-        prime.captureReady = true;
-        if (prime.adopted) {
-          prime.onAdoptedReady?.(prime);
-        } else {
-          prime.onCaptureStarted?.();
-          if (prime.hasLevel) {
-            prime.onLevel?.(prime.lastLevel);
+        })
+        .catch((err) => {
+          const permissionDenied = isMicPermissionDeniedError(err);
+          if (permissionDenied) {
+            markWebMicPermissionKnownGranted(false);
           }
-        }
-        return acquired;
-      })
-      .catch((err) => {
-        const permissionDenied = isMicPermissionDeniedError(err);
-        if (permissionDenied) {
+          const reason = formatMicCaptureErrorReason(err);
+          prime.failedReason = reason;
+          prime.failedPermission = permissionDenied;
+          if (_primedCapture === prime && !prime.adopted) {
+            _primedCapture = null;
+          }
+          if (!prime.cancelled) {
+            if (prime.adopted) {
+              prime.onAdoptedError?.(reason);
+            } else {
+              prime.onError?.(reason, permissionDenied);
+            }
+          }
+          return null;
+        });
+    };
+
+    if (!allowPrompt) {
+      if (_observedWebPermissionStatus) {
+        if (_observedWebPermissionStatus.state === 'denied' || _observedWebPermissionStatus.state === 'prompt') {
           markWebMicPermissionKnownGranted(false);
-        }
-        const reason = formatMicCaptureErrorReason(err);
-        prime.failedReason = reason;
-        prime.failedPermission = permissionDenied;
-        if (_primedCapture === prime && !prime.adopted) {
-          _primedCapture = null;
-        }
-        if (!prime.cancelled) {
-          if (prime.adopted) {
-            prime.onAdoptedError?.(reason);
-          } else {
-            prime.onError?.(reason, permissionDenied);
+          prime.cancelled = true;
+          if (_primedCapture === prime && !prime.adopted) {
+            _primedCapture = null;
           }
+          return Promise.resolve(null);
         }
-        return null;
-      });
+        return startWithAcquiredMic();
+      }
+      const query = nav?.permissions?.query;
+      if (nav?.permissions && typeof query === 'function') {
+        return Promise.resolve(query.call(nav.permissions, { name: 'microphone' as PermissionName }))
+          .then((liveStatus) => {
+            if (liveStatus) {
+              syncObservedWebPermissionStatus(liveStatus);
+              if (liveStatus.state === 'denied' || liveStatus.state === 'prompt') {
+                prime.cancelled = true;
+                if (_primedCapture === prime && !prime.adopted) {
+                  _primedCapture = null;
+                }
+                return null;
+              }
+            }
+            return startWithAcquiredMic();
+          })
+          .catch(() => startWithAcquiredMic());
+      }
+    }
+    return startWithAcquiredMic();
   };
 
   if (nativeCapture && prime.native) {
     const nativeState = prime.native;
+    const isNativeCaptureAllowed = (): boolean =>
+      !prime.cancelled
+      && (prime.adopted || !options?.shouldPreservePlaybackOnPrime?.());
     prime.micPromise = startNativeRawPcmCaptureWithTimeout(
       nativeState,
       (ev: StreamingSpeechRawPcmEvent) => {
@@ -1248,12 +1345,31 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
         const level = typeof ev.level === 'number' && Number.isFinite(ev.level) ? ev.level : 0;
         prime.sink.onFrame(level, samples);
       },
-      () => !prime.cancelled,
+      isNativeCaptureAllowed,
       allowPrompt,
     )
       .then(async (started) => {
         if (!started || prime.cancelled) {
           void teardownNativeCapture(nativeState, false);
+          prime.native = null;
+          if (!prime.cancelled && prime.stopOnReady) {
+            prime.sink.active = false;
+            prime.captureEnded = true;
+            prime.captureReady = true;
+            if (prime.adopted) {
+              prime.onAdoptedReady?.(prime);
+            }
+            return null;
+          }
+          if (!prime.cancelled && !prime.adopted && options?.shouldPreservePlaybackOnPrime?.()) {
+            if (canWebAudio && isWebMicPermissionKnownGranted()) {
+              return startWebPrime();
+            }
+            prime.cancelled = true;
+            if (_primedCapture === prime) {
+              _primedCapture = null;
+            }
+          }
           return null;
         }
         markNativeRawPcmPermissionKnownGranted(true);

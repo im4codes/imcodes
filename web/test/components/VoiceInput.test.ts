@@ -2407,18 +2407,15 @@ describe('Web Mobile final drain', () => {
       expect(tts.isTtsVoiceCaptureActive()).toBe(false);
       expect(tts.getTtsState().status).toBe('speaking');
 
-      // 1b. With StreamingSpeech + granted Web Audio, pointerdown during active TTS uses non-preemptive
-      //     Web Audio pre-roll ONLY (native streamingApi.start is NOT called until hold confirms, keeping TTS intact),
-      //     and confirmed startListening() stops TTS and forwards initialPcmBase64 to streamingApi.start.
+      // 1b. Per Brain allow-confirmed-hold ruling: even with StreamingSpeech + granted Web Audio, local native
+      //     has no lossless non-preemptive switch, so active TTS blocks t=0 prime (waiting for confirmed hold)
+      //     and leaves TTS speaking across short taps without calling streamingApi.start or getUserMedia.
       const remoteClient = await import('../../src/remote-voice-client.js');
       (globalThis as any).Capacitor = {
         isNativePlatform: () => true,
         isPluginAvailable: (name: string) => name === 'StreamingSpeech',
       };
-      let webAudioCb: ((ev: { inputBuffer: { getChannelData: () => Float32Array } }) => void) | null = null;
-      const stopWebTrack = vi.fn();
-      const closeWebCtx = vi.fn(async () => {});
-      const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopWebTrack }] }));
+      const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
       vi.stubGlobal('navigator', {
         mediaDevices: { getUserMedia },
         permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
@@ -2429,29 +2426,22 @@ describe('Web Mobile final drain', () => {
         sampleRate = 16_000;
         state = 'running';
         destination = {};
-        close = closeWebCtx;
+        close = vi.fn(async () => {});
         createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
-        createScriptProcessor = () => ({
-          connect: vi.fn(),
-          disconnect: vi.fn(),
-          set onaudioprocess(fn: typeof webAudioCb) { webAudioCb = fn; },
-          get onaudioprocess() { return webAudioCb; },
-        });
+        createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
         createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
       });
       streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
       streamingApi.available.mockResolvedValueOnce({ available: true });
       await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
       await waitFor(() => expect(remoteClient.hasGrantedWebAudioCapture()).toBe(true));
-      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
-      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
-      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(getUserMedia).not.toHaveBeenCalled();
       expect(streamingApi.start).not.toHaveBeenCalled();
       expect(tts.getTtsState().status).toBe('speaking');
-      webAudioCb?.({ inputBuffer: { getChannelData: () => new Float32Array(800).fill(0.25) } });
       await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
       expect(streamingApi.start).toHaveBeenCalledTimes(1);
-      expect(streamingApi.start.mock.calls[0]?.[0]?.initialPcmBase64).toEqual(expect.any(String));
       await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
       await VoiceInput.stopListening();
       remoteClient.resetRemoteVoiceClientForTesting();
@@ -2600,6 +2590,98 @@ describe('Web Mobile final drain', () => {
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('counterexample (P0 #1 mid-await TTS): aborts speculative native prime before speechApi.start if TTS begins during async addListener', async () => {
+    const tts = await import('../../src/tts.js');
+    await tts.__resetTtsForTests();
+    vi.stubGlobal('speechSynthesis', { speak: vi.fn(), cancel: vi.fn() });
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      onend: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) { this.text = text; }
+    });
+    try {
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const gateListener = deferred<{ remove: () => Promise<void> }>();
+      speechApi.addListener.mockReturnValueOnce(gateListener.promise);
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      expect(speechApi.start).not.toHaveBeenCalled();
+
+      // TTS begins while native listener registration is still pending
+      await expect(tts.speakText('Started mid-await', { messageId: 'mid-1', lang: 'en-US' })).resolves.toEqual({ started: true });
+      gateListener.resolve({ remove: async () => {} });
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(speechApi.start).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      VoiceInput.cancelVoiceGesturePrime();
+      expect(tts.getTtsState().status).toBe('speaking');
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      await tts.__resetTtsForTests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (P0 #2 old-shell native-only grant): native checkPermissions/requestPermissions NEVER marks WebView mic permission granted when startRawPcmCapture is absent', async () => {
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia },
+      permissions: { query: vi.fn(async () => ({ state: 'prompt' })) },
+      language: 'en-US',
+      languages: ['en-US'],
+    });
+    vi.stubGlobal('AudioContext', class {
+      sampleRate = 16_000;
+      state = 'running';
+      destination = {};
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+      createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+    });
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    try {
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      const res = await VoiceInput.ensureNativeMicPermissionForHold();
+      expect(res.granted).toBe(true);
+      expect(remoteClient.isWebMicPermissionKnownGranted()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(getUserMedia).not.toHaveBeenCalled();
+    } finally {
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
     }
   });
 

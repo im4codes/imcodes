@@ -69,11 +69,9 @@ import {
   hasExpiredRemoteMicPermissionCache,
   hasGrantedWebAudioCapture,
   hasOnlinePrimaryRemoteProvider,
-  hasRemoteVoiceCapturePrime,
   invalidateRemoteMicPermissionCache,
   isRemoteMicPermissionKnownGranted,
   markNativeRawPcmPermissionKnownGranted,
-  markRemoteMicPermissionKnownGranted,
   primeRemoteVoiceCapture,
   probeRemoteMicPermission,
   resolveRemoteVoiceRoute,
@@ -769,14 +767,23 @@ let _activeRemoteSession: {
 } | null = null;
 let _pendingRemoteStop: Promise<void> | null = null;
 let _pendingRemoteStopMicReleased: Promise<void> | null = null;
+let _pendingRemoteStopMicDone = false;
+let _pendingDeferredRemotePrime = false;
+let _remoteGesturePrimeEpoch = 0;
 let _pendingRemoteStopAbort: (() => void) | null = null;
 let _pendingFinalizeAbort: (() => void) | null = null;
 let _pendingFinalizePromise: Promise<void> | null = null;
 let _lastObservedAuthScope: VoiceHotwordsScopeSnapshot = getVoiceHotwordsScopeSnapshot();
 
+function cancelPendingDeferredRemotePrime(): void {
+  _remoteGesturePrimeEpoch += 1;
+  _pendingDeferredRemotePrime = false;
+}
+
 function invalidateVoiceSessionsOnAuthScopeChange(): void {
   _primedOutcome = null;
   _listening = false;
+  cancelPendingDeferredRemotePrime();
   cancelRemoteVoiceCapturePrime();
   if (_webSession) {
     void stopWebListening(true);
@@ -1717,7 +1724,7 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
       _prewarmCache = entry;
       setAuthorizedPrewarmEntry(entry);
       if (isCapacitorNative() && permissionGranted && getNativeRawPcmCapture() !== null) {
-        markRemoteMicPermissionKnownGranted(true);
+        markNativeRawPcmPermissionKnownGranted(true);
       }
     } catch {
       if (startEpoch === _prewarmEpoch) clearPrewarmCaches();
@@ -1791,8 +1798,6 @@ export async function ensureNativeMicPermissionForHold(): Promise<{ granted: boo
       if (checked?.speechRecognition === 'granted') {
         if (getNativeRawPcmCapture() !== null) {
           markNativeRawPcmPermissionKnownGranted(true);
-        } else if (remotePrimary) {
-          markRemoteMicPermissionKnownGranted(true);
         }
         if (!remotePrimary) {
           void prewarm({ requestPermission: false });
@@ -1812,8 +1817,6 @@ export async function ensureNativeMicPermissionForHold(): Promise<{ granted: boo
     if (granted) {
       if (getNativeRawPcmCapture() !== null) {
         markNativeRawPcmPermissionKnownGranted(true);
-      } else if (remotePrimary) {
-        markRemoteMicPermissionKnownGranted(true);
       }
       if (!remotePrimary) {
         void prewarm({ requestPermission: false });
@@ -1821,8 +1824,6 @@ export async function ensureNativeMicPermissionForHold(): Promise<{ granted: boo
     } else {
       if (getNativeRawPcmCapture() !== null) {
         markNativeRawPcmPermissionKnownGranted(false);
-      } else if (remotePrimary) {
-        markRemoteMicPermissionKnownGranted(false);
       }
       clearPrewarmCaches();
     }
@@ -1830,8 +1831,6 @@ export async function ensureNativeMicPermissionForHold(): Promise<{ granted: boo
   } catch {
     if (getNativeRawPcmCapture() !== null) {
       markNativeRawPcmPermissionKnownGranted(false);
-    } else if (remotePrimary) {
-      markRemoteMicPermissionKnownGranted(false);
     }
     clearPrewarmCaches();
     return { granted: false, prompted: true };
@@ -2153,6 +2152,15 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         startCall.then(finishResolve, finishReject);
       });
     };
+
+    if (session.primed && session.deferAudioPause && isActivePlaybackToPreserveOnPrime()) {
+      session.retired = true;
+      await cleanupSessionListeners(session);
+      if (_nativeSession === session) _nativeSession = null;
+      retireOwner(session.owner);
+      syncTtsVoiceSuppression();
+      return false;
+    }
 
     session.startInvoked = true;
     const ownerHotwords = session.owner.hotwords?.asrTerms ?? session.owner.hotwords?.terms;
@@ -2687,19 +2695,6 @@ function isActivePlaybackToPreserveOnPrime(): boolean {
   return getTtsState().status === 'speaking';
 }
 
-function canUseNonPreemptiveLocalPcmPreRoll(): boolean {
-  if (!isCapacitorNative() || isPcAppNativeSpeech()) return false;
-  if (!isStreamingSpeechAvailable() || getVoiceRecognitionEngine() === 'system') return false;
-  if (!hasGrantedWebAudioCapture()) return false;
-  try {
-    const primary = getNativeSpeechRecognition();
-    const cached = getPrimeReadyPrewarmCache(primary);
-    return Boolean(cached && cached.effective !== getPlatformFallbackSpeechRecognition());
-  } catch {
-    return false;
-  }
-}
-
 function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
   if (!isNative() || !isAvailable()) return false;
   if (_nativeSession && !_nativeSession.retired && !_nativeSession.aborted) {
@@ -2842,7 +2837,8 @@ export function needsPointerDownGesturePrime(): boolean {
       }
       if (!ready) return false;
       if (preservePlayback) {
-        return canUseNonPreemptiveLocalPcmPreRoll();
+        // allow-confirmed-hold: local native has no lossless non-preemptive pre-roll route while TTS is speaking.
+        return false;
       }
       return true;
     } catch {
@@ -2861,21 +2857,52 @@ export function needsPointerDownGesturePrime(): boolean {
  */
 export function primeVoiceGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
   if (!isAvailable()) return false;
-  const preservePlayback = options?.deferAudioPause === true && isActivePlaybackToPreserveOnPrime();
+  const deferAudioPause = options?.deferAudioPause === true;
+  const preservePlayback = deferAudioPause && isActivePlaybackToPreserveOnPrime();
   if (hasOnlinePrimaryRemoteProvider()) {
-    if (_pendingRemoteStart || _activeRemoteSession || _pendingRemoteStop) return false;
-    return primeRemoteVoiceCapture(preservePlayback ? { captureMode: 'web_only' } : undefined);
+    if (_pendingRemoteStart || _activeRemoteSession) return false;
+    const canStartRemotePrimeNow = (preserving: boolean): boolean => {
+      if (preserving) return hasGrantedWebAudioCapture();
+      return isRemoteMicPermissionKnownGranted();
+    };
+    const buildRemotePrimeOpts = (preserving: boolean) => ({
+      ...(preserving ? { captureMode: 'web_only' as const } : {}),
+      ...(deferAudioPause ? { shouldPreservePlaybackOnPrime: isActivePlaybackToPreserveOnPrime } : {}),
+    });
+    if (!_pendingRemoteStop || _pendingRemoteStopMicDone) {
+      cancelPendingDeferredRemotePrime();
+      return primeRemoteVoiceCapture(buildRemotePrimeOpts(preservePlayback));
+    }
+    if (!canStartRemotePrimeNow(preservePlayback)) {
+      return false;
+    }
+    const expectedStop = _pendingRemoteStop;
+    const primeEpoch = ++_remoteGesturePrimeEpoch;
+    _pendingDeferredRemotePrime = true;
+    const micWait = _pendingRemoteStopMicReleased ?? expectedStop;
+    void Promise.resolve(micWait).finally(() => {
+      if (
+        primeEpoch !== _remoteGesturePrimeEpoch
+        || !_pendingDeferredRemotePrime
+        || _pendingRemoteStart
+        || _activeRemoteSession
+        || (_pendingRemoteStop !== null && (_pendingRemoteStop !== expectedStop || !_pendingRemoteStopMicDone))
+      ) {
+        return;
+      }
+      _pendingDeferredRemotePrime = false;
+      const nowPreserve = deferAudioPause && isActivePlaybackToPreserveOnPrime();
+      if (!canStartRemotePrimeNow(nowPreserve)) {
+        return;
+      }
+      primeRemoteVoiceCapture(buildRemotePrimeOpts(nowPreserve));
+    });
+    return true;
   }
   if (isPcAppNativeSpeech()) return false;
   if (isNative()) {
     if (preservePlayback) {
-      if (_listening || _pendingStart || _pendingStop || (_nativeSession && !_nativeSession.retired && !_nativeSession.aborted)) {
-        return false;
-      }
-      if (!canUseNonPreemptiveLocalPcmPreRoll()) {
-        return false;
-      }
-      return primeRemoteVoiceCapture({ captureMode: 'web_only' });
+      return false;
     }
     return primeNativeGesture(options);
   }
@@ -2884,6 +2911,7 @@ export function primeVoiceGesture(options?: { deferAudioPause?: boolean; project
 
 /** Silently abort an un-adopted Web, native, or remote gesture prime (e.g. short tap / scroll). */
 export function cancelVoiceGesturePrime(): void {
+  cancelPendingDeferredRemotePrime();
   cancelRemoteVoiceCapturePrime();
   if (isNative()) {
     cancelNativeGesturePrime();
@@ -3192,11 +3220,18 @@ function beginPendingRemoteStop(
       if (_pendingRemoteStop === stopping) {
         _pendingRemoteStop = null;
         _pendingRemoteStopMicReleased = null;
+        _pendingRemoteStopMicDone = false;
         _pendingRemoteStopAbort = null;
       }
     });
   _pendingRemoteStop = stopping;
-  _pendingRemoteStopMicReleased = micReleased ? micReleased.catch(() => {}) : stopping.catch(() => {});
+  _pendingRemoteStopMicDone = false;
+  _pendingRemoteStopMicReleased = (micReleased ? micReleased.catch(() => {}) : stopping.catch(() => {}))
+    .finally(() => {
+      if (_pendingRemoteStop === stopping) {
+        _pendingRemoteStopMicDone = true;
+      }
+    });
   _pendingRemoteStopAbort = () => {
     abortedStop = true;
     owner.pendingFallback?.abort();
@@ -3391,6 +3426,7 @@ export async function startListening(
       resolveDone,
     };
     _pendingRemoteStart = eager;
+    cancelPendingDeferredRemotePrime();
     pauseBackgroundAudio();
 
     // Only wait for previous utterance's hardware mic release (~ms), NOT full remote WS drain.
@@ -3911,9 +3947,8 @@ export async function startListening(
     );
   }
 
-  if (!isNative()) {
-    cancelRemoteVoiceCapturePrime();
-  }
+  cancelPendingDeferredRemotePrime();
+  cancelRemoteVoiceCapturePrime();
   return startLocalListening(onResult, onListeningChange, onError, startIntent, false, false, undefined, compiledHotwords, sessionCtx);
 }
 
@@ -4163,28 +4198,12 @@ async function startLocalListening(
   }
 
   _primedOutcome = null;
-  let effectiveInitialPcm = initialPcm;
-  if (!effectiveInitialPcm && hasRemoteVoiceCapturePrime()) {
-    const drained = await drainRemoteVoiceCapturePrimePcm();
-    if (drained.length > 0) {
-      effectiveInitialPcm = drained;
-    }
-    if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope) || !isOwnerCurrent(owner)) {
-      if (alreadyNotifiedListening) {
-        _listening = false;
-        syncTtsVoiceSuppression();
-        onListeningChange?.(false);
-      }
-      retireOwner(owner);
-      return false;
-    }
-  }
   const recognition = isPcAppNativeSpeech()
     ? createPcAppSpeechRecognition(getPcAppBridge()!)
     : getNativeSpeechRecognition();
   setActiveVoiceService(buildLocalActiveService({ recognizer: recognition, isFallback }));
   const generation = ++_generation;
-  const initialPcmBase64 = encodeInitialPcmForLocalStart(effectiveInitialPcm);
+  const initialPcmBase64 = encodeInitialPcmForLocalStart(initialPcm);
   const session: NativeSession = {
     generation,
     owner,
@@ -4226,6 +4245,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     _lastStopIntent = ++_intentSeq;
   }
   setModelLoadingState(false);
+  cancelPendingDeferredRemotePrime();
 
   if (!abort && activePendingRemote) {
     activePendingRemote.releasedToSend = true;

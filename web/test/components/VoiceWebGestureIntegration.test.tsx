@@ -1065,4 +1065,94 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       }
     },
   );
+
+  it('counterexample (P0 #2 continuous foreground TTL): keeps first hold past 300s at t=0 via background prewarm refresh without sacrificing a hold, while short-tap cancel stays clean', async () => {
+    for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+    nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+    nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.start.mockReset().mockResolvedValue(undefined);
+    nativeBridge.stop.mockReset().mockResolvedValue(undefined);
+    nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+    nativeBridge.performHaptic.mockReset().mockResolvedValue(undefined);
+    nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+      nativeListeners[eventName] = handler;
+      return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+    });
+
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => true,
+    };
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(1);
+
+      // Stay continuously in foreground past 300s TTL WITHOUT firing visibilitychange:
+      // 240s background refresh keeps permission cache valid before 300s expires.
+      await vi.advanceTimersByTimeAsync(240_000);
+      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(70_000); // 310s total elapsed
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 1. Short tap cancels cleanly without haptic
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 51, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(40);
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 51, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.stop).toHaveBeenCalledTimes(1);
+      expect(nativeBridge.performHaptic).not.toHaveBeenCalled();
+
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 2. First hold after 310s foreground starts at t=0 immediately without sacrificing a hold, adopts at 175ms, and sends!
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 52, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
+      nativeListeners.listeningState?.({ status: 'started' });
+      nativeListeners.partialResults?.({ matches: ['长前台首字'] });
+      await vi.advanceTimersByTimeAsync(175);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(nativeBridge.start).toHaveBeenCalledTimes(2);
+      nativeListeners.partialResults?.({ matches: ['长前台首字不断'], isFinal: true });
+      fireEvent(window, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 160, clientY: 500, pointerId: 52, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '长前台首字不断',
+      }));
+    } finally {
+      (globalThis as any).Capacitor = origCap;
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    }
+  });
 });

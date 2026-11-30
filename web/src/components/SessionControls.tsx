@@ -9998,15 +9998,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!voiceHoldReady || composerFocusedRef.current) return;
     prewarmVoiceInput({ requestPermission: false });
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    // Keep foreground prime permissions fresh ahead of the 300s cache TTL so the first hold
+    // after staying idle on screen still captures immediately at t=0.
+    const refreshInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !composerFocusedRef.current) {
+        prewarmVoiceInput({ requestPermission: false, forceRefresh: true });
+      }
+    }, 240_000);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(refreshInterval);
     };
   }, [voiceHoldReady, composerFocused]);
 

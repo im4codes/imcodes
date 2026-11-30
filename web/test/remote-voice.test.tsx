@@ -5031,19 +5031,23 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
       expect(tts.getTtsState().status).toBe('speaking');
 
-      // B. WebAudio ALSO granted -> primeVoiceGesture({ deferAudioPause: true }) captures via non-preemptive WebAudio ONLY,
-      //    keeping startRawPcmCapture uncalled and TTS speaking; confirmed startListening() adopts pre-roll PCM and stops TTS.
+      // B. WebAudio ALSO granted -> primeVoiceGesture({ deferAudioPause: true }) captures continuously
+      //    via non-preemptive WebAudio ONLY (zero stop/reopen gap before startListening), keeping startRawPcmCapture uncalled and TTS speaking;
+      //    confirmed startListening() adopts the same WebAudio stream + pre-roll PCM and stops TTS.
       markWebMicPermissionKnownGranted(true);
       expect(hasGrantedWebAudioCapture()).toBe(true);
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
       await waitFor(() => expect(fakeAudio.getUserMedia).toHaveBeenCalledTimes(1));
       expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(fakeAudio.stopTrack).not.toHaveBeenCalled();
       expect(tts.getTtsState().status).toBe('speaking');
       fakeAudio.emitSamples(new Float32Array(1_600).fill(0.3));
 
       const startP = VoiceInput.startListening(vi.fn());
       await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
+      expect(fakeAudio.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fakeAudio.stopTrack).not.toHaveBeenCalled();
       await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
       const ws = FakeWebSocket.instances[0]!;
       ws.emitOpen();
@@ -5054,6 +5058,40 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const stopP = VoiceInput.stopListening({ abort: true });
       ws.emitMessage({ type: 'voice.session.end', sessionId: frame.sessionId });
       await stopP;
+
+      // C. Mid-await TTS guard: TTS starts WHILE native checkPermissions() is pending during auto prime ->
+      //    must NEVER invoke startRawPcmCapture(), pivoting to safe WebAudio when granted (or aborting when ungranted).
+      fakeAudio.getUserMedia.mockClear();
+      startRawPcmCapture.mockClear();
+      let resolveMidPerms!: (v: { speechRecognition: string }) => void;
+      streamingBridge.checkPermissions.mockReturnValueOnce(
+        new Promise<{ speechRecognition: string }>((res) => { resolveMidPerms = res; }),
+      );
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await expect(tts.speakText('Started mid native check', { messageId: 'tts-remote-2', lang: 'en-US' })).resolves.toEqual({ started: true });
+      resolveMidPerms({ speechRecognition: 'granted' });
+      await waitFor(() => expect(fakeAudio.getUserMedia).toHaveBeenCalledTimes(1));
+      expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      VoiceInput.cancelVoiceGesturePrime();
+
+      // C2. Ungranted WebAudio -> mid-await TTS starts while native checkPermissions() is pending
+      //     and aborts BEFORE startRawPcmCapture with zero getUserMedia/startRawPcmCapture
+      await tts.__resetTtsForTests();
+      markWebMicPermissionKnownGranted(false);
+      fakeAudio.getUserMedia.mockClear();
+      let resolveMidPerms2!: (v: { speechRecognition: string }) => void;
+      streamingBridge.checkPermissions.mockReturnValueOnce(
+        new Promise<{ speechRecognition: string }>((res) => { resolveMidPerms2 = res; }),
+      );
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await expect(tts.speakText('Started mid native check 2', { messageId: 'tts-remote-3', lang: 'en-US' })).resolves.toEqual({ started: true });
+      resolveMidPerms2({ speechRecognition: 'granted' });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      VoiceInput.cancelVoiceGesturePrime();
     } finally {
       await VoiceInput.stopListening({ abort: true });
       await tts.__resetTtsForTests();
@@ -5165,11 +5203,149 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resolveProbe({ speechRecognition: 'denied' });
       await refreshP;
       expect(isNativeRawPcmPermissionKnownGranted()).toBe(false);
+
+      // D. Web PermissionStatus change listener + allowPrompt=false live query check on pure Web route
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      (globalThis as Record<string, unknown>).Capacitor = { isNativePlatform: () => false };
+      let changeListener: (() => void) | null = null;
+      const permStatus = {
+        state: 'granted',
+        addEventListener: vi.fn((ev: string, fn: () => void) => {
+          if (ev === 'change') changeListener = fn;
+        }),
+        removeEventListener: vi.fn(),
+      };
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(async () => permStatus),
+      };
+      await probeRemoteMicPermission({ forceRefresh: true });
+      expect(isWebMicPermissionKnownGranted()).toBe(true);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // D1. Revoking via PermissionStatus change immediately clears grant even before TTL expiry
+      permStatus.state = 'prompt';
+      changeListener?.();
+      expect(isWebMicPermissionKnownGranted()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+
+      // D2. Even if stale web grant flag is set while observed PermissionStatus state is 'prompt' (without change event),
+      //     primeRemoteVoiceCapture({ allowPrompt: false }) refuses synchronously without calling getUserMedia().
+      markWebMicPermissionKnownGranted(true);
+      expect(
+        primeRemoteVoiceCapture({
+          allowPrompt: false,
+        }),
+      ).toBe(false);
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+
+      // D3. Even with no prior probe (_observedWebPermissionStatus === null), allowPrompt=false queries permissions before getUserMedia().
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      markWebMicPermissionKnownGranted(true);
+      expect(
+        primeRemoteVoiceCapture({
+          allowPrompt: false,
+        }),
+      ).toBe(true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+      expect(isWebMicPermissionKnownGranted()).toBe(false);
     } finally {
       cancelRemoteVoiceCapturePrime();
       delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
       delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
       vi.unstubAllGlobals();
     }
+  });
+
+  it('counterexample (P0 #3 remote while WS #1 still draining): allows t=0 pointerdown pre-roll and short-tap cancel once mic is released, then flushes #2 opening PCM cleanly after #1 drains', async () => {
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now(),
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
+
+    // Utterance #1 records and stops normally -> hardware mic releases immediately, while WS #1 intentionally stays draining.
+    const r1: Array<{ text: string; isFinal: boolean }> = [];
+    const l1: boolean[] = [];
+    const start1P = VoiceInput.startListening((t, f) => r1.push({ text: t, isFinal: f }), (l) => l1.push(l));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.emitOpen();
+    const s1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+    ws1.emitMessage({ type: 'voice.session.ready', sessionId: s1.sessionId });
+    await expect(start1P).resolves.toBe(true);
+
+    const stop1P = VoiceInput.stopListening({ abort: false });
+    await waitFor(() => expect(l1).toEqual([true, false]));
+    await waitFor(() => expect(audio.stopTrack).toHaveBeenCalledTimes(1));
+
+    // A. While WS #1 is STILL open draining: short tap on #2 primes at t=0 (getUserMedia opens immediately!)
+    //    and cancelVoiceGesturePrime() stops only #2 without aborting WS #1 draining result.
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledTimes(2));
+    audio.emitSamples(new Float32Array(800).fill(0.15));
+    VoiceInput.cancelVoiceGesturePrime();
+    await waitFor(() => expect(audio.stopTrack).toHaveBeenCalledTimes(2));
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    // B. Second finger down while WS #1 is STILL draining: primes #2 at t=0 immediately, buffers opening PCM,
+    //    adopts on startListening() without reopening mic, then flushes #2 opening PCM once WS #1 finishes.
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledTimes(3));
+    audio.emitSamples(new Float32Array(1_600).fill(0.4));
+
+    const r2: Array<{ text: string; isFinal: boolean }> = [];
+    const l2: boolean[] = [];
+    const start2P = VoiceInput.startListening((t, f) => r2.push({ text: t, isFinal: f }), (l) => l2.push(l));
+    await waitFor(() => expect(l2).toEqual([true]));
+    expect(audio.getUserMedia).toHaveBeenCalledTimes(3);
+
+    ws1.emitMessage({ type: 'voice.session.result', sessionId: s1.sessionId, text: '第一句收尾', isFinal: true });
+    ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
+    await stop1P;
+    expect(r1).toEqual([{ text: '第一句收尾', isFinal: true }]);
+
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.emitOpen();
+    const s2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
+    ws2.emitMessage({ type: 'voice.session.ready', sessionId: s2.sessionId });
+    await expect(start2P).resolves.toBe(true);
+    await waitFor(() => expect(ws2.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true));
+
+    const stop2P = VoiceInput.stopListening({ abort: true });
+    ws2.emitMessage({ type: 'voice.session.end', sessionId: s2.sessionId });
+    await stop2P;
   });
 });
