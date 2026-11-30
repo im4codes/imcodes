@@ -329,7 +329,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       type: 'provider.info',
       info: {
         deviceId: 'dev-mac-1',
-        deviceName: 'KOCA’s MacBook Pro (1118)',
+        deviceName: 'DEV’s MacBook Pro (1118)',
         hostname: 'm3-macbook',
         localServerId: 'srv-m3-host',
         model: 'qwen3-1.7b',
@@ -341,7 +341,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(JSON.parse(ws.sent[1]!)).toEqual({
       type: 'voice.provider.register',
       deviceId: 'dev-mac-1',
-      deviceName: 'KOCA’s MacBook Pro (1118)',
+      deviceName: 'DEV’s MacBook Pro (1118)',
       hostname: 'm3-macbook',
       localServerId: 'srv-m3-host',
       model: 'qwen3-1.7b',
@@ -646,7 +646,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       providers: [
         {
           deviceId: 'dev-own',
-          deviceName: 'KOCA’s MacBook Pro (1118)',
+          deviceName: 'DEV’s MacBook Pro (1118)',
           displayName: 'My Studio',
           model: 'qwen3-1.7b',
           modelLabel: 'Qwen3-ASR 1.7B',
@@ -671,7 +671,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
     const view = render(<SharedVoiceSection />);
     await waitFor(() => expect(screen.getByTestId('settings-shared-voice-model-dev-own').textContent).toBe('Qwen3-ASR 1.7B'));
-    expect(screen.getByTestId('settings-shared-voice-device-dev-own').textContent).toBe('KOCA’s MacBook Pro (1118)');
+    expect(screen.getByTestId('settings-shared-voice-device-dev-own').textContent).toBe('DEV’s MacBook Pro (1118)');
     expect(screen.getByTestId('settings-shared-voice-model-dev-shared').textContent).toBe('Qwen3-ASR 0.6B');
     expect(screen.queryByTestId('settings-shared-voice-device-dev-shared')).toBeNull();
     // Non-admin does NOT see relay-server-wide sharing toggle

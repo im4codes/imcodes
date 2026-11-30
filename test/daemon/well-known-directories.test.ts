@@ -27,12 +27,12 @@ describe('Windows known folders', () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DOWNLOADS, {
       platform: 'win32',
       homedir: () => 'C:\\Users\\dev',
-      env: { USERPROFILE: 'C:\\Users\\k' },
+      env: { USERPROFILE: 'C:\\Users\\dev' },
       // Explorer records the redirect; the English join would miss it entirely.
       readWindowsShellFolder: async (valueName) => (
         valueName === '{374DE290-123F-4565-9164-39C4925E467B}' ? 'D:\\Downloads' : null
       ),
-      directoryExists: exists('D:\\Downloads', 'C:\\Users\\k'),
+      directoryExists: exists('D:\\Downloads', 'C:\\Users\\dev'),
     });
     expect(resolved).toBe('D:\\Downloads');
   });
@@ -58,9 +58,9 @@ describe('Windows known folders', () => {
     const resolved = await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'win32',
       homedir: () => 'C:\\Users\\dev',
-      env: { USERPROFILE: 'C:\\Users\\k' },
+      env: { USERPROFILE: 'C:\\Users\\dev' },
       readWindowsShellFolder: async () => '%USERPROFILE%\\OneDrive\\Desktop',
-      directoryExists: exists('C:\\Users\\dev\\OneDrive\\Desktop', 'C:\\Users\\k'),
+      directoryExists: exists('C:\\Users\\dev\\OneDrive\\Desktop', 'C:\\Users\\dev'),
     });
     expect(resolved).toBe('C:\\Users\\dev\\OneDrive\\Desktop');
   });
@@ -129,7 +129,7 @@ describe('Windows known folders', () => {
   });
 
   it('expands case-insensitively, as the Windows environment is', () => {
-    expect(expandWindowsEnvironmentPath('%userprofile%\\Desktop', { USERPROFILE: 'C:\\Users\\k' }))
+    expect(expandWindowsEnvironmentPath('%userprofile%\\Desktop', { USERPROFILE: 'C:\\Users\\dev' }))
       .toBe('C:\\Users\\dev\\Desktop');
   });
 });
@@ -251,7 +251,7 @@ describe('running as a Windows service', () => {
     await resolveWellKnownDirectory(WELL_KNOWN_DIRECTORY.DESKTOP, {
       platform: 'win32',
       homedir: () => 'C:\\Users\\dev',
-      env: { USERPROFILE: 'C:\\Users\\k' },
+      env: { USERPROFILE: 'C:\\Users\\dev' },
       listWindowsRegistrySubkeys: async () => { throw new Error('must not probe HKU'); },
       readWindowsShellFolder: async (_v: string, hiveRoot: string) => {
         hiveAsked = hiveRoot; return 'C:\\Users\\dev\\Desktop';

@@ -107,7 +107,7 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       'src/app.tsx:42:7',
       'v1.0/report.pdf',
       'dir.v2/app.js',
-      '/home/big/Desktop/拼团经济模型v1.0.docx',
+      '/home/dev/Desktop/拼团经济模型v1.0.docx',
       'C:\\Users\\dev\\.imcodes\\uploads\\a.png',
     ]) {
       expect(isBareWebDomain(fileRef)).toBe(false);

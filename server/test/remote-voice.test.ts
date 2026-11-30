@@ -1959,8 +1959,8 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
 
   it('includes sanitized machine deviceName in own-device defaults, disambiguates colliding own devices without leaking cross-account, and stays backward-compatible', async () => {
     // 1. formatDefaultRemoteVoiceNickname and parseRemoteVoiceInboundFrame deviceName sanitization
-    expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B', 'KOCA’s MacBook Pro (1118)')).toBe(
-      'KOCA’s MacBook Pro (1118) · Qwen3-ASR 1.7B',
+    expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B', 'DEV’s MacBook Pro (1118)')).toBe(
+      'DEV’s MacBook Pro (1118) · Qwen3-ASR 1.7B',
     );
     expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B', 'localhost.local')).toBe('K · Qwen3-ASR 1.7B');
     expect(formatDefaultRemoteVoiceNickname('K', 'Qwen3-ASR 1.7B')).toBe('K · Qwen3-ASR 1.7B');
@@ -2032,7 +2032,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       user_id: 'owner-db',
       name: 'm3 (mac)',
       display_name: 'm3 (mac)',
-      ref_name: 'KOCAs-MacBook-Pro',
+      ref_name: 'DEVs-MacBook-Pro',
       host_server_id: 'srv-m3-host',
       token_hash: 'h2',
       node_role: 'controlled',
@@ -2146,7 +2146,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       await proto.handleRawMessage(macWs, 'owner-db', JSON.stringify({
         type: 'voice.provider.register',
         deviceId: '550e8400-e29b-41d4-a716-446655440001',
-        deviceName: 'KOCA’s MacBook Pro (1118)',
+        deviceName: 'DEV’s MacBook Pro (1118)',
         localServerId: 'srv-m3-host',
         model: 'qwen3-1.7b',
         modelLabel: 'Qwen3-ASR 1.7B',
@@ -2238,7 +2238,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
       ]);
       const crossJson = JSON.stringify(crossList);
       expect(crossJson).not.toContain('M3 Studio Renamed');
-      expect(crossJson).not.toContain('KOCA');
+      expect(crossJson).not.toContain('DEV');
       expect(crossJson).not.toContain('srv-m3-host');
 
       // Custom nickname overrides DB machine name while retaining resolved deviceName metadata
@@ -2262,7 +2262,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
         execute: async () => ({ changes: 0 }),
       } as unknown as Database;
       const minimalList = await hub.listProvidersHydrated(minimalDb, 'owner-db');
-      expect(minimalList[0]!.displayName).toBe('KOCA’s MacBook Pro (1118) · Qwen3-ASR 1.7B');
+      expect(minimalList[0]!.displayName).toBe('DEV’s MacBook Pro (1118) · Qwen3-ASR 1.7B');
 
       // Two legacy own providers WITHOUT deviceName/hostname/localServerId (same prefix dev-legacy-...) are disambiguated
       db.settings.set(REMOTE_VOICE_SERVER_SHARED_SETTING_KEY, '[]');
@@ -2333,7 +2333,7 @@ describe('RemoteVoiceHub + /api/voice routes + /api/ws/voice-relay', () => {
     provM3.ws.send(JSON.stringify({
       type: 'voice.provider.register',
       deviceId: 'dev-put-m3',
-      deviceName: 'KOCAs-Mac',
+      deviceName: 'DEVs-Mac',
       localServerId: 'srv-put-m3',
       model: 'qwen3-1.7b',
       modelLabel: 'Qwen3-ASR 1.7B',

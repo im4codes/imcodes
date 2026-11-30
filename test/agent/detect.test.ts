@@ -101,7 +101,7 @@ describe('detectStatus() — Shell', () => {
   });
 
   it('detects idle on > prompt', () => {
-    expect(detectStatus(['C:\\Users\\k>'], 'shell')).toBe('idle');
+    expect(detectStatus(['C:\\Users\\dev>'], 'shell')).toBe('idle');
   });
 
   it('returns idle (fallthrough) for running output with no prompt yet', () => {

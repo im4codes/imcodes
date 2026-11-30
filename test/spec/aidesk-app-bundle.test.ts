@@ -159,7 +159,7 @@ describe('aiDesk application bundle', () => {
   });
 
   it('builds the agent for the macOS floor it declares, on both architectures', async () => {
-    // Node pro.example.win (macOS 12.7.6): the agent was built without a
+    // Node workstation.example.com (macOS 12.7.6): the agent was built without a
     // deployment target, announced macOS 15 while Info.plist said 12.3, and
     // LaunchServices refused to start it -- remote desktop never became ready.
     if (process.platform !== 'darwin') return;

@@ -15,7 +15,23 @@ const home = process.env.IMC_WIN_HOME ?? 'C:\\core-lane-f27-home';
 // harness HOME (used for shim lock/marker files) separate so a scoped daemon
 // reads credentials produced by `imcodes bind` from the exact directory.
 const stateHome = process.env.IM_WIN_IMCODES_HOME ?? home;
-const serverUrl = (process.env.IMC_WIN_SERVER_URL ?? 'http://10.20.30.211:21480').replace(/\/$/, '');
+export function validateServerUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error('Missing required IMC_WIN_SERVER_URL pointing to the isolated test server');
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid IMC_WIN_SERVER_URL "${rawUrl}": must be a valid HTTP(S) URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid IMC_WIN_SERVER_URL "${rawUrl}": protocol must be http: or https:`);
+  }
+  return rawUrl.trim().replace(/\/$/, '');
+}
+
+let serverUrl = process.env.IMC_WIN_SERVER_URL ? validateServerUrl(process.env.IMC_WIN_SERVER_URL) : '';
 const serverId = process.env.IMC_WIN_SERVER_ID ?? 'imc_shell_real_server';
 const sessionName = process.env.IMC_WIN_SESSION ?? 'deck_shell_perf_brain';
 const token = process.env.IMC_WIN_JWT_KEY ?? 'perf-only-jwt-jwt-signing-key-32-bytes-minimum';
@@ -59,10 +75,7 @@ function acquireShimLock() {
   }
 }
 
-if (!acquireShimLock()) {
-  process.stderr.write(`windows-control-shim already owns home=${home} port=${port}\\n`);
-  process.exit(2);
-}
+// Top-level lock acquisition deferred to startShim() when run as a standalone script.
 
 function jwt() {
   const b64 = (value) => Buffer.from(value).toString('base64url');
@@ -133,23 +146,46 @@ async function waitForBlockStart(pid, timeoutMs = 10_000) {
   throw new Error('timed out waiting for daemon block-start marker');
 }
 
-async function sessionReady() {
-  if (!daemon?.pid || !serverLinkReady()) return false;
+export async function sessionReady(options = {}) {
+  const targetUrl = options.targetUrl ?? (process.env.IMC_WIN_SERVER_URL ? validateServerUrl(process.env.IMC_WIN_SERVER_URL) : serverUrl);
+  if (!targetUrl) return false;
+  const isRunning = options.daemonPid !== undefined ? Boolean(options.daemonPid) : Boolean(daemon?.pid);
+  const isLinkReady = options.serverLinkReady !== undefined ? options.serverLinkReady : serverLinkReady();
+  if (!isRunning || !isLinkReady) return false;
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  if (!fetchFn) return false;
   try {
-    const response = await fetch(`${serverUrl}/api/server/${encodeURIComponent(serverId)}/sessions`, {
-      headers: apiKey
-        ? { authorization: `Bearer ${apiKey}` }
+    const response = await fetchFn(`${targetUrl}/api/server/${encodeURIComponent(options.serverId ?? serverId)}/sessions`, {
+      headers: (options.apiKey ?? apiKey)
+        ? { authorization: `Bearer ${options.apiKey ?? apiKey}` }
         : { cookie: `rcc_session=${jwt()}; rcc_csrf=imc-shell-perf-csrf-token` },
       signal: AbortSignal.timeout(2_000),
     });
     if (!response.ok) return false;
     const payload = await response.json();
-    return Array.isArray(payload?.sessions) && payload.sessions.some((item) => item.name === sessionName);
+    return Array.isArray(payload?.sessions) && payload.sessions.some((item) => item.name === (options.sessionName ?? sessionName));
   } catch { return false; }
 }
 
 function startShim() {
-spawnDaemon();
+  const rawUrl = process.env.IMC_WIN_SERVER_URL;
+  if (!rawUrl?.trim()) {
+    process.stderr.write(
+      'windows-control-shim requires IMC_WIN_SERVER_URL pointing to the isolated test server (e.g. http://127.0.0.1:21480)\n'
+    );
+    process.exit(1);
+  }
+  try {
+    serverUrl = validateServerUrl(rawUrl);
+  } catch (error) {
+    process.stderr.write(`${error?.message ?? error}\n`);
+    process.exit(1);
+  }
+  if (!acquireShimLock()) {
+    process.stderr.write(`windows-control-shim already owns home=${home} port=${port}\n`);
+    process.exit(2);
+  }
+  spawnDaemon();
 const server = createServer(async (request, response) => {
   response.setHeader('Access-Control-Allow-Origin', '*');
   if (request.url === '/ready') {

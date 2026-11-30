@@ -105,8 +105,10 @@ IMC_PERF_BASE_URL=http://127.0.0.1:19138 IMC_PERF_REVISION=$(git rev-parse HEAD)
 
 For a real Windows daemon, run `windows-control-shim.mjs` on the controlled
 node and point the browser harness at its HTTP port with
-`IMC_PERF_SHELL_CONTROL_URL`. The shim is test-only: `/ready` polls the
-authenticated `/api/server/:id/sessions` endpoint, while `/kill` uses
+`IMC_PERF_SHELL_CONTROL_URL`. The shim is test-only and requires
+`IMC_WIN_SERVER_URL` explicitly pointing to the isolated test server
+(for example `IMC_WIN_SERVER_URL=http://127.0.0.1:21480`). `/ready` polls the
+authenticated `/api/server/:id/sessions` endpoint on that server, while `/kill` uses
 `taskkill /T /F` on the daemon process tree and relaunches the same isolated
 daemon. It does not send terminal input or create sessions; those go through
 the normal web/server-link/ConPTY path. Set `IMC_PERF_SHELL_PLATFORM=windows`

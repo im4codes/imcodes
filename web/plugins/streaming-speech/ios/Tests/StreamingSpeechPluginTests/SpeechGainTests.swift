@@ -437,7 +437,7 @@ final class SpeechGainTests: XCTestCase {
     }
 
     func testRealIphone16ThirtyFourSecondAmbientSilenceAdaptsFloorAndEmitsZeroDecodes() throws {
-        // Counterexample derived from KOCA's iPhone 16 Pro Max (UDID 236E587B-47E4-5C91-9213-4D3E2B4434AD)
+        // Counterexample derived from hardware test iPhone 16 Pro Max
         // real 34s PCM captures (p50=0.0022..0.0030 RMS, stationary 117/148/531 Hz ambient components giving
         // hpRatio ~0.76 and 25ms autocorrelation 0.45..0.67). Prior to fix, noiseFloorRMS froze at 0.00075 and
         // SpeechWindow stayed locked past 13.5s segmentCapacity on 19 decode calls.

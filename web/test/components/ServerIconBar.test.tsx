@@ -16,7 +16,7 @@ afterEach(cleanup);
 
 const NOW = Date.now();
 const server = (id: string, name: string, extra: Record<string, unknown> = {}) => ({ id, name, status: 'online', lastHeartbeatAt: NOW, createdAt: NOW, ...extra });
-const NAMES = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'pro.example.win', '山东老孙', '投屏电视', 'mac-studio-pro', 'mac-mini-pro', 'Prod'];
+const NAMES = ['vm-124', 'vm-125', 'vm-126', 'mini-2', 'pro.example.com', '山东老孙', '投屏电视', 'mac-studio-pro', 'mac-mini-pro', 'Prod'];
 
 const labelOf = (button: Element) => [...button.querySelectorAll('.server-icon-line')].map((line) => line.textContent).join('/');
 
@@ -27,7 +27,7 @@ describe('ServerIconBar labels', () => {
     );
     const buttons = NAMES.map((name) => container.querySelector(`button[aria-label="${name}"]`)!);
     const labels = buttons.map(labelOf);
-    expect(labels).toEqual(['VM/124', 'VM/125', 'VM/126', 'MINI/2', 'PRO/WIN', '山东/老孙', '投屏/电视', 'MAC/STUDI', 'MAC/MINI', 'PROD']);
+    expect(labels).toEqual(['VM/124', 'VM/125', 'VM/126', 'MINI/2', 'PRO/COM', '山东/老孙', '投屏/电视', 'MAC/STUDI', 'MAC/MINI', 'PROD']);
     expect(new Set(labels).size).toBe(NAMES.length);
   });
 

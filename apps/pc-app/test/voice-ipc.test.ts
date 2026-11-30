@@ -2156,7 +2156,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     writeFileSync(mlxBin, '#!/bin/sh\necho ready\n', { mode: 0o755 });
 
     const { normalizePcAppDeviceName } = await import('../src/voice-ipc.js');
-    expect(normalizePcAppDeviceName('  KOCA’s MacBook Pro (1118)\n ')).toBe('KOCA’s MacBook Pro (1118)');
+    expect(normalizePcAppDeviceName('  DEV’s MacBook Pro (1118)\n ')).toBe('DEV’s MacBook Pro (1118)');
     expect(normalizePcAppDeviceName('DESKTOP-TVO1KU1.local')).toBe('DESKTOP-TVO1KU1');
     expect(normalizePcAppDeviceName('mac-studio.lan')).toBe('mac-studio');
     expect(normalizePcAppDeviceName('localhost')).toBeUndefined();
@@ -2189,11 +2189,11 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     });
     const unsub = voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
     const infoP = voice.getRemoteProviderInfo();
-    resolveName('  KOCA’s MacBook Pro (1118).local\t');
+    resolveName('  DEV’s MacBook Pro (1118).local\t');
     const info = await infoP;
     expect(info).toMatchObject({
       model: 'qwen3-1.7b',
-      deviceName: 'KOCA’s MacBook Pro (1118)',
+      deviceName: 'DEV’s MacBook Pro (1118)',
       hostname: 'm3-workstation',
       localServerId: 'srv-bound-1',
       ready: true,
@@ -2203,7 +2203,7 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
         expect.objectContaining({
           type: 'provider.info',
           info: expect.objectContaining({
-            deviceName: 'KOCA’s MacBook Pro (1118)',
+            deviceName: 'DEV’s MacBook Pro (1118)',
             hostname: 'm3-workstation',
             localServerId: 'srv-bound-1',
           }),

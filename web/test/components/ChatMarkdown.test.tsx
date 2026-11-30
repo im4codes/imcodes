@@ -148,7 +148,7 @@ describe('ChatMarkdown', () => {
     const onDownload = vi.fn();
     const { container } = render(
       <ChatMarkdown
-        text={'```bash\n/home/big/Desktop/拼团经济模型v1.0.docx\n```'}
+        text={'```bash\n/home/dev/Desktop/拼团经济模型v1.0.docx\n```'}
         onPathClick={(path) => clicked.push(path)}
         onDownload={onDownload}
       />
@@ -156,14 +156,14 @@ describe('ChatMarkdown', () => {
 
     const pathLink = container.querySelector('.chat-code-block .chat-path-link') as HTMLElement | null;
     expect(pathLink).not.toBeNull();
-    expect(pathLink?.textContent).toBe('/home/big/Desktop/拼团经济模型v1.0.docx');
+    expect(pathLink?.textContent).toBe('/home/dev/Desktop/拼团经济模型v1.0.docx');
     fireEvent.click(pathLink!);
-    expect(clicked).toEqual(['/home/big/Desktop/拼团经济模型v1.0.docx']);
+    expect(clicked).toEqual(['/home/dev/Desktop/拼团经济模型v1.0.docx']);
 
     const button = container.querySelector('.chat-code-block .chat-dl-btn') as HTMLButtonElement | null;
     expect(button).not.toBeNull();
     fireEvent.click(button!);
-    expect(onDownload).toHaveBeenCalledWith('/home/big/Desktop/拼团经济模型v1.0.docx');
+    expect(onDownload).toHaveBeenCalledWith('/home/dev/Desktop/拼团经济模型v1.0.docx');
   });
 
 
@@ -176,7 +176,7 @@ describe('ChatMarkdown', () => {
 
     const { container } = render(
       <ChatMarkdown
-        text={'```bash\n/home/big/Desktop/拼团经济模型v1.0.docx\n```'}
+        text={'```bash\n/home/dev/Desktop/拼团经济模型v1.0.docx\n```'}
         onPathClick={() => {}}
         onDownload={() => {}}
       />
@@ -189,7 +189,7 @@ describe('ChatMarkdown', () => {
     expect(copyButton).not.toBeNull();
     fireEvent.click(copyButton!);
 
-    expect(writeText).toHaveBeenCalledWith('/home/big/Desktop/拼团经济模型v1.0.docx');
+    expect(writeText).toHaveBeenCalledWith('/home/dev/Desktop/拼团经济模型v1.0.docx');
   });
 
   it('places the code block copy button next to the language title', () => {
@@ -227,7 +227,7 @@ describe('ChatMarkdown', () => {
     ['spaces and parentheses', '[final report](</Users/dev/My Files/report (final).pdf>)', '/Users/dev/My Files/report (final).pdf'],
     ['percent encoding', '[季度报告](/Users/dev/My%20Files/%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A.pdf)', '/Users/dev/My Files/季度报告.pdf'],
     ['non-ASCII', '[设计稿](</Users/dev/交付/最终设计稿.pdf>)', '/Users/dev/交付/最终设计稿.pdf'],
-    ['Windows drive', String.raw`[Windows report](<C:\Users\K\My Files\report (final).pdf>)`, String.raw`C:\Users\K\My Files\report (final).pdf`],
+    ['Windows drive', String.raw`[Windows report](<C:\Users\dev\My Files\report (final).pdf>)`, String.raw`C:\Users\dev\My Files\report (final).pdf`],
   ])('keeps only the display name visible and passes the decoded full path for %s links', (_name, text, expectedPath) => {
     const onPathClick = vi.fn();
     const onDownload = vi.fn();
@@ -957,7 +957,7 @@ describe('streaming render mode', () => {
   it('preserves file links and download buttons for real file references without web-link hijacking', () => {
     const onDownload = vi.fn();
     const text = [
-      '/home/big/Desktop/拼团经济模型v1.0.docx',
+      '/home/dev/Desktop/拼团经济模型v1.0.docx',
       '查看 ./README.md、report.pdf、foo-bar.ts、src/app.tsx:42:7、结果.pdf、[报告](dist/报告.pdf)、`./dist/report.pdf`、run.sh、main.rs、script.py',
     ].join('\n\n');
 
@@ -971,7 +971,7 @@ describe('streaming render mode', () => {
     expect(onDownload.mock.calls.length).toBeGreaterThanOrEqual(1);
     for (const btn of dlButtons.slice(1)) fireEvent.click(btn);
     expect(onDownload.mock.calls.map(([p]) => p)).toEqual([
-      '/home/big/Desktop/拼团经济模型v1.0.docx',
+      '/home/dev/Desktop/拼团经济模型v1.0.docx',
       './README.md',
       'report.pdf',
       'foo-bar.ts',

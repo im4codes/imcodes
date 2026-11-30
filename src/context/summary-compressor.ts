@@ -206,7 +206,7 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   }
   // Permanent: agent CLI binary missing on the host.
   //
-  // Real-world hit: 213 (big@10.20.30.213) ran imcodes daemon configured with
+  // Real-world hit: node-213 ran imcodes daemon configured with
   // `claude-code-sdk` as the primary compression backend, but had no `claude`
   // CLI installed. The Anthropic Claude Agent SDK threw
   //   "Claude Code native binary not found at claude. Please ensure

@@ -2597,7 +2597,7 @@ do {
         require(!mixInbox.lastVoiced && mixWin.samples.isEmpty && mixWin.committed == "mixspeech",
                 "L: mixed hum+fan noise blocked VAD commit: left=\\(mixWin.samples.count) committed=\\(mixWin.committed)")
     }
-    // Real KOCA's iPhone 16 34s silence profile (measured p50=0.0022..0.0030 RMS, 117/148/531Hz ambient hum+fan
+    // Real test iPhone 16 34s silence profile (measured p50=0.0022..0.0030 RMS, 117/148/531Hz ambient hum+fan
     // producing hpRatio ~0.76 and 25ms autocorrelation 0.45..0.67) must adapt noiseFloorRMS and decode 0 times
     // well past 2x segmentCapacity (13.5s), while soft speech above the room floor still opens and decodes.
     do {
