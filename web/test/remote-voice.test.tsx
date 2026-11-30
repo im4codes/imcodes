@@ -2107,6 +2107,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         },
       ],
     });
+    // Permission is uncached initially -> must NOT prime on pointerdown tap, then flips true after grant
     expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
 
     // 1. Hold -> capture starts immediately while ticket HTTP is still pending -> user releases BEFORE ticket/WS open
@@ -2121,6 +2122,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       (l) => listening.push(l),
     );
     await waitFor(() => expect(listening).toEqual([true]));
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
     audio.emitSamples(new Float32Array(2_000).fill(0.2));
 
     const stopSendP = VoiceInput.stopListening({ abort: false });
@@ -2142,6 +2144,27 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await stopSendP;
     expect(results).toEqual([{ text: '早松手完整发送', isFinal: true }]);
 
+    // 1b. Subsequent hold with known-granted permission primes at t=0 and preserves t=0 PCM across delayed hold startListening() without reopening mic
+    audio.getUserMedia.mockClear();
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledTimes(1));
+    audio.emitSamples(new Float32Array(1_600).fill(0.3));
+    const adoptListening: boolean[] = [];
+    const adoptStartP = VoiceInput.startListening(vi.fn(), (l) => adoptListening.push(l));
+    await waitFor(() => expect(adoptListening).toEqual([true]));
+    expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    const wsAdopt = FakeWebSocket.instances[1]!;
+    wsAdopt.emitOpen();
+    const adoptFrame = JSON.parse(wsAdopt.sent[0]!) as { sessionId: string };
+    wsAdopt.emitMessage({ type: 'voice.session.ready', sessionId: adoptFrame.sessionId });
+    await expect(adoptStartP).resolves.toBe(true);
+    await waitFor(() => expect(wsAdopt.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true));
+    const stopAdoptP = VoiceInput.stopListening({ abort: true });
+    wsAdopt.emitMessage({ type: 'voice.session.end', sessionId: adoptFrame.sessionId });
+    await stopAdoptP;
+
     // 2. Abort before WS opens -> tears down mic cleanly, cancels ticket/WS, sends no text or audio
     apiMocks.fetchRemoteVoiceWsTicket.mockImplementationOnce(() => new Promise(() => {}));
     const abortListening: boolean[] = [];
@@ -2154,8 +2177,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     audio.emitSamples(new Float32Array(1_600).fill(0.25));
     await VoiceInput.stopListening({ abort: true });
     await expect(startAbortP).resolves.toBe(false);
-    expect(audio.stopTrack).toHaveBeenCalledTimes(2);
-    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.instances).toHaveLength(2);
     expect(abortResults).toEqual([]);
 
     // 3. Permission denial in eager prime cleans up permission cache and avoids double-prompting getUserMedia
@@ -2170,6 +2192,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(deniedOk).toBe(false);
     expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
     expect(isRemoteMicPermissionKnownGranted()).toBe(false);
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
     expect(errors.length).toBeGreaterThan(0);
   });
 

@@ -1587,7 +1587,7 @@ function getPrewarmExtendedCache(primary: NativeSpeechRecognition): PrewarmCache
  * starts without an extra IPC permission/availability roundtrip on finger down.
  * Idempotent and deduplicated across concurrent callers; never throws. */
 export async function prewarm(options?: { requestPermission?: boolean }): Promise<void> {
-  if (hasOnlinePrimaryRemoteProvider() || !isNative()) {
+  if (hasOnlinePrimaryRemoteProvider() || !isNative() || getNativeRawPcmCapture() !== null) {
     void probeRemoteMicPermission();
   }
   if (!isNative()) return;
@@ -1639,6 +1639,9 @@ export async function prewarm(options?: { requestPermission?: boolean }): Promis
           'Permission check timed out',
         ).catch(() => ({ speechRecognition: undefined }));
         permissionGranted = checked?.speechRecognition === 'granted';
+        if (permissionGranted && isCapacitorNative() && getNativeRawPcmCapture() !== null) {
+          markRemoteMicPermissionKnownGranted(true);
+        }
         if (!permissionGranted) {
           _lastAuthorizedPrewarm = null;
         }
@@ -2619,9 +2622,28 @@ export function cancelWebGesturePrime(): void {
   }
 }
 
+async function awaitPendingStopDrain(): Promise<void> {
+  while (_pendingStop) {
+    const pending = _pendingStop;
+    const maxWaitMs = _pendingStopMaxWaitMs;
+    try {
+      await withTimeout(pending, maxWaitMs, 'Previous voice stop timed out');
+    } catch {
+      if (_pendingStop === pending) {
+        _pendingStop = null;
+      }
+      if (_nativeSession) {
+        _nativeSession.retired = true;
+        void cleanupSessionListeners(_nativeSession).catch(() => {});
+        _nativeSession = null;
+      }
+      retireOwner(_activeOwner);
+    }
+  }
+}
+
 function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
   if (!isNative() || !isAvailable()) return false;
-  if (_pendingStop) return false;
   if (_nativeSession && !_nativeSession.retired && !_nativeSession.aborted) {
     return _nativeSession.primed;
   }
@@ -2639,7 +2661,7 @@ function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: 
   _primedOutcome = null;
   const noop = () => {};
   const { compiledHotwords, context } = captureHotwordsSessionContext(options);
-  const primedOwner = createCaptureOwner(noop, noop, noop, compiledHotwords);
+  const primedOwner = createCaptureOwner(noop, noop, noop, compiledHotwords, context.scope);
   claimActiveOwner(primedOwner);
   const generation = ++_generation;
   const session: NativeSession = {
@@ -2661,7 +2683,22 @@ function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: 
     scopeEpoch: context.scope.epoch,
     handles: [],
   };
-  const startPromise = startListeningInternal(session);
+  const startPromise = _pendingStop
+    ? (async () => {
+        await awaitPendingStopDrain();
+        if (
+          session.aborted
+          || session.retired
+          || generation !== _generation
+          || !isSessionScopeValid(session)
+        ) {
+          if (_nativeSession === session) _nativeSession = null;
+          retireOwner(session.owner);
+          return false;
+        }
+        return startListeningInternal(session);
+      })()
+    : startListeningInternal(session);
   const entry = { promise: startPromise, generation, session };
   _pendingStart = entry;
   syncTtsVoiceSuppression();
@@ -2690,28 +2727,40 @@ function cancelNativeGesturePrime(): void {
 }
 
 /**
- * Returns true only when `pointerdown` must synchronously start speech capture
- * to preserve browser user-gesture activation (non-native Web Speech API without
- * an online primary remote voice provider). Native Capacitor recognizers and
- * remote voice providers do not need t=0 `pointerdown` audio priming, keeping
- * single-tap composer focus instant with zero audio/bridge churn.
+ * Returns true whenever `pointerdown` can start zero-prompt speech/audio capture
+ * immediately at t=0 (eliminating the hold-timer delay and preventing opening-syllable clipping):
+ * - Online primary remote voice provider: true when mic permission is already known granted.
+ * - Native Capacitor (non-PC App): true when prewarm permission + availability cache is ready.
+ * - Browser Web Speech API: true to preserve synchronous browser user-gesture activation.
+ * Returns false when permission is uncached/unknown so single taps never prompt OS dialogs.
  */
 export function needsPointerDownGesturePrime(): boolean {
   if (!isAvailable()) return false;
-  if (hasOnlinePrimaryRemoteProvider()) return false;
-  if (isPcAppNativeSpeech() || isNative()) return false;
+  if (hasOnlinePrimaryRemoteProvider()) {
+    return isRemoteMicPermissionKnownGranted();
+  }
+  if (isPcAppNativeSpeech()) return false;
+  if (isNative()) {
+    try {
+      return getPrimeReadyPrewarmCache(getNativeSpeechRecognition()) !== null;
+    } catch {
+      return false;
+    }
+  }
   return isWebSpeechAvailable();
 }
 
 /**
- * Synchronously start/unlock speech capture inside a direct `pointerdown` user
- * gesture (Web Speech API on browsers; cached-permission Capacitor bridge on native)
- * so hold-to-talk captures the first syllable immediately with zero timer delay.
+ * Synchronously start/unlock speech/audio capture inside a direct `pointerdown` user
+ * gesture (Web Speech API on browsers, cached-permission Capacitor bridge on native,
+ * or cached-permission pre-roll PCM capture on remote voice) so hold-to-talk captures
+ * the first syllable immediately with zero timer delay.
  * Caller adopts via `startListening()` or aborts silently via `cancelVoiceGesturePrime()`.
  */
 export function primeVoiceGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
   if (!isAvailable()) return false;
   if (hasOnlinePrimaryRemoteProvider()) {
+    if (_pendingRemoteStart || _activeRemoteSession || _pendingRemoteStop) return false;
     return primeRemoteVoiceCapture();
   }
   if (isPcAppNativeSpeech()) return false;
@@ -3863,22 +3912,8 @@ async function startLocalListening(
     return startWebListening(owner, { isFallback, scope: effectiveScope });
   }
 
-  while (_pendingStop) {
-    const pending = _pendingStop;
-    const maxWaitMs = _pendingStopMaxWaitMs;
-    try {
-      await withTimeout(pending, maxWaitMs, 'Previous voice stop timed out');
-    } catch {
-      if (_pendingStop === pending) {
-        _pendingStop = null;
-      }
-      if (_nativeSession) {
-        _nativeSession.retired = true;
-        void cleanupSessionListeners(_nativeSession).catch(() => {});
-        _nativeSession = null;
-      }
-      retireOwner(_activeOwner);
-    }
+  if (_pendingStop) {
+    await awaitPendingStopDrain();
     if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
       if (alreadyNotifiedListening) {
         _listening = false;

@@ -2258,15 +2258,15 @@ describe('Web Mobile final drain', () => {
       VoiceInput.cancelVoiceGesturePrime();
       expect(stopTrack).toHaveBeenCalledTimes(1);
       expect(closeCtx).toHaveBeenCalledTimes(1);
-      // Remote voice provider must NOT require t=0 pointerdown gesture prime on single taps
-      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      // Remote voice provider with known-granted mic permission DOES prime at t=0
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
     } finally {
       remoteClient.resetRemoteVoiceClientForTesting();
       vi.unstubAllGlobals();
     }
   });
 
-  it('needsPointerDownGesturePrime returns true only for browser Web Speech API and false for native Capacitor or remote voice', async () => {
+  it('needsPointerDownGesturePrime returns true for browser Web Speech and cached-permission native/remote, and false when permission is uncached or on PC App', async () => {
     const remoteClient = await import('../../src/remote-voice-client.js');
     const origCap = (globalThis as any).Capacitor;
     class StubSpeechRecognition {
@@ -2281,14 +2281,88 @@ describe('Web Mobile final drain', () => {
       remoteClient.resetRemoteVoiceClientForTesting({ primaryDeviceId: null, providers: [] });
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
 
-      // 2. Capacitor native -> false
+      // 2. Capacitor native WITHOUT cached prewarm permission -> false (never prompt on tap)
       (globalThis as any).Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios', isPluginAvailable: () => true };
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+
+      // 3. Capacitor native AFTER prewarm verifies permission + availability -> true (t=0 capture enabled)
+      speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false });
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      // 4. Online remote voice WITHOUT known-granted mic permission -> false
+      vi.stubGlobal('navigator', {
+        permissions: { query: vi.fn(async () => ({ state: 'prompt' })) },
+        language: 'en-US',
+        languages: ['en-US'],
+      });
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          {
+            deviceId: 'dev-mac-1',
+            displayName: 'Mac Studio',
+            model: 'qwen3-1.7b',
+            modelLabel: 'Qwen3-ASR 1.7B',
+            ready: true,
+            busy: false,
+            shareScope: 'account',
+            isOwnDevice: true,
+          },
+        ],
+      });
+      await VoiceInput.prewarm({ requestPermission: false });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+
+      // 5. Online remote voice WITH known-granted mic permission -> true
+      remoteClient.markRemoteMicPermissionKnownGranted(true);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
     } finally {
       (globalThis as any).Capacitor = origCap;
       remoteClient.resetRemoteVoiceClientForTesting();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('starts native capture at t=0 when prewarmed, preserves opening syllables across hold adoption without restarting, and recovers across rapid tap-cancel-hold', async () => {
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    // 1. Rapid short tap primes at t=0 and cancels cleanly without stalling subsequent hold
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    VoiceInput.cancelVoiceGesturePrime();
+    await waitFor(() => expect(speechApi.stop).toHaveBeenCalledTimes(1));
+
+    // 2. Immediate second press starts native capture at t=0, receives opening syllables before hold activation,
+    // and startListening() adopts the active session without restarting speechApi.start.
+    speechApi.start.mockClear();
+    speechApi.stop.mockClear();
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    listeners.listeningState?.({ status: 'started' });
+    listeners.partialResults?.({ matches: ['你好世界'] });
+
+    const results: Array<{ text: string; isFinal: boolean }> = [];
+    const listeningStates: boolean[] = [];
+    await expect(
+      VoiceInput.startListening(
+        (text, isFinal) => results.push({ text, isFinal }),
+        (listening) => listeningStates.push(listening),
+      ),
+    ).resolves.toBe(true);
+
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    expect(listeningStates).toEqual([true]);
+    expect(results).toEqual([{ text: '你好世界', isFinal: false }]);
+
+    await VoiceInput.stopListening();
+    expect(speechApi.stop).toHaveBeenCalledTimes(1);
   });
 
   it('activates TTS suppression across active capture lifecycles without interrupting un-adopted deferAudioPause taps, and never leaks suppression on failure or abort', async () => {

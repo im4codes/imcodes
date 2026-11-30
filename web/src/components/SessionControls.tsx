@@ -7568,8 +7568,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     composerTapStateRef.current = null;
     if (!mountedRef.current || inputDisabledRef.current) {
       didPrimeVoiceGestureRef.current = false;
-      didPrimeVoiceGestureRef.current = false;
-    cancelVoiceInputGesturePrime();
+      cancelVoiceInputGesturePrime();
       return;
     }
     suppressComposerClickFocusRef.current = false;
@@ -7580,7 +7579,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (pointerType === 'touch') {
       armTouchTapCompatMouseShield();
     }
-    focusComposerForTyping({ moveCursorToEnd: true });
+    const focused = focusComposerForTyping({ moveCursorToEnd: true });
+    if (!focused) {
+      didPrimeVoiceGestureRef.current = false;
+      cancelVoiceInputGesturePrime();
+    }
     const el = divRef.current;
     if (
       el
