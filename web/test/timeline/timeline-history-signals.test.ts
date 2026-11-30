@@ -107,7 +107,9 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     let current = markTimelineHistoryReset(seedEvents);
     let signals = evaluateTimelineHistorySignals(null, 'deck_signals', current);
     expect(signals.hasSdkAgentEvents).toBe(true);
-    expect(signals.sdkAgentEvents).toHaveLength(1);
+    expect(signals.sdkAgentEvents).toHaveLength(2);
+    expect(signals.sdkAgentEvents[0]?.eventId).toBe('sdk-20');
+    expect(signals.sdkAgentEvents[1]?.type).toBe('assistant.text');
     expect(signals.taskPairEvents).toHaveLength(1);
     expect(signals.todoCandidateEvents).toHaveLength(2);
     expect(signals.assignmentsMap?.get('asg_1')).toEqual({ status: 'implementing', ts: seedEvents[40]!.ts });
@@ -270,6 +272,97 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     const sig1 = evaluateTimelineHistorySignals(sig0, 'deck_signals', proxy1);
     expect(prefixReads).toBe(0);
     expect(sig1.sdkAgentEvents).toBe(sig0.sdkAgentEvents);
-    expect(deriveSdkSubagentStatusRows(sig1.sdkAgentEvents, now).runningCount).toBe(0);
+    expect(deriveSdkSubagentStatusRows(sig1.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(step1, now));
+  });
+
+  it('retains assistant.text exit boundary after a malformed terminal diagnostic for the same Codex wrapper key across full rebuild, incremental append, and streaming update', () => {
+    const now = Date.now();
+    const wrapperCall = makeEvent(0, {
+      eventId: 'codex-wrap-run',
+      type: 'tool.call',
+      ts: now - 5_000,
+      hidden: true,
+      payload: {
+        tool: 'collab',
+        detail: {
+          kind: SDK_SUBAGENT_DETAIL_KIND,
+          meta: {
+            isSdkSubagent: true,
+            schemaVersion: SDK_SUBAGENT_SCHEMA_VERSION,
+            provider: SDK_SUBAGENT_PROVIDERS.CODEX_SDK,
+            providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT,
+            canonicalKey: 'codex:deck_signals:wrap-diag',
+            normalizedStatus: SDK_SUBAGENT_STATUS.RUNNING,
+            active: true,
+            terminal: false,
+            taskId: 'wrap-diag',
+          },
+        },
+      },
+    });
+    const invalidSchemaTerminal = makeEvent(1, {
+      eventId: 'codex-wrap-bad-result',
+      type: 'tool.result',
+      ts: now - 3_000,
+      hidden: true,
+      payload: {
+        tool: 'collab',
+        detail: {
+          kind: SDK_SUBAGENT_DETAIL_KIND,
+          meta: {
+            isSdkSubagent: true,
+            schemaVersion: 999,
+            provider: SDK_SUBAGENT_PROVIDERS.CODEX_SDK,
+            providerKind: SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT,
+            canonicalKey: 'codex:deck_signals:wrap-diag',
+            normalizedStatus: SDK_SUBAGENT_STATUS.COMPLETE,
+            active: false,
+            terminal: true,
+            taskId: 'wrap-diag',
+          },
+        },
+      },
+    });
+    const reply1 = makeEvent(2, {
+      eventId: 'codex-diag-reply',
+      type: 'assistant.text',
+      ts: now - 1_000,
+      payload: { text: 'Done step 1', streaming: true },
+    });
+
+    // 1) Full build on [running wrapper, invalid-schema diagnostic result, assistant.text]
+    const fullHistory = markTimelineHistoryReset([wrapperCall, invalidSchemaTerminal, reply1]);
+    const sigFull = evaluateTimelineHistorySignals(null, 'deck_signals', fullHistory);
+    const expectedFull = deriveSdkSubagentStatusRows(fullHistory, now);
+    expect(expectedFull.runningCount).toBe(0);
+    expect(expectedFull.diagnostics).toHaveLength(1);
+    expect(deriveSdkSubagentStatusRows(sigFull.sdkAgentEvents, now)).toEqual(expectedFull);
+
+    // 2) Incremental path: running wrapper -> append diagnostic result -> append assistant.text -> streaming same-id update
+    let timeline = markTimelineHistoryReset([wrapperCall]);
+    let sig = evaluateTimelineHistorySignals(null, 'deck_signals', timeline);
+    expect(deriveSdkSubagentStatusRows(sig.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(timeline, now));
+
+    timeline = markTimelineTailUpdate(timeline, [...timeline, invalidSchemaTerminal], timeline.length);
+    sig = evaluateTimelineHistorySignals(sig, 'deck_signals', timeline);
+    expect(deriveSdkSubagentStatusRows(sig.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(timeline, now));
+    expect(deriveSdkSubagentStatusRows(sig.sdkAgentEvents, now).runningCount).toBe(1);
+    expect(deriveSdkSubagentStatusRows(sig.sdkAgentEvents, now).diagnostics).toHaveLength(1);
+
+    timeline = markTimelineTailUpdate(timeline, [...timeline, reply1], timeline.length);
+    sig = evaluateTimelineHistorySignals(sig, 'deck_signals', timeline);
+    expect(deriveSdkSubagentStatusRows(sig.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(timeline, now));
+    expect(deriveSdkSubagentStatusRows(sig.sdkAgentEvents, now).runningCount).toBe(0);
+
+    const reply1Chunk2 = makeEvent(2, {
+      eventId: 'codex-diag-reply',
+      type: 'assistant.text',
+      ts: now - 1_000,
+      payload: { text: 'Done step 1 + finalized', streaming: false },
+    });
+    const timelineFinal = markTimelineTailUpdate(timeline, [...timeline.slice(0, -1), reply1Chunk2], timeline.length - 1);
+    const sigFinal = evaluateTimelineHistorySignals(sig, 'deck_signals', timelineFinal);
+    expect(sigFinal.sdkAgentEvents).toBe(sig.sdkAgentEvents);
+    expect(deriveSdkSubagentStatusRows(sigFinal.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(timelineFinal, now));
   });
 });

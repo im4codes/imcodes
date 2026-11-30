@@ -1,8 +1,5 @@
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
-import {
-  SDK_SUBAGENT_DETAIL_KIND,
-  SDK_SUBAGENT_PROVIDER_KINDS,
-} from '@shared/sdk-subagent-status.js';
+import { SDK_SUBAGENT_DETAIL_KIND } from '@shared/sdk-subagent-status.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import {
   findTrailingAskQuestionWithBoundary,
@@ -42,7 +39,6 @@ export interface TimelineHistorySignals {
   readonly sdkMaxTrackedIndex: number;
   readonly sdkHasPostFinishSessionState: boolean;
   readonly sdkHasPostFinishAssistantText: boolean;
-  readonly sdkOpenCodexWrapperKeys: ReadonlySet<string> | null;
   readonly taskPairEvents: TimelineEvent[];
   readonly todoCandidateEvents: TimelineEvent[];
   readonly assignmentsMap: ReadonlyMap<string, LiveAssignmentStatus> | null;
@@ -75,25 +71,6 @@ function isSdkSessionFinishEvent(event: TimelineEvent): boolean {
   return state === 'idle' || state === 'error';
 }
 
-function updateCodexCollabWrapperState(
-  openKeys: Set<string>,
-  event: TimelineEvent,
-): void {
-  const detail = asRecord(asRecord(event.payload)?.detail);
-  const meta = asRecord(detail?.meta);
-  if (!meta) return;
-  if (meta.providerKind !== SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT) return;
-  if (typeof meta.receiverThreadId === 'string' && meta.receiverThreadId.length > 0) return;
-  const key = typeof meta.canonicalKey === 'string' && meta.canonicalKey.length > 0
-    ? meta.canonicalKey
-    : '__codex_wrapper__';
-  if (meta.terminal === true || meta.active === false || meta.backgrounded === true) {
-    openKeys.delete(key);
-    return;
-  }
-  openKeys.add(key);
-}
-
 export function isEligibleLastSentUserEvent(event: TimelineEvent): boolean {
   if (event.type !== 'user.message') return false;
   const p = event.payload as Record<string, unknown> | undefined;
@@ -113,7 +90,6 @@ interface SdkSignalAccumulator {
   maxTrackedIndex: number;
   hasPostFinishSessionState: boolean;
   hasPostFinishAssistantText: boolean;
-  openCodexWrapperKeys: Set<string> | null;
   mutated: boolean;
 }
 
@@ -135,9 +111,11 @@ function recordTrackedSdkEvent(
 
 /**
  * Shared SDK lifecycle projection rule used identically by full rebuild and
- * incremental tail updates: retains every SDK subagent event plus only the
- * ordered parent `session.state` (`idle`/`error`) and first Codex-wrapper
- * `assistant.text` exit boundaries needed by `deriveSdkSubagentStatusRows`.
+ * incremental tail updates: after each SDK stretch, retains the first
+ * `assistant.text` exit boundary (consumed only by Codex collab wrapper rows)
+ * and independently retains the first parent `session.state` (`idle`/`error`)
+ * boundary (satisfying both non-Codex and Codex exit rules), letting the
+ * aggregator decide which rows retire without guessing from raw metadata.
  */
 function applySdkLifecycleEvent(
   acc: SdkSignalAccumulator,
@@ -149,12 +127,6 @@ function applySdkLifecycleEvent(
     recordTrackedSdkEvent(acc, 'sdk', event, index, onMutate);
     acc.hasPostFinishSessionState = false;
     acc.hasPostFinishAssistantText = false;
-    const detail = asRecord(asRecord(event.payload)?.detail);
-    const meta = asRecord(detail?.meta);
-    if (meta?.providerKind === SDK_SUBAGENT_PROVIDER_KINDS.CODEX_COLLAB_AGENT && !meta.receiverThreadId) {
-      if (!acc.openCodexWrapperKeys) acc.openCodexWrapperKeys = new Set();
-      updateCodexCollabWrapperState(acc.openCodexWrapperKeys, event);
-    }
     return;
   }
 
@@ -165,20 +137,13 @@ function applySdkLifecycleEvent(
       recordTrackedSdkEvent(acc, 'session_finish', event, index, onMutate);
       acc.hasPostFinishSessionState = true;
       acc.hasPostFinishAssistantText = true;
-      acc.openCodexWrapperKeys?.clear();
     }
     return;
   }
 
-  if (
-    event.type === 'assistant.text'
-    && !acc.hasPostFinishAssistantText
-    && acc.openCodexWrapperKeys
-    && acc.openCodexWrapperKeys.size > 0
-  ) {
+  if (event.type === 'assistant.text' && !acc.hasPostFinishAssistantText) {
     recordTrackedSdkEvent(acc, 'assistant_finish', event, index, onMutate);
     acc.hasPostFinishAssistantText = true;
-    acc.openCodexWrapperKeys.clear();
   }
 }
 
@@ -242,7 +207,6 @@ function buildFullTimelineHistorySignals(
     maxTrackedIndex: -1,
     hasPostFinishSessionState: false,
     hasPostFinishAssistantText: false,
-    openCodexWrapperKeys: null,
     mutated: false,
   };
   const taskPairEvents: TimelineEvent[] = [];
@@ -304,7 +268,6 @@ function buildFullTimelineHistorySignals(
     sdkMaxTrackedIndex: sdkAcc.maxTrackedIndex,
     sdkHasPostFinishSessionState: sdkAcc.hasPostFinishSessionState,
     sdkHasPostFinishAssistantText: sdkAcc.hasPostFinishAssistantText,
-    sdkOpenCodexWrapperKeys: sdkAcc.openCodexWrapperKeys,
     taskPairEvents,
     todoCandidateEvents,
     assignmentsMap,
@@ -347,7 +310,6 @@ export function evaluateTimelineHistorySignals(
     maxTrackedIndex: prev.sdkMaxTrackedIndex,
     hasPostFinishSessionState: prev.sdkHasPostFinishSessionState,
     hasPostFinishAssistantText: prev.sdkHasPostFinishAssistantText,
-    openCodexWrapperKeys: prev.sdkOpenCodexWrapperKeys ? (prev.sdkOpenCodexWrapperKeys as Set<string>) : null,
     mutated: false,
   };
   let sdkCloned = false;
@@ -356,7 +318,6 @@ export function evaluateTimelineHistorySignals(
     sdkCloned = true;
     sdkAcc.events = [...prev.sdkAgentEvents];
     sdkAcc.trackedByIndex = prev.sdkTrackedByIndex ? new Map(prev.sdkTrackedByIndex) : null;
-    sdkAcc.openCodexWrapperKeys = prev.sdkOpenCodexWrapperKeys ? new Set(prev.sdkOpenCodexWrapperKeys) : null;
   };
 
   let taskPairEventsCopy: TimelineEvent[] | null = null;
@@ -463,7 +424,6 @@ export function evaluateTimelineHistorySignals(
     sdkMaxTrackedIndex: sdkAcc.maxTrackedIndex,
     sdkHasPostFinishSessionState: sdkAcc.hasPostFinishSessionState,
     sdkHasPostFinishAssistantText: sdkAcc.hasPostFinishAssistantText,
-    sdkOpenCodexWrapperKeys: sdkAcc.openCodexWrapperKeys,
     taskPairEvents,
     todoCandidateEvents,
     assignmentsMap,
