@@ -2327,8 +2327,11 @@ describe('Web Mobile final drain', () => {
       await new Promise((r) => setTimeout(r, 0));
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
 
-      // 5. Online remote voice WITH known-granted mic permission -> true
-      remoteClient.markRemoteMicPermissionKnownGranted(true);
+      // 5. Online remote voice WITH live granted PermissionStatus -> true
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions.query = vi.fn(
+        async () => ({ state: 'granted' }),
+      );
+      await remoteClient.probeRemoteMicPermission({ forceRefresh: true });
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
     } finally {
       (globalThis as any).Capacitor = origCap;
@@ -2681,6 +2684,127 @@ describe('Web Mobile final drain', () => {
       expect(getUserMedia).not.toHaveBeenCalled();
     } finally {
       remoteClient.resetRemoteVoiceClientForTesting();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (Round 3 P0 #1 native): prewarm granted -> revoked to prompt before prime aborts without start/requestPermissions, and primary error + fallback=prompt never calls fallback.requestPermissions on short tap', async () => {
+    // 1. Prewarm granted, then checkPermissions revoked to prompt before speculative prime ->
+    //    must NOT call speechApi.start or speechApi.requestPermissions on tap; confirmed hold still prompts and starts.
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'prompt' });
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(speechApi.start).not.toHaveBeenCalled();
+    expect(speechApi.requestPermissions).not.toHaveBeenCalled();
+    VoiceInput.cancelVoiceGesturePrime();
+
+    speechApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'prompt' });
+    speechApi.requestPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    speechApi.available.mockResolvedValueOnce({ available: true });
+    await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+    expect(speechApi.requestPermissions).toHaveBeenCalledTimes(1);
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    await VoiceInput.stopListening({ abort: true });
+
+    // 2. Primary start fails with non-permission error while fallback checkPermissions='prompt':
+    //    speculative prime MUST NOT call fallback speechApi.requestPermissions or speechApi.start;
+    //    subsequent confirmed hold still resolves fallback permission and captures cleanly.
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.available.mockResolvedValueOnce({ available: true });
+    await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+    expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+    speechApi.requestPermissions.mockClear();
+    speechApi.start.mockClear();
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.start.mockRejectedValueOnce(new Error('Offline model start error'));
+    speechApi.available.mockResolvedValue({ available: true });
+    speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'prompt' });
+
+    expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+    await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(speechApi.requestPermissions).not.toHaveBeenCalled();
+    expect(speechApi.start).not.toHaveBeenCalled();
+    VoiceInput.cancelVoiceGesturePrime();
+
+    // Confirmed hold after speculative fallback-prompt abort still enters normal permission + capture path
+    streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    streamingApi.available.mockResolvedValueOnce({ available: true });
+    streamingApi.start.mockRejectedValueOnce(new Error('Offline model start error'));
+    speechApi.requestPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+    await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+    expect(speechApi.requestPermissions).toHaveBeenCalledTimes(1);
+    expect(speechApi.start).toHaveBeenCalledTimes(1);
+    await VoiceInput.stopListening({ abort: true });
+  });
+
+  it('counterexample (Round 3 P0 #2 fallback TTS guard): primary non-permission failure + TTS starts while fallback addListener awaits skips fallback.start, cleans listeners, preserves TTS, and next hold captures', async () => {
+    const tts = await import('../../src/tts.js');
+    await tts.__resetTtsForTests();
+    vi.stubGlobal('speechSynthesis', { speak: vi.fn(), cancel: vi.fn() });
+    vi.stubGlobal('SpeechSynthesisUtterance', class {
+      text: string;
+      lang = '';
+      rate = 1;
+      onend: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(text: string) { this.text = text; }
+    });
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    };
+    try {
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      const removeFallbackListener = vi.fn(async () => {});
+      const gateFallbackListener = deferred<{ remove: () => Promise<void> }>();
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine glitch'));
+      speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.available.mockResolvedValue({ available: true });
+      speechApi.addListener.mockReturnValueOnce(gateFallbackListener.promise);
+
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(speechApi.addListener).toHaveBeenCalled());
+
+      // TTS starts while fallback listener registration is still pending
+      await expect(tts.speakText('Fallback TTS preservation', { messageId: 'fb-tts-1', lang: 'en-US' })).resolves.toEqual({ started: true });
+      gateFallbackListener.resolve({ remove: removeFallbackListener });
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(speechApi.start).not.toHaveBeenCalled();
+      expect(removeFallbackListener).toHaveBeenCalled();
+      expect(tts.getTtsState().status).toBe('speaking');
+      VoiceInput.cancelVoiceGesturePrime();
+      expect(tts.getTtsState().status).toBe('speaking');
+
+      // Confirmed hold afterwards stops TTS cleanly and captures via fallback
+      streamingApi.checkPermissions.mockResolvedValueOnce({ speechRecognition: 'granted' });
+      streamingApi.available.mockResolvedValueOnce({ available: true });
+      streamingApi.start.mockRejectedValueOnce(new Error('Offline engine glitch'));
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      await waitFor(() => expect(tts.getTtsState().status).toBe('idle'));
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      await tts.__resetTtsForTests();
       vi.unstubAllGlobals();
     }
   });

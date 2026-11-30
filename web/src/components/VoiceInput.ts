@@ -61,6 +61,7 @@ export { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
 import {
   REMOTE_VOICE_CLIENT_HTTP_ASR_STOP_DRAIN_MS,
   cancelRemoteVoiceCapturePrime,
+  canPrimeRemoteMicWithoutPrompt,
   clearRemoteVoiceFallbackNotice,
   drainRemoteVoiceCapturePrimePcm,
   encodeInt16PcmToBase64,
@@ -435,6 +436,13 @@ class VoiceTimeoutError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'VoiceTimeoutError';
+  }
+}
+
+class SilentSpeculativeAbortError extends Error {
+  constructor() {
+    super('Speculative prime aborted safely');
+    this.name = 'SilentSpeculativeAbortError';
   }
 }
 
@@ -1924,8 +1932,28 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
     refreshPcAppSpeechModelForSession(session.owner, generation, Boolean(session.isFallback));
   }
 
+  const startSilentNativePermCheck = (target: NativeSpeechRecognition): Promise<boolean> | null => {
+    if (!session.primed) return null;
+    const checkPerms = (
+      target as NativeSpeechRecognition & {
+        checkPermissions?: () => Promise<{ speechRecognition?: string }>;
+      }
+    ).checkPermissions;
+    if (typeof checkPerms !== 'function') {
+      return Promise.resolve(false);
+    }
+    return withTimeout(
+      checkPerms(),
+      NATIVE_PREWARM_CALL_TIMEOUT_MS,
+      'Permission check timed out',
+    )
+      .then((checked) => checked?.speechRecognition === 'granted')
+      .catch(() => false);
+  };
+
   try {
     let attached = false;
+    let initialPermCheckPromise: Promise<boolean> | null = null;
     if (session.primed) {
       const primeReady = getPrimeReadyPrewarmCache(primaryRecognition);
       if (!primeReady) {
@@ -1940,6 +1968,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         recognizer: recognition,
         isFallback: Boolean(session.isFallback || recognition !== primaryRecognition),
       }));
+      initialPermCheckPromise = startSilentNativePermCheck(recognition);
       attached = await attachSessionListeners(recognition, session);
     } else {
       // Only wait on an active in-flight prewarm (to avoid duplicate OS permission prompts);
@@ -2119,7 +2148,41 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       session.deferAudioPause = false;
       pauseBackgroundAudio();
     }
-    const awaitSessionStartCall = (target: NativeSpeechRecognition, opts: Record<string, unknown>): Promise<unknown> => {
+    const awaitSessionStartCall = async (
+      target: NativeSpeechRecognition,
+      opts: Record<string, unknown>,
+      speculativePermCheckPromise: Promise<boolean> | null = null,
+    ): Promise<unknown> => {
+      if (speculativePermCheckPromise !== null) {
+        const permGranted = await speculativePermCheckPromise;
+        if (!isSessionStarting()) {
+          throw new SilentSpeculativeAbortError();
+        }
+        if (!permGranted) {
+          clearPrewarmCaches();
+          if (session.primed) {
+            throw new SilentSpeculativeAbortError();
+          }
+          const perms = await withTimeout(
+            target.requestPermissions(),
+            NATIVE_PERMISSION_TIMEOUT_MS,
+            'Speech permission timed out',
+          );
+          if (!isSessionStarting()) {
+            throw new SilentSpeculativeAbortError();
+          }
+          if (perms?.speechRecognition !== 'granted') {
+            throw new Error('Speech permission denied');
+          }
+        }
+      }
+      if (!isSessionStarting()) {
+        throw new SilentSpeculativeAbortError();
+      }
+      if (session.primed && session.deferAudioPause && isActivePlaybackToPreserveOnPrime()) {
+        throw new SilentSpeculativeAbortError();
+      }
+      session.startInvoked = true;
       session.startedHotwordsKey = serializeHotwordsTerms(
         Array.isArray(opts.hotwords) ? (opts.hotwords as string[]) : undefined,
       );
@@ -2153,16 +2216,6 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       });
     };
 
-    if (session.primed && session.deferAudioPause && isActivePlaybackToPreserveOnPrime()) {
-      session.retired = true;
-      await cleanupSessionListeners(session);
-      if (_nativeSession === session) _nativeSession = null;
-      retireOwner(session.owner);
-      syncTtsVoiceSuppression();
-      return false;
-    }
-
-    session.startInvoked = true;
     const ownerHotwords = session.owner.hotwords?.asrTerms ?? session.owner.hotwords?.terms;
     const canPassHotwords = canAcceptHotwordsForRecognition(recognition);
     session.startedHotwordsKey = serializeHotwordsTerms(canPassHotwords ? ownerHotwords : undefined);
@@ -2176,8 +2229,11 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         : {}),
     };
     try {
-      await awaitSessionStartCall(recognition, initialStartOpts);
+      await awaitSessionStartCall(recognition, initialStartOpts, initialPermCheckPromise);
     } catch (startErr) {
+      if (startErr instanceof SilentSpeculativeAbortError) {
+        throw startErr;
+      }
       if (!isSessionStarting()) {
         session.retired = true;
         await cleanupSessionListeners(session);
@@ -2192,7 +2248,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         : null;
       const startMsg = startErr instanceof Error ? startErr.message : String(startErr ?? '');
       if (!/permission|denied|not allowed/i.test(startMsg)) {
-        const fallback = await resolveUsableFallbackRecognizer(recognition);
+        const fallback = await resolveUsableFallbackRecognizer(recognition, !session.primed);
         if (fallback && isSessionStarting()) {
           console.warn('[voice] custom offline speech start failed, falling back to platform recognizer:', startMsg);
           await withTimeout(
@@ -2207,10 +2263,12 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
             return false;
           }
           await cleanupSessionListeners(session);
+          session.startInvoked = false;
           recognition = fallback;
           session.recognition = fallback;
           session.isFallback = true;
           setActiveVoiceService(buildLocalActiveService({ recognizer: fallback, isFallback: true }));
+          const fallbackPermCheckPromise = startSilentNativePermCheck(recognition);
           const fallbackAttached = await attachSessionListeners(recognition, session);
           if (!fallbackAttached || !isSessionStarting() || _nativeSession !== session) {
             await cleanupSessionListeners(session);
@@ -2223,8 +2281,16 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
             ...startOpts,
             ...(fallbackLocale ? { language: fallbackLocale } : {}),
           };
-          await awaitSessionStartCall(recognition, fallbackOpts);
+          await awaitSessionStartCall(recognition, fallbackOpts, fallbackPermCheckPromise);
         } else {
+          if (session.primed) {
+            await withTimeout(
+              stopPrimaryPromise ?? stopRecognitionOnceIfOwned(session, recognition),
+              NATIVE_PREWARM_CALL_TIMEOUT_MS,
+              'Timed out stopping failed recognizer',
+            ).catch(() => {});
+            throw new SilentSpeculativeAbortError();
+          }
           throw startErr;
         }
       } else {
@@ -2259,6 +2325,14 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
     setOwnerListening(session.owner, true);
     return true;
   } catch (err) {
+    if (err instanceof SilentSpeculativeAbortError) {
+      session.retired = true;
+      await cleanupSessionListeners(session);
+      if (_nativeSession === session) _nativeSession = null;
+      retireOwner(session.owner);
+      syncTtsVoiceSuppression();
+      return false;
+    }
     console.warn('[voice] start failed:', err);
     if (err instanceof VoiceTimeoutError) {
       stopRecognitionOnceIfOwned(session, session.recognition);
@@ -2824,7 +2898,7 @@ export function needsPointerDownGesturePrime(): boolean {
     if (preservePlayback) {
       return hasGrantedWebAudioCapture();
     }
-    return isRemoteMicPermissionKnownGranted();
+    return canPrimeRemoteMicWithoutPrompt();
   }
   if (isPcAppNativeSpeech()) return false;
   if (isNative()) {
@@ -2863,7 +2937,7 @@ export function primeVoiceGesture(options?: { deferAudioPause?: boolean; project
     if (_pendingRemoteStart || _activeRemoteSession) return false;
     const canStartRemotePrimeNow = (preserving: boolean): boolean => {
       if (preserving) return hasGrantedWebAudioCapture();
-      return isRemoteMicPermissionKnownGranted();
+      return canPrimeRemoteMicWithoutPrompt();
     };
     const buildRemotePrimeOpts = (preserving: boolean) => ({
       ...(preserving ? { captureMode: 'web_only' as const } : {}),

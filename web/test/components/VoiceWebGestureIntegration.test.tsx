@@ -780,14 +780,15 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
       const input = document.querySelector('.controls-input') as HTMLElement;
 
-      // 1. Short tap (<145ms): prewarmed native starts at t=0 with zero permission re-check, zero DOM audio pause, and zero haptic;
+      // 1. Short tap (<145ms): prewarmed native starts at t=0 with silent checkPermissions (never requestPermissions), zero DOM audio pause, and zero haptic;
       //    releasing early silently stops capture and focuses composer immediately
       fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
         clientX: 160, clientY: 500, pointerId: 21, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
       }));
       await vi.advanceTimersByTimeAsync(0);
       expect(nativeBridge.start).toHaveBeenCalledTimes(1);
-      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(2);
+      expect(nativeBridge.checkPermissions).toHaveBeenCalledTimes(3);
+      expect(nativeBridge.requestPermissions).not.toHaveBeenCalled();
       expect(audioPause).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(50);

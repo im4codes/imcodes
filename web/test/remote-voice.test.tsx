@@ -2112,7 +2112,11 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         },
       ],
     });
-    // Permission is uncached initially -> must NOT prime on pointerdown tap, then flips true after grant
+    // Permission is uncached initially -> must NOT prime on pointerdown tap, then flips true after affirmative PermissionStatus grant
+    let webPermState: 'prompt' | 'granted' = 'prompt';
+    (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+      query: vi.fn(async () => ({ state: webPermState })),
+    };
     expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
 
     // 1. Hold -> capture starts immediately while ticket HTTP is still pending -> user releases BEFORE ticket/WS open
@@ -2122,6 +2126,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     );
     const results: Array<{ text: string; isFinal: boolean }> = [];
     const listening: boolean[] = [];
+    webPermState = 'granted';
     const startP = VoiceInput.startListening(
       (t, f) => results.push({ text: t, isFinal: f }),
       (l) => listening.push(l),
@@ -5031,10 +5036,13 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
       expect(tts.getTtsState().status).toBe('speaking');
 
-      // B. WebAudio ALSO granted -> primeVoiceGesture({ deferAudioPause: true }) captures continuously
+      // B. WebAudio ALSO granted (live PermissionStatus='granted') -> primeVoiceGesture({ deferAudioPause: true }) captures continuously
       //    via non-preemptive WebAudio ONLY (zero stop/reopen gap before startListening), keeping startRawPcmCapture uncalled and TTS speaking;
       //    confirmed startListening() adopts the same WebAudio stream + pre-roll PCM and stops TTS.
-      markWebMicPermissionKnownGranted(true);
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(async () => ({ state: 'granted' })),
+      };
+      await probeRemoteMicPermission({ forceRefresh: true });
       expect(hasGrantedWebAudioCapture()).toBe(true);
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
@@ -5061,6 +5069,10 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
       // C. Mid-await TTS guard: TTS starts WHILE native checkPermissions() is pending during auto prime ->
       //    must NEVER invoke startRawPcmCapture(), pivoting to safe WebAudio when granted (or aborting when ungranted).
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(async () => ({ state: 'granted' })),
+      };
+      await probeRemoteMicPermission();
       fakeAudio.getUserMedia.mockClear();
       startRawPcmCapture.mockClear();
       let resolveMidPerms!: (v: { speechRecognition: string }) => void;
@@ -5275,7 +5287,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
-  it('counterexample (P0 #3 remote while WS #1 still draining): allows t=0 pointerdown pre-roll and short-tap cancel once mic is released, then flushes #2 opening PCM cleanly after #1 drains', async () => {
+  it('counterexample (Round 3 P0 #1 old WebView fail-closed): refuses allowPrompt=false getUserMedia when Permissions API is missing, throws synchronously, or rejects Promise even after prior capture succeeded', async () => {
     const audio = setupFakeWebAudio({ sampleRate: 16_000 });
     resetRemoteVoiceClientForTesting({
       primaryDeviceId: 'dev-mac-1',
@@ -5293,6 +5305,86 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         },
       ],
     });
+    const runConfirmedHoldOnce = async (wsIndex: number) => {
+      const startP = VoiceInput.startListening(vi.fn());
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(wsIndex + 1));
+      const ws = FakeWebSocket.instances[wsIndex]!;
+      ws.emitOpen();
+      const frame = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: frame.sessionId });
+      await expect(startP).resolves.toBe(true);
+      const stopP = VoiceInput.stopListening({ abort: true });
+      ws.emitMessage({ type: 'voice.session.end', sessionId: frame.sessionId });
+      await stopP;
+    };
+
+    try {
+      // 1. No navigator.permissions at all: prior confirmed hold succeeds via getUserMedia,
+      //    but subsequent short tap (allowPrompt=false) MUST fail closed (0 getUserMedia calls).
+      await runConfirmedHoldOnce(0);
+      expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(hasGrantedWebAudioCapture()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(false);
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(false);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
+
+      // 2. Permissions API throws synchronously -> fail closed even if runtime cache existed
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(() => {
+          throw new Error('Permissions API unsupported sync throw');
+        }),
+      };
+      markWebMicPermissionKnownGranted(true);
+      expect(primeRemoteVoiceCapture({ allowPrompt: false })).toBe(true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(isWebMicPermissionKnownGranted()).toBe(false);
+
+      // 3. Permissions API rejects Promise (e.g. Safari/WKWebView) -> fail closed on tap, confirmed hold still works
+      (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+        query: vi.fn(async () => {
+          throw new Error('NotSupportedError: query rejected');
+        }),
+      };
+      markWebMicPermissionKnownGranted(true);
+      expect(primeRemoteVoiceCapture({ allowPrompt: false })).toBe(true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(isWebMicPermissionKnownGranted()).toBe(false);
+
+      // Confirmed hold still succeeds via getUserMedia(allowPrompt=true)
+      await runConfirmedHoldOnce(1);
+      expect(audio.getUserMedia).toHaveBeenCalledTimes(2);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      await VoiceInput.stopListening({ abort: true });
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample (P0 #3 remote while WS #1 still draining): allows t=0 pointerdown pre-roll and short-tap cancel once mic is released, then flushes #2 opening PCM cleanly after #1 drains', async () => {
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    (navigator as unknown as { permissions: { query: ReturnType<typeof vi.fn> } }).permissions = {
+      query: vi.fn(async () => ({ state: 'granted' })),
+    };
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-mac-1',
+      fetchedAt: Date.now(),
+      providers: [
+        {
+          deviceId: 'dev-mac-1',
+          displayName: 'Mac Studio',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        },
+      ],
+    });
+    await probeRemoteMicPermission({ forceRefresh: true });
 
     // Utterance #1 records and stops normally -> hardware mic releases immediately, while WS #1 intentionally stays draining.
     const r1: Array<{ text: string; isFinal: boolean }> = [];
