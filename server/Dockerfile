@@ -32,7 +32,9 @@ COPY src/shared/ ./src/shared/
 COPY shared/ ./shared/
 # shared/openspec-prompt-templates.ts imports ../web/src/i18n/locales/en.json at compile time
 COPY web/src/i18n/locales/en.json ./web/src/i18n/locales/en.json
-RUN cd server && npm run build
+RUN ln -s /app/server/node_modules /app/node_modules \
+ && cd server && npm run build \
+ && rm /app/node_modules
 
 # Copy web source and build web (BUILD_TIME arg ensures cache is busted on each CI run)
 COPY web/ ./web/
