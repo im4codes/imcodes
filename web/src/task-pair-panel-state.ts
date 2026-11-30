@@ -21,6 +21,9 @@ export const LEGACY_SESSION_MAP_KEY_PREFIX = `${TASK_PAIR_STATUS_PANEL_STORAGE_K
 /** A phone's short side is below this (CSS px); tablets and desktop windows are above it. */
 export const PHONE_SHORT_SIDE_MAX_PX = 600;
 
+/** Lightweight window event dispatched when navigating to a task session to collapse covering panels. */
+export const TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT = 'deck:collapse-task-panel-overlay' as const;
+
 /**
  * Below this containing `.chat-main` width (CSS px), a scoped sub-session panel
  * cannot dock side-by-side (`300px`) without crushing chat bubbles into a

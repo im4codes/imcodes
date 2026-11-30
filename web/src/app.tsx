@@ -168,6 +168,7 @@ import {
   resolveOrderedTaskPairRows,
   type TaskPairConsoleSnapshotDetail,
 } from './task-pair-panel-order.js';
+import { TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT } from './task-pair-panel-state.js';
 import { taskPairDisplayTitle } from '@shared/task-pair-display.js';
 import {
   installMacVoiceShortcutListener,
@@ -9490,11 +9491,20 @@ function InternalMainApp() {
   // Push notification tap → navigate to the right server + session.
   useEffect(() => {
     const handler = (e: Event) => {
-      const { serverId: sid, session, quote } = (e as CustomEvent).detail ?? {};
+      const { serverId: sid, session, quote, taskContext } = (e as CustomEvent).detail ?? {};
+      let nextTaskQuote: PendingTaskQuotePayload | undefined;
+      const cleanTitle = (taskContext as GlobalTaskJumpContext | undefined)?.title?.trim() ?? '';
+      if (cleanTitle) {
+        const quoteText = formatTaskJumpQuote(cleanTitle, i18n?.resolvedLanguage || i18n?.language);
+        taskQuoteNonceRef.current += 1;
+        nextTaskQuote = { quote: quoteText, nonce: taskQuoteNonceRef.current };
+        window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+      }
       navigateToTargetServerAndSession(
         sid as string | undefined,
         session as string | undefined,
         quote as string | undefined,
+        nextTaskQuote,
       );
     };
     window.addEventListener('deck:navigate', handler);
@@ -9512,6 +9522,8 @@ function InternalMainApp() {
 
     return () => { window.removeEventListener('deck:navigate', handler); window.removeEventListener('deck:view-discussion', discussionHandler); };
   }, [
+    i18n?.language,
+    i18n?.resolvedLanguage,
     navigateToTargetServerAndSession,
     runVersionSensitiveAction,
     trans,
@@ -9540,6 +9552,7 @@ function InternalMainApp() {
     } else {
       setPendingTaskQuote(null);
     }
+    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
     navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote);
   }, [dismissNotificationBlockingViews, i18n?.language, i18n?.resolvedLanguage, navigateToTargetServerAndSession]);
 

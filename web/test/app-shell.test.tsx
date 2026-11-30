@@ -5056,6 +5056,67 @@ describe('App shell', () => {
       await expectActive('deck_alpha_notes');
     }, 30_000);
 
+    it('deck:navigate with taskContext attaches task quote card in target session composer, and leaves ordinary navigation without taskContext unquoted', async () => {
+      seedLogin('srv-1');
+      installApi();
+
+      const { App } = await importApp();
+      render(<App />);
+      await expectActive('deck_alpha_brain');
+
+      // 1) deck:navigate without taskContext: ordinary navigation, no task quote attached
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: { serverId: 'srv-1', session: 'deck_alpha_review' },
+        }));
+      });
+      await expectActive('deck_alpha_review');
+      const reviewPane = screen.getByTestId('session-pane-deck_alpha_review');
+      expect(JSON.parse(reviewPane.getAttribute('data-task-quotes') || '[]')).toEqual([]);
+
+      // 2) deck:navigate with taskContext: attaches task quote in composer
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            taskContext: {
+              taskId: 'tsk_retry',
+              title: 'Fix login retry',
+              status: 'rework',
+            },
+          },
+        }));
+      });
+      await expectActive('deck_alpha_brain');
+      const brainPane = screen.getByTestId('session-pane-deck_alpha_brain');
+      await waitFor(() => {
+        const quotes = JSON.parse(brainPane.getAttribute('data-task-quotes') || '[]');
+        expect(quotes.length).toBe(1);
+        expect(quotes[0]).toContain('Fix login retry');
+      });
+
+      // 3) deck:navigate to same session with a new taskContext updates task quote with new title
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: {
+            serverId: 'srv-1',
+            session: 'deck_alpha_brain',
+            taskContext: {
+              taskId: 'tsk_audit_fix',
+              title: 'Fix audit convergence',
+              status: 'working',
+            },
+          },
+        }));
+      });
+      await waitFor(() => {
+        const quotes = JSON.parse(brainPane.getAttribute('data-task-quotes') || '[]');
+        expect(quotes.length).toBe(2);
+        expect(quotes[1]).toContain('Fix audit convergence');
+      });
+    }, 30_000);
+
     it('Task Mode cross-server jump lands on the exact target tab instead of the server remembered tab', async () => {
       seedLogin('srv-1');
       localStorage.setItem(serverSessionStorageKey('srv-2'), 'deck_gamma_brain');

@@ -1,0 +1,275 @@
+/** @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { TaskPairStatusPanel, TaskPairStatusPanelHost } from '../../src/components/TaskPairStatusPanel.js';
+import { clearGlobalTaskBriefCache } from '../../src/components/GlobalTaskBriefModal.js';
+import { globalTaskModeStore, formatTaskJumpQuote } from '../../src/global-task-mode-store.js';
+import { TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, resetTaskPairPanelMemoryForTests } from '../../src/task-pair-panel-state.js';
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, optOrValues?: string | Record<string, unknown>) => {
+      if (key === 'taskPair.panel_model_separator') return ' · ';
+      if (typeof optOrValues === 'string') return optOrValues;
+      if (optOrValues && typeof optOrValues === 'object') {
+        if (typeof optOrValues.defaultValue === 'string') {
+          let text = optOrValues.defaultValue;
+          for (const [k, v] of Object.entries(optOrValues)) {
+            if (k !== 'defaultValue') {
+              text = text.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'g'), String(v));
+            }
+          }
+          return text;
+        }
+        return `${key}:${JSON.stringify(optOrValues)}`;
+      }
+      return key;
+    },
+    i18n: { language: 'zh', resolvedLanguage: 'zh' },
+  }),
+}));
+
+vi.mock('../../src/components/ChatMarkdown.js', () => ({
+  ChatMarkdown: ({ text }: { text: string }) => <div data-testid="mock-chat-markdown">{text}</div>,
+}));
+
+const originalMatchMedia = window.matchMedia;
+const originalInnerWidth = window.innerWidth;
+const originalInnerHeight = window.innerHeight;
+const screenDescriptors = {
+  width: Object.getOwnPropertyDescriptor(window.screen, 'width'),
+  height: Object.getOwnPropertyDescriptor(window.screen, 'height'),
+};
+
+type Device = 'phone' | 'desktop';
+function setDevice(device: Device) {
+  const mobile = device === 'phone';
+  Object.defineProperty(window, 'matchMedia', {
+    configurable: true,
+    value: () => ({ matches: mobile, media: '', addEventListener: () => {}, removeEventListener: () => {} }),
+  });
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: device === 'phone' ? 390 : 1280 });
+  Object.defineProperty(window.screen, 'width', { configurable: true, value: device === 'phone' ? 390 : 2560 });
+  Object.defineProperty(window.screen, 'height', { configurable: true, value: device === 'phone' ? 844 : 1440 });
+  vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
+    device === 'phone'
+      ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'
+      : 'Mozilla/5.0 (X11; Linux x86_64)',
+  );
+}
+
+function ensureExpanded(container: HTMLElement) {
+  if (!container.querySelector('.task-pair-status-rows')) {
+    const toggle = container.querySelector('.task-pair-status-toggle');
+    if (toggle) fireEvent.click(toggle);
+  }
+}
+
+describe('Task Brief Modal Open Session jump and panel collapse', () => {
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    resetTaskPairPanelMemoryForTests();
+    clearGlobalTaskBriefCache();
+    globalTaskModeStore.setState({ tasks: [], servers: [], brains: [], latestBrainTexts: {} });
+    delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
+    setDevice('desktop');
+  });
+
+  afterEach(() => {
+    cleanup();
+    window.localStorage.clear();
+    resetTaskPairPanelMemoryForTests();
+    clearGlobalTaskBriefCache();
+    globalTaskModeStore.setState({ tasks: [], servers: [], brains: [], latestBrainTexts: {} });
+    delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
+    globalThis.fetch = originalFetch;
+    Object.defineProperty(window, 'matchMedia', { configurable: true, value: originalMatchMedia });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: originalInnerHeight });
+    for (const key of ['width', 'height'] as const) {
+      const descriptor = screenDescriptors[key];
+      if (descriptor) Object.defineProperty(window.screen, key, descriptor);
+      else delete (window.screen as unknown as Record<string, unknown>)[key];
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('clicking "Open session" in GlobalTaskBriefModal passes taskContext and dispatches collapse event', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_jump_1/brief')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          taskId: 'tsk_jump_1',
+          brief: '- [x][ ] 1. Do something',
+          briefRevision: 'rev-1',
+          checklist: { total: 1, implemented: 1, audited: 0 },
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Need rework.',
+          },
+          updatedAt: 5000,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-1',
+      tasks: [
+        {
+          taskId: 'tsk_jump_1',
+          title: 'Jump test task',
+          updatedAt: 5000,
+          pair: {
+            status: 'rework',
+            round: 1,
+            brain: 'deck_proj_brain',
+            executor: 'deck_sub_exec',
+            auditor: 'deck_sub_aud',
+            lastAudit: {
+              verb: 'REWORK',
+              round: 1,
+              counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 1,
+              findingsCount: 1,
+              summary: 'Need rework.',
+            },
+          },
+        },
+      ],
+    };
+
+    const navigateSpy = vi.fn();
+    const collapseSpy = vi.fn();
+    const onNavigate = (e: Event) => navigateSpy((e as CustomEvent).detail);
+    const onCollapse = (e: Event) => collapseSpy((e as CustomEvent).type);
+    window.addEventListener('deck:navigate', onNavigate);
+    window.addEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
+
+    try {
+      const view = render(<TaskPairStatusPanel events={[]} serverId="srv-1" />);
+      ensureExpanded(view.container);
+
+      // Open audit modal
+      fireEvent.click(screen.getByTestId('task-pair-panel-audit-strip-tsk_jump_1'));
+      await screen.findByTestId('global-task-brief-hud');
+
+      // Click "Open session"
+      const openBtn = screen.getByTestId('global-task-brief-open-session');
+      fireEvent.click(openBtn);
+
+      // Verify modal closed
+      expect(screen.queryByTestId('global-task-brief-hud')).toBeNull();
+
+      // Verify deck:collapse-task-panel-overlay dispatched
+      expect(collapseSpy).toHaveBeenCalledWith(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT);
+
+      // Verify deck:navigate called with full taskContext
+      expect(navigateSpy).toHaveBeenCalledWith({
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        taskContext: {
+          taskId: 'tsk_jump_1',
+          title: 'Jump test task',
+          status: 'rework',
+        },
+      });
+    } finally {
+      window.removeEventListener('deck:navigate', onNavigate);
+      window.removeEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
+    }
+  });
+
+  it('TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT collapses mobile fullscreen panel and leaves desktop docked panel open', () => {
+    // 1. Desktop docked panel: must NOT collapse
+    setDevice('desktop');
+    const desktopEvents = [
+      {
+        eventId: 'e-desktop',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-desktop', title: 'Desktop task', toStatus: 'working', executor: 'deck_sub_exec' },
+      },
+    ] as never[];
+    const desktopView = render(<TaskPairStatusPanel events={desktopEvents} serverId="srv-desktop" />);
+    ensureExpanded(desktopView.container);
+    const desktopPanel = desktopView.container.querySelector('.task-pair-status-panel') as HTMLElement;
+    expect(desktopPanel.classList.contains('is-collapsed')).toBe(false);
+
+    // Dispatch collapse event
+    act(() => {
+      window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+    });
+    // On desktop docked, panel stays OPEN (undisturbed)
+    expect(desktopPanel.classList.contains('is-collapsed')).toBe(false);
+
+    cleanup();
+
+    // 2. Mobile fullscreen panel: MUST collapse
+    setDevice('phone');
+    const host = document.createElement('div');
+    host.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    host.appendChild(titlebar);
+    document.body.appendChild(host);
+    const anchorRef = { current: titlebar };
+    const mountTarget = document.createElement('div');
+    host.appendChild(mountTarget);
+
+    const liveEvents = [
+      {
+        eventId: 'e-1',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-mobile', title: 'Mobile task', toStatus: 'working', executor: 'deck_sub_m' },
+      },
+    ] as never[];
+
+    try {
+      render(
+        <TaskPairStatusPanelHost
+          events={liveEvents}
+          serverId="srv-mobile"
+          mobileAnchorRef={anchorRef}
+        />,
+        { container: mountTarget },
+      );
+      const mobilePanel = titlebar.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(true);
+
+      // Expand to fullscreen
+      fireEvent.click(titlebar.querySelector('.task-pair-status-compact') as HTMLElement);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(true);
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(false);
+
+      // Dispatch collapse event
+      act(() => {
+        window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+      });
+
+      // Mobile fullscreen panel collapsed!
+      expect(mobilePanel.classList.contains('is-collapsed')).toBe(true);
+      expect(mobilePanel.classList.contains('is-fullscreen')).toBe(false);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('formatTaskJumpQuote generates consistent task quote prefix', () => {
+    const quoteZh = formatTaskJumpQuote('修复登录重试问题', 'zh');
+    expect(quoteZh).toBe('[关于任务「修复登录重试问题」]');
+
+    const quoteEn = formatTaskJumpQuote('Fix login retry issue', 'en');
+    expect(quoteEn).toBe('[Regarding task "Fix login retry issue"]');
+  });
+});

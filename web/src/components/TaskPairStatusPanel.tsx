@@ -65,6 +65,7 @@ import {
   readServerWideChoice,
   resolveTaskPairPanelCollapsed,
   serverWideStorageKey,
+  TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
   usesVisitScopedChoice,
   writeServerWideChoice,
 } from '../task-pair-panel-state.js';
@@ -446,6 +447,15 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
   const isExpandedDocked = isMobile && isExpandedMobile && !scopeSessionId && !collapsed;
   const isFullscreen = isMobile && !isExpandedMobile && !scopeSessionId && !collapsed;
   const isOverlay = narrowScoped && !collapsed && !isFullscreen;
+  useEffect(() => {
+    const onCollapse = () => {
+      if (isFullscreen || isOverlay || usesInlineMobileFit) {
+        persistCollapsed(true);
+      }
+    };
+    window.addEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
+    return () => window.removeEventListener(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, onCollapse);
+  }, [isFullscreen, isOverlay, usesInlineMobileFit, persistCollapsed]);
   const shouldPortalToAnchor = Boolean(mobileAnchor && !isExpandedDocked && (isMobile || collapsed));
   const panelWidth = useTaskPairPanelWidth(panelRef, !isMobile && !collapsed && hasRows, Boolean(scopeSessionId || collapsedVisitKey));
   const syncTopActive = !collapsed && (!isMobile || isExpandedDocked);
@@ -956,14 +966,16 @@ export function TaskPairStatusPanel({ events, sessions, serverId, scopeSessionId
           executorDisplay={ctx.executorDisplay}
           auditorDisplay={ctx.auditorDisplay}
           onClose={() => setAuditModalTarget(null)}
-          onJumpToSession={(srvId, targetSession) => {
+          onJumpToSession={(srvId, targetSession, taskContext) => {
             setAuditModalTarget(null);
             if (!targetSession.trim()) return;
-            if (isFullscreen) persistCollapsed(true);
+            if (isFullscreen || isOverlay || usesInlineMobileFit) persistCollapsed(true);
+            window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
             window.dispatchEvent(new CustomEvent('deck:navigate', {
               detail: {
                 ...(srvId ? { serverId: srvId } : {}),
                 session: targetSession,
+                ...(taskContext ? { taskContext } : {}),
               },
             }));
           }}

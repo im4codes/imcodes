@@ -312,9 +312,17 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
       expect(screen.getByTestId('global-task-audit-finding-1').textContent).toContain('Missing modal test');
       expect(fetchMock).toHaveBeenCalledTimes(1);
 
-      // Open session closes modal and dispatches deck:navigate with serverId + brainSession
+      // Open session closes modal and dispatches deck:navigate with serverId + brainSession + taskContext
       fireEvent.click(screen.getByTestId('global-task-brief-open-session'));
-      expect(navigate).toHaveBeenCalledWith({ serverId: 'srv-1', session: 'deck_proj_brain' });
+      expect(navigate).toHaveBeenCalledWith({
+        serverId: 'srv-1',
+        session: 'deck_proj_brain',
+        taskContext: {
+          taskId: 'tsk_modal',
+          title: 'Modal integration',
+          status: 'rework',
+        },
+      });
       expect(screen.queryByTestId('global-task-brief-hud')).toBeNull();
 
       // Re-open and switch serverId -> modal closes cleanly
@@ -621,7 +629,15 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
       fireEvent.click(screen.getByTestId('task-pair-panel-audit-strip-tsk_no_brain'));
       const jumpFromStore = await screen.findByTestId('global-task-brief-open-session');
       fireEvent.click(jumpFromStore);
-      expect(navigate).toHaveBeenLastCalledWith({ serverId: 'srv-1', session: 'deck_store_brain' });
+      expect(navigate).toHaveBeenLastCalledWith({
+        serverId: 'srv-1',
+        session: 'deck_store_brain',
+        taskContext: {
+          taskId: 'tsk_no_brain',
+          title: 'Timeline only rework',
+          status: 'rework',
+        },
+      });
 
       // Case C: Timeline history includes an earlier role='brain' event (no globalTaskModeStore, no snapshot)
       globalTaskModeStore.setState({ tasks: [], servers: [] });
@@ -677,7 +693,15 @@ describe('TaskPairStatusPanel audit strip & compact model display', () => {
       fireEvent.click(screen.getByTestId('task-pair-panel-audit-strip-tsk_with_brain_event'));
       const jumpFromTimeline = await screen.findByTestId('global-task-brief-open-session');
       fireEvent.click(jumpFromTimeline);
-      expect(navigate).toHaveBeenLastCalledWith({ serverId: 'srv-1', session: 'deck_timeline_brain' });
+      expect(navigate).toHaveBeenLastCalledWith({
+        serverId: 'srv-1',
+        session: 'deck_timeline_brain',
+        taskContext: {
+          taskId: 'tsk_with_brain_event',
+          title: 'Timeline with brain event',
+          status: 'rework',
+        },
+      });
     } finally {
       window.removeEventListener('deck:navigate', onNavigate);
     }
