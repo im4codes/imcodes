@@ -608,6 +608,76 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
     }
   });
 
+  it('counterexample: paused 403 streaming body released with csrf_rejected after epoch reset aborts 503 with zero refresh or logout retry while new op acquires lock cleanly', async () => {
+    clearApiKey();
+    configure('');
+    let oldLogoutCalls = 0;
+    let refreshCalls = 0;
+    let newSwitchCalls = 0;
+    let release403Body!: (text: string) => void;
+    let oldBodyPaused = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/auth/logout')) {
+        oldLogoutCalls += 1;
+        return {
+          status: 403,
+          ok: false,
+          headers: new Headers(),
+          text: () => {
+            oldBodyPaused = true;
+            return new Promise<string>((resolve) => { release403Body = resolve; });
+          },
+        } as unknown as Response;
+      }
+      if (u.includes('/api/auth/refresh')) {
+        refreshCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes('/api/auth/switch-account')) {
+        newSwitchCalls += 1;
+        return new Response(JSON.stringify({ ok: true, user: { id: 'user-fresh', username: 'fresh', displayName: 'Fresh' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    try {
+      // 1. Old logout receives 403 headers and pauses while streaming response body.
+      const pOldLogout = apiFetch('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({ all: true }),
+      }).catch((e) => e);
+      await vi.waitFor(() => expect(oldBodyPaused).toBe(true));
+      expect(oldLogoutCalls).toBe(1);
+
+      // 2. Reset epoch while 403 body read is pending, and queue a new-epoch operation.
+      resetRefreshStateForTesting();
+      const pNewSwitch = apiFetch<{ ok: boolean; user: { id: string } }>('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-fresh' }),
+      });
+
+      // 3. Release paused 403 body as 'csrf_rejected': must reject 503 auth_cookie_mutex_aborted
+      // with ZERO refresh calls and ZERO logout retries, then let new-epoch op succeed.
+      release403Body(JSON.stringify({ error: 'csrf_rejected' }));
+      const oldErr = await pOldLogout;
+      expect(oldErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+      expect(refreshCalls).toBe(0);
+      expect(oldLogoutCalls).toBe(1);
+
+      const newRes = await pNewSwitch;
+      expect(newRes.user.id).toBe('user-fresh');
+      expect(newSwitchCalls).toBe(1);
+    } finally {
+      release403Body?.('{"error":"csrf_rejected"}');
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('positive control: live request with 409 identity changed properly triggers onAuthExpired', async () => {
     const expired = vi.fn();
     onAuthExpired(expired);

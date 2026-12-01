@@ -1340,6 +1340,12 @@ function isStaleRequestBinding(
   return false;
 }
 
+function assertCookieEpoch(cookieEpoch?: number): void {
+  if (cookieEpoch !== undefined && _authCookieEpoch !== cookieEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
+}
+
 async function throw409ApiError(
   res: Response,
   signal: AbortSignal | null | undefined,
@@ -1347,9 +1353,11 @@ async function throw409ApiError(
   startExpectedUserId: string | null,
   startAuthEpoch: number,
   explicitExpectedUserId?: string | null,
+  cookieEpoch?: number,
 ): Promise<never> {
   const body = await readResponseTextWithSignal(res, signal);
   throwIfAborted(signal);
+  assertCookieEpoch(cookieEpoch);
   if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, explicitExpectedUserId)) {
     throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
   }
@@ -1363,7 +1371,9 @@ function assertSameRequestBinding(
   startBaseUrl: string,
   startExpectedUserId: string | null,
   startAuthEpoch: number,
+  cookieEpoch?: number,
 ): void {
+  assertCookieEpoch(cookieEpoch);
   if (_baseUrl !== startBaseUrl || _expectedUserId !== startExpectedUserId || _authIdentityEpoch !== startAuthEpoch) {
     throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
   }
@@ -1465,17 +1475,17 @@ async function apiFetchInner<T = unknown>(
   const startBaseUrl = _baseUrl;
   const startExpectedUserId = opts.expectedUserId !== undefined ? opts.expectedUserId : _expectedUserId;
   const startAuthEpoch = _authIdentityEpoch;
+  const cookieEpoch = internalOpts.cookieEpoch;
   throwIfAborted(opts.signal);
+  assertCookieEpoch(cookieEpoch);
 
   const res = await rawFetch(path, opts);
 
   throwIfAborted(opts.signal);
-  if (internalOpts.cookieEpoch !== undefined && _authCookieEpoch !== internalOpts.cookieEpoch) {
-    throw new ApiError(503, 'auth_cookie_mutex_aborted');
-  }
+  assertCookieEpoch(cookieEpoch);
 
   if (res.status === 409) {
-    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
+    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
   }
 
   if (res.status === 401) {
@@ -1484,10 +1494,12 @@ async function apiFetchInner<T = unknown>(
     }
     if (opts.skipAuthExpired || isNonSessionAuthPath(path)) {
       const body = await readResponseTextWithSignal(res, opts.signal);
+      assertCookieEpoch(cookieEpoch);
       throw new ApiError(res.status, body);
     }
     if (isCredentialVerification401Path(path)) {
       const body = await read401BodyBounded(res, opts.signal);
+      assertCookieEpoch(cookieEpoch);
       const errorCode = body === null ? null : parseApiErrorCode(body);
       if (body !== null && errorCode !== null && CREDENTIAL_VERIFICATION_401_ERRORS.has(errorCode)) {
         throw new ApiError(res.status, body);
@@ -1497,6 +1509,7 @@ async function apiFetchInner<T = unknown>(
     // closed without mutating global API key state or falling back to cookie refresh.
     if (opts.bearerToken?.trim()) {
       const body = await readResponseTextWithSignal(res, opts.signal);
+      assertCookieEpoch(cookieEpoch);
       throw new ApiError(res.status, body);
     }
     // Native mobile auth is a long-lived Bearer API key, not a refresh-cookie
@@ -1504,39 +1517,47 @@ async function apiFetchInner<T = unknown>(
     // has not yet accepted API keys) must never erase a still-valid app login.
     if (_apiKey) {
       throwIfAborted(opts.signal);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       console.warn(`[auth] bearer 401 on ${path} — verifying account before changing login state`);
       let verifyRes: Response;
       try {
         verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal });
       } catch (err) {
         if (opts.signal?.aborted) throw err;
+        assertCookieEpoch(cookieEpoch);
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(opts.signal);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       if (verifyRes.ok) {
         if (path === '/api/auth/user/me') {
-          return await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+          const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
+          return json;
         }
         const retryRes = await rawFetch(path, opts);
         throwIfAborted(opts.signal);
+        assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
-        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
-        return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
       if (verifyRes.status >= 500) {
         const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        assertCookieEpoch(cookieEpoch);
         throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
       throwIfAborted(opts.signal);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       _onAuthExpired?.(`401 on ${path} — bearer account verification failed`);
       throw new ApiError(401, 'session_expired');
     }
@@ -1546,46 +1567,54 @@ async function apiFetchInner<T = unknown>(
     // A single failure might be transient (e.g., CSRF mismatch after cookie rotation).
     for (let attempt = 0; attempt < 2; attempt++) {
       throwIfAborted(opts.signal);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       const refreshAttemptPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
       let ok: boolean;
       try {
         ok = await waitForPromiseWithSignal(refreshAttemptPromise, opts.signal);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
+        assertCookieEpoch(cookieEpoch);
         if (err instanceof ApiError && err.status === 409) throw err;
+        if (err instanceof ApiError && err.status === 503 && err.body === 'auth_cookie_mutex_aborted') throw err;
         // Refresh threw (5xx or network error) — server unavailable, not session expired.
         throw new ApiError(503, 'server_unavailable');
       }
       throwIfAborted(opts.signal);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       if (_lastRefreshFailure?.status === 409) {
         throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
       }
       if (ok) {
         const retryRes = await rawFetch(path, opts);
         throwIfAborted(opts.signal);
+        assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
         if (
           (opts.expectedUserId === undefined && startExpectedUserId !== null)
           || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
         ) {
-          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
         }
-        return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
       // First attempt failed — wait briefly and retry once (cookies may have been updated)
       if (attempt === 0) {
         await sleepWithSignal(1000, opts.signal);
+        assertCookieEpoch(cookieEpoch);
       }
     }
     throwIfAborted(opts.signal);
+    assertCookieEpoch(cookieEpoch);
     // 429 and other non-auth refresh failures are transient. Do not verify
     // /me and call onAuthExpired: the current session may still be valid.
     if (_lastRefreshFailure && _lastRefreshFailure.status !== 401 && _lastRefreshFailure.status !== 403) {
@@ -1593,27 +1622,32 @@ async function apiFetchInner<T = unknown>(
     }
     // Both refresh attempts failed — but verify session is truly expired before logout.
     // Another tab may have refreshed successfully and our cookies are now valid.
-    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
     let verifyRes: Response;
     try {
       verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal });
     } catch (err) {
       if (opts.signal?.aborted) throw err;
+      assertCookieEpoch(cookieEpoch);
       throw new ApiError(503, 'server_unavailable');
     }
     throwIfAborted(opts.signal);
-    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
     if (verifyRes.ok) {
       console.warn(`[auth] refresh failed but /me succeeded — session still valid, retrying original request`);
       _lastRefreshAt = Date.now();
       if (path === '/api/auth/user/me') {
-        return await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+        const json = await readResponseJsonWithSignal<T>(verifyRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
       const retryRes = await rawFetch(path, opts);
       throwIfAborted(opts.signal);
+      assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
           throwIfAborted(opts.signal);
+          assertCookieEpoch(cookieEpoch);
           if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
             throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
           }
@@ -1624,17 +1658,21 @@ async function apiFetchInner<T = unknown>(
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
+          assertCookieEpoch(cookieEpoch);
           throw new ApiError(retryRes.status, body);
         }
-        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
-        return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
+        const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+        assertCookieEpoch(cookieEpoch);
+        return json;
       }
       if (verifyRes.status >= 500) {
         const body = await readResponseTextWithSignal(verifyRes, opts.signal).catch(() => 'server_unavailable');
+        assertCookieEpoch(cookieEpoch);
         throw new ApiError(verifyRes.status, body || 'server_unavailable');
       }
       throwIfAborted(opts.signal);
-      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+      assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       console.warn(`[auth] LOGOUT: refresh failed twice + /me failed for ${path}, triggering onAuthExpired`);
       _onAuthExpired?.(`401 on ${path} — refresh failed twice`);
       throw new ApiError(401, 'session_expired');
@@ -1644,42 +1682,51 @@ async function apiFetchInner<T = unknown>(
     if (res.status === 403) {
       const body = await readResponseTextWithSignal(res, opts.signal);
       throwIfAborted(opts.signal);
+      assertCookieEpoch(cookieEpoch);
       if (isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)) {
         throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
       }
       if (body.includes('csrf_rejected')) {
         console.warn(`[auth] CSRF rejected on ${path} — refreshing session for new CSRF cookie`);
         if (opts.expectedUserId === undefined) {
-          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+          assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
         }
         const csrfRefreshPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
         try {
           const ok = await waitForPromiseWithSignal(csrfRefreshPromise, opts.signal);
           throwIfAborted(opts.signal);
+          assertCookieEpoch(cookieEpoch);
           if (opts.expectedUserId === undefined) {
-            assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+            assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
           }
           if (ok) {
             const retryRes = await rawFetch(path, opts);
             throwIfAborted(opts.signal);
+            assertCookieEpoch(cookieEpoch);
             if (retryRes.status === 409) {
-              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
+              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
             }
             if (!retryRes.ok) {
               const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
+              assertCookieEpoch(cookieEpoch);
               throw new ApiError(retryRes.status, retryBody);
             }
             if (opts.expectedUserId === undefined) {
-              assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+              assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
             }
-            return await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+            const json = await readResponseJsonWithSignal<T>(retryRes, opts.signal);
+            assertCookieEpoch(cookieEpoch);
+            return json;
           }
         } catch (err) {
           if (opts.signal?.aborted) throw err;
+          assertCookieEpoch(cookieEpoch);
           if (err instanceof ApiError && err.status === 409) throw err;
+          if (err instanceof ApiError && err.status === 503 && err.body === 'auth_cookie_mutex_aborted') throw err;
           /* refresh failed */
         }
         throwIfAborted(opts.signal);
+        assertCookieEpoch(cookieEpoch);
         throw new ApiError(403, body);
       }
       throwIfAborted(opts.signal);
@@ -1699,17 +1746,21 @@ async function apiFetchInner<T = unknown>(
 
   if (!res.ok) {
     const body = await readResponseTextWithSignal(res, opts.signal);
+    assertCookieEpoch(cookieEpoch);
     throw new ApiError(res.status, body);
   }
 
+  assertCookieEpoch(cookieEpoch);
   if (
     (opts.expectedUserId === undefined && startExpectedUserId !== null)
     || (typeof opts.expectedUserId === 'string' && _authIdentityEpoch !== startAuthEpoch)
   ) {
-    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
+    assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
   }
 
-  return await readResponseJsonWithSignal<T>(res, opts.signal);
+  const json = await readResponseJsonWithSignal<T>(res, opts.signal);
+  assertCookieEpoch(cookieEpoch);
+  return json;
 }
 
 export async function sendSessionViaHttp(
