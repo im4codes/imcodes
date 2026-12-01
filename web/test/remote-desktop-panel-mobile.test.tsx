@@ -3244,7 +3244,7 @@ describe('RemoteDesktopPanel mobile gestures', () => {
         expect(keyupWhileHeld.defaultPrevented).toBe(true);
         expect(key).not.toHaveBeenCalled();
 
-        // Also consume KeyC keyup cleanly even if Ctrl/Shift were lifted first.
+        // Also consume KeyC auto-repeat and keyup cleanly even if Shift/Ctrl were lifted first.
         await act(async () => {
           stage.dispatchEvent(new KeyboardEvent('keydown', {
             bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
@@ -3252,10 +3252,50 @@ describe('RemoteDesktopPanel mobile gestures', () => {
           }));
           await Promise.resolve();
         });
+        let repeatAfterShiftRelease!: KeyboardEvent;
+        await act(async () => {
+          repeatAfterShiftRelease = new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, repeat: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: false,
+          });
+          stage.dispatchEvent(repeatAfterShiftRelease);
+          await Promise.resolve();
+        });
+        expect(repeatAfterShiftRelease.defaultPrevented).toBe(true);
         const keyupAfterModifiersLifted = press(stage, 'keyup', { code: 'KeyC', key: 'c' });
         expect(keyupAfterModifiersLifted.defaultPrevented).toBe(true);
         expect(requestRemoteClipboard).toHaveBeenCalledTimes(2);
         expect(key).not.toHaveBeenCalled();
+
+        // Reverse boundary: bare Ctrl+C forwarded down -> Shift pressed during KeyC auto-repeat -> KeyC keyup
+        // must stay on the remote key path and emit a paired keyup rather than switching into consumed.
+        key.mockClear();
+        await act(async () => {
+          stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: false,
+          }));
+          await Promise.resolve();
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
+        expect(key).toHaveBeenNthCalledWith(1, 'KeyC', 'c', true, false, { control: true, alt: false });
+
+        await act(async () => {
+          stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, repeat: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: true,
+          }));
+          await Promise.resolve();
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
+        expect(key).toHaveBeenNthCalledWith(2, 'KeyC', 'c', true, true, { control: true, alt: false });
+
+        const keyupAfterShiftAdded = press(stage, 'keyup', {
+          code: 'KeyC', key: 'c', ctrlKey: true, shiftKey: true,
+        });
+        expect(keyupAfterShiftAdded.defaultPrevented).toBe(true);
+        expect(key).toHaveBeenNthCalledWith(3, 'KeyC', 'c', false, false, { control: true, alt: false });
+        expect(key).toHaveBeenCalledTimes(3);
       });
     });
 

@@ -919,6 +919,7 @@ export function RemoteDesktopPanel({
   const forwardedCutShortcutAtRef = useRef(0);
   const forwardedPasteShortcutAtRef = useRef(0);
   const consumedClipboardKeyCodesRef = useRef(new Set<string>());
+  const forwardedRemoteKeyCodesRef = useRef(new Set<string>());
   // Keys whose press was tapped on the remote as a translated shortcut; their
   // release has nothing left to deliver.
   const translatedKeyCodesRef = useRef(new Set<string>());
@@ -1691,6 +1692,7 @@ export function RemoteDesktopPanel({
   const releaseInputState = () => {
     translatedKeyCodesRef.current.clear();
     consumedClipboardKeyCodesRef.current.clear();
+    forwardedRemoteKeyCodesRef.current.clear();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
     syntheticCommandControlRef.current = false;
@@ -3062,87 +3064,104 @@ export function RemoteDesktopPanel({
     // reserved shortcut. Reconcile every subsequent key against the browser's
     // modifier flags, excluding the transition currently being delivered.
     reconcileBrowserModifiers(event, mapped.code);
-    // Copy and paste are answered by the clipboard bridge rather than forwarded
-    // blind: the two machines have separate clipboards, so the keystroke alone
-    // copies where the operator cannot reach and pastes what they never copied.
-    // Copy still reaches the remote — the bridge sends it there to make the
-    // selection — so an interrupt in a remote console keeps working.
-    const activePasteShortcut = clipboardSyncEnabled
-      && isRemoteDesktopActivePasteShortcut(authoritativeEvent);
-    const clipboardShortcut = !clipboardSyncEnabled
-      ? null
-      : activePasteShortcut
-        ? REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
-        : detectRemoteDesktopClipboardShortcut(authoritativeEvent, undefined, targetPlatform);
-    const isAppleNativePaste = activePasteShortcut
-      && isAppleControllerPlatform(readControllerPlatform())
-      && authoritativeEvent.metaKey
-      && !authoritativeEvent.ctrlKey
-      && !authoritativeEvent.shiftKey;
-    if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
-      && (!navigator.clipboard?.readText || isAppleNativePaste)) {
-      // No clipboard read here: leave the key alone so the browser raises its
-      // own native paste event instead, which carries the text without going
-      // through navigator.clipboard.readText(). Two cases need this, for
-      // different reasons:
-      //  - Firefox and non-secure contexts: readText() isn't available at all.
-      //  - Safari/WebKit (macOS, and especially iOS/iPadOS): it IS available,
-      //    but calling it -- even synchronously inside this keydown's own
-      //    handler -- makes WebKit show its own "Paste" confirmation callout
-      //    every single time, which a real Cmd+V/Ctrl+V never needs. Letting
-      //    the OS's own paste gesture reach the browser natively (handled by
-      //    onPaste below) avoids that callout entirely.
-      // Not forwarding the keystroke to the remote either way keeps it from
-      // pasting its own clipboard on top once this one lands.
-      return;
-    }
+    // Keep one physical key press bound to whichever path (clipboard bridge vs
+    // remote input) claimed its initial non-repeat keydown so modifier changes
+    // during auto-repeat or before keyup cannot double-fire shortcuts or leave
+    // an unmatched key stuck down on the remote host.
     if (!down && consumedClipboardKeyCodesRef.current.delete(event.code)) {
       event.preventDefault();
       return;
     }
-    if (clipboardShortcut) commandChordKeysRef.current += 1;
-    if (clipboardShortcut && shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatform)) {
-      // A PC operator's bare Control+C on Linux: take the selection AND let
-      // the keystroke through below -- it interrupts a remote terminal.
-      if (down) {
-        forwardedCopyShortcutAtRef.current = Date.now();
-        void copyRemoteSelection();
-      }
-    } else if (clipboardShortcut) {
+    if (down && event.repeat && consumedClipboardKeyCodesRef.current.has(event.code)) {
       event.preventDefault();
-      if (down) {
-        consumedClipboardKeyCodesRef.current.add(event.code);
-      } else {
+      return;
+    }
+    const keepForwardedRemoteKey = !down
+      ? forwardedRemoteKeyCodesRef.current.delete(event.code)
+      : event.repeat && forwardedRemoteKeyCodesRef.current.has(event.code);
+    if (down && !event.repeat) {
+      consumedClipboardKeyCodesRef.current.delete(event.code);
+      forwardedRemoteKeyCodesRef.current.delete(event.code);
+    }
+    if (!keepForwardedRemoteKey) {
+      // Copy and paste are answered by the clipboard bridge rather than forwarded
+      // blind: the two machines have separate clipboards, so the keystroke alone
+      // copies where the operator cannot reach and pastes what they never copied.
+      // Copy still reaches the remote — the bridge sends it there to make the
+      // selection — so an interrupt in a remote console keeps working.
+      const activePasteShortcut = clipboardSyncEnabled
+        && isRemoteDesktopActivePasteShortcut(authoritativeEvent);
+      const clipboardShortcut = !clipboardSyncEnabled
+        ? null
+        : activePasteShortcut
+          ? REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
+          : detectRemoteDesktopClipboardShortcut(authoritativeEvent, undefined, targetPlatform);
+      const isAppleNativePaste = activePasteShortcut
+        && isAppleControllerPlatform(readControllerPlatform())
+        && authoritativeEvent.metaKey
+        && !authoritativeEvent.ctrlKey
+        && !authoritativeEvent.shiftKey;
+      if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
+        && (!navigator.clipboard?.readText || isAppleNativePaste)) {
+        // No clipboard read here: leave the key alone so the browser raises its
+        // own native paste event instead, which carries the text without going
+        // through navigator.clipboard.readText(). Two cases need this, for
+        // different reasons:
+        //  - Firefox and non-secure contexts: readText() isn't available at all.
+        //  - Safari/WebKit (macOS, and especially iOS/iPadOS): it IS available,
+        //    but calling it -- even synchronously inside this keydown's own
+        //    handler -- makes WebKit show its own "Paste" confirmation callout
+        //    every single time, which a real Cmd+V/Ctrl+V never needs. Letting
+        //    the OS's own paste gesture reach the browser natively (handled by
+        //    onPaste below) avoids that callout entirely.
+        // Not forwarding the keystroke to the remote either way keeps it from
+        // pasting its own clipboard on top once this one lands.
         return;
       }
-      if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY) {
-        forwardedCopyShortcutAtRef.current = Date.now();
-        void copyRemoteSelection();
-      } else if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.CUT) {
-        forwardedCutShortcutAtRef.current = Date.now();
-        void cutRemoteSelection();
-      } else {
-        // Some browsers still emit a paste event after a handled keydown.
-        // Mark the shortcut before the async clipboard read so onPaste can
-        // suppress that duplicate payload while this one-shot paste runs.
-        forwardedPasteShortcutAtRef.current = Date.now();
-        void pasteLocalClipboard();
+      if (clipboardShortcut) commandChordKeysRef.current += 1;
+      if (clipboardShortcut && shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatform)) {
+        // A PC operator's bare Control+C on Linux: take the selection AND let
+        // the keystroke through below -- it interrupts a remote terminal.
+        if (down) {
+          forwardedCopyShortcutAtRef.current = Date.now();
+          void copyRemoteSelection();
+        }
+      } else if (clipboardShortcut) {
+        event.preventDefault();
+        if (down) {
+          consumedClipboardKeyCodesRef.current.add(event.code);
+        } else {
+          return;
+        }
+        if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY) {
+          forwardedCopyShortcutAtRef.current = Date.now();
+          void copyRemoteSelection();
+        } else if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.CUT) {
+          forwardedCutShortcutAtRef.current = Date.now();
+          void cutRemoteSelection();
+        } else {
+          // Some browsers still emit a paste event after a handled keydown.
+          // Mark the shortcut before the async clipboard read so onPaste can
+          // suppress that duplicate payload while this one-shot paste runs.
+          forwardedPasteShortcutAtRef.current = Date.now();
+          void pasteLocalClipboard();
+        }
+        return;
       }
-      return;
-    }
-    // Shortcuts the target spells differently (Command+Left is Home on a PC,
-    // Home is Command+Left on a Mac, ...) are tapped whole on the remote.
-    const translated = down ? translateRemoteDesktopShortcut(authoritativeEvent, undefined, targetPlatform) : null;
-    if (translated) {
-      commandChordKeysRef.current += 1;
-      event.preventDefault();
-      translatedKeyCodesRef.current.add(event.code);
-      client.tapChords(translated);
-      return;
-    }
-    if (translatedKeyCodesRef.current.delete(event.code) && !down) {
-      event.preventDefault();
-      return;
+      // Shortcuts the target spells differently (Command+Left is Home on a PC,
+      // Home is Command+Left on a Mac, ...) are tapped whole on the remote.
+      const translated = down ? translateRemoteDesktopShortcut(authoritativeEvent, undefined, targetPlatform) : null;
+      if (translated) {
+        commandChordKeysRef.current += 1;
+        event.preventDefault();
+        translatedKeyCodesRef.current.add(event.code);
+        client.tapChords(translated);
+        return;
+      }
+      if (translatedKeyCodesRef.current.delete(event.code) && !down) {
+        event.preventDefault();
+        return;
+      }
     }
     const commandEvent = event.code === 'MetaLeft' || event.code === 'MetaRight';
     if (mapped.usesCommandBridge && commandEvent
@@ -3178,6 +3197,7 @@ export function RemoteDesktopPanel({
       releaseSyntheticCommandControl(authoritativeEvent.altKey);
     }
     const sent = client.key(mapped.code, mapped.key, down, event.repeat, mapped.modifiers);
+    if (down && sent) forwardedRemoteKeyCodesRef.current.add(event.code);
     if (sent) client.noteMetaChordKey?.(mapped.code, mapped.key, authoritativeEvent.metaKey);
     if (sent && !commandEvent) commandChordKeysRef.current += 1;
     if (sent) {
