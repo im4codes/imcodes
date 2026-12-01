@@ -43,6 +43,7 @@ import { USER_STATUS } from '../../shared/user-status.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { TRANSPORT_MSG } from '../../shared/transport-events.js';
 import { environment as baseEnvironment, signingKey, token as daemonToken, key as apiKey, headers as daemonHeaders } from './helpers/daemon-token-env.js';
+import { activeUserAnswer } from './helpers/user-status.js';
 
 interface FakePgClient extends EventEmitter, PgListenerClient {
   connectCalls: number;
@@ -291,6 +292,10 @@ function makeRouteEnv(serverId = 'srv-1') {
   const baseQueryOne = base.DB.queryOne.bind(base.DB);
   const db = {
     queryOne: async (sql: string, params: unknown[] = []) => {
+      const statusAns = activeUserAnswer(sql);
+      if (statusAns !== undefined) {
+        return statusAns;
+      }
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ').trim();
       if (normalized.includes('from sessions where server_id = $1 and name = $2')) {
         return { exists: true, ok: 1 };
@@ -311,6 +316,7 @@ function makeRouteEnv(serverId = 'srv-1') {
       if (normalized.includes('from shared_context_projections')) {
         return {
           id: 'proj-1',
+          server_id: serverId,
           user_id: 'user-1',
           origin_server_id: serverId,
           project_id: 'proj-key',
