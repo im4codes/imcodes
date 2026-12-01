@@ -377,4 +377,286 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     expect(resTimeout).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(FAKE_ACCESS_CRED);
   });
+
+  it('never runs /usage CLI probe while opted out even with cold cache', async () => {
+    const execFile = vi.fn();
+    const readTextFile = vi.fn();
+    const probeUsage = vi.fn(async () => null);
+    const list = await listAgyBankedResets({
+      execFile,
+      readTextFile,
+      probeUsage,
+      peekCachedUsage: () => null,
+    });
+    expect(list).toEqual({
+      ok: true,
+      list: {
+        optedIn: false,
+        authRequired: true,
+        availableCount: 0,
+        resets: [],
+      },
+    });
+    expect(probeUsage).not.toHaveBeenCalled();
+    expect(execFile).not.toHaveBeenCalled();
+    expect(readTextFile).not.toHaveBeenCalled();
+  });
+
+  it('stops mid-flight probe/retry/cache-backfill on revocation and preserves newer inflightList slot', async () => {
+    setAgyBankedResetsOptIn(true);
+
+    // 1. Revocation while HTTP returns 401: MUST NOT trigger probeUsage(true) or second fetch.
+    let resolveHttp!: (r: Response) => void;
+    const probeUsageOnRevoke = vi.fn(async () => null);
+    const fetchOnRevoke = vi.fn(
+      () => new Promise<Response>((resolve) => { resolveHttp = resolve; }),
+    );
+    const claimPromise = claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-rev' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async () => 'proj-1'),
+        probeUsage: probeUsageOnRevoke,
+        refreshQuota: vi.fn(async () => null),
+        fetchFn: fetchOnRevoke as unknown as typeof fetch,
+      },
+    );
+    await vi.waitFor(() => expect(fetchOnRevoke).toHaveBeenCalledTimes(1));
+    setAgyBankedResetsOptIn(false);
+    resolveHttp({ ok: false, status: 401, text: async () => 'unauthorized' } as Response);
+    expect(await claimPromise).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
+    expect(probeUsageOnRevoke).not.toHaveBeenCalled();
+
+    // 2. Interleaved revoke + re-authorize: old inflight list must not clear new slot.
+    // Verify via public listAgyBankedResets() after re-enabling.
+    setAgyBankedResetsOptIn(true);
+    let resolveProject!: (v: string) => void;
+    const projectPending = new Promise<string>((resolve) => { resolveProject = resolve; });
+    const oldClaim = listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+      readTextFile: vi.fn(async () => projectPending),
+      probeUsage: vi.fn(async () => null),
+      fetchFn: vi.fn() as unknown as typeof fetch,
+      env: {},
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    setAgyBankedResetsOptIn(false);
+    setAgyBankedResetsOptIn(true);
+    resolveProject('proj-stale-should-discard');
+    expect(await oldClaim).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
+    // Still missing projectId when stale cache is discarded:
+    expect(await listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+      readTextFile: vi.fn(async () => { throw new Error('ENOENT'); }),
+      probeUsage: vi.fn(async () => null),
+      fetchFn: vi.fn() as unknown as typeof fetch,
+      env: {},
+    })).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.PROJECT_MISSING });
+  });
+
+  it('supports AGY antigravity-oauth-token fallback on linux & win32 while rejecting generic creds files', async () => {
+    setAgyBankedResetsOptIn(true);
+
+    const linuxExecMissing = vi.fn(async () => { throw new Error('secret-tool absent'); });
+    const linuxToken = await readAgyAccessToken({
+      platform: 'linux',
+      execFile: linuxExecMissing,
+      appDataDir: '/home/dev/.gemini/antigravity-cli',
+      readTextFile: vi.fn(async (p: string) => {
+        if (p === '/home/dev/.gemini/antigravity-cli/antigravity-oauth-token') return FAKE_ACCESS_CRED;
+        throw new Error('ENOENT');
+      }),
+    });
+    expect(linuxToken).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+
+    const winExecMissing = vi.fn(async () => { throw new Error('pwsh missing'); });
+    const winToken = await readAgyAccessToken({
+      platform: 'win32',
+      execFile: winExecMissing,
+      appDataDir: 'C:\\Users\\dev\\.gemini\\antigravity-cli',
+      readTextFile: vi.fn(async (p: string) => {
+        if (p.endsWith('antigravity-oauth-token')) return FAKE_ACCESS_CRED;
+        throw new Error('ENOENT');
+      }),
+    });
+    expect(winToken).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+
+    // Unverified generic files (credentials.json / creds.json) MUST NOT be read.
+    const genericRead = vi.fn(async (p: string) => {
+      if (p.endsWith('/credentials.json') || p.endsWith('/creds.json')) {
+        return JSON.stringify({ access_token: FAKE_ACCESS_CRED });
+      }
+      throw new Error('ENOENT');
+    });
+    expect(await readAgyAccessToken({
+      platform: 'linux',
+      execFile: linuxExecMissing,
+      appDataDir: '/home/dev/.gemini/antigravity-cli',
+      readTextFile: genericRead,
+    })).toBeUndefined();
+  });
+
+  it('enforces single refresh budget, authorized /usage fallback, project requirement, and strict body classification', async () => {
+    setAgyBankedResetsOptIn(true);
+
+    // 1. Missing token -> 1 probeUsage -> still no token, but probeUsage returned /usage bankedResets -> authorized fallback!
+    const probeWithResets = vi.fn(async () => ({
+      quotaMeta: { groups: [] },
+      bankedResets: [{
+        resetId: 'rst_fallback',
+        displayLabel: 'Fallback Reset',
+        claimable: true,
+        remainingCount: 1,
+        bucketIds: ['gemini-weekly'],
+      }],
+    }));
+    const fallbackRes = await listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => { throw new Error('locked'); }),
+      readTextFile: vi.fn(async () => { throw new Error('ENOENT'); }),
+      probeUsage: probeWithResets,
+      fetchFn: vi.fn() as unknown as typeof fetch,
+    });
+    expect(fallbackRes).toEqual({
+      ok: true,
+      list: {
+        optedIn: true,
+        authRequired: false,
+        availableCount: 1,
+        resets: [{
+          resetId: 'rst_fallback',
+          displayLabel: 'Fallback Reset',
+          claimable: true,
+          remainingCount: 1,
+          bucketIds: ['gemini-weekly'],
+        }],
+      },
+    });
+    expect(probeWithResets).toHaveBeenCalledTimes(1);
+
+    // 2. Single refresh budget across initial missing/expired token + 401 HTTP response (probeUsage called ONCE, not twice).
+    let attempt = 0;
+    const probeBudget = vi.fn(async () => {
+      attempt += 1;
+      return null;
+    });
+    const fetch401 = vi.fn(async () => ({ ok: false, status: 401, text: async () => 'unauthorized' } as Response));
+    const singleBudgetClaim = await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-budget' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => {
+          if (attempt === 0) return { stdout: '', stderr: '' };
+          return { stdout: FAKE_ACCESS_CRED, stderr: '' };
+        }),
+        readTextFile: vi.fn(async (p: string) => {
+          if (p.endsWith('default_project_id.txt')) return 'proj-1';
+          throw new Error('ENOENT');
+        }),
+        probeUsage: probeBudget,
+        refreshQuota: vi.fn(async () => null),
+        fetchFn: fetch401 as unknown as typeof fetch,
+      },
+    );
+    expect(probeBudget).toHaveBeenCalledTimes(1);
+    expect(fetch401).toHaveBeenCalledTimes(1);
+    expect(singleBudgetClaim).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.NO_AUTH });
+
+    // 3. Missing projectId fails with PROJECT_MISSING without sending request missing `project`.
+    const fetchNoProject = vi.fn();
+    expect(await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-noproj' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async () => { throw new Error('ENOENT'); }),
+        probeUsage: vi.fn(async () => null),
+        fetchFn: fetchNoProject as unknown as typeof fetch,
+        env: {},
+      },
+    )).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.PROJECT_MISSING });
+    expect(fetchNoProject).not.toHaveBeenCalled();
+
+    // 4. List response body failure must NOT return empty list [].
+    const listBodyErr = await listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+      readTextFile: vi.fn(async () => 'proj-1'),
+      probeUsage: vi.fn(async () => null),
+      fetchFn: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          const e = new Error('body read timed out');
+          e.name = 'TimeoutError';
+          throw e;
+        },
+      })) as unknown as typeof fetch,
+    });
+    expect(listBodyErr).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
+
+    // 5. Claim HTTP 200 body timeout must NOT return 'reset' or call refreshQuota().
+    const refreshNever = vi.fn(async () => null);
+    const claimBodyTimeout = await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-body-to' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async () => 'proj-1'),
+        probeUsage: vi.fn(async () => null),
+        refreshQuota: refreshNever,
+        fetchFn: vi.fn(async () => ({
+          ok: true,
+          status: 200,
+          text: async () => {
+            const e = new Error('body stream timeout');
+            e.name = 'TimeoutError';
+            throw e;
+          },
+        })) as unknown as typeof fetch,
+      },
+    );
+    expect(claimBodyTimeout).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
+    expect(refreshNever).not.toHaveBeenCalled();
+  });
+
+  it('rejects newline/control characters in credential tokens and keeps arbitrary unprefixed secrets and home paths out of logs', async () => {
+    expect(parseAgyCredentialBlob(JSON.stringify({ access_token: 'abc\ndef' }))).toBeNull();
+    expect(parseAgyCredentialBlob(JSON.stringify({ access_token: 'abc\rdef' }))).toBeNull();
+
+    setAgyBankedResetsOptIn(true);
+    const fetchWithBadHeader = vi.fn();
+    expect(await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-ctrl' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: JSON.stringify({ access_token: 'line1\nline2' }), stderr: '' })),
+        readTextFile: vi.fn(async () => 'proj-1'),
+        probeUsage: vi.fn(async () => null),
+        fetchFn: fetchWithBadHeader as unknown as typeof fetch,
+      },
+    )).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.NO_AUTH });
+    expect(fetchWithBadHeader).not.toHaveBeenCalled();
+
+    const arbitrarySecret = 'custom_unprefixed_secret_9876543210';
+    const personalPath = '/home/dev/private-user-dir/secret-file';
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+    const res = await listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+      readTextFile: vi.fn(async () => 'proj-1'),
+      probeUsage: vi.fn(async () => null),
+      fetchFn: vi.fn(async () => {
+        throw new Error(`Headers rejected ${arbitrarySecret} from ${personalPath}`);
+      }) as unknown as typeof fetch,
+    });
+    expect(res).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED });
+    const serializedWarnings = JSON.stringify(warnSpy.mock.calls);
+    expect(serializedWarnings).not.toContain(arbitrarySecret);
+    expect(serializedWarnings).not.toContain(personalPath);
+    expect(serializedWarnings).not.toContain(FAKE_ACCESS_CRED);
+  });
 });

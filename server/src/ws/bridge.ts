@@ -140,6 +140,12 @@ import { validateComputerUseResultFrame } from '../../../shared/computer-use.js'
 import { RESOURCE_EVENT_MSG, type ResourceTopic } from '../../../shared/resource-events.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { PEER_AUDIT_COMMAND_ERRORS, PEER_AUDIT_MESSAGES } from '../../../shared/peer-audit.js';
+import {
+  AGY_BANKED_RESETS_ERROR,
+  AGY_BANKED_RESETS_MSG,
+  AGY_BANKED_RESETS_REQUEST_TYPES,
+  AGY_BANKED_RESETS_RESPONSE_TYPES,
+} from '../../../shared/agy-banked-resets.js';
 import { PeerAuditUnicastRouter } from './peer-audit-unicast-router.js';
 import { DirectFileTransferRouter } from './direct-file-transfer-router.js';
 import { RemoteDesktopRouter } from './remote-desktop-router.js';
@@ -3075,6 +3081,14 @@ export class WsBridge {
 
   /** Per-request memory management pending map — routes sensitive admin responses via requestId unicast. */
   private pendingMemoryManagementRequests = new Map<string, { socket: WebSocket; timer: ReturnType<typeof setTimeout> }>();
+  /** Timed, daemon-generation-bound unicast routes for owner-only AGY banked reset responses. */
+  private pendingAgyBankedResetsRequests = new Map<string, {
+    socket: WebSocket;
+    responseType: string;
+    requestId: string;
+    daemonGeneration: number;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   /** Per-request HTTP timeline/history relay pending map. */
   private pendingHttpTimelineRequests = new Map<string, PendingHttpTimelineRequest>();
@@ -6319,6 +6333,7 @@ export class WsBridge {
     // is gone, and any reply that arrives for it must not be delivered to a
     // browser that has since reconnected.
     this.peerAuditRouter.setDaemonGeneration(this.daemonGeneration);
+    this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
     this.daemonAuthenticatedAt = 0;
@@ -7410,6 +7425,7 @@ export class WsBridge {
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
         this.rejectAllPendingPreviewRequests('daemon_disconnected');
         this.rejectAllPendingOpenSpecAutoDeliverRequests('daemon_offline');
+        this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
         defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
         revokeAllTurnAuthorityGrantsForServer(this.serverId);
         // Close all preview WS tunnels — daemon is gone
@@ -7485,6 +7501,7 @@ export class WsBridge {
       this.rejectAllPendingMemorySourcesRequests('daemon_error');
       this.rejectAllPendingHttpTimelineRequests('daemon_error');
       this.rejectAllPendingPreviewRequests('daemon_error');
+      this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, connectionGeneration);
     });
   }
@@ -8036,6 +8053,11 @@ export class WsBridge {
       }
       if (this.controlledTargetBrowserSockets.has(ws)) {
         incrementCounter('remote_desktop.controlled_browser_non_remote_drop', { type: browserMessageType });
+        return;
+      }
+
+      if (AGY_BANKED_RESETS_REQUEST_TYPES.has(browserMessageType)) {
+        this.handleAgyBankedResetsBrowserMessage(ws, userId, msg, raw);
         return;
       }
 
@@ -11069,6 +11091,13 @@ export class WsBridge {
       return;
     }
 
+    // AGY banked quota resets: route ONLY to the originating owner socket via
+    // daemon-generation-bound timed unicast. Never fall through to broadcast.
+    if (AGY_BANKED_RESETS_RESPONSE_TYPES.has(type)) {
+      this.handleAgyBankedResetsDaemonResponse(msg);
+      return;
+    }
+
     // A daemon-originated terminal reset belongs only to the browsers watching
     // that session. Falling through to default-allow broadcast made every other
     // tab reset a terminal it was never subscribed to and that never congested.
@@ -12201,6 +12230,174 @@ export class WsBridge {
         clearTimeout(pending.timer);
         this.pendingP2pWorkflowRequests.delete(reqId);
       }
+    }
+    for (const [key, pending] of this.pendingAgyBankedResetsRequests) {
+      if (pending.socket === ws) {
+        clearTimeout(pending.timer);
+        this.pendingAgyBankedResetsRequests.delete(key);
+      }
+    }
+  }
+
+  private agyBankedResetsRouteKey(responseType: string, requestId: string): string {
+    return `${responseType}\u0000${requestId}`;
+  }
+
+  private rejectAllPendingAgyBankedResetsRequests(errorCode: string): void {
+    for (const [key, pending] of this.pendingAgyBankedResetsRequests) {
+      clearTimeout(pending.timer);
+      this.pendingAgyBankedResetsRequests.delete(key);
+      if (pending.socket.readyState === WebSocket.OPEN) {
+        safeSend(pending.socket, JSON.stringify({
+          type: pending.responseType,
+          requestId: pending.requestId,
+          ok: false,
+          error: errorCode,
+        }));
+      }
+    }
+  }
+
+  private handleAgyBankedResetsBrowserMessage(
+    ws: WebSocket,
+    userId: string,
+    msg: Record<string, unknown>,
+    raw: string,
+  ): void {
+    const reqType = typeof msg.type === 'string' ? msg.type : '';
+    const responseType = reqType === AGY_BANKED_RESETS_MSG.LIST
+      ? AGY_BANKED_RESETS_MSG.LIST_RESPONSE
+      : reqType === AGY_BANKED_RESETS_MSG.CONSUME
+        ? AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE
+        : null;
+
+    const sendUnicastReject = (error: string): void => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (responseType) {
+        safeSend(ws, JSON.stringify({
+          type: responseType,
+          requestId: typeof msg.requestId === 'string' ? msg.requestId : '',
+          ok: false,
+          error,
+        }));
+      } else {
+        safeSend(ws, JSON.stringify({
+          type: 'error',
+          code: error,
+          originalType: reqType,
+        }));
+      }
+    };
+
+    const explicitNonOwner = this.browserShareStates.has(ws)
+      || this.standardGroupBrowserSockets.has(ws)
+      || this.controlledTargetBrowserSockets.has(ws)
+      || this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      || (typeof userId !== 'string' || !userId)
+      || Boolean(this.daemonOwnerUserId && userId !== this.daemonOwnerUserId);
+    if (explicitNonOwner) {
+      incrementCounter('agy_resets.bridge.unauthorized_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.UNAUTHORIZED);
+      return;
+    }
+
+    if (!this.authenticated || !this.daemonWs || this.daemonWs.readyState !== WebSocket.OPEN || !this.daemonOwnerUserId || userId !== this.daemonOwnerUserId) {
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
+      return;
+    }
+
+    if (!responseType) {
+      // SET_OPT_IN: owner-only, never buffered when offline, strict boolean check.
+      if (typeof msg.enabled !== 'boolean') {
+        sendUnicastReject(AGY_BANKED_RESETS_ERROR.INVALID_PARAMS);
+        return;
+      }
+      try {
+        this.daemonWs.send(raw);
+      } catch {
+        sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
+      }
+      return;
+    }
+
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+    if (!requestId || requestId.length > 256) {
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.INVALID_PARAMS);
+      return;
+    }
+
+    const key = this.agyBankedResetsRouteKey(responseType, requestId);
+    if (this.pendingAgyBankedResetsRequests.has(key)) {
+      incrementCounter('agy_resets.bridge.duplicate_route_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.INVALID_PARAMS);
+      return;
+    }
+    if (this.pendingAgyBankedResetsRequests.size >= 1024) {
+      incrementCounter('agy_resets.bridge.global_cap_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.REQUEST_FAILED);
+      return;
+    }
+    let perSocket = 0;
+    for (const pending of this.pendingAgyBankedResetsRequests.values()) {
+      if (pending.socket === ws) perSocket += 1;
+    }
+    if (perSocket >= 32) {
+      incrementCounter('agy_resets.bridge.per_socket_cap_drop', { type: reqType });
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.REQUEST_FAILED);
+      return;
+    }
+
+    const daemonGeneration = this.daemonGeneration;
+    const timer = setTimeout(() => {
+      const current = this.pendingAgyBankedResetsRequests.get(key);
+      if (current && current.daemonGeneration === daemonGeneration) {
+        this.pendingAgyBankedResetsRequests.delete(key);
+        incrementCounter('agy_resets.bridge.route_expired', { type: responseType });
+      }
+    }, 35_000);
+    timer.unref?.();
+
+    this.pendingAgyBankedResetsRequests.set(key, {
+      socket: ws,
+      responseType,
+      requestId,
+      daemonGeneration,
+      timer,
+    });
+
+    try {
+      this.daemonWs.send(raw);
+    } catch {
+      const pending = this.pendingAgyBankedResetsRequests.get(key);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pendingAgyBankedResetsRequests.delete(key);
+      }
+      sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
+    }
+  }
+
+  private handleAgyBankedResetsDaemonResponse(msg: Record<string, unknown>): void {
+    const responseType = typeof msg.type === 'string' ? msg.type : '';
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+    if (!responseType || !requestId) {
+      incrementCounter('agy_resets.bridge.unrouted_response', { type: responseType, reason: 'missing_request_id' });
+      return;
+    }
+    const key = this.agyBankedResetsRouteKey(responseType, requestId);
+    const pending = this.pendingAgyBankedResetsRequests.get(key);
+    if (!pending) {
+      incrementCounter('agy_resets.bridge.unrouted_response', { type: responseType, reason: 'no_route' });
+      return;
+    }
+    clearTimeout(pending.timer);
+    this.pendingAgyBankedResetsRequests.delete(key);
+    if (pending.daemonGeneration !== this.daemonGeneration) {
+      incrementCounter('agy_resets.bridge.unrouted_response', { type: responseType, reason: 'generation_mismatch' });
+      return;
+    }
+    if (pending.socket.readyState === WebSocket.OPEN) {
+      safeSend(pending.socket, JSON.stringify(msg));
     }
   }
 

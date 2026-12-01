@@ -2632,7 +2632,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case AGY_BANKED_RESETS_MSG.SET_OPT_IN:
       // User authorized (or revoked) reading local AGY OS keyring/credentials
       // for listing & claiming banked quota resets. Off by default.
-      setAgyBankedResetsOptIn(cmd.enabled === true);
+      if (typeof cmd.enabled === 'boolean') {
+        setAgyBankedResetsOptIn(cmd.enabled);
+      }
       break;
     case AGY_BANKED_RESETS_MSG.LIST:
       void handleAgyBankedResetsList(cmd, serverLink);

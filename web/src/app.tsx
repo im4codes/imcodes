@@ -6670,12 +6670,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     wsRef.current?.setClaudeWeeklyQuotaOptIn(weeklyQuotaOptIn.value === true);
   }, [connected, weeklyQuotaOptIn.loaded, weeklyQuotaOptIn.value, selectedServerId]);
 
-  // AGY banked quota resets Keychain/credential opt-in (per-user pref → all servers).
+  // AGY banked quota resets Keychain/credential opt-in (per-user pref → live owner daemon).
   const agyBankedResetsOptIn = usePref<boolean>(AGY_BANKED_RESETS_PREF_KEY, { parse: parseBooleanish });
   useEffect(() => {
-    if (!connected || !agyBankedResetsOptIn.loaded) return;
+    if (!connected || !daemonOnline || !agyBankedResetsOptIn.loaded) return;
     wsRef.current?.setAgyBankedResetsOptIn?.(agyBankedResetsOptIn.value === true);
-  }, [connected, agyBankedResetsOptIn.loaded, agyBankedResetsOptIn.value, selectedServerId]);
+  }, [connected, daemonOnline, agyBankedResetsOptIn.loaded, agyBankedResetsOptIn.value, selectedServerId]);
   const subSessionParentSignature = useMemo(
     () => p2pSubSessionParentSignature(subSessions),
     [subSessions],

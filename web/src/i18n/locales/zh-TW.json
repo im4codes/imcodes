@@ -4370,7 +4370,9 @@
     "auth_confirm": "這將從系統認證儲存區（macOS 鑰匙圈、Linux 金鑰圈或 Windows 認證管理員）讀取本機 AGY 登入權杖以查詢並兌換重置卡。確認授權？",
     "auth_enabled": "已授權鑰匙圈存取",
     "auth_revoke": "撤銷授權",
-    "auth_needed_to_claim": "請先於上方授權鑰匙圈後再使用。"
+    "auth_needed_to_claim": "請先於上方授權鑰匙圈後再使用。",
+    "error_unauthorized": "僅機器擁有者可操作 AGY 重置卡。",
+    "error_project_missing": "尚未快取 AGY 專案 ID，請先使用一次 AGY 後點擊重新整理。"
   },
   "codex_credit_balance": {
     "title": "Codex 點數餘額：{{balance}} 點數",

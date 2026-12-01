@@ -4370,7 +4370,9 @@
     "auth_confirm": "Приложение прочитает локальный токен AGY из системного хранилища ключей (macOS Keychain, Linux Secret Service или Windows Credential Manager) для получения списка и активации карт сброса. Разрешить?",
     "auth_enabled": "Доступ к хранилищу разрешён",
     "auth_revoke": "Отозвать",
-    "auth_needed_to_claim": "Разрешите доступ к хранилищу ключей выше для активации."
+    "auth_needed_to_claim": "Разрешите доступ к хранилищу ключей выше для активации.",
+    "error_unauthorized": "Только владелец машины может управлять сбросами AGY.",
+    "error_project_missing": "ID проекта AGY ещё не кэширован. Запустите AGY один раз и нажмите Обновить."
   },
   "codex_credit_balance": {
     "title": "Баланс кредитов Codex: {{balance}}",

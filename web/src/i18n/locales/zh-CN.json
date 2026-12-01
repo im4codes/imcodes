@@ -4370,7 +4370,9 @@
     "auth_confirm": "这将从系统凭据库（macOS 钥匙串、Linux 密钥环或 Windows 凭据管理器）读取本机 AGY 登录令牌以查询和兑换重置卡。确认授权？",
     "auth_enabled": "已授权钥匙串访问",
     "auth_revoke": "撤销授权",
-    "auth_needed_to_claim": "请先在上方授权钥匙串后再使用。"
+    "auth_needed_to_claim": "请先在上方授权钥匙串后再使用。",
+    "error_unauthorized": "仅机器所有者可操作 AGY 重置卡。",
+    "error_project_missing": "尚未缓存 AGY 项目 ID，请先使用一次 AGY 后点击刷新。"
   },
   "codex_credit_balance": {
     "title": "Codex 积分余额：{{balance}} 积分",

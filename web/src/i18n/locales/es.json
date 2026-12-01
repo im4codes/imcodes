@@ -4370,7 +4370,9 @@
     "auth_confirm": "Esto lee tu token local de AGY desde el almacén de credenciales del sistema (macOS Keychain, Linux Secret Service o Windows Credential Manager) para listar y canjear reinicios. ¿Autorizar?",
     "auth_enabled": "Acceso al llavero autorizado",
     "auth_revoke": "Revocar",
-    "auth_needed_to_claim": "Autoriza el llavero arriba para poder canjear."
+    "auth_needed_to_claim": "Autoriza el llavero arriba para poder canjear.",
+    "error_unauthorized": "Solo el propietario de la máquina puede acceder a los reinicios de AGY.",
+    "error_project_missing": "El ID de proyecto de AGY aún no está en caché. Usa AGY una vez y pulsa Actualizar."
   },
   "codex_credit_balance": {
     "title": "Saldo de créditos de Codex: {{balance}} créditos",

@@ -33,10 +33,24 @@ export const AGY_BANKED_RESETS_INELIGIBLE_REASON = {
 export const AGY_BANKED_RESETS_ERROR = {
   NO_AUTH: 'no_auth',
   AUTH_REQUIRED: 'auth_required',
+  UNAUTHORIZED: 'unauthorized',
+  OFFLINE: 'offline',
+  PROJECT_MISSING: 'project_missing',
   REQUEST_FAILED: 'request_failed',
   TIMEOUT: 'timeout',
   INVALID_PARAMS: 'invalid_params',
 } as const;
+
+export const AGY_BANKED_RESETS_REQUEST_TYPES = new Set<string>([
+  AGY_BANKED_RESETS_MSG.LIST,
+  AGY_BANKED_RESETS_MSG.CONSUME,
+  AGY_BANKED_RESETS_MSG.SET_OPT_IN,
+]);
+
+export const AGY_BANKED_RESETS_RESPONSE_TYPES = new Set<string>([
+  AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+  AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE,
+]);
 
 export type AgyBankedResetsErrorCode =
   typeof AGY_BANKED_RESETS_ERROR[keyof typeof AGY_BANKED_RESETS_ERROR];

@@ -183,7 +183,7 @@ export function ResetCreditsPopover({
                     type="button"
                     class="reset-credits-auth-revoke"
                     onClick={authSection.onRevoke}
-                    disabled={!connected || loading || consuming}
+                    disabled={!connected || consuming}
                   >
                     {t(`${i18nPrefix}.auth_revoke`)}
                   </button>
@@ -200,7 +200,7 @@ export function ResetCreditsPopover({
           {!loading && !error && credits && credits.length === 0 && (
             <div style={{ color: '#9ca3af' }}>{t(`${i18nPrefix}.none`)}</div>
           )}
-          {!loading && !error && credits && credits.map((c) => {
+          {!loading && credits && credits.map((c) => {
             const isAvailable = c.status === 'available' && c.claimable !== false;
             const isIneligible = !isAvailable && (c.claimable === false || c.status === 'ineligible');
             const statusText = t(`${i18nPrefix}.status_${c.status}`, { defaultValue: c.status });
@@ -244,7 +244,7 @@ export function ResetCreditsPopover({
                       <button
                         type="button"
                         onClick={() => onConsume(c.id)}
-                        disabled={consuming}
+                        disabled={!connected || consuming}
                         style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: 4, padding: '2px 8px', cursor: 'pointer', fontSize: 10 }}
                       >
                         {consuming ? t(`${i18nPrefix}.consuming`) : t(`${i18nPrefix}.confirm_yes`)}
@@ -261,6 +261,7 @@ export function ResetCreditsPopover({
                   ) : (
                     <button
                       type="button"
+                      disabled={!connected || consuming}
                       onClick={() => { onClearOutcome(); setConfirmId(c.id); }}
                       style={{ marginTop: 4, background: '#374151', color: '#e5e7eb', border: 'none', borderRadius: 4, padding: '2px 8px', cursor: 'pointer', fontSize: 10 }}
                     >

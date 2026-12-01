@@ -45,7 +45,11 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { AgyResetCredits } from '../src/components/AgyResetCredits.js';
+import {
+  AGY_CONSUME_REQUEST_TIMEOUT_MS,
+  AGY_LIST_REQUEST_TIMEOUT_MS,
+  AgyResetCredits,
+} from '../src/components/AgyResetCredits.js';
 import { UsageFooter } from '../src/components/UsageFooter.js';
 import type { ServerMessage, WsClient } from '../src/ws-client.js';
 import en from '../src/i18n/locales/en.json';
@@ -215,5 +219,151 @@ describe('AgyResetCredits & UsageFooter integration', () => {
       const keys = Object.keys((localeObj as { agy_credits?: Record<string, string> }).agy_credits ?? {}).sort();
       expect(keys, `locale ${name} agy_credits keys`).toEqual(enKeys);
     }
+  });
+
+  it('recovers controls on old-daemon list & consume timeouts and allows revoke even while loading', async () => {
+    vi.useFakeTimers();
+    prefState.set(AGY_BANKED_RESETS_PREF_KEY, 'true');
+    let handler: ((msg: ServerMessage) => void) | null = null;
+    const listAgyBankedResets = vi.fn();
+    const consumeAgyBankedReset = vi.fn();
+    const setAgyBankedResetsOptIn = vi.fn();
+    const wsClient = {
+      listAgyBankedResets,
+      consumeAgyBankedReset,
+      setAgyBankedResetsOptIn,
+      onMessage: vi.fn((next: (msg: ServerMessage) => void) => {
+        handler = next;
+        return () => { handler = null; };
+      }),
+    } as unknown as WsClient;
+
+    try {
+      const view = render(<AgyResetCredits wsClient={wsClient} connected />);
+      fireEvent.click(view.container.querySelector('.codex-credits-trigger')!);
+      expect(listAgyBankedResets).toHaveBeenCalledTimes(1);
+
+      const refreshBtn = view.container.querySelector('.codex-credits-refresh') as HTMLButtonElement;
+      const revokeBtn = view.container.querySelector('.reset-credits-auth-revoke') as HTMLButtonElement;
+      expect(refreshBtn.disabled).toBe(true);
+      // Revoke remains accessible without hanging on a silent old daemon.
+      expect(revokeBtn.disabled).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(AGY_LIST_REQUEST_TIMEOUT_MS + 50);
+      });
+      expect(refreshBtn.disabled).toBe(false);
+      expect(view.container.textContent).toContain('agy_credits.error_timeout');
+
+      // Now deliver a list response and verify a hung consume request also times out cleanly, preserving idempotencyKey.
+      fireEvent.click(refreshBtn);
+      const listReq2 = listAgyBankedResets.mock.calls[1]![0] as string;
+      await act(async () => {
+        handler?.({
+          type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+          requestId: listReq2,
+          ok: true,
+          optedIn: true,
+          availableCount: 1,
+          resets: [{ resetId: 'rst_to', displayLabel: 'Timeout Test', claimable: true, remainingCount: 1, bucketIds: [] }],
+        } as ServerMessage);
+      });
+      fireEvent.click(Array.from(view.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'agy_credits.reset_now')!);
+      fireEvent.click(Array.from(view.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'agy_credits.confirm_yes')!);
+      expect(consumeAgyBankedReset).toHaveBeenCalledTimes(1);
+      expect(refreshBtn.disabled).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(AGY_CONSUME_REQUEST_TIMEOUT_MS + 50);
+      });
+      expect(refreshBtn.disabled).toBe(false);
+      expect(view.container.textContent).toContain('agy_credits.error_timeout');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers on disconnect, ignores stale generation replies, preserves idempotencyKey across retry, and handles close mid-consume', async () => {
+    prefState.set(AGY_BANKED_RESETS_PREF_KEY, 'true');
+    let handler: ((msg: ServerMessage) => void) | null = null;
+    const listAgyBankedResets = vi.fn();
+    const consumeAgyBankedReset = vi.fn();
+    const wsClient = {
+      listAgyBankedResets,
+      consumeAgyBankedReset,
+      setAgyBankedResetsOptIn: vi.fn(),
+      onMessage: vi.fn((next: (msg: ServerMessage) => void) => {
+        handler = next;
+        return () => { handler = null; };
+      }),
+    } as unknown as WsClient;
+
+    const findBtn = (container: Element, label: string) =>
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === label);
+
+    const view = render(<AgyResetCredits wsClient={wsClient} connected />);
+    fireEvent.click(view.container.querySelector('.codex-credits-trigger')!);
+    await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(1));
+    const listReq1 = listAgyBankedResets.mock.calls[0]![0] as string;
+
+    act(() => {
+      handler?.({
+        type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+        requestId: listReq1,
+        ok: true,
+        optedIn: true,
+        availableCount: 1,
+        resets: [{ resetId: 'rst_retry', displayLabel: 'Retry Reset', claimable: true, remainingCount: 1, bucketIds: [] }],
+      } as ServerMessage);
+    });
+    await waitFor(() => expect(findBtn(view.container, 'agy_credits.reset_now')).toBeTruthy());
+
+    // Start consume #1
+    fireEvent.click(findBtn(view.container, 'agy_credits.reset_now')!);
+    fireEvent.click(findBtn(view.container, 'agy_credits.confirm_yes')!);
+    await waitFor(() => expect(consumeAgyBankedReset).toHaveBeenCalledTimes(1));
+    const [reqId1, creditId1, idemKey1] = consumeAgyBankedReset.mock.calls[0]!;
+    expect(creditId1).toBe('rst_retry');
+
+    // Disconnect clears consuming, ignores stale response from old generation
+    view.rerender(<AgyResetCredits wsClient={wsClient} connected={false} />);
+    act(() => {
+      handler?.({
+        type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE,
+        requestId: reqId1,
+        ok: true,
+        outcome: 'reset',
+      } as ServerMessage);
+    });
+    expect(view.container.textContent).toContain('agy_credits.error_offline');
+    expect(view.container.textContent).not.toContain('agy_credits.outcome_reset');
+
+    // Reconnect and retry the same credit: MUST reuse the exact same idempotencyKey!
+    view.rerender(<AgyResetCredits wsClient={wsClient} connected />);
+    const resetNowAgain = findBtn(view.container, 'agy_credits.reset_now');
+    if (resetNowAgain) fireEvent.click(resetNowAgain);
+    fireEvent.click(findBtn(view.container, 'agy_credits.confirm_yes')!);
+    await waitFor(() => expect(consumeAgyBankedReset).toHaveBeenCalledTimes(2));
+    const [reqId2, creditId2, idemKey2] = consumeAgyBankedReset.mock.calls[1]!;
+    expect(creditId2).toBe('rst_retry');
+    expect(idemKey2).toBe(idemKey1);
+    expect(reqId2).not.toBe(reqId1);
+
+    // Close popover while consume #2 is in flight, deliver CONSUME_RESPONSE while closed, then reopen:
+    fireEvent.click(view.container.querySelector('.codex-credits-trigger')!);
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+
+    act(() => {
+      handler?.({
+        type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE,
+        requestId: reqId2,
+        ok: true,
+        outcome: 'reset',
+      } as ServerMessage);
+    });
+
+    // Reopen popover: consuming is unlocked and background outcome_reset is visible!
+    fireEvent.click(view.container.querySelector('.codex-credits-trigger')!);
+    await waitFor(() => expect(view.container.textContent).toContain('agy_credits.outcome_reset'));
   });
 });

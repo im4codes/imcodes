@@ -4370,7 +4370,9 @@
     "auth_confirm": "This reads your local AGY OAuth credential from the OS keyring (macOS Keychain, Linux Secret Service, or Windows Credential Manager) to list and claim banked quota resets. Authorize?",
     "auth_enabled": "Keychain access authorized",
     "auth_revoke": "Revoke",
-    "auth_needed_to_claim": "Authorize Keychain access above to claim."
+    "auth_needed_to_claim": "Authorize Keychain access above to claim.",
+    "error_unauthorized": "Only the machine owner can access AGY resets.",
+    "error_project_missing": "AGY project ID not cached yet. Run Refresh after opening AGY once."
   },
   "codex_credit_balance": {
     "title": "Codex credits balance: {{balance}} credits",
