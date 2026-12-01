@@ -83,6 +83,18 @@ describe('canonical repository ID parsing and normalization', () => {
       'git@example.com:org/repo:extra',
       'https://example.com/org/repo:extra',
       'https://git.example.org/company/api.git.git',
+      'https://git.example.org/company/api.GIT.git',
+      'https://git.example.org/company/api.git.GIT',
+      'https://git.example.org/company/api.GIT.GIT',
+      'git@git.example.org:company/api.git.git',
+      'git@git.example.org:company/api.GIT.git',
+      'git@git.example.org:company/api.git.GIT',
+      '[2001:db8::1]:company/api.git.git',
+      '[2001:db8::1]:company/api.GIT.git',
+      '[2001:db8::1]:company/api.git.GIT',
+      'git.example.org/company/api.git.git',
+      'git.example.org/company/api.GIT.git',
+      'git.example.org/company/api.git.GIT',
       'git@[::ffff:999.0.2.1]:acme/repo.git',
       '[::ffff:999.0.2.1]/acme/repo',
     ]) {
@@ -90,6 +102,20 @@ describe('canonical repository ID parsing and normalization', () => {
     }
     expect(parseAndNormalizeCanonicalRepoId(null as unknown as string)).toBeNull();
     expect(parseAndNormalizeCanonicalRepoId(undefined as unknown as string)).toBeNull();
+
+    // Verify full 4x4 suffix matrix: single `.git`/`.GIT` normalize equivalently; double suffixes never collide with single suffix.
+    for (const [hostPrefix, expected] of [
+      ['https://git.example.org/company/', 'git.example.org/company/api'],
+      ['git@git.example.org:company/', 'git.example.org/company/api'],
+      ['[2001:db8::1]:company/', '[2001:db8::1]/company/api'],
+      ['git.example.org/company/', 'git.example.org/company/api'],
+    ] as const) {
+      expect(parseAndNormalizeCanonicalRepoId(`${hostPrefix}api.git`)).toBe(expected);
+      expect(parseAndNormalizeCanonicalRepoId(`${hostPrefix}api.GIT`)).toBe(expected);
+      expect(parseAndNormalizeCanonicalRepoId(`${hostPrefix}api.git.git`)).toBeNull();
+      expect(parseAndNormalizeCanonicalRepoId(`${hostPrefix}api.GIT.git`)).toBeNull();
+      expect(parseAndNormalizeCanonicalRepoId(`${hostPrefix}api.git.GIT`)).toBeNull();
+    }
   });
 
   it('keeps legacy parseCanonicalRepositoryKey, normalizeCanonicalRepoId, and ctxns:v1 keys bit-for-bit stable for existing persisted project IDs', () => {

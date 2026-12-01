@@ -102,7 +102,7 @@ export function formatHostWithNonDefaultPort(
   return cleanHost;
 }
 
-function parseUrlRemote(value: string): ParsedRemoteTarget | null {
+function parseUrlRemote(value: string, strict: boolean): ParsedRemoteTarget | null {
   let parsed: URL;
   try {
     parsed = new URL(value);
@@ -117,7 +117,8 @@ function parseUrlRemote(value: string): ParsedRemoteTarget | null {
   if (explicitPort && !isValidNetworkPort(explicitPort)) return null;
   const host = formatHostWithNonDefaultPort(parsed.hostname, explicitPort, DEFAULT_PROTOCOL_PORTS[protocol]);
   const owner = parts.slice(0, -1).join('/');
-  const repo = stripGitSuffix(parts[parts.length - 1]!);
+  const rawRepo = parts[parts.length - 1]!;
+  const repo = strict ? stripSingleCaseInsensitiveGitSuffix(rawRepo) : stripGitSuffix(rawRepo);
   if (!host || !owner || !repo) return null;
   let username: string | undefined;
   if (protocol === 'ssh' && parsed.username) {
@@ -140,15 +141,63 @@ function parseUrlRemote(value: string): ParsedRemoteTarget | null {
   };
 }
 
-/** Distinguish URL vs SCP git remote into normalized components (protocol default ports stripped, non-default ports preserved). */
-export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
+function parseRemoteTargetInternal(url: string, strict: boolean): ParsedRemoteTarget | null {
   const value = url.trim();
   if (!value) return null;
   if (value.includes('://')) {
-    return parseUrlRemote(value);
+    return parseUrlRemote(value, strict);
   }
 
-  // SCP-style SSH remote: [user@]host:owner[/subgroup]/repo[.git]
+  if (strict) {
+    const bracketScpMatch = value.match(/^(?:([^@/\s]+)@)?(\[[0-9a-fA-F:.]+\]):([^\s]+)$/);
+    const plainUserScpMatch = !bracketScpMatch
+      ? value.match(/^([^@/\s]+)@([^:/\s]+):([^\s]+)$/)
+      : null;
+    const hostOnlyMatch = !bracketScpMatch && !plainUserScpMatch && !value.includes('\\') && !value.includes('@') && !value.startsWith('[')
+      ? value.match(/^([^:/\s]{2,}):([^\s]+)$/)
+      : null;
+    if (!bracketScpMatch && !plainUserScpMatch && !hostOnlyMatch) return null;
+
+    const username = bracketScpMatch
+      ? bracketScpMatch[1]?.trim() || undefined
+      : plainUserScpMatch
+        ? plainUserScpMatch[1]!.trim()
+        : undefined;
+    const rawHostname = (bracketScpMatch
+      ? bracketScpMatch[2]
+      : plainUserScpMatch
+        ? plainUserScpMatch[2]
+        : hostOnlyMatch![1])!.trim();
+    const rawPath = (bracketScpMatch
+      ? bracketScpMatch[3]
+      : plainUserScpMatch
+        ? plainUserScpMatch[3]
+        : hostOnlyMatch![2])!;
+    if (rawPath.startsWith('/')) return null;
+    if (!username && /^\d+\//.test(rawPath)) return null;
+    const hostname = bracketScpMatch
+      ? canonicalizeBracketedIpv6Host(rawHostname)
+      : rawHostname;
+    if (!hostname) return null;
+    const parts = rawPath.split('/').filter(Boolean);
+    if (parts.length < 2) return null;
+    const owner = parts.slice(0, -1).join('/');
+    // Strict mode reads the unstripped raw segment so `.git` is stripped case-insensitively once only.
+    const repo = stripSingleCaseInsensitiveGitSuffix(parts[parts.length - 1]!);
+    if (!owner || !repo) return null;
+    return {
+      kind: 'scp',
+      protocol: 'ssh',
+      host: hostname,
+      hostname,
+      ...(username ? { username } : {}),
+      hasExplicitPort: false,
+      owner,
+      repo,
+    };
+  }
+
+  // Legacy SCP-style SSH remote: [user@]host:owner[/subgroup]/repo[.git]
   const userSshMatch = value.match(/^([^@/\s]+)@([^:/\s]+):([^\s]+?)(?:\.git)?$/);
   const hostOnlyMatch = !userSshMatch && !value.includes('\\') && !value.includes('@')
     ? value.match(/^([^:/\s]{2,}):([^\s]+?)(?:\.git)?$/)
@@ -176,6 +225,11 @@ export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
     owner,
     repo,
   };
+}
+
+/** Distinguish URL vs SCP git remote into normalized components (protocol default ports stripped, non-default ports preserved). */
+export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
+  return parseRemoteTargetInternal(url, false);
 }
 
 /** Parse a single remote URL (HTTPS/HTTP/SSH/SCP) into host/owner/repo. */
@@ -210,24 +264,6 @@ export function parseCanonicalRepositoryKey(key: string): CanonicalParts | null 
 
 export function formatCanonicalRepositoryKey(parts: CanonicalParts): string {
   return `${parts.host.trim().toLowerCase()}/${parts.owner.trim().toLowerCase()}/${parts.repo.trim().toLowerCase()}`;
-}
-
-function parseStrictBracketScp(trimmed: string): CanonicalParts | null {
-  const match = trimmed.match(/^(?:([^@/\s]+)@)?(\[[0-9a-fA-F:.]+\]):([^\s]+)$/);
-  if (!match) return null;
-  const username = match[1]?.trim();
-  const rawPath = match[3]!;
-  if (rawPath.startsWith('/')) return null;
-  // Let `[ipv6]:port/owner/repo` fall through to strict canonical key parsing.
-  if (!username && /^\d+\//.test(rawPath)) return null;
-  const host = canonicalizeBracketedIpv6Host(match[2]!);
-  if (!host) return null;
-  const parts = rawPath.split('/').filter(Boolean);
-  if (parts.length < 2) return null;
-  const owner = parts.slice(0, -1).join('/');
-  const repo = stripSingleCaseInsensitiveGitSuffix(parts[parts.length - 1]!);
-  if (!owner || !repo) return null;
-  return { host, owner, repo };
 }
 
 function normalizeStrictHostAndPort(rawHost: string): string | null {
@@ -266,35 +302,19 @@ function parseStrictCanonicalKey(trimmed: string): CanonicalParts | null {
 /**
  * Strictly parse a Git remote URL/SCP target or canonical repository key into a canonical repo ID,
  * returning `null` for unparseable or invalid inputs. Uses RFC 5952 IPv6 canonicalization,
- * decimal port normalization, and case-insensitive `.git` stripping without mutating legacy keys.
+ * decimal port normalization, and single case-insensitive `.git` stripping without mutating legacy keys.
  */
 export function parseAndNormalizeCanonicalRepoId(raw: string): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
 
-  let candidateParts: CanonicalParts | null = parseStrictBracketScp(trimmed);
-  if (!candidateParts) {
-    // Legacy parseRemoteTarget's hostOnlyMatch mis-splits bracketed IPv6 canonical keys
-    // like `[2001:db8::1]/acme/repo` on their interior colon; parse those via parseStrictCanonicalKey.
-    const remote = !trimmed.startsWith('[') || trimmed.includes('://')
-      ? parseRemoteTarget(trimmed)
-      : null;
-    if (remote) {
-      const normalizedHost = remote.host.startsWith('[')
-        ? normalizeStrictHostAndPort(remote.host)
-        : remote.host;
-      if (!normalizedHost) return null;
-      // Legacy parseRemoteTarget already strips lowercase `.git` once; strip uppercase `.GIT`/`.Git` once only.
-      const repo = /\.[gG][iI][tT]$/.test(remote.repo) && !remote.repo.endsWith('.git')
-        ? remote.repo.slice(0, -4)
-        : remote.repo;
-      candidateParts = { host: normalizedHost, owner: remote.owner, repo };
-    } else {
-      candidateParts = parseStrictCanonicalKey(trimmed);
-    }
-  }
+  const remote = parseRemoteTargetInternal(trimmed, true);
+  const candidateParts: CanonicalParts | null = remote
+    ? { host: remote.host, owner: remote.owner, repo: remote.repo }
+    : parseStrictCanonicalKey(trimmed);
   if (!candidateParts) return null;
+  if (/\.[gG][iI][tT]$/.test(candidateParts.repo)) return null;
   const verified = parseCanonicalRepositoryKey(formatCanonicalRepositoryKey(candidateParts));
   return verified ? formatCanonicalRepositoryKey(verified) : null;
 }
