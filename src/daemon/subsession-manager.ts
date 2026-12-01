@@ -47,7 +47,8 @@ import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from '
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
 import { isNativeAgentFenceRequiredForLaunch } from './native-collaboration-guard.js';
 import { processLaunchFence } from '../agent/native-agent-fence.js';
-import { resolveEffectiveIdentityPrompt } from './session-identity-resolver.js';
+import * as identityResolver from './session-identity-resolver.js';
+import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from './session-identity-resolver.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import type { TaskPairCreatedSessionMetadata } from '../../shared/task-pair.js';
 
@@ -395,18 +396,40 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     const { terminalStreamer } = await import('./terminal-streamer.js');
     void terminalStreamer.rebindSession(sessionName);
 
-    // Auto-dismiss startup prompts, then inject init message (never for interactive shell/script panes)
-    const initParts: string[] = [];
-    if (!isShellLike) {
-      if (sub.description) initParts.push(sub.description);
-      const initIdentity = sub.identityPrompt ?? await resolveEffectiveIdentityPrompt({ name: sessionName, projectName });
-      if (initIdentity) initParts.push(initIdentity);
-      if (presetInitMessage) initParts.push(presetInitMessage);
-      if (sub.ccInitPrompt) initParts.push(sub.ccInitPrompt);
-      if (sub.fresh) {
-        retireRestartContinuation(sessionName);
+    // Auto-dismiss startup prompts, then resolve and inject init message (never for interactive shell/script panes)
+    const hasResolverExport = (exportName: string): boolean => Object.keys(identityResolver).includes(exportName);
+    const baselineSubIdentity = !isShellLike && sub.identityPrompt != null
+      ? (hasResolverExport('filterIdentityPromptForSession') && typeof identityResolver.filterIdentityPromptForSession === 'function'
+          ? identityResolver.filterIdentityPromptForSession(sub.identityPrompt, { name: sessionName, projectName })
+          : sub.identityPrompt)
+      : undefined;
+    const resolveSubIdentityWithGuard = async (
+      sessionRef: IdentitySessionRef,
+      explicitPrompt?: string,
+    ): Promise<{ prompt: string | undefined; snapshot: IdentityAuthorizationSnapshot | null }> => {
+      if (explicitPrompt !== undefined) {
+        if (hasResolverExport('filterIdentityPromptForSessionWithSnapshotAsync')
+          && typeof identityResolver.filterIdentityPromptForSessionWithSnapshotAsync === 'function') {
+          return identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, sessionRef);
+        }
+        if (hasResolverExport('filterIdentityPromptForSessionAsync')
+          && typeof identityResolver.filterIdentityPromptForSessionAsync === 'function') {
+          return {
+            prompt: await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, sessionRef),
+            snapshot: null,
+          };
+        }
+        return { prompt: explicitPrompt, snapshot: null };
       }
-    }
+      if (hasResolverExport('resolveEffectiveIdentityPromptWithSnapshot')
+        && typeof identityResolver.resolveEffectiveIdentityPromptWithSnapshot === 'function') {
+        return identityResolver.resolveEffectiveIdentityPromptWithSnapshot(sessionRef);
+      }
+      return {
+        prompt: await identityResolver.resolveEffectiveIdentityPrompt(sessionRef),
+        snapshot: null,
+      };
+    };
     const injectInit = async () => {
       try {
         // Wait for CC to pass trust-folder / settings-error dialogs
@@ -418,6 +441,27 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
           ).catch(() => {});
         }
         if (isShellLike) return;
+        const initParts: string[] = [];
+        if (sub.description) initParts.push(sub.description);
+        const { prompt: resolvedInitIdentity, snapshot: initSnapshot } = await resolveSubIdentityWithGuard(
+          { name: sessionName, projectName },
+          sub.identityPrompt ?? undefined,
+        );
+        const initIdentity = initSnapshot
+          && hasResolverExport('enforceCurrentAuthorizationOnPrompt')
+          && typeof identityResolver.enforceCurrentAuthorizationOnPrompt === 'function'
+          ? identityResolver.enforceCurrentAuthorizationOnPrompt(resolvedInitIdentity, initSnapshot)
+          : resolvedInitIdentity;
+        const liveStored = getSession(sessionName);
+        if (liveStored && liveStored.appliedIdentityHash !== identityPromptHash(initIdentity)) {
+          upsertSession({ ...liveStored, appliedIdentityHash: identityPromptHash(initIdentity), updatedAt: Date.now() });
+        }
+        if (initIdentity) initParts.push(initIdentity);
+        if (presetInitMessage) initParts.push(presetInitMessage);
+        if (sub.ccInitPrompt) initParts.push(sub.ccInitPrompt);
+        if (sub.fresh) {
+          retireRestartContinuation(sessionName);
+        }
         if (initParts.length > 0) {
           const { sendKeys } = await import('../agent/tmux.js');
           const initMsg = `[Context — absorb silently, do not respond to this message]\n${initParts.join('\n\n')}`;
@@ -465,7 +509,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
         modelDisplay: resolvedSubPresetModel,
       } : {}),
       description: sub.description ?? undefined,
-      ...(sub.identityPrompt && !isShellLike ? { appliedIdentityHash: identityPromptHash(sub.identityPrompt) } : {}),
+      ...(baselineSubIdentity && !isShellLike ? { appliedIdentityHash: identityPromptHash(baselineSubIdentity) } : {}),
       provisionedIdentityHash: sub.provisionedIdentityHash ?? undefined,
       ...(sub.pairCreatedMetadata ? { pairCreatedMetadata: sub.pairCreatedMetadata } : {}),
       // shellBin (already host-normalized above) persisted for shell/script so a

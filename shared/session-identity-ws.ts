@@ -113,6 +113,9 @@ export interface SessionIdentityPushMessage {
   contentHash: string;
   revision: number;
   updatedAt: number;
+  authorizedSessionNames?: string[];
+  aclEpoch?: number;
+  protectedCloudDocsOverlay?: string;
 }
 
 /** Daemon -> server: "here are the scope keys I might own; send me any content you still have for them." */

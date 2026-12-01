@@ -23,7 +23,14 @@ import {
   putLocalSessionIdentityProfileExact,
   removeLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfileQuiet,
+  stripProtectedCloudDocsFromUserIdentity,
 } from './session-identity-local-store.js';
+import {
+  getAclInvalidationSeq,
+  getLastKnownEffectiveAclEpoch,
+  setLiveProtectedUserIdentityOverlay,
+} from './session-identity-resolver.js';
+import { getSharedMemoryAclEpoch } from './shared-context-acl-state.js';
 import { syncSessionIdentities } from './session-identity-sync.js';
 
 /** Server -> daemon: get/set/delete a PROJECT/SESSION profile on local disk. */
@@ -90,13 +97,42 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
   if (cmd.scope !== 'user') return;
   try {
     if (cmd.deleted === true) {
+      setLiveProtectedUserIdentityOverlay(null);
       await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
     } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
       && typeof cmd.revision === 'number' && typeof cmd.updatedAt === 'number') {
+      const { stripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(cmd.content);
+      const explicitOverlay = typeof cmd.protectedCloudDocsOverlay === 'string' && cmd.protectedCloudDocsOverlay.trim()
+        ? cmd.protectedCloudDocsOverlay.trim()
+        : null;
+      const overlayContent = [protectedOverlay, explicitOverlay].filter(Boolean).join('\n\n').trim();
+      // Version skew: server not sending authorizedSessionNames keeps previous safe behaviour (no protected content).
+      const hasExplicitTargets = Array.isArray(cmd.authorizedSessionNames);
+      const authorizedSessions = hasExplicitTargets
+        ? new Set((cmd.authorizedSessionNames as unknown[]).filter((item): item is string => typeof item === 'string'))
+        : null;
+      const currentEpoch = Math.max(getSharedMemoryAclEpoch(), getLastKnownEffectiveAclEpoch());
+      const seqBefore = getAclInvalidationSeq();
+      const pushEpoch = typeof cmd.aclEpoch === 'number' ? cmd.aclEpoch : undefined;
+      const isStaleEpoch = pushEpoch !== undefined
+        ? pushEpoch < currentEpoch
+        : (currentEpoch > 0 || seqBefore > 0);
+      setLiveProtectedUserIdentityOverlay(
+        overlayContent && hasExplicitTargets && !isStaleEpoch
+          ? {
+              content: overlayContent,
+              aclEpoch: pushEpoch ?? getSharedMemoryAclEpoch(),
+              authorizedSessionNames: authorizedSessions!,
+            }
+          : null,
+      );
       await putLocalSessionIdentityProfileExact({
-        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: cmd.content, contentHash: cmd.contentHash,
+        scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: cmd.contentHash,
         revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
       });
+      if (getAclInvalidationSeq() !== seqBefore) {
+        setLiveProtectedUserIdentityOverlay(null);
+      }
     } else {
       return;
     }

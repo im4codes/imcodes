@@ -122,6 +122,9 @@ export interface EffectiveUserIdentityPayload {
   contentHash: string;
   revision: number;
   updatedAt: number;
+  authorizedSessionNames?: string[];
+  aclEpoch?: number;
+  protectedCloudDocsOverlay?: string;
 }
 
 export interface EnterpriseSchemaCompat {

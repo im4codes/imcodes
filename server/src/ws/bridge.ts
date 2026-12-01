@@ -15738,7 +15738,7 @@ export class WsBridge {
   }
 
   /** USER-scope content lives on the server; push it to this daemon over WS (never HTTP-polled). */
-  private sendSessionIdentityUserPush(profile: { content: string; contentHash: string; revision: number; updatedAt: number }): void {
+  private sendSessionIdentityUserPush(profile: EffectiveUserIdentityPayload): void {
     this.sendToDaemon(JSON.stringify({
       type: SESSION_IDENTITY_WS.PUSH,
       scope: 'user',
@@ -15746,6 +15746,11 @@ export class WsBridge {
       contentHash: profile.contentHash,
       revision: profile.revision,
       updatedAt: profile.updatedAt,
+      ...(Array.isArray(profile.authorizedSessionNames) ? { authorizedSessionNames: profile.authorizedSessionNames } : {}),
+      ...(typeof profile.aclEpoch === 'number' ? { aclEpoch: profile.aclEpoch } : {}),
+      ...(typeof profile.protectedCloudDocsOverlay === 'string'
+        ? { protectedCloudDocsOverlay: profile.protectedCloudDocsOverlay }
+        : {}),
     }));
   }
 
