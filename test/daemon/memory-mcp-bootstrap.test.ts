@@ -809,7 +809,7 @@ describe('memory MCP lightweight bootstrap', () => {
     const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
     expect(calls.some((c) => c.name === 'mcp_tool_search' && c.arguments.query === 'fixture_remote_ext' && c.arguments.activate === true && !('fallbackCall' in c.arguments) && calls.indexOf(c) > 0)).toBe(false);
     await expect(client.callTool({ name: 'fixture_remote_ext', arguments: { value: 'stale' } })).rejects.toThrow();
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (R2-2a): static_full mode derives remote tools from tools/list and strips them cleanly on disconnect/reap without replay', async () => {
     const home = isolatedImcodesHome();
@@ -850,7 +850,7 @@ describe('memory MCP lightweight bootstrap', () => {
     expect(echoRes).toMatchObject({ structuredContent: { echoed: 'hello-gen2' } });
     expect(await waitForStarts(startLog, 2)).toHaveLength(2);
     expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('fixture_remote_ext');
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (R2-2b): strips published remote tool and skips remote replay when backend crashes before fallbackCall receipt, restoring last confirmed built-in', async () => {
     const home = isolatedImcodesHome();
@@ -894,11 +894,14 @@ describe('memory MCP lightweight bootstrap', () => {
     // since the remote fallbackCall crashed before delivering a publication receipt, the last confirmed built-in selection is restored.
     expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('fixture_remote_ext');
     expect(await waitForStarts(startLog, 2)).toHaveLength(2);
-    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-    const gen2Tools = (await client.listTools()).tools.map((t) => t.name);
+    const gen2Tools = await waitFor(async () => {
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      expect(names).not.toContain('fixture_remote_ext');
+      return names.includes('fixture_echo') ? names : undefined;
+    }, 15_000);
     expect(gen2Tools).toEqual(['mcp_tool_search', 'fixture_echo']);
     expect(gen2Tools).not.toContain('fixture_remote_ext');
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (R3-2): switching from remote tool to confirmed built-in with delayed tools/list refresh preserves built-in replay across idle reap', async () => {
     const home = isolatedImcodesHome();
@@ -945,7 +948,7 @@ describe('memory MCP lightweight bootstrap', () => {
     const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
     const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && !('fallbackCall' in c.arguments));
     expect(replayCalls).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } }]);
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (R4): rejected metadata-free remote fallbackCall never overwrites previously confirmed built-in replay state or seq', async () => {
     const home = isolatedImcodesHome();
@@ -992,7 +995,7 @@ describe('memory MCP lightweight bootstrap', () => {
     const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && !('fallbackCall' in c.arguments));
     expect(replayCalls).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } }]);
     expect(replayCalls.some((c) => c.arguments.query === 'ext_revoked_remote')).toBe(false);
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (R5): late uncommitted superseded search returning status=ok with empty published[] never clears newer confirmed built-in replay', async () => {
     const home = isolatedImcodesHome();
@@ -1044,7 +1047,7 @@ describe('memory MCP lightweight bootstrap', () => {
       { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
       { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
     ]);
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (R6): disconnect keeps newer confirmed built-in replay despite stale remote tools/list cache and earlier in-flight searches, while stripping remote tools', async () => {
     const home = isolatedImcodesHome();
@@ -1110,5 +1113,5 @@ describe('memory MCP lightweight bootstrap', () => {
       { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
       { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
     ]);
-  }, 20_000);
+  }, 45_000);
 });

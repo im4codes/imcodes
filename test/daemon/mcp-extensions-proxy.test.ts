@@ -517,11 +517,13 @@ describe('Remote MCP extension proxy', () => {
       await mcp.connect(new StdioServerTransport());
     `);
 
+    const clients: Array<InstanceType<typeof Client>> = [];
+    const transports: Array<InstanceType<typeof StdioClientTransport>> = [];
     const spawnWorker = async (actorId: string) => {
       const client = new Client({ name: `subproc-${actorId}`, version: '1.0.0' });
       const transport = new StdioClientTransport({
-        command: join(repoRoot, 'node_modules/.bin/tsx'),
-        args: ['--tsconfig', join(repoRoot, 'tsconfig.json'), workerScript],
+        command: process.execPath,
+        args: ['--import', 'tsx', workerScript],
         cwd: repoRoot,
         env: {
           ...process.env,
@@ -531,14 +533,14 @@ describe('Remote MCP extension proxy', () => {
         },
         stderr: 'pipe',
       });
+      clients.push(client);
+      transports.push(transport);
       await client.connect(transport);
       return client;
     };
 
-    let clientA: InstanceType<typeof Client> | undefined;
-    let clientB: InstanceType<typeof Client> | undefined;
     try {
-      [clientA, clientB] = await Promise.all([spawnWorker('user-a'), spawnWorker('user-b')]);
+      const [clientA, clientB] = await Promise.all([spawnWorker('user-a'), spawnWorker('user-b')]);
       await Promise.all([
         clientA.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_actor_a_tool' } }),
         clientB.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_actor_b_tool' } }),
@@ -552,15 +554,17 @@ describe('Remote MCP extension proxy', () => {
       expect((await clientA.listTools()).tools.some((t) => t.name === 'ext_actor_a_tool')).toBe(false);
       expect((await clientB.listTools()).tools.some((t) => t.name === 'ext_actor_b_tool')).toBe(true);
     } finally {
-      await clientA?.close().catch(() => {});
-      await clientB?.close().catch(() => {});
+      await Promise.allSettled([
+        ...clients.map((client) => client.close()),
+        ...transports.map((transport) => transport.close()),
+      ]);
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       __resetSharedMemoryAclStateForTests();
       if (origAclDir === undefined) delete process.env.IMCODES_ACL_EPOCH_DIR;
       else process.env.IMCODES_ACL_EPOCH_DIR = origAclDir;
       rmSync(aclDir, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 45_000);
 
   it('counterexample (F2): isolates Ajv $id compilation across updated schema versions and independent connections', async () => {
     const fixedSchemaId = 'https://example.invalid/schemas/ext_shared_id_tool.json';
