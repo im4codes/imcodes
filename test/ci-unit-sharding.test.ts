@@ -184,7 +184,7 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     const jobs = workflow.jobs;
     const rd = jobs['macos-remote-desktop-components']!;
     expect(rd.if).toBe("github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'");
-    expect(rd['runs-on']).toBe('macos-26');
+    expect(rd['runs-on']).toBe('macos-15');
     expect(rd['timeout-minutes']).toBe(60);
 
     const isRdEnabledForRef = (ref: string) =>
@@ -218,8 +218,8 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
 
     // Total simultaneous repo-wide macOS jobs (Intel + arm64) must stay <= GitHub's 5-runner cap
     // even when a push or PR touches speech paths and overlaps with mobile-speech.yml:
-    // - dev/main push touching web/ios/**: 3 macos-15-intel + 1 controlled-node-executables (macos-26) + 1 mobile-speech (macos-26) = 5 <= 5
-    // - PR touching web/ios/**: 3 macos-15-intel + 1 macos-remote-desktop-components (macos-26) + 1 mobile-speech (macos-26) = 5 <= 5
+    // - dev/main push touching web/ios/**: 3 macos-15-intel + 1 controlled-node-executables (macos-15) + 1 mobile-speech (macos-26) = 5 <= 5
+    // - PR touching web/ios/**: 3 macos-15-intel + 1 macos-remote-desktop-components (macos-15) + 1 mobile-speech (macos-26) = 5 <= 5
     const macUnitMaxParallel = macUnit.strategy?.['max-parallel'] ?? macUnit.strategy!.matrix.shard.length;
     const isArm64MacRunner = (label?: string) => Boolean(label && label.startsWith('macos-') && !label.endsWith('-intel'));
     const speechOverlapOnPush = macUnitMaxParallel + 1 + mobileMacJobs.length;
@@ -237,10 +237,10 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(installSmoke.jobs['install-smoke']!.steps?.some((s) => s.if === "runner.os == 'macOS'")).toBe(true);
 
     // Peak simultaneous macOS arm64 jobs on a dev push or PR touching speech paths:
-    // macos-unit-tests runs on macos-15-intel (0 arm64) + 1 CI macos-26 leg + 1 mobile-speech macos-26 = 2 (<= 2).
+    // macos-unit-tests runs on macos-15-intel (0 arm64) + 1 CI macos-15 leg + 1 mobile-speech macos-26 = 2 (<= 2).
     const devPlannedMacosArm64Concurrency =
       (isArm64MacRunner(macUnit['runs-on']) ? macUnitMaxParallel : 0) +
-      1 + // controlled-node-executables macos-26 leg
+      1 + // controlled-node-executables macos-15 leg
       (isRdEnabledForRef('refs/heads/dev') && isArm64MacRunner(rd['runs-on']) ? 1 : 0) +
       mobileMacJobs.filter((job) => isArm64MacRunner(job['runs-on'])).length;
     const prPlannedMacosArm64Concurrency =
@@ -250,18 +250,18 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(devPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
     expect(prPlannedMacosArm64Concurrency).toBeLessThanOrEqual(2);
 
-    // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-26.
+    // Windows controlled-node-executables stays enabled across dev, main, and master, and macOS leg uses macos-15 (arm64).
     const releaseVersionScript = jobs.release_version!.steps.map((s) => s.run ?? '').join('\n');
     expect(releaseVersionScript).toMatch(
-      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-26"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
+      /CONTROLLED_NODE_MATRIX='\[\{"key":"linux"[^'\n]*\{"key":"macos","runner":"macos-15"[^'\n]*\{"key":"windows"[^'\n]*\]'/u,
     );
-    expect(releaseVersionScript).not.toContain('"runner":"macos-15"');
+    expect(releaseVersionScript).not.toContain('"runner":"macos-26"');
 
     const buildNodeExe = parse(readFileSync('.github/workflows/build-node-exe.yml', 'utf8')) as {
       jobs: { build: { strategy: { matrix: { include: Array<{ os: string; artifact: string }> } } } };
     };
     const macBuildEntry = buildNodeExe.jobs.build.strategy.matrix.include.find((entry) => entry.artifact === 'imcodes-node-macos');
-    expect(macBuildEntry?.os).toBe('macos-26');
+    expect(macBuildEntry?.os).toBe('macos-15');
   });
 
   it('parallelizes macOS dual-arch daemon-runtime and .pkg notarization safely with shared build once and sequential sign-pkg', () => {

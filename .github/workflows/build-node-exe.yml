@@ -37,7 +37,7 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: imcodes-node-linux
-          - os: macos-26
+          - os: macos-15
             artifact: imcodes-node-macos
           - os: windows-2022
             artifact: imcodes-node.exe

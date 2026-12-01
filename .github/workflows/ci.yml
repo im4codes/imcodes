@@ -194,9 +194,9 @@ jobs:
 
   macos-unit-tests:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/3)
-    # macos-15 and macos-latest/macos-26 target GitHub's macOS arm64 pool; keep macos-unit-tests on macos-15-intel (x86_64) while Controlled Node Executable covers macos-26 arm64.
+    # macos-15 and macos-latest/macos-26 target GitHub's macOS arm64 pool; keep macos-unit-tests on macos-15-intel (x86_64) while Controlled Node Executable covers macos-15 arm64.
     runs-on: macos-15-intel
-    # Keep at 3 disjoint shards (max-parallel: 3): even when mobile-speech.yml also runs on macos-26 for speech-path changes, 3 + 1 (Controlled Node Executable / PR Remote Desktop) + 1 (mobile-speech) = 5 <= 5 repo-wide macOS runner cap.
+    # Keep at 3 disjoint shards (max-parallel: 3): even when mobile-speech.yml also runs on macos-26 for speech-path changes, 3 + 1 (Controlled Node Executable / PR Remote Desktop on macos-15) + 1 (mobile-speech on macos-26) = 5 <= 5 repo-wide macOS runner cap.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -231,7 +231,7 @@ jobs:
     # controlled-node-executables already builds, signs, notarizes, and verifies both arm64 and x64
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
-    runs-on: macos-26
+    runs-on: macos-15
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:
@@ -457,8 +457,8 @@ jobs:
   web-chat-perf:
     name: Web Chat Timeline Perf Guard
     runs-on: ubuntu-latest
-    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-3 min; 12.9 once when apt stalled; the install step is retried 3 x 4 min below).
-    timeout-minutes: 20
+    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-3 min; Chromium cached; apt/download each bounded to 3 x 5 min).
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -472,17 +472,32 @@ jobs:
       # performs no layout, so the work this guards is largely invisible there.
       # The assertion is a ratio of one session length against another, which
       # normalises away how fast the CI host happens to be.
-      # `--with-deps` drives apt-get, and an apt mirror that stalls does not fail,
-      # it waits: this one step took 9-11 min on two earlier runs (it is ~25 s)
-      # and on run 37664607739 it never finished, holding the push concurrency
-      # group for hours. Bound apt's own network waits, then bound and retry the
-      # whole install.
-      - name: Install Chromium and its system libraries (bounded and retried)
-        timeout-minutes: 15
+      # `--with-deps` combined apt-get system libs and Chromium download in one
+      # timeout window, causing 124 timeouts on slow mirrors/CDNs. Cache the
+      # Chromium browser binary across runs and bound install-deps vs install
+      # separately with generous retry budgets.
+      - name: Resolve Playwright browser version
+        id: playwright_version
+        working-directory: web
+        run: echo "version=$(node -p "require('./node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright Chromium cache
+        id: playwright_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright_version.outputs.version }}-v1
+      - name: Install Chromium system libraries (bounded and retried)
+        timeout-minutes: 20
         run: |
           ./scripts/ci-apt-hardening.sh
           cd web
-          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 240 npx playwright install --with-deps chromium
+          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 300 npx playwright install-deps chromium
+      - name: Install Chromium browser on cache miss (bounded and retried)
+        if: steps.playwright_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          cd web
+          ../scripts/ci-retry.sh 3 300 npx playwright install chromium
       - run: cd web && npm run test:browser:perf
       - name: Upload perf report
         if: always()
@@ -582,8 +597,8 @@ jobs:
   e2e-tests:
     name: E2E Tests
     runs-on: ubuntu-latest
-    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.2 min, max 2.7).
-    timeout-minutes: 15
+    # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.2 min, max 2.7; Chromium cached, apt/download each bounded to 3 x 5 min).
+    timeout-minutes: 30
     # Self-contained runner: no unit-test artifacts are consumed. Release jobs
     # still require BOTH matrices; run E2E alongside units, not after them.
     steps:
@@ -659,12 +674,28 @@ jobs:
         run: |
           # Test HOME is isolated per file; keep browsers outside it and the checkout.
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/imcodes-playwright" >> "$GITHUB_ENV"
-      - name: Install Chromium for cross-client timeline E2E (bounded)
-        timeout-minutes: 15
+      - name: Resolve Playwright browser version for E2E
+        id: e2e_playwright_version
+        working-directory: web
+        run: echo "version=$(node -p "require('./node_modules/playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore Playwright Chromium cache for E2E
+        id: e2e_playwright_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/imcodes-playwright
+          key: playwright-chromium-e2e-${{ runner.os }}-${{ steps.e2e_playwright_version.outputs.version }}-v1
+      - name: Install Chromium system libraries for cross-client timeline E2E (bounded)
+        timeout-minutes: 20
         run: |
           ./scripts/ci-apt-hardening.sh
           cd web
-          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 240 npx playwright install --with-deps chromium
+          CI_RETRY_BETWEEN_ATTEMPTS='sudo dpkg --configure -a' ../scripts/ci-retry.sh 3 300 npx playwright install-deps chromium
+      - name: Install Chromium for cross-client timeline E2E on cache miss (bounded)
+        if: steps.e2e_playwright_cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
+        run: |
+          cd web
+          ../scripts/ci-retry.sh 3 300 npx playwright install chromium
       - name: Run pipe-pane e2e tests
         run: npx vitest run test/e2e/pipe-pane-stream.test.ts
       - name: Run other e2e tests
@@ -1005,7 +1036,7 @@ jobs:
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
-          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-26","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
+          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "controlled_node_matrix=${CONTROLLED_NODE_MATRIX}" >> "$GITHUB_OUTPUT"
           echo "android_changed=${ANDROID_CHANGED}" >> "$GITHUB_OUTPUT"
