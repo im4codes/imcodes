@@ -944,4 +944,51 @@ describe('memory MCP lightweight bootstrap', () => {
     const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && !('fallbackCall' in c.arguments));
     expect(replayCalls).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } }]);
   }, 20_000);
+
+  it('counterexample (R4): rejected metadata-free remote fallbackCall never overwrites previously confirmed built-in replay state or seq', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-rejected-fallback-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'dynamic',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_BACKEND_IDLE_MS: '200',
+    });
+    await client.connect(transport);
+
+    // 1. Confirm built-in fixture_echo selection first (seq=1)
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'fixture_echo' } });
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_echo') ? true : undefined
+    ), 5_000);
+
+    // 2. Rejected remote fallbackCall returns isError:true WITHOUT _meta (remote tool never entered tools/list)
+    const rejected = await client.callTool({
+      name: 'mcp_tool_search',
+      arguments: {
+        query: 'ext_revoked_remote',
+        fallbackCall: { name: 'ext_revoked_remote', arguments: { rejectWithoutMeta: true } },
+      },
+    });
+    expect(rejected.isError).toBe(true);
+    expect((await client.listTools()).tools.map((t) => t.name)).toContain('fixture_echo');
+
+    // 3. Reap idle backend -> generation 2 MUST replay fixture_echo, NEVER ext_revoked_remote!
+    await waitFor(async () => ((await readFile(join(home, 'logs', 'mcp-lifecycle.log'), 'utf8').catch(() => '')).includes('"idle_timeout"') ? true : undefined), 8_000);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+
+    const echoed = await client.callTool({ name: 'fixture_echo', arguments: { value: 'preserved-after-rejected-fallback' } });
+    expect(echoed).toMatchObject({ structuredContent: { echoed: 'preserved-after-rejected-fallback' } });
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+
+    const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
+    const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && !('fallbackCall' in c.arguments));
+    expect(replayCalls).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } }]);
+    expect(replayCalls.some((c) => c.arguments.query === 'ext_revoked_remote')).toBe(false);
+  }, 20_000);
 });

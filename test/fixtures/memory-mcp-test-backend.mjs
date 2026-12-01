@@ -117,6 +117,23 @@ lines.on('line', (line) => {
       const query = String(message.params?.arguments?.query ?? '');
       const activate = message.params?.arguments?.activate !== false;
       const fallbackCall = message.params?.arguments?.fallbackCall;
+      if (fallbackCall?.arguments?.rejectWithoutMeta === true) {
+        const errResult = {
+          status: 'error',
+          reason: 'validation_failed',
+          error: 'ACL invalidated during discovery; fallbackCall rejected',
+        };
+        process.stdout.write(`${JSON.stringify({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: {
+            isError: true,
+            structuredContent: errResult,
+            content: [{ type: 'text', text: JSON.stringify(errResult) }],
+          },
+        })}\n`);
+        return;
+      }
       if (activate) {
         dynamicPublishedTool = (query === 'fixture_echo' || query === 'fixture_other' || query === 'fixture_remote_ext') ? query : null;
         dynamicPublicationSeq += 1;
