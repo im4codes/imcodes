@@ -1120,12 +1120,16 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
 ): Promise<{ snapshot: GlobalTaskSnapshotResponse; accesses: ResolvedGlobalTaskServerAccess[]; earliestExpiresAt: number | null }> {
   const ts = Date.now();
   const { accesses, earliestExpiresAt } = await resolveGlobalTaskAccessDetailsForUser(db, userId, ts);
-  const servers: GlobalTaskServerSummary[] = accesses.map((access) => ({
-    id: access.server.id,
-    name: access.server.name || access.server.id,
-    online: access.server.status === 'online',
-    ...buildMetaAccessFields(access),
-  }));
+  const servers: GlobalTaskServerSummary[] = accesses.map((access) => {
+    const meta = buildMetaAccessFields(access);
+    return {
+      id: access.server.id,
+      name: access.server.name || access.server.id,
+      online: access.server.status === 'online',
+      ...(meta.accessScope || meta.shareRole || access.scope === 'sessions' ? { scope: access.scope } : {}),
+      ...meta,
+    };
+  });
   const accessByServerId = new Map(accesses.map((a) => [a.server.id, a]));
   const serverMetaById = new Map(servers.map((s) => [s.id, { name: s.name, online: s.online }]));
 

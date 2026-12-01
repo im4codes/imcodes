@@ -30,6 +30,9 @@ export type GlobalTaskAccessScope = (typeof GLOBAL_TASK_ACCESS_SCOPES)[number];
 export const GLOBAL_TASK_SHARE_ROLES = ['owner', 'participant', 'viewer'] as const;
 export type GlobalTaskShareRole = (typeof GLOBAL_TASK_SHARE_ROLES)[number];
 
+export const GLOBAL_TASK_SERVER_VISIBILITY_SCOPES = ['full', 'sessions'] as const;
+export type GlobalTaskServerVisibilityScope = (typeof GLOBAL_TASK_SERVER_VISIBILITY_SCOPES)[number];
+
 export interface GlobalTaskWindowStats {
   completedCount: number;
   avgDurationMs: number | null;
@@ -148,10 +151,16 @@ export interface GlobalTaskServerSummary {
   id: string;
   name: string;
   online: boolean;
+  scope?: GlobalTaskServerVisibilityScope;
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
   groupId?: string;
   groupName?: string;
+}
+
+export interface GlobalTaskAppliedFilter {
+  mutedServerIds: string[];
+  mutedProjectKeys: string[];
 }
 
 export interface GlobalTaskBrainTextEvent {
@@ -181,6 +190,8 @@ export interface GlobalTaskSnapshotResponse {
   brains: GlobalTaskBrainSummary[];
   servers: GlobalTaskServerSummary[];
   stats?: GlobalTaskCompletionStats;
+  filterConfirmed?: boolean;
+  appliedFilter?: GlobalTaskAppliedFilter;
   ts: number;
 }
 
@@ -289,6 +300,20 @@ export function isGlobalTaskTerminalStatus(status: string): boolean {
 export function isNoAuditorSentinel(value: string | null | undefined): boolean {
   const trimmed = typeof value === 'string' ? value.trim() : '';
   return trimmed === 'none' || trimmed === '__none__';
+}
+
+/**
+ * Determine whether a server entry restricts visibility/actions to the sessions explicitly
+ * present in the snapshot. Preserves full visibility for `org_oversight` with `scope === 'full'`
+ * while remaining conservatively session-scoped for `sessions` or legacy servers omitting `scope`.
+ */
+export function isGlobalTaskServerSessionScoped(
+  server: Pick<GlobalTaskServerSummary, 'scope' | 'accessScope'> | null | undefined,
+): boolean {
+  if (!server) return true;
+  if (server.scope === 'sessions') return true;
+  if (server.scope === 'full') return false;
+  return server.accessScope === 'session_share' || server.accessScope === 'org_oversight';
 }
 
 /**

@@ -1042,6 +1042,7 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     const outsiderSnap = await listGlobalTaskSnapshotForUser(db, 'outsider-1');
     expect(outsiderSnap.servers[0]).toMatchObject({
       id: 'srv-full',
+      scope: 'sessions',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
       groupId: 'dept-platform',
@@ -1822,6 +1823,262 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     const deliveredFilterSnap = scopedFrames.find((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)!;
     // Project A was muted by SET_FILTER, so the pending SET_FILTER snapshot wasn't swallowed and excludes Project A tasks!
     expect(deliveredFilterSnap.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT ? deliveredFilterSnap.tasks : null).toEqual([]);
+    await hub.stop();
+  });
+
+  it('delivers all concurrent distinct events using shared ACL lookup and discards stale projections and slow snapshots on narrowing (R4 P0-1 & P0-2)', async () => {
+    const now = Date.now();
+    memDb.users.set('member-shared', {
+      id: 'member-shared',
+      username: 'member-shared',
+      status: 'active',
+      sessions_valid_after: 0,
+    });
+    memDb.users.set('oversight-full-user', {
+      id: 'oversight-full-user',
+      username: 'oversight-full',
+      status: 'active',
+      sessions_valid_after: 0,
+    });
+    memDb.sessionShares = [
+      {
+        id: 'shr-r4-a',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-shared',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 10_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'shr-r4-b',
+        server_id: 'srv-full',
+        session_name: 'deck_projB_brain',
+        target_user_id: 'member-shared',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 10_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-full',
+      taskId: 'tsk_dep_b',
+      projectName: 'project-beta',
+      brainSession: 'deck_projB_brain',
+      brainLabel: 'Beta Secret Brain',
+      title: 'Beta secret dependency',
+      status: 'working',
+      createdAt: now - 5_000,
+      updatedAt: now - 2_000,
+    });
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-full',
+      taskId: 'tsk_wait_a',
+      projectName: 'project-alpha',
+      brainSession: 'deck_projA_brain',
+      brainLabel: 'Alpha Brain',
+      title: 'Alpha waits on Beta',
+      status: 'awaiting_dependencies',
+      scheduling: {
+        dependsOn: ['tsk_dep_b'],
+        dependencyTitles: { tsk_dep_b: 'Beta secret dependency' },
+      },
+      createdAt: now - 4_000,
+      updatedAt: now - 1_000,
+    });
+
+    // Verify plugin full oversight emits explicit scope: 'full' with viewer role
+    const fullPluginStub: EnterpriseServerPlugin = {
+      name: 'test-r4-plugin',
+      schemaCompat: { pluginName: 'test-r4-plugin', expectedSchemaVersion: 1 },
+      resolveGlobalTaskExtraAccess: async (_db, userId) => (userId === 'oversight-full-user'
+        ? [{ serverId: 'srv-full', scope: 'full', role: 'viewer', groupId: 'dept-1', groupName: 'Engineering' }]
+        : []),
+    };
+    __setLoadedEnterpriseServerPluginForTests(fullPluginStub);
+    try {
+      const fullOversightSnap = await listGlobalTaskSnapshotForUser(db, 'oversight-full-user');
+      expect(fullOversightSnap.servers[0]).toMatchObject({
+        id: 'srv-full',
+        scope: 'full',
+        accessScope: 'org_oversight',
+        shareRole: 'viewer',
+      });
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
+
+    let aclQueryCount = 0;
+    let holdNextAclQuery = false;
+    let releaseAclQuery: (() => void) | null = null;
+    let holdDepProjection = false;
+    let releaseDepProjection: (() => void) | null = null;
+    let holdSlowSnapshotSessions = false;
+    let releaseSlowSnapshotSessions: (() => void) | null = null;
+
+    const origQuery = db.query.bind(db);
+    const stagedDb: Database = {
+      ...db,
+      query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+        const norm = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (norm.includes('from server_shares') && norm.includes('from session_shares')) {
+          aclQueryCount += 1;
+          if (holdNextAclQuery) {
+            holdNextAclQuery = false;
+            await new Promise<void>((resolve) => { releaseAclQuery = resolve; });
+          }
+        }
+        if (holdDepProjection && norm.includes('select server_id, task_id, status') && norm.includes('from global_task_pair_summaries')) {
+          holdDepProjection = false;
+          await new Promise<void>((resolve) => { releaseDepProjection = resolve; });
+        }
+        if (holdSlowSnapshotSessions && norm.includes('from sessions where server_id in')) {
+          holdSlowSnapshotSessions = false;
+          await new Promise<void>((resolve) => { releaseSlowSnapshotSessions = resolve; });
+        }
+        return origQuery<T>(sql, params);
+      },
+    };
+
+    const hub = new GlobalTaskHub();
+    const frames: GlobalTaskServerFrame[] = [];
+    const ws = makeMockSocket(frames);
+    await hub.handleConnection(ws, 'member-shared', stagedDb);
+    frames.length = 0;
+
+    // 1) Concurrent distinct broadcasts under unchanged ACL share 1 ACL check and ALL deliver without dropping!
+    aclQueryCount = 0;
+    holdNextAclQuery = true;
+    const p1 = hub.notifyBrainText(stagedDb, {
+      serverId: 'srv-full',
+      sessionName: 'deck_projA_brain',
+      eventId: 'evt-conc-1',
+      text: 'Concurrent line 1',
+      ts: now + 100,
+    });
+    const p2 = hub.notifyBrainText(stagedDb, {
+      serverId: 'srv-full',
+      sessionName: 'deck_projA_brain',
+      eventId: 'evt-conc-2',
+      text: 'Concurrent line 2',
+      ts: now + 200,
+    });
+    await vi.waitFor(() => expect(typeof releaseAclQuery).toBe('function'));
+    releaseAclQuery!();
+    await Promise.all([p1, p2]);
+    expect(aclQueryCount).toBe(1);
+    const deliveredTexts = frames
+      .filter((f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_TEXT }> => f.type === GLOBAL_TASK_MODE_MSG.BRAIN_TEXT)
+      .map((f) => f.event.eventId);
+    expect(deliveredTexts).toEqual(['evt-conc-1', 'evt-conc-2']);
+
+    // 2) Narrowing during in-flight dep projection discards old unredacted projection and delivers narrowed view only
+    frames.length = 0;
+    const rawWaitTask = (await getGlobalTaskSummaryForServerTask(stagedDb, 'srv-full', 'tsk_wait_a'))!;
+    holdDepProjection = true;
+    const pendingUpsert = hub.broadcastTaskUpsert(rawWaitTask);
+    await vi.waitFor(() => expect(typeof releaseDepProjection).toBe('function'));
+
+    // Revoke Beta share while Alpha task dep projection is awaiting!
+    memDb.sessionShares = memDb.sessionShares.filter((s) => s.id !== 'shr-r4-b');
+    await hub.notifyAccessChanged(stagedDb, { userId: 'member-shared', serverId: 'srv-full' });
+    releaseDepProjection!();
+    await pendingUpsert;
+
+    const leakedDepUpsert = frames.some(
+      (f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT
+        && f.task.taskId === 'tsk_wait_a'
+        && ((f.task.scheduling?.dependsOn?.includes('tsk_dep_b') ?? false)
+          || Boolean(f.task.scheduling?.dependencyTitles?.tsk_dep_b)),
+    );
+    expect(leakedDepUpsert).toBe(false);
+    const narrowedUpsert = frames.find(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_wait_a',
+    );
+    const narrowedSnap = frames.find(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+    );
+    const latestWaitTask = narrowedUpsert?.task ?? narrowedSnap?.tasks.find((t) => t.taskId === 'tsk_wait_a');
+    expect(latestWaitTask?.scheduling?.hiddenDependencyCount).toBe(1);
+    expect(latestWaitTask?.scheduling?.dependsOn).toBeUndefined();
+
+    // 3) Slow in-flight REFRESH snapshot with broader ACL vs concurrent live recheck discovering narrowed ACL
+    memDb.serverShares.push({
+      id: 'srv-shr-temp',
+      server_id: 'srv-full',
+      target_user_id: 'member-shared',
+      role: 'participant',
+      created_by: 'owner-1',
+      created_at: now - 10_000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    const frames2: GlobalTaskServerFrame[] = [];
+    let onMsg2: ((raw: string) => void) | null = null;
+    const ws2 = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { frames2.push(JSON.parse(data) as GlobalTaskServerFrame); }),
+      on: vi.fn((ev: string, cb: (raw: string) => void) => {
+        if (ev === 'message') onMsg2 = cb;
+      }),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await hub.handleConnection(ws2, 'member-shared', stagedDb);
+    frames2.length = 0;
+
+    holdSlowSnapshotSessions = true;
+    onMsg2!(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.REFRESH }));
+    await vi.waitFor(() => expect(typeof releaseSlowSnapshotSessions).toBe('function'));
+
+    // Before slow full-scope REFRESH finishes, revoke server share (leaving only deck_projA_brain) and run live recheck!
+    memDb.serverShares = [];
+    await hub.notifyBrainText(stagedDb, {
+      serverId: 'srv-full',
+      sessionName: 'deck_projA_brain',
+      eventId: 'evt-narrow-recheck',
+      text: 'Alpha update after narrowing',
+      ts: now + 300,
+    });
+    releaseSlowSnapshotSessions!();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const ws2Snaps = frames2.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+    );
+    // Slow full-scope REFRESH snapshot MUST NOT be sent! Only the narrowed snapshot appears.
+    expect(ws2Snaps.length).toBeGreaterThanOrEqual(1);
+    expect(ws2Snaps.every((s) => s.servers[0]?.scope === 'sessions' && s.brains.every((b) => b.sessionName === 'deck_projA_brain'))).toBe(true);
+
+    // Confirm narrowed ACL stays enforced for subsequent events: Beta rejected, Alpha allowed
+    frames2.length = 0;
+    await hub.notifyBrainText(stagedDb, {
+      serverId: 'srv-full',
+      sessionName: 'deck_projB_brain',
+      eventId: 'evt-beta-blocked',
+      text: 'Secret Beta text',
+      ts: now + 400,
+    });
+    await hub.notifyBrainText(stagedDb, {
+      serverId: 'srv-full',
+      sessionName: 'deck_projA_brain',
+      eventId: 'evt-alpha-allowed',
+      text: 'Allowed Alpha text',
+      ts: now + 500,
+    });
+    const finalTexts2 = frames2
+      .filter((f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.BRAIN_TEXT }> => f.type === GLOBAL_TASK_MODE_MSG.BRAIN_TEXT)
+      .map((f) => f.event.eventId);
+    expect(finalTexts2).toEqual(['evt-alpha-allowed']);
+
     await hub.stop();
   });
 });

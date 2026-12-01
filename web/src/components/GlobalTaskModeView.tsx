@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { useTranslation } from 'react-i18next';
 import {
   computeGlobalTaskCompletionStats,
+  isGlobalTaskServerSessionScoped,
   isNoAuditorSentinel,
   type GlobalTaskAccessScope,
   type GlobalTaskBrainSummary,
@@ -920,7 +921,7 @@ export function GlobalTaskModeView({
     if (brainMeta) {
       return canSendWithShareRole(resolveEffectiveShareRole(brainMeta.shareRole, serverMeta.shareRole));
     }
-    if (serverMeta.shareRole === 'viewer' || serverMeta.accessScope === 'session_share' || serverMeta.accessScope === 'org_oversight') {
+    if (serverMeta.shareRole === 'viewer' || isGlobalTaskServerSessionScoped(serverMeta)) {
       return false;
     }
     if (state.brains.some((b) => b.serverId === serverId)) return false;
@@ -932,7 +933,7 @@ export function GlobalTaskModeView({
     const serverMeta = serversById.get(task.serverId);
     if (!serverMeta) return false;
     const brainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
-    if (!brainMeta && (serverMeta.accessScope === 'session_share' || serverMeta.accessScope === 'org_oversight')) {
+    if (!brainMeta && isGlobalTaskServerSessionScoped(serverMeta)) {
       return false;
     }
     const role = resolveEffectiveShareRole(brainMeta?.shareRole ?? task.shareRole, serverMeta.shareRole);
@@ -1596,11 +1597,11 @@ export function GlobalTaskModeView({
     const isSharedCard = effectiveScope !== 'owner' || effectiveRole !== 'owner';
     const sharedScopeBadgeText = effectiveGroupName
       ? effectiveGroupName
-      : effectiveScope === 'session_share'
+      : (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
         ? t('taskMode.scope_shared_project', 'Shared project')
         : t('taskMode.scope_shared_server', 'Shared');
     const sharedScopeTitle = [
-      effectiveScope === 'session_share'
+      (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
         ? t('taskMode.scope_shared_project', 'Shared project')
         : t('taskMode.scope_shared_server', 'Shared'),
       effectiveGroupName,
@@ -2132,7 +2133,7 @@ export function GlobalTaskModeView({
                         const enabled = !mutedSet.has(server.id);
                         const scopeTag = server.shareRole === 'viewer'
                           ? t('taskMode.role_viewer', 'Read-only')
-                          : server.accessScope === 'session_share'
+                          : isGlobalTaskServerSessionScoped(server)
                             ? t('taskMode.scope_shared_project', 'Shared project')
                             : server.accessScope === 'server_share' || server.accessScope === 'org_oversight'
                               ? t('taskMode.scope_shared_server', 'Shared')

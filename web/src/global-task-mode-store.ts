@@ -4,6 +4,7 @@ import {
   GLOBAL_TASK_TICKET_PATH,
   GLOBAL_TASK_WS_PATH,
   isGlobalTaskAttentionNeeded,
+  isGlobalTaskServerSessionScoped,
   isGlobalTaskTerminalStatus,
   isGlobalTaskWithinSyncWindow,
   type CloudDocLiveOpEvent,
@@ -356,6 +357,16 @@ export function taskKey(serverId: string, taskId: string): string {
   return `${serverId}\u0000${taskId}`;
 }
 
+function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const item of setA) {
+    if (!setB.has(item)) return false;
+  }
+  return true;
+}
+
 export interface GlobalTaskJumpContext {
   taskId?: string;
   title: string;
@@ -542,7 +553,7 @@ export function resolveQuickDispatchBrains(
       if (effectiveRole === 'viewer') return;
     } else {
       if (serversWithBrains.has(entry.serverId)) return;
-      if (serverMeta && (serverMeta.shareRole === 'viewer' || serverMeta.accessScope === 'session_share')) return;
+      if (serverMeta && (serverMeta.shareRole === 'viewer' || isGlobalTaskServerSessionScoped(serverMeta))) return;
     }
     const isServerPinned = Boolean(pinCtx?.pinnedServerIds?.has(entry.serverId));
     const isSessionPinned = pinnedFlag || Boolean(pinCtx?.pinnedSessionNames?.has(entry.sessionName));
@@ -660,6 +671,7 @@ export class GlobalTaskModeStore {
   private brainTextOrder: string[] = [];
   private authScopeKey: string | null = null;
   private filterRevision = 0;
+  private wsFilterSentForRevision = false;
   private wsSnapshotGeneration = 0;
   private sessionResetEpoch = 0;
   private httpSnapshotAbort: AbortController | null = null;
@@ -1115,6 +1127,7 @@ export class GlobalTaskModeStore {
     this.clearTimers();
     const ws = this.ws;
     this.ws = null;
+    this.wsFilterSentForRevision = false;
     if (ws) {
       try { ws.close(1000, 'global task mode stopped'); } catch { /* ignore */ }
     }
@@ -1192,11 +1205,14 @@ export class GlobalTaskModeStore {
           mutedServerIds,
           ...(includeProjects ? { mutedProjectKeys } : {}),
         }));
+        this.wsFilterSentForRevision = true;
         return true;
       } catch {
+        this.wsFilterSentForRevision = false;
         return false;
       }
     }
+    this.wsFilterSentForRevision = false;
     return false;
   }
 
@@ -1212,6 +1228,7 @@ export class GlobalTaskModeStore {
     if (nextScopeKey === this.authScopeKey) return;
     this.authScopeKey = nextScopeKey;
     this.filterRevision += 1;
+    this.wsFilterSentForRevision = false;
     if (this.httpSnapshotAbort) {
       this.httpSnapshotAbort.abort();
       this.httpSnapshotAbort = null;
@@ -1261,6 +1278,7 @@ export class GlobalTaskModeStore {
     const nextMuted = [...new Set(mutedServerIds.map((id) => id.trim()).filter(Boolean))];
     this.hasExplicitMutedFilter = true;
     this.filterRevision += 1;
+    this.wsFilterSentForRevision = false;
     writeStorageJson(mutedServersStorageKeyForScope(this.authScopeKey), nextMuted);
     this.applyMutedFilterState(nextMuted);
   }
@@ -1277,6 +1295,7 @@ export class GlobalTaskModeStore {
       return false;
     }
     this.filterRevision += 1;
+    this.wsFilterSentForRevision = false;
     this.applyMutedFilterState(nextMuted);
     return true;
   }
@@ -1294,6 +1313,7 @@ export class GlobalTaskModeStore {
   setMutedProjectKeys(projectKeys: readonly string[]): void {
     const nextMuted = [...new Set(projectKeys.map((key) => key.trim()).filter(Boolean))];
     this.filterRevision += 1;
+    this.wsFilterSentForRevision = false;
     writeStorageJson(mutedProjectsStorageKeyForScope(this.authScopeKey), nextMuted);
     this.setState({
       mutedProjectKeys: nextMuted,
@@ -1468,6 +1488,7 @@ export class GlobalTaskModeStore {
     this.nextCloudDocEditorGeneration = 0;
     this.brainTextOrder = [];
     this.filterRevision += 1;
+    this.wsFilterSentForRevision = false;
     this.wsSnapshotGeneration += 1;
     this.hasExplicitMutedFilter = false;
     this.sentProjectFilter = false;
@@ -1566,8 +1587,9 @@ export class GlobalTaskModeStore {
         return;
       }
       this.reconnectAttempts = 0;
+      this.wsFilterSentForRevision = false;
       this.setState({ connected: true, connecting: false, error: null });
-      this.sendFilterFrame(this.state.mutedServerIds, this.state.mutedProjectKeys);
+      this.syncFilterWithFallback();
       for (const [docId, entries] of this.cloudDocSubscriptions.entries()) {
         const preferred = this.pickPreferredCloudDocEntry(entries);
         if (preferred) {
@@ -1595,6 +1617,7 @@ export class GlobalTaskModeStore {
     ws.addEventListener('close', (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
+      this.wsFilterSentForRevision = false;
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
@@ -1640,23 +1663,134 @@ export class GlobalTaskModeStore {
     if (this.state.snapshotSeq === 0) return true;
     const srv = this.state.servers.find((s) => s.id === serverId);
     if (!srv) return false;
-    const bKey = brainKey(serverId, sessionName);
-    if (srv.accessScope === 'session_share' || srv.accessScope === 'org_oversight') {
+    if (isGlobalTaskServerSessionScoped(srv)) {
+      const bKey = brainKey(serverId, sessionName);
       return this.state.brains.some((b) => brainKey(b.serverId, b.sessionName) === bKey);
     }
     return true;
+  }
+
+  private isWsSnapshotFilterMatch(frame: GlobalTaskSnapshotResponse): boolean {
+    if (frame.filterConfirmed === false) {
+      if (!this.wsFilterSentForRevision || this.httpSnapshotAbort !== null) return false;
+      if (this.state.mutedServerIds.length > 0 || this.state.mutedProjectKeys.length > 0) return false;
+    }
+    if (frame.appliedFilter) {
+      if (!sameStringSet(frame.appliedFilter.mutedServerIds ?? [], this.state.mutedServerIds)) return false;
+      if (!sameStringSet(frame.appliedFilter.mutedProjectKeys ?? [], this.state.mutedProjectKeys)) return false;
+    }
+    if (frame.filterConfirmed === undefined && frame.appliedFilter === undefined) {
+      if (!this.wsFilterSentForRevision && this.httpSnapshotAbort !== null) return false;
+      if (
+        !this.wsFilterSentForRevision
+        && (this.state.mutedServerIds.length > 0 || this.state.mutedProjectKeys.length > 0)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private applyAclOnlyFromSnapshot(snapshot: GlobalTaskSnapshotResponse): void {
+    const mutedSet = new Set(this.state.mutedServerIds);
+    const mutedProjectSet = new Set(this.state.mutedProjectKeys);
+    const servers = snapshot.servers ?? [];
+    const allowedServerById = new Map(servers.map((s) => [s.id, s]));
+    const snapshotMutedServers = new Set(snapshot.appliedFilter?.mutedServerIds ?? []);
+    const snapshotMutedProjects = new Set(snapshot.appliedFilter?.mutedProjectKeys ?? []);
+    const snapshotBrainsByKey = new Map<string, GlobalTaskBrainSummary>();
+    const snapshotServersWithBrains = new Set<string>();
+    for (const b of snapshot.brains ?? []) {
+      snapshotBrainsByKey.set(brainKey(b.serverId, b.sessionName), b);
+      snapshotServersWithBrains.add(b.serverId);
+    }
+
+    const isAllowedExistingSession = (serverId: string, sessionName: string): boolean => {
+      const srv = allowedServerById.get(serverId);
+      if (!srv) return false;
+      const bKey = brainKey(serverId, sessionName);
+      if (mutedSet.has(serverId) || mutedProjectSet.has(bKey)) return false;
+      if (isGlobalTaskServerSessionScoped(srv)) {
+        const snapshotExcluded = snapshotMutedServers.has(serverId) || snapshotMutedProjects.has(bKey);
+        if (!snapshotExcluded && !snapshotBrainsByKey.has(bKey)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const nextBrains = this.state.brains
+      .filter((b) => isAllowedExistingSession(b.serverId, b.sessionName))
+      .map((b) => {
+        const snapBrain = snapshotBrainsByKey.get(brainKey(b.serverId, b.sessionName));
+        const srv = allowedServerById.get(b.serverId)!;
+        return {
+          ...b,
+          serverName: srv.name,
+          serverOnline: srv.online,
+          ...(snapBrain?.shareRole ? { shareRole: snapBrain.shareRole } : srv.shareRole ? { shareRole: srv.shareRole } : {}),
+          ...(snapBrain?.accessScope ? { accessScope: snapBrain.accessScope } : srv.accessScope ? { accessScope: srv.accessScope } : {}),
+          ...(srv.groupId ? { groupId: srv.groupId } : {}),
+          ...(srv.groupName ? { groupName: srv.groupName } : {}),
+        };
+      });
+
+    const nextTasks = this.state.tasks
+      .filter((t) => isAllowedExistingSession(t.serverId, t.brainSession))
+      .map((t) => {
+        const snapBrain = snapshotBrainsByKey.get(brainKey(t.serverId, t.brainSession));
+        const srv = allowedServerById.get(t.serverId)!;
+        return {
+          ...t,
+          serverName: srv.name,
+          serverOnline: srv.online,
+          ...(snapBrain?.shareRole ? { shareRole: snapBrain.shareRole } : srv.shareRole ? { shareRole: srv.shareRole } : {}),
+          ...(snapBrain?.accessScope ? { accessScope: snapBrain.accessScope } : srv.accessScope ? { accessScope: srv.accessScope } : {}),
+        };
+      });
+
+    const nextLatestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
+    const nextBrainTextOrder: string[] = [];
+    for (const key of this.brainTextOrder) {
+      const ev = this.state.latestBrainTexts[key];
+      if (!ev || !isAllowedExistingSession(ev.serverId, ev.sessionName)) continue;
+      const srv = allowedServerById.get(ev.serverId)!;
+      if (
+        snapshotServersWithBrains.has(ev.serverId)
+        && !snapshotBrainsByKey.has(key)
+        && !snapshotMutedServers.has(ev.serverId)
+        && !snapshotMutedProjects.has(key)
+        && !nextTasks.some((t) => t.serverId === ev.serverId && t.brainSession === ev.sessionName)
+      ) {
+        continue;
+      }
+      nextLatestBrainTexts[key] = { ...ev, serverName: srv.name };
+      nextBrainTextOrder.push(key);
+    }
+    this.brainTextOrder = nextBrainTextOrder;
+
+    this.setState({
+      servers,
+      brains: nextBrains,
+      tasks: nextTasks,
+      latestBrainTexts: nextLatestBrainTexts,
+    });
   }
 
   private handleServerFrame(frame: GlobalTaskServerFrame): void {
     if (!frame || typeof frame !== 'object') return;
 
     if (frame.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT) {
-      this.wsSnapshotGeneration += 1;
-      if (this.httpSnapshotAbort) {
-        this.httpSnapshotAbort.abort();
-        this.httpSnapshotAbort = null;
+      if (this.isWsSnapshotFilterMatch(frame)) {
+        this.wsSnapshotGeneration += 1;
+        if (this.httpSnapshotAbort) {
+          this.httpSnapshotAbort.abort();
+          this.httpSnapshotAbort = null;
+        }
+        this.applySnapshot(frame);
+      } else {
+        this.applyAclOnlyFromSnapshot(frame);
       }
-      this.applySnapshot(frame);
       return;
     }
 
@@ -1845,7 +1979,7 @@ export class GlobalTaskModeStore {
       const bKey = brainKey(event.serverId, event.sessionName);
       if (mutedSet.has(event.serverId) || mutedProjectSet.has(bKey)) return false;
       if (allowedBrainKeys.has(bKey)) return true;
-      if (serversWithBrains.has(event.serverId) || srv.accessScope === 'session_share') return false;
+      if (serversWithBrains.has(event.serverId) || isGlobalTaskServerSessionScoped(srv)) return false;
       return allowedTaskBrainKeys.has(bKey);
     };
     for (const key of this.brainTextOrder) {

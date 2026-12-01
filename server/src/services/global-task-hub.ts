@@ -87,12 +87,19 @@ interface ClientSubscription {
   userId: string;
   db: Database;
   sessionEpoch: number;
-  accessGeneration: number;
-  authEpoch: number;
+  invalidationEpoch: number;
+  effectiveAclGeneration: number;
+  latestAclSeq: number;
   snapshotSeq: number;
   filterRevision: number;
   publishedFilterRevision: number;
-  inFlightSnapshot: { accessGeneration: number; filterRevision: number } | null;
+  hasReceivedFilter: boolean;
+  inFlightSnapshot: {
+    invalidationEpoch: number;
+    effectiveAclGeneration: number;
+    filterRevision: number;
+    aclSeq: number;
+  } | null;
   initialSnapshotSent: boolean;
   accessByServer: Map<string, ClientServerAccessEntry>;
   publishedAccessByServer: Map<string, ClientServerAccessEntry>;
@@ -105,9 +112,19 @@ interface ClientSubscription {
 interface VerifiedRecipientAccess {
   sub: ClientSubscription;
   entry: ClientServerAccessEntry;
-  authEpoch: number;
-  accessGeneration: number;
+  epochKey: string;
+  invalidationEpoch: number;
+  effectiveAclGeneration: number;
   earliestExpiresAt: number | null;
+}
+
+interface ResolvedLiveUserAcl {
+  allowed: boolean;
+  accessMap: Map<string, ClientServerAccessEntry>;
+  earliestExpiresAt: number | null;
+  epochKey: string;
+  aclSeq: number;
+  resolvedAt: number;
 }
 
 function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]): Map<string, ClientServerAccessEntry> {
@@ -159,7 +176,7 @@ function diffClientAccessMaps(
     if (roleRank[nextEntry.shareRole] < roleRank[prevEntry.shareRole]) lost = true;
     else if (roleRank[nextEntry.shareRole] > roleRank[prevEntry.shareRole]) gained = true;
 
-    if (prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName) {
+    if (prevEntry.accessScope !== nextEntry.accessScope || prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName) {
       gained = true;
     }
 
@@ -400,6 +417,10 @@ export class GlobalTaskHub {
   private connectionString: string | undefined;
   private db: Database | undefined;
   private pushStreamTarget: PushStreamHub;
+  private globalInvalidationEpoch = 0;
+  private userInvalidationEpoch = new Map<string, number>();
+  private nextAclResolveSeq = 0;
+  private inFlightUserAclChecks = new Map<string, { epochKey: string; promise: Promise<ResolvedLiveUserAcl> }>();
 
   constructor(options?: { pushStreamHub?: PushStreamHub; podId?: string }) {
     this.pushStreamTarget = options?.pushStreamHub ?? pushStreamHub;
@@ -484,6 +505,8 @@ export class GlobalTaskHub {
     this.running = false;
     this.startGeneration += 1;
     this.pgListening = false;
+    this.inFlightUserAclChecks.clear();
+    this.userInvalidationEpoch.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -588,11 +611,13 @@ export class GlobalTaskHub {
       userId,
       db,
       sessionEpoch,
-      accessGeneration: 0,
-      authEpoch: 0,
+      invalidationEpoch: 0,
+      effectiveAclGeneration: 0,
+      latestAclSeq: 0,
       snapshotSeq: 0,
       filterRevision: 0,
       publishedFilterRevision: -1,
+      hasReceivedFilter: false,
       inFlightSnapshot: null,
       initialSnapshotSent: false,
       accessByServer: new Map(),
@@ -635,6 +660,7 @@ export class GlobalTaskHub {
           }
         }
         sub.mutedProjectKeys = nextMutedProjects;
+        sub.hasReceivedFilter = true;
         sub.filterRevision += 1;
         void this.sendSnapshotToClient(sub).catch((err) => {
           logger.warn({ err, userId }, 'Failed to refresh snapshot after set_filter');
@@ -901,16 +927,89 @@ export class GlobalTaskHub {
     sub.expiryTimer.unref?.();
   }
 
+  private getUserEpochKey(userId: string): string {
+    return `${this.globalInvalidationEpoch}:${this.userInvalidationEpoch.get(userId) ?? 0}`;
+  }
+
+  private bumpInvalidationScope(scope?: { userId?: string }): void {
+    if (scope?.userId) {
+      this.userInvalidationEpoch.set(scope.userId, (this.userInvalidationEpoch.get(scope.userId) ?? 0) + 1);
+      this.inFlightUserAclChecks.delete(scope.userId);
+      for (const sub of this.clients.values()) {
+        if (sub.userId === scope.userId) sub.invalidationEpoch += 1;
+      }
+      return;
+    }
+    this.globalInvalidationEpoch += 1;
+    this.inFlightUserAclChecks.clear();
+    for (const sub of this.clients.values()) {
+      sub.invalidationEpoch += 1;
+    }
+  }
+
+  private resolveLiveUserAcl(db: Database, userId: string): Promise<ResolvedLiveUserAcl> {
+    const epochKey = this.getUserEpochKey(userId);
+    const existing = this.inFlightUserAclChecks.get(userId);
+    if (existing && existing.epochKey === epochKey) {
+      return existing.promise;
+    }
+    const aclSeq = ++this.nextAclResolveSeq;
+    const promise = (async (): Promise<ResolvedLiveUserAcl> => {
+      const userAccess = await loadUserAccess(db, userId);
+      const decision = evaluateUserAccess(userAccess, undefined);
+      if (!decision.ok) {
+        return {
+          allowed: false,
+          accessMap: new Map(),
+          earliestExpiresAt: null,
+          epochKey,
+          aclSeq,
+          resolvedAt: Date.now(),
+        };
+      }
+      const { accesses, earliestExpiresAt } = await resolveGlobalTaskAccessDetailsForUser(db, userId);
+      return {
+        allowed: true,
+        accessMap: toClientAccessMap(accesses),
+        earliestExpiresAt,
+        epochKey,
+        aclSeq,
+        resolvedAt: Date.now(),
+      };
+    })();
+    this.inFlightUserAclChecks.set(userId, { epochKey, promise });
+    void promise.finally(() => {
+      if (this.inFlightUserAclChecks.get(userId)?.promise === promise) {
+        this.inFlightUserAclChecks.delete(userId);
+      }
+    }).catch(() => {});
+    return promise;
+  }
+
   private async sendSnapshotToClient(
     sub: ClientSubscription,
-    opts?: { expectedAccessGeneration?: number },
+    opts?: { expectedEffectiveAclGeneration?: number; expectedInvalidationEpoch?: number },
   ): Promise<void> {
     if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
-    const expectedAccessGen = opts?.expectedAccessGeneration ?? sub.accessGeneration;
-    if (sub.accessGeneration !== expectedAccessGen) return;
+    const expectedAclGen = opts?.expectedEffectiveAclGeneration ?? sub.effectiveAclGeneration;
+    const expectedInvalidationEpoch = opts?.expectedInvalidationEpoch ?? sub.invalidationEpoch;
+    if (sub.effectiveAclGeneration !== expectedAclGen || sub.invalidationEpoch !== expectedInvalidationEpoch) {
+      return;
+    }
+    const startUserEpochKey = this.getUserEpochKey(sub.userId);
     const mySnapshotSeq = ++sub.snapshotSeq;
+    const myQueryAclSeq = ++this.nextAclResolveSeq;
     const capturedFilterRev = sub.filterRevision;
-    sub.inFlightSnapshot = { accessGeneration: expectedAccessGen, filterRevision: capturedFilterRev };
+    const capturedHasReceivedFilter = sub.hasReceivedFilter;
+    const capturedMutedServers = [...sub.mutedServerIds].sort();
+    const capturedMutedProjects = [...sub.mutedProjectKeys].sort();
+    sub.inFlightSnapshot = {
+      invalidationEpoch: expectedInvalidationEpoch,
+      effectiveAclGeneration: expectedAclGen,
+      filterRevision: capturedFilterRev,
+      aclSeq: myQueryAclSeq,
+    };
+    let rescheduleWithNewerAcl = false;
     try {
       const { snapshot, accesses, earliestExpiresAt } = await listGlobalTaskSnapshotWithAccessForUser(
         sub.db,
@@ -922,8 +1021,10 @@ export class GlobalTaskHub {
         !this.clients.has(sub.ws)
         || sub.ws.readyState !== WebSocket.OPEN
         || sub.snapshotSeq !== mySnapshotSeq
-        || sub.accessGeneration !== expectedAccessGen
         || sub.filterRevision !== capturedFilterRev
+        || sub.invalidationEpoch !== expectedInvalidationEpoch
+        || this.getUserEpochKey(sub.userId) !== startUserEpochKey
+        || sub.effectiveAclGeneration !== expectedAclGen
       ) {
         return;
       }
@@ -932,23 +1033,38 @@ export class GlobalTaskHub {
         return;
       }
       const nextMap = toClientAccessMap(accesses);
-      sub.accessByServer = nextMap;
-      sub.publishedAccessByServer = cloneClientAccessMap(nextMap);
+      // Only install currently effective permissions; never overwrite a newer live ACL re-check whose scope differs.
+      const hasNewerAcl = sub.latestAclSeq > myQueryAclSeq;
+      if (hasNewerAcl) {
+        const diffVsLatest = diffClientAccessMaps(sub.accessByServer, nextMap);
+        if (diffVsLatest.lost || diffVsLatest.gained) {
+          rescheduleWithNewerAcl = true;
+          return;
+        }
+      } else {
+        sub.accessByServer = nextMap;
+        sub.latestAclSeq = myQueryAclSeq;
+        this.scheduleClientExpiryTimer(sub, earliestExpiresAt);
+      }
+      sub.publishedAccessByServer = cloneClientAccessMap(hasNewerAcl ? sub.accessByServer : nextMap);
       sub.publishedFilterRevision = capturedFilterRev;
       sub.initialSnapshotSent = true;
-      this.scheduleClientExpiryTimer(sub, earliestExpiresAt);
       safeSendWs(sub.ws, {
         type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
         ...snapshot,
+        filterConfirmed: capturedHasReceivedFilter,
+        appliedFilter: {
+          mutedServerIds: capturedMutedServers,
+          mutedProjectKeys: capturedMutedProjects,
+        },
       });
     } finally {
-      if (
-        sub.snapshotSeq === mySnapshotSeq
-        && sub.inFlightSnapshot?.accessGeneration === expectedAccessGen
-        && sub.inFlightSnapshot?.filterRevision === capturedFilterRev
-      ) {
+      if (sub.snapshotSeq === mySnapshotSeq && sub.inFlightSnapshot?.aclSeq === myQueryAclSeq) {
         sub.inFlightSnapshot = null;
       }
+    }
+    if (rescheduleWithNewerAcl && this.clients.has(sub.ws) && sub.ws.readyState === WebSocket.OPEN) {
+      await this.sendSnapshotToClient(sub);
     }
   }
 
@@ -1040,23 +1156,53 @@ export class GlobalTaskHub {
   }
 
   private async applyAccessChanged(scope: { userId?: string; serverId?: string }): Promise<void> {
-    if (this.clients.size === 0) return;
+    if (this.clients.size === 0) {
+      this.bumpInvalidationScope(scope);
+      return;
+    }
     const targets = [...this.clients.values()].filter((sub) => {
       if (scope.userId && sub.userId !== scope.userId) return false;
       return true;
     });
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      this.bumpInvalidationScope(scope);
+      return;
+    }
     await this.syncSubscriptionsBatch(targets, true, true, true);
   }
 
   async refreshLiveSubscriptions(dbOverride?: Database): Promise<void> {
-    if (this.clients.size === 0) return;
+    if (this.clients.size === 0) {
+      this.bumpInvalidationScope();
+      return;
+    }
     if (dbOverride && !this.db) this.db = dbOverride;
     const subs = [...this.clients.values()];
     if (dbOverride) {
       for (const sub of subs) sub.db = dbOverride;
     }
     await this.syncSubscriptionsBatch(subs, true, true, true);
+  }
+
+  private async resolveFreshUserAclForBatch(
+    db: Database,
+    userId: string,
+    authoritativeInvalidation: boolean,
+  ): Promise<ResolvedLiveUserAcl> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const resolved = await this.resolveLiveUserAcl(db, userId);
+      if (resolved.earliestExpiresAt !== null && Date.now() >= resolved.earliestExpiresAt) {
+        if (this.getUserEpochKey(userId) === resolved.epochKey) {
+          this.bumpInvalidationScope({ userId });
+        }
+        continue;
+      }
+      if (!authoritativeInvalidation && this.getUserEpochKey(userId) !== resolved.epochKey) {
+        continue;
+      }
+      return resolved;
+    }
+    return this.resolveLiveUserAcl(db, userId);
   }
 
   private async syncSubscriptionsBatch(
@@ -1066,50 +1212,52 @@ export class GlobalTaskHub {
     authoritativeInvalidation = true,
   ): Promise<Map<ClientSubscription, Omit<VerifiedRecipientAccess, 'entry'>>> {
     const verified = new Map<ClientSubscription, Omit<VerifiedRecipientAccess, 'entry'>>();
-    const checkMeta = new Map<ClientSubscription, { authEpoch: number; accessGeneration: number }>();
-    for (const sub of subs) {
-      if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
-      const nextGen = authoritativeInvalidation ? ++sub.accessGeneration : sub.accessGeneration;
-      const nextEpoch = ++sub.authEpoch;
-      checkMeta.set(sub, { authEpoch: nextEpoch, accessGeneration: nextGen });
+    if (authoritativeInvalidation) {
+      const touchedUsers = new Set<string>();
+      for (const sub of subs) {
+        if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
+        if (!touchedUsers.has(sub.userId)) {
+          touchedUsers.add(sub.userId);
+          this.bumpInvalidationScope({ userId: sub.userId });
+        }
+      }
     }
 
-    const authCache = new Map<
-      string,
-      { allowed: boolean; accessMap: Map<string, ClientServerAccessEntry>; earliestExpiresAt: number | null; resolvedAt: number }
-    >();
-    for (const sub of subs) {
-      const meta = checkMeta.get(sub);
-      if (!meta) continue;
-      if (
-        sub.authEpoch !== meta.authEpoch
-        || sub.accessGeneration !== meta.accessGeneration
-        || sub.ws.readyState !== WebSocket.OPEN
-        || !this.clients.has(sub.ws)
-      ) {
+    const activeSubs = subs.filter((sub) => sub.ws.readyState === WebSocket.OPEN && this.clients.has(sub.ws));
+    if (activeSubs.length === 0) return verified;
+
+    const startEpochBySub = new Map<ClientSubscription, number>();
+    const aclPromiseByUser = new Map<string, Promise<ResolvedLiveUserAcl>>();
+    for (const sub of activeSubs) {
+      startEpochBySub.set(sub, sub.invalidationEpoch);
+      if (!aclPromiseByUser.has(sub.userId)) {
+        aclPromiseByUser.set(
+          sub.userId,
+          this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation),
+        );
+      }
+    }
+
+    for (const sub of activeSubs) {
+      const startEpoch = startEpochBySub.get(sub)!;
+      if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN || sub.invalidationEpoch !== startEpoch) {
         continue;
       }
 
-      let resolved = authCache.get(sub.userId);
-      if (!resolved) {
-        const userAccess = await loadUserAccess(sub.db, sub.userId);
-        const decision = evaluateUserAccess(userAccess, undefined);
-        if (!decision.ok) {
-          resolved = { allowed: false, accessMap: new Map(), earliestExpiresAt: null, resolvedAt: Date.now() };
-        } else {
-          const { accesses, earliestExpiresAt } = await resolveGlobalTaskAccessDetailsForUser(sub.db, sub.userId);
-          resolved = { allowed: true, accessMap: toClientAccessMap(accesses), earliestExpiresAt, resolvedAt: Date.now() };
+      let resolved = await aclPromiseByUser.get(sub.userId)!;
+      if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      if (this.getUserEpochKey(sub.userId) !== resolved.epochKey || sub.invalidationEpoch !== startEpoch) {
+        if (authoritativeInvalidation) continue;
+        resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, false);
+        if (
+          !this.clients.has(sub.ws)
+          || sub.ws.readyState !== WebSocket.OPEN
+          || this.getUserEpochKey(sub.userId) !== resolved.epochKey
+        ) {
+          continue;
         }
-        authCache.set(sub.userId, resolved);
-      }
-
-      if (
-        sub.authEpoch !== meta.authEpoch
-        || sub.accessGeneration !== meta.accessGeneration
-        || sub.ws.readyState !== WebSocket.OPEN
-        || !this.clients.has(sub.ws)
-      ) {
-        continue;
       }
 
       if (!resolved.allowed) {
@@ -1124,37 +1272,66 @@ export class GlobalTaskHub {
         continue;
       }
 
-      const { lost, gained } = diffClientAccessMaps(sub.publishedAccessByServer, resolved.accessMap);
+      // Never overwrite a fresher ACL installed concurrently while this query was awaiting.
+      if (resolved.aclSeq < sub.latestAclSeq) {
+        resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation);
+        if (
+          !this.clients.has(sub.ws)
+          || sub.ws.readyState !== WebSocket.OPEN
+          || !resolved.allowed
+          || (resolved.earliestExpiresAt !== null && Date.now() >= resolved.earliestExpiresAt)
+          || this.getUserEpochKey(sub.userId) !== resolved.epochKey
+        ) {
+          continue;
+        }
+      }
+
+      const diffFromPublished = diffClientAccessMaps(sub.publishedAccessByServer, resolved.accessMap);
+      const diffFromCurrent = diffClientAccessMaps(sub.accessByServer, resolved.accessMap);
+      if (diffFromCurrent.lost || diffFromCurrent.gained) {
+        sub.effectiveAclGeneration += 1;
+      }
       sub.accessByServer = cloneClientAccessMap(resolved.accessMap);
+      sub.latestAclSeq = Math.max(sub.latestAclSeq, resolved.aclSeq);
       this.scheduleClientExpiryTimer(sub, resolved.earliestExpiresAt);
 
+      const targetAclGen = sub.effectiveAclGeneration;
+      const targetInvalidationEpoch = sub.invalidationEpoch;
+      const targetEpochKey = this.getUserEpochKey(sub.userId);
       const filterDirty = sub.publishedFilterRevision !== sub.filterRevision;
       const needsSnapshot = !sub.initialSnapshotSent
         || filterDirty
-        || (lost && pushSnapshotOnLoss)
-        || (gained && pushSnapshotOnGain);
-      const alreadyLoadingMatchingSnapshot = !authoritativeInvalidation
-        && sub.inFlightSnapshot !== null
-        && sub.inFlightSnapshot.accessGeneration === meta.accessGeneration
+        || (diffFromPublished.lost && pushSnapshotOnLoss)
+        || (diffFromPublished.gained && pushSnapshotOnGain)
+        || (diffFromCurrent.lost && pushSnapshotOnLoss);
+      const alreadyLoadingMatchingSnapshot =
+        sub.inFlightSnapshot !== null
+        && sub.inFlightSnapshot.invalidationEpoch === targetInvalidationEpoch
+        && sub.inFlightSnapshot.effectiveAclGeneration === targetAclGen
         && sub.inFlightSnapshot.filterRevision === sub.filterRevision;
 
       if (needsSnapshot && !alreadyLoadingMatchingSnapshot) {
-        await this.sendSnapshotToClient(sub, { expectedAccessGeneration: meta.accessGeneration });
+        await this.sendSnapshotToClient(sub, {
+          expectedEffectiveAclGeneration: targetAclGen,
+          expectedInvalidationEpoch: targetInvalidationEpoch,
+        });
       }
 
       if (
-        sub.authEpoch !== meta.authEpoch
-        || sub.accessGeneration !== meta.accessGeneration
+        !this.clients.has(sub.ws)
         || sub.ws.readyState !== WebSocket.OPEN
-        || !this.clients.has(sub.ws)
+        || sub.effectiveAclGeneration !== targetAclGen
+        || sub.invalidationEpoch !== targetInvalidationEpoch
+        || this.getUserEpochKey(sub.userId) !== targetEpochKey
       ) {
         continue;
       }
 
       verified.set(sub, {
         sub,
-        authEpoch: meta.authEpoch,
-        accessGeneration: meta.accessGeneration,
+        epochKey: targetEpochKey,
+        invalidationEpoch: targetInvalidationEpoch,
+        effectiveAclGeneration: targetAclGen,
         earliestExpiresAt: resolved.earliestExpiresAt,
       });
     }
@@ -1966,7 +2143,13 @@ export class GlobalTaskHub {
   ): boolean {
     const { sub, entry } = rec;
     if (!this.clients.has(sub.ws) || sub.ws.readyState !== WebSocket.OPEN) return false;
-    if (sub.authEpoch !== rec.authEpoch || sub.accessGeneration !== rec.accessGeneration) return false;
+    if (
+      sub.effectiveAclGeneration !== rec.effectiveAclGeneration
+      || sub.invalidationEpoch !== rec.invalidationEpoch
+      || this.getUserEpochKey(sub.userId) !== rec.epochKey
+    ) {
+      return false;
+    }
     if (rec.earliestExpiresAt !== null && Date.now() >= rec.earliestExpiresAt) return false;
     if (respectMuted && sub.mutedServerIds.has(serverId)) return false;
     if (respectMuted && brainSession && sub.mutedProjectKeys.has(`${serverId}\u0000${brainSession}`)) return false;
@@ -1978,8 +2161,10 @@ export class GlobalTaskHub {
     serverId: string,
     respectMuted: boolean,
     brainSession?: string,
+    subset?: ReadonlySet<ClientSubscription>,
   ): Promise<VerifiedRecipientAccess[]> {
     const candidates = [...this.clients.values()].filter((sub) => {
+      if (subset && !subset.has(sub)) return false;
       if (sub.ws.readyState !== WebSocket.OPEN) return false;
       const entry = sub.accessByServer.get(serverId);
       if (!entry) return false;
@@ -1988,8 +2173,7 @@ export class GlobalTaskHub {
     });
     if (candidates.length === 0) return [];
 
-    // Re-verify live DB access for every candidate user before delivering any event
-    // without cancelling in-flight snapshot queries at the same accessGeneration/filterRevision.
+    // Re-verify live DB access while sharing in-flight ACL lookups across concurrent broadcasts.
     const verifiedMap = await this.syncSubscriptionsBatch(candidates, true, false, false);
 
     const out: VerifiedRecipientAccess[] = [];
@@ -2005,8 +2189,12 @@ export class GlobalTaskHub {
     return out;
   }
 
-  private async broadcastTaskUpsert(task: GlobalTaskSummaryRow): Promise<void> {
-    const recipients = await this.collectAuthorizedRecipients(task.serverId, true, task.brainSession);
+  private async broadcastTaskUpsert(
+    task: GlobalTaskSummaryRow,
+    subset?: ReadonlySet<ClientSubscription>,
+    allowAclRetry = true,
+  ): Promise<void> {
+    const recipients = await this.collectAuthorizedRecipients(task.serverId, true, task.brainSession, subset);
     if (recipients.length === 0) return;
 
     const scopedIndices: number[] = [];
@@ -2037,11 +2225,19 @@ export class GlobalTaskHub {
       }
     }
 
+    const invalidatedForRetry = new Set<ClientSubscription>();
     for (let i = 0; i < recipients.length; i += 1) {
       const rec = recipients[i]!;
       if (!this.canDeliverVerifiedRecipient(rec, task.serverId, true, task.brainSession)) {
         if (rec.earliestExpiresAt !== null && Date.now() >= rec.earliestExpiresAt) {
           void this.applyAccessChanged({ userId: rec.sub.userId, serverId: task.serverId }).catch(() => {});
+        } else if (
+          allowAclRetry
+          && this.clients.has(rec.sub.ws)
+          && rec.sub.ws.readyState === WebSocket.OPEN
+          && (rec.sub.effectiveAclGeneration !== rec.effectiveAclGeneration || this.getUserEpochKey(rec.sub.userId) !== rec.epochKey)
+        ) {
+          invalidatedForRetry.add(rec.sub);
         }
         continue;
       }
@@ -2051,6 +2247,10 @@ export class GlobalTaskHub {
         task: decorateTaskForClientAccess(baseTask, rec.entry),
       };
       safeSendWs(rec.sub.ws, frame);
+    }
+
+    if (invalidatedForRetry.size > 0 && allowAclRetry) {
+      await this.broadcastTaskUpsert(task, invalidatedForRetry, false);
     }
   }
 

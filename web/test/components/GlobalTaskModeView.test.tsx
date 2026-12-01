@@ -4379,4 +4379,110 @@ describe('GlobalTaskModeView', () => {
     expect(screen.getByTestId('task-mode-card-tsk_a_open')).toBeTruthy();
     expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes('/task-pairs/') && String(u).includes('/close'))).toEqual([]);
   });
+
+  it('renders full org_oversight post-snapshot Brain updates while keeping role=viewer and rejecting scoped org_oversight unseen Brains (R4 P0-2)', async () => {
+    const { clearGlobalTaskModeSessionState } = await import('../../src/global-task-mode-store.js');
+    clearGlobalTaskModeSessionState();
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    const now = Date.now();
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    act(() => ws.simulateOpen());
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [
+          { id: 'srv-org-full', name: 'Org Full', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+          { id: 'srv-org-scoped', name: 'Org Scoped', online: true, scope: 'sessions', accessScope: 'org_oversight', shareRole: 'viewer' },
+        ],
+        brains: [
+          {
+            serverId: 'srv-org-full',
+            serverName: 'Org Full',
+            serverOnline: true,
+            sessionName: 'deck_known',
+            projectName: 'known',
+            label: 'Known Full',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-scoped',
+            serverName: 'Org Scoped',
+            serverOnline: true,
+            sessionName: 'deck_known_s',
+            projectName: 'known-s',
+            label: 'Known Scoped',
+            state: 'idle',
+            agentType: 'claude-code',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [],
+      });
+    });
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-org-full',
+          serverName: 'Org Full',
+          serverOnline: true,
+          projectName: 'fresh-proj',
+          brainSession: 'deck_brand_new_full',
+          brainLabel: 'Brand New Full',
+          taskId: 'tsk_org_full_new',
+          title: 'Org Full Visible Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: now,
+          updatedAt: now + 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      });
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-org-scoped',
+          serverName: 'Org Scoped',
+          serverOnline: true,
+          projectName: 'hidden-proj',
+          brainSession: 'deck_brand_new_scoped',
+          brainLabel: 'Brand New Scoped',
+          taskId: 'tsk_org_scoped_hidden',
+          title: 'Org Scoped Hidden Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: now,
+          updatedAt: now + 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-card-tsk_org_full_new')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-card-tsk_org_scoped_hidden')).toBeNull();
+    // Keeps role=viewer read-only constraints: no reply or context close/cancel controls
+    fireEvent.contextMenu(screen.getByTestId('task-mode-card-tsk_org_full_new'), { clientX: 40, clientY: 40 });
+    expect(screen.queryByTestId('task-mode-ctx-reply-tsk_org_full_new')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_org_full_new')).toBeNull();
+    expect(screen.queryByTestId('task-mode-ctx-done-tsk_org_full_new')).toBeNull();
+  });
 });
