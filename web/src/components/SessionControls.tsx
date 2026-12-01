@@ -1778,60 +1778,119 @@ function getComposerSelectionOffsets(root: HTMLElement): { start: number; end: n
   }
 }
 
-function setComposerCaretOffset(root: HTMLElement, offset: number): void {
+function resolveComposerBoundaryAtOffset(
+  root: HTMLElement,
+  offset: number,
+): { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null {
+  let remaining = Math.max(0, offset);
+  let resolved: { kind: 'text'; node: Text; offset: number } | { kind: 'before'; node: Node } | null = null;
+
+  const walk = (node: Node): void => {
+    if (resolved) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const textNode = node as Text;
+      const len = textNode.textContent?.length ?? 0;
+      if (remaining <= len) {
+        resolved = { kind: 'text', node: textNode, offset: remaining };
+        return;
+      }
+      remaining -= len;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as HTMLElement;
+    if (element.dataset?.inlineVoiceRobot === 'true') return;
+    if (element.tagName === 'BR') {
+      if (remaining <= 0) {
+        resolved = { kind: 'before', node: element };
+        return;
+      }
+      remaining = Math.max(0, remaining - 1);
+      return;
+    }
+    for (let i = 0; i < element.childNodes.length; i++) {
+      walk(element.childNodes[i]);
+      if (resolved) return;
+    }
+  };
+
+  for (let i = 0; i < root.childNodes.length; i++) {
+    walk(root.childNodes[i]);
+    if (resolved) break;
+  }
+  return resolved;
+}
+
+function setComposerSelectionOffsets(root: HTMLElement, start: number, end: number): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   try {
     const sel = window.getSelection();
     if (!sel || typeof document.createRange !== 'function') return;
-    let remaining = Math.max(0, offset);
+    const normStart = Math.max(0, Math.min(start, end));
+    const normEnd = Math.max(normStart, end);
     const range = document.createRange();
-    let placed = false;
-
-    const walk = (node: Node): void => {
-      if (placed) return;
-      if (node.nodeType === Node.TEXT_NODE) {
-        const len = node.textContent?.length ?? 0;
-        if (remaining <= len) {
-          range.setStart(node, remaining);
-          range.collapse(true);
-          placed = true;
-          return;
-        }
-        remaining -= len;
-        return;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) return;
-      const element = node as HTMLElement;
-      if (element.dataset?.inlineVoiceRobot === 'true') return;
-      if (element.tagName === 'BR') {
-        if (remaining <= 0) {
-          range.setStartBefore(element);
-          range.collapse(true);
-          placed = true;
-          return;
-        }
-        remaining = Math.max(0, remaining - 1);
-        return;
-      }
-      for (let i = 0; i < element.childNodes.length; i++) {
-        walk(element.childNodes[i]);
-        if (placed) return;
-      }
-    };
-
-    for (let i = 0; i < root.childNodes.length; i++) {
-      walk(root.childNodes[i]);
-      if (placed) break;
-    }
-    if (!placed) {
+    const startBoundary = resolveComposerBoundaryAtOffset(root, normStart);
+    if (startBoundary?.kind === 'text') {
+      range.setStart(startBoundary.node, startBoundary.offset);
+    } else if (startBoundary?.kind === 'before') {
+      range.setStartBefore(startBoundary.node);
+    } else {
       range.selectNodeContents(root);
       range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return;
+    }
+    if (normEnd === normStart) {
+      range.collapse(true);
+    } else {
+      const endBoundary = resolveComposerBoundaryAtOffset(root, normEnd);
+      if (endBoundary?.kind === 'text') {
+        range.setEnd(endBoundary.node, endBoundary.offset);
+      } else if (endBoundary?.kind === 'before') {
+        range.setEndBefore(endBoundary.node);
+      } else {
+        range.setEnd(root, root.childNodes.length);
+      }
     }
     sel.removeAllRanges();
     sel.addRange(range);
   } catch {
     /* ignore selection errors in environments lacking full Range support */
   }
+}
+
+function setComposerCaretOffset(root: HTMLElement, offset: number): void {
+  setComposerSelectionOffsets(root, offset, offset);
+}
+
+/** Remap a user-moved or default caret/selection across a draining inline voice rewrite. */
+function remapSelectionAcrossInlineVoiceDrain(
+  priorSel: { start: number; end: number } | null,
+  prefixLen: number,
+  prevBeforeLen: number,
+  newBeforeLen: number,
+  maxLen: number,
+): { start: number; end: number } {
+  const clamp = (pos: number): number => Math.max(0, Math.min(pos, maxLen));
+  if (!priorSel) {
+    const caret = clamp(newBeforeLen);
+    return { start: caret, end: caret };
+  }
+  if (priorSel.start === prevBeforeLen && priorSel.end === prevBeforeLen) {
+    const caret = clamp(newBeforeLen);
+    return { start: caret, end: caret };
+  }
+  const delta = newBeforeLen - prevBeforeLen;
+  const mapOffset = (pos: number, isRangeEnd: boolean): number => {
+    if (pos > prevBeforeLen) return clamp(pos + delta);
+    if (isRangeEnd && pos === prevBeforeLen && priorSel.start < prevBeforeLen) return clamp(newBeforeLen);
+    if (pos < prefixLen) return clamp(pos);
+    return clamp(Math.min(pos, newBeforeLen));
+  };
+  const mappedStart = mapOffset(priorSel.start, false);
+  const mappedEnd = Math.max(mappedStart, mapOffset(priorSel.end, true));
+  return { start: mappedStart, end: mappedEnd };
 }
 
 function createInlineVoiceRobotHost(): HTMLSpanElement {
@@ -7386,7 +7445,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (typeof document === 'undefined' || document.activeElement !== el) {
       focusComposerForTyping(existingSel ? undefined : { moveCursorToEnd: true });
       if (existingSel) {
-        setComposerCaretOffset(el, existingSel.end);
+        setComposerSelectionOffsets(el, existingSel.start, existingSel.end);
       }
     }
     const fullText = readComposerElementText(el, { preserveEditingLines: true });
@@ -7448,7 +7507,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const target = divRef.current;
         if (!target) return;
         const seg = inlineVoiceSegmentRef.current;
-        if (!inlineVoiceActiveRef.current) {
+        const isDraining = !inlineVoiceActiveRef.current;
+        if (isDraining) {
           const currentDomEditing = readComposerElementText(target, { preserveEditingLines: true });
           if (currentDomEditing !== seg.lastWrittenEditingText) {
             inlineVoiceTokenRef.current += 1;
@@ -7457,6 +7517,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
         }
         if (!partial && !seg.hasCommittedPartial) return;
+        const isFocused = typeof document !== 'undefined' && document.activeElement === target;
+        const liveSel = isDraining ? getComposerSelectionOffsets(target) : null;
+        const savedSel = isDraining && !liveSel && lastComposerSelectionRef.current?.textSnapshot === seg.lastWrittenEditingText
+          ? { start: lastComposerSelectionRef.current.start, end: lastComposerSelectionRef.current.end }
+          : null;
+        const priorDrainSel = isDraining ? (liveSel ?? savedSel) : null;
+        const prevBeforeLen = seg.caretAfterSegment;
+        const prefixLen = seg.prefix.replace(/\r\n?/g, '\n').length;
         seg.hasCommittedPartial = true;
         seg.partial = partial;
         const needSep = seg.prefix.length > 0
@@ -7465,7 +7533,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           && !/^[,.!?;:，。！？；：\s]/.test(partial);
         const sep = needSep ? ' ' : '';
         const before = `${seg.prefix}${sep}${partial}`;
-        seg.caretAfterSegment = before.length;
+        const newBeforeLen = before.replace(/\r\n?/g, '\n').length;
+        seg.caretAfterSegment = newBeforeLen;
 
         programmaticVoiceWriteRef.current = true;
         try {
@@ -7474,23 +7543,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             before,
             seg.suffix,
             inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
-            typeof document !== 'undefined' && document.activeElement === target,
+            !isDraining && isFocused,
           );
-          seg.lastWrittenEditingText = readComposerElementText(target, { preserveEditingLines: true });
+          const currentEditingAfterWrite = readComposerElementText(target, { preserveEditingLines: true });
+          seg.lastWrittenEditingText = currentEditingAfterWrite;
+          if (isDraining) {
+            const mappedDrainSel = remapSelectionAcrossInlineVoiceDrain(
+              priorDrainSel,
+              prefixLen,
+              prevBeforeLen,
+              newBeforeLen,
+              currentEditingAfterWrite.length,
+            );
+            if (isFocused || liveSel !== null) {
+              setComposerSelectionOffsets(target, mappedDrainSel.start, mappedDrainSel.end);
+            }
+            lastComposerSelectionRef.current = {
+              start: mappedDrainSel.start,
+              end: mappedDrainSel.end,
+              textSnapshot: currentEditingAfterWrite,
+            };
+          }
         } finally {
           programmaticVoiceWriteRef.current = false;
         }
 
         const currentPlain = readComposerElementText(target);
-        const currentEditing = readComposerElementText(target, { preserveEditingLines: true });
-        if (!inlineVoiceActiveRef.current) {
-          const clampedCaret = Math.min(seg.caretAfterSegment, currentEditing.length);
-          lastComposerSelectionRef.current = {
-            start: clampedCaret,
-            end: clampedCaret,
-            textSnapshot: currentEditing,
-          };
-        }
+        const currentEditing = seg.lastWrittenEditingText;
         const nextHasText = !!currentPlain.trim();
         hasTextRef.current = nextHasText;
         setHasText(nextHasText);

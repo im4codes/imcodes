@@ -1350,7 +1350,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     await vi.advanceTimersByTimeAsync(0);
     expect(input.textContent).toBe(textAfterPaste);
 
-    // 3. Control: unmodified Stop (no manual edit) still drains late final text cleanly
+    // 3. Control: unmodified Stop (no manual edit) still drains late final text cleanly and advances caret
     input.textContent = 'base';
     setCaret(4);
     fireEvent.input(input);
@@ -1370,6 +1370,84 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     rec4.onend?.();
     await vi.advanceTimersByTimeAsync(0);
     expect(input.textContent).toBe('base one two');
+    expect(sel.rangeCount).toBeGreaterThan(0);
+    expect(sel.getRangeAt(0).startOffset).toBe(12);
+
+    // 4. Counterexample: Stop -> move cursor to 0 without editing text -> late final + onend MUST keep cursor at 0 -> restart inserts at 0
+    input.textContent = 'base';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec5 = instances[4];
+    rec5.onstart?.();
+    rec5.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Move caret to prefix start while draining without changing text
+    setCaret(0);
+    rec5.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec5.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two');
+    expect(sel.getRangeAt(0).startOffset).toBe(0);
+
+    // Restarting after drain completes inserts at the preserved offset 0
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec6 = instances[5];
+    rec6.onstart?.();
+    rec6.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'first:' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('first:base one two');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec6.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 5. Suffix caret remapping + blurred saved selection during drain
+    input.textContent = 'base tail';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec7 = instances[6];
+    rec7.onstart?.();
+    rec7.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one tail');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Move caret into suffix (`base one ta|il`, offset 11), then blur composer cleanly
+    setCaret(11);
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+    sel.removeAllRanges();
+    rec7.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec7.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two tail');
+
+    // Restart while blurred: must resume at remapped suffix offset 15 (`base one two ta|il`)
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec8 = instances[7];
+    rec8.onstart?.();
+    rec8.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'mid' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('base one two ta midil');
   });
 
   it('synchronously starts a new Web Speech recognizer inside the gesture on immediate restart before prior stop drain finishes', async () => {
