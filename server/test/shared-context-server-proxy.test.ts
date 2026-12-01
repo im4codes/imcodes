@@ -433,6 +433,14 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
     (bAsyncErr as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
     expect(await bAsyncErr.sendToDaemonLiveAsync(JSON.stringify({ type: 'ping' }))).toBe(false);
 
+    // Timeout on write callback reports 'uncertain' for outcome-aware callers while boolean sendToDaemonLiveAsync returns false for config pushes.
+    const bTimeout = WsBridge.get('srv-timeout');
+    (bTimeout as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+    (bTimeout as unknown as { daemonWs: unknown }).daemonWs = { readyState: 1, send: vi.fn() };
+    (bTimeout as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+    expect(await bTimeout.sendToDaemonLiveWithOutcome(JSON.stringify({ type: 'ping' }), 20)).toBe('uncertain');
+    expect(await bTimeout.sendToDaemonLiveAsync(JSON.stringify({ type: 'ping' }), 20)).toBe(false);
+
     const b1 = WsBridge.get('srv-fail');
     (b1 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
     (b1 as unknown as { daemonWs: unknown }).daemonWs = badWs;

@@ -14915,31 +14915,37 @@ export class WsBridge {
   }
 
   /**
-   * Non-queueing live-socket send that binds to the current connection/generation and awaits
-   * bounded write completion via `safeSend`, so CLOSING sockets or async WS write errors
-   * report `false` instead of silently succeeding or skipping failover.
+   * Non-queueing live-socket send distinguishing definite non-delivery (`'not_sent'`) from
+   * in-doubt outcomes (`'uncertain'`) where bytes were already handed to `ws.send` and the
+   * write callback timed out or closed without an explicit write error.
    */
-  async sendToDaemonLiveAsync(message: string, timeoutMs = 5_000): Promise<boolean> {
+  async sendToDaemonLiveWithOutcome(
+    message: string,
+    timeoutMs = 5_000,
+  ): Promise<'sent' | 'not_sent' | 'uncertain'> {
     if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
       try {
-        return this.sendToDaemon(message) === true;
+        return this.sendToDaemon(message) === true ? 'sent' : 'not_sent';
       } catch (err) {
         logger.error({ serverId: this.serverId, err }, 'Failed live send to daemon');
-        return false;
+        return 'not_sent';
       }
     }
     const ws = this.daemonWs;
     const expectedGeneration = this.daemonGeneration;
     if (!ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) {
-      return false;
+      return 'not_sent';
     }
     const adapted = this.adaptOutgoingDaemonMessage(message);
-    return new Promise<boolean>((resolve) => {
+    return new Promise<'sent' | 'not_sent' | 'uncertain'>((resolve) => {
       let settled = false;
-      const onCloseOrError = () => finish(false);
+      const onCloseOrError = () => {
+        // Yield a microtask so synchronous/queued write-error callbacks win as definite 'not_sent'.
+        queueMicrotask(() => finish('uncertain'));
+      };
       const boundedMs = Math.max(10, Math.min(timeoutMs, 30_000));
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (ok: boolean) => {
+      const finish = (outcome: 'sent' | 'not_sent' | 'uncertain') => {
         if (settled) return;
         settled = true;
         if (timer) {
@@ -14953,29 +14959,34 @@ export class WsBridge {
           (ws as { removeListener: (ev: string, fn: () => void) => void }).removeListener('close', onCloseOrError);
           (ws as { removeListener: (ev: string, fn: () => void) => void }).removeListener('error', onCloseOrError);
         }
-        resolve(ok);
+        resolve(outcome);
       };
       if (typeof (ws as { once?: unknown }).once === 'function') {
         (ws as { once: (ev: string, fn: () => void) => void }).once('close', onCloseOrError);
         (ws as { once: (ev: string, fn: () => void) => void }).once('error', onCloseOrError);
       }
-      timer = setTimeout(() => finish(false), boundedMs);
+      timer = setTimeout(() => finish('uncertain'), boundedMs);
       const started = safeSend(ws, adapted, (err) => {
         if (err) {
           logger.error({ serverId: this.serverId, err }, 'Async write failed on daemon WS');
-          finish(false);
+          finish('not_sent');
           return;
         }
         if (this.daemonWs !== ws || this.daemonGeneration !== expectedGeneration || ws.readyState !== WebSocket.OPEN) {
-          finish(false);
+          finish('uncertain');
           return;
         }
-        finish(true);
+        finish('sent');
       });
       if (!started) {
-        finish(false);
+        finish('not_sent');
       }
     });
+  }
+
+  /** Boolean convenience wrapper preserving bounded retry semantics for config pushes. */
+  async sendToDaemonLiveAsync(message: string, timeoutMs = 5_000): Promise<boolean> {
+    return (await this.sendToDaemonLiveWithOutcome(message, timeoutMs)) === 'sent';
   }
 
   private readonly pendingCronSettlements = new Map<string, Set<{
@@ -16357,10 +16368,12 @@ export class WsBridge {
         authenticated?: boolean;
         daemonWs?: { readyState?: number } | unknown;
         daemonNodeRole?: string;
+        sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
         sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
         sendToDaemon?: (message: string) => boolean;
       } | undefined;
       onAttemptFailed?: (serverId: string) => void;
+      onOutcome?: (outcome: { status: 'sent' | 'not_sent' | 'uncertain'; serverId?: string }) => void;
       timeoutMs?: number;
     },
   ): Promise<string | null> {
@@ -16376,6 +16389,7 @@ export class WsBridge {
         authenticated?: boolean;
         daemonWs?: { readyState?: number } | null;
         daemonNodeRole?: string;
+        sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
         sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
         sendToDaemon?: (message: string) => boolean;
       };
@@ -16388,15 +16402,26 @@ export class WsBridge {
           && br.daemonNodeRole === NODE_ROLE.FULL,
         );
       if (!isOnlineFull) continue;
-      const sendFn = typeof br.sendToDaemonLiveAsync === 'function'
-        ? (msg: string) => br.sendToDaemonLiveAsync!(msg, options?.timeoutMs)
-        : (typeof br.sendToDaemon === 'function' ? async (msg: string) => br.sendToDaemon!(msg) === true : null);
-      if (!sendFn) continue;
+      const sendOutcomeFn = typeof br.sendToDaemonLiveWithOutcome === 'function'
+        ? (msg: string) => br.sendToDaemonLiveWithOutcome!(msg, options?.timeoutMs)
+        : (typeof br.sendToDaemonLiveAsync === 'function'
+          ? async (msg: string) => ((await br.sendToDaemonLiveAsync!(msg, options?.timeoutMs)) ? 'sent' as const : 'not_sent' as const)
+          : (typeof br.sendToDaemon === 'function'
+            ? async (msg: string) => (br.sendToDaemon!(msg) === true ? 'sent' as const : 'not_sent' as const)
+            : null));
+      if (!sendOutcomeFn) continue;
       try {
         const data = typeof dataOrBuilder === 'function' ? dataOrBuilder(serverId) : dataOrBuilder;
         const serialized = JSON.stringify({ ...data, type: event });
-        if ((await sendFn(serialized)) === true) {
+        const outcome = await sendOutcomeFn(serialized);
+        if (outcome === 'sent') {
+          options?.onOutcome?.({ status: 'sent', serverId });
           return serverId;
+        }
+        if (outcome === 'uncertain') {
+          // Bytes were already handed to the socket and might still arrive: stop candidate traversal.
+          options?.onOutcome?.({ status: 'uncertain', serverId });
+          return null;
         }
         options?.onAttemptFailed?.(serverId);
       } catch (error) {
@@ -16404,6 +16429,7 @@ export class WsBridge {
         logger.warn({ err: error, serverId, event }, 'failed to send event to online user daemon');
       }
     }
+    options?.onOutcome?.({ status: 'not_sent' });
     return null;
   }
 

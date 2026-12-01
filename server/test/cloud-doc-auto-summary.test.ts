@@ -637,6 +637,102 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     }
   });
 
+  it('treats WS write callback timeout as uncertain: preserves claim & rule summary and never dispatches a second daemon even after late callback completion', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const writeRes = await storage.write('owner-1/cdoc_uncertain_v1', Buffer.from('# Timeout Test\n\nRule fallback stays.', 'utf8'));
+      ctx.docs.set('cdoc_uncertain', makeDocRow({
+        id: 'cdoc_uncertain',
+        name: 'uncertain.md',
+        storage_key: 'owner-1/cdoc_uncertain_v1',
+        content_sha256: writeRes.sha256,
+        size_bytes: writeRes.sizeBytes,
+        ai_summary: 'Immediate rule summary.',
+      }));
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      WsBridge.disposeAll();
+
+      const framesA: string[] = [];
+      let delayedCbA: ((err?: Error) => void) | undefined;
+      let markSendEntered!: () => void;
+      const sendEntered = new Promise<void>((r) => { markSendEntered = r; });
+      const bA = WsBridge.get('srv-1');
+      (bA as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (bA as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          framesA.push(msg);
+          delayedCbA = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          markSendEntered();
+        },
+      };
+      (bA as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+
+      const framesB: string[] = [];
+      const bB = WsBridge.get('srv-2');
+      (bB as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (bB as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          framesB.push(msg);
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+        },
+      };
+      (bB as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+
+      const failoverNotifies: Array<{ channel: string; payload: string }> = [];
+      const fakeRebalancer = {
+        isPgListening: () => true,
+        publishCloudDocAutoSummaryDispatch: vi.fn(async (_db, input) => {
+          failoverNotifies.push({ channel: CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL, payload: JSON.stringify(input) });
+          return true;
+        }),
+      };
+
+      const { deliverCloudDocAutoSummaryLocally } = await import('../src/routes/cloud-docs.js');
+      const deliverPromise = deliverCloudDocAutoSummaryLocally(
+        ctx.db,
+        storage,
+        SIGNING_KEY,
+        {
+          docId: 'cdoc_uncertain',
+          userId: 'owner-1',
+          contentSha256: writeRes.sha256,
+          targetServerIds: ['srv-1', 'srv-2'],
+        },
+        (id) => WsBridge.find(id),
+        { rebalancer: fakeRebalancer as unknown as DaemonPodRebalancer },
+      );
+
+      // Wait until A's send() has armed the bounded timer, then advance the fake timer past 5_000ms without firing delayedCbA.
+      await sendEntered;
+      await vi.advanceTimersByTimeAsync(5_005);
+      const winner = await deliverPromise;
+      expect(winner).toBeNull();
+      expect(framesA).toHaveLength(1);
+      // Must NOT fail over to srv-2 locally OR via cross-pod PG NOTIFY, because A already handed frame to socket!
+      expect(framesB).toHaveLength(0);
+      expect(failoverNotifies).toHaveLength(0);
+      // Claim remains held and immediate rule summary remains intact.
+      expect(ctx.docs.get('cdoc_uncertain')!.ai_summary_claimed_sha256).toBe(writeRes.sha256);
+      expect(typeof ctx.docs.get('cdoc_uncertain')!.ai_summary_claim_token).toBe('string');
+      expect(ctx.docs.get('cdoc_uncertain')!.ai_summary).toBe('Immediate rule summary.');
+
+      // Even when A's buffered frame later fires its write-completion callback, B is still never invoked.
+      delayedCbA?.();
+      await Promise.resolve();
+      expect(framesB).toHaveLength(0);
+      expect(failoverNotifies).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
   it('scheduleCloudDocAutoSummary uses server completion hook first and falls back to online daemon WS dispatch', async () => {
     const ctx = createFakeCloudDocsSummaryDb();
     try {

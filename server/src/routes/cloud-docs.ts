@@ -621,6 +621,7 @@ export async function deliverCloudDocAutoSummaryLocally(
   options?: {
     now?: () => number;
     leaseMs?: number;
+    wsSendTimeoutMs?: number;
     rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
   },
 ): Promise<string | null> {
@@ -698,6 +699,7 @@ export async function deliverCloudDocAutoSummaryLocally(
   }
 
   const failedLocalServerIds = new Set<string>();
+  const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
   const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
     notification.targetServerIds,
     CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
@@ -722,10 +724,15 @@ export async function deliverCloudDocAutoSummaryLocally(
     }),
     {
       findBridge,
+      timeoutMs: options?.wsSendTimeoutMs,
       onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
+      onOutcome: (res) => { outcomeState.status = res.status; },
     },
   );
   if (!deliveredServerId) {
+    // Uncertain write outcome (e.g. write callback timeout): bytes already entered socket;
+    // keep the claim held and rule summary intact so another daemon never double-executes.
+    if (outcomeState.status === 'uncertain') return null;
     const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
       docId: notification.docId,
       contentSha256: notification.contentSha256,
@@ -822,6 +829,7 @@ export function scheduleCloudDocAutoSummary(params: {
         });
         if (!claimed) return;
         const failedLocalServerIds = new Set<string>();
+        const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
         const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
           orderedServerIds,
           CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
@@ -847,9 +855,10 @@ export function scheduleCloudDocAutoSummary(params: {
           {
             ...(params.findBridge ? { findBridge: params.findBridge } : {}),
             onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
+            onOutcome: (res) => { outcomeState.status = res.status; },
           },
         );
-        if (deliveredServerId) return;
+        if (deliveredServerId || outcomeState.status === 'uncertain') return;
         const released = await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
           docId: params.docId,
           contentSha256: params.contentSha256,
@@ -861,6 +870,7 @@ export function scheduleCloudDocAutoSummary(params: {
         targetServerIdsForNotify = remaining;
       } else if (!rebalancer.isPgListening()) {
         // Single-pod fallback (or unit test mocks overriding WsBridge.sendToOneOnlineUserDaemon directly).
+        const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
         const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
           orderedServerIds,
           CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
@@ -883,9 +893,12 @@ export function scheduleCloudDocAutoSummary(params: {
                 }
               : {}),
           }),
-          ...(params.findBridge ? [{ findBridge: params.findBridge }] : []),
+          {
+            ...(params.findBridge ? { findBridge: params.findBridge } : {}),
+            onOutcome: (res) => { outcomeState.status = res.status; },
+          },
         );
-        if (deliveredServerId) return;
+        if (deliveredServerId || outcomeState.status === 'uncertain') return;
       }
 
       if (rebalancer.isPgListening()) {
