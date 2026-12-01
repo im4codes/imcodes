@@ -8,7 +8,9 @@ import {
 import {
   createLifecycleSessionPersistCallback,
   createLifecycleSessionPersistQueue,
+  runTrustedStartupSessionPush,
 } from '../../src/daemon/lifecycle.js';
+import { WORKER_SESSION_SYNC_STATUS } from '../../shared/worker-session-snapshot.js';
 import {
   persistSessionRecord,
   persistSessionRecordAwaited,
@@ -409,6 +411,176 @@ describe('SessionPersistQueue & lifecycle session persist retry', () => {
     await queue.persistStartupEntry(makeRecord('deck_boot_2'), 'deck_boot_2');
     await vi.advanceTimersByTimeAsync(0);
     expect(ops.filter((o) => o.name === 'deck_boot_2')).toEqual([{ op: 'delete', name: 'deck_boot_2' }]);
+    queue.stop();
+  });
+
+  it('does not spin zero-delay timers while maxConcurrency is saturated and dispatches next ready entry when slot frees', async () => {
+    const gates: Array<ReturnType<typeof deferred>> = [];
+    const sent: string[] = [];
+    const queue = new SessionPersistQueue({
+      persist: async (_record, name) => {
+        const gate = deferred();
+        sent.push(name);
+        gates.push(gate);
+        return gate.promise;
+      },
+      remove: async () => {},
+      maxConcurrency: 1,
+      initialDelayMs: 1_000,
+    });
+
+    queue.enqueue(makeRecord('deck_sat_1'), 'deck_sat_1');
+    queue.enqueue(makeRecord('deck_sat_2'), 'deck_sat_2');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sent).toEqual(['deck_sat_1']);
+    expect(queue.getStats()).toMatchObject({ inFlightCount: 1, pendingCount: 1 });
+    // No timer should be scheduled while the single concurrency slot is busy.
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Stepping fake timers repeatedly must NOT spin zero-delay callbacks.
+    for (let i = 0; i < 5; i += 1) {
+      await vi.advanceTimersByTimeAsync(50);
+      expect(sent).toEqual(['deck_sat_1']);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+
+    // Releasing slot 1 immediately dispatches deck_sat_2.
+    gates[0]!.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual(['deck_sat_1', 'deck_sat_2']);
+    expect(queue.getStats()).toMatchObject({ inFlightCount: 1, pendingCount: 0 });
+
+    gates[1]!.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queue.getStats()).toMatchObject({ inFlightCount: 0, pendingCount: 0 });
+    queue.stop();
+  });
+
+  it('serializes awaited writes against background deletes and overlapping awaited writes on the same session', async () => {
+    const ops: Array<{ op: 'upsert' | 'delete'; name: string; model?: string; gate: ReturnType<typeof deferred> }> = [];
+    const queue = new SessionPersistQueue({
+      persist: async (record, name) => {
+        const gate = deferred();
+        ops.push({ op: 'upsert', name, model: record.activeModel, gate });
+        return gate.promise;
+      },
+      remove: async (name) => {
+        const gate = deferred();
+        ops.push({ op: 'delete', name, gate });
+        return gate.promise;
+      },
+      initialDelayMs: 500,
+    });
+    setSessionPersistCallback(createLifecycleSessionPersistCallback(queue));
+
+    // Case 1: Slow awaited PUT followed immediately by background DELETE must run strictly in order (never concurrent).
+    const awaitedPut1 = persistSessionRecordAwaited(makeRecord('deck_ser', { activeModel: 'awaited-1' }), 'deck_ser');
+    expect(ops).toHaveLength(1);
+    persistSessionRecord(null, 'deck_ser');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(1);
+
+    ops[0]!.gate.resolve();
+    await awaitedPut1;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(2);
+    expect(ops[1]).toMatchObject({ op: 'delete', name: 'deck_ser' });
+
+    // Case 2: Two overlapping awaited calls on the same session wait sequentially; first rejects cleanly and second still executes next.
+    const awaitedPut2 = persistSessionRecordAwaited(makeRecord('deck_ser', { activeModel: 'awaited-2' }), 'deck_ser');
+    const awaitedDelete3 = persistSessionRecordAwaited(null, 'deck_ser');
+    expect(ops).toHaveLength(2); // both wait behind ops[1] (the background delete still in flight)
+
+    ops[1]!.gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(3);
+    expect(ops[2]).toMatchObject({ op: 'upsert', model: 'awaited-2' });
+
+    ops[2]!.gate.reject(new WorkerPersistHttpError('409 conflict', 409));
+    await expect(awaitedPut2).rejects.toThrow('409 conflict');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(4);
+    expect(ops[3]).toMatchObject({ op: 'delete', name: 'deck_ser' });
+
+    ops[3]!.gate.resolve();
+    await awaitedDelete3;
+    expect(queue.getStats()).toMatchObject({ inFlightCount: 0, pendingCount: 0 });
+    queue.stop();
+  });
+
+  it('runTrustedStartupSessionPush skips stale startup snapshots whose live session was deleted or updated before push reached them', async () => {
+    const storeMap = new Map<string, SessionRecord>();
+    const s1 = makeRecord('deck_boot_s1', { activeModel: 'boot-1', updatedAt: 100 });
+    const s2 = makeRecord('deck_boot_s2_deleted', { activeModel: 'boot-2', updatedAt: 100 });
+    const s3 = makeRecord('deck_boot_s3_updated', { activeModel: 'boot-3-stale', updatedAt: 100 });
+    storeMap.set(s1.name, s1);
+    storeMap.set(s2.name, s2);
+    storeMap.set(s3.name, s3);
+
+    const gates = new Map<string, ReturnType<typeof deferred>>();
+    const fetchCalls: Array<{ method: string; name: string; activeModel?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = String(input);
+      const name = decodeURIComponent(url.split('/').pop() ?? '');
+      const method = init?.method ?? 'GET';
+      let activeModel: string | undefined;
+      if (typeof init?.body === 'string') {
+        activeModel = (JSON.parse(init.body) as { activeModel?: string }).activeModel;
+      }
+      fetchCalls.push({ method, name, activeModel });
+      if (name === s1.name && method === 'PUT') {
+        const g = deferred();
+        gates.set(name, g);
+        await g.promise;
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }));
+
+    const queue = createLifecycleSessionPersistQueue('https://worker.example.com', 'srv-1', 'tok-1', {
+      initialDelayMs: 500,
+    });
+    setSessionPersistCallback(createLifecycleSessionPersistCallback(queue));
+
+    const pushPromise = runTrustedStartupSessionPush({
+      workerUrl: 'https://worker.example.com',
+      serverId: 'srv-1',
+      token: 'tok-1',
+      syncOutcome: {
+        status: WORKER_SESSION_SYNC_STATUS.APPLIED,
+        startupPushAllowedNames: [s1.name, s2.name, s3.name],
+      },
+      queue,
+      listLocalSessions: () => Array.from(storeMap.values()),
+      getLocalSession: (name) => storeMap.get(name),
+      yieldEventLoop: async () => Promise.resolve(),
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchCalls).toEqual([{ method: 'PUT', name: s1.name, activeModel: 'boot-1' }]);
+
+    // While s1 startup push is paused:
+    // 1) s2 is deleted locally AND its DELETE HTTP completes (so queue maps are empty again).
+    storeMap.delete(s2.name);
+    persistSessionRecord(null, s2.name);
+    // 2) s3 is updated locally to v2 AND its live PUT completes (so queue maps are empty again).
+    const s3Live = makeRecord(s3.name, { activeModel: 'live-3-fresh', updatedAt: 200 });
+    storeMap.set(s3.name, s3Live);
+    persistSessionRecord(s3Live, s3.name);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Release s1 so startup loop advances to s2 and s3.
+    gates.get(s1.name)!.resolve();
+    const summary = await pushPromise;
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(summary).toMatchObject({ count: 3, skippedStale: 2, failures: 0 });
+    // Startup loop must NEVER send s2 stale PUT or s3 stale 'boot-3-stale' PUT.
+    expect(fetchCalls).toEqual([
+      { method: 'PUT', name: s1.name, activeModel: 'boot-1' },
+      { method: 'DELETE', name: s2.name, activeModel: undefined },
+      { method: 'PUT', name: s3.name, activeModel: 'live-3-fresh' },
+    ]);
     queue.stop();
   });
 });

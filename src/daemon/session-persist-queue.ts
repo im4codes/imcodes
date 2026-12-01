@@ -127,7 +127,6 @@ export class SessionPersistQueue {
   private readonly pending = new Map<string, QueuedPersistEntry>();
   private readonly inFlight = new Map<string, InFlightPersistEntry>();
   private readonly latestSeqByName = new Map<string, number>();
-  private readonly awaitedCountByName = new Map<string, number>();
 
   private seqCounter = 0;
   private stopped = false;
@@ -161,7 +160,7 @@ export class SessionPersistQueue {
     if (this.stopped) return;
     if (isTestRecord(name, record)) {
       this.pending.delete(name);
-      if (this.inFlight.has(name) || this.awaitedCountByName.has(name)) {
+      if (this.inFlight.has(name)) {
         this.latestSeqByName.set(name, ++this.seqCounter);
       } else {
         this.latestSeqByName.delete(name);
@@ -183,34 +182,42 @@ export class SessionPersistQueue {
   }
 
   /**
-   * Execute an awaited upsert/delete directly for callers that depend on
-   * promise rejection to trigger rollback (e.g. session-group-clone).
-   * Cancels/supersedes any older background retry for the same session.
+   * Execute an awaited upsert/delete through the same per-session serialization
+   * registry as background/startup writes, preserving direct error rejection
+   * for callers that trigger rollback (e.g. session-group-clone) while
+   * cancelling/superseding older queued retries for the same session.
    */
   async persistNowAwaited(record: SessionRecord | null, name: string): Promise<void> {
     const seq = ++this.seqCounter;
     this.latestSeqByName.set(name, seq);
-    this.awaitedCountByName.set(name, (this.awaitedCountByName.get(name) ?? 0) + 1);
     this.pending.delete(name);
     this.rescheduleTimer();
 
+    const previous = this.inFlight.get(name);
+    let releaseSlot!: () => void;
+    const slotPromise = new Promise<void>((resolve) => {
+      releaseSlot = resolve;
+    });
+    const mySlot: InFlightPersistEntry = { seq, promise: slotPromise };
+    this.inFlight.set(name, mySlot);
+
     try {
-      const existingInFlight = this.inFlight.get(name);
-      if (existingInFlight) {
-        await existingInFlight.promise.catch(() => {});
+      if (previous) {
+        await previous.promise.catch(() => {});
       }
       if (isTestRecord(name, record)) {
         return;
       }
       await this.executeRemote(record, name);
     } finally {
-      const remaining = (this.awaitedCountByName.get(name) ?? 1) - 1;
-      if (remaining <= 0) {
-        this.awaitedCountByName.delete(name);
-      } else {
-        this.awaitedCountByName.set(name, remaining);
+      if (this.inFlight.get(name) === mySlot) {
+        this.inFlight.delete(name);
       }
+      releaseSlot();
       this.cleanupSeqIfIdle(name);
+      if (!this.stopped) {
+        this.pump();
+      }
     }
   }
 
@@ -307,7 +314,7 @@ export class SessionPersistQueue {
   }
 
   private cleanupSeqIfIdle(name: string): void {
-    if (!this.pending.has(name) && !this.inFlight.has(name) && !this.awaitedCountByName.has(name)) {
+    if (!this.pending.has(name) && !this.inFlight.has(name)) {
       this.latestSeqByName.delete(name);
     }
   }
@@ -345,7 +352,7 @@ export class SessionPersistQueue {
 
   private rescheduleTimer(): void {
     this.clearTimer();
-    if (this.stopped || this.pending.size === 0) return;
+    if (this.stopped || this.pending.size === 0 || this.inFlight.size >= this.maxConcurrency) return;
 
     let earliestAt = Infinity;
     for (const entry of this.pending.values()) {

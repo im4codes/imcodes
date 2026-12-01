@@ -543,6 +543,91 @@ export function createLifecycleSessionPersistCallback(
   };
 }
 
+export async function runTrustedStartupSessionPush(params: {
+  workerUrl: string;
+  serverId: string;
+  token: string;
+  syncOutcome: Pick<WorkerSessionSyncOutcome, 'status' | 'reason' | 'startupPushAllowedNames'> | null;
+  queue: SessionPersistQueue | null;
+  listLocalSessions?: () => SessionRecord[];
+  getLocalSession?: (name: string) => SessionRecord | undefined;
+  yieldEventLoop?: () => Promise<void>;
+}): Promise<{ count: number; skipped: number; suppressed: number; failures: number; skippedStale: number }> {
+  const listLocalSessions = params.listLocalSessions ?? listSessions;
+  const getLocalSession = params.getLocalSession ?? getSession;
+  const yieldEventLoop = params.yieldEventLoop ?? yieldToDaemonEventLoop;
+
+  const localSessions = listLocalSessions();
+  const persistableSessions = localSessions.filter(shouldPersistMainSessionToWorkerOnStartup);
+  const syncOutcome = params.syncOutcome;
+  if (!syncOutcome || syncOutcome.status !== WORKER_SESSION_SYNC_STATUS.APPLIED) {
+    if (persistableSessions.length > 0) {
+      logger.warn({
+        count: persistableSessions.length,
+        syncStatus: syncOutcome?.status,
+        reason: syncOutcome?.reason,
+      }, 'startup: suppressing local main session DB push until worker snapshot is trusted');
+    }
+    return { count: 0, skipped: localSessions.length - persistableSessions.length, suppressed: persistableSessions.length, failures: 0, skippedStale: 0 };
+  }
+
+  const allowedNames = new Set(syncOutcome.startupPushAllowedNames ?? []);
+  const pushableSessions = persistableSessions.filter((session) => allowedNames.has(session.name));
+  const suppressedCount = persistableSessions.length - pushableSessions.length;
+  let pushFailures = 0;
+  let skippedStale = 0;
+
+  for (const [index, s] of pushableSessions.entries()) {
+    if (index > 0) await yieldEventLoop();
+    const current = getLocalSession(s.name);
+    if (
+      !current
+      || current !== s
+      || current.updatedAt !== s.updatedAt
+      || !shouldPersistMainSessionToWorkerOnStartup(current)
+    ) {
+      skippedStale += 1;
+      continue;
+    }
+    try {
+      if (params.queue) {
+        await params.queue.persistStartupEntry(current, current.name);
+      } else {
+        await persistSessionToWorker(params.workerUrl, params.serverId, params.token, current.name, current);
+      }
+    } catch (err) {
+      pushFailures += 1;
+      if (!params.queue) {
+        logger.warn(
+          { err, session: current.name },
+          'startup: persistSessionToWorker failed (continuing daemon bootstrap)',
+        );
+      }
+    }
+  }
+
+  if (persistableSessions.length > 0) {
+    logger.info(
+      {
+        count: pushableSessions.length,
+        skipped: localSessions.length - persistableSessions.length,
+        suppressed: suppressedCount,
+        skippedStale,
+        failures: pushFailures,
+      },
+      'Pushed trusted local main sessions to server DB on startup (background)',
+    );
+  }
+
+  return {
+    count: pushableSessions.length,
+    skipped: localSessions.length - persistableSessions.length,
+    suppressed: suppressedCount,
+    failures: pushFailures,
+    skippedStale,
+  };
+}
+
 async function deleteSubSessionFromWorker(workerUrl: string, serverId: string, token: string, id: string): Promise<void> {
   try {
     const res = await fetch(`${workerUrl}/api/server/${serverId}/sub-sessions/${encodeURIComponent(id)}`, {
@@ -1495,52 +1580,13 @@ export async function startup(): Promise<DaemonContext> {
     // Worker DB sync is a remote-visibility concern, not a local-runtime
     // dependency. It must NEVER block transport runtime recovery.
     pushLocalSessionsToWorkerOnStartup = async (): Promise<void> => {
-      const localSessions = listSessions();
-      const persistableSessions = localSessions.filter(shouldPersistMainSessionToWorkerOnStartup);
-      const syncOutcome = startupWorkerSessionSyncOutcome;
-      if (!syncOutcome || syncOutcome.status !== WORKER_SESSION_SYNC_STATUS.APPLIED) {
-        if (persistableSessions.length > 0) {
-          logger.warn({
-            count: persistableSessions.length,
-            syncStatus: syncOutcome?.status,
-            reason: syncOutcome?.reason,
-          }, 'startup: suppressing local main session DB push until worker snapshot is trusted');
-        }
-        return;
-      }
-      const allowedNames = new Set(syncOutcome.startupPushAllowedNames ?? []);
-      const pushableSessions = persistableSessions.filter((session) => allowedNames.has(session.name));
-      const suppressedCount = persistableSessions.length - pushableSessions.length;
-      let pushFailures = 0;
-      for (const [index, s] of pushableSessions.entries()) {
-        if (index > 0) await yieldToDaemonEventLoop();
-        try {
-          if (sessionPersistQueue) {
-            await sessionPersistQueue.persistStartupEntry(s, s.name);
-          } else {
-            await persistSessionToWorker(workerUrl!, serverId, token, s.name, s);
-          }
-        } catch (err) {
-          pushFailures += 1;
-          if (!sessionPersistQueue) {
-            logger.warn(
-              { err, session: s.name },
-              'startup: persistSessionToWorker failed (continuing daemon bootstrap)',
-            );
-          }
-        }
-      }
-      if (persistableSessions.length > 0) {
-        logger.info(
-          {
-            count: pushableSessions.length,
-            skipped: localSessions.length - persistableSessions.length,
-            suppressed: suppressedCount,
-            failures: pushFailures,
-          },
-          'Pushed trusted local main sessions to server DB on startup (background)',
-        );
-      }
+      await runTrustedStartupSessionPush({
+        workerUrl: workerUrl!,
+        serverId,
+        token,
+        syncOutcome: startupWorkerSessionSyncOutcome,
+        queue: sessionPersistQueue,
+      });
     };
     scheduleDaemonStartupBackgroundTask(
       'initial processed-context replication',
