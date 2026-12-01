@@ -1,8 +1,8 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import { access, mkdtemp, rm, stat } from 'node:fs/promises';
+import { constants as fsConstants, realpathSync } from 'node:fs';
+import { access, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, win32 as pathWin32 } from 'node:path';
 import WebSocket from 'ws';
 import {
@@ -1552,8 +1552,26 @@ export function browserLaunchArgsForTest(userDataDir: string, args: Record<strin
   return browserLaunchArgs(userDataDir, args, platform, env, debugPort);
 }
 
-function browserExecutableCandidates(args: Record<string, unknown>, platform: BrowserPlatform = process.platform): string[] {
-  const explicit = optionalStringArg(args, 'executablePath') ?? process.env.IMCODES_BROWSER_EXE?.trim();
+export interface BrowserDiscoveryDeps {
+  platform?: BrowserPlatform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  homeParentDirs?: string[];
+  extraCacheRoots?: string[];
+  pathExists?: (path: string) => Promise<boolean>;
+  whichCommand?: (command: string) => Promise<string | null>;
+}
+
+export async function firstExistingBrowserForTest(args: Record<string, unknown>, deps?: BrowserDiscoveryDeps): Promise<string> {
+  return firstExistingBrowser(args, deps);
+}
+
+function browserExecutableCandidates(
+  args: Record<string, unknown>,
+  platform: BrowserPlatform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const explicit = optionalStringArg(args, 'executablePath') ?? env.IMCODES_BROWSER_EXE?.trim();
   if (explicit) return [explicit];
   const channel = optionalStringArg(args, 'channel')?.toLowerCase();
   const wants = (name: 'chrome' | 'msedge' | 'chromium') => !channel
@@ -1563,12 +1581,12 @@ function browserExecutableCandidates(args: Record<string, unknown>, platform: Br
     ...(wants('msedge') ? [
       'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
       'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-      ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe')] : []),
+      ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, 'Microsoft', 'Edge', 'Application', 'msedge.exe')] : []),
     ] : []),
     ...(wants('chrome') ? [
       'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
       'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-      ...(process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+      ...(env.LOCALAPPDATA ? [join(env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
     ] : []),
   ];
   if (platform === 'darwin') return [
@@ -1583,17 +1601,134 @@ function browserExecutableCandidates(args: Record<string, unknown>, platform: Br
   ];
 }
 
-async function firstExistingBrowser(args: Record<string, unknown>): Promise<string> {
-  const candidates = browserExecutableCandidates(args);
-  for (const candidate of candidates) {
-    if (candidate.includes('/') || candidate.includes('\\')) {
-      if (await fileExists(candidate)) return candidate;
+async function isExecutableRegularFile(candidate: string): Promise<boolean> {
+  try {
+    const info = await stat(candidate);
+    if (!info.isFile()) return false;
+    await access(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function collectPlaywrightCacheRoots(deps: BrowserDiscoveryDeps): Promise<string[]> {
+  const env = deps.env ?? process.env;
+  const homeDir = deps.homeDir ?? homedir();
+  const homeParentDirs = deps.homeParentDirs ?? ['/home'];
+  const extraCacheRoots = deps.extraCacheRoots ?? ['/root/.cache/ms-playwright'];
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addRoot = (root: string | undefined) => {
+    const trimmed = root?.trim();
+    if (!trimmed) return;
+    const normalized = resolve(trimmed);
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    roots.push(normalized);
+  };
+
+  const envPath = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  if (envPath && envPath !== '0') {
+    addRoot(envPath);
+  }
+  if (homeDir) {
+    addRoot(join(homeDir, '.cache', 'ms-playwright'));
+  }
+  for (const parentDir of homeParentDirs) {
+    try {
+      const entries = await readdir(parentDir, { withFileTypes: true });
+      const names = entries
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+      for (const name of names) {
+        addRoot(join(parentDir, name, '.cache', 'ms-playwright'));
+      }
+    } catch {
+      // Directory missing or unreadable.
+    }
+  }
+  for (const root of extraCacheRoots) {
+    addRoot(root);
+  }
+  return roots;
+}
+
+const PLAYWRIGHT_CHROMIUM_DIR_RE = /^chromium-(\d+)(?:$|[-_])/u;
+const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES = ['chrome-linux64/chrome', 'chrome-linux/chrome'] as const;
+
+/** Find highest-revision executable Chromium binary inside Linux Playwright caches. */
+async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Promise<string | null> {
+  const roots = await collectPlaywrightCacheRoots(deps);
+  const candidates: Array<{ revision: number; rootOrder: number; relOrder: number; exePath: string }> = [];
+
+  for (let rootOrder = 0; rootOrder < roots.length; rootOrder += 1) {
+    const root = roots[rootOrder];
+    let entries;
+    try {
+      entries = await readdir(root, { withFileTypes: true });
+    } catch {
       continue;
     }
-    const proc = await execFileBounded(process.platform === 'win32' ? 'where' : 'which', [candidate], 2_000);
-    const first = proc.stdout.split(/\r?\n/).find((line) => line.trim());
-    if (first) return first.trim();
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const match = PLAYWRIGHT_CHROMIUM_DIR_RE.exec(entry.name);
+      if (!match) continue;
+      const revision = Number.parseInt(match[1], 10);
+      if (!Number.isFinite(revision)) continue;
+      for (let relOrder = 0; relOrder < PLAYWRIGHT_CHROMIUM_RELATIVE_EXES.length; relOrder += 1) {
+        candidates.push({
+          revision,
+          rootOrder,
+          relOrder,
+          exePath: join(root, entry.name, PLAYWRIGHT_CHROMIUM_RELATIVE_EXES[relOrder]),
+        });
+      }
+    }
   }
+
+  candidates.sort((a, b) => (
+    (b.revision - a.revision)
+    || (a.rootOrder - b.rootOrder)
+    || (a.relOrder - b.relOrder)
+  ));
+
+  for (const candidate of candidates) {
+    if (await isExecutableRegularFile(candidate.exePath)) {
+      return candidate.exePath;
+    }
+  }
+  return null;
+}
+
+async function firstExistingBrowser(args: Record<string, unknown>, deps: BrowserDiscoveryDeps = {}): Promise<string> {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const pathExists = deps.pathExists ?? fileExists;
+  const whichCommand = deps.whichCommand ?? (async (command: string) => {
+    const proc = await execFileBounded(platform === 'win32' ? 'where' : 'which', [command], 2_000);
+    const first = proc.stdout.split(/\r?\n/).find((line) => line.trim());
+    return first ? first.trim() : null;
+  });
+
+  const candidates = browserExecutableCandidates(args, platform, env);
+  for (const candidate of candidates) {
+    if (candidate.includes('/') || candidate.includes('\\')) {
+      if (await pathExists(candidate)) return candidate;
+      continue;
+    }
+    const resolved = await whichCommand(candidate);
+    if (resolved) return resolved;
+  }
+
+  const explicit = optionalStringArg(args, 'executablePath') ?? env.IMCODES_BROWSER_EXE?.trim();
+  const channel = optionalStringArg(args, 'channel')?.toLowerCase();
+  if (!explicit && platform === 'linux' && (!channel || channel === 'chromium')) {
+    const pwChromium = await findPlaywrightChromiumExecutable(deps);
+    if (pwChromium) return pwChromium;
+  }
+
   throw new Error('browser_executable_not_found');
 }
 

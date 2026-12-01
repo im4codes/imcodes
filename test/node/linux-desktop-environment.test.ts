@@ -54,7 +54,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     ['optional VNC', ['--no-firefox', '--with-vnc', '--vnc-port', '5999'], true],
     ['existing Firefox', [], false],
   ] as const)('exits zero after %s success', async (_, args, vnc) => {
-    const fixture = await desktopShellFixture(dirs, { firefox: true });
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
     const result = await fixture.run(script, args);
     expect(result.code).toBe(0);
     expect(result.output).toContain('== done ==');
@@ -127,7 +127,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
 
   it('installs Firefox via Mozilla APT repo with bounded curl timeouts and seeds helpers.rc as target user', async () => {
     const fixture = await desktopShellFixture(dirs, { curlOk: true, primaryGroup: 'users' });
-    const result = await fixture.run(script, ['--user', 'ai']);
+    const result = await fixture.run(script, ['--user', 'ai', '--no-chrome']);
     expect(result.code).toBe(0);
     const calls = await fixture.calls();
     expect(calls).toContain('curl -fsSL --connect-timeout 15 --max-time 60 https://packages.mozilla.org/apt/repo-signing-key.gpg');
@@ -147,7 +147,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
 
     // Second run with Mozilla broken afterwards must still update base repos strictly and exit 0.
     await writeFile(join(fixture.root, 'mozilla-down'), '1');
-    const second = await fixture.run(script, ['--user', 'ai']);
+    const second = await fixture.run(script, ['--user', 'ai', '--no-chrome']);
     expect(second.code).toBe(0);
     expect(second.output).toContain('firefox already installed');
     expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
@@ -279,6 +279,7 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
   it('leaves no broken Mozilla files on apt firefox failure and survives missing optional tools', async () => {
     const fixture = await desktopShellFixture(dirs, {
       curlOk: true,
+      chromeDownloadOk: false,
       failPackages: ['firefox', 'firefox-esr', 'ristretto'],
     });
     const result = await fixture.run(script, ['--user', 'ai']);
@@ -429,6 +430,105 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
         ? { ok: false, reason: LINUX_DESKTOP_PROVISION_FAILURE.INSTALL_FAILED }
         : { ok: true, user: 'ai' });
     });
+
+  it('installs non-Snap Google Chrome .deb automatically on apt amd64, skips snap, and registers XFCE helper', async () => {
+    const fixture = await desktopShellFixture(dirs, { curlOk: false, chromeDownloadOk: true });
+    const result = await fixture.run(script, ['--user', 'ai']);
+    expect(result.code).toBe(0);
+    const calls = await fixture.calls();
+    expect(calls).toContain('curl -fsSL --connect-timeout 15 --max-time 180 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb');
+    expect(calls).toContain('google-chrome-stable_current_amd64.deb');
+    expect(calls).not.toContain('snap ');
+    expect(existsSync(join(fixture.root, 'bin/google-chrome'))).toBe(true);
+    expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+    const resolved = await resolveAndLaunchXfceHelper(fixture.root, 'https://chrome-check.example');
+    expect(resolved.id).toBe('google-chrome');
+    expect(resolved.binary).toBe('google-chrome-stable');
+    expect(await readFile(join(fixture.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://chrome-check.example');
+  });
+
+  it('skips Chrome install idempotently when non-Snap Chrome already exists', async () => {
+    const fixture = await desktopShellFixture(dirs, { chrome: true, firefox: true });
+    const result = await fixture.run(script, ['--user', 'ai']);
+    expect(result.code).toBe(0);
+    expect(result.output).toContain('chrome/chromium already installed');
+    const calls = await fixture.calls();
+    expect(calls).not.toContain('dl.google.com');
+    expect(calls).not.toContain('snap ');
+  });
+
+  it('rejects Ubuntu Snap Firefox and Snap-transitional Chromium fallback, prefers non-Snap Chrome/Firefox', async () => {
+    const fixture = await desktopShellFixture(dirs, {
+      snapFirefox: true,
+      snapChromium: true,
+      snapChromiumPkg: true,
+      chromeDownloadOk: true,
+      curlOk: false,
+    });
+    const result = await fixture.run(script, ['--user', 'ai']);
+    expect(result.code).toBe(0);
+    const calls = await fixture.calls();
+    expect(calls).not.toContain('snap ');
+    expect(calls).toContain('google-chrome-stable_current_amd64.deb');
+    expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+
+    // When Chrome download fails and apt chromium is Ubuntu Snap-transitional, do NOT install chromium/chromium-browser via apt!
+    const snapOnlyFixture = await desktopShellFixture(dirs, {
+      snapFirefox: true,
+      snapChromiumPkg: true,
+      chromeDownloadOk: false,
+      curlOk: false,
+    });
+    const snapOnlyResult = await snapOnlyFixture.run(script, ['--user', 'ai']);
+    expect(snapOnlyResult.code).toBe(0);
+    expect(snapOnlyResult.output).toContain('refusing Ubuntu Snap-transitional Chromium package');
+    const snapOnlyCalls = await snapOnlyFixture.calls();
+    expect(snapOnlyCalls).not.toContain('install -y -qq chromium');
+    expect(snapOnlyCalls).not.toContain('install -y -qq chromium-browser');
+    expect(snapOnlyCalls).not.toContain('snap ');
+  });
+
+  it('falls back to native non-Snap Debian chromium on arm64 and registers WebBrowser=chromium', async () => {
+    const fixture = await desktopShellFixture(dirs, {
+      arch: 'arm64',
+      debianChromiumPkg: true,
+      curlOk: false,
+    });
+    const result = await fixture.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(result.code).toBe(0);
+    const calls = await fixture.calls();
+    expect(calls).not.toContain('dl.google.com');
+    expect(calls).toContain('apt-get install -y -qq chromium');
+    expect(await readFile(join(fixture.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=chromium\n');
+    const resolved = await resolveAndLaunchXfceHelper(fixture.root, 'https://debian-arm64.example');
+    expect(resolved.id).toBe('chromium');
+    expect(resolved.binary).toBe('chromium');
+    expect(await readFile(join(fixture.root, 'launched-browsers'), 'utf8')).toContain('launched chromium https://debian-arm64.example');
+  });
+
+  it('degrades gracefully when Chrome download fails on apt and attempts native chromium + RPM fallback on dnf', async () => {
+    const netDown = await desktopShellFixture(dirs, { chromeDownloadOk: false, curlOk: false });
+    const netRes = await netDown.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(netRes.code).toBe(0);
+    expect(netRes.output).toContain('WARN: Google Chrome .deb download/install failed');
+    expect(netRes.output).toContain('== done ==');
+
+    const dnfChromium = await desktopShellFixture(dirs, { pkgMgr: 'dnf' });
+    const dnfRes = await dnfChromium.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(dnfRes.code).toBe(0);
+    expect(await dnfChromium.calls()).toContain('dnf install -y -q chromium');
+    expect(await readFile(join(dnfChromium.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=chromium\n');
+
+    const dnfRpmFallback = await desktopShellFixture(dirs, {
+      pkgMgr: 'dnf',
+      failPackages: ['chromium'],
+      chromeDownloadOk: true,
+    });
+    const rpmRes = await dnfRpmFallback.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(rpmRes.code).toBe(0);
+    expect(await dnfRpmFallback.calls()).toContain('google-chrome-stable_current_x86_64.rpm');
+    expect(await readFile(join(dnfRpmFallback.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+  });
 });
 
 const PASSWD = [

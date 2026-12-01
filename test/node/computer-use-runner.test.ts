@@ -1,5 +1,5 @@
 import { join, resolve } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -7,6 +7,7 @@ import {
 } from '../../src/node/macos-computer-use.js';
 import {
   browserExecutableCandidatesForTest,
+  firstExistingBrowserForTest,
   browserAutomationEndpointForTest,
   browserAttachEndpointForTest,
   browserLaunchArgsForTest,
@@ -493,6 +494,89 @@ describe('computer use runner open-computer-use CLI', () => {
     expect(browserExecutableCandidatesForTest({}, 'linux')).toEqual(expect.arrayContaining(['google-chrome', 'chromium', 'microsoft-edge']));
     expect(browserExecutableCandidatesForTest({ channel: 'chromium' }, 'linux')).toEqual(expect.arrayContaining(['chromium-browser', 'chromium']));
     expect(browserExecutableCandidatesForTest({ channel: 'chromium' }, 'linux')).not.toContain('google-chrome');
+  });
+
+  it('falls back to highest valid Playwright Chromium revision on Linux when system browsers are absent', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'imcodes-pw-browser-'));
+    try {
+      const pwHome = join(sandbox, 'dev-home', '.cache', 'ms-playwright');
+      const customPw = join(sandbox, 'custom-pw');
+      const usersRoot = join(sandbox, 'home');
+      const otherUserCache = join(usersRoot, 'worker', '.cache', 'ms-playwright');
+
+      const rev999 = join(pwHome, 'chromium-999', 'chrome-linux64', 'chrome');
+      const rev1243Legacy = join(pwHome, 'chromium-1243', 'chrome-linux', 'chrome');
+      const rev1255 = join(otherUserCache, 'chromium-1255', 'chrome-linux64', 'chrome');
+      const rev1300NonExec = join(customPw, 'chromium-1300', 'chrome-linux64', 'chrome');
+      const rev1350EmptyDir = join(customPw, 'chromium-1350', 'chrome-linux64');
+
+      for (const file of [rev999, rev1243Legacy, rev1255, rev1300NonExec]) {
+        mkdirSync(join(file, '..'), { recursive: true });
+        writeFileSync(file, '#!/bin/sh\nexit 0\n');
+      }
+      mkdirSync(rev1350EmptyDir, { recursive: true });
+      chmodSync(rev999, 0o755);
+      chmodSync(rev1243Legacy, 0o755);
+      chmodSync(rev1255, 0o755);
+      chmodSync(rev1300NonExec, 0o644); // Incomplete/non-executable must be skipped.
+
+      const noSystem = {
+        platform: 'linux' as const,
+        homeDir: join(sandbox, 'dev-home'),
+        homeParentDirs: [usersRoot],
+        extraCacheRoots: [join(sandbox, 'missing-root')],
+        env: { PLAYWRIGHT_BROWSERS_PATH: customPw },
+        pathExists: async () => false,
+        whichCommand: async () => null,
+      };
+
+      // Numeric revision comparison picks 1255 over 1243, 999, and non-executable 1300 / empty 1350.
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1255);
+      await expect(firstExistingBrowserForTest({ channel: 'chromium' }, noSystem)).resolves.toBe(rev1255);
+
+      // Older chrome-linux/chrome layout is supported when chrome-linux64 is absent.
+      rmSync(join(otherUserCache, 'chromium-1255'), { recursive: true, force: true });
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1243Legacy);
+
+      // System browser and explicit executablePath / IMCODES_BROWSER_EXE take precedence over Playwright fallback.
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'google-chrome' ? '/usr/bin/google-chrome' : null),
+      })).resolves.toBe('/usr/bin/google-chrome');
+      await expect(firstExistingBrowserForTest({ executablePath: '/opt/custom/chrome' }, {
+        ...noSystem,
+        pathExists: async (p) => p === '/opt/custom/chrome',
+      })).resolves.toBe('/opt/custom/chrome');
+      await expect(firstExistingBrowserForTest({ executablePath: '/opt/missing/chrome' }, noSystem))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        env: { ...noSystem.env, IMCODES_BROWSER_EXE: '/opt/missing/env-chrome' },
+      })).rejects.toThrow('browser_executable_not_found');
+
+      // Explicit non-Chromium channels and non-Linux platforms do NOT fall back to Linux Playwright cache.
+      await expect(firstExistingBrowserForTest({ channel: 'chrome' }, noSystem))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({ channel: 'msedge' }, noSystem))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({}, { ...noSystem, platform: 'darwin' }))
+        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({}, { ...noSystem, platform: 'win32' }))
+        .rejects.toThrow('browser_executable_not_found');
+
+      // PLAYWRIGHT_BROWSERS_PATH='0' is ignored; valid custom PLAYWRIGHT_BROWSERS_PATH works when home cache absent.
+      const rev1400 = join(customPw, 'chromium-1400', 'chrome-linux64', 'chrome');
+      mkdirSync(join(rev1400, '..'), { recursive: true });
+      writeFileSync(rev1400, '#!/bin/sh\nexit 0\n');
+      chmodSync(rev1400, 0o755);
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1400);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        env: { PLAYWRIGHT_BROWSERS_PATH: '0' },
+      })).resolves.toBe(rev1243Legacy);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
   });
 
   it('turns a missing browser executable into an actionable install prompt without mentioning OCU', () => {
