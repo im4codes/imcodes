@@ -1,16 +1,20 @@
 import {
+  ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
+  ENTERPRISE_DELEGATION_ATTR_SOURCE,
   ENTERPRISE_DELEGATION_MSG,
-  buildEnterpriseDelegationIdempotencyKey,
+  ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
   buildEnterpriseDelegationPairCreateEventId,
   parseEnterpriseDelegationCommand,
 } from '../../shared/enterprise-delegation.js';
-import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { getSessionRuntimeType } from '../../shared/agent-types.js';
 import { resolveEffectiveProjectName } from '../../shared/session-scope.js';
 import logger from '../util/logger.js';
+import { getTransportRuntime } from '../agent/session-manager.js';
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
 import { resolveSessionMcpCallerContext } from './memory-mcp-caller-context.js';
-import { createMemoryMcpToolHandlers, type MemoryMcpToolDeps } from './memory-mcp-tools.js';
+import { createTrustedEnterpriseDelegationPair, type MemoryMcpToolDeps } from './memory-mcp-tools.js';
 import type { ServerLink } from './server-link.js';
+import { pairSessionNotLiveReason } from './supervision-auto-provision.js';
 import { isTaskPairsAvailable, projectBrainSession } from './task-pairs/engine.js';
 import { getTaskPairStore, type TaskPairStore } from './task-pairs/store.js';
 
@@ -20,6 +24,7 @@ const VALID_CREATE_EFFECTS = new Set(['created', 'dispatched', 'queued']);
 export interface EnterpriseDelegationHandlerDeps {
   listSessions?: () => SessionRecord[];
   getSession?: (name: string) => SessionRecord | undefined;
+  hasRuntime?: (session: SessionRecord) => boolean;
   getStore?: () => TaskPairStore;
   projectBrainSession?: (project: string) => string;
   isTaskPairsAvailable?: (project: string) => boolean;
@@ -32,10 +37,11 @@ export type EnterpriseDelegationOutcome =
 
 /**
  * Standard public Daemon handler for `enterprise.delegation`.
- * Validates that the target Brain session is live on this Daemon, creates (or replays)
- * the pair durably via `pair_create` with `idempotencyKey = "ee_dispatch:" + dispatchId`,
- * verifies the creation event row by primary key (`store.getEventById`) and binds the
- * matching pair before sending `enterprise.delegation.receipt` over the authenticated WS.
+ * Validates that the target Brain session is live on this Daemon (including active
+ * transport runtime liveness via `pairSessionNotLiveReason`), creates (or replays)
+ * the pair durably via the trusted non-MCP internal helper with trusted delegation
+ * provenance attrs, verifies the creation event row by primary key (`store.getEventById`)
+ * and binds the matching pair before sending `enterprise.delegation.receipt` over the authenticated WS.
  */
 export async function handleEnterpriseDelegation(
   cmd: unknown,
@@ -52,14 +58,18 @@ export async function handleEnterpriseDelegation(
   const sessions = (deps.listSessions ?? listSessions)();
   const brainRecord = sessions.find((s) => s.name === targetBrainSession)
     ?? (deps.getSession ?? getSession)(targetBrainSession);
-  if (
-    !brainRecord
-    || brainRecord.state === 'stopped'
-    || brainRecord.state === 'error'
-    || brainRecord.incognito === true
-  ) {
+  if (!brainRecord || brainRecord.incognito === true) {
     logger.warn({ targetBrainSession, dispatchId: delegation.dispatchId }, 'enterprise.delegation rejected: target Brain session is not live');
     return { ok: false, reason: 'target_brain_not_live' };
+  }
+  const normalizedBrainRecord: SessionRecord = brainRecord.runtimeType
+    ? brainRecord
+    : { ...brainRecord, runtimeType: getSessionRuntimeType(brainRecord.agentType) };
+  const hasRuntime = deps.hasRuntime ?? ((s: SessionRecord) => getTransportRuntime(s.name) !== undefined);
+  const notLiveReason = pairSessionNotLiveReason(normalizedBrainRecord, hasRuntime);
+  if (notLiveReason) {
+    logger.warn({ targetBrainSession, dispatchId: delegation.dispatchId, notLiveReason }, 'enterprise.delegation rejected: target Brain session is not live');
+    return { ok: false, reason: 'target_brain_not_live', detail: notLiveReason };
   }
 
   const project = resolveEffectiveProjectName(brainRecord, sessions) ?? brainRecord.projectName?.trim() ?? '';
@@ -79,7 +89,6 @@ export async function handleEnterpriseDelegation(
     return { ok: false, reason: callerRes.error };
   }
 
-  const idempotencyKey = buildEnterpriseDelegationIdempotencyKey(delegation.dispatchId);
   const mergedToolDeps: MemoryMcpToolDeps = deps.listSessions && !deps.toolDeps?.sendDeps?.listSessions
     ? {
         ...deps.toolDeps,
@@ -89,34 +98,32 @@ export async function handleEnterpriseDelegation(
         },
       }
     : (deps.toolDeps ?? {});
-  const handlers = createMemoryMcpToolHandlers(callerRes.caller, mergedToolDeps);
-  const createInput: Record<string, unknown> = {
-    title: delegation.title,
-    brief: delegation.brief,
-    idempotencyKey,
-    ...(delegation.workspace !== undefined ? { workspace: delegation.workspace } : {}),
-    ...(delegation.executor !== undefined ? { executor: delegation.executor } : {}),
-    ...(delegation.auditor !== undefined ? { auditor: delegation.auditor } : {}),
-    ...(delegation.executorModel !== undefined ? { executorModel: delegation.executorModel } : {}),
-    ...(delegation.auditorModel !== undefined ? { auditorModel: delegation.auditorModel } : {}),
-    ...(delegation.executionPool !== undefined ? { executionPool: delegation.executionPool } : {}),
-  };
 
   let createResult: Record<string, unknown>;
   try {
-    createResult = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE](createInput) as Record<string, unknown>;
+    createResult = await createTrustedEnterpriseDelegationPair(callerRes.caller, mergedToolDeps, {
+      dispatchId: delegation.dispatchId,
+      title: delegation.title,
+      brief: delegation.brief,
+      ...(delegation.workspace !== undefined ? { workspace: delegation.workspace } : {}),
+      ...(delegation.executor !== undefined ? { executor: delegation.executor } : {}),
+      ...(delegation.auditor !== undefined ? { auditor: delegation.auditor } : {}),
+      ...(delegation.executorModel !== undefined ? { executorModel: delegation.executorModel } : {}),
+      ...(delegation.auditorModel !== undefined ? { auditorModel: delegation.auditorModel } : {}),
+      ...(delegation.executionPool !== undefined ? { executionPool: delegation.executionPool } : {}),
+    }) as Record<string, unknown>;
   } catch (err) {
-    logger.warn({ err, targetBrainSession, project, dispatchId: delegation.dispatchId }, 'enterprise.delegation pair_create threw');
+    logger.warn({ err, targetBrainSession, project, dispatchId: delegation.dispatchId }, 'enterprise.delegation pair creation threw');
     return { ok: false, reason: 'pair_create_failed' };
   }
 
-  if (!createResult || createResult.status !== 'ok') {
+  if (!createResult || createResult.status !== 'ok' || typeof createResult.taskId !== 'string' || !createResult.taskId.trim()) {
     const detail = typeof createResult?.error === 'string'
       ? createResult.error
       : (typeof createResult?.message === 'string' ? createResult.message : undefined);
     logger.warn(
       { targetBrainSession, project, dispatchId: delegation.dispatchId, error: detail ?? createResult?.reason },
-      'enterprise.delegation pair_create did not succeed',
+      'enterprise.delegation pair creation did not succeed',
     );
     return {
       ok: false,
@@ -132,9 +139,12 @@ export async function handleEnterpriseDelegation(
     eventRow === null
     || eventRow.project !== project
     || eventRow.writer !== targetBrainSession
+    || eventRow.taskId !== createResult.taskId
     || eventRow.unusual
     || !VALID_CREATE_VERBS.has(eventRow.verb)
     || !VALID_CREATE_EFFECTS.has(eventRow.effect)
+    || eventRow.attrs?.[ENTERPRISE_DELEGATION_ATTR_SOURCE] !== ENTERPRISE_DELEGATION_TRUSTED_SOURCE
+    || eventRow.attrs?.[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID] !== delegation.dispatchId
   ) {
     logger.warn({ targetBrainSession, project, eventId, eventRow }, 'enterprise.delegation PK creation event verification failed');
     return { ok: false, reason: 'creation_event_verification_failed' };

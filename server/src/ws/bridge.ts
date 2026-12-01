@@ -296,6 +296,7 @@ import {
   ENTERPRISE_DELEGATION_MSG,
   parseEnterpriseDelegationReceiptPayload,
   type EnterpriseDelegationPayload,
+  type EnterpriseDelegationReceipt,
 } from '../../../shared/enterprise-delegation.js';
 import {
   getSessionIdentityProfile as getServerSessionIdentityProfile,
@@ -2335,7 +2336,7 @@ export class WsBridge {
    * stuck in acquiring.
    */
   private capabilityInbound: Promise<unknown> = Promise.resolve();
-  private globalTaskSyncQueue: Promise<void> = Promise.resolve();
+  private enterpriseNotificationQueue: Promise<void> = Promise.resolve();
 
   private pendingCapabilityManage = new Map<string, {
     ownerUserId: string;
@@ -7254,20 +7255,35 @@ export class WsBridge {
       }
 
       if (msg.type === ENTERPRISE_DELEGATION_MSG.RECEIPT) {
-        if (db) {
-          this.enqueueGlobalTaskSync(
-            () => this.handleEnterpriseDelegationReceipt(db, msg),
-            'Enterprise delegation receipt handling failed',
-          );
+        if (
+          db
+          && this.daemonWs === ws
+          && this.daemonGeneration === connectionGeneration
+          && this.authenticated
+          && this.daemonNodeRole === NODE_ROLE.FULL
+        ) {
+          const userId = this.daemonOwnerUserId?.trim() || '';
+          const parsed = userId ? parseEnterpriseDelegationReceiptPayload(msg) : null;
+          if (parsed && getLoadedEnterpriseServerPlugin()?.onDelegationReceipt) {
+            const receiptSnapshot: EnterpriseDelegationReceipt = Object.freeze({
+              ...parsed,
+              serverId: this.serverId,
+              userId,
+              receivedAt: Date.now(),
+            });
+            this.enqueueEnterpriseNotification(
+              () => this.handleEnterpriseDelegationReceipt(db, receiptSnapshot),
+              'Enterprise delegation receipt handling failed',
+            );
+          }
         }
         return;
       }
 
       if (msg.type === GLOBAL_TASK_FLEET_SNAPSHOT_MSG) {
         if (db) {
-          this.enqueueGlobalTaskSync(
-            () => this.ingestGlobalTaskFleetSnapshot(db, msg),
-            'Global task fleet snapshot ingest failed',
+          void this.ingestGlobalTaskFleetSnapshot(db, msg).catch((err) =>
+            logger.warn({ err, serverId: this.serverId }, 'Global task fleet snapshot ingest failed'),
           );
         }
         return;
@@ -7286,9 +7302,8 @@ export class WsBridge {
       const privateSession = isIncognitoSession(eventForPrivacy?.payload)
         || (sessionHint ? this.incognitoSessions.has(String(sessionHint)) : false);
       if (db && !privateSession) {
-        this.enqueueGlobalTaskSync(
-          () => this.ingestGlobalTaskFrame(db, msg),
-          'Global task frame ingest failed',
+        void this.ingestGlobalTaskFrame(db, msg).catch((err) =>
+          logger.warn({ err, serverId: this.serverId }, 'Global task frame ingest failed'),
         );
       }
       if (env && !privateSession) {
@@ -17943,36 +17958,34 @@ export class WsBridge {
     return this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName);
   }
 
-  private enqueueGlobalTaskSync(fn: () => Promise<void>, label: string): void {
-    const next = this.globalTaskSyncQueue
+  private enqueueEnterpriseNotification(fn: () => Promise<void>, label: string): void {
+    const next = this.enterpriseNotificationQueue
       .catch(() => undefined)
       .then(fn)
       .catch((err) => {
         logger.warn({ err, serverId: this.serverId }, label);
       });
-    this.globalTaskSyncQueue = next;
+    this.enterpriseNotificationQueue = next;
   }
 
-  private async handleEnterpriseDelegationReceipt(db: Database, msg: Record<string, unknown>): Promise<void> {
-    if (!this.authenticated || this.daemonNodeRole !== NODE_ROLE.FULL) return;
-    const userId = this.daemonOwnerUserId?.trim() || '';
-    if (!userId) return;
-    const parsed = parseEnterpriseDelegationReceiptPayload(msg);
-    if (!parsed) return;
+  private async handleEnterpriseDelegationReceipt(
+    db: Database,
+    receiptSnapshot: EnterpriseDelegationReceipt,
+  ): Promise<void> {
     const plugin = getLoadedEnterpriseServerPlugin();
     if (!plugin?.onDelegationReceipt) return;
-    await plugin.onDelegationReceipt(db, {
-      ...parsed,
-      serverId: this.serverId,
-      userId,
-      receivedAt: Date.now(),
-    });
+    await plugin.onDelegationReceipt(db, receiptSnapshot);
   }
 
   private async publishUpdatedSummaryRows(db: Database, rows: GlobalTaskSummaryRow[]): Promise<void> {
     for (const row of rows) {
       await globalTaskHub.notifyTaskUpdated(db, this.serverId, row.taskId, row);
-      await notifyEnterpriseTaskPairSummaryUpdated(db, row);
+      if (getLoadedEnterpriseServerPlugin()?.onTaskPairSummaryUpdated) {
+        this.enqueueEnterpriseNotification(
+          () => notifyEnterpriseTaskPairSummaryUpdated(db, row),
+          'Enterprise task pair summary notification failed',
+        );
+      }
     }
   }
 
@@ -18187,7 +18200,7 @@ export class WsBridge {
         if (saved && changed) {
           await globalTaskHub.notifyTaskUpdated(db, this.serverId, saved.taskId, saved);
         }
-        if (saved) {
+        if (saved && getLoadedEnterpriseServerPlugin()?.onTaskPairSummaryUpdated) {
           const isAppliedVerdictEvent = isVerdictVerb
             && judgementRaw !== undefined
             && isAppliedVerdict(judgementRaw)
@@ -18214,7 +18227,10 @@ export class WsBridge {
             lastAudit: appliedAuditClear ? null : (eventLastAudit ?? saved.lastAudit ?? null),
             ...(deliveryRound !== undefined ? { deliveryRound } : {}),
           };
-          await notifyEnterpriseTaskPairSummaryUpdated(db, saved, eventContext);
+          this.enqueueEnterpriseNotification(
+            () => notifyEnterpriseTaskPairSummaryUpdated(db, saved, eventContext),
+            'Enterprise task pair summary notification failed',
+          );
         }
         return;
       }

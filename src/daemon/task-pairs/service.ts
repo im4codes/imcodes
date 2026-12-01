@@ -11,6 +11,7 @@ import {
   type TaskPairBriefResponse,
 } from '../../../shared/task-pair-brief.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
+import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_VERSION, taskPairTitleWireAccess, isTaskPairTitleAccess } from '../../../shared/task-pair-title-access.js';
 /**
@@ -214,6 +215,8 @@ export interface ApplyMarkerInput {
   requireStructuredPairCreate?: boolean;
   /** Structured audit details passed directly from MCP pair_verdict without text truncation. */
   structuredAuditDetails?: import('../../../shared/task-pair.js').TaskPairAuditDetails;
+  /** Internal non-marker provenance attrs supplied only by trusted daemon handlers (never scanned from text markers). */
+  trustedEventAttrs?: Record<string, string>;
 }
 
 export interface TaskPairBriefDelivery {
@@ -1021,9 +1024,16 @@ export class TaskPairService {
     const eventRound = input.marker.knownVerb === 'READY_FOR_AUDIT'
       ? String(eventPair?.round ?? existing?.state.round ?? '')
       : String(existing?.state.round ?? eventPair?.round ?? '');
-    const eventAttrs = (input.marker.knownVerb === 'PASS' || input.marker.knownVerb === 'REWORK' || input.marker.knownVerb === 'READY_FOR_AUDIT')
-      ? { ...input.marker.attrs, __round: eventRound, __head: eventHead }
-      : input.marker.attrs;
+    const sanitizedMarkerAttrs: Record<string, string> = {};
+    for (const [attrKey, attrValue] of Object.entries(input.marker.attrs)) {
+      if (!isReservedTrustedDelegationAttrKey(attrKey)) sanitizedMarkerAttrs[attrKey] = attrValue;
+    }
+    const baseEventAttrs = (input.marker.knownVerb === 'PASS' || input.marker.knownVerb === 'REWORK' || input.marker.knownVerb === 'READY_FOR_AUDIT')
+      ? { ...sanitizedMarkerAttrs, __round: eventRound, __head: eventHead }
+      : sanitizedMarkerAttrs;
+    const eventAttrs = input.trustedEventAttrs
+      ? { ...baseEventAttrs, ...input.trustedEventAttrs }
+      : baseEventAttrs;
     const event: Parameters<typeof store.recordEvent>[0] = {
       id: input.eventId,
       project: input.project,
@@ -1576,6 +1586,8 @@ export class TaskPairService {
      *  overwrites an existing pair's brief (the `existing` branch above
      *  never reaches this call at all). */
     brief?: string;
+    /** Internal non-marker provenance attrs supplied only by trusted daemon handlers. */
+    trustedEventAttrs?: Record<string, string>;
   }): TaskPairTransition | undefined {
     const project = input.project ?? projectOfSession(input.sender) ?? projectOfSession(input.target);
     if (!project || !isTaskPairsAvailable(project)) return undefined;
@@ -1710,6 +1722,7 @@ export class TaskPairService {
       source: input.structuredPairCreate ? 'mcp' : 'implicit_dispatch',
       eventId: input.eventId,
       suppressAutomaticBrief: input.suppressAutomaticBrief,
+      ...(input.trustedEventAttrs ? { trustedEventAttrs: input.trustedEventAttrs } : {}),
       // Only when named the auditor is applied immediately as before; a bare
       // dispatch with none holds the auto-pick for the grace window unless
       // this send itself carried a real objective (clearly new work, no

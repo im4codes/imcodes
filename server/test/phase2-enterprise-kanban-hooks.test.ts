@@ -12,6 +12,7 @@ import type {
   TaskPairAuditEventContext,
 } from '../src/enterprise-contract.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { mcpExtensionsRoutes } from '../src/routes/mcp-extensions.js';
 import { taskPairsRoutes } from '../src/routes/task-pairs.js';
 import { signJwt } from '../src/security/crypto.js';
@@ -604,5 +605,188 @@ describe('Phase 2 public core contracts for Enterprise Kanban', () => {
     );
     expect(hugeRes.status).toBe(413);
     expect(await hugeRes.json()).toEqual({ error: 'extension_image_too_large' });
+  });
+
+  it('freezes auth snapshot at WS arrival across disconnect/reconnect and keeps enterprise queue isolated from assistant.text & non-enterprise frames', async () => {
+    const serverOwners: Record<string, string> = { 'srv-reauth': 'user-alice' };
+    const { db } = makeBridgeDb(serverOwners);
+    const env = makeEnv(db);
+
+    let releaseFirstReceipt!: () => void;
+    const firstReceiptGate = new Promise<void>((resolve) => {
+      releaseFirstReceipt = resolve;
+    });
+    let enterFirstReceipt!: () => void;
+    const enteredFirstReceipt = new Promise<void>((resolve) => {
+      enterFirstReceipt = resolve;
+    });
+
+    const deliveredReceipts: EnterpriseDelegationReceipt[] = [];
+    const deliveredSummaries: Array<{ taskId: string; status: string }> = [];
+    let callCount = 0;
+    __setLoadedEnterpriseServerPluginForTests(makeStubPlugin({
+      onDelegationReceipt: async (_db, receipt) => {
+        callCount += 1;
+        if (callCount === 1) {
+          enterFirstReceipt();
+          await firstReceiptGate;
+        }
+        deliveredReceipts.push(receipt);
+      },
+      onTaskPairSummaryUpdated: async (_db, summary) => {
+        deliveredSummaries.push({ taskId: summary.taskId, status: summary.status });
+      },
+    }));
+
+    const notifyBrainTextSpy = vi.spyOn(globalTaskHub, 'notifyBrainText').mockResolvedValue();
+    const notifyTaskUpdatedSpy = vi.spyOn(globalTaskHub, 'notifyTaskUpdated').mockResolvedValue();
+
+    // 1. Connect ws1 authenticated as user-alice
+    const { ws: ws1 } = await connectAuthenticatedDaemon('srv-reauth', db, env);
+
+    // Emit receipt 1 (stalls queue on firstReceiptGate) and receipt 2 while stalled
+    ws1.emit('message', JSON.stringify({
+      type: ENTERPRISE_DELEGATION_MSG.RECEIPT,
+      dispatchId: 'disp-alice-1',
+      project: 'proj',
+      taskId: 'tsk_alice_1',
+      brainSession: 'deck_proj_brain',
+      executorSession: null,
+      auditorSession: null,
+    }));
+    await enteredFirstReceipt;
+
+    ws1.emit('message', JSON.stringify({
+      type: ENTERPRISE_DELEGATION_MSG.RECEIPT,
+      dispatchId: 'disp-alice-2',
+      project: 'proj',
+      taskId: 'tsk_alice_2',
+      brainSession: 'deck_proj_brain',
+      executorSession: null,
+      auditorSession: null,
+    }));
+
+    // 2. While enterpriseNotificationQueue is STILL stalled on ws1's first receipt:
+    //    - Close ws1 (resets authenticated=false, daemonOwnerUserId=null on bridge)
+    //    - Emit assistant.text & task_pair.event on reconnected ws2 (owner changed to user-bob!)
+    //    - Verify assistant.text and globalTaskHub.notifyTaskUpdated complete IMMEDIATELY without waiting for queue
+    ws1.close();
+    serverOwners['srv-reauth'] = 'user-bob';
+    const { ws: ws2 } = await connectAuthenticatedDaemon('srv-reauth', db, env);
+
+    // Emit receipt 3 under new user-bob connection while queue is still stalled by receipt 1
+    ws2.emit('message', JSON.stringify({
+      type: ENTERPRISE_DELEGATION_MSG.RECEIPT,
+      dispatchId: 'disp-bob-3',
+      project: 'proj',
+      taskId: 'tsk_bob_3',
+      brainSession: 'deck_proj_brain',
+      executorSession: null,
+      auditorSession: null,
+    }));
+
+    // assistant.text & task_pair.event globalTaskHub delivery must NOT be blocked by stalled enterprise queue
+    ws2.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'assistant.text',
+        sessionId: 'deck_proj_brain',
+        ts: Date.now(),
+        eventId: 'evt-brain-text-unblocked',
+        payload: {
+          text: 'Brain response should not wait on enterprise queue',
+          projectName: 'proj',
+        },
+      },
+    }));
+    ws2.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: TASK_PAIR_TIMELINE_EVENT,
+        sessionId: 'deck_proj_brain',
+        ts: Date.now(),
+        payload: {
+          taskId: 'tsk_unblocked_hub',
+          projectName: 'proj',
+          brain: 'deck_proj_brain',
+          executor: 'deck_sub_exec1',
+          auditor: 'none',
+          verb: 'DISPATCH',
+          effect: 'created',
+          toStatus: 'working',
+          round: 1,
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(notifyBrainTextSpy).toHaveBeenCalledTimes(1);
+    expect(notifyTaskUpdatedSpy).toHaveBeenCalledTimes(1);
+    // Enterprise hooks are still blocked behind receipt 1
+    expect(deliveredReceipts).toHaveLength(0);
+    expect(deliveredSummaries).toHaveLength(0);
+
+    // 3. Unblock queue -> ws1 receipts preserve frozen user-alice (never dropped on disconnect or hijacked by user-bob),
+    //    ws2 receipt uses user-bob, and task_pair.event summary hook follows in queue order.
+    releaseFirstReceipt();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(deliveredReceipts.map((r) => ({ dispatchId: r.dispatchId, userId: r.userId, serverId: r.serverId }))).toEqual([
+      { dispatchId: 'disp-alice-1', userId: 'user-alice', serverId: 'srv-reauth' },
+      { dispatchId: 'disp-alice-2', userId: 'user-alice', serverId: 'srv-reauth' },
+      { dispatchId: 'disp-bob-3', userId: 'user-bob', serverId: 'srv-reauth' },
+    ]);
+    expect(deliveredSummaries).toEqual([{ taskId: 'tsk_unblocked_hub', status: 'working' }]);
+
+    // 4. Isolated disconnect test without reconnect: closed ws1 still delivers queued authenticated receipt with frozen snapshot
+    let releaseSolo!: () => void;
+    const soloGate = new Promise<void>((resolve) => {
+      releaseSolo = resolve;
+    });
+    let enterSolo!: () => void;
+    const enteredSolo = new Promise<void>((resolve) => {
+      enterSolo = resolve;
+    });
+    const soloReceipts: EnterpriseDelegationReceipt[] = [];
+    let soloCount = 0;
+    __setLoadedEnterpriseServerPluginForTests(makeStubPlugin({
+      onDelegationReceipt: async (_db, receipt) => {
+        soloCount += 1;
+        if (soloCount === 1) {
+          enterSolo();
+          await soloGate;
+        }
+        soloReceipts.push(receipt);
+      },
+    }));
+    serverOwners['srv-solo-close'] = 'user-carol';
+    const { ws: soloWs } = await connectAuthenticatedDaemon('srv-solo-close', db, env);
+    soloWs.emit('message', JSON.stringify({
+      type: ENTERPRISE_DELEGATION_MSG.RECEIPT,
+      dispatchId: 'disp-carol-1',
+      project: 'proj',
+      taskId: 'tsk_carol_1',
+      brainSession: 'deck_proj_brain',
+      executorSession: null,
+      auditorSession: null,
+    }));
+    await enteredSolo;
+    soloWs.emit('message', JSON.stringify({
+      type: ENTERPRISE_DELEGATION_MSG.RECEIPT,
+      dispatchId: 'disp-carol-2',
+      project: 'proj',
+      taskId: 'tsk_carol_2',
+      brainSession: 'deck_proj_brain',
+      executorSession: null,
+      auditorSession: null,
+    }));
+    soloWs.close();
+    releaseSolo();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(soloReceipts.map((r) => ({ dispatchId: r.dispatchId, userId: r.userId, serverId: r.serverId }))).toEqual([
+      { dispatchId: 'disp-carol-1', userId: 'user-carol', serverId: 'srv-solo-close' },
+      { dispatchId: 'disp-carol-2', userId: 'user-carol', serverId: 'srv-solo-close' },
+    ]);
   });
 });

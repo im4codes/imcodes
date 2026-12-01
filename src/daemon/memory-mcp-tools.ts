@@ -22,6 +22,13 @@ import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SES
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
 import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES } from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
+import {
+  ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
+  ENTERPRISE_DELEGATION_ATTR_SOURCE,
+  ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
+  buildEnterpriseDelegationIdempotencyKey,
+  isReservedEnterpriseDelegationKey,
+} from '../../shared/enterprise-delegation.js';
 import { installMcpErrorResultBoundary } from './mcp-error-result-boundary.js';
 import { withPairsLegacyTools } from './task-pairs/legacy-tools.js';
 import { SEND_COMMAND_DESCRIPTION, SEND_COMMAND_FIELD } from '../../shared/send-command-mode.js';
@@ -1887,20 +1894,9 @@ function savePairBrief(pair: NonNullable<ReturnType<typeof pairChecklistTarget>>
   return saved;
 }
 
-export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: MemoryMcpToolDeps = {}): Record<MemoryMcpToolName, MemoryMcpToolHandler> {
-  const participantSearchOptions: MemoryMcpSearchOptions | undefined = caller.isParticipantTurn
-    ? {
-      requireSharedMachineAuthority: true,
-      loadSharedMachineAuthority: async () => caller.participantAuthority ?? null,
-      ...(deps.memorySearchOptions ?? {}),
-    }
-    : deps.memorySearchOptions;
-  const searchMemory: MemoryMcpSearch = deps.searchMemory
-    ?? ((q) => searchMcpMemoryRecall(q, participantSearchOptions));
-  const listMemorySummaries: MemoryMcpListSummaries = deps.listMemorySummaries
-    ?? ((q) => listMcpMemorySummaries(q, participantSearchOptions));
+function createSendSessionsLoader(caller: McpRuntimeCaller, deps: MemoryMcpToolDeps): () => Promise<SessionRecord[]> {
   let lastGoodSendSessions: SessionRecord[] | null = null;
-  const sendSessions = async (): Promise<SessionRecord[]> => {
+  return async (): Promise<SessionRecord[]> => {
     // Keep the in-memory directory before disk refresh. A valid but stale
     // sessions.json snapshot can omit one live SDK/tmux session without being
     // empty or malformed; replacing the whole store made that target vanish
@@ -1923,6 +1919,423 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     }
     return selected;
   };
+}
+
+interface TrustedEnterpriseDelegationCreateContext {
+  dispatchId: string;
+}
+
+function createPairSupportHelpers(
+  caller: McpRuntimeCaller,
+  sendSessions: () => Promise<SessionRecord[]>,
+) {
+  const pairCallerContext = async (): Promise<
+    { status: 'ok'; project: string; sessions: SessionRecord[] } | { status: 'error'; result: ToolResult }
+  > => {
+    if (!caller.sessionName) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'bound caller session is unavailable') };
+    const sessions = await sendSessions();
+    const record = sessions.find((session) => session.name === caller.sessionName);
+    if (!record) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'live caller session is unavailable') };
+    const project = resolveEffectiveProjectName(record, sessions) ?? record.projectName;
+    if (!project) return { status: 'error', result: error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'caller project is unavailable') };
+    return { status: 'ok', project, sessions };
+  };
+
+  /** What the Brain can expect of a pair in this project: the supervision setting, whether the daemon watches it, and what that means. */
+  const supervisionFields = (project: string): { supervision: 'on' | 'off'; heartbeat: boolean; supervisionNote?: string } => {
+    const status = taskPairSupervisionStatus(project);
+    return { ...status, ...(status.heartbeat ? {} : { supervisionNote: TASK_PAIR_MANUAL_MODE_NOTE }) };
+  };
+
+  /** The pair's assigned sessions that are not a live participant right now (missing from the store, stopped, errored, no runtime), by name. */
+  const pairParticipantsNotLive = (state: { executor?: string; auditor?: string }): Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> => {
+    const problems: Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> = [];
+    for (const [role, session] of [['executor', state.executor], ['auditor', state.auditor]] as const) {
+      if (!session || session === TASK_PAIR_NO_AUDITOR) continue;
+      // Existing and restored sessions may restore their runtime lazily on the first delivery, so only existence and state are demanded here;
+      // a session this call created had its runtime verified when it was created.
+      const problem = pairSessionNotLiveReason(getSession(session), () => true);
+      if (problem) problems.push({ role, session, problem });
+    }
+    return problems;
+  };
+
+  const sessionNotLiveError = (taskId: string, problems: ReturnType<typeof pairParticipantsNotLive>, extra: Record<string, unknown> = {}): ToolResult => ({
+    ...error(
+      MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+      `session_not_live: ${problems.map((entry) => `${entry.role} ${entry.session}: ${entry.problem}`).join('; ')}`,
+    ),
+    failure: 'session_not_live',
+    taskId,
+    sessionsNotLive: problems,
+    ...extra,
+  });
+
+  /** A pair that was persisted but whose sessions turned out not to be live: cancelled (never left "dispatched" at a missing session), created sessions removed. */
+  const cancelPairNotLive = async (
+    project: string,
+    brainName: string,
+    taskId: string,
+    eventId: string,
+    problems: ReturnType<typeof pairParticipantsNotLive>,
+    created: readonly import('./task-pairs/session-creation.js').CreatedPairSession[],
+  ): Promise<ToolResult> => {
+    let cancelled = false;
+    try {
+      cancelled = !!taskPairService.applyMarker({
+        project, writer: brainName,
+        marker: { verb: 'CANCEL', knownVerb: 'CANCEL', taskId, attrs: {} },
+        source: 'mcp', eventId: `${eventId}:cancel-not-live`,
+      });
+    } catch (cancelError) {
+      logger.warn({ err: cancelError, taskId }, 'pair_create: could not cancel a pair whose sessions are not live');
+    }
+    await discardCreatedPairSessions(created);
+    return sessionNotLiveError(taskId, problems, { pairCancelled: cancelled, nothingDispatched: true });
+  };
+
+  const openPairParticipantConflict = (
+    sessionName: string,
+    currentTaskId: string,
+    dependencies: readonly string[] = [],
+  ): { taskId: string; status: string; role: 'executor' | 'auditor' } | undefined => {
+    const conflict = getTaskPairStore().findOpenPairParticipantConflict(sessionName, {
+      exceptTaskId: currentTaskId,
+      dependsOn: dependencies,
+    });
+    return conflict
+      ? { taskId: conflict.pair.state.taskId, status: conflict.pair.state.status, role: conflict.role }
+      : undefined;
+  };
+
+  const openPairReuseError = (
+    role: 'executor' | 'auditor',
+    sessionName: string,
+    conflict: { taskId: string; status: string; role: 'executor' | 'auditor' },
+  ): ToolResult => error(
+    MCP_ERROR_REASONS.VALIDATION_FAILED,
+    `${role} ${sessionName} is already assigned as ${conflict.role} in open pair ${conflict.taskId} (status: ${conflict.status}). Omit executor/auditor so the configured execution pool selects free idle sessions, or pick an idle session with inOpenPair=false.`,
+  );
+
+  const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
+    const store = getTaskPairStore();
+    if (store.getPair(project, taskId)?.state.status === 'queued') return [];
+    const prior = store.listEvents(project, taskId, 200)
+      .filter((event) => event.verb === TASK_PAIR_MCP_DELIVERY_EVENT && event.attrs.requestEventId === requestEventId);
+    const delivered = new Map(prior.map((event) => [event.attrs.role, event.attrs.status]));
+    const retryRoles = new Set<'executor' | 'auditor'>();
+    for (const role of ['executor', 'auditor'] as const) {
+      const status = delivered.get(role);
+      if (!status || (status !== 'sent' && status !== 'queued' && status !== 'skipped_pending')) retryRoles.add(role);
+    }
+    if (retryRoles.size === 0) return [];
+    const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
+    for (const receipt of receipts) {
+      store.recordEvent({
+        id: `${requestEventId}:delivery:${receipt.role}`,
+        project, taskId, writer: 'daemon', role: receipt.role,
+        verb: TASK_PAIR_MCP_DELIVERY_EVENT,
+        attrs: { requestEventId, role: receipt.role, target: receipt.target, status: receipt.status },
+        effect: receipt.status, unusual: receipt.status === 'failed' || receipt.status === 'no_session',
+        source: 'mcp', at: Date.now(),
+      });
+    }
+    // Each receipt says whether the target is a live session right now, so "queued" can never be read as "a session is there".
+    return receipts.map((receipt) => ({ ...receipt, live: !pairSessionNotLiveReason(getSession(receipt.target), () => true) }));
+  };
+
+  const executePairCreate = async (
+    input: unknown,
+    trustedDelegation?: TrustedEnterpriseDelegationCreateContext,
+  ): Promise<ToolResult> => {
+    const context = await pairCallerContext();
+    if (context.status === 'error') return context.result;
+    if (!caller.sessionName || projectBrainSession(context.project) !== caller.sessionName) {
+      return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_create requires the authoritative project Brain');
+    }
+    // Supervision mode never gates a manual pair: only a project without a Brain session cannot run one.
+    if (!isTaskPairsAvailable(context.project)) {
+      return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
+    }
+    const brainName = caller.sessionName;
+    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'idempotencyKey', 'dependsOn']);
+    const executorArg = stringArg(args, 'executor');
+    const workspaceArg = stringArg(args, 'workspace');
+    // An unknown value is refused before anything is created or persisted.
+    if (workspaceArg !== undefined && !isTaskPairWorkspaceRequest(workspaceArg)) {
+      return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `workspace must be one of ${TASK_PAIR_WORKSPACE_REQUESTS.join(', ')} (got "${workspaceArg}"). ${TASK_PAIR_WORKSPACE_PICK_GUIDANCE}`);
+    }
+    const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
+    const brief = stringArg(args, 'brief');
+    if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
+    const auditorArg = stringArg(args, 'auditor');
+    const auditorModelArg = stringArg(args, 'auditorModel');
+    if ((auditorArg !== undefined && auditorArg === executorArg) || (executorArg && executorArg === caller.sessionName) || (auditorArg && auditorArg !== TASK_PAIR_NO_AUDITOR && auditorArg === caller.sessionName)) {
+      return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct');
+    }
+    const rawIdempotencyKey = stringArg(args, 'idempotencyKey');
+    const rawTaskId = stringArg(args, 'taskId');
+    if (!trustedDelegation) {
+      if (isReservedEnterpriseDelegationKey(rawIdempotencyKey) || isReservedEnterpriseDelegationKey(rawTaskId)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'ee_dispatch: key prefix is reserved for trusted enterprise delegation');
+      }
+    } else {
+      const dispatchId = trustedDelegation.dispatchId.trim();
+      const expectedKey = buildEnterpriseDelegationIdempotencyKey(dispatchId);
+      if (!dispatchId || rawIdempotencyKey !== expectedKey || isReservedEnterpriseDelegationKey(rawTaskId)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'invalid trusted enterprise delegation provenance parameters');
+      }
+    }
+    const trustedEventAttrs: Record<string, string> | undefined = trustedDelegation
+      ? {
+          [ENTERPRISE_DELEGATION_ATTR_SOURCE]: ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
+          [ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID]: trustedDelegation.dispatchId.trim(),
+        }
+      : undefined;
+    const idempotencyKey = rawIdempotencyKey;
+    const taskId = rawTaskId
+      ?? taskPairService.mintTaskId(context.project, idempotencyKey ? `${caller.sessionName}\0${idempotencyKey}` : undefined);
+    let dependencies: string[] = [];
+    try { if (args.dependsOn !== undefined) dependencies = validatePairDependencies(context.project, taskId, args.dependsOn); } catch (err) { return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'invalid dependencies'); }
+    const eventId = `mcp:pair-create:${context.project}:${idempotencyKey ?? taskId}`;
+    const store = getTaskPairStore();
+    if (store.hasEvent(eventId)) {
+      if (trustedDelegation) {
+        const existingEvent = store.getEventById(eventId);
+        if (
+          !existingEvent
+          || existingEvent.taskId !== taskId
+          || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_SOURCE] !== ENTERPRISE_DELEGATION_TRUSTED_SOURCE
+          || existingEvent.attrs?.[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID] !== trustedDelegation.dispatchId.trim()
+        ) {
+          return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'existing creation event lacks trusted enterprise delegation provenance');
+        }
+      }
+      const replay = store.getPair(context.project, taskId);
+      if (!replay) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair create replay has no persisted pair');
+      // A replay never reports success for a pair that was cancelled, or whose sessions are gone: it says so, by name.
+      if (replay.state.status === 'cancelled') {
+        return { ...error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'this pair_create was cancelled (its sessions were not live); retry with a new idempotencyKey'), failure: 'pair_cancelled', taskId, nothingDispatched: true };
+      }
+      const replayProblems = isTerminalTaskPairStatus(replay.state.status) ? [] : pairParticipantsNotLive(replay.state);
+      if (replayProblems.length > 0) return sessionNotLiveError(taskId, replayProblems, { idempotentReplay: true });
+      captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+      const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
+      return { status: 'ok', taskId, idempotentReplay: true, state: replay.state.status, ...supervisionFields(context.project), deliveries };
+    }
+    if (store.getPair(context.project, taskId)) {
+      return error(MCP_ERROR_REASONS.REVISION_CONFLICT, 'taskId already belongs to a different persisted pair; use its existing lifecycle');
+    }
+    const isUnauditedPairCreate = auditorArg === TASK_PAIR_NO_AUDITOR
+      || (!auditorArg && auditorModelArg === TASK_PAIR_NO_AUDITOR);
+    if (!isUnauditedPairCreate && !hasAuditedPairChecklistItem(brief)) {
+      return error(
+        MCP_ERROR_REASONS.VALIDATION_FAILED,
+        'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
+      );
+    }
+    return runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
+      const title = stringArg(args, 'title');
+      const executorModel = stringArg(args, 'executorModel');
+      const auditorModel = auditorModelArg;
+      const executionPool = stringArg(args, 'executionPool') as 'primary' | 'economy' | undefined;
+      for (const [role, named] of [['executor', executorArg], ['auditor', auditorArg]] as const) {
+        if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
+        const conflict = openPairParticipantConflict(named, taskId, dependencies);
+        if (conflict) return openPairReuseError(role, named, conflict);
+      }
+      // Settle every role the caller did not name: reuse idle sessions, or create the missing ones (the no-pool default rule, or an
+      // explicit createExecutor/createAuditor). Failure creates nothing and persists nothing.
+      const ensured = await ensurePairSessions({
+        brain: brainName, project: context.project, taskId, title, dependsOn: dependencies,
+        executor: executorArg, auditor: auditorArg, executorModel, auditorModel,
+        createExecutor: createSpecArg(args, 'createExecutor'), createAuditor: createSpecArg(args, 'createAuditor'),
+      });
+      if (!ensured.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `pair_create did nothing: ${ensured.error}`);
+      // From here on every failure removes the sessions this call created: nothing is persisted, so nothing may be left behind.
+      const abort = async (result: ToolResult): Promise<ToolResult> => { await discardCreatedPairSessions(ensured.created); return result; };
+      const executor = executorArg ?? ensured.executor;
+      const auditor = auditorArg ?? ensured.auditor;
+      if ((auditor !== undefined && auditor === executor) || (executor && executor === brainName) || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && auditor === brainName)) {
+        return abort(error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct'));
+      }
+      for (const [role, named] of [['executor', executor], ['auditor', auditor]] as const) {
+        if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
+        const conflict = openPairParticipantConflict(named, taskId, dependencies);
+        if (conflict) return abort(openPairReuseError(role, named, conflict));
+      }
+      const byName = new Map(context.sessions.map((session) => [session.name, getSession(session.name) ?? session]));
+      for (const entry of ensured.created) { const record = getSession(entry.session); if (record) byName.set(entry.session, record); }
+      const executorRecord = executor ? byName.get(executor) : undefined;
+      if (executor) {
+        if (!executorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'executor session not found'));
+        if (executorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'executor is outside the caller project'));
+        if (executorRecord.state === 'stopped' || executorRecord.state === 'error') {
+          return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `executor is ${executorRecord.state}`));
+        }
+      }
+      if (auditor && auditor !== TASK_PAIR_NO_AUDITOR) {
+        const auditorRecord = byName.get(auditor);
+        if (!auditorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'auditor session not found'));
+        if (auditorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'auditor is outside the caller project'));
+        if (auditorRecord.state === 'stopped' || auditorRecord.state === 'error') {
+          return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `auditor is ${auditorRecord.state}`));
+        }
+      }
+      const busyTarget = executorRecord?.state === 'running'
+        || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && byName.get(auditor)?.state === 'running');
+      const transition = dependencies.length > 0 || busyTarget || !executor || !auditor
+        ? taskPairService.applyMarker({
+            project: context.project,
+            writer: brainName,
+            ...(dependencies.length ? { initialScheduling: initialPairWait(brainName, dependencies) } : {}),
+            marker: {
+              verb: 'QUEUE', knownVerb: 'QUEUE', taskId,
+              attrs: {
+                ...(executor ? { executor } : {}),
+                ...(auditor ? { auditor } : {}),
+                ...(title ? { title } : {}),
+                ...(executorModel ? { executormodel: executorModel } : {}),
+                ...(auditorModel ? { auditormodel: auditorModel } : {}),
+                ...(executionPool ? { pool: executionPool } : {}),
+                ...(workspaceRequest !== 'auto' ? { workspace: workspaceRequest } : {}),
+              },
+              brief,
+            },
+            source: 'mcp', eventId,
+            ...(trustedEventAttrs ? { trustedEventAttrs } : {}),
+          })
+        : taskPairService.implicitDispatch({
+            project: context.project,
+            sender: brainName,
+            target: executor,
+            taskId,
+            auditor,
+            title,
+            titleExplicit: args.title !== undefined,
+            executorModel,
+            auditorModel,
+            executionPool,
+            workspace: workspaceRequest,
+            brief,
+            hasObjective: true,
+            structuredPairCreate: true,
+            eventId,
+            suppressAutomaticBrief: true,
+            ...(trustedEventAttrs ? { trustedEventAttrs } : {}),
+          });
+      // Any unsettled role (executor or auditor) starts through the queue right away so the pool or no-pool default picks it.
+      const persistedBeforeDelivery = store.getPair(context.project, taskId);
+      if (transition && persistedBeforeDelivery) {
+        captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
+      }
+      if (dependencies.length) await taskPairAutomation.reconcileSuspensions();
+      if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) await taskPairAutomation.runQueue(context.project, brainName);
+      const stored = store.getPair(context.project, taskId);
+      if (!transition || !stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
+      // The gate between "persisted" and "dispatched": every assigned session is verified live NOW (it exists, is not stopped/errored,
+      // a transport session has its runtime), and only then does a brief go out. A miss cancels the pair and says which session.
+      const beforeDelivery = store.getPair(context.project, taskId) ?? stored;
+      if (beforeDelivery.state.status !== 'queued') {
+        const problems = pairParticipantsNotLive(beforeDelivery.state);
+        if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created);
+      }
+      const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
+      const unreachable = deliveries.filter((receipt) => receipt.status === 'no_session');
+      if (unreachable.length > 0) {
+        return cancelPairNotLive(context.project, brainName, taskId, eventId, unreachable.map((receipt) => ({ role: receipt.role, session: receipt.target, problem: 'the session does not exist' })), ensured.created);
+      }
+      const latest = store.getPair(context.project, taskId) ?? stored;
+      const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
+      return {
+        status: 'ok', taskId, idempotentReplay: false, created: transition.effect === 'created', state: latest.state.status,
+        workspace: { requested: latest.state.workspaceKind ?? 'auto', note: taskPairWorkspaceCreateNote(latest.state.workspaceKind ?? 'auto') },
+        ...supervisionFields(context.project), executionSelection, deliveries,
+      };
+    });
+  };
+
+  return {
+    pairCallerContext,
+    supervisionFields,
+    pairParticipantsNotLive,
+    sessionNotLiveError,
+    cancelPairNotLive,
+    openPairParticipantConflict,
+    openPairReuseError,
+    deliverStructuredPairBriefs,
+    executePairCreate,
+  };
+}
+
+/**
+ * Trusted internal TS-only entry point for WS `enterprise.delegation`.
+ * Never exposed on MCP tool handlers or schemas; injects reserved trusted provenance attrs
+ * into the persisted pair creation event inside the atomic creation transaction.
+ */
+export async function createTrustedEnterpriseDelegationPair(
+  caller: McpRuntimeCaller,
+  deps: MemoryMcpToolDeps,
+  input: {
+    dispatchId: string;
+    taskId?: string;
+    title?: string;
+    brief: string;
+    workspace?: string;
+    executor?: string;
+    auditor?: string;
+    executorModel?: string;
+    auditorModel?: string;
+    executionPool?: 'primary' | 'economy';
+  },
+): Promise<ToolResult> {
+  const dispatchId = input.dispatchId.trim();
+  if (!dispatchId) {
+    return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'dispatchId is required');
+  }
+  const sendSessions = createSendSessionsLoader(caller, deps);
+  const { executePairCreate } = createPairSupportHelpers(caller, sendSessions);
+  return executePairCreate(
+    {
+      title: input.title,
+      brief: input.brief,
+      idempotencyKey: buildEnterpriseDelegationIdempotencyKey(dispatchId),
+      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
+      ...(input.executor !== undefined ? { executor: input.executor } : {}),
+      ...(input.auditor !== undefined ? { auditor: input.auditor } : {}),
+      ...(input.executorModel !== undefined ? { executorModel: input.executorModel } : {}),
+      ...(input.auditorModel !== undefined ? { auditorModel: input.auditorModel } : {}),
+      ...(input.executionPool !== undefined ? { executionPool: input.executionPool } : {}),
+    },
+    { dispatchId },
+  );
+}
+
+export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: MemoryMcpToolDeps = {}): Record<MemoryMcpToolName, MemoryMcpToolHandler> {
+  const participantSearchOptions: MemoryMcpSearchOptions | undefined = caller.isParticipantTurn
+    ? {
+      requireSharedMachineAuthority: true,
+      loadSharedMachineAuthority: async () => caller.participantAuthority ?? null,
+      ...(deps.memorySearchOptions ?? {}),
+    }
+    : deps.memorySearchOptions;
+  const searchMemory: MemoryMcpSearch = deps.searchMemory
+    ?? ((q) => searchMcpMemoryRecall(q, participantSearchOptions));
+  const listMemorySummaries: MemoryMcpListSummaries = deps.listMemorySummaries
+    ?? ((q) => listMcpMemorySummaries(q, participantSearchOptions));
+  const sendSessions = createSendSessionsLoader(caller, deps);
+  const {
+    pairCallerContext,
+    supervisionFields,
+    pairParticipantsNotLive,
+    sessionNotLiveError,
+    cancelPairNotLive,
+    openPairParticipantConflict,
+    openPairReuseError,
+    deliverStructuredPairBriefs,
+    executePairCreate,
+  } = createPairSupportHelpers(caller, sendSessions);
   const sendDepsWithSessions = (sessions: SessionRecord[], extra: Partial<SendToolDeps> = {}): SendToolDeps => ({
     ...deps.sendDeps,
     ...extra,
@@ -1942,17 +2355,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       return combined;
     },
   });
-  const pairCallerContext = async (): Promise<
-    { status: 'ok'; project: string; sessions: SessionRecord[] } | { status: 'error'; result: ToolResult }
-  > => {
-    if (!caller.sessionName) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'bound caller session is unavailable') };
-    const sessions = await sendSessions();
-    const record = sessions.find((session) => session.name === caller.sessionName);
-    if (!record) return { status: 'error', result: error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'live caller session is unavailable') };
-    const project = resolveEffectiveProjectName(record, sessions) ?? record.projectName;
-    if (!project) return { status: 'error', result: error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'caller project is unavailable') };
-    return { status: 'ok', project, sessions };
-  };
   const structuredPairLifecycleEventId = (
     project: string,
     taskId: string,
@@ -2073,103 +2475,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       waitingReason: state.flags.includes('waiting_for_capacity') ? (state.capacityWaitReason ?? null) : null,
     };
   };
-  /** What the Brain can expect of a pair in this project: the supervision setting, whether the daemon watches it, and what that means. */
-  const supervisionFields = (project: string): { supervision: 'on' | 'off'; heartbeat: boolean; supervisionNote?: string } => {
-    const status = taskPairSupervisionStatus(project);
-    return { ...status, ...(status.heartbeat ? {} : { supervisionNote: TASK_PAIR_MANUAL_MODE_NOTE }) };
-  };
-  /** The pair's assigned sessions that are not a live participant right now (missing from the store, stopped, errored, no runtime), by name. */
-  const pairParticipantsNotLive = (state: { executor?: string; auditor?: string }): Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> => {
-    const problems: Array<{ role: 'executor' | 'auditor'; session: string; problem: string }> = [];
-    for (const [role, session] of [['executor', state.executor], ['auditor', state.auditor]] as const) {
-      if (!session || session === TASK_PAIR_NO_AUDITOR) continue;
-      // Existing and restored sessions may restore their runtime lazily on the first delivery, so only existence and state are demanded here;
-      // a session this call created had its runtime verified when it was created.
-      const problem = pairSessionNotLiveReason(getSession(session), () => true);
-      if (problem) problems.push({ role, session, problem });
-    }
-    return problems;
-  };
-  const sessionNotLiveError = (taskId: string, problems: ReturnType<typeof pairParticipantsNotLive>, extra: Record<string, unknown> = {}): ToolResult => ({
-    ...error(
-      MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
-      `session_not_live: ${problems.map((entry) => `${entry.role} ${entry.session}: ${entry.problem}`).join('; ')}`,
-    ),
-    failure: 'session_not_live',
-    taskId,
-    sessionsNotLive: problems,
-    ...extra,
-  });
-  /** A pair that was persisted but whose sessions turned out not to be live: cancelled (never left "dispatched" at a missing session), created sessions removed. */
-  const cancelPairNotLive = async (
-    project: string,
-    brainName: string,
-    taskId: string,
-    eventId: string,
-    problems: ReturnType<typeof pairParticipantsNotLive>,
-    created: readonly import('./task-pairs/session-creation.js').CreatedPairSession[],
-  ): Promise<ToolResult> => {
-    let cancelled = false;
-    try {
-      cancelled = !!taskPairService.applyMarker({
-        project, writer: brainName,
-        marker: { verb: 'CANCEL', knownVerb: 'CANCEL', taskId, attrs: {} },
-        source: 'mcp', eventId: `${eventId}:cancel-not-live`,
-      });
-    } catch (cancelError) {
-      logger.warn({ err: cancelError, taskId }, 'pair_create: could not cancel a pair whose sessions are not live');
-    }
-    await discardCreatedPairSessions(created);
-    return sessionNotLiveError(taskId, problems, { pairCancelled: cancelled, nothingDispatched: true });
-  };
-  const openPairParticipantConflict = (
-    sessionName: string,
-    currentTaskId: string,
-    dependencies: readonly string[] = [],
-  ): { taskId: string; status: string; role: 'executor' | 'auditor' } | undefined => {
-    const conflict = getTaskPairStore().findOpenPairParticipantConflict(sessionName, {
-      exceptTaskId: currentTaskId,
-      dependsOn: dependencies,
-    });
-    return conflict
-      ? { taskId: conflict.pair.state.taskId, status: conflict.pair.state.status, role: conflict.role }
-      : undefined;
-  };
-  const openPairReuseError = (
-    role: 'executor' | 'auditor',
-    sessionName: string,
-    conflict: { taskId: string; status: string; role: 'executor' | 'auditor' },
-  ): ToolResult => error(
-    MCP_ERROR_REASONS.VALIDATION_FAILED,
-    `${role} ${sessionName} is already assigned as ${conflict.role} in open pair ${conflict.taskId} (status: ${conflict.status}). Omit executor/auditor so the configured execution pool selects free idle sessions, or pick an idle session with inOpenPair=false.`,
-  );
-  const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
-    const store = getTaskPairStore();
-    if (store.getPair(project, taskId)?.state.status === 'queued') return [];
-    const prior = store.listEvents(project, taskId, 200)
-      .filter((event) => event.verb === TASK_PAIR_MCP_DELIVERY_EVENT && event.attrs.requestEventId === requestEventId);
-    const delivered = new Map(prior.map((event) => [event.attrs.role, event.attrs.status]));
-    const retryRoles = new Set<'executor' | 'auditor'>();
-    for (const role of ['executor', 'auditor'] as const) {
-      const status = delivered.get(role);
-      if (!status || (status !== 'sent' && status !== 'queued' && status !== 'skipped_pending')) retryRoles.add(role);
-    }
-    if (retryRoles.size === 0) return [];
-    const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
-    for (const receipt of receipts) {
-      store.recordEvent({
-        id: `${requestEventId}:delivery:${receipt.role}`,
-        project, taskId, writer: 'daemon', role: receipt.role,
-        verb: TASK_PAIR_MCP_DELIVERY_EVENT,
-        attrs: { requestEventId, role: receipt.role, target: receipt.target, status: receipt.status },
-        effect: receipt.status, unusual: receipt.status === 'failed' || receipt.status === 'no_session',
-        source: 'mcp', at: Date.now(),
-      });
-    }
-    // Each receipt says whether the target is a live session right now, so "queued" can never be read as "a session is there".
-    return receipts.map((receipt) => ({ ...receipt, live: !pairSessionNotLiveReason(getSession(receipt.target), () => true) }));
-  };
-  // Orchestrated path is the production wiring; the legacy `getMemorySources`
+    // Orchestrated path is the production wiring; the legacy `getMemorySources`
   // dep is retained for tests that only want to verify the local SQLite
   // branch without involving cache/cloud resolution.
   const orchestrator = deps.getMemorySourcesOrchestrator
@@ -4089,181 +4395,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (!Number.isInteger(limit) || limit < 1 || limit > max) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `limit must be 1..${max}`);
       return { status: 'ok', taskIds, requested: limit, decisions: getTaskPairStore().listDecisions(context.project, taskIds, limit) };
     },
-    [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: async (input) => {
-      const context = await pairCallerContext();
-      if (context.status === 'error') return context.result;
-      if (!caller.sessionName || projectBrainSession(context.project) !== caller.sessionName) {
-        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'pair_create requires the authoritative project Brain');
-      }
-      // Supervision mode never gates a manual pair: only a project without a Brain session cannot run one.
-      if (!isTaskPairsAvailable(context.project)) {
-        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
-      }
-      const brainName = caller.sessionName;
-      const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'idempotencyKey', 'dependsOn']);
-      const executorArg = stringArg(args, 'executor');
-      const workspaceArg = stringArg(args, 'workspace');
-      // An unknown value is refused before anything is created or persisted.
-      if (workspaceArg !== undefined && !isTaskPairWorkspaceRequest(workspaceArg)) {
-        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `workspace must be one of ${TASK_PAIR_WORKSPACE_REQUESTS.join(', ')} (got "${workspaceArg}"). ${TASK_PAIR_WORKSPACE_PICK_GUIDANCE}`);
-      }
-      const workspaceRequest: TaskPairWorkspaceRequest = workspaceArg ?? 'auto';
-      const brief = stringArg(args, 'brief');
-      if (!brief) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'brief is required');
-      const auditorArg = stringArg(args, 'auditor');
-      const auditorModelArg = stringArg(args, 'auditorModel');
-      if ((auditorArg !== undefined && auditorArg === executorArg) || (executorArg && executorArg === caller.sessionName) || (auditorArg && auditorArg !== TASK_PAIR_NO_AUDITOR && auditorArg === caller.sessionName)) {
-        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct');
-      }
-      const idempotencyKey = stringArg(args, 'idempotencyKey');
-      const taskId = stringArg(args, 'taskId')
-        ?? taskPairService.mintTaskId(context.project, idempotencyKey ? `${caller.sessionName}\0${idempotencyKey}` : undefined);
-      let dependencies: string[] = [];
-      try { if (args.dependsOn !== undefined) dependencies = validatePairDependencies(context.project, taskId, args.dependsOn); } catch (err) { return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'invalid dependencies'); }
-      const eventId = `mcp:pair-create:${context.project}:${idempotencyKey ?? taskId}`;
-      const store = getTaskPairStore();
-      if (store.hasEvent(eventId)) {
-        const replay = store.getPair(context.project, taskId);
-        if (!replay) return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair create replay has no persisted pair');
-        // A replay never reports success for a pair that was cancelled, or whose sessions are gone: it says so, by name.
-        if (replay.state.status === 'cancelled') {
-          return { ...error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'this pair_create was cancelled (its sessions were not live); retry with a new idempotencyKey'), failure: 'pair_cancelled', taskId, nothingDispatched: true };
-        }
-        const replayProblems = isTerminalTaskPairStatus(replay.state.status) ? [] : pairParticipantsNotLive(replay.state);
-        if (replayProblems.length > 0) return sessionNotLiveError(taskId, replayProblems, { idempotentReplay: true });
-        captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-        const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
-        return { status: 'ok', taskId, idempotentReplay: true, state: replay.state.status, ...supervisionFields(context.project), deliveries };
-      }
-      if (store.getPair(context.project, taskId)) {
-        return error(MCP_ERROR_REASONS.REVISION_CONFLICT, 'taskId already belongs to a different persisted pair; use its existing lifecycle');
-      }
-      const isUnauditedPairCreate = auditorArg === TASK_PAIR_NO_AUDITOR
-        || (!auditorArg && auditorModelArg === TASK_PAIR_NO_AUDITOR);
-      if (!isUnauditedPairCreate && !hasAuditedPairChecklistItem(brief)) {
-        return error(
-          MCP_ERROR_REASONS.VALIDATION_FAILED,
-          'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
-        );
-      }
-      return runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
-        const title = stringArg(args, 'title');
-        const executorModel = stringArg(args, 'executorModel');
-        const auditorModel = auditorModelArg;
-        const executionPool = stringArg(args, 'executionPool') as 'primary' | 'economy' | undefined;
-        for (const [role, named] of [['executor', executorArg], ['auditor', auditorArg]] as const) {
-          if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
-          const conflict = openPairParticipantConflict(named, taskId, dependencies);
-          if (conflict) return openPairReuseError(role, named, conflict);
-        }
-        // Settle every role the caller did not name: reuse idle sessions, or create the missing ones (the no-pool default rule, or an
-        // explicit createExecutor/createAuditor). Failure creates nothing and persists nothing.
-        const ensured = await ensurePairSessions({
-          brain: brainName, project: context.project, taskId, title, dependsOn: dependencies,
-          executor: executorArg, auditor: auditorArg, executorModel, auditorModel,
-          createExecutor: createSpecArg(args, 'createExecutor'), createAuditor: createSpecArg(args, 'createAuditor'),
-        });
-        if (!ensured.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `pair_create did nothing: ${ensured.error}`);
-        // From here on every failure removes the sessions this call created: nothing is persisted, so nothing may be left behind.
-        const abort = async (result: ToolResult): Promise<ToolResult> => { await discardCreatedPairSessions(ensured.created); return result; };
-        const executor = executorArg ?? ensured.executor;
-        const auditor = auditorArg ?? ensured.auditor;
-        if ((auditor !== undefined && auditor === executor) || (executor && executor === brainName) || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && auditor === brainName)) {
-          return abort(error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'executor, auditor, and Brain must be distinct'));
-        }
-        for (const [role, named] of [['executor', executor], ['auditor', auditor]] as const) {
-          if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
-          const conflict = openPairParticipantConflict(named, taskId, dependencies);
-          if (conflict) return abort(openPairReuseError(role, named, conflict));
-        }
-        const byName = new Map(context.sessions.map((session) => [session.name, getSession(session.name) ?? session]));
-        for (const entry of ensured.created) { const record = getSession(entry.session); if (record) byName.set(entry.session, record); }
-        const executorRecord = executor ? byName.get(executor) : undefined;
-        if (executor) {
-          if (!executorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'executor session not found'));
-          if (executorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'executor is outside the caller project'));
-          if (executorRecord.state === 'stopped' || executorRecord.state === 'error') {
-            return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `executor is ${executorRecord.state}`));
-          }
-        }
-        if (auditor && auditor !== TASK_PAIR_NO_AUDITOR) {
-          const auditorRecord = byName.get(auditor);
-          if (!auditorRecord) return abort(error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'auditor session not found'));
-          if (auditorRecord.projectName !== context.project) return abort(error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'auditor is outside the caller project'));
-          if (auditorRecord.state === 'stopped' || auditorRecord.state === 'error') {
-            return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `auditor is ${auditorRecord.state}`));
-          }
-        }
-        const busyTarget = executorRecord?.state === 'running'
-          || (auditor && auditor !== TASK_PAIR_NO_AUDITOR && byName.get(auditor)?.state === 'running');
-        const transition = dependencies.length > 0 || busyTarget || !executor || !auditor
-          ? taskPairService.applyMarker({
-              project: context.project,
-              writer: brainName,
-              ...(dependencies.length ? { initialScheduling: initialPairWait(brainName, dependencies) } : {}),
-              marker: {
-                verb: 'QUEUE', knownVerb: 'QUEUE', taskId,
-                attrs: {
-                  ...(executor ? { executor } : {}),
-                  ...(auditor ? { auditor } : {}),
-                  ...(title ? { title } : {}),
-                  ...(executorModel ? { executormodel: executorModel } : {}),
-                  ...(auditorModel ? { auditormodel: auditorModel } : {}),
-                  ...(executionPool ? { pool: executionPool } : {}),
-                  ...(workspaceRequest !== 'auto' ? { workspace: workspaceRequest } : {}),
-                },
-                brief,
-              },
-              source: 'mcp', eventId,
-            })
-          : taskPairService.implicitDispatch({
-              project: context.project,
-              sender: brainName,
-              target: executor,
-              taskId,
-              auditor,
-              title,
-              titleExplicit: args.title !== undefined,
-              executorModel,
-              auditorModel,
-              executionPool,
-              workspace: workspaceRequest,
-              brief,
-              hasObjective: true,
-              structuredPairCreate: true,
-              eventId,
-              suppressAutomaticBrief: true,
-            });
-        // Any unsettled role (executor or auditor) starts through the queue right away so the pool or no-pool default picks it.
-        const persistedBeforeDelivery = store.getPair(context.project, taskId);
-        if (transition && persistedBeforeDelivery) {
-          captureTaskPairCallerAuthority(context.project, taskId, caller.sessionName, { caller });
-        }
-        if (dependencies.length) await taskPairAutomation.reconcileSuspensions();
-        if ((!executor || !auditor) && dependencies.length === 0 && !busyTarget && transition) await taskPairAutomation.runQueue(context.project, brainName);
-        const stored = store.getPair(context.project, taskId);
-        if (!transition || !stored) return abort(error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'pair creation was not persisted'));
-        // The gate between "persisted" and "dispatched": every assigned session is verified live NOW (it exists, is not stopped/errored,
-        // a transport session has its runtime), and only then does a brief go out. A miss cancels the pair and says which session.
-        const beforeDelivery = store.getPair(context.project, taskId) ?? stored;
-        if (beforeDelivery.state.status !== 'queued') {
-          const problems = pairParticipantsNotLive(beforeDelivery.state);
-          if (problems.length > 0) return cancelPairNotLive(context.project, brainName, taskId, eventId, problems, ensured.created);
-        }
-        const deliveries = await deliverStructuredPairBriefs(context.project, taskId, eventId);
-        const unreachable = deliveries.filter((receipt) => receipt.status === 'no_session');
-        if (unreachable.length > 0) {
-          return cancelPairNotLive(context.project, brainName, taskId, eventId, unreachable.map((receipt) => ({ role: receipt.role, session: receipt.target, problem: 'the session does not exist' })), ensured.created);
-        }
-        const latest = store.getPair(context.project, taskId) ?? stored;
-        const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
-        return {
-          status: 'ok', taskId, idempotentReplay: false, created: transition.effect === 'created', state: latest.state.status,
-          workspace: { requested: latest.state.workspaceKind ?? 'auto', note: taskPairWorkspaceCreateNote(latest.state.workspaceKind ?? 'auto') },
-          ...supervisionFields(context.project), executionSelection, deliveries,
-        };
-      });
-    },
+    [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: async (input) => executePairCreate(input),
     [MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]: async (input) => {
       const context = await pairCallerContext();
       if (context.status === 'error') return context.result;
@@ -4273,11 +4405,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const args = pickAllowedMcpArgs(input, ['taskId', 'idempotencyKey']);
       const taskId = stringArg(args, 'taskId');
       if (!taskId) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'taskId is required');
+      const idempotencyKey = stringArg(args, 'idempotencyKey');
+      if (isReservedEnterpriseDelegationKey(idempotencyKey) || isReservedEnterpriseDelegationKey(taskId)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'ee_dispatch: key prefix is reserved for trusted enterprise delegation');
+      }
       const store = getTaskPairStore();
       const stored = store.getPair(context.project, taskId);
       if (!stored || stored.state.brain !== caller.sessionName) return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'queued task pair not found');
       if (isTerminalTaskPairStatus(stored.state.status)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `cannot dispatch terminal pair (${stored.state.status})`);
-      const idempotencyKey = stringArg(args, 'idempotencyKey');
       const eventId = `mcp:pair-dispatch:${context.project}:${idempotencyKey ?? taskId}`;
       if (store.hasEvent(eventId)) {
         const replay = store.getPair(context.project, taskId);

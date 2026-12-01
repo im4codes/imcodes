@@ -3,8 +3,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { handleEnterpriseDelegation } from '../../../src/daemon/enterprise-delegation-handler.js';
+import { createMemoryMcpToolHandlers } from '../../../src/daemon/memory-mcp-tools.js';
+import { resolveSessionMcpCallerContext } from '../../../src/daemon/memory-mcp-caller-context.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
 import { setPairSessionCreationDepsForTests } from '../../../src/daemon/task-pairs/session-creation.js';
+import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { setTaskPairWorkspaceDepsForTests } from '../../../src/daemon/task-pairs/workspace.js';
 import {
   getTaskPairStore,
@@ -13,13 +16,19 @@ import {
 } from '../../../src/daemon/task-pairs/store.js';
 import { removeSession, upsertSession, type SessionRecord } from '../../../src/store/session-store.js';
 import {
+  ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
+  ENTERPRISE_DELEGATION_ATTR_SOURCE,
   ENTERPRISE_DELEGATION_MSG,
+  ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
+  buildEnterpriseDelegationIdempotencyKey,
   buildEnterpriseDelegationPairCreateEventId,
 } from '../../../shared/enterprise-delegation.js';
+import { MEMORY_MCP_TOOL_NAMES } from '../../../shared/memory-mcp-contracts.js';
 
 const PROJECT = 'ee-delegation-proj';
 const BRAIN = 'deck_ee_deleg_brain';
 const EXEC = 'deck_sub_ee_deleg_exec';
+const EXEC2 = 'deck_sub_ee_deleg_exec2';
 const AUD = 'deck_sub_ee_deleg_aud';
 
 function session(name: string, role: SessionRecord['role'], state: SessionRecord['state'], projectDir: string): SessionRecord {
@@ -45,7 +54,7 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
   afterEach(() => {
     setPairDeps(undefined);
     setTaskPairStoreForTests(undefined);
-    for (const s of [BRAIN, EXEC, AUD]) removeSession(s);
+    for (const s of [BRAIN, EXEC, EXEC2, AUD]) removeSession(s);
     while (dirs.length) {
       const dir = dirs.pop()!;
       rmSync(dir, { recursive: true, force: true });
@@ -142,7 +151,7 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
           },
         },
         serverLink,
-        { listSessions: () => sessions, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
+        { listSessions: () => sessions, hasRuntime: () => true, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
       );
 
       if (!firstOutcome.ok) throw new Error(`expected ok outcome, got: ${JSON.stringify(firstOutcome)}`);
@@ -209,7 +218,7 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
           },
         },
         serverLink,
-        { listSessions: () => sessions, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
+        { listSessions: () => sessions, hasRuntime: () => true, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
       );
 
       expect(replayOutcome).toEqual({
@@ -218,6 +227,9 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
         project: PROJECT,
         eventId: expectedEventId,
       });
+      const persistedEvent = store2.getEventById(expectedEventId);
+      expect(persistedEvent?.attrs[ENTERPRISE_DELEGATION_ATTR_SOURCE]).toBe(ENTERPRISE_DELEGATION_TRUSTED_SOURCE);
+      expect(persistedEvent?.attrs[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID]).toBe(dispatchId);
       expect(sentFrames).toHaveLength(1);
       expect(sentFrames[0]?.taskId).toBe(firstOutcome.taskId);
       // Only two physical pairs in store2 (the seeded unrelated pair + the 1 created pair)
@@ -251,7 +263,11 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
         serverLink,
         { listSessions: () => [stoppedBrain], projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
       );
-      expect(stoppedRes).toEqual({ ok: false, reason: 'target_brain_not_live' });
+      expect(stoppedRes).toEqual({
+        ok: false,
+        reason: 'target_brain_not_live',
+        detail: 'the session is stopped',
+      });
       expect(sentFrames).toHaveLength(0);
 
       // Missing/non-Brain writer on event row fails PK verification
@@ -307,12 +323,222 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
         serverLink,
         {
           listSessions: () => sessions,
+          hasRuntime: () => true,
           projectBrainSession: () => BRAIN,
           isTaskPairsAvailable: () => true,
           getStore: () => getTaskPairStore(),
         },
       );
       expect(forgedRes.ok).toBe(false);
+      expect(sentFrames).toHaveLength(0);
+    } finally {
+      store.close();
+      if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+    }
+  });
+
+  it('isolates reserved ee_dispatch: keys from public MCP tools, rejects untrusted creation provenance, and verifies Brain transport runtime liveness', async () => {
+    const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    const base = mkdtempSync(join(tmpdir(), 'imcodes-ee-deleg-r2-'));
+    dirs.push(base);
+    const store = new TaskPairStore(':memory:');
+    setTaskPairStoreForTests(store);
+
+    const transportBrain: SessionRecord = {
+      ...session(BRAIN, 'brain', 'idle', base),
+      agentType: 'claude-code-sdk',
+      // Intentionally omit runtimeType to verify getSessionRuntimeType() normalization
+    };
+    const execSess = session(EXEC, 'w1', 'idle', base);
+    const exec2Sess = session(EXEC2, 'w3', 'idle', base);
+    const audSess = session(AUD, 'w2', 'idle', base);
+    const sessions = [transportBrain, execSess, exec2Sess, audSess];
+    for (const s of sessions) upsertSession(s);
+    setPairDeps({ baseDir: base, sessions });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: Record<string, unknown>) => sentFrames.push(msg) };
+
+    try {
+      // 1. P0 #3 Counterexample: transport Brain persisted as idle without active runtime
+      //    MUST fail with 0 pairs created and 0 receipts sent.
+      const missingRuntimeRes = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId: 'disp-r2-runtime',
+            title: 'Runtime liveness test',
+            brief: '- [ ][ ] 1. Check transport Brain runtime',
+            executor: EXEC,
+            auditor: AUD,
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        {
+          listSessions: () => sessions,
+          hasRuntime: () => false,
+          projectBrainSession: () => BRAIN,
+          isTaskPairsAvailable: () => true,
+        },
+      );
+      expect(missingRuntimeRes).toEqual({
+        ok: false,
+        reason: 'target_brain_not_live',
+        detail: 'the session has no running runtime',
+      });
+      expect(store.listPairsForBrain(BRAIN, PROJECT, true, 50)).toHaveLength(0);
+      expect(sentFrames).toHaveLength(0);
+
+      // 2. P0 #3 Counterexample recovery: exact same Brain record succeeds once runtime is live
+      const liveRuntimeRes = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId: 'disp-r2-runtime',
+            title: 'Runtime liveness test',
+            brief: '- [ ][ ] 1. Check transport Brain runtime',
+            executor: EXEC,
+            auditor: AUD,
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        {
+          listSessions: () => sessions,
+          hasRuntime: () => true,
+          projectBrainSession: () => BRAIN,
+          isTaskPairsAvailable: () => true,
+        },
+      );
+      expect(liveRuntimeRes.ok).toBe(true);
+      expect(sentFrames).toHaveLength(1);
+      sentFrames.length = 0;
+
+      // 3. Process-backed Brain without transport runtime still works normally
+      const processBrain: SessionRecord = {
+        ...session(BRAIN, 'brain', 'idle', base),
+        agentType: 'claude-code',
+      };
+      upsertSession(processBrain);
+      const procSessions = [processBrain, execSess, exec2Sess, audSess];
+      setPairDeps({ baseDir: base, sessions: procSessions });
+      const processRes = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId: 'disp-r2-process',
+            title: 'Process Brain test',
+            brief: '- [ ][ ] 1. Check process Brain works',
+            executor: EXEC2,
+            auditor: 'none',
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        {
+          listSessions: () => procSessions,
+          hasRuntime: () => false,
+          projectBrainSession: () => BRAIN,
+          isTaskPairsAvailable: () => true,
+        },
+      );
+      expect(processRes.ok).toBe(true);
+      expect(sentFrames).toHaveLength(1);
+      sentFrames.length = 0;
+
+      // 4. P0 #1 Counterexample: ordinary Brain MCP pair_create / pair_dispatch MUST reject ee_dispatch: keys
+      const callerRes = resolveSessionMcpCallerContext({ session: processBrain, transport: 'in_process' });
+      if (!callerRes.ok) throw new Error(callerRes.error);
+      const mcpHandlers = createMemoryMcpToolHandlers(callerRes.caller, {
+        sendDeps: { listSessions: () => procSessions },
+      });
+      expect(Object.keys(mcpHandlers)).not.toContain('createTrustedEnterpriseDelegationPair');
+
+      const hijackIdempotency = await mcpHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Ordinary hijack attempt',
+        brief: '- [ ][ ] 1. Steal dispatch slot',
+        idempotencyKey: buildEnterpriseDelegationIdempotencyKey('disp-r2-stolen'),
+        executor: EXEC,
+        auditor: 'none',
+        workspace: 'dir',
+      }) as Record<string, unknown>;
+      expect(hijackIdempotency.status).toBe('error');
+      expect(hijackIdempotency.reason).toBe('validation_failed');
+      expect(store.getEventById(buildEnterpriseDelegationPairCreateEventId(PROJECT, 'disp-r2-stolen'))).toBeNull();
+
+      const hijackTaskId = await mcpHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        taskId: buildEnterpriseDelegationIdempotencyKey('disp-r2-stolen'),
+        title: 'TaskId hijack attempt',
+        brief: '- [ ][ ] 1. Steal dispatch taskId',
+        executor: EXEC,
+        auditor: 'none',
+        workspace: 'dir',
+      }) as Record<string, unknown>;
+      expect(hijackTaskId.status).toBe('error');
+      expect(hijackTaskId.reason).toBe('validation_failed');
+
+      const hijackDispatch = await mcpHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]({
+        taskId: 'tsk_any',
+        idempotencyKey: buildEnterpriseDelegationIdempotencyKey('disp-r2-stolen'),
+      }) as Record<string, unknown>;
+      expect(hijackDispatch.status).toBe('error');
+      expect(hijackDispatch.reason).toBe('validation_failed');
+
+      // 5. P0 #1 Counterexample: text markers and untrusted applyMarker CANNOT forge __trustedDelegationSource,
+      //    and a normal-looking QUEUE/created DB event row without trusted provenance fails PK verification.
+      const markerSpoof = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: BRAIN,
+        marker: {
+          verb: 'QUEUE',
+          knownVerb: 'QUEUE',
+          taskId: 'tsk_spoof_attrs',
+          attrs: {
+            executor: EXEC,
+            auditor: 'none',
+            workspace: 'dir',
+            [ENTERPRISE_DELEGATION_ATTR_SOURCE]: ENTERPRISE_DELEGATION_TRUSTED_SOURCE,
+            [ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID]: 'disp-spoof-provenance',
+          },
+          brief: '- [ ][ ] 1. Spoof attrs',
+        },
+        source: 'mcp',
+        eventId: buildEnterpriseDelegationPairCreateEventId(PROJECT, 'disp-spoof-provenance'),
+      });
+      expect(markerSpoof.effect).toBe('created');
+      const spoofEventRow = store.getEventById(buildEnterpriseDelegationPairCreateEventId(PROJECT, 'disp-spoof-provenance'));
+      expect(spoofEventRow?.attrs[ENTERPRISE_DELEGATION_ATTR_SOURCE]).toBeUndefined();
+      expect(spoofEventRow?.attrs[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID]).toBeUndefined();
+
+      const provenanceRejected = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId: 'disp-spoof-provenance',
+            title: 'Should reject untrusted provenance',
+            brief: '- [ ][ ] 1. Check provenance',
+            executor: EXEC,
+            auditor: 'none',
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        {
+          listSessions: () => procSessions,
+          hasRuntime: () => true,
+          projectBrainSession: () => BRAIN,
+          isTaskPairsAvailable: () => true,
+          getStore: () => store,
+        },
+      );
+      expect(provenanceRejected.ok).toBe(false);
       expect(sentFrames).toHaveLength(0);
     } finally {
       store.close();

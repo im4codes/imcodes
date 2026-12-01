@@ -5,6 +5,18 @@ export const ENTERPRISE_DELEGATION_MSG = {
 
 export const ENTERPRISE_DELEGATION_IDEMPOTENCY_PREFIX = 'ee_dispatch:' as const;
 
+export const ENTERPRISE_DELEGATION_ATTR_SOURCE = '__trustedDelegationSource' as const;
+export const ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID = '__trustedDispatchId' as const;
+export const ENTERPRISE_DELEGATION_TRUSTED_SOURCE = 'ws_enterprise_delegation' as const;
+
+export function isReservedEnterpriseDelegationKey(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().startsWith(ENTERPRISE_DELEGATION_IDEMPOTENCY_PREFIX);
+}
+
+export function isReservedTrustedDelegationAttrKey(key: string): boolean {
+  return key === ENTERPRISE_DELEGATION_ATTR_SOURCE || key === ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID;
+}
+
 export function buildEnterpriseDelegationIdempotencyKey(dispatchId: string): string {
   return `${ENTERPRISE_DELEGATION_IDEMPOTENCY_PREFIX}${dispatchId}`;
 }
