@@ -1644,26 +1644,32 @@ async function isLinuxSnapBrowserWrapper(candidate: string): Promise<boolean> {
   if (matchesSnapPath(normalized)) return true;
 
   let current = resolve(normalized);
-  const visited = new Set<string>([current]);
+  const visited = new Set<string>();
   for (let hop = 0; hop < MAX_SNAP_SYMLINK_HOPS; hop += 1) {
     if (matchesSnapPath(current)) return true;
+    const parentDir = dirname(current);
+    // Relative symlink targets resolve against the symlink's real directory, not logical alias parents.
+    const realParent = await realpath(parentDir).catch(() => parentDir);
+    const canonicalEntry = join(realParent, basename(current));
+    if (matchesSnapPath(canonicalEntry)) return true;
+    if (visited.has(canonicalEntry)) break;
+    visited.add(canonicalEntry);
+
     let linkInfo;
     try {
-      linkInfo = await lstat(current);
+      linkInfo = await lstat(canonicalEntry);
     } catch {
       break;
     }
     if (!linkInfo.isSymbolicLink()) break;
     let rawTarget: string;
     try {
-      rawTarget = await readlink(current);
+      rawTarget = await readlink(canonicalEntry);
     } catch {
       break;
     }
-    const next = resolve(dirname(current), rawTarget);
+    const next = resolve(realParent, rawTarget);
     if (matchesSnapPath(next)) return true;
-    if (visited.has(next)) break;
-    visited.add(next);
     current = next;
   }
 

@@ -572,6 +572,31 @@ describe('computer use runner open-computer-use CLI', () => {
       const danglingChrome = join(sysBinDir, 'dangling-chrome');
       symlinkSync(join(sandbox, 'missing-chrome'), danglingChrome);
 
+      // Directory symlink alias + relative `../` target must resolve against the real parent directory:
+      // `bin -> pkg/bin`; `pkg/bin/chromium -> ../wrappers/chromium`; `pkg/wrappers/chromium -> snap -> renamed-binary`.
+      const pkgDir = join(sandbox, 'pkg');
+      const pkgBinDir = join(pkgDir, 'bin');
+      const pkgWrappersDir = join(pkgDir, 'wrappers');
+      mkdirSync(pkgBinDir, { recursive: true });
+      mkdirSync(pkgWrappersDir, { recursive: true });
+      const pkgRenamedBinary = join(pkgWrappersDir, 'renamed-binary');
+      writeFileSync(pkgRenamedBinary, Buffer.alloc(40 * 1024, 0x43));
+      chmodSync(pkgRenamedBinary, 0o755);
+      symlinkSync('renamed-binary', join(pkgWrappersDir, 'snap'));
+      symlinkSync('snap', join(pkgWrappersDir, 'chromium'));
+      const directPkgChromium = join(pkgBinDir, 'chromium');
+      symlinkSync('../wrappers/chromium', directPkgChromium);
+      const aliasedBinDir = join(sandbox, 'bin');
+      symlinkSync('pkg/bin', aliasedBinDir);
+      const aliasedPkgChromium = join(aliasedBinDir, 'chromium');
+
+      // Positive counterpart: directory alias + `../` target to a real non-Snap browser remains usable.
+      const pkgRealChrome = join(pkgWrappersDir, 'real-chrome');
+      writeFileSync(pkgRealChrome, '#!/bin/sh\nexit 0\n');
+      chmodSync(pkgRealChrome, 0o755);
+      symlinkSync('../wrappers/real-chrome', join(pkgBinDir, 'google-chrome'));
+      const aliasedRealChrome = join(aliasedBinDir, 'google-chrome');
+
       const noSystem = {
         platform: 'linux' as const,
         homeDir: join(sandbox, 'dev-home'),
@@ -702,8 +727,24 @@ describe('computer use runner open-computer-use CLI', () => {
         whichCommand: async (cmd) => (cmd === 'chromium' ? singleHopSnapLink : null),
       })).resolves.toBe(realpathSync(rev1243Legacy));
 
-      // 4. Real non-Snap native system browser (direct or symlinked) wins over Playwright fallback.
+      await expect(isLinuxSnapBrowserWrapperForTest(directPkgChromium)).resolves.toBe(true);
+      await expect(isLinuxSnapBrowserWrapperForTest(aliasedPkgChromium)).resolves.toBe(true);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? directPkgChromium : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? aliasedPkgChromium : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // 4. Real non-Snap native system browser (direct, symlinked, or via dir alias) wins over Playwright fallback.
       await expect(isLinuxSnapBrowserWrapperForTest(symlinkedRealChrome)).resolves.toBe(false);
+      await expect(isLinuxSnapBrowserWrapperForTest(aliasedRealChrome)).resolves.toBe(false);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'google-chrome' ? aliasedRealChrome : null),
+      })).resolves.toBe(aliasedRealChrome);
       await expect(firstExistingBrowserForTest({}, {
         ...noSystem,
         whichCommand: async (cmd) => {
