@@ -1540,8 +1540,8 @@ export async function listCloudDocIdsForShareTarget(
   }
   const subtreeIds = new Set<string>([targetId]);
   const queue = [targetId];
-  while (queue.length > 0 && subtreeIds.size < 2000) {
-    const cur = queue.shift()!;
+  for (let qIdx = 0; qIdx < queue.length; qIdx += 1) {
+    const cur = queue[qIdx]!;
     for (const childId of childrenByParent.get(cur) ?? []) {
       if (!subtreeIds.has(childId)) {
         subtreeIds.add(childId);
@@ -1549,11 +1549,17 @@ export async function listCloudDocIdsForShareTarget(
       }
     }
   }
-  const docRows = await db.query<{ id: string }>(
-    `SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])`,
-    [ownerRow.user_id, [...subtreeIds]],
-  );
-  return docRows.map((d) => d.id);
+  const docIds: string[] = [];
+  const subtreeList = [...subtreeIds];
+  for (let i = 0; i < subtreeList.length; i += 1000) {
+    const chunk = subtreeList.slice(i, i + 1000);
+    const docRows = await db.query<{ id: string }>(
+      `SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])`,
+      [ownerRow.user_id, chunk],
+    );
+    for (const d of docRows) docIds.push(d.id);
+  }
+  return docIds;
 }
 
 /**
@@ -1614,8 +1620,8 @@ export async function listCloudDocSkillIndexRecipientUserIds(
         hops += 1;
       }
       const queue = [startId];
-      while (queue.length > 0 && expandedFolderIds.size < 2000) {
-        const next = queue.shift()!;
+      for (let qIdx = 0; qIdx < queue.length; qIdx += 1) {
+        const next = queue[qIdx]!;
         for (const childId of childrenByParent.get(next) ?? []) {
           if (!descendantFolderIds.has(childId)) {
             descendantFolderIds.add(childId);
@@ -1631,12 +1637,16 @@ export async function listCloudDocSkillIndexRecipientUserIds(
 
   const docIdSet = new Set<string>(cleanDocIds);
   if (descendantFolderIds.size > 0 && params.ownerUserId.trim()) {
-    const descDocRows = await db.query<{ id: string }>(
-      `SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])`,
-      [params.ownerUserId.trim(), [...descendantFolderIds]],
-    ).catch(() => []);
-    for (const row of descDocRows) {
-      if (typeof row?.id === 'string' && row.id) docIdSet.add(row.id);
+    const descList = [...descendantFolderIds];
+    for (let i = 0; i < descList.length; i += 1000) {
+      const chunk = descList.slice(i, i + 1000);
+      const descDocRows = await db.query<{ id: string }>(
+        `SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])`,
+        [params.ownerUserId.trim(), chunk],
+      ).catch(() => []);
+      for (const row of descDocRows) {
+        if (typeof row?.id === 'string' && row.id) docIdSet.add(row.id);
+      }
     }
   }
 
@@ -1646,22 +1656,27 @@ export async function listCloudDocSkillIndexRecipientUserIds(
     share_mode: CloudDocShareMode;
     target_team_id: string | null;
     target_user_id: string | null;
-  }> = (docIdList.length > 0 || folderIdList.length > 0)
-    ? await db.query<{
-        share_mode: CloudDocShareMode;
-        target_team_id: string | null;
-        target_user_id: string | null;
-      }>(
-        `SELECT share_mode, target_team_id, target_user_id
-         FROM cloud_doc_shares
-         WHERE revoked_at IS NULL
-           AND (
-             (target_kind = 'doc' AND target_id = ANY($1::text[]))
-             OR (target_kind = 'folder' AND target_id = ANY($2::text[]))
-           )`,
-        [docIdList, folderIdList],
-      ).catch(() => [])
-    : [];
+  }> = [];
+  for (let i = 0; i < Math.max(docIdList.length, folderIdList.length); i += 1000) {
+    const docChunk = docIdList.slice(i, i + 1000);
+    const folderChunk = folderIdList.slice(i, i + 1000);
+    if (docChunk.length === 0 && folderChunk.length === 0) break;
+    const rows = await db.query<{
+      share_mode: CloudDocShareMode;
+      target_team_id: string | null;
+      target_user_id: string | null;
+    }>(
+      `SELECT share_mode, target_team_id, target_user_id
+       FROM cloud_doc_shares
+       WHERE revoked_at IS NULL
+         AND (
+           (target_kind = 'doc' AND target_id = ANY($1::text[]))
+           OR (target_kind = 'folder' AND target_id = ANY($2::text[]))
+         )`,
+      [docChunk, folderChunk],
+    ).catch(() => []);
+    for (const row of rows) shareRows.push(row);
+  }
 
   for (const share of shareRows) {
     if (share.share_mode === 'user' && share.target_user_id) {

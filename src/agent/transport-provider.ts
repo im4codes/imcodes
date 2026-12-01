@@ -432,6 +432,8 @@ export interface SessionConfig extends SessionIncognitoConfig {
   cloudSkillDocsActorStates?: Record<string, import('../../shared/cloud-docs.js').CloudSkillDocsActorDeliveryState>;
   /** True when the restored persistent thread has previously hosted participant or mixed turns. */
   cloudSkillDocsSharedHistory?: boolean;
+  /** True once actor_private Cloud Skill Docs have entered this persistent provider thread. */
+  cloudSkillDocsPrivateInThread?: boolean;
   /** One-shot cross-vendor context, delivered as message-side preamble. */
   pendingHandoff?: CrossVendorHandoffPack;
 }

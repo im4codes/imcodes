@@ -32,6 +32,7 @@ import {
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import logger from '../../util/logger.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { buildCopilotClientOptions, resolveCopilotExplicitBinaryPathSync } from '../copilot-runtime-config.js';
 import { type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
@@ -739,7 +740,6 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     }
     const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
     const includeSessionSystemText = !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
-    const prompt = composeMessageSideProviderPrompt(payload, { includeSessionSystemText, labelContextInstructions: false });
     const sdkAttachments = toAttachmentPayload(payload.attachments);
     this.resetTurnState(state);
     const turnGeneration = ++state.activeTurnGeneration;
@@ -756,8 +756,16 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
           ...(mapEffortToCopilot(state.effort) ? { reasoningEffort: mapEffortToCopilot(state.effort) } : {}),
         });
       }
+      const outboundPayload = rematerializeOutboundPayload(payload);
+      const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+      const outboundIncludeSessionSystemText = !!outboundSessionSystemText && state.sessionSystemTextInjected !== outboundSessionSystemText;
+      state.sessionSystemTextPending = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
+      const outboundPrompt = composeMessageSideProviderPrompt(outboundPayload, {
+        includeSessionSystemText: outboundIncludeSessionSystemText,
+        labelContextInstructions: false,
+      });
       await state.session.send({
-        prompt,
+        prompt: outboundPrompt,
         ...(sdkAttachments ? { attachments: sdkAttachments } : {}),
         mode: 'immediate',
       });

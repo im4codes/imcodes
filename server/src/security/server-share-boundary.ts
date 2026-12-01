@@ -732,13 +732,10 @@ export async function listSharedSessionAudienceUserIds(
     return { ownerUserId: null, collaboratorUserIds: [] };
   }
 
-  const safeQuery = async <T>(sql: string, params: unknown[]): Promise<T[]> => {
-    try {
-      return normalizeBoundaryQueryRows<T>(await db.query<T>(sql, params));
-    } catch {
-      return [];
-    }
-  };
+  // Audience lookups on security boundaries must fail closed so DB failures
+  // never fall back to an empty collaborator list and leak actor_private docs.
+  const safeQuery = async <T>(sql: string, params: unknown[]): Promise<T[]> =>
+    normalizeBoundaryQueryRows<T>(await db.query<T>(sql, params));
 
   const serverRows = await safeQuery<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1 LIMIT 1', [cleanServerId]);
   const ownerUserId = typeof serverRows[0]?.user_id === 'string' ? serverRows[0].user_id : null;

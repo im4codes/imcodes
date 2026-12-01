@@ -80,6 +80,7 @@ import {
 } from '../../../shared/memory-ws.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
 import { normalizeTransportCwd, resolveExecutableForSpawn } from '../transport-paths.js';
@@ -499,16 +500,24 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       await this.ensureChild(state);
       await this.flushPendingModelSelection(state);
       await this.ensureChild(state);
+      const outboundPayload = rematerializeOutboundPayload(payload);
+      const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+      const outboundIncludeSessionSystemText = !isSlashControl
+        && !!outboundSessionSystemText
+        && state.sessionSystemTextInjected !== outboundSessionSystemText;
+      const outboundMessage = isSlashControl
+        ? (outboundPayload.assembledMessage || outboundPayload.userMessage)
+        : composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
       const capturedChild = state.child;
       this.resetTurn(state);
       state.currentMessageId = `${state.routeId}:${randomUUID()}`;
       state.turnActive = true;
       state.cancelled = false;
-      state.pendingSessionSystemText = includeSessionSystemText ? sessionSystemText : undefined;
+      state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
       try {
         const response = await this.request(state, {
           type: PI_RPC_COMMAND.PROMPT,
-          message,
+          message: outboundMessage,
           ...(images.length > 0 ? { images } : {}),
         });
         const data = asRecord(response.data);

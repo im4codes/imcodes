@@ -291,13 +291,18 @@ export function dispatchSharedContextSend(
       );
       const rebuildWith = (
         nextSystemPrompt?: string,
-        rebuildOpts: { includeLiveIdentity?: boolean } = {},
+        rebuildOpts: {
+          includeLiveIdentity?: boolean;
+          preResolvedCloudDocs?: ReturnType<NonNullable<NonNullable<typeof options>['resolveCloudSkillDocsBeforeSend']>>;
+        } = {},
       ): ProviderContextPayload => {
         const includeLiveIdentity = rebuildOpts.includeLiveIdentity ?? true;
         const latestIdentity = includeLiveIdentity
           ? resolveLatestLiveIdentity()
           : state.bakedInput.identityPrompt;
-        const latestCloudDocs = options?.resolveCloudSkillDocsBeforeSend?.();
+        const latestCloudDocs = 'preResolvedCloudDocs' in rebuildOpts
+          ? rebuildOpts.preResolvedCloudDocs
+          : options?.resolveCloudSkillDocsBeforeSend?.();
         const hasCloudDocsInState = Boolean(
           state.bakedInput.startupMemory?.cloudSkillDocsIndex
           || state.bakedInput.startupMemory?.cloudSkillDocsBinding
@@ -321,6 +326,9 @@ export function dispatchSharedContextSend(
           && latestIdentity === state.bakedInput.identityPrompt
           && !cloudDocsStateChanged
         ) {
+          if (includeLiveIdentity && lastOutboundNonIdentityPayload !== null) {
+            lastOutboundNonIdentityPayload = null;
+          }
           return targetPayload;
         }
         const nextStartupMemory = latestCloudDocs && !latestCloudDocs.valid && state.candidateInput.startupMemory
@@ -341,10 +349,17 @@ export function dispatchSharedContextSend(
         };
         const rebuilt = buildProviderContextPayload(provider, nextBakedInput);
         enforceDispatchAuthority(rebuilt);
-        return registerRebuilder(rebuilt, {
+        const registered = registerRebuilder(rebuilt, {
           bakedInput: nextBakedInput,
           candidateInput: nextCandidateInput,
         });
+        if (includeLiveIdentity) {
+          lastOutboundNonIdentityPayload = rebuildWith(effectiveSystemPrompt, {
+            includeLiveIdentity: false,
+            preResolvedCloudDocs: latestCloudDocs,
+          });
+        }
+        return registered;
       };
       turnPayloadSystemPromptRebuilders.set(targetPayload, {
         initialSystemPrompt: state.bakedInput.systemPrompt,
@@ -355,6 +370,7 @@ export function dispatchSharedContextSend(
       return targetPayload;
     };
 
+    let lastOutboundNonIdentityPayload: ProviderContextPayload | null = null;
     const payload = registerRebuilder(
       buildProviderContextPayload(provider, defaultPlainInput),
       { bakedInput: defaultPlainInput, candidateInput: resolvedInput },
@@ -375,7 +391,7 @@ export function dispatchSharedContextSend(
       sendTimeoutMs: options?.sendTimeoutMs,
       onBeforeProviderSend: options?.onBeforeProviderSend,
     });
-    return { disposition: 'sent', payload: sentPayload };
+    return { disposition: 'sent', payload: lastOutboundNonIdentityPayload ?? sentPayload };
   });
 }
 

@@ -42,6 +42,7 @@ import {
   isCronSilentResult,
 } from '../../../shared/cron-types.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import logger from '../../util/logger.js';
 import { NativeAgentFenceSlot, OPENCODE_V1_NATIVE_AGENT_TOOLS, fenceOf } from '../native-agent-fence.js';
@@ -460,6 +461,7 @@ interface OpenCodeAuthSnapshot {
 
 interface ActiveOpenCodeV1TurnParams {
   generation: number;
+  payload: ProviderContextPayload;
   parts: Array<Record<string, unknown>>;
   system?: string;
   model?: { providerID: string; modelID: string };
@@ -1716,7 +1718,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     this.assertRouteOwner(state);
     if (state.busy) throw providerError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'OpenCode session is already busy', true);
 
-    const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
+    let payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
     if (isSessionControlCommandText(payload.userMessage, 'compact')) {
       await this.compactSession(state);
       return;
@@ -1761,20 +1763,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     state.lastUsageMessageId = null;
     this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
 
-    const parts: Array<Record<string, unknown>> = [
-      { type: 'text', text: payload.assembledMessage },
-      ...attachmentParts(payload.attachments),
-    ];
-    const system = composeProviderSystemText(payload);
     const messageId = openCodePromptMessageId(state.providerSessionId, payload.deliveryId);
     state.deliveryMessageId = messageId;
-    const submission = {
-      messageId,
-      model,
-      variant,
-      system,
-      parts,
-    };
     const preAdmissionAbort = new AbortController();
     state.pendingAdmissionAbort = preAdmissionAbort;
     try {
@@ -1833,8 +1823,22 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         return;
       }
       this.assertRouteOwner(state);
+      payload = rematerializeOutboundPayload(payload);
+      const parts: Array<Record<string, unknown>> = [
+        { type: 'text', text: payload.assembledMessage },
+        ...attachmentParts(payload.attachments),
+      ];
+      const system = composeProviderSystemText(payload);
+      const submission = {
+        messageId,
+        model,
+        variant,
+        system,
+        parts,
+      };
       state.activeTurnParams = {
         generation,
+        payload,
         parts,
         ...(system ? { system } : {}),
         ...(model ? { model } : {}),
@@ -3725,6 +3729,13 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       state.authHealRetrySubmitted = true;
 
       try {
+        const retryPayload = rematerializeOutboundPayload(turnParams.payload);
+        turnParams.payload = retryPayload;
+        const retrySystem = composeProviderSystemText(retryPayload);
+        const retryParts: Array<Record<string, unknown>> = [
+          { type: 'text', text: retryPayload.assembledMessage },
+          ...attachmentParts(retryPayload.attachments),
+        ];
         await this.submitPromptWithAcceptanceCheck(
           state,
           healGeneration,
@@ -3732,8 +3743,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
             messageId: retryMessageId,
             ...(retryModel ? { model: retryModel } : {}),
             ...(turnParams.variant ? { variant: turnParams.variant } : {}),
-            ...(turnParams.system ? { system: turnParams.system } : {}),
-            parts: turnParams.parts,
+            ...(retrySystem ? { system: retrySystem } : {}),
+            parts: retryParts,
           },
           healAbort.signal,
           false,

@@ -40,6 +40,7 @@ import {
   isCronSilentResult,
 } from '../../../shared/cron-types.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
@@ -3905,7 +3906,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     this.assertRouteOwner(state);
     if (state.busy) throw providerError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'OpenCode session is already busy', true);
 
-    const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
+    let payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
     if (isSessionControlCommandText(payload.userMessage, 'compact')) {
       await this.compactSession(state);
       return;
@@ -3985,6 +3986,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         await this.applySystemInstruction(state, composeProviderSystemText(payload));
         this.assertRouteOwner(state);
         if (!this.isCurrent(state, generation) || state.cancelled) return;
+        const outboundPayload = rematerializeOutboundPayload(payload);
         const admissionAbort = new AbortController();
         state.pendingAdmissionAbort = admissionAbort;
         try {
@@ -3994,7 +3996,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
               {
                 sessionID: state.providerSessionId,
                 id: messageId,
-                text: payload.assembledMessage,
+                text: outboundPayload.assembledMessage,
                 ...(files.length > 0 ? { files } : {}),
               },
               admissionAbort.signal,
@@ -6191,6 +6193,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         await this.applySystemInstruction(state, composeProviderSystemText(params.payload));
         if (aborted()) return;
         this.assertRouteOwner(state);
+        const retryPayload = rematerializeOutboundPayload(params.payload);
         this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
         state.authHealPhase = 'retry-dispatched';
         state.authHealRetryAcked = false;
@@ -6204,7 +6207,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
               {
                 sessionID: state.providerSessionId,
                 id: retryMessageId,
-                text: params.payload.assembledMessage,
+                text: retryPayload.assembledMessage,
                 ...(params.files.length > 0 ? { files: params.files } : {}),
               },
               admissionAbort.signal,

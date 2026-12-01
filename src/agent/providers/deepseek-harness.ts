@@ -53,6 +53,7 @@ import {
   normalizeProviderPayload,
 } from '../transport-provider.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { AgentMessage, MessageDelta, ToolCallEvent } from '../../../shared/agent-message.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
@@ -425,6 +426,12 @@ export class DeepseekHarnessProvider implements TransportProvider {
       this.clearStatus(sessionId, state);
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
     }
+    const outboundPayload = rematerializeOutboundPayload(payload);
+    const outboundSystemParts = getProviderSystemTextParts(outboundPayload);
+    const outboundSessionSystemText = outboundSystemParts.sessionSystemText;
+    const outboundIncludeSessionSystemText = !!outboundSessionSystemText
+      && state.sessionSystemTextInjected !== outboundSessionSystemText;
+    const outboundText = composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
     state.currentText = '';
     state.committedSegments = [];
     state.currentMessageId = `${state.routeId}:${randomUUID()}`;
@@ -434,14 +441,14 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // Stale counters would otherwise be stamped onto a turn that reports none.
     state.lastUsage = undefined;
     state.lastUsageModel = undefined;
-    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.PROMPT, text })) {
+    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.PROMPT, text: outboundText })) {
       state.turnActive = false;
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
     }
     // Only claim the session text landed once the turn actually settles: `write`
     // is a silent no-op on a closed stdin, and committing here would leave a
     // retried turn permanently stripped of its session instructions.
-    state.pendingSessionSystemText = includeSessionSystemText ? sessionSystemText : undefined;
+    state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
   }
 
   private async compactSession(state: DeepseekHarnessSessionState): Promise<void> {

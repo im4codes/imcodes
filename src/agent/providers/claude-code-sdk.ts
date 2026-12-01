@@ -936,7 +936,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       // must get through — delivering it into the live query's streaming input
       // is the only way that does not close the query and kill those subagents.
       if (state.inputQueue && (this.isSubagentOnlyIdle(state) || (state.incognito && state.completed && !state.cancelled))) {
-        const queued = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
+        const queued = rematerializeOutboundPayload(
+          normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt),
+        );
         state.runtimeActivityGeneration = queued.activityGeneration;
         // This is a new visible foreground turn inside the retained query.
         state.completed = false;

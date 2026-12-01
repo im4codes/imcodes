@@ -1462,5 +1462,99 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     const isolatedIdx = (await isolatedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(isolatedIdx.visibility).toBe('actor_private');
     expect(isolatedIdx.docs.map((d) => d.id)).toContain('doc_owner_private');
+
+    // R2 P0 #2: Wide folder tree (> 2000 sibling folders + grandchild with direct doc share) must NOT truncate BFS
+    for (let i = 0; i < 2005; i += 1) {
+      mem.folders.set(`f_wide_${i}`, {
+        id: `f_wide_${i}`,
+        user_id: 'owner-1',
+        parent_id: 'f_root',
+        name: `Wide${i}`,
+        ai_index_mode: 'auto',
+        created_at: 2000 + i,
+        updated_at: 2000 + i,
+      });
+    }
+    mem.folders.set('f_deep_grandchild', {
+      id: 'f_deep_grandchild',
+      user_id: 'owner-1',
+      parent_id: 'f_wide_2004',
+      name: 'DeepGrandchild',
+      ai_index_mode: 'auto',
+      created_at: 5000,
+      updated_at: 5000,
+    });
+    mem.docs.set('doc_deep_leaf', {
+      id: 'doc_deep_leaf',
+      user_id: 'owner-1',
+      folder_id: 'f_deep_grandchild',
+      name: 'deep-leaf.md',
+      content: '# Deep Leaf',
+      ai_index_mode: 'pin',
+      ai_summary: 'Deep leaf past 2000 BFS',
+      ai_summary_status: 'ready',
+      ai_summary_updated_at: 5000,
+      archived_at: null,
+      created_at: 5000,
+      updated_at: 5000,
+    });
+    mem.shares.set('s_wide_carol', {
+      id: 's_wide_carol',
+      target_kind: 'doc',
+      target_id: 'doc_deep_leaf',
+      share_mode: 'user',
+      target_team_id: null,
+      target_user_id: 'user-carol',
+      role: 'view',
+      allow_download: 1,
+      created_by: 'owner-1',
+      created_at: 5000,
+      updated_at: 5000,
+      revoked_at: null,
+    });
+    const wideRecipients = await listCloudDocSkillIndexRecipientUserIds(mem.db, {
+      ownerUserId: 'owner-1',
+      actorUserId: 'owner-1',
+      folderIds: ['f_root'],
+    });
+    expect(wideRecipients).toContain('user-carol');
+
+    // R2 P0 #3a: DB failure during shared audience resolution must FAIL CLOSED to empty shared_common (never actor_private)
+    const origDbQuery = mem.db.query.bind(mem.db);
+    const dbQuerySpy = vi.spyOn(mem.db, 'query').mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('FROM sub_sessions ')) {
+        throw new Error('simulated database connection lost');
+      }
+      return origDbQuery(sql, params);
+    });
+    const failClosedRes = await app.request('/api/cloud-docs/skill-index', {
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_sub_shared_codex_1',
+        [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: '0',
+      },
+    });
+    dbQuerySpy.mockRestore();
+    expect(failClosedRes.status).toBe(200);
+    const failClosedIdx = (await failClosedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
+    expect(failClosedIdx.visibility).toBe('shared_common');
+    expect(failClosedIdx.docs).toEqual([]);
+    expect(failClosedIdx.foldedFolders).toEqual([]);
+
+    // R2 P0 #3b: Share mutation via notifyAccessChanged immediately invalidates Cloud Skill Docs on target server daemon
+    const getAllShareSpy = vi.spyOn(WsBridge, 'getAll').mockReturnValue(new Map([
+      ['srv-full', { isDaemonConnected: () => true, daemonOwnerUserId: 'owner-1' } as never],
+    ]));
+    const broadcastShareSpy = vi.spyOn(WsBridge, 'broadcastToServerDaemons').mockImplementation(() => {});
+    const shareHub = new GlobalTaskHub(mem.db, pgPoolStub as never);
+    await shareHub.notifyAccessChanged(mem.db, { serverId: 'srv-full', userId: 'user-bob' });
+    expect(broadcastShareSpy).toHaveBeenCalledWith(
+      new Set(['srv-full']),
+      CLOUD_SKILL_DOCS_WS.INVALIDATED,
+      expect.objectContaining({ ts: expect.any(Number) }),
+    );
+    getAllShareSpy.mockRestore();
+    broadcastShareSpy.mockRestore();
   });
 });

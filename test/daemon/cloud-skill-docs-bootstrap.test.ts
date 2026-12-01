@@ -9,6 +9,7 @@ import {
 } from '../../src/daemon/cloud-docs-mcp-client.js';
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
 import { CLOUD_SKILL_DOCS_WS } from '../../shared/cloud-docs.js';
+import { OpenCodeSdkProvider, openCodeSdkRuntimeHooks } from '../../src/agent/providers/opencode-sdk.js';
 import { SESSION_COMPACT_COMMAND } from '../../shared/session-control-commands.js';
 import type { TransportContextBootstrap } from '../../src/agent/runtime-context-bootstrap.js';
 import {
@@ -1424,6 +1425,455 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     } finally {
       nowSpy.mockRestore();
       removeSession(sessionA);
+    }
+  });
+
+  it('Round 2 P0 #1/#3/#4 counterexamples: legacy boolean-only restore, unshared-to-shared thread rotation, and OpenCodeSdkProvider mid-send invalidation strip', async () => {
+    vi.stubEnv('IMCODES_SHARED_CONTEXT_RUNTIME_SEND', '1');
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-r2-p0.json'));
+    vi.stubEnv('IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR', join(tempDir, 'epochs'));
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-r2' });
+    setMemoryDaemonEnabled(false);
+    const legacySession = 'deck_sub_r2_legacy_bool';
+    const rotateSession = 'deck_sub_r2_rotate';
+    const opencodeSession = 'deck_sub_r2_opencode';
+    const origHookStart = openCodeSdkRuntimeHooks.start;
+    let nowMs = 20_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+
+    try {
+      const { EXECUTION_CLONE_IDENTITY_DENYLIST } = await import('../../src/daemon/execution-clone.js');
+      expect(EXECUTION_CLONE_IDENTITY_DENYLIST).toContain('cloudSkillDocsPrivateInThread');
+
+      const attachTestPersistence = (rt: TransportSessionRuntime, sessName: string) => {
+        rt.onCloudSkillDocsStartupDelivered = (meta) => {
+          const cur = getSession(sessName);
+          if (!cur) return;
+          upsertSession({
+            ...cur,
+            cloudSkillDocsStartupDelivered: true,
+            cloudSkillDocsDeliveredActorKey: meta?.actorKey,
+            cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+            cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+            cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+            cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+            cloudSkillDocsActorStates: meta?.actorStates,
+            ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+            ...(meta?.privateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+            updatedAt: Date.now(),
+          });
+        };
+        rt.onCloudSkillDocsStartupCleared = (opts) => {
+          const cur = getSession(sessName);
+          if (!cur) return;
+          upsertSession({
+            ...cur,
+            cloudSkillDocsStartupDelivered: undefined,
+            cloudSkillDocsDeliveredActorKey: undefined,
+            cloudSkillDocsDeliveredFingerprint: undefined,
+            cloudSkillDocsDeliveredEpoch: undefined,
+            cloudSkillDocsLastVerifiedAt: undefined,
+            cloudSkillDocsDeliveredHadNonEmpty: undefined,
+            cloudSkillDocsActorStates: undefined,
+            cloudSkillDocsSharedHistory: opts?.preserveSharedHistory
+              ? cur.cloudSkillDocsSharedHistory
+              : (opts?.sharedHistory ? true : undefined),
+            cloudSkillDocsPrivateInThread: opts?.clearPrivateInThread ? undefined : cur.cloudSkillDocsPrivateInThread,
+            ...(opts?.clearResumeIds ? {
+              ccSessionId: undefined,
+              codexSessionId: undefined,
+              geminiSessionId: undefined,
+              opencodeSessionId: undefined,
+              providerResumeId: undefined,
+            } : {}),
+            updatedAt: Date.now(),
+          });
+        };
+      };
+
+      const makeTestProvider = (actorHistoryIsolation: boolean): TransportProvider => {
+        let onCompleteCb: ((sid: string, msg: AgentMessage) => void) | undefined;
+        return {
+          id: actorHistoryIsolation ? 'test-transport' : 'codex-sdk',
+          connectionMode: 'persistent',
+          sessionOwnership: actorHistoryIsolation ? 'provider' : 'shared',
+          capabilities: {
+            streaming: false,
+            toolCalling: false,
+            approval: false,
+            sessionRestore: true,
+            multiTurn: true,
+            attachments: false,
+            contextSupport: 'full-normalized-context-injection',
+            actorHistoryIsolation,
+          },
+          connect: vi.fn(async () => {}),
+          disconnect: vi.fn(async () => {}),
+          createSession: vi.fn(async (cfg) => cfg.sessionKey),
+          endSession: vi.fn(async () => {}),
+          send: vi.fn(async (sid) => {
+            setTimeout(() => onCompleteCb?.(sid, {
+              id: `msg-${Date.now()}`,
+              sessionId: sid,
+              kind: 'text',
+              role: 'assistant',
+              content: 'ok',
+              timestamp: Date.now(),
+              status: 'complete',
+            }), 0);
+          }),
+          cancel: vi.fn(async () => {}),
+          onDelta: () => () => {},
+          onComplete: (cb) => { onCompleteCb = cb; return () => {}; },
+          onError: () => () => {},
+          onToolCall: () => {},
+          onStatus: () => () => {},
+          onUsage: () => () => {},
+          onSessionInfo: () => () => {},
+          onApprovalRequest: () => () => {},
+        };
+      };
+
+      // ── 1) R2 P0 #1: Legacy boolean-only record ({ cloudSkillDocsStartupDelivered: true }, no fingerprint/hadNonEmpty)
+      // When restored and the first re-fetch returns empty, it MUST infer hadNonEmpty=true and send the empty replacement ONCE.
+      skillIndexStatus = 200;
+      skillIndexPayload = { docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'actor_private' };
+      upsertSession({
+        name: legacySession,
+        projectName: 'test-proj',
+        role: 'w1',
+        agentType: 'claude-code-sdk',
+        state: 'running',
+        projectDir: '/tmp',
+        cloudSkillDocsStartupDelivered: true,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const legacyProvider = makeTestProvider(true);
+      const rtLegacy = new TransportSessionRuntime(legacyProvider, legacySession);
+      attachTestPersistence(rtLegacy, legacySession);
+      await rtLegacy.initialize({
+        sessionKey: legacySession,
+        serverId: 'srv-1',
+        trustedOwnerId: 'owner-1',
+        cloudSkillDocsAlreadyDelivered: true,
+      });
+
+      rtLegacy.send('Legacy restored turn 1', 'm-leg-1');
+      await vi.waitFor(() => expect(legacyProvider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      const legMsg1 = (legacyProvider.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { messagePreamble?: string };
+      expect(legMsg1.messagePreamble ?? '').toContain('<cloud-skill-docs advisory="true">');
+      expect(legMsg1.messagePreamble ?? '').toContain('now empty');
+      expect(getSession(legacySession)?.cloudSkillDocsDeliveredHadNonEmpty).toBe(false);
+
+      // Next turn with unchanged empty catalog must NOT repeat the empty replacement notice
+      nowMs += 70_000;
+      rtLegacy.send('Legacy restored turn 2', 'm-leg-2');
+      await vi.waitFor(() => expect(legacyProvider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const legMsg2 = (legacyProvider.send as ReturnType<typeof vi.fn>).mock.calls[1]![1] as { messagePreamble?: string };
+      expect(legMsg2.messagePreamble ?? '').not.toContain('<cloud-skill-docs');
+      await rtLegacy.kill();
+
+      // ── 2) R2 P0 #3: Owner delivers actor_private on persistent non-isolated thread, then sharing is added / Bob joins -> rotates cleanly!
+      const threadHistories = new Map<string, string[]>();
+      let threadSeq = 0;
+      const rotatingCompleteListeners: Array<(sid: string, msg: AgentMessage) => void> = [];
+      const rotatingProvider: TransportProvider = {
+        ...makeTestProvider(false),
+        onComplete: (cb) => {
+          rotatingCompleteListeners.push(cb);
+          return () => {
+            const idx = rotatingCompleteListeners.indexOf(cb);
+            if (idx >= 0) rotatingCompleteListeners.splice(idx, 1);
+          };
+        },
+        createSession: vi.fn(async (cfg) => {
+          const sid = `thread-rot-${++threadSeq}`;
+          expect(cfg.resumeId).toBeUndefined();
+          threadHistories.set(sid, []);
+          return sid;
+        }),
+        endSession: vi.fn(async () => {}),
+        send: vi.fn(async (sid, payload) => {
+          const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+          const hist = threadHistories.get(sid) ?? [];
+          hist.push(text);
+          threadHistories.set(sid, hist);
+          setTimeout(() => {
+            const msg: AgentMessage = { id: `rot-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of rotatingCompleteListeners) cb(sid, msg);
+          }, 0);
+        }),
+      };
+
+      upsertSession({
+        name: rotateSession,
+        projectName: 'test-proj',
+        role: 'w1',
+        agentType: 'codex-sdk',
+        state: 'running',
+        projectDir: '/tmp',
+        codexSessionId: 'old-codex-rollout',
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_owner_secret', name: 'secret.md', folderId: null, folderPath: null, summary: 'OWNER_PRIVATE_SECRET_SKILL', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+      };
+      const rtRot = new TransportSessionRuntime(rotatingProvider, rotateSession);
+      attachTestPersistence(rtRot, rotateSession);
+      await rtRot.initialize({
+        sessionKey: rotateSession,
+        serverId: 'srv-1',
+        trustedOwnerId: 'owner-1',
+      });
+
+      rtRot.send('Owner unshared turn 1', 'm-rot-1', undefined, undefined, {
+        sharedActor: { origin: 'owner', effectiveActorRole: 'owner', actorUserId: 'owner-1', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+      });
+      await vi.waitFor(() => expect(rotatingProvider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      expect(threadHistories.get('thread-rot-1')!.join('\n')).toContain('OWNER_PRIVATE_SECRET_SKILL');
+      expect(getSession(rotateSession)?.cloudSkillDocsPrivateInThread).toBe(true);
+
+      // Now Bob is shared in AND server returns shared_common! Even via cold restore, the old thread MUST rotate before shared/participant turns run.
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_common', name: 'common.md', folderId: null, folderPath: null, summary: 'SHARED_COMMON_ONLY_SKILL', aiIndexMode: 'pin', shared: true, ownerName: 'Owner', updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common',
+      };
+      await rtRot.kill();
+      const endCountBeforeRestore = (rotatingProvider.endSession as ReturnType<typeof vi.fn>).mock.calls.length;
+
+      const restoredState = getSession(rotateSession)!;
+      const rtRot2 = new TransportSessionRuntime(rotatingProvider, rotateSession);
+      attachTestPersistence(rtRot2, rotateSession);
+      await rtRot2.initialize({
+        sessionKey: rotateSession,
+        serverId: 'srv-1',
+        trustedOwnerId: 'owner-1',
+        cloudSkillDocsAlreadyDelivered: restoredState.cloudSkillDocsStartupDelivered === true,
+        cloudSkillDocsDeliveredActorKey: restoredState.cloudSkillDocsDeliveredActorKey,
+        cloudSkillDocsDeliveredFingerprint: restoredState.cloudSkillDocsDeliveredFingerprint,
+        cloudSkillDocsDeliveredEpoch: restoredState.cloudSkillDocsDeliveredEpoch,
+        cloudSkillDocsLastVerifiedAt: restoredState.cloudSkillDocsLastVerifiedAt,
+        cloudSkillDocsDeliveredHadNonEmpty: restoredState.cloudSkillDocsDeliveredHadNonEmpty,
+        cloudSkillDocsActorStates: restoredState.cloudSkillDocsActorStates,
+        cloudSkillDocsPrivateInThread: restoredState.cloudSkillDocsPrivateInThread === true,
+        cloudSkillDocsSharedHistory: restoredState.cloudSkillDocsSharedHistory === true,
+      });
+
+      rtRot2.send('Bob joins turn 2', 'm-rot-2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-rot',
+      });
+      await vi.waitFor(() => expect(rotatingProvider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      // Thread rotated from thread-rot-2 (initial restored) -> thread-rot-3 (isolated fresh thread)!
+      const postEndCalls = (rotatingProvider.endSession as ReturnType<typeof vi.fn>).mock.calls.slice(endCountBeforeRestore).map((c) => c[0]);
+      expect(postEndCalls).toContain('thread-rot-2');
+      const postRotateHistory = threadHistories.get('thread-rot-3')!.join('\n');
+      expect(postRotateHistory).toContain('SHARED_COMMON_ONLY_SKILL');
+      expect(postRotateHistory).not.toContain('OWNER_PRIVATE_SECRET_SKILL');
+      expect(threadHistories.get('thread-rot-2')).toEqual([]);
+      expect(getSession(rotateSession)?.codexSessionId).toBeUndefined();
+      expect(getSession(rotateSession)?.cloudSkillDocsPrivateInThread).toBeUndefined();
+      expect(getSession(rotateSession)?.cloudSkillDocsSharedHistory).toBe(true);
+      await rtRot2.kill();
+
+      // Also verify Owner Turn 2 rotates when sharing is added on a live thread (`shared_common`), and fails closed if createSession fails during rotation
+      const ownerShareRotSess = 'deck_sub_r2_owner_share_rot';
+      upsertSession({
+        name: ownerShareRotSess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+        state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+      });
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_priv_only', name: 'priv.md', folderId: null, folderPath: null, summary: 'PRIV_BEFORE_SHARE_ADDED', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+      };
+      const rtOwnerRot = new TransportSessionRuntime(rotatingProvider, ownerShareRotSess);
+      attachTestPersistence(rtOwnerRot, ownerShareRotSess);
+      await rtOwnerRot.initialize({ sessionKey: ownerShareRotSess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+      rtOwnerRot.send('Owner before share', 'm-or-1', undefined, undefined, {
+        sharedActor: { origin: 'owner', effectiveActorRole: 'owner', actorUserId: 'owner-1', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+      });
+      await vi.waitFor(() => expect(rotatingProvider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = { docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' };
+      rtOwnerRot.send('Owner after share added', 'm-or-2', undefined, undefined, {
+        sharedActor: { origin: 'owner', effectiveActorRole: 'owner', actorUserId: 'owner-1', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+      });
+      await vi.waitFor(() => expect(rotatingProvider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      // Initial thread-rot-4 was replaced by fresh thread-rot-5 with ZERO prior private history!
+      expect(threadHistories.get('thread-rot-5')!.join('\n')).not.toContain('PRIV_BEFORE_SHARE_ADDED');
+      expect(getSession(ownerShareRotSess)?.cloudSkillDocsPrivateInThread).toBeUndefined();
+      expect(getSession(ownerShareRotSess)?.cloudSkillDocsSharedHistory).toBe(true);
+      await rtOwnerRot.kill();
+      removeSession(ownerShareRotSess);
+
+      // Fail-closed check: if createSession throws during rotation, old thread MUST NOT receive participant turn
+      const failRotSess = 'deck_sub_r2_fail_rot';
+      upsertSession({
+        name: failRotSess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+        state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+      });
+      let failCreateCount = 0;
+      const failRotCompleteListeners: Array<(sid: string, msg: AgentMessage) => void> = [];
+      const failRotProvider: TransportProvider = {
+        ...makeTestProvider(false),
+        onComplete: (cb) => { failRotCompleteListeners.push(cb); return () => {}; },
+        createSession: vi.fn(async () => {
+          failCreateCount += 1;
+          if (failCreateCount === 1) return 'fail-rot-thread-1';
+          throw new Error('simulated thread create failure');
+        }),
+        send: vi.fn(async (sid) => {
+          setTimeout(() => {
+            const msg: AgentMessage = { id: `frot-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of failRotCompleteListeners) cb(sid, msg);
+          }, 0);
+        }),
+      };
+      const failRotErrors: unknown[] = [];
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_priv_fail', name: 'priv2.md', folderId: null, folderPath: null, summary: 'PRIV_FAIL_ROT', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+      };
+      const rtFailRot = new TransportSessionRuntime(failRotProvider, failRotSess);
+      rtFailRot.onStatusChange = (status) => {
+        if (status === 'error') failRotErrors.push(status);
+      };
+      attachTestPersistence(rtFailRot, failRotSess);
+      await rtFailRot.initialize({ sessionKey: failRotSess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+      rtFailRot.send('Owner turn before rotation failure', 'm-fr-1');
+      await vi.waitFor(() => expect(failRotProvider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      rtFailRot.send('Participant turn fails closed', 'm-fr-2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-fail',
+      });
+      await vi.waitFor(() => expect(failRotErrors.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+      expect(failRotProvider.send).toHaveBeenCalledTimes(1);
+      await rtFailRot.kill();
+      removeSession(failRotSess);
+
+      // ── 3) R2 P0 #4: Real OpenCodeSdkProvider awaiting syncSessionMcp (bindSessionMcp) strips stale cloud-skill-docs if invalidation hits mid-wait!
+      nowSpy.mockRestore();
+      vi.stubEnv('IMCODES_OPENCODE_TRANSPORT', 'embedded');
+      const promptCalls: Array<{ text: string }> = [];
+      let releaseMcp!: () => void;
+      let mcpPausedOnce = false;
+      const mcpGate = new Promise<void>((r) => { releaseMcp = r; });
+      const opencodeListeners: Array<(ev: Record<string, any>) => void> = [];
+      openCodeSdkRuntimeHooks.start = vi.fn(async () => ({
+        client: {
+          sessions: {
+            create: vi.fn(async () => ({ id: 'oc-ses-1' })),
+            get: vi.fn(async () => ({ id: 'oc-ses-1' })),
+            messages: vi.fn(async () => []),
+            prompt: vi.fn(async (arg: { text?: string; body?: { parts?: Array<{ text?: string }> } }) => {
+              const txt = arg?.text ?? arg?.body?.parts?.[0]?.text ?? '';
+              promptCalls.push({ text: txt });
+              setTimeout(() => {
+                for (const fn of opencodeListeners) {
+                  fn({ id: `ev-d-${promptCalls.length}`, type: 'session.text.delta', properties: { sessionID: 'oc-ses-1', delta: 'ok' } });
+                  fn({ id: `ev-s-${promptCalls.length}`, type: 'session.status', properties: { sessionID: 'oc-ses-1', status: { type: 'idle' } } });
+                }
+              }, 0);
+              return {};
+            }),
+            update: vi.fn(async () => ({ id: 'oc-ses-1' })),
+          },
+          session: {
+            switchModel: vi.fn(async () => ({})),
+            interrupt: vi.fn(async () => ({})),
+            message: {
+              get: vi.fn(async () => {
+                if (!mcpPausedOnce) {
+                  mcpPausedOnce = true;
+                  await mcpGate;
+                }
+                const e: any = new Error('404');
+                e.status = 404;
+                throw e;
+              }),
+            },
+          },
+          provider: { list: vi.fn(async () => ({ data: [] })) },
+          model: { list: vi.fn(async () => ({ data: [] })), default: vi.fn(async () => ({ data: null })) },
+          mcp: {
+            list: vi.fn(async () => ({ data: [] })),
+            add: vi.fn(async () => ({})),
+          },
+          permission: { reply: vi.fn(async () => ({})) },
+          events: {
+            subscribe: vi.fn(async () => ({
+              stream: {
+                async *[Symbol.asyncIterator]() {
+                  await new Promise(() => {});
+                },
+              },
+            })),
+          },
+        } as any,
+        server: { url: 'http://127.0.0.1:49999', close: vi.fn(async () => {}) },
+        subscribeEvents: async (_cid: symbol, listener: (ev: Record<string, any>) => void) => {
+          opencodeListeners.push(listener);
+          return async () => {};
+        },
+        bindSessionMcp: vi.fn(async () => true),
+      }));
+
+      upsertSession({
+        name: opencodeSession,
+        projectName: 'test-proj',
+        role: 'w1',
+        agentType: 'opencode-sdk',
+        state: 'running',
+        projectDir: '/tmp',
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_oc_stale', name: 'stale-oc.md', folderId: null, folderPath: null, summary: 'OPENCODE_STALE_PRE_WAIT_SKILL', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+      };
+      const ocProvider = new OpenCodeSdkProvider();
+      await ocProvider.connect({});
+      const rtOc = new TransportSessionRuntime(ocProvider, opencodeSession);
+      attachTestPersistence(rtOc, opencodeSession);
+      await rtOc.initialize({
+        sessionKey: opencodeSession,
+        serverId: 'srv-1',
+        trustedOwnerId: 'owner-1',
+        cwd: '/tmp',
+      });
+
+      rtOc.send('OpenCode async send turn 1', 'm-oc-1', undefined, undefined, { actorId: 'owner-1' });
+      await vi.waitFor(() => expect(mcpPausedOnce).toBe(true), { timeout: 5_000 });
+
+      // Fire WS invalidation while OpenCodeSdkProvider is suspended inside syncSessionMcp
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_oc_fresh', name: 'fresh-oc.md', folderId: null, folderPath: null, summary: 'OPENCODE_FRESH_POST_WAIT_SKILL', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+      };
+      releaseMcp();
+
+      await vi.waitFor(() => expect(promptCalls.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+      expect(promptCalls[0]!.text).not.toContain('OPENCODE_STALE_PRE_WAIT_SKILL');
+      expect(getSession(opencodeSession)?.cloudSkillDocsStartupDelivered).toBeUndefined();
+
+      // Next turn delivers FRESH post-invalidation skill docs cleanly!
+      rtOc.send('OpenCode recovery turn 2', 'm-oc-2', undefined, undefined, { actorId: 'owner-1' });
+      await vi.waitFor(() => expect(promptCalls.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+      expect(promptCalls[1]!.text).toContain('OPENCODE_FRESH_POST_WAIT_SKILL');
+
+      await rtOc.kill();
+      await ocProvider.disconnect();
+    } finally {
+      openCodeSdkRuntimeHooks.start = origHookStart;
+      nowSpy.mockRestore();
+      removeSession(legacySession);
+      removeSession(rotateSession);
+      removeSession(opencodeSession);
     }
   });
 });

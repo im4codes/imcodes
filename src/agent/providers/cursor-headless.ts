@@ -33,6 +33,7 @@ import type { ProviderContextPayload } from '../../../shared/context-types.js';
 import type { TransportAttachment } from '../../../shared/transport-attachments.js';
 import logger from '../../util/logger.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import {
   hasPendingCursorStagedUpdate,
   normalizeTransportCwd,
@@ -500,11 +501,13 @@ export class CursorHeadlessProvider implements TransportProvider {
     state.lastStatusSignature = null;
 
     const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
-    const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
-    const includeSessionSystemText = !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
-    const prompt = this.composePrompt(payload, includeSessionSystemText);
     const resolved = await this.resolveDirectExecutableWithStagedPromote();
     const resumeId = await this.ensureResumeId(state, resolved);
+    const { spawn } = await cursorHeadlessRuntimeHooks.loadChildProcess();
+    const outboundPayload = rematerializeOutboundPayload(payload);
+    const sessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+    const includeSessionSystemText = !!sessionSystemText && state.sessionSystemTextInjected !== sessionSystemText;
+    const prompt = this.composePrompt(outboundPayload, includeSessionSystemText);
     const args = [
       ...resolved.prependArgs,
       '-p',
@@ -522,7 +525,6 @@ export class CursorHeadlessProvider implements TransportProvider {
       '--',
       prompt,
     ];
-    const { spawn } = await cursorHeadlessRuntimeHooks.loadChildProcess();
     const child = spawn(resolved.executable, args, {
       // Own process group and session on POSIX. A reparented descendant keeps
       // its PGID but loses its PPID, so after the agent parent dies this is the

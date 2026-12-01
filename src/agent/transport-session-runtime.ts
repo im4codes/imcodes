@@ -805,6 +805,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _deliveredCloudSkillDocsByActor = new Map<string, CloudSkillDocsActorDeliveryState>();
   private _deliveredCloudSkillDocsLegacyFallback: CloudSkillDocsActorDeliveryState | null = null;
   private _hasNonOwnerTurnInThread = false;
+  private _deliveredPrivateCloudSkillDocsInThread = false;
+  private _lastInitConfig: SessionConfig | null = null;
   private _pendingHandoff: CrossVendorHandoffPack | null = null;
   private _pendingHandoffReady: Promise<CrossVendorHandoffPack | undefined> | undefined;
   private _pendingHandoffWaitMs: number = CROSS_VENDOR_HANDOFF_DEFAULTS.providerWaitMs;
@@ -998,8 +1000,14 @@ export class TransportSessionRuntime implements SessionRuntime {
     hadNonEmpty?: boolean;
     actorStates?: Record<string, CloudSkillDocsActorDeliveryState>;
     sharedHistory?: boolean;
+    privateInThread?: boolean;
   }) => void;
-  private _onCloudSkillDocsStartupCleared?: (options?: { preserveSharedHistory?: boolean }) => void;
+  private _onCloudSkillDocsStartupCleared?: (options?: {
+    preserveSharedHistory?: boolean;
+    sharedHistory?: boolean;
+    clearPrivateInThread?: boolean;
+    clearResumeIds?: boolean;
+  }) => void;
 
   constructor(
     private readonly provider: TransportProvider,
@@ -1557,11 +1565,17 @@ export class TransportSessionRuntime implements SessionRuntime {
     hadNonEmpty?: boolean;
     actorStates?: Record<string, CloudSkillDocsActorDeliveryState>;
     sharedHistory?: boolean;
+    privateInThread?: boolean;
   }) => void) {
     this._onCloudSkillDocsStartupDelivered = cb;
   }
   /** Register a callback fired when compaction clears delivered Cloud Skill Docs state. */
-  set onCloudSkillDocsStartupCleared(cb: (options?: { preserveSharedHistory?: boolean }) => void) {
+  set onCloudSkillDocsStartupCleared(cb: (options?: {
+    preserveSharedHistory?: boolean;
+    sharedHistory?: boolean;
+    clearPrivateInThread?: boolean;
+    clearResumeIds?: boolean;
+  }) => void) {
     this._onCloudSkillDocsStartupCleared = cb;
   }
   /** Register a callback for provider session metadata updates. */
@@ -3397,12 +3411,22 @@ export class TransportSessionRuntime implements SessionRuntime {
     // Capture identity for assembly-time injection. Daemon-injected and
     // NOT subject to the user-authored cap — see p2p audit 37bfbb85-430 N-A.
     this._projectDir = config.cwd;
+    this._lastInitConfig = { ...config };
     this._serverId = config.serverId;
     this._trustedOwnerId = config.trustedOwnerId;
     this._skillSessionId = config.sessionName ?? this.sessionKey;
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredCloudSkillDocsLegacyFallback = null;
     this._hasNonOwnerTurnInThread = !config.fresh && config.cloudSkillDocsSharedHistory === true;
+    this._deliveredPrivateCloudSkillDocsInThread = !config.fresh && (
+      config.cloudSkillDocsPrivateInThread === true
+      || (
+        config.cloudSkillDocsPrivateInThread === undefined
+        && this._cloudSkillDocsStartupDelivered
+        && !this._hasNonOwnerTurnInThread
+        && !this.providerIsolatesCloudDocsHistory()
+      )
+    );
     if (this._cloudSkillDocsStartupDelivered) {
       const initServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
       const fallbackEpoch = config.cloudSkillDocsDeliveredEpoch
@@ -3411,8 +3435,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._deliveredCloudSkillDocsEpoch = fallbackEpoch;
       this._deliveredCloudSkillDocsLastVerifiedAt = config.cloudSkillDocsLastVerifiedAt ?? null;
       this._deliveredCloudSkillDocsActorKey = config.cloudSkillDocsDeliveredActorKey ?? null;
+      const isLegacyDeliveredRecord = config.cloudSkillDocsDeliveredHadNonEmpty === undefined
+        && config.cloudSkillDocsDeliveredFingerprint === undefined
+        && !config.cloudSkillDocsActorStates
+        && !config.cloudSkillDocsDeliveredActorKey;
       this._deliveredCloudSkillDocsHadNonEmpty = config.cloudSkillDocsDeliveredHadNonEmpty
-        ?? Boolean(config.cloudSkillDocsDeliveredFingerprint);
+        ?? (isLegacyDeliveredRecord ? true : Boolean(config.cloudSkillDocsDeliveredFingerprint));
       if (config.cloudSkillDocsActorStates) {
         for (const [key, state] of Object.entries(config.cloudSkillDocsActorStates)) {
           if (!key || !state || typeof state !== 'object') continue;
@@ -5660,12 +5688,27 @@ export class TransportSessionRuntime implements SessionRuntime {
                   )
                 : (canUseExistingSkillsOnlyStartup ? this._startupMemory : null)
             ));
-      const {
+      let {
         startupMemory,
         expectedCloudSkillDocsBinding,
         pendingCloudSkillDocsCommit,
         cloudDocsServerId,
+        requiresThreadRotation,
       } = await this.reconcileStartupCloudSkillDocsForTurn(rawStartupMemory, { suppressMemoryContext });
+      if (requiresThreadRotation) {
+        await this.rotateProviderThreadForAudienceIsolation();
+        const rotatedRawStartup = suppressMemoryContext
+          ? null
+          : this._startupMemory
+            ?? (!this._startupMemoryInjected && authority.authoritySource === 'processed_local' && this._contextNamespace
+              ? (await this.buildExactStartupMemory(this._contextNamespace)) ?? null
+              : null);
+        const postRotate = await this.reconcileStartupCloudSkillDocsForTurn(rotatedRawStartup, { suppressMemoryContext });
+        startupMemory = postRotate.startupMemory;
+        expectedCloudSkillDocsBinding = postRotate.expectedCloudSkillDocsBinding;
+        pendingCloudSkillDocsCommit = postRotate.pendingCloudSkillDocsCommit;
+        cloudDocsServerId = postRotate.cloudDocsServerId;
+      }
       let cloudDocsInvalidatedBeforeSend = false;
       const capturedCloudDocsActorKey = pendingCloudSkillDocsCommit?.actorKey ?? null;
       const capturedCloudDocsEpoch = pendingCloudSkillDocsCommit?.epoch
@@ -5953,6 +5996,9 @@ export class TransportSessionRuntime implements SessionRuntime {
           !cloudDocsInvalidatedBeforeSend
           && hasCloudSkillDocsInStartupArtifact(acceptedStartup)
         ) {
+          if (pendingCloudSkillDocsCommit?.privateInThread) {
+            this._deliveredPrivateCloudSkillDocsInThread = true;
+          }
           this._cloudSkillDocsStartupDelivered = true;
           const acceptedServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
           const acceptedTurnOrigin = this.getTurnOriginSummary();
@@ -6441,7 +6487,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredCloudSkillDocsLegacyFallback = null;
     if (this._startupMemory && (this._startupMemory.cloudSkillDocsIndex || this._startupMemory.cloudSkillDocsBinding)) {
-      this._startupMemory = stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null;
+      this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
     }
     try { this._onCloudSkillDocsStartupCleared?.({ preserveSharedHistory: true }); } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupCleared callback failed');
@@ -6985,6 +7031,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         hadNonEmpty: this._deliveredCloudSkillDocsHadNonEmpty,
         actorStates: Object.keys(actorStates).length > 0 ? actorStates : undefined,
         ...(this._hasNonOwnerTurnInThread ? { sharedHistory: true } : {}),
+        ...(this._deliveredPrivateCloudSkillDocsInThread ? { privateInThread: true } : {}),
       });
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupDelivered callback failed');
@@ -7009,6 +7056,69 @@ export class TransportSessionRuntime implements SessionRuntime {
     });
   }
 
+  private async rotateProviderThreadForAudienceIsolation(): Promise<void> {
+    const oldSid = this._providerSessionId;
+    const baseConfig = this._lastInitConfig;
+    if (!oldSid || !baseConfig || !this.provider.createSession || !this.provider.endSession) {
+      throw new Error('Cannot isolate persistent thread history across shared audience transition');
+    }
+    const nextConfig: SessionConfig = {
+      ...baseConfig,
+      fresh: true,
+      resumeId: undefined,
+      cloudSkillDocsAlreadyDelivered: false,
+      cloudSkillDocsDeliveredActorKey: undefined,
+      cloudSkillDocsDeliveredFingerprint: undefined,
+      cloudSkillDocsDeliveredEpoch: undefined,
+      cloudSkillDocsLastVerifiedAt: undefined,
+      cloudSkillDocsDeliveredHadNonEmpty: undefined,
+      cloudSkillDocsActorStates: undefined,
+      cloudSkillDocsPrivateInThread: false,
+      cloudSkillDocsSharedHistory: true,
+    };
+    this._providerSessionId = null;
+    await this.provider.endSession(oldSid);
+    this._initializingProviderSessionId = nextConfig.sessionName ?? this.sessionKey;
+    try {
+      const newSid = await this.provider.createSession(nextConfig);
+      this._providerSessionId = newSid;
+      this._lastInitConfig = { ...nextConfig, fresh: false };
+    } catch (err) {
+      throw new Error(
+        `Cannot isolate persistent thread history across shared audience transition: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      this._initializingProviderSessionId = null;
+    }
+    this._startupMemoryInjected = false;
+    this._hasNonOwnerTurnInThread = true;
+    this._deliveredPrivateCloudSkillDocsInThread = false;
+    this._cloudSkillDocsStartupDelivered = false;
+    this._deliveredCloudSkillDocsFingerprint = null;
+    this._deliveredCloudSkillDocsEpoch = null;
+    this._deliveredCloudSkillDocsLastVerifiedAt = null;
+    this._deliveredCloudSkillDocsActorKey = null;
+    this._deliveredCloudSkillDocsHadNonEmpty = false;
+    this._deliveredCloudSkillDocsByActor.clear();
+    this._deliveredCloudSkillDocsLegacyFallback = null;
+    this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
+    this._lastInjectedPreferenceContextSignature = null;
+    this._lastInjectedSupervisionContractSignature = null;
+    this._preferenceContextInjectionAttempt = null;
+    this._supervisionContractInjectionAttempt = null;
+    this._registeredSystemContractSignatures.clear();
+    try {
+      this._onCloudSkillDocsStartupCleared?.({
+        preserveSharedHistory: false,
+        sharedHistory: true,
+        clearPrivateInThread: true,
+        clearResumeIds: true,
+      });
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupCleared callback failed during thread rotation');
+    }
+  }
+
   private async reconcileStartupCloudSkillDocsForTurn(
     startupMemory: TransportMemoryRecallArtifact | null,
     options: { suppressMemoryContext: boolean },
@@ -7021,15 +7131,27 @@ export class TransportSessionRuntime implements SessionRuntime {
       epoch: string | null;
       verifiedAt: number;
       hadNonEmpty: boolean;
+      privateInThread?: boolean;
     } | null;
     cloudDocsServerId: string;
+    requiresThreadRotation?: boolean;
   }> {
     const turnOrigin = this.getTurnOriginSummary();
     const currentServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const providerIsolatesHistory = this.providerIsolatesCloudDocsHistory();
     if (turnOrigin.state === 'participant' || turnOrigin.state === 'mixed') {
       if (!this._hasNonOwnerTurnInThread) {
         this._hasNonOwnerTurnInThread = true;
         this.persistCloudSkillDocsState();
+      }
+      if (!providerIsolatesHistory && this._deliveredPrivateCloudSkillDocsInThread) {
+        return {
+          startupMemory: startupMemory ? (stripUnauthorizedCloudSkillDocs(startupMemory) ?? null) : null,
+          expectedCloudSkillDocsBinding: buildExpectedCloudSkillDocsBinding(turnOrigin),
+          pendingCloudSkillDocsCommit: null,
+          cloudDocsServerId: currentServerId,
+          requiresThreadRotation: true,
+        };
       }
     }
     const expectedBinding = buildExpectedCloudSkillDocsBinding(turnOrigin);
@@ -7043,7 +7165,6 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const currentEpoch = currentServerId ? readCloudSkillDocsCacheEpoch(currentServerId) : undefined;
-    const providerIsolatesHistory = this.providerIsolatesCloudDocsHistory();
     const isSharedPersistentThread = !providerIsolatesHistory
       && (this._hasNonOwnerTurnInThread || turnOrigin.state === 'participant' || turnOrigin.state === 'mixed');
     const canonicalActorKey = this.resolveCanonicalCloudSkillActorKey(turnOrigin, currentServerId);
@@ -7072,6 +7193,19 @@ export class TransportSessionRuntime implements SessionRuntime {
     const existingBinding = startupMemory?.cloudSkillDocsBinding;
     const bootstrapSharedSafe = !isSharedPersistentThread
       || startupMemory?.cloudSkillDocsIndex?.visibility === 'shared_common';
+    if (
+      !providerIsolatesHistory
+      && this._deliveredPrivateCloudSkillDocsInThread
+      && startupMemory?.cloudSkillDocsIndex?.visibility === 'shared_common'
+    ) {
+      return {
+        startupMemory: startupMemory ? (stripUnauthorizedCloudSkillDocs(startupMemory) ?? null) : null,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+        requiresThreadRotation: true,
+      };
+    }
     const bindingMatches = !actorDelivered && bootstrapSharedSafe && Boolean(
       startupMemory?.cloudSkillDocsIndex
       && expectedBinding
@@ -7094,6 +7228,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           epoch: existingBinding?.epoch ?? currentEpoch ?? null,
           verifiedAt: Date.now(),
           hadNonEmpty: !bootIsEmpty,
+          privateInThread: !bootIsEmpty && bootIndex.visibility === 'actor_private',
         },
         cloudDocsServerId: currentServerId,
       };
@@ -7130,6 +7265,19 @@ export class TransportSessionRuntime implements SessionRuntime {
         expectedCloudSkillDocsBinding: actorDelivered ? null : expectedBinding,
         pendingCloudSkillDocsCommit: null,
         cloudDocsServerId: currentServerId,
+      };
+    }
+    if (
+      !providerIsolatesHistory
+      && this._deliveredPrivateCloudSkillDocsInThread
+      && fresh.index.visibility === 'shared_common'
+    ) {
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: expectedBinding,
+        pendingCloudSkillDocsCommit: null,
+        cloudDocsServerId: currentServerId,
+        requiresThreadRotation: true,
       };
     }
 
@@ -7181,6 +7329,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       epoch: nextEpoch,
       verifiedAt,
       hadNonEmpty: !isRawEmpty,
+      privateInThread: !isRawEmpty && effectiveIndex.visibility === 'actor_private',
     };
 
     if (!baseArtifact) {

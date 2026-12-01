@@ -48,6 +48,7 @@ import logger from '../../util/logger.js';
 import { withTimeoutOutcome } from '../../util/timeout-outcome.js';
 import { getCursorRuntimeConfig } from '../cursor-runtime-config.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
 import { sessionSystemContractKey, shouldInjectSessionSystemContract } from '../session-system-contract.js';
 import {
@@ -1112,7 +1113,7 @@ export class CursorAcpProvider implements TransportProvider {
       resolvePhysicalTerminal = resolve;
     });
 
-    const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
+    let payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
     const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
     const sessionContractKey = sessionSystemContractKey(sessionSystemText);
     const trimmedUserMsg = payload.userMessage?.trim() ?? '';
@@ -1157,6 +1158,7 @@ export class CursorAcpProvider implements TransportProvider {
 
       await this.ensureSessionReady(routeId, state, connection, connGen, { allowFresh: true });
       this.assertTurnCurrent(routeId, state, turn, connection, connGen);
+      payload = rematerializeOutboundPayload(payload);
 
       let promptBlocks: ContentBlock[];
       if (compactControl) {
@@ -1171,9 +1173,17 @@ export class CursorAcpProvider implements TransportProvider {
         }
         promptBlocks = [{ type: 'text' as const, text: resolvedCompact }];
       } else if (isSlashControl) {
-        promptBlocks = [{ type: 'text' as const, text: payload.assembledMessage || trimmedUserMsg }];
+        promptBlocks = [{ type: 'text' as const, text: payload.assembledMessage || payload.userMessage.trim() }];
       } else {
-        promptBlocks = await this.buildPromptContent(payload, includeSessionSystemText);
+        const { imageBlocks, fallbackNotes } = await this.collectPromptAttachmentBlocks(payload.attachments ?? []);
+        payload = rematerializeOutboundPayload(payload);
+        const latestSystemText = getProviderSystemTextParts(payload).sessionSystemText;
+        const latestIncludeSession = shouldInjectSessionSystemContract(state.sessionSystemTextInjected, latestSystemText);
+        const promptText = composeMessageSideProviderPrompt(payload, { includeSessionSystemText: latestIncludeSession });
+        const combinedText = fallbackNotes.length > 0
+          ? `${promptText}\n\n${fallbackNotes.join('\n')}`
+          : promptText;
+        promptBlocks = [{ type: 'text', text: combinedText }, ...imageBlocks];
       }
       this.assertTurnCurrent(routeId, state, turn, connection, connGen);
 
@@ -2205,19 +2215,20 @@ export class CursorAcpProvider implements TransportProvider {
     return servers;
   }
 
-  private async buildPromptContent(payload: ProviderContextPayload, includeSessionSystemText: boolean): Promise<ContentBlock[]> {
-    const promptText = composeMessageSideProviderPrompt(payload, { includeSessionSystemText });
-    const blocks: ContentBlock[] = [];
+  private async collectPromptAttachmentBlocks(
+    attachments: readonly TransportAttachment[],
+  ): Promise<{ imageBlocks: ContentBlock[]; fallbackNotes: string[] }> {
+    const imageBlocks: ContentBlock[] = [];
     const fallbackNotes: string[] = [];
 
-    for (const attachment of payload.attachments ?? []) {
+    for (const attachment of attachments) {
       const daemonPath = attachment.daemonPath.trim();
       const displayName = attachment.originalName?.trim() || path.basename(daemonPath);
       const imageMime = this.imageAttachmentSupported ? guessImageMimeType(attachment) : undefined;
       if (imageMime && path.isAbsolute(daemonPath)) {
         try {
           const bytes = await readFile(daemonPath);
-          blocks.push({
+          imageBlocks.push({
             type: 'image',
             data: bytes.toString('base64'),
             mimeType: imageMime,
@@ -2230,11 +2241,7 @@ export class CursorAcpProvider implements TransportProvider {
       fallbackNotes.push(`[Attachment: ${displayName} (${daemonPath})]`);
     }
 
-    const combinedText = fallbackNotes.length > 0
-      ? `${promptText}\n\n${fallbackNotes.join('\n')}`
-      : promptText;
-    blocks.unshift({ type: 'text', text: combinedText });
-    return blocks;
+    return { imageBlocks, fallbackNotes };
   }
 
   // ── Session update & permission routing ──────────────────────────────────

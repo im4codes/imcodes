@@ -945,6 +945,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
           ...(stored.cloudSkillDocsActorStates ? { cloudSkillDocsActorStates: stored.cloudSkillDocsActorStates } : {}),
         } : {}),
         ...(stored?.cloudSkillDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+        ...(stored?.cloudSkillDocsPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
         ...(stored?.recentInjectionHistory && stored.recentInjectionHistory.length > 0
           ? { recentInjectionHistory: stored.recentInjectionHistory }
           : {}),

@@ -2155,18 +2155,25 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (auth.serverId) {
       const historyIsolated = c.req.header(CLOUD_DOCS_HISTORY_ISOLATED_HEADER) === '1';
       if (!historyIsolated) {
-        const audience = await listSharedSessionAudienceUserIds(
-          c.env.DB,
-          auth.serverId,
-          c.req.header(CLOUD_DOCS_SESSION_NAME_HEADER),
-        );
-        if (audience.collaboratorUserIds.length > 0) {
-          const commonIndex = await listCommonCloudSkillDocsIndex(c.env.DB, {
-            ownerUserId: audience.ownerUserId ?? auth.daemonOwnerUserId ?? auth.userId,
-            actingUserId: auth.userId,
-            collaboratorUserIds: audience.collaboratorUserIds,
-          });
-          return c.json(commonIndex);
+        try {
+          const audience = await listSharedSessionAudienceUserIds(
+            c.env.DB,
+            auth.serverId,
+            c.req.header(CLOUD_DOCS_SESSION_NAME_HEADER),
+          );
+          if (!audience.ownerUserId) {
+            return c.json({ docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' });
+          }
+          if (audience.collaboratorUserIds.length > 0) {
+            const commonIndex = await listCommonCloudSkillDocsIndex(c.env.DB, {
+              ownerUserId: audience.ownerUserId,
+              actingUserId: auth.userId,
+              collaboratorUserIds: audience.collaboratorUserIds,
+            });
+            return c.json(commonIndex);
+          }
+        } catch {
+          return c.json({ docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' });
         }
       }
       const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);

@@ -1676,6 +1676,25 @@ export class GlobalTaskHub {
   }
 
   private async applyAccessChanged(scope: { userId?: string; serverId?: string }): Promise<void> {
+    const invalidationTs = Date.now();
+    if (scope.serverId) {
+      WsBridge.broadcastToServerDaemons(
+        new Set([scope.serverId]),
+        CLOUD_SKILL_DOCS_WS.INVALIDATED,
+        { ts: invalidationTs },
+      );
+    } else if (scope.userId) {
+      await this.broadcastCloudSkillDocsInvalidated([scope.userId], invalidationTs, this.db ?? undefined).catch(() => {});
+    } else if (typeof WsBridge.getAll === 'function') {
+      const serverIds = new Set<string>();
+      for (const [sid, bridge] of WsBridge.getAll()) {
+        if (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected()) continue;
+        serverIds.add(sid);
+      }
+      if (serverIds.size > 0) {
+        WsBridge.broadcastToServerDaemons(serverIds, CLOUD_SKILL_DOCS_WS.INVALIDATED, { ts: invalidationTs });
+      }
+    }
     if (this.clients.size === 0) {
       this.bumpInvalidationScope(scope);
       return;

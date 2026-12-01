@@ -3236,10 +3236,12 @@ export class KimiSdkProvider implements TransportProvider {
             : state.sessionSystemTextMetaDelivered && state.sessionSystemTextInjected === effectiveContractKey
         ),
       );
+      payload = rematerializeOutboundPayload(payload);
       const isSlashControl = payload.userMessage?.trim().startsWith('/') === true;
+      const latestSessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
       const includeSessionSystemText = isSlashControl || deliveredViaMeta
         ? false
-        : shouldInjectSessionSystemContract(state.sessionSystemTextInjected, effectiveSessionSystemText);
+        : shouldInjectSessionSystemContract(state.sessionSystemTextInjected, latestSessionSystemText);
       const compactControl = isSessionControlCommandText(payload.userMessage, 'compact');
       if (this.id === AGY_SDK_PROVIDER_ID) {
         state.agyCompactControl = compactControl;
