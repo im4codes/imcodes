@@ -2469,6 +2469,35 @@ function clearWebStartConfirmTimer(session: WebSession | null): void {
   session.startConfirmTimer = null;
 }
 
+function interruptPendingWebStopSync(): void {
+  const prevSessionOwner = _webSession?.owner ?? null;
+  if (_webSession) {
+    clearWebStartConfirmTimer(_webSession);
+    _webSession.retired = true;
+    _webSession.ended = true;
+    const prevRec = _webSession.rec;
+    _webSession = null;
+    clearWebRecHandlers(prevRec);
+    try {
+      prevRec.abort?.();
+    } catch { /* best effort */ }
+  }
+  const drainCancel = _webDrainCancel;
+  _webDrainCancel = null;
+  // Retire only the prior session owner before resolving drainCancel so buffered
+  // final text cannot emit into a restarted caller, without touching a newly
+  // claimed _activeOwner when no prior _webSession existed.
+  if (prevSessionOwner) {
+    retireOwner(prevSessionOwner);
+  }
+  _generation++;
+  _pendingStop = null;
+  _listening = false;
+  stopWebLevelMeter();
+  syncTtsVoiceSuppression();
+  drainCancel?.();
+}
+
 function startWebListening(
   owner: CaptureOwner,
   options?: { primed?: boolean; deferAudioPause?: boolean; isFallback?: boolean; scope?: VoiceHotwordsScopeSnapshot },
@@ -2724,9 +2753,16 @@ function startWebListening(
  * activation across async modal opens or hold timers. Caller adopts via
  * `startListening()` or aborts cleanly via `cancelWebGesturePrime()`.
  */
-export function primeWebGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
+export function primeWebGesture(options?: {
+  deferAudioPause?: boolean;
+  projectKey?: VoiceHotwordProjectInput;
+  interruptPendingStop?: boolean;
+}): boolean {
   if (isNative() || !isAvailable() || !getWebSpeechCtor()) return false;
-  if (_pendingStop) return false;
+  if (_pendingStop) {
+    if (!options?.interruptPendingStop) return false;
+    interruptPendingWebStopSync();
+  }
   if (_webSession && !_webSession.retired && !_webSession.ended) {
     return _webSession.primed;
   }
@@ -2950,7 +2986,11 @@ export function needsPointerDownGesturePrime(): boolean {
  * the first syllable immediately with zero timer delay.
  * Caller adopts via `startListening()` or aborts silently via `cancelVoiceGesturePrime()`.
  */
-export function primeVoiceGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
+export function primeVoiceGesture(options?: {
+  deferAudioPause?: boolean;
+  projectKey?: VoiceHotwordProjectInput;
+  interruptPendingStop?: boolean;
+}): boolean {
   if (!isAvailable()) return false;
   const deferAudioPause = options?.deferAudioPause === true;
   const preservePlayback = deferAudioPause && isActivePlaybackToPreserveOnPrime();
@@ -3349,6 +3389,7 @@ async function stopMismatchedActiveRemoteSession(): Promise<void> {
 
 export interface StartListeningOptions {
   projectKey?: VoiceHotwordProjectInput;
+  interruptPendingStop?: boolean;
 }
 
 export async function startListening(
@@ -4044,7 +4085,18 @@ export async function startListening(
 
   cancelPendingDeferredRemotePrime();
   cancelRemoteVoiceCapturePrime();
-  return startLocalListening(onResult, onListeningChange, onError, startIntent, false, false, undefined, compiledHotwords, sessionCtx);
+  return startLocalListening(
+    onResult,
+    onListeningChange,
+    onError,
+    startIntent,
+    false,
+    false,
+    undefined,
+    compiledHotwords,
+    sessionCtx,
+    options?.interruptPendingStop === true,
+  );
 }
 
 async function startLocalListening(
@@ -4057,6 +4109,7 @@ async function startLocalListening(
   initialPcm?: Int16Array,
   hotwords?: CompiledVoiceHotwords,
   sessionCtx?: HotwordsSessionContext,
+  interruptPendingStop = false,
 ): Promise<boolean> {
   const effectiveScope = sessionCtx?.scope ?? getVoiceHotwordsScopeSnapshot();
   if (!isVoiceHotwordsScopeValid(effectiveScope)) {
@@ -4087,14 +4140,18 @@ async function startLocalListening(
 
   if (!isNative()) {
     if (_pendingStop) {
-      await _pendingStop;
-      if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
-        if (alreadyNotifiedListening) {
-          _listening = false;
-          syncTtsVoiceSuppression();
-          onListeningChange?.(false);
+      if (interruptPendingStop) {
+        interruptPendingWebStopSync();
+      } else {
+        await _pendingStop;
+        if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
+          if (alreadyNotifiedListening) {
+            _listening = false;
+            syncTtsVoiceSuppression();
+            onListeningChange?.(false);
+          }
+          return false;
         }
-        return false;
       }
     }
     const primedOutcome = consumePrimedOutcome(

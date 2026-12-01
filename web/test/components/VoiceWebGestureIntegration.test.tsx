@@ -1243,4 +1243,217 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     });
     expect(input.textContent).toBe('Hi,hello there world');
   });
+
+  it('prevents late draining Web Speech callbacks from overwriting manual edits, paste, or IME after Stop while still draining untouched stops', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    const sel = window.getSelection()!;
+    const setCaret = (offset: number) => {
+      const node = input.firstChild as Text;
+      const r = document.createRange();
+      r.setStart(node, offset);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      fireEvent(document, new Event('selectionchange'));
+    };
+
+    // 1. Exact auditor counterexample: Stop -> type "!" -> late rec.onresult + onend MUST NOT overwrite "!"
+    input.focus();
+    input.textContent = 'hello world';
+    setCaret(5);
+    fireEvent.input(input);
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 20, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'there' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('hello there world');
+
+    // Stop without firing rec1.onend yet (draining)
+    fireEvent.pointerDown(compactMic, { pointerId: 21, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // User manually types "!" at end while still draining
+    input.textContent = 'hello there world!';
+    setCaret(18);
+    fireEvent.input(input);
+
+    // Late final result & onend arrive from rec1 -> must be ignored cleanly
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'there friend' }, isFinal: true } },
+    });
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('hello there world!');
+    expect(sel.getRangeAt(0).startOffset).toBe(18);
+
+    // 2. Sibling edit classes: paste and IME compositionstart during drain also invalidate draining
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec2 = instances[1];
+    rec2.onstart?.();
+    rec2.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'ok' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('hello there world! ok');
+    fireEvent.click(compactMic); // start draining rec2
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+
+    fireEvent(input, new CompositionEvent('compositionstart', { bubbles: true }));
+    rec2.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale after ime' }, isFinal: true } },
+    });
+    rec2.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).not.toContain('stale after ime');
+
+    // Paste during drain
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec3 = instances[2];
+    rec3.onstart?.();
+    rec3.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'before paste' }, isFinal: false } },
+    });
+    fireEvent.click(compactMic); // start draining rec3
+    await vi.advanceTimersByTimeAsync(0);
+
+    const clipboardData = { files: [], getData: () => ' [pasted]' };
+    fireEvent.paste(input, { clipboardData });
+    const textAfterPaste = input.textContent;
+    rec3.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale after paste' }, isFinal: true } },
+    });
+    rec3.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe(textAfterPaste);
+
+    // 3. Control: unmodified Stop (no manual edit) still drains late final text cleanly
+    input.textContent = 'base';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec4 = instances[3];
+    rec4.onstart?.();
+    rec4.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec4.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec4.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two');
+  });
+
+  it('synchronously starts a new Web Speech recognizer inside the gesture on immediate restart before prior stop drain finishes', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    input.focus();
+    input.textContent = 'hello world';
+    const sel = window.getSelection()!;
+    const midRange = document.createRange();
+    midRange.setStart(input.firstChild as Text, 5);
+    midRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(midRange);
+    fireEvent.input(input);
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 30, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(instances).toHaveLength(1);
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'there' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('hello there world');
+
+    // Tap 2: Stop, deliberately deferring rec1.onend until AFTER Tap 3
+    fireEvent.pointerDown(compactMic, { pointerId: 31, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+
+    // Move caret to offset 0 while rec1 is still draining
+    const startRange = document.createRange();
+    startRange.setStart(input.firstChild as Text, 0);
+    startRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(startRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    // Tap 3: Restart immediately inside synchronous pointerdown BEFORE rec1.onend arrives
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 32, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Must synchronously allocate & start rec2 inside the user gesture (only 1 new recognizer, no VoiceOverlay)
+    expect(document.querySelector('.voice-overlay')).toBeNull();
+    expect(instances).toHaveLength(2);
+    expect(instances[1].start).toHaveBeenCalledTimes(1);
+    expect(instances[1].startCallDepthInsideGesture).toBe(true);
+    expect(rec1.abort).toHaveBeenCalled();
+
+    // Deferred old rec1 callbacks & onend arrive after Tap 3 -> ignored cleanly without affecting rec2 or existing text
+    rec1.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'stale from round one' }, isFinal: true } },
+    });
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('hello there world');
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(true);
+
+    // New recognizer inserts spoken words cleanly at the moved cursor (offset 0)
+    const rec2 = instances[1];
+    rec2.onstart?.();
+    rec2.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'Hi,' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('Hi,hello there world');
+  });
 });

@@ -728,13 +728,29 @@ function shouldPrimeVoiceInputOnPointerDown(): boolean {
     || Object.prototype.hasOwnProperty.call(VoiceInput, 'primeWebGesture');
 }
 
-function primeVoiceInputGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
+function primeVoiceInputGesture(options?: {
+  deferAudioPause?: boolean;
+  projectKey?: VoiceHotwordProjectInput;
+  interruptPendingStop?: boolean;
+}): boolean {
   if (Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')) {
-    const fn = (VoiceInput as { primeVoiceGesture?: (opts?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }) => boolean }).primeVoiceGesture;
+    const fn = (VoiceInput as {
+      primeVoiceGesture?: (opts?: {
+        deferAudioPause?: boolean;
+        projectKey?: VoiceHotwordProjectInput;
+        interruptPendingStop?: boolean;
+      }) => boolean;
+    }).primeVoiceGesture;
     if (typeof fn === 'function') return fn(options);
   }
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, 'primeWebGesture')) return false;
-  const fn = (VoiceInput as { primeWebGesture?: (opts?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }) => boolean }).primeWebGesture;
+  const fn = (VoiceInput as {
+    primeWebGesture?: (opts?: {
+      deferAudioPause?: boolean;
+      projectKey?: VoiceHotwordProjectInput;
+      interruptPendingStop?: boolean;
+    }) => boolean;
+  }).primeWebGesture;
   return typeof fn === 'function' ? fn(options) : false;
 }
 
@@ -2839,6 +2855,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     partial: string;
     hasCommittedPartial: boolean;
     caretAfterSegment: number;
+    lastWrittenEditingText: string;
   }>({
     prefix: '',
     selectedText: '',
@@ -2846,8 +2863,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     partial: '',
     hasCommittedPartial: false,
     caretAfterSegment: 0,
+    lastWrittenEditingText: '',
   });
   const interruptInlineVoiceRef = useRef<(() => void) | null>(null);
+  const invalidateInlineVoiceRef = useRef<(() => void) | null>(null);
+  const writeComposerManualText = useCallback((el: HTMLElement | null, text: string) => {
+    invalidateInlineVoiceRef.current?.();
+    if (el) setComposerElementText(el, text);
+  }, []);
   const [voiceHoldActive, setVoiceHoldActive] = useState(false);
   const [voiceHoldHudActive, setVoiceHoldHudActive] = useState(false);
   const [voiceHoldZone, setVoiceHoldZone] = useState<'send' | 'cancel' | 'edit'>('send');
@@ -3862,31 +3885,53 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputRef) (inputRef as { current: HTMLDivElement | null }).current = null;
   }, [inputRef]);
 
+  const markImeActivity = useCallback(() => {
+    lastImeCompositionAtRef.current = Date.now();
+  }, []);
+
+  const handleComposerCompositionStart = useCallback(() => {
+    imeComposingRef.current = true;
+    cloudDocImeCommitAtRef.current = 0;
+    markImeActivity();
+    if (!programmaticVoiceWriteRef.current) {
+      invalidateInlineVoiceRef.current?.();
+    }
+  }, [markImeActivity]);
+
+  const handleComposerCompositionEnd = useCallback(() => {
+    const el = divRef.current;
+    imeComposingRef.current = false;
+    cloudDocImeCommitAtRef.current = Date.now();
+    markImeActivity();
+    if (!el) return;
+    // Re-run onInput now that composition committed. On many mobile IMEs the
+    // input event carrying the composed text fires WHILE isComposing is still
+    // true (so the inline `;` alias + `@` triggers were suppressed) and no
+    // input fires after compositionend — so a CJK query like `;服务` never
+    // registers (while a plain edit like deleting a char does). Dispatching a
+    // synthetic input re-evaluates the final committed text. Same pattern the
+    // pending-prefill effect uses.
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, [markImeActivity]);
+
+  const attachComposerDomRef = useCallback((node: HTMLDivElement | null) => {
+    const prev = divRef.current;
+    if (prev && prev !== node) {
+      prev.removeEventListener('compositionstart', handleComposerCompositionStart);
+      prev.removeEventListener('compositionupdate', markImeActivity);
+      prev.removeEventListener('compositionend', handleComposerCompositionEnd);
+    }
+    divRef.current = node;
+    if (node && node !== prev) {
+      node.addEventListener('compositionstart', handleComposerCompositionStart);
+      node.addEventListener('compositionupdate', markImeActivity);
+      node.addEventListener('compositionend', handleComposerCompositionEnd);
+    }
+  }, [handleComposerCompositionStart, markImeActivity, handleComposerCompositionEnd]);
+
   useEffect(() => {
     const el = divRef.current;
     if (!el) return;
-    const markImeActivity = () => { lastImeCompositionAtRef.current = Date.now(); };
-    const handleCompositionStart = () => {
-      imeComposingRef.current = true;
-      cloudDocImeCommitAtRef.current = 0;
-      markImeActivity();
-      if (inlineVoiceActiveRef.current && !programmaticVoiceWriteRef.current) {
-        interruptInlineVoiceRef.current?.();
-      }
-    };
-    const handleCompositionEnd = () => {
-      imeComposingRef.current = false;
-      cloudDocImeCommitAtRef.current = Date.now();
-      markImeActivity();
-      // Re-run onInput now that composition committed. On many mobile IMEs the
-      // input event carrying the composed text fires WHILE isComposing is still
-      // true (so the inline `;` alias + `@` triggers were suppressed) and no
-      // input fires after compositionend — so a CJK query like `;服务` never
-      // registers (while a plain edit like deleting a char does). Dispatching a
-      // synthetic input re-evaluates the final committed text. Same pattern the
-      // pending-prefill effect uses.
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    };
     const handleNativeBlur = () => {
       updateComposerFocused(false);
       closeQuickSuggestions();
@@ -3903,23 +3948,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         textSnapshot: readComposerElementText(el, { preserveEditingLines: true }),
       };
     };
-    el.addEventListener('compositionstart', handleCompositionStart);
-    el.addEventListener('compositionupdate', markImeActivity);
-    el.addEventListener('compositionend', handleCompositionEnd);
     el.addEventListener('blur', handleNativeBlur);
     if (typeof document !== 'undefined') {
       document.addEventListener('selectionchange', handleSelectionChange);
     }
     return () => {
-      el.removeEventListener('compositionstart', handleCompositionStart);
-      el.removeEventListener('compositionupdate', markImeActivity);
-      el.removeEventListener('compositionend', handleCompositionEnd);
       el.removeEventListener('blur', handleNativeBlur);
       if (typeof document !== 'undefined') {
         document.removeEventListener('selectionchange', handleSelectionChange);
       }
     };
-  }, [closeQuickSuggestions, closeCloudDocPicker]);
+  }, [closeQuickSuggestions, closeCloudDocPicker, updateComposerFocused]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -3933,7 +3972,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const nextText = `${readComposerElementText(divRef.current)}${pendingPrefillText}`;
     quickPhraseInputSuppressRef.current = true;
     closeQuickSuggestions();
-    setComposerElementText(divRef.current, nextText);
+    writeComposerManualText(divRef.current, nextText);
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     divRef.current.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4007,7 +4046,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!draftKey || !divRef.current) return;
     const saved = safeSessionStorageGetItem(draftKey);
     if (saved) {
-      setComposerElementText(divRef.current, saved);
+      writeComposerManualText(divRef.current, saved);
       setHasText(!!saved.trim());
       publishComposerText(saved);
     } else {
@@ -5304,7 +5343,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const fillInput = useCallback((text: string) => {
     if (divRef.current) {
-      setComposerElementText(divRef.current, text);
+      writeComposerManualText(divRef.current, text);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     setHasText(!!text.trim());
@@ -5351,7 +5390,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (divRef.current) {
       const current = readComposerElementText(divRef.current);
       nextText = current ? `${current} ${suffix}` : suffix;
-      setComposerElementText(divRef.current, nextText);
+      writeComposerManualText(divRef.current, nextText);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     setHasText(true);
@@ -5375,7 +5414,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // path), keeping any boundary whitespace that preceded the `;`. When no
       // such fragment is present (the `@别名` path), the text is unchanged.
       const stripped = current.replace(/(^|\s);[\p{L}\p{N}._-]{0,20}$/u, (_m, lead: string) => lead);
-      setComposerElementText(el, stripped);
+      writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertAliasMarkerAtCaret(name);
@@ -5414,7 +5453,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // path), keeping any boundary whitespace. When no such fragment is present
       // (the `@machine` path), the text is unchanged.
       const stripped = stripInlineMachineTrigger(current);
-      setComposerElementText(el, stripped);
+      writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertMachineMarkerAtCaret(nodeId, displayName);
@@ -6638,7 +6677,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       pendingAtTargetsRef.current = [];
       pendingConfigOverrideRef.current = null;
       setPendingDelegateTarget(null);
-      if (divRef.current) setComposerElementText(divRef.current, '');
+      if (divRef.current) writeComposerManualText(divRef.current, '');
       lastComposerSelectionRef.current = null;
       hasTextRef.current = false;
       setHasText(false);
@@ -6776,7 +6815,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleQueuedMessageDelete = useCallback((entry: { clientMessageId: string; text: string }) => {
     if (!isEditableQueuedEntry(entry)) return;
     if (editingQueuedMessageId === entry.clientMessageId || (!editingQueuedMessageId && getText() === entry.text)) {
-      if (divRef.current) setComposerElementText(divRef.current, '');
+      if (divRef.current) writeComposerManualText(divRef.current, '');
       lastComposerSelectionRef.current = null;
       hasTextRef.current = false;
       setHasText(false);
@@ -7324,6 +7363,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
   interruptInlineVoiceRef.current = interruptInlineVoiceForManualEdit;
+  const invalidateInlineVoiceIfPendingEdit = useCallback(() => {
+    if (
+      !programmaticVoiceWriteRef.current
+      && (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null)
+    ) {
+      interruptInlineVoiceForManualEdit();
+    }
+  }, [interruptInlineVoiceForManualEdit]);
+  invalidateInlineVoiceRef.current = invalidateInlineVoiceIfPendingEdit;
 
   const startInlineVoice = useCallback((): boolean => {
     if (inputDisabledRef.current || !VoiceInput.isAvailable()) return false;
@@ -7356,11 +7404,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       partial: '',
       hasCommittedPartial: false,
       caretAfterSegment: start + selectedText.length,
+      lastWrittenEditingText: (prefix + selectedText + suffix).replace(/\r\n?/g, '\n'),
     };
 
     programmaticVoiceWriteRef.current = true;
     try {
       writeInlineVoiceSegmentDom(el, prefix + selectedText, suffix, robotHost, true);
+      inlineVoiceSegmentRef.current.lastWrittenEditingText = readComposerElementText(el, { preserveEditingLines: true });
     } finally {
       programmaticVoiceWriteRef.current = false;
     }
@@ -7373,7 +7423,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
     setInlineVoicePermissionTarget(null);
-    primeVoiceInputGesture({ deferAudioPause: false, projectKey: resolvedVoiceHotwordProjectKey });
+    primeVoiceInputGesture({
+      deferAudioPause: false,
+      projectKey: resolvedVoiceHotwordProjectKey,
+      interruptPendingStop: true,
+    });
 
     setVoiceInputModelLoadingHandler((loading) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
@@ -7394,6 +7448,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const target = divRef.current;
         if (!target) return;
         const seg = inlineVoiceSegmentRef.current;
+        if (!inlineVoiceActiveRef.current) {
+          const currentDomEditing = readComposerElementText(target, { preserveEditingLines: true });
+          if (currentDomEditing !== seg.lastWrittenEditingText) {
+            inlineVoiceTokenRef.current += 1;
+            inlineVoiceDrainingTokenRef.current = null;
+            return;
+          }
+        }
         if (!partial && !seg.hasCommittedPartial) return;
         seg.hasCommittedPartial = true;
         seg.partial = partial;
@@ -7414,6 +7476,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
             typeof document !== 'undefined' && document.activeElement === target,
           );
+          seg.lastWrittenEditingText = readComposerElementText(target, { preserveEditingLines: true });
         } finally {
           programmaticVoiceWriteRef.current = false;
         }
@@ -7467,7 +7530,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           showSendWarning(trimmedErr);
         }
       },
-      { projectKey: resolvedVoiceHotwordProjectKey },
+      { projectKey: resolvedVoiceHotwordProjectKey, interruptPendingStop: true },
     )).then((ok) => {
       if (inlineVoiceTokenRef.current !== token) return;
       if (ok === false && inlineVoiceActiveRef.current) {
@@ -9801,7 +9864,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         : `${currentText}${currentText.endsWith('\n') || currentText.endsWith(' ') ? '' : '\n'}${sharedText}`;
       quickPhraseInputSuppressRef.current = true;
       closeQuickSuggestions();
-      setComposerElementText(divRef.current, nextText);
+      writeComposerManualText(divRef.current, nextText);
       setHasText(!!nextText.trim());
       publishComposerText(nextText);
       if (draftKey) safeSessionStorageSetItem(draftKey, nextText);
@@ -9881,9 +9944,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // Paste: upload files from clipboard, or insert plain text
   const handlePaste = (e: Event) => {
     const ce = e as ClipboardEvent;
-    if (inlineVoiceActiveRef.current && !programmaticVoiceWriteRef.current) {
-      interruptInlineVoiceForManualEdit();
-    }
+    invalidateInlineVoiceIfPendingEdit();
     closeQuickSuggestions();
     const files = ce.clipboardData?.files;
     if (files && files.length > 0) {
@@ -9926,7 +9987,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!inserted && divRef.current) {
       const current = readComposerElementText(divRef.current, { preserveEditingLines: true });
       const next = current + text;
-      setComposerElementText(divRef.current, next);
+      writeComposerManualText(divRef.current, next);
       syncHistoryEditOrDraft(
         next,
         getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
@@ -12179,7 +12240,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(/@[^\s@]*$/, '');
               const nextText = `${before}@${path} `;
-              setComposerElementText(divRef.current!, nextText);
+              writeComposerManualText(divRef.current!, nextText);
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
               setAtPickerOpen(false);
@@ -12200,7 +12261,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onSelectDelegateAgent={(session) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               setPendingDelegateTarget({ session, label: buildDelegateLabel(session) });
               pendingAtTargetsRef.current = [];
               pendingConfigOverrideRef.current = null;
@@ -12227,7 +12288,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // Show short @@label in input (double-@ = P2P, single-@ = file ref)
               const label = buildAgentLabel(session, mode);
               const nextText = `${before}${label} `;
-              setComposerElementText(divRef.current!, nextText);
+              writeComposerManualText(divRef.current!, nextText);
               pendingAtTargetsRef.current.push({ session, mode, label });
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
@@ -12254,7 +12315,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const labelMode = modeOverride === 'config' ? 'config' : modeOverride;
               const label = rounds > 1 ? `@@all(${labelMode} ×${rounds})` : `@@all(${labelMode})`;
               const nextText = `${before}${label} `;
-              setComposerElementText(divRef.current!, nextText);
+              writeComposerManualText(divRef.current!, nextText);
               pendingAtTargetsRef.current.push({ session: '__all__', mode: 'config', label });
               // Store custom config + rounds for handleSend
               pendingConfigOverrideRef.current = { config, rounds, modeOverride };
@@ -12280,7 +12341,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // combo launcher with the chosen round count).
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               setHasText(before.trim().length > 0);
               setAtPickerOpen(false);
               setAtPickerStage('choose');
@@ -12293,7 +12354,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // `;;(name)` marker via the shared value-secret helper.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               try {
                 const sel = window.getSelection();
                 const range = document.createRange();
@@ -12313,7 +12374,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // stable marker plus its human-readable display note.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(/@[^\s@]*$/, '');
-              if (divRef.current) setComposerElementText(divRef.current, before);
+              if (divRef.current) writeComposerManualText(divRef.current, before);
               try {
                 const sel = window.getSelection();
                 const range = document.createRange();
@@ -12332,7 +12393,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
               const before = text.replace(/@[^\s@]*$/, '');
               const nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `;
-              if (divRef.current) setComposerElementText(divRef.current, nextText);
+              if (divRef.current) writeComposerManualText(divRef.current, nextText);
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
               setAtPickerOpen(false);
@@ -12681,7 +12742,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             </>
           )}
           <div
-            ref={divRef}
+            ref={attachComposerDomRef}
             class={`controls-input${inputDisabled ? ' controls-input-disabled' : ''}${p2pMode !== 'solo' ? ' controls-input-p2p' : ''}${embeddedComposerActionCount > 0 ? ` controls-input-with-trailing controls-input-with-trailing-${embeddedComposerActionCount}` : ''}${fileDragActive ? ' controls-input-file-drag-over' : ''}`}
             data-onboarding="chat-input"
             contenteditable={inputDisabled || voiceHoldActive || (voiceHoldReady && !(composerFocused || composerFocusedRef.current)) ? 'false' : 'true'}
@@ -12767,9 +12828,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
             }}
             onInput={(event) => {
-              if (inlineVoiceActiveRef.current && !programmaticVoiceWriteRef.current) {
-                interruptInlineVoiceForManualEdit();
-              }
+              invalidateInlineVoiceIfPendingEdit();
               const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
               const editingText = divRef.current
                 ? readComposerElementText(divRef.current, { preserveEditingLines: true })
@@ -12841,7 +12900,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
               if (doubleAt) {
                 const before = text.replace(/@@[\w-]*$/, '');
-                if (divRef.current) setComposerElementText(divRef.current, before);
+                if (divRef.current) writeComposerManualText(divRef.current, before);
                 setHasText(!!before.trim());
                 closeCompetingPickersForCloudDoc();
                 if (cloudDocPickerOpen) closeCloudDocPicker();
