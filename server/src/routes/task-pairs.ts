@@ -17,6 +17,7 @@ import {
 } from '../../../shared/task-pair-brief.js';
 import { resolveAuthorizedFullServersForUser, upsertGlobalTaskSummaryWithChange } from '../db/global-task-summaries.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
+import { notifyEnterpriseTaskPairSummaryUpdated } from '../enterprise-host.js';
 import { IMCODES_POD_HEADER } from '../../../shared/http-header-names.js';
 import { getPodIdentity } from '../util/pod-identity.js';
 
@@ -137,6 +138,7 @@ taskPairsRoutes.post('/:id/task-pairs/:taskId/close', requireAuth(), async (c) =
       });
       if (saved && changed) {
         await globalTaskHub.notifyTaskUpdated(c.env.DB, serverId, saved.taskId, saved);
+        await notifyEnterpriseTaskPairSummaryUpdated(c.env.DB, saved);
       }
     } catch {
       // Non-fatal: daemon timeline events also sync global task summaries.

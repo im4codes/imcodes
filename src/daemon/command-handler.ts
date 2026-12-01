@@ -11,6 +11,8 @@ import {
   TASK_PAIR_BRIEF_ERROR,
   TASK_PAIR_BRIEF_MSG,
 } from '../../shared/task-pair-brief.js';
+import { ENTERPRISE_DELEGATION_MSG } from '../../shared/enterprise-delegation.js';
+import { handleEnterpriseDelegation } from './enterprise-delegation-handler.js';
 import { queuedUserMessageAttribution } from '../agent/transport-queued-user-message.js';
 /**
  * Handle commands from the web UI and inbound chat messages via ServerLink.
@@ -2835,6 +2837,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case TASK_PAIR_BRIEF_MSG.REQUEST:
       void handleTaskPairBriefRequest(cmd, serverLink);
+      break;
+    case ENTERPRISE_DELEGATION_MSG.DELEGATION:
+      void handleEnterpriseDelegation(cmd, serverLink);
       break;
     case 'fs.ls':
       void traceCommandAsync(cmd, 'web_command.fs_ls', () => handleFsList(cmd, serverLink));

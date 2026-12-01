@@ -260,6 +260,8 @@ export function buildEnterpriseHostDeps(options: {
       decryptSecret(encoded, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
     notifyCloudDocAccessChanged: (db, docIds) =>
       activeHub.notifyCloudDocAccessChanged(db, docIds),
+    deliverEnterpriseDelegationToDaemon: (db, params) =>
+      WsBridge.deliverEnterpriseDelegationToDaemon(db, params),
   };
 }
 

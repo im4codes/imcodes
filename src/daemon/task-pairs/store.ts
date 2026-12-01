@@ -928,24 +928,15 @@ export class TaskPairStore {
     return !!this.#db.prepare('SELECT 1 FROM task_pair_events WHERE id = ?').get(id);
   }
 
+  getEventById(id: string): TaskPairEventRecord | null {
+    const row = this.#db.prepare('SELECT * FROM task_pair_events WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? eventFromRow(row) : null;
+  }
+
   listEvents(project: string, taskId: string, limit = 100): TaskPairEventRecord[] {
     const rows = this.#db.prepare('SELECT * FROM task_pair_events WHERE project = ? AND task_id = ? ORDER BY at DESC LIMIT ?')
       .all(project, taskId, limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: String(row.id),
-      project: String(row.project),
-      taskId: String(row.task_id),
-      writer: String(row.writer),
-      role: String(row.role) as TaskPairRole,
-      verb: String(row.verb),
-      attrs: JSON.parse(String(row.attrs_json)) as Record<string, string>,
-      effect: String(row.effect),
-      unusual: Number(row.unusual) === 1,
-      source: String(row.source) as TaskPairEventSource,
-      ...(row.from_status ? { fromStatus: String(row.from_status) as TaskPairStatus } : {}),
-      ...(row.to_status ? { toStatus: String(row.to_status) as TaskPairStatus } : {}),
-      at: Number(row.at),
-    }));
+    return rows.map(eventFromRow);
   }
 
   /**
@@ -1345,6 +1336,24 @@ function rowToPair(row: Record<string, unknown>): StoredTaskPair {
     liveness,
     queueOrder: Number(row.queue_order),
     ...(row.legacy_task_id ? { legacyTaskId: String(row.legacy_task_id) } : {}),
+  };
+}
+
+function eventFromRow(row: Record<string, unknown>): TaskPairEventRecord {
+  return {
+    id: String(row.id),
+    project: String(row.project),
+    taskId: String(row.task_id),
+    writer: String(row.writer),
+    role: String(row.role) as TaskPairRole,
+    verb: String(row.verb),
+    attrs: JSON.parse(String(row.attrs_json)) as Record<string, string>,
+    effect: String(row.effect),
+    unusual: Number(row.unusual) === 1,
+    source: String(row.source) as TaskPairEventSource,
+    ...(row.from_status ? { fromStatus: String(row.from_status) as TaskPairStatus } : {}),
+    ...(row.to_status ? { toStatus: String(row.to_status) as TaskPairStatus } : {}),
+    at: Number(row.at),
   };
 }
 

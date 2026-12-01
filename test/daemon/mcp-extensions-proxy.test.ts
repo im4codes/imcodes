@@ -1214,4 +1214,99 @@ describe('Remote MCP extension proxy', () => {
       await server.close();
     }
   });
+
+  it('supports multimodal text + bounded raster image responses through direct and fallbackCall while rejecting SVG/oversized images', async () => {
+    const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]).toString('base64');
+    const attachmentTool: RemoteMcpToolDescriptor = {
+      name: 'ext_read_attachment',
+      groupId: 'ext_kanban',
+      groupSummary: 'Remote extension kanban tools.',
+      description: 'Read a requirement attachment image.',
+      inputSchema: {
+        type: 'object',
+        properties: { attId: { type: 'string' } },
+        required: ['attId'],
+        additionalProperties: false,
+      },
+    };
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(MCP_EXTENSIONS_API_PATH)) {
+        return new Response(JSON.stringify({
+          groups: [{ id: 'ext_kanban', summary: 'Remote extension kanban tools.' }],
+          tools: [attachmentTool],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.endsWith(MCP_EXTENSIONS_INVOKE_API_PATH)) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { arguments?: { attId?: string } };
+        if (body.arguments?.attId === 'att-svg') {
+          return new Response(JSON.stringify({
+            content: [{ type: 'image', data: pngBase64, mimeType: 'image/svg+xml' }],
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          structuredContent: { attId: body.arguments?.attId, mimeType: 'image/png' },
+          content: [
+            { type: 'text', text: JSON.stringify({ attId: body.arguments?.attId, mimeType: 'image/png' }) },
+            { type: 'image', data: pngBase64, mimeType: 'image/png' },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://server.test',
+      serverId: 'srv-1',
+      token: 'tok-1',
+      actorUserId: 'user-owner',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    const { client, server } = await connectHarness(remoteClient);
+    try {
+      const initial = await client.listTools();
+      expect(Buffer.byteLength(JSON.stringify(initial.tools), 'utf8')).toBeLessThanOrEqual(MCP_TOOL_SURFACE_RAW_BUDGET_BYTES);
+
+      const search = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'ext_read_attachment' },
+      });
+      expect((search.structuredContent as { published: string[] }).published).toEqual(['ext_read_attachment']);
+
+      const directRes = await client.callTool({
+        name: 'ext_read_attachment',
+        arguments: { attId: 'att-1' },
+      });
+      expect(directRes.isError).not.toBe(true);
+      expect(directRes.structuredContent).toEqual({ attId: 'att-1', mimeType: 'image/png' });
+      expect(directRes.content).toEqual([
+        { type: 'text', text: JSON.stringify({ attId: 'att-1', mimeType: 'image/png' }) },
+        { type: 'image', data: pngBase64, mimeType: 'image/png' },
+      ]);
+
+      const fallbackRes = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ext_read_attachment',
+          fallbackCall: { name: 'ext_read_attachment', arguments: { attId: 'att-2' } },
+        },
+      });
+      expect(fallbackRes.isError).not.toBe(true);
+      expect(fallbackRes.structuredContent).toEqual({ attId: 'att-2', mimeType: 'image/png' });
+      expect(fallbackRes.content).toEqual([
+        { type: 'text', text: JSON.stringify({ attId: 'att-2', mimeType: 'image/png' }) },
+        { type: 'image', data: pngBase64, mimeType: 'image/png' },
+      ]);
+
+      const svgRes = await client.callTool({
+        name: 'ext_read_attachment',
+        arguments: { attId: 'att-svg' },
+      });
+      expect(svgRes.isError).toBe(true);
+      expect(svgRes.structuredContent).toMatchObject({ status: 'error', error: 'unsupported_extension_image_mime' });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

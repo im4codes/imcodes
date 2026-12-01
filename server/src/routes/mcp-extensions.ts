@@ -4,7 +4,10 @@ import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import type { EnterpriseMcpCallerContext } from '../enterprise-contract.js';
-import type { RemoteMcpExtensionCatalogResponse } from '../../../shared/mcp-extensions.js';
+import {
+  normalizeRemoteMcpExtensionInvokeResponse,
+  type RemoteMcpExtensionCatalogResponse,
+} from '../../../shared/mcp-extensions.js';
 
 export const mcpExtensionsRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -63,5 +66,9 @@ mcpExtensionsRoutes.post('/mcp/extensions/invoke', async (c) => {
     toEnterpriseCaller(authority),
     { toolName, arguments: args as Record<string, unknown> },
   );
-  return c.json(result);
+  const normalized = normalizeRemoteMcpExtensionInvokeResponse(result);
+  if (!normalized.ok) {
+    return c.json({ error: normalized.error }, normalized.status);
+  }
+  return c.json(normalized.value);
 });

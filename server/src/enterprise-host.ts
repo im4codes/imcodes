@@ -7,7 +7,9 @@ import {
   MigrationLockTimeoutError,
   withSessionAdvisoryLock,
 } from './db/migrate.js';
-import type { CreateEnterprisePlugin, EnterpriseServerPlugin } from './enterprise-contract.js';
+import type { CreateEnterprisePlugin, EnterpriseServerPlugin, TaskPairAuditEventContext } from './enterprise-contract.js';
+import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
+import logger from './util/logger.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { isLiteralPluginDaemonTokenPath } from '../../shared/daemon-token-routes.js';
 
@@ -88,6 +90,23 @@ export function markEnterpriseDrainRequested(): void {
 
 export function resetEnterpriseDrainForTests(): void {
   enterpriseDrainRequested = false;
+}
+
+export async function notifyEnterpriseTaskPairSummaryUpdated(
+  db: Database,
+  summary: GlobalTaskSummaryRow,
+  eventContext?: TaskPairAuditEventContext,
+): Promise<void> {
+  const hook = loadedEnterprisePlugin?.onTaskPairSummaryUpdated;
+  if (!hook) return;
+  try {
+    await hook(db, summary, eventContext);
+  } catch (err) {
+    logger.warn(
+      { err, serverId: summary.serverId, taskId: summary.taskId },
+      'Enterprise onTaskPairSummaryUpdated failed',
+    );
+  }
 }
 
 function validateEnterpriseServerPlugin(candidate: unknown, source: string): EnterpriseServerPlugin {

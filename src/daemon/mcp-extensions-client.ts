@@ -7,6 +7,7 @@ import type {
 import {
   MCP_EXTENSIONS_API_PATH,
   MCP_EXTENSIONS_INVOKE_API_PATH,
+  normalizeRemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
 import { daemonApiUrl } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
@@ -651,7 +652,11 @@ export function createRemoteMcpExtensionsClient(
           };
         }
         if (payload && Array.isArray(payload.content)) {
-          return payload as unknown as RemoteMcpExtensionInvokeResponse;
+          const normalized = normalizeRemoteMcpExtensionInvokeResponse(payload);
+          if (!normalized.ok) {
+            return invokeStaleError(normalized.error);
+          }
+          return normalized.value;
         }
         return {
           structuredContent: payload ?? {},

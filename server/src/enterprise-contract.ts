@@ -15,6 +15,28 @@ import type {
   RemoteMcpExtensionInvokeRequest,
   RemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
+import type { GlobalTaskAuditSummary, GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
+import type { TaskPairVerdictJudgement } from '../../shared/task-pair.js';
+import type {
+  EnterpriseDelegationPayload,
+  EnterpriseDelegationReceipt,
+} from '../../shared/enterprise-delegation.js';
+
+export type {
+  EnterpriseDelegationPayload,
+  EnterpriseDelegationReceipt,
+} from '../../shared/enterprise-delegation.js';
+
+export interface TaskPairAuditEventContext {
+  isAppliedVerdictEvent: boolean;
+  verb?: string;
+  effect?: string;
+  executorSession?: string | null;
+  auditorSession?: string | null;
+  verdictJudgement?: TaskPairVerdictJudgement;
+  lastAudit?: GlobalTaskAuditSummary | null;
+  deliveryRound?: number;
+}
 
 export interface EnterpriseCloudDocExtraGrantSingle {
   role: CloudDocShareRole;
@@ -266,6 +288,14 @@ export interface EnterpriseHostDeps {
   encryptSecret: (plaintext: string, aad?: string) => string;
   decryptSecret: (encoded: string, aad?: string) => string;
   notifyCloudDocAccessChanged: (db: Database, docIds: string[]) => Promise<void>;
+  deliverEnterpriseDelegationToDaemon: (
+    db: Database,
+    params: {
+      serverId: string;
+      sessionName: string;
+      delegation: EnterpriseDelegationPayload;
+    },
+  ) => Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
 export interface EnterpriseServerPlugin {
@@ -371,6 +401,15 @@ export interface EnterpriseServerPlugin {
     db: Database,
     userId: string,
   ) => Promise<EnterpriseCloudDocExtraGrant[]>;
+  onTaskPairSummaryUpdated?: (
+    db: Database,
+    summary: GlobalTaskSummaryRow,
+    eventContext?: TaskPairAuditEventContext,
+  ) => Promise<void>;
+  onDelegationReceipt?: (
+    db: Database,
+    receipt: EnterpriseDelegationReceipt,
+  ) => Promise<void>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 
