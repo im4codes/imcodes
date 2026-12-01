@@ -31,6 +31,7 @@ import {
 } from '../../../shared/session-display.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { filterActiveUsers, isUserActive } from '../security/user-status.js';
+import logger from '../util/logger.js';
 import type { Database } from './client.js';
 import { getFullServersByUserId, type DbServer, type DbSession } from './queries.js';
 import { listActiveSharesForUser, shareTargetSessionName } from './tab-sharing.js';
@@ -425,7 +426,19 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     acc.isOwner = true;
   }
 
-  const activeShares = await listActiveSharesForUser(db, userId, now).catch(() => []);
+  const isUndefinedTableError = (err: unknown): boolean => {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
+    if (code === '42P01') return true;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /does not exist|no such table/i.test(msg);
+  };
+
+  const activeShares = await listActiveSharesForUser(db, userId, now).catch((err) => {
+    if (!isUndefinedTableError(err)) {
+      logger.warn({ err, userId }, 'Failed to list active shares for Global Task Mode');
+    }
+    return [];
+  });
   const relevantShares = activeShares.filter((share) => {
     if (share.target.kind === 'server') return true;
     if (share.target.kind === 'main') {
@@ -437,7 +450,12 @@ export async function resolveGlobalTaskAccessDetailsForUser(
 
   const plugin = getLoadedEnterpriseServerPlugin();
   const extraEntries = plugin?.resolveGlobalTaskExtraAccess
-    ? await plugin.resolveGlobalTaskExtraAccess(db, userId, now).catch(() => [])
+    ? await plugin.resolveGlobalTaskExtraAccess(db, userId, now).catch((err) => {
+        if (!isUndefinedTableError(err)) {
+          logger.warn({ err, userId }, 'Failed to resolve plugin extra access for Global Task Mode');
+        }
+        return [];
+      })
     : [];
 
   const missingServerIds = [...new Set([

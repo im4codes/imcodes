@@ -240,9 +240,18 @@ function migrateLegacyMutedFiltersToScope(scopeKey: string): void {
   }
 }
 
+function isDirectSharedServer(server: GlobalTaskServerSummary): boolean {
+  return (
+    server.accessScope === 'server_share'
+    || server.accessScope === 'session_share'
+    || server.shareRole === 'participant'
+  );
+}
+
 /**
  * Compute default muted server IDs when the user has not explicitly customized the Task Mode server filter.
- * Defaults to showing only workspace-pinned servers, falling back to all servers when none match.
+ * Defaults to showing workspace-pinned servers plus direct collaborator shares (`server_share` / `session_share` / `participant`),
+ * falling back to all servers when no servers match `pinnedServerIds`.
  */
 export function computeDefaultMutedServerIds(
   servers: readonly GlobalTaskServerSummary[],
@@ -255,7 +264,9 @@ export function computeDefaultMutedServerIds(
   if (!hasMatchingPinned) {
     return [];
   }
-  return servers.filter((s) => !pinnedServerIds.has(s.id)).map((s) => s.id);
+  return servers
+    .filter((s) => !pinnedServerIds.has(s.id) && !isDirectSharedServer(s))
+    .map((s) => s.id);
 }
 
 function sanitizePinnedBrains(raw: unknown): GlobalTaskPinnedBrain[] {

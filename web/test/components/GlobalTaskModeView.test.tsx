@@ -1489,6 +1489,235 @@ describe('GlobalTaskModeView', () => {
     ]);
   });
 
+  it('shows shared participant device & session tasks by default alongside pinned own servers while muting unpinned own & org_oversight servers, and allows explicit mute toggle', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+        pinnedServerIds={new Set(['srv-own-pin'])}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    const nowLive = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: nowLive,
+        servers: [
+          { id: 'srv-own-pin', name: 'Own Pinned', online: true },
+          { id: 'srv-own-unpin', name: 'Own Unpinned', online: true },
+          { id: 'srv-org', name: 'Org Oversight', online: true, accessScope: 'org_oversight', shareRole: 'viewer' },
+          { id: 'srv-part', name: 'Partner Device', online: true, accessScope: 'server_share', shareRole: 'participant' },
+          {
+            id: 'srv-sess-part',
+            name: 'Partner Project Host',
+            online: true,
+            scope: 'sessions',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+            allowedBrainSessions: ['deck_part_proj'],
+            sessionRoles: { deck_part_proj: 'participant' },
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-own-pin',
+            serverName: 'Own Pinned',
+            serverOnline: true,
+            sessionName: 'deck_own',
+            projectName: 'own',
+            label: 'OwnBrain',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Partner Device',
+            serverOnline: true,
+            sessionName: 'deck_partner_main',
+            projectName: 'partner',
+            label: 'PartnerBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-sess-part',
+            serverName: 'Partner Project Host',
+            serverOnline: true,
+            sessionName: 'deck_part_proj',
+            projectName: 'part-proj',
+            label: 'SharedProjBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-own-pin',
+            serverName: 'Own Pinned',
+            serverOnline: true,
+            projectName: 'own',
+            brainSession: 'deck_own',
+            brainLabel: 'OwnBrain',
+            taskId: 'tsk_own_pin',
+            title: 'Own pinned task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-own-unpin',
+            serverName: 'Own Unpinned',
+            serverOnline: true,
+            projectName: 'own-unpin',
+            brainSession: 'deck_own_unpin',
+            brainLabel: 'OwnUnpinnedBrain',
+            taskId: 'tsk_own_unpin',
+            title: 'Own unpinned task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-org',
+            serverName: 'Org Oversight',
+            serverOnline: true,
+            projectName: 'org',
+            brainSession: 'deck_org',
+            brainLabel: 'OrgBrain',
+            taskId: 'tsk_org_hidden',
+            title: 'Org oversight task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-part',
+            serverName: 'Partner Device',
+            serverOnline: true,
+            projectName: 'partner',
+            brainSession: 'deck_partner_main',
+            brainLabel: 'PartnerBrain',
+            taskId: 'tsk_part_device',
+            title: 'Partner device task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'server_share',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-sess-part',
+            serverName: 'Partner Project Host',
+            serverOnline: true,
+            projectName: 'part-proj',
+            brainSession: 'deck_part_proj',
+            brainLabel: 'SharedProjBrain',
+            taskId: 'tsk_part_sess',
+            title: 'Partner session task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'session_share',
+            shareRole: 'participant',
+          },
+        ],
+      });
+    });
+
+    // Shared participant device & session tasks MUST be visible immediately alongside pinned own server;
+    // unpinned own & org_oversight servers MUST stay muted by default!
+    expect(screen.queryByTestId('task-mode-card-tsk_own_pin')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_part_device')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_part_sess')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_own_unpin')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_org_hidden')).toBeNull();
+    expect(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)).toBeNull();
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: [] },
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: ['srv-own-unpin', 'srv-org'] },
+    ]);
+
+    // Live UPSERT on shared participant server stays visible (not dropped by auto-mute)
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.UPSERT,
+        task: {
+          serverId: 'srv-part',
+          serverName: 'Partner Device',
+          serverOnline: true,
+          projectName: 'partner',
+          brainSession: 'deck_partner_main',
+          brainLabel: 'PartnerBrain',
+          taskId: 'tsk_part_live',
+          title: 'Partner live upsert task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: nowLive + 500,
+          updatedAt: nowLive + 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'server_share',
+          shareRole: 'participant',
+        },
+      });
+    });
+    expect(screen.queryByTestId('task-mode-card-tsk_part_live')).not.toBeNull();
+
+    // Server filter shows shared participant servers checked by default, and manual mute hides + persists
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect((screen.getByTestId('task-mode-server-toggle-srv-part') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-sess-part') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-own-unpin') as HTMLInputElement).checked).toBe(false);
+
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-part'));
+    expect(screen.queryByTestId('task-mode-card-tsk_part_device')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_part_live')).toBeNull();
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)!)).toEqual([
+      'srv-own-unpin',
+      'srv-org',
+      'srv-part',
+    ]);
+  });
+
   it('clamps verbose card text with full hover titles when collapsed and expands cleanly on click', async () => {
     const longTitle = 'A very long task title that should clamp to one line when collapsed and expand on click';
     const longSummary = 'Very verbose live summary detailing multiple steps that must stay one line until expanded';

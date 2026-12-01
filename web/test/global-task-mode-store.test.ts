@@ -590,15 +590,19 @@ describe('global-task-mode-store', () => {
     ]);
   });
 
-  it('computes default muted servers from pinnedServerIds and falls back cleanly when none match', () => {
+  it('computes default muted servers from pinnedServerIds, never auto-mutes direct shares/participants, and falls back cleanly when none match', () => {
     const servers: GlobalTaskServerSummary[] = [
       { id: 'srv-pin', name: 'Pinned', online: true },
       { id: 'srv-a', name: 'A', online: true },
       { id: 'srv-b', name: 'B', online: false },
+      { id: 'srv-org', name: 'Org Oversight', online: true, accessScope: 'org_oversight', shareRole: 'viewer' },
+      { id: 'srv-part', name: 'Shared Device', online: true, accessScope: 'server_share', shareRole: 'participant' },
+      { id: 'srv-sess', name: 'Shared Project', online: true, scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', allowedBrainSessions: ['brain_1'] },
+      { id: 'srv-view', name: 'Shared Viewer', online: true, accessScope: 'server_share', shareRole: 'viewer' },
     ];
 
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b']);
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b']))).toEqual([]);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b', 'srv-org']);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b', 'srv-org']))).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set())).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, undefined)).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set(['srv-missing']))).toEqual([]);
