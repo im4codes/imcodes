@@ -115,28 +115,85 @@ describe('runner context is only used where a runner exists', () => {
   });
 });
 
+const CHROMIUM_SHELL_COLD_BYTES = 123_000_000;
+const SLOW_CDN_BYTES_PER_SEC = 101_000;
+const MIN_PREP_AND_TEST_HEADROOM_MINUTES = 15;
+
+function retryBudgetMinutes(attempts: number, attemptSeconds: number): number {
+  let sleepSeconds = 0;
+  for (let i = 1; i < attempts; i += 1) sleepSeconds += i * 5;
+  return Math.ceil((attempts * (attemptSeconds + 15) + sleepSeconds) / 60);
+}
+
+function playwrightBudgetViolations(jobName: string, job: Job): string[] {
+  const issues: string[] = [];
+  const steps = job.steps ?? [];
+  const depsStep = steps.find((candidate) => /playwright install-deps/.test(candidate.run ?? ''));
+  const browserStep = steps.find((candidate) => /playwright install(?!-deps)\b/.test(candidate.run ?? ''));
+  if (!depsStep || !browserStep) {
+    issues.push(`${jobName}: missing split install-deps / install steps`);
+    return issues;
+  }
+  const depsMatch = /ci-retry\.sh\s+(\d+)\s+(\d+)\s+npx playwright install-deps chromium/.exec(depsStep.run ?? '');
+  const browserMatch = /ci-retry\.sh\s+(\d+)\s+(\d+)\s+npx playwright install\s+--only-shell\s+chromium/.exec(browserStep.run ?? '');
+  if (!depsMatch) issues.push(`${jobName}: install-deps must use ci-retry.sh`);
+  if (!browserMatch) issues.push(`${jobName}: browser install must use ci-retry.sh with --only-shell chromium`);
+  const depsStepLimit = typeof depsStep['timeout-minutes'] === 'number' ? depsStep['timeout-minutes'] : 0;
+  const browserStepLimit = typeof browserStep['timeout-minutes'] === 'number' ? browserStep['timeout-minutes'] : 0;
+  const jobLimit = typeof job['timeout-minutes'] === 'number' ? job['timeout-minutes'] : 0;
+  if (depsMatch) {
+    const needed = retryBudgetMinutes(Number(depsMatch[1]), Number(depsMatch[2]));
+    if (depsStepLimit < needed) issues.push(`${jobName}: deps step timeout (${depsStepLimit}m) < retry budget (${needed}m)`);
+  }
+  if (browserMatch) {
+    const attempts = Number(browserMatch[1]);
+    const perAttemptSec = Number(browserMatch[2]);
+    const minColdAttemptSec = Math.ceil(CHROMIUM_SHELL_COLD_BYTES / SLOW_CDN_BYTES_PER_SEC);
+    if (perAttemptSec < minColdAttemptSec) {
+      issues.push(`${jobName}: browser per-attempt timeout (${perAttemptSec}s) < 101kB/s cold-cache floor (${minColdAttemptSec}s)`);
+    }
+    const needed = retryBudgetMinutes(attempts, perAttemptSec);
+    if (browserStepLimit < needed) issues.push(`${jobName}: browser step timeout (${browserStepLimit}m) < retry budget (${needed}m)`);
+  }
+  const requiredJobMinutes = depsStepLimit + browserStepLimit + MIN_PREP_AND_TEST_HEADROOM_MINUTES;
+  if (jobLimit < requiredJobMinutes) {
+    issues.push(`${jobName}: job timeout (${jobLimit}m) < deps (${depsStepLimit}m) + browser (${browserStepLimit}m) + headroom (${MIN_PREP_AND_TEST_HEADROOM_MINUTES}m)`);
+  }
+  if (jobLimit >= GITHUB_MAX_JOB_MINUTES) {
+    issues.push(`${jobName}: job timeout (${jobLimit}m) must stay below 6h limit`);
+  }
+  return issues;
+}
+
 describe('steps that wait on the network are bounded', () => {
   const ci = () => parse(readFileSync(join(WORKFLOW_DIR, 'ci.yml'), 'utf8')) as Workflow;
 
-  it('the browser install is bounded by apt timeouts, a per-attempt limit, retries and a step limit', () => {
-    const steps = ci().jobs['web-chat-perf']!.steps ?? [];
+  it('the browser install is bounded by apt timeouts, cold-cache CDN budget, retries, step limits, and outer job headroom', () => {
+    const job = ci().jobs['web-chat-perf']!;
+    const steps = job.steps ?? [];
     const cacheStep = steps.find((candidate) => candidate.uses === 'actions/cache@v4' && /ms-playwright/.test(String(candidate.with?.path ?? '')));
     const depsStep = steps.find((candidate) => /playwright install-deps/.test(candidate.run ?? ''));
-    const browserStep = steps.find((candidate) => /playwright install chromium/.test(candidate.run ?? ''));
+    const browserStep = steps.find((candidate) => /playwright install(?!-deps)\b/.test(candidate.run ?? ''));
     expect(cacheStep, 'the perf job caches ~/.cache/ms-playwright').toBeDefined();
-    expect(String(cacheStep!.with?.key ?? '')).toContain('playwright-chromium-');
+    expect(String(cacheStep!.with?.key ?? '')).toContain('playwright-chromium-shell-');
     expect(depsStep, 'the perf job installs Chromium system libraries').toBeDefined();
     expect(depsStep!.run).toContain('./scripts/ci-apt-hardening.sh');
-    expect(depsStep!.run).toMatch(/ci-retry\.sh 3 300 npx playwright install-deps chromium/);
-    expect(typeof depsStep!['timeout-minutes']).toBe('number');
-    // 3 attempts x 300 s plus kill-after/waits between them must fit inside the step limit.
-    expect(depsStep!['timeout-minutes'] as number).toBeGreaterThanOrEqual(Math.ceil((3 * (300 + 15) + 15) / 60));
-
-    expect(browserStep, 'the perf job installs Chromium on cache miss').toBeDefined();
+    expect(browserStep, 'the perf job installs Chromium headless shell on cache miss').toBeDefined();
     expect(browserStep!.if).toContain("steps.playwright_cache.outputs.cache-hit != 'true'");
-    expect(browserStep!.run).toMatch(/ci-retry\.sh 3 300 npx playwright install chromium/);
-    expect(typeof browserStep!['timeout-minutes']).toBe('number');
-    expect(browserStep!['timeout-minutes'] as number).toBeGreaterThanOrEqual(Math.ceil((3 * (300 + 15) + 15) / 60));
+    expect(playwrightBudgetViolations('web-chat-perf', job)).toEqual([]);
+  });
+
+  it('flags cold-cache CDN timeouts and insufficient outer job headroom (counterexample)', () => {
+    const tooShortAttemptAndJob: Job = {
+      'timeout-minutes': 30,
+      steps: [
+        { 'timeout-minutes': 20, run: './scripts/ci-apt-hardening.sh\n../scripts/ci-retry.sh 3 300 npx playwright install-deps chromium' },
+        { 'timeout-minutes': 20, run: '../scripts/ci-retry.sh 3 300 npx playwright install --only-shell chromium' },
+      ],
+    };
+    const issues = playwrightBudgetViolations('counterexample', tooShortAttemptAndJob);
+    expect(issues.some((issue) => issue.includes('cold-cache floor'))).toBe(true);
+    expect(issues.some((issue) => issue.includes('job timeout (30m)'))).toBe(true);
   });
 
   it.each(loadWorkflows().map(({ file, workflow }) => [file, workflow] as const))(
@@ -215,21 +272,20 @@ describe.skipIf(!RUN_SCRIPTS)('ci-retry.sh and ci-apt-hardening.sh', () => {
     const setup = steps.findIndex((step) => /PLAYWRIGHT_BROWSERS_PATH/.test(step.run ?? '') && /GITHUB_ENV/.test(step.run ?? ''));
     const cache = steps.findIndex((step) => step.uses === 'actions/cache@v4' && /imcodes-playwright/.test(String(step.with?.path ?? '')));
     const installDeps = steps.findIndex((step) => /playwright install-deps/.test(step.run ?? ''));
-    const installBrowser = steps.findIndex((step) => /playwright install chromium/.test(step.run ?? ''));
+    const installBrowser = steps.findIndex((step) => /playwright install(?!-deps)\b/.test(step.run ?? ''));
     const tests = steps.map((step, index) => /pipe-pane-stream|npm run test:e2e/.test(step.run ?? '') ? index : -1).filter((index) => index >= 0);
     expect(setup).toBeGreaterThanOrEqual(0);
     expect(cache).toBeGreaterThan(setup);
     expect(installDeps).toBeGreaterThan(setup);
     expect(installBrowser).toBeGreaterThan(cache);
+    expect(String(steps[cache]!.with?.key ?? '')).toContain('playwright-chromium-shell-e2e-');
+    expect(steps[installBrowser]!.if).toContain("steps.e2e_playwright_cache.outputs.cache-hit != 'true'");
     expect(tests).toHaveLength(2);
     expect(tests.every((index) => index > installDeps && index > installBrowser)).toBe(true);
     for (const step of steps) expect(step.env?.PLAYWRIGHT_BROWSERS_PATH).toBeUndefined();
     expect(job.env?.PLAYWRIGHT_BROWSERS_PATH).toBeUndefined();
-    expect(steps[installDeps]!['timeout-minutes']).toBe(20);
     expect(steps[installDeps]!.run).toContain('./scripts/ci-apt-hardening.sh');
-    expect(steps[installDeps]!.run).toContain('ci-retry.sh 3 300 npx playwright install-deps chromium');
-    expect(steps[installBrowser]!['timeout-minutes']).toBe(20);
-    expect(steps[installBrowser]!.run).toContain('ci-retry.sh 3 300 npx playwright install chromium');
+    expect(playwrightBudgetViolations('e2e-tests', job)).toEqual([]);
 
     const dir = scratch();
     const runnerTemp = join(dir, 'runner temp');
