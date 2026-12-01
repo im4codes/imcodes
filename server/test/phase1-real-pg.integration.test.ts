@@ -1368,17 +1368,19 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         && d.payload.memoryId === memHier
       ))).toBe(true);
 
-      // Reverse child-department membership revocation on TEAM_B emits canonical root ENT_ID (NOT only TEAM_B!)
+      // Reverse child-department membership revocation on TEAM_B emits canonical root ENT_ID + concrete WS_B (when scoped) or cacheOnly (when ambiguous!)
       userDeliveries.length = 0;
       serverDeliveries.length = 0;
       await applyMachineGroupInvalidation(db, { teamId: TEAM_B, actorId: SUB_READER });
 
+      // Ambiguous (no invalidatedScopes / fullEnterpriseRevoked) emits cacheOnly: true so sibling workspaces keep persistent records until rechecked
       expect(userDeliveries.some((d) => (
         d.type === 'shared_context.acl_invalidated'
         && d.userId === SUB_READER
         && d.payload.reason === 'enterprise_membership_changed'
         && d.payload.enterpriseId === ENT_ID
         && d.payload.actorUserId === SUB_READER
+        && d.payload.cacheOnly === true
       ))).toBe(true);
       expect(serverDeliveries.some((d) => (
         d.type === 'shared_context.acl_invalidated'
@@ -1386,12 +1388,224 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         && d.payload.reason === 'enterprise_membership_changed'
         && d.payload.enterpriseId === ENT_ID
         && d.payload.actorUserId === SUB_READER
+        && d.payload.cacheOnly === true
+      ))).toBe(true);
+
+      // Scoped revocation (plugin provides concrete invalidatedScopes for revoked WS_B while SUB_READER keeps WS_A)
+      __setLoadedEnterpriseServerPluginForTests(makeStubPlugin({
+        resolveTeamHierarchyScope: async (_db, teamIds) => {
+          const ancestors = new Set(teamIds);
+          const descendants = new Set(teamIds);
+          if (teamIds.includes(ENT_ID)) descendants.add(TEAM_B);
+          if (teamIds.includes(TEAM_B)) ancestors.add(ENT_ID);
+          return { ancestorTeamIds: [...ancestors], descendantTeamIds: [...descendants] };
+        },
+        resolveSharedContextAclInvalidationTargets: async (_db, ctx) => {
+          const teams = new Set(ctx.teamIds);
+          if (ctx.enterpriseId === ENT_ID) teams.add(TEAM_B);
+          if (teams.has(TEAM_B)) teams.add(ENT_ID);
+          return {
+            enterpriseIds: [ENT_ID],
+            teamIds: [...teams],
+            userIds: [],
+            invalidatedScopes: [{ enterpriseId: ENT_ID, workspaceId: 'ws-revoked-dept-b' }],
+          };
+        },
+      }));
+      userDeliveries.length = 0;
+      serverDeliveries.length = 0;
+      await applyMachineGroupInvalidation(db, { teamId: TEAM_B, actorId: SUB_READER });
+      expect(userDeliveries.some((d) => (
+        d.type === 'shared_context.acl_invalidated'
+        && d.userId === SUB_READER
+        && d.payload.reason === 'enterprise_membership_changed'
+        && d.payload.enterpriseId === ENT_ID
+        && d.payload.workspaceId === 'ws-revoked-dept-b'
+        && d.payload.actorUserId === SUB_READER
+        && d.payload.cacheOnly === undefined
       ))).toBe(true);
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
       (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
       (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = origBroadcastUser;
       (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = origBroadcastServer;
+    }
+  }, 30_000);
+
+  it('counterexample (Round 7 P0 #1): same-origin unacked outbox rows and first-round target-query failures are never acknowledged until delivery succeeds', async () => {
+    const now = Date.now();
+    const { WsBridge } = await import('../src/ws/bridge.js');
+    const { DaemonPodRebalancer } = await import('../src/ws/daemon-pod-rebalance.js');
+    const { deliverSharedContextAclInvalidatedLocally } = await import('../src/util/memory-delete.js');
+    const { getPodIdentity } = await import('../src/util/pod-identity.js');
+
+    // 1. Committed outbox row whose fast delivery was skipped & originPodId === current Pod MUST still be delivered before ACK
+    const localOriginPodId = getPodIdentity();
+    const skippedEventId = `evt-r7-skip-${tag}`;
+    const skippedMemId = `p-r7-skip-${tag}`;
+    const deliveredSameOrigin: string[] = [];
+
+    const srvSameOrigin = `srv-r7-samepod-${tag}`;
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, team_id, node_role, created_at)
+       VALUES ($1, $2, 'SamePod Host', 'h-r7-same', NULL, 'full', $3)
+       ON CONFLICT (id) DO NOTHING`,
+      [srvSameOrigin, MEMBER, now],
+    );
+
+    const samePodRebalancer = new DaemonPodRebalancer({
+      podId: () => localOriginPodId,
+      aclPollMs: 40,
+      deliverSharedContextAcl: async (_targetDb, payload) => {
+        deliveredSameOrigin.push(String(payload.memoryId ?? ''));
+      },
+    });
+    const skippedEnvelope = {
+      eventId: skippedEventId,
+      originPodId: localOriginPodId,
+      ts: now,
+      payload: {
+        reason: 'enterprise_memory_deleted',
+        memoryId: skippedMemId,
+        projectId: REPO_KEY,
+        scope: 'project_shared',
+        enterpriseId: ENT_ID,
+      },
+      extraUserIds: [MEMBER],
+      extraTeamIds: [],
+    };
+    await db.execute(
+      `INSERT INTO shared_context_acl_invalidations (id, created_at, payload_json, recipients, acknowledgements)
+       VALUES ($1, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, $2::jsonb, ARRAY[$3]::text[], '{}'::text[])`,
+      [skippedEventId, JSON.stringify(skippedEnvelope), samePodRebalancer.getAclReceiverId()],
+    );
+
+    await samePodRebalancer.start(process.env.TEST_DATABASE_URL!, db);
+    try {
+      for (let i = 0; i < 60 && !deliveredSameOrigin.includes(skippedMemId); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(deliveredSameOrigin).toContain(skippedMemId);
+      const skippedRow = await db.queryOne<{ acknowledgements: string[] }>(
+        'SELECT acknowledgements FROM shared_context_acl_invalidations WHERE id = $1',
+        [skippedEventId],
+      );
+      expect(skippedRow?.acknowledgements).toContain(samePodRebalancer.getAclReceiverId());
+    } finally {
+      await samePodRebalancer.stop();
+    }
+
+    // 2. Same-pod consumer wake + transient target-query failure on round 1 MUST keep outbox UNACKNOWLEDGED, then recover & ACK cleanly on retry
+    const memRetry = `p-r7-retry-${tag}`;
+    await db.execute(
+      `INSERT INTO shared_context_projections (id, server_id, scope, enterprise_id, workspace_id, user_id, project_id, projection_class, source_event_ids_json, summary, content_json, origin, status, created_at, updated_at, replicated_at)
+       VALUES ($1, $2, 'project_shared', $3, $4, $5, $6, 'durable_memory_candidate', '["ev-r7"]'::jsonb, 'Retry outbox row', '{}'::jsonb, 'user_note', 'active', $7, $7, $7)`,
+      [memRetry, SRV_SHARED, ENT_ID, WS_ALLOWED, OWNER, REPO_KEY, now],
+    );
+
+    let failTeamMembers = true;
+    let queryFailureCount = 0;
+    const deliveredRetry: string[] = [];
+
+    const origGetAll = WsBridge.getAll;
+    const origBroadcastUser = WsBridge.broadcastToUserDaemons;
+    const origBroadcastServer = WsBridge.broadcastToServerDaemons;
+    const retryBridges = new Map([
+      [srvSameOrigin, {
+        serverId: srvSameOrigin,
+        authenticated: true,
+        daemonAuthenticatedAt: now - 500,
+        daemonWs: { readyState: 1 },
+        db,
+        daemonNodeRole: 'full',
+        daemonOwnerUserId: MEMBER,
+        sendToDaemon: (msg: string) => {
+          deliveredRetry.push(msg);
+        },
+      }],
+    ]);
+    (WsBridge as unknown as { getAll: () => unknown }).getAll = () => retryBridges;
+    (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = async (uid, ev, data) => {
+      const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
+      for (const br of retryBridges.values()) {
+        if (br.daemonOwnerUserId === uid) br.sendToDaemon(msg);
+      }
+      return 1;
+    };
+    (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = () => 0;
+
+    const retryPodRebalancer = new DaemonPodRebalancer({
+      podId: () => localOriginPodId,
+      aclPollMs: 40,
+      deliverSharedContextAcl: async (targetDb, payload, extraUserIds, extraTeamIds) => {
+        const faultDb = new Proxy(targetDb, {
+          get(target, prop, receiver) {
+            if (prop === 'query') {
+              return async (sql: string, params?: unknown[]) => {
+                if (failTeamMembers && sql.includes('FROM team_members')) {
+                  queryFailureCount += 1;
+                  throw new Error('simulated_team_members_transient_failure');
+                }
+                return target.query(sql, params);
+              };
+            }
+            const val = Reflect.get(target, prop, receiver);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        }) as Database;
+        await deliverSharedContextAclInvalidatedLocally(faultDb, payload as never, extraUserIds, extraTeamIds);
+      },
+    });
+
+    await retryPodRebalancer.start(process.env.TEST_DATABASE_URL!, db);
+    try {
+      const delRetryRes = await app.request(`/api/shared-context/enterprises/${ENT_ID}/memory/${memRetry}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      });
+      expect(delRetryRes.status).toBe(200);
+
+      for (let i = 0; i < 20 && queryFailureCount < 1; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(queryFailureCount).toBeGreaterThanOrEqual(1);
+      expect(deliveredRetry.some((m) => m.includes(memRetry))).toBe(false);
+
+      // Must NOT be acknowledged while delivery failed
+      const unackedRow = await db.queryOne<{ id: string; acknowledgements: string[] }>(
+        `SELECT id, acknowledgements FROM shared_context_acl_invalidations WHERE payload_json::text LIKE $1 ORDER BY created_at DESC LIMIT 1`,
+        [`%${memRetry}%`],
+      );
+      expect(unackedRow).toBeTruthy();
+      expect(unackedRow!.acknowledgements).not.toContain(retryPodRebalancer.getAclReceiverId());
+
+      // Heal transient DB fault -> poll recovers delivery AND then acknowledges
+      failTeamMembers = false;
+      for (let i = 0; i < 60 && !deliveredRetry.some((m) => m.includes(memRetry)); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(deliveredRetry.some((m) => m.includes(memRetry) && m.includes('shared_context.acl_invalidated'))).toBe(true);
+
+      for (let i = 0; i < 30; i++) {
+        const rowAfter = await db.queryOne<{ acknowledgements: string[] }>(
+          'SELECT acknowledgements FROM shared_context_acl_invalidations WHERE id = $1',
+          [unackedRow!.id],
+        );
+        if (rowAfter?.acknowledgements.includes(retryPodRebalancer.getAclReceiverId())) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const ackedRow = await db.queryOne<{ acknowledgements: string[] }>(
+        'SELECT acknowledgements FROM shared_context_acl_invalidations WHERE id = $1',
+        [unackedRow!.id],
+      );
+      expect(ackedRow?.acknowledgements).toContain(retryPodRebalancer.getAclReceiverId());
+    } finally {
+      (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
+      (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = origBroadcastUser;
+      (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = origBroadcastServer;
+      await retryPodRebalancer.stop();
     }
   }, 30_000);
 });

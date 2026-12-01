@@ -16719,6 +16719,9 @@ export async function handleSharedContextAclInvalidated(cmd: Record<string, unkn
     const workspaceId = hasWorkspaceId ? normalizeNullableProjectionMetaId(cmd.workspaceId) : undefined;
     const projectId = normalizeNullableProjectionMetaId(cmd.projectId);
     const memoryId = normalizeNullableProjectionMetaId(cmd.memoryId);
+    const reason = typeof cmd.reason === 'string' ? cmd.reason : '';
+    const cacheOnly = cmd.cacheOnly === true;
+    const fullEnterpriseRevoked = cmd.fullEnterpriseRevoked === true;
 
     const [aclMod, ownerCacheMod, cloudDocsMod] = await Promise.all([
       import('./shared-context-acl-state.js'),
@@ -16743,12 +16746,14 @@ export async function handleSharedContextAclInvalidated(cmd: Record<string, unkn
     if (memoryId) {
       ownerCacheMod.projectionOwnerCache.delete(memoryId);
       const existing = await client.run<ProcessedContextProjection | undefined>('getProcessedProjectionById', [memoryId]).catch(() => undefined);
-      const existingScope = existing?.namespace.scope ?? null;
-      const scopeIsShared = scope ? (isMemoryScope(scope) && isSharedProjectionScope(scope)) : null;
-      const existingIsShared = existingScope ? isSharedProjectionScope(existingScope) : null;
-      // Never purge owner-private personal rows when processing shared memory invalidation.
-      if (existingIsShared !== false && scopeIsShared !== false) {
-        await client.run<number>('retireProcessedProjectionsByIds', [[memoryId]]).catch(() => {});
+      if (!cacheOnly) {
+        const existingScope = existing?.namespace.scope ?? null;
+        const scopeIsShared = scope ? (isMemoryScope(scope) && isSharedProjectionScope(scope)) : null;
+        const existingIsShared = existingScope ? isSharedProjectionScope(existingScope) : null;
+        // Never purge owner-private personal rows when processing shared memory invalidation.
+        if (existingIsShared !== false && scopeIsShared !== false) {
+          await client.run<number>('retireProcessedProjectionsByIds', [[memoryId]]).catch(() => {});
+        }
       }
       publishRuntimeMemoryCacheInvalidation({
         kind: 'projection',
@@ -16757,13 +16762,20 @@ export async function handleSharedContextAclInvalidated(cmd: Record<string, unkn
       });
     } else if (projectId || scope || enterpriseId || hasWorkspaceId || actorUserId) {
       ownerCacheMod.projectionOwnerCache.clear();
-      await client.run('purgeSharedMemoryByScope', [{
-        ...(scope ? { scope } : {}),
-        ...(enterpriseId ? { enterpriseId } : {}),
-        ...(hasWorkspaceId ? { workspaceId } : {}),
-        ...(projectId ? { projectId } : {}),
-        ...(actorUserId ? { actorUserId } : {}),
-      }]).catch(() => {});
+      const isAmbiguousPartialMembership = reason === 'enterprise_membership_changed'
+        && !hasWorkspaceId
+        && !projectId
+        && !scope
+        && !fullEnterpriseRevoked;
+      if (!cacheOnly && !isAmbiguousPartialMembership) {
+        await client.run('purgeSharedMemoryByScope', [{
+          ...(scope ? { scope } : {}),
+          ...(enterpriseId ? { enterpriseId } : {}),
+          ...(hasWorkspaceId ? { workspaceId } : {}),
+          ...(projectId ? { projectId } : {}),
+          ...(actorUserId ? { actorUserId } : {}),
+        }]).catch(() => {});
+      }
       publishRuntimeMemoryCacheInvalidation({
         kind: 'projection',
         projectionId: projectId ? `acl:${projectId}` : 'acl:shared',

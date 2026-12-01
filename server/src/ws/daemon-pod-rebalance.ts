@@ -24,22 +24,40 @@ export interface SharedContextAclPodNotification {
   extraTeamIds?: string[];
 }
 
-const activeAclReceiversByDb = new WeakMap<object, Map<string, string>>();
+const activeAclConsumersByDb = new WeakMap<object, Set<DaemonPodRebalancer>>();
 
 export function getActiveSharedContextAclReceiverIds(
   db: object | null | undefined,
   originPodId?: string,
 ): string[] {
   if (!db) return [];
-  const map = activeAclReceiversByDb.get(db);
-  if (!map) return [];
+  const consumers = activeAclConsumersByDb.get(db);
+  if (!consumers) return [];
   const out: string[] = [];
-  for (const [receiverId, podId] of map.entries()) {
-    if (!originPodId || podId === originPodId) {
-      out.push(receiverId);
+  for (const consumer of consumers) {
+    if (!originPodId || consumer.getPodIdentityValue() === originPodId) {
+      out.push(consumer.getAclReceiverId());
     }
   }
   return out;
+}
+
+export async function wakeActiveSharedContextAclConsumers(
+  db: object | null | undefined,
+  originPodId?: string,
+): Promise<boolean> {
+  if (!db) return false;
+  const consumers = activeAclConsumersByDb.get(db);
+  if (!consumers) return false;
+  const matching: DaemonPodRebalancer[] = [];
+  for (const consumer of consumers) {
+    if (!originPodId || consumer.getPodIdentityValue() === originPodId) {
+      matching.push(consumer);
+    }
+  }
+  if (matching.length === 0) return false;
+  await Promise.all(matching.map((consumer) => consumer.wakeSharedContextAclRecovery()));
+  return true;
 }
 
 function isMissingAclOutboxRelationError(err: unknown): boolean {
@@ -225,6 +243,14 @@ export class DaemonPodRebalancer {
     return this.kickCooldowns.size;
   }
 
+  getPodIdentityValue(): string {
+    return this.getPodId();
+  }
+
+  getAclReceiverId(): string {
+    return this.aclReceiverId;
+  }
+
   async start(connectionString?: string, db?: Database): Promise<void> {
     this.stopReconnectTimer();
     this.stopAclPollTimer();
@@ -251,12 +277,12 @@ export class DaemonPodRebalancer {
     }
     if (db && typeof db.execute === 'function' && typeof db.query === 'function') {
       const preBootDaemon = WsBridge.getEarliestConnectedDaemonAt();
-      let recMap = activeAclReceiversByDb.get(db);
-      if (!recMap) {
-        recMap = new Map<string, string>();
-        activeAclReceiversByDb.set(db, recMap);
+      let recSet = activeAclConsumersByDb.get(db);
+      if (!recSet) {
+        recSet = new Set<DaemonPodRebalancer>();
+        activeAclConsumersByDb.set(db, recSet);
       }
-      recMap.set(this.aclReceiverId, this.getPodId());
+      recSet.add(this);
       try {
         await db.execute(
           `INSERT INTO shared_context_acl_receivers (id, expires_at)
@@ -418,13 +444,16 @@ export class DaemonPodRebalancer {
   }
 
   /** Wake serialized recovery poll for missed `shared_context.acl_invalidated` outbox events. */
-  wakeSharedContextAclRecovery(): Promise<void> {
+  async wakeSharedContextAclRecovery(): Promise<void> {
     if (!this.running || !this.fullDb || !isPostgresUrl(this.connectionString)) {
-      return Promise.resolve();
+      return;
     }
     if (this.aclPollInFlight) {
       this.aclPollAgain = true;
-      return this.aclPollInFlight;
+      while (this.running && this.aclPollInFlight) {
+        await this.aclPollInFlight;
+      }
+      return;
     }
     this.aclPollInFlight = this.pollSharedContextAclInvalidations()
       .catch((err) => {
@@ -439,14 +468,16 @@ export class DaemonPodRebalancer {
           void this.wakeSharedContextAclRecovery();
         }
       });
-    return this.aclPollInFlight;
+    while (this.running && this.aclPollInFlight) {
+      await this.aclPollInFlight;
+    }
   }
 
   private unregisterLocalReceiver(db: object): void {
-    const recMap = activeAclReceiversByDb.get(db);
-    if (!recMap) return;
-    recMap.delete(this.aclReceiverId);
-    if (recMap.size === 0) activeAclReceiversByDb.delete(db);
+    const recSet = activeAclConsumersByDb.get(db);
+    if (!recSet) return;
+    recSet.delete(this);
+    if (recSet.size === 0) activeAclConsumersByDb.delete(db);
   }
 
   private startAclPollTimer(gen: number): void {
@@ -486,7 +517,7 @@ export class DaemonPodRebalancer {
 
   private async pollSharedContextAclInvalidations(): Promise<void> {
     const db = this.fullDb;
-    if (!db || !this.running) return;
+    if (!db || !this.running || typeof db.execute !== 'function' || typeof db.query !== 'function') return;
 
     await db.execute(
       `INSERT INTO shared_context_acl_receivers (id, expires_at)
@@ -523,15 +554,13 @@ export class DaemonPodRebalancer {
       }
 
       if (parsed && parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)) {
-        if (parsed.originPodId !== this.getPodId()) {
-          const extraUserIds = Array.isArray(parsed.extraUserIds)
-            ? parsed.extraUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-            : [];
-          const extraTeamIds = Array.isArray(parsed.extraTeamIds)
-            ? parsed.extraTeamIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-            : [];
-          await this.deliverEnvelope(db, parsed.payload, extraUserIds, extraTeamIds);
-        }
+        const extraUserIds = Array.isArray(parsed.extraUserIds)
+          ? parsed.extraUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        const extraTeamIds = Array.isArray(parsed.extraTeamIds)
+          ? parsed.extraTeamIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          : [];
+        await this.deliverEnvelope(db, parsed.payload, extraUserIds, extraTeamIds);
       }
 
       if (!this.running) return;

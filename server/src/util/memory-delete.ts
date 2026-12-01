@@ -4,10 +4,11 @@ import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isSharedProjectionScope } from '../memory/scope-policy.js';
 import { expandTeamWithDescendants } from '../security/effective-team-membership.js';
 import { getPodIdentity } from './pod-identity.js';
+import logger from './logger.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
-  getActiveSharedContextAclReceiverIds,
   SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
+  wakeActiveSharedContextAclConsumers,
   type SharedContextAclPodNotification,
 } from '../ws/daemon-pod-rebalance.js';
 import {
@@ -411,6 +412,10 @@ export interface SharedContextAclInvalidationBroadcastPayload {
   enterpriseId?: string | null;
   workspaceId?: string | null;
   actorUserId?: string | null;
+  /** True when exact lost workspace/project/scope could not be confirmed; invalidates in-flight reads & caches only without persistent SQLite wipe. */
+  cacheOnly?: boolean;
+  /** True only when full enterprise access revocation across every workspace/department is confirmed. */
+  fullEnterpriseRevoked?: boolean;
 }
 
 function normalizeCleanIds(values: ReadonlyArray<string | null | undefined>): string[] {
@@ -446,7 +451,7 @@ export async function deliverSharedContextAclInvalidatedLocally(
   const recipients = new Set<string>(normalizeCleanIds(extraUserIds));
   const seedTeams = normalizeCleanIds([payload.enterpriseId, ...extraTeamIds]);
   const descendantTeams = seedTeams.length > 0
-    ? await expandTeamWithDescendants(db, seedTeams).catch(() => seedTeams)
+    ? await expandTeamWithDescendants(db, seedTeams)
     : [];
   const teamScopeSet = new Set<string>(descendantTeams);
 
@@ -458,7 +463,7 @@ export async function deliverSharedContextAclInvalidatedLocally(
       teamIds: [...teamScopeSet],
       actorUserId: payload.actorUserId ?? null,
       reason: payload.reason,
-    }).catch(() => null);
+    });
     if (pluginTargets) {
       for (const tid of normalizeCleanIds(pluginTargets.teamIds ?? [])) {
         teamScopeSet.add(tid);
@@ -473,10 +478,10 @@ export async function deliverSharedContextAclInvalidatedLocally(
   // Entry/domain invalidations (actorUserId absent) reach ALL readers in the enterprise
   // root AND any authorized sub-departments; targeted member revocations already pass actorId.
   if (teamScopeIds.length > 0 && !payload.actorUserId) {
-    const memberRows = await db.query<{ user_id: string }>(
+    const memberRows = (await db.query<{ user_id: string }>(
       'SELECT DISTINCT user_id FROM team_members WHERE team_id = ANY($1::text[])',
       [teamScopeIds],
-    ).catch(() => []);
+    )) ?? [];
     for (const row of memberRows) {
       if (row.user_id) recipients.add(row.user_id);
     }
@@ -484,7 +489,7 @@ export async function deliverSharedContextAclInvalidatedLocally(
 
   await Promise.all(
     Array.from(recipients).map((userId) =>
-      WsBridge.broadcastToUserDaemons(userId, 'shared_context.acl_invalidated', payload).catch(() => {}),
+      WsBridge.broadcastToUserDaemons(userId, 'shared_context.acl_invalidated', payload),
     ),
   );
 
@@ -499,13 +504,13 @@ export async function deliverSharedContextAclInvalidatedLocally(
       db.query<{ server_id: string }>(
         'SELECT DISTINCT server_id FROM machine_groups WHERE team_id = ANY($1::text[]) AND server_id = ANY($2::text[])',
         [teamScopeIds, connected],
-      ).catch(() => []),
+      ),
       db.query<{ server_id: string }>(
         'SELECT id AS server_id FROM servers WHERE team_id = ANY($1::text[]) AND id = ANY($2::text[])',
         [teamScopeIds, connected],
-      ).catch(() => []),
+      ),
     ]);
-    for (const r of [...mgRows, ...srvTeamRows]) {
+    for (const r of [...(mgRows ?? []), ...(srvTeamRows ?? [])]) {
       if (r.server_id) extraServerIds.add(r.server_id);
     }
   }
@@ -516,17 +521,17 @@ export async function deliverSharedContextAclInvalidatedLocally(
       db.query<{ server_id: string }>(
         'SELECT id AS server_id FROM servers WHERE user_id = ANY($1::text[]) AND id = ANY($2::text[])',
         [recipientArray, connected],
-      ).catch(() => []),
+      ),
       db.query<{ server_id: string }>(
         'SELECT DISTINCT server_id FROM server_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
         [recipientArray, connected, now],
-      ).catch(() => []),
+      ),
       db.query<{ server_id: string }>(
         'SELECT DISTINCT server_id FROM session_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
         [recipientArray, connected, now],
-      ).catch(() => []),
+      ),
     ]);
-    for (const r of [...ownedRows, ...srvShareRows, ...sessShareRows]) {
+    for (const r of [...(ownedRows ?? []), ...(srvShareRows ?? []), ...(sessShareRows ?? [])]) {
       if (r.server_id) extraServerIds.add(r.server_id);
     }
   }
@@ -604,20 +609,6 @@ export async function broadcastSharedContextAclInvalidated(
     ? (options.preRecordedEventId ?? null)
     : await recordSharedContextAclInvalidation(db, payload, cleanExtraUserIds, cleanExtraTeamIds);
 
-  await deliverSharedContextAclInvalidatedLocally(db, payload, cleanExtraUserIds, cleanExtraTeamIds);
-
-  if (eventId && typeof db.execute === 'function') {
-    const localReceivers = getActiveSharedContextAclReceiverIds(db, getPodIdentity());
-    for (const receiverId of localReceivers) {
-      await db.execute(
-        `UPDATE shared_context_acl_invalidations
-         SET acknowledgements = array_append(acknowledgements, $2)
-         WHERE id = $1 AND NOT acknowledgements @> ARRAY[$2]::text[]`,
-        [eventId, receiverId],
-      ).catch(() => {});
-    }
-  }
-
   if (typeof db.query === 'function') {
     const podEnvelope: SharedContextAclPodNotification = {
       ...(eventId ? { eventId } : {}),
@@ -631,5 +622,22 @@ export async function broadcastSharedContextAclInvalidated(
       SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
       JSON.stringify(podEnvelope),
     ]).catch(() => {});
+  }
+
+  // Wake the single serialized local outbox consumer when registered on this pod & DB so
+  // fast delivery shares identical completion-then-ack semantics with recovery polling and
+  // never prematurely acknowledges an event before delivery actually succeeds.
+  const wokeConsumer = eventId
+    ? await wakeActiveSharedContextAclConsumers(db, getPodIdentity())
+    : false;
+  if (!wokeConsumer) {
+    await deliverSharedContextAclInvalidatedLocally(
+      db,
+      payload,
+      cleanExtraUserIds,
+      cleanExtraTeamIds,
+    ).catch((err) => {
+      logger.warn({ err }, 'Shared-context ACL invalidation local delivery failed');
+    });
   }
 }

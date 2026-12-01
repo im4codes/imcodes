@@ -47,7 +47,8 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
         db,
         [...new Set([...scopeTeamIds, ...expandedAncestors])],
       ).catch(() => scopeTeamIds);
-      const pluginTargets = await getLoadedEnterpriseServerPlugin()?.resolveSharedContextAclInvalidationTargets?.(db, {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      const pluginTargets = await plugin?.resolveSharedContextAclInvalidationTargets?.(db, {
         teamId: scopeTeamIds[0] ?? null,
         teamIds: scopeTeamIds,
         actorUserId: scope.actorId,
@@ -70,19 +71,58 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
         ].map((id) => id.trim()).filter(Boolean)),
       );
       const userTargets = [scope.actorId, ...(pluginTargets?.userIds ?? [])];
-      for (const enterpriseId of enterpriseTargets) {
-        sharedContextInvalidations.push(
-          broadcastSharedContextAclInvalidated(
-            db,
-            {
-              reason: 'enterprise_membership_changed',
-              enterpriseId,
-              actorUserId: scope.actorId,
-            },
-            userTargets,
-            hostTeamTargets,
-          ).catch(() => {}),
-        );
+
+      if (pluginTargets?.invalidatedScopes && pluginTargets.invalidatedScopes.length > 0) {
+        for (const sel of pluginTargets.invalidatedScopes) {
+          const targetEnterpriseId = (sel.enterpriseId ?? enterpriseTargets[0] ?? '').trim();
+          if (!targetEnterpriseId) continue;
+          const hasWorkspaceField = Object.prototype.hasOwnProperty.call(sel, 'workspaceId') && sel.workspaceId !== undefined;
+          const projectId = typeof sel.projectId === 'string' && sel.projectId.trim().length > 0 ? sel.projectId.trim() : undefined;
+          const selScope = typeof sel.scope === 'string' && sel.scope.trim().length > 0 ? sel.scope.trim() : undefined;
+          const hasConcreteSelector = hasWorkspaceField || Boolean(projectId) || Boolean(selScope);
+          const fullEnterpriseRevoked = sel.fullEnterpriseRevoked === true || pluginTargets.fullEnterpriseRevoked === true;
+          sharedContextInvalidations.push(
+            broadcastSharedContextAclInvalidated(
+              db,
+              {
+                reason: 'enterprise_membership_changed',
+                enterpriseId: targetEnterpriseId,
+                ...(hasWorkspaceField ? { workspaceId: sel.workspaceId ?? null } : {}),
+                ...(projectId ? { projectId } : {}),
+                ...(selScope ? { scope: selScope } : {}),
+                ...(fullEnterpriseRevoked ? { fullEnterpriseRevoked: true } : {}),
+                ...(!hasConcreteSelector && !fullEnterpriseRevoked ? { cacheOnly: true } : {}),
+                actorUserId: scope.actorId,
+              },
+              userTargets,
+              hostTeamTargets,
+            ).catch(() => {}),
+          );
+        }
+      } else {
+        let confirmedFullEnterpriseRevoked = pluginTargets?.fullEnterpriseRevoked === true;
+        if (!confirmedFullEnterpriseRevoked && !plugin && hostTeamTargets.length > 0 && typeof db.queryOne === 'function') {
+          const remaining = await db.queryOne<{ found: number }>(
+            'SELECT 1 AS found FROM team_members WHERE user_id = $1 AND team_id = ANY($2::text[]) LIMIT 1',
+            [scope.actorId, hostTeamTargets],
+          ).catch(() => ({ found: 1 }));
+          confirmedFullEnterpriseRevoked = !remaining;
+        }
+        for (const enterpriseId of enterpriseTargets) {
+          sharedContextInvalidations.push(
+            broadcastSharedContextAclInvalidated(
+              db,
+              {
+                reason: 'enterprise_membership_changed',
+                enterpriseId,
+                ...(confirmedFullEnterpriseRevoked ? { fullEnterpriseRevoked: true } : { cacheOnly: true }),
+                actorUserId: scope.actorId,
+              },
+              userTargets,
+              hostTeamTargets,
+            ).catch(() => {}),
+          );
+        }
       }
     }
   }

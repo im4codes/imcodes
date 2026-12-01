@@ -154,6 +154,18 @@ export type EnterpriseSharedMemoryMutationResult =
   | { allowed: true }
   | { allowed: false; status: 403 | 404 | 409; error: string };
 
+export interface EnterpriseSharedContextAclInvalidationScopeSelector {
+  enterpriseId?: string | null;
+  workspaceId?: string | null;
+  projectId?: string | null;
+  scope?: 'project_shared' | 'workspace_shared' | 'org_shared' | null;
+  /**
+   * True only when enterprise policy confirmed full loss of access across every
+   * workspace/department in the enterprise.
+   */
+  fullEnterpriseRevoked?: boolean;
+}
+
 export interface EnterpriseSharedContextAclInvalidationTarget {
   /** Canonical enterprise/domain selectors matching daemon caches and ACL signals. */
   enterpriseIds?: string[];
@@ -161,6 +173,16 @@ export interface EnterpriseSharedContextAclInvalidationTarget {
   teamIds?: string[];
   /** Additional affected user IDs resolved by enterprise authorization policy. */
   userIds?: string[];
+  /**
+   * Concrete invalidated scope selectors for targeted revocations so still-authorized
+   * sibling departments/workspaces retain local projections, observations, and pending queue.
+   */
+  invalidatedScopes?: EnterpriseSharedContextAclInvalidationScopeSelector[];
+  /**
+   * True when no concrete workspace/project/scope filter exists AND enterprise policy
+   * confirmed full revocation across the entire enterprise.
+   */
+  fullEnterpriseRevoked?: boolean;
 }
 
 export interface EnterpriseHostDeps {

@@ -779,30 +779,71 @@ describe('Phase 1 daemon offline fail-closed shared scopes, retirement purge & C
       expect(readerBSignal.signal.aborted).toBe(true);
       expect(listProcessedProjections(otherUserNs)).toHaveLength(0);
 
-      // Omitting `workspaceId` on enterprise membership revocation (`actorUserId: 'user-a'`) purges ALL workspaces for user-a while keeping personal!
+      // Confirming `fullEnterpriseRevoked: true` on enterprise membership revocation (`actorUserId: 'user-a'`) purges ALL workspaces for user-a while keeping personal!
       await handleSharedContextAclInvalidated({
         reason: 'enterprise_membership_changed',
         enterpriseId: 'ent-1',
         actorUserId: 'user-a',
+        fullEnterpriseRevoked: true,
       });
       expect(listProcessedProjections(otherWsNs)).toHaveLength(0);
       expect(listProcessedProjections(personalNs).map((p) => p.id)).toEqual([personalProj.id]);
       void targetProj;
       void reAddedOtherWs;
 
-      // 4. Round 6 P0 #2 counterexample (sub-department reader): reverse membership revocation emitted with canonical root enterpriseId
-      // aborts sub-reader's ent-a signal & purges ent-a projections while keeping other-member and ent-z intact.
-      const subReaderEntANs = { scope: 'project_shared' as const, projectId: 'repo-1', enterpriseId: 'ent-a', workspaceId: 'ws-a', userId: 'sub-reader' };
-      const otherMemberEntANs = { scope: 'project_shared' as const, projectId: 'repo-1', enterpriseId: 'ent-a', workspaceId: 'ws-a', userId: 'other-member' };
-      const subReaderEntZNs = { scope: 'project_shared' as const, projectId: 'repo-1', enterpriseId: 'ent-z', workspaceId: 'ws-z', userId: 'sub-reader' };
-      writeProcessedProjection({
-        namespace: subReaderEntANs,
+      // 4. Round 7 P0 #2 counterexample (two workspaces under same enterprise for same actor):
+      //    - Ambiguous / cacheOnly membership change aborts in-flight reads & caches WITHOUT deleting still-authorized workspaces or pending queue.
+      //    - Scoped revocation (`workspaceId: 'ws-revoked'`) purges ONLY 'ws-revoked' (projections, observations, pending queue) while preserving 'ws-kept' observations & pending queue.
+      //    - Authoritative HTTP 403 during pending replication purges ONLY the denied workspace while keeping 'ws-kept' replicating.
+      const { replicatePendingProcessedContext } = await import('../../src/context/processed-context-replication.js');
+      const { getReplicationState: getRepl, setReplicationState: setRepl } = await import('../../src/store/context-store.js');
+
+      const subReaderRevokedNs = { scope: 'project_shared' as const, projectId: 'repo-revoked', enterpriseId: 'ent-a', workspaceId: 'ws-revoked', userId: 'sub-reader' };
+      const subReaderKeptNs = { scope: 'project_shared' as const, projectId: 'repo-kept', enterpriseId: 'ent-a', workspaceId: 'ws-kept', userId: 'sub-reader' };
+      const otherMemberEntANs = { scope: 'project_shared' as const, projectId: 'repo-revoked', enterpriseId: 'ent-a', workspaceId: 'ws-revoked', userId: 'other-member' };
+      const subReaderEntZNs = { scope: 'project_shared' as const, projectId: 'repo-z', enterpriseId: 'ent-z', workspaceId: 'ws-z', userId: 'sub-reader' };
+
+      const subRevokedNsRow = ensureContextNamespace(subReaderRevokedNs);
+      const subKeptNsRow = ensureContextNamespace(subReaderKeptNs);
+      const subRevokedProj = writeProcessedProjection({
+        namespace: subReaderRevokedNs,
         class: 'durable_memory_candidate',
-        sourceEventIds: ['e-sub-ent-a'],
-        summary: 'Sub-reader ent-a row',
-        content: { text: 'Sub-reader ent-a secret' },
+        sourceEventIds: ['e-sub-revoked'],
+        summary: 'Sub-reader ws-revoked row',
+        content: { text: 'Sub-reader ws-revoked secret' },
         updatedAt: Date.now(),
       });
+      const subKeptProj = writeProcessedProjection({
+        namespace: subReaderKeptNs,
+        class: 'durable_memory_candidate',
+        sourceEventIds: ['e-sub-kept'],
+        summary: 'Sub-reader ws-kept row',
+        content: { text: 'Sub-reader ws-kept intact' },
+        updatedAt: Date.now(),
+      });
+      writeContextObservation({
+        namespaceId: subRevokedNsRow.id,
+        scope: 'project_shared',
+        class: 'note',
+        origin: 'user_note',
+        fingerprint: 'obs-sub-revoked',
+        content: { text: 'Revoked dept observation' },
+        sourceEventIds: ['e-sub-revoked-obs'],
+        createdAt: Date.now(),
+      });
+      writeContextObservation({
+        namespaceId: subKeptNsRow.id,
+        scope: 'project_shared',
+        class: 'note',
+        origin: 'user_note',
+        fingerprint: 'obs-sub-kept',
+        content: { text: 'Kept dept observation' },
+        sourceEventIds: ['e-sub-kept-obs'],
+        createdAt: Date.now(),
+      });
+      setRepl(subReaderRevokedNs, { pendingProjectionIds: [subRevokedProj.id] });
+      setRepl(subReaderKeptNs, { pendingProjectionIds: [subKeptProj.id] });
+
       const keptOtherMember = writeProcessedProjection({
         namespace: otherMemberEntANs,
         class: 'durable_memory_candidate',
@@ -819,6 +860,10 @@ describe('Phase 1 daemon offline fail-closed shared scopes, retirement purge & C
         content: { text: 'Sub-reader ent-z secret' },
         updatedAt: Date.now(),
       });
+      const keptObsIdsBefore = listContextObservations({ namespaceId: subKeptNsRow.id }).map((o) => o.id);
+      expect(keptObsIdsBefore).toHaveLength(2);
+
+      // A) Partial/ambiguous membership invalidation without workspace/fullEnterpriseRevoked aborts in-flight read ONLY; keeps persistent rows & pending queue intact
       const subSigEntA = createSharedMemoryAclSignal({ enterpriseId: 'ent-a', actorUserId: 'sub-reader' });
       const otherSigEntA = createSharedMemoryAclSignal({ enterpriseId: 'ent-a', actorUserId: 'other-member' });
       const subSigEntZ = createSharedMemoryAclSignal({ enterpriseId: 'ent-z', actorUserId: 'sub-reader' });
@@ -826,12 +871,76 @@ describe('Phase 1 daemon offline fail-closed shared scopes, retirement purge & C
         reason: 'enterprise_membership_changed',
         enterpriseId: 'ent-a',
         actorUserId: 'sub-reader',
+        cacheOnly: true,
       });
       expect(subSigEntA.signal.aborted).toBe(true);
       expect(otherSigEntA.signal.aborted).toBe(false);
       expect(subSigEntZ.signal.aborted).toBe(false);
-      expect(listProcessedProjections(subReaderEntANs)).toHaveLength(0);
+      expect(listProcessedProjections(subReaderRevokedNs).map((p) => p.id)).toEqual([subRevokedProj.id]);
+      expect(listProcessedProjections(subReaderKeptNs).map((p) => p.id)).toEqual([subKeptProj.id]);
+      expect(getRepl(subReaderKeptNs)?.pendingProjectionIds).toEqual([subKeptProj.id]);
+
+      // B) Scoped revocation of `ws-revoked` purges ONLY `ws-revoked` (projections, observations, pending queue) while `ws-kept` observations & queue stay intact!
+      await handleSharedContextAclInvalidated({
+        reason: 'enterprise_membership_changed',
+        enterpriseId: 'ent-a',
+        workspaceId: 'ws-revoked',
+        actorUserId: 'sub-reader',
+      });
+      expect(listProcessedProjections(subReaderRevokedNs)).toHaveLength(0);
+      expect(listContextObservations({ namespaceId: subRevokedNsRow.id })).toHaveLength(0);
+      expect(getRepl(subReaderRevokedNs)?.pendingProjectionIds ?? []).toEqual([]);
+      expect(listProcessedProjections(subReaderKeptNs).map((p) => p.id)).toEqual([subKeptProj.id]);
+      expect(listContextObservations({ namespaceId: subKeptNsRow.id }).map((o) => o.id)).toEqual(keptObsIdsBefore);
+      expect(getRepl(subReaderKeptNs)?.pendingProjectionIds).toEqual([subKeptProj.id]);
       expect(listProcessedProjections(otherMemberEntANs).map((p) => p.id)).toEqual([keptOtherMember.id]);
       expect(listProcessedProjections(subReaderEntZNs).map((p) => p.id)).toEqual([keptSubReaderEntZ.id]);
+
+      // C) Authoritative 403 recheck after cacheOnly partial invalidation purges ONLY the denied namespace (`ws-revoked-2`) while `ws-kept` replicates cleanly
+      const subRevoked2Ns = { scope: 'project_shared' as const, projectId: 'repo-revoked-2', enterpriseId: 'ent-a', workspaceId: 'ws-revoked-2', userId: 'sub-reader' };
+      const subRevoked2NsRow = ensureContextNamespace(subRevoked2Ns);
+      const subRevoked2Proj = writeProcessedProjection({
+        namespace: subRevoked2Ns,
+        class: 'durable_memory_candidate',
+        sourceEventIds: ['e-sub-revoked-2'],
+        summary: 'Sub-reader ws-revoked-2 row',
+        content: { text: 'Revoked dept 2' },
+        updatedAt: Date.now(),
+      });
+      writeContextObservation({
+        namespaceId: subRevoked2NsRow.id,
+        scope: 'project_shared',
+        class: 'note',
+        origin: 'user_note',
+        fingerprint: 'obs-sub-revoked-2',
+        content: { text: 'Revoked dept 2 obs' },
+        sourceEventIds: ['e-sub-revoked-2-obs'],
+        createdAt: Date.now(),
+      });
+      setRepl(subRevoked2Ns, { pendingProjectionIds: [subRevoked2Proj.id] });
+      await handleSharedContextAclInvalidated({
+        reason: 'enterprise_membership_changed',
+        enterpriseId: 'ent-a',
+        actorUserId: 'sub-reader',
+      });
+      // Still preserved before authoritative check
+      expect(listProcessedProjections(subRevoked2Ns).map((p) => p.id)).toEqual([subRevoked2Proj.id]);
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { namespace?: { workspaceId?: string } };
+        if (body.namespace?.workspaceId === 'ws-revoked-2') {
+          return new Response(JSON.stringify({ error: 'enrollment_not_active' }), { status: 403 });
+        }
+        return new Response(JSON.stringify({ ok: true, projectionCount: 1, acceptedIds: [subKeptProj.id] }), { status: 200 });
+      }) as unknown as typeof fetch);
+      await replicatePendingProcessedContext(
+        { workerUrl: 'https://cloud.example.test', serverId: 'srv-1', token: 'tok-1' },
+        [subRevoked2Ns, subReaderKeptNs],
+      );
+      expect(listProcessedProjections(subRevoked2Ns)).toHaveLength(0);
+      expect(listContextObservations({ namespaceId: subRevoked2NsRow.id })).toHaveLength(0);
+      expect(getRepl(subRevoked2Ns)?.pendingProjectionIds ?? []).toEqual([]);
+      expect(getRepl(subReaderKeptNs)?.pendingProjectionIds ?? []).toEqual([]);
+      expect(listProcessedProjections(subReaderKeptNs).map((p) => p.id)).toEqual([subKeptProj.id]);
+      expect(listContextObservations({ namespaceId: subKeptNsRow.id }).map((o) => o.id)).toEqual(keptObsIdsBefore);
   });
 });
