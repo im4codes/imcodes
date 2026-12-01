@@ -258,6 +258,32 @@ function createHarness() {
   };
 }
 
+async function waitForAuthenticatedCatalog(
+  provider: OpenCodeSdkProvider,
+  predicate?: (catalog: Awaited<ReturnType<OpenCodeSdkProvider['listModels']>>) => boolean,
+  options: { timeoutMs?: number; intervalMs?: number } = {},
+) {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const intervalMs = options.intervalMs ?? 150;
+  let lastCatalog: Awaited<ReturnType<OpenCodeSdkProvider['listModels']>> | undefined;
+  try {
+    return await vi.waitFor(async () => {
+      const catalog = await provider.listModels(true);
+      lastCatalog = catalog;
+      expect(catalog.isAuthenticated).toBe(true);
+      if (predicate && !predicate(catalog)) {
+        throw new Error(`OpenCode catalog did not satisfy predicate (models=${catalog.models.length})`);
+      }
+      return catalog;
+    }, { timeout: timeoutMs, interval: intervalMs });
+  } catch (error) {
+    const detail = lastCatalog
+      ? `last catalog: isAuthenticated=${String(lastCatalog.isAuthenticated)}, models=${lastCatalog.models.length}, error=${lastCatalog.error ?? 'none'}`
+      : 'last catalog: unavailable';
+    throw new Error(`${error instanceof Error ? error.message : String(error)} (${detail})`, { cause: error });
+  }
+}
+
 describe('OpenCodeSdkProvider', () => {
   const originalStart = openCodeSdkRuntimeHooks.start;
   const tempDirs: string[] = [];
@@ -2395,7 +2421,7 @@ describe('OpenCodeSdkProvider', () => {
 
     const first = new OpenCodeSdkProvider();
     await first.connect({ databasePath: dbPath, cwd: tempDir } as any);
-    const catalog = await first.listModels(true);
+    const catalog = await waitForAuthenticatedCatalog(first, undefined, { timeoutMs: 15_000, intervalMs: 150 });
     expect(catalog.isAuthenticated).toBe(true);
     expect(catalog.defaultModel).toBe(DEFAULT_OPENCODE_MODEL_ID);
     expect(catalog.models.some((m) => m.id === DEFAULT_OPENCODE_MODEL_ID)).toBe(true);
@@ -2424,6 +2450,50 @@ describe('OpenCodeSdkProvider', () => {
     })).resolves.toBe('real-v2-persist');
     await restarted.disconnect();
   }, 30_000);
+
+  it('waits conditionally for delayed catalog readiness and surfaces last catalog.error when host stays unauthenticated', async () => {
+    const harness = createHarness();
+    let pollCount = 0;
+    harness.client.provider.list.mockImplementation(async () => {
+      pollCount += 1;
+      return pollCount < 3
+        ? { data: [] }
+        : { data: [{ id: 'opencode', name: 'OpenCode', activation: 'enabled' }] };
+    });
+    harness.client.model.list.mockImplementation(async () => (
+      pollCount < 3
+        ? { data: [] }
+        : {
+          data: [{
+            id: DEFAULT_OPENCODE_MODEL_ID,
+            modelID: 'big-pickle',
+            providerID: 'opencode',
+            name: 'Big Pickle',
+            enabled: true,
+            type: 'chat',
+          }],
+        }
+    ));
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', harness.queue.close, { once: true });
+      return { client: harness.client as any, server: harness.server };
+    });
+
+    const provider = new OpenCodeSdkProvider();
+    await provider.connect({});
+    const ready = await waitForAuthenticatedCatalog(provider, undefined, { timeoutMs: 2_000, intervalMs: 20 });
+    expect(pollCount).toBe(3);
+    expect(ready.isAuthenticated).toBe(true);
+    expect(ready.defaultModel).toBe(DEFAULT_OPENCODE_MODEL_ID);
+
+    // When the host never authenticates, waiting must fail loudly with the last catalog.error.
+    harness.client.provider.list.mockResolvedValue({ data: [] });
+    harness.client.model.list.mockResolvedValue({ data: [] });
+    await expect(
+      waitForAuthenticatedCatalog(provider, undefined, { timeoutMs: 80, intervalMs: 20 }),
+    ).rejects.toThrow(/OpenCode has no connected model provider/);
+    await provider.disconnect();
+  });
 
   it('prefers DEFAULT_OPENCODE_MODEL_ID (opencode/big-pickle) in listModels() and unspecified new sessions', async () => {
     const harness = createHarness();
@@ -3080,15 +3150,15 @@ describe('OpenCodeSdkProvider', () => {
         activate: true,
       });
 
-      const catalog1 = await provider.listModels(true);
-      const testModelId = catalog1.models.find((m) => m.id === 'openai/gpt-5.2')?.id
-        ?? catalog1.models.find((m) => m.id === 'openai/gpt-5.4')?.id
-        ?? catalog1.models.find((m) => m.id.startsWith('openai/'))?.id;
+      let testModelId: string | undefined;
+      const catalog1 = await waitForAuthenticatedCatalog(provider, (catalog) => {
+        testModelId = catalog.models.find((m) => m.id === 'openai/gpt-5.2')?.id
+          ?? catalog.models.find((m) => m.id === 'openai/gpt-5.4')?.id
+          ?? catalog.models.find((m) => m.id.startsWith('openai/'))?.id;
+        return Boolean(testModelId);
+      }, { timeoutMs: 8_000, intervalMs: 150 });
       expect(testModelId).toBeTruthy();
-      await vi.waitFor(async () => {
-        const list = await provider.listModels(true);
-        expect(list.models.map((m) => m.id)).toContain(testModelId);
-      }, { timeout: 5_000 });
+      expect(catalog1.models.map((m) => m.id)).toContain(testModelId);
 
       const managedRoute = await provider.createSession({
         sessionKey: 'managed-route',
@@ -3137,10 +3207,11 @@ describe('OpenCodeSdkProvider', () => {
       provider2.onError((sid, err) => errors2.push({ sid, err }));
       await provider2.connect({ databasePath: dbPath, cwd: dirB } as any);
       expect(createSpy).toHaveBeenCalledTimes(2);
-      await vi.waitFor(async () => {
-        const list = await provider2.listModels(true);
-        expect(list.models.map((m) => m.id)).toContain(testModelId);
-      }, { timeout: 5_000 });
+      await waitForAuthenticatedCatalog(
+        provider2,
+        (list) => list.models.map((m) => m.id).includes(testModelId!),
+        { timeoutMs: 8_000, intervalMs: 150 },
+      );
       const restoredManaged = await provider2.createSession({
         sessionKey: 'restored-managed-route',
         sessionName: 'restored-managed',
