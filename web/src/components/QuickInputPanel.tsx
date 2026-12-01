@@ -257,6 +257,7 @@ interface PendingQuickDataSnapshot {
   target: QuickData;
   removedAllTexts?: string[];
   localOnlyOps?: PreHydrationOp[];
+  syncConfirmed?: boolean;
 }
 
 interface PendingQuickDataSlot {
@@ -318,6 +319,8 @@ let _inMemoryLocalOnly: QuickData = EMPTY_QUICK_DATA;
 let _unpersistedLocalOnlyScopeKey: string | null = null;
 let _unpersistedLocalOnlyOps: PreHydrationOp[] = [];
 const _unpersistedAppliedEntryIds = new Set<string>();
+let _syncConfirmedSlotScopeKey: string | null = null;
+const _syncConfirmedPendingEntryIds = new Set<string>();
 let _serverVersion: string | null = null;
 let _boundBinding: AuthBinding | null = null;
 const _inFlightControllers = new Set<AbortController>();
@@ -527,6 +530,7 @@ function parsePendingSnapshotSlot(
           ? { removedAllTexts: parsed.removedAllTexts.filter((item): item is string => typeof item === 'string') }
           : {}),
         ...(localOnlyOps ? { localOnlyOps } : {}),
+        ...(parsed.syncConfirmed === true ? { syncConfirmed: true } : {}),
       },
       ...(!localOnlyOps && (legacyBaselineLocal !== null || legacyTargetLocal !== null)
         ? { legacyLocal: { baseline: legacyBaselineLocal, target: legacyTargetLocal } }
@@ -571,6 +575,69 @@ function clearPendingSlotIfEntryId(storageKey: string, expectedScopeKey: string,
       localStorage.removeItem(storageKey);
     }
   } catch { /* ignore */ }
+}
+
+function recordSyncConfirmedFallback(scopeKey: string, entryId: string): void {
+  if (_syncConfirmedSlotScopeKey !== scopeKey) {
+    _syncConfirmedSlotScopeKey = scopeKey;
+    _syncConfirmedPendingEntryIds.clear();
+  }
+  _syncConfirmedPendingEntryIds.add(entryId);
+}
+
+function isSlotSyncConfirmed(scope: AuthoritativeAuthScope | null, slot: PendingQuickDataSlot): boolean {
+  if (slot.snapshot.syncConfirmed === true) return true;
+  if (!scope) return false;
+  return _syncConfirmedSlotScopeKey === scope.scopeKey && _syncConfirmedPendingEntryIds.has(slot.entryId);
+}
+
+function markPendingSlotSyncConfirmedIfEntryId(
+  storageKey: string,
+  scope: AuthoritativeAuthScope,
+  expectedEntryId: string,
+): void {
+  if (typeof localStorage === 'undefined') {
+    recordSyncConfirmedFallback(scope.scopeKey, expectedEntryId);
+    return;
+  }
+  try {
+    const slot = parsePendingSnapshotSlot(localStorage.getItem(storageKey), storageKey, scope.scopeKey);
+    if (!slot || slot.entryId !== expectedEntryId) return;
+    if (!slotHasLocalOnlyPayload(slot)) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    const localRemoved = slot.snapshot.removedAllTexts?.filter((item) => !isSyncableQuickDataEntry(item)) ?? [];
+    const trimmedRecord: PendingQuickDataSnapshot = {
+      v: 3,
+      entryId: slot.snapshot.entryId,
+      clientId: slot.snapshot.clientId,
+      scopeKey: slot.snapshot.scopeKey,
+      updatedAt: slot.snapshot.updatedAt,
+      baseline: slot.legacyLocal?.baseline ?? EMPTY_QUICK_DATA,
+      target: slot.legacyLocal?.target ?? EMPTY_QUICK_DATA,
+      ...(localRemoved.length > 0 ? { removedAllTexts: localRemoved } : {}),
+      ...(slot.snapshot.localOnlyOps ? { localOnlyOps: slot.snapshot.localOnlyOps } : {}),
+      syncConfirmed: true,
+    };
+    localStorage.setItem(storageKey, JSON.stringify(trimmedRecord));
+  } catch {
+    recordSyncConfirmedFallback(scope.scopeKey, expectedEntryId);
+  }
+}
+
+function settleConsolidatedPendingSlotsAfterSync(
+  scope: AuthoritativeAuthScope,
+  slots: readonly PendingQuickDataSlot[],
+): void {
+  const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(scope).appliedPendingEntryIds);
+  for (const slot of slots) {
+    if (!slotHasLocalOnlyPayload(slot) || diskAppliedIds.has(slot.entryId)) {
+      clearPendingSlotIfEntryId(slot.storageKey, scope.scopeKey, slot.entryId);
+    } else {
+      markPendingSlotSyncConfirmedIfEntryId(slot.storageKey, scope, slot.entryId);
+    }
+  }
 }
 
 function clearAllPendingSnapshotsForTests(): void {
@@ -673,6 +740,10 @@ function clearUnpersistedLocalOnlyFallback(scopeKey?: string): void {
     _unpersistedLocalOnlyScopeKey = null;
     _unpersistedLocalOnlyOps = [];
     _unpersistedAppliedEntryIds.clear();
+  }
+  if (!scopeKey) {
+    _syncConfirmedSlotScopeKey = null;
+    _syncConfirmedPendingEntryIds.clear();
   }
 }
 
@@ -1523,12 +1594,7 @@ function runSave(
               clearPendingSlotIfEntryId(ownKey, opts.binding.scope.scopeKey, opts.entryId);
             }
             if (opts.consolidatedSlots?.length) {
-              const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(opts.binding.scope).appliedPendingEntryIds);
-              for (const slot of opts.consolidatedSlots) {
-                if (!slotHasLocalOnlyPayload(slot) || diskAppliedIds.has(slot.entryId)) {
-                  clearPendingSlotIfEntryId(slot.storageKey, opts.binding.scope.scopeKey, slot.entryId);
-                }
-              }
+              settleConsolidatedPendingSlotsAfterSync(opts.binding.scope, opts.consolidatedSlots);
             }
           }
           return;
@@ -1659,10 +1725,16 @@ function flushPendingSave(): void {
 function consolidatePendingSlots(
   server: QuickData,
   slots: readonly PendingQuickDataSlot[],
-): { merged: QuickData; removedAllTexts: string[] } {
+  scope: AuthoritativeAuthScope | null = null,
+): { merged: QuickData; removedAllTexts: string[]; hasUnconfirmedSync: boolean } {
   let merged = server;
+  let hasUnconfirmedSync = false;
   const removedAllSet = new Set<string>();
   for (const slot of slots) {
+    if (isSlotSyncConfirmed(scope, slot)) {
+      continue;
+    }
+    hasUnconfirmedSync = true;
     merged = mergeQuickDataThreeWay(
       slot.snapshot.baseline,
       slot.snapshot.target,
@@ -1679,7 +1751,7 @@ function consolidatePendingSlots(
   for (const item of Array.from(removedAllSet)) {
     if (mergedGlobal.has(item)) removedAllSet.delete(item);
   }
-  return { merged, removedAllTexts: Array.from(removedAllSet) };
+  return { merged, removedAllTexts: Array.from(removedAllSet), hasUnconfirmedSync };
 }
 
 function rebasePendingDebounceTupleOntoServer(
@@ -1765,8 +1837,8 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
         const preOps = _preHydrationOps.splice(0);
         _mutatedBeforeHydration = false;
         const consolidated = pendingSlots.length > 0
-          ? consolidatePendingSlots(syncedServer, pendingSlots)
-          : { merged: syncedServer, removedAllTexts: [] as string[] };
+          ? consolidatePendingSlots(syncedServer, pendingSlots, fetchBinding.scope)
+          : { merged: syncedServer, removedAllTexts: [] as string[], hasUnconfirmedSync: false };
         let mergedSync = consolidated.merged;
         const syncPreOps = preOps.filter(isSyncHistoryClearOrSyncOp);
         if (syncPreOps.length > 0) {
@@ -1788,23 +1860,36 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
         const composedView = composeQuickDataView(applyPendingAdds(mergedSync), localOnly);
         quickDataResource.mutate(composedView);
         if (pendingSlots.length > 0 && fetchBinding.scope) {
-          const rev = ++_saveRevision;
-          const clientId = _clientInstanceId;
-          const entryId = makePendingEntryId(clientId, rev);
-          writePendingSnapshot(
-            fetchBinding.scope,
-            buildPendingSnapshotRecord(fetchBinding.scope, rev, mergedSync, consolidated.removedAllTexts, clientId, syncedServer),
-          );
-          runSave(mergedSync, {
-            revision: rev,
-            entryId,
-            clientId,
-            binding: fetchBinding,
-            baselineSnapshot: syncedServer,
-            expectedVersion: serverVersion,
-            removedAllTexts: consolidated.removedAllTexts,
-            consolidatedSlots: pendingSlots,
-          });
+          if (consolidated.hasUnconfirmedSync) {
+            const rev = ++_saveRevision;
+            const clientId = _clientInstanceId;
+            const entryId = makePendingEntryId(clientId, rev);
+            const ownKey = getQuickDataPendingStorageKey(fetchBinding.scope, clientId);
+            const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(fetchBinding.scope).appliedPendingEntryIds);
+            const ownKeyProtected = Boolean(
+              ownKey && pendingSlots.some((s) => s.storageKey === ownKey && slotHasLocalOnlyPayload(s) && !diskAppliedIds.has(s.entryId)),
+            );
+            if (!ownKeyProtected) {
+              writePendingSnapshot(
+                fetchBinding.scope,
+                buildPendingSnapshotRecord(fetchBinding.scope, rev, mergedSync, consolidated.removedAllTexts, clientId, syncedServer),
+              );
+            }
+            runSave(mergedSync, {
+              revision: rev,
+              entryId,
+              clientId,
+              binding: fetchBinding,
+              baselineSnapshot: syncedServer,
+              expectedVersion: serverVersion,
+              removedAllTexts: consolidated.removedAllTexts,
+              consolidatedSlots: pendingSlots,
+            });
+          } else {
+            // All slots already had their sync delta confirmed; clean up any whose local-only
+            // payload is now confirmed persisted on disk without firing a redundant PUT.
+            settleConsolidatedPendingSlotsAfterSync(fetchBinding.scope, pendingSlots);
+          }
         }
         return composedView;
       }
@@ -1821,7 +1906,9 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
         return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
       }
       const slots = readPendingSnapshots(fetchBinding.scope);
-      const consolidatedSync = slots.length > 0 ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots).merged : EMPTY_QUICK_DATA;
+      const consolidatedSync = slots.length > 0
+        ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots, fetchBinding.scope).merged
+        : EMPTY_QUICK_DATA;
       const syncPreOps = _preHydrationOps.filter(isSyncHistoryClearOrSyncOp);
       const offlineSync = syncPreOps.length > 0
         ? sanitizeQuickDataForSync(applyPreHydrationOps(consolidatedSync, syncPreOps))

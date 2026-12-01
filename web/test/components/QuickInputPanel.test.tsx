@@ -3530,28 +3530,92 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
     const quotaMount = renderQuickDataHarness();
     await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
 
-    // Current page shows longQuotaRecover AND PUT 200 synced short-sync-2, yet legacy-quota:1 MUST remain on disk!
+    // Current page shows longQuotaRecover AND PUT 200 synced short-sync-2;
+    // legacy-quota:1 MUST be downgraded in-place to syncConfirmed local-only recovery record (zero sync items left!).
     expect(quotaMount.getQuick().data.history).toContain(longQuotaRecover);
     expect(quotaMount.getQuick().data.phrases).toContain('quota-legacy-p');
-    expect(localStorage.getItem(`${pendingPrefix}legacy-quota`)).not.toBeNull();
+    const downgradedRaw = localStorage.getItem(`${pendingPrefix}legacy-quota`);
+    expect(downgradedRaw).not.toBeNull();
+    const downgraded = JSON.parse(downgradedRaw!) as { syncConfirmed?: boolean; target: QuickData };
+    expect(downgraded.syncConfirmed).toBe(true);
+    expect(downgraded.target.history).toEqual([longQuotaRecover]);
+    expect(downgraded.target.phrases).toEqual([]);
     expect(localStorage.getItem(localOnlyKey)).toBeNull();
 
-    // Restore storage quota and reload -> longQuotaRecover recovers to disk local_only and legacy-quota:1 is now cleaned up!
-    setItemSpy.mockRestore();
+    // Another device deletes 'short-sync-2' on server; reload while local_only quota still throws MUST NOT revive 'short-sync-2'!
     quotaMount.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-quota-legacy-deleted' });
+    const putCountBeforeDeleteReload = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT').length;
+    apiFetchMock.mockResolvedValueOnce({
+      data: { history: [], sessionHistory: {}, commands: [], phrases: ['quota-legacy-p'] },
+      version: 'v1:deleted-by-other',
+    });
+
+    const deletedMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    const putCountAfterDeleteReload = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT').length;
+    expect(putCountAfterDeleteReload).toBe(putCountBeforeDeleteReload);
+    expect(deletedMount.getQuick().data.history).toEqual([longQuotaRecover]);
+    expect(deletedMount.getQuick().data.sessionHistory['sess-1']).toEqual([longQuotaRecover]);
+    expect(deletedMount.getQuick().data.history).not.toContain('short-sync-2');
+
+    // Restore storage quota and reload -> longQuotaRecover recovers to disk local_only and legacy-quota:1 is cleaned up (still no PUT reviving short-sync-2).
+    setItemSpy.mockRestore();
+    deletedMount.view.unmount();
     __simulateReloadForTests({ clientId: 'tab-quota-legacy-2' });
-    apiFetchMock
-      .mockResolvedValueOnce({
-        data: { history: ['short-sync-2'], sessionHistory: { 'sess-1': ['short-sync-2'] }, commands: [], phrases: ['quota-legacy-p'] },
-        version: 'v1:2',
-      })
-      .mockResolvedValueOnce({ ok: true, version: 'v1:3' });
+    apiFetchMock.mockResolvedValueOnce({
+      data: { history: [], sessionHistory: {}, commands: [], phrases: ['quota-legacy-p'] },
+      version: 'v1:deleted-by-other',
+    });
 
     const recoveredMount = renderQuickDataHarness();
     await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
-    expect(recoveredMount.getQuick().data.history).toContain(longQuotaRecover);
-    expect(recoveredMount.getQuick().data.sessionHistory['sess-1']).toContain(longQuotaRecover);
+    expect(recoveredMount.getQuick().data.history).toEqual([longQuotaRecover]);
+    expect(recoveredMount.getQuick().data.sessionHistory['sess-1']).toEqual([longQuotaRecover]);
     expect(localStorage.getItem(localOnlyKey)).not.toBeNull();
     expect(localStorage.getItem(`${pendingPrefix}legacy-quota`)).toBeNull();
+
+    // 3. Also when ALL localStorage.setItem calls throw (pending slot itself cannot be rewritten either),
+    // same-page visibility GET after another device deletes 'short-global' MUST NOT re-consolidate/revive 'short-global'.
+    recoveredMount.view.unmount();
+    localStorage.clear();
+    __simulateReloadForTests({ clientId: 'tab-quota-global' });
+    const longGlobal = 'G'.repeat(505);
+    localStorage.setItem(`${pendingPrefix}global-quota`, JSON.stringify({
+      v: 3,
+      entryId: 'global-quota:1',
+      clientId: 'global-quota',
+      scopeKey,
+      updatedAt: 3000,
+      baseline: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+      target: { history: [longGlobal, 'short-global'], sessionHistory: { 'sess-1': [longGlobal, 'short-global'] }, commands: [], phrases: [] },
+    }));
+
+    const globalSetSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+    try {
+      apiFetchMock
+        .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:g0' })
+        .mockResolvedValueOnce({ ok: true, version: 'v1:g1' })
+        // After another device deletes 'short-global', visibility GET returns []
+        .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:g2' });
+
+      const globalMount = renderQuickDataHarness();
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+      expect(globalMount.getQuick().data.history).toEqual([longGlobal, 'short-global']);
+
+      const putsBeforeVis = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT').length;
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+      const putsAfterVis = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT').length;
+      expect(putsAfterVis).toBe(putsBeforeVis);
+      expect(globalMount.getQuick().data.history).toEqual([longGlobal]);
+      expect(globalMount.getQuick().data.history).not.toContain('short-global');
+    } finally {
+      globalSetSpy.mockRestore();
+    }
   });
 });
