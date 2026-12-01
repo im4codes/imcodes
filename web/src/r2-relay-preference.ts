@@ -38,3 +38,44 @@ export function subscribeR2RelayState(listener: () => void): () => void {
 export function isFileRelaySelected(): boolean {
   return serverR2RelayEnabled && readFileRelayMode(currentUserId) === FILE_RELAY_MODE.R2;
 }
+
+const R2_SERVER_UPLOAD_DEFAULT_KEY_PREFIX = 'imcodes:r2-upload-default:';
+
+function serverDefaultUploadTransportKey(userId: string, serverId: string): string {
+  return `${R2_SERVER_UPLOAD_DEFAULT_KEY_PREFIX}${encodeURIComponent(userId)}:${encodeURIComponent(serverId)}`;
+}
+
+export function readServerDefaultUploadTransport(
+  userId: string | null,
+  serverId: string | null,
+): FileRelayMode | null {
+  if (!userId || !serverId) return null;
+  try {
+    const raw = localStorage.getItem(serverDefaultUploadTransportKey(userId, serverId));
+    if (raw === FILE_RELAY_MODE.DIRECT || raw === FILE_RELAY_MODE.R2) return raw;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveServerDefaultUploadTransport(
+  userId: string | null,
+  serverId: string | null,
+  mode: FileRelayMode | null,
+): void {
+  if (!userId || !serverId) return;
+  try {
+    const key = serverDefaultUploadTransportKey(userId, serverId);
+    if (mode === null) {
+      localStorage.removeItem(key);
+    } else if (mode === FILE_RELAY_MODE.DIRECT || mode === FILE_RELAY_MODE.R2) {
+      localStorage.setItem(key, mode);
+    }
+  } catch { /* ignore */ }
+  notifyR2RelayState();
+}
+
+export function getCurrentServerDefaultUploadTransport(serverId: string | null): FileRelayMode | null {
+  return readServerDefaultUploadTransport(currentUserId, serverId);
+}

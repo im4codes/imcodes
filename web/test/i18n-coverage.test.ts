@@ -1360,6 +1360,10 @@ describe('generic i18n coverage guard', () => {
       'upload.choice_multi',
       'upload.choice_more',
       'upload.choice_direct_btn',
+      'upload.choice_remember_label',
+      'upload.choice_remember_hint',
+      'upload.default_active_menu',
+      'upload.upload_menu_with_default',
       'r2_relay.route',
       'r2_relay.enable',
       'r2_relay.hint',
@@ -1380,6 +1384,12 @@ describe('generic i18n coverage guard', () => {
       expect(String(readPath(messages, 'upload.choice_title')), `${locale}:upload.choice_title`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'upload.choice_hint')), `${locale}:upload.choice_hint`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'upload.choice_direct_btn')), `${locale}:upload.choice_direct_btn`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_remember_label')), `${locale}:upload.choice_remember_label`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_remember_hint')), `${locale}:upload.choice_remember_hint`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.default_active_menu')), `${locale}:upload.default_active_menu`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.upload_menu_with_default')), `${locale}:upload.upload_menu_with_default`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.default_active_menu'))).toContain('{{mode}}');
+      expect(String(readPath(messages, 'upload.upload_menu_with_default'))).toContain('{{mode}}');
       expect(String(readPath(messages, 'upload.choice_single'))).toContain('{{name}}');
       expect(String(readPath(messages, 'upload.choice_single'))).toContain('{{size}}');
       expect(String(readPath(messages, 'upload.choice_multi'))).toContain('{{count}}');

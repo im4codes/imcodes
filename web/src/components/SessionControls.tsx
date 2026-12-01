@@ -22,7 +22,14 @@ import { ConfirmButton } from './ConfirmButton.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
-import { isServerR2RelayEnabled, subscribeR2RelayState } from '../r2-relay-preference.js';
+import { FILE_RELAY_MODE, type FileRelayMode } from '@shared/r2-relay.js';
+import {
+  getCurrentServerDefaultUploadTransport,
+  getFileRelayUser,
+  isServerR2RelayEnabled,
+  saveServerDefaultUploadTransport,
+  subscribeR2RelayState,
+} from '../r2-relay-preference.js';
 import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import { SupervisionHeartbeatBadge } from './SupervisionHeartbeatBadge.js';
 import * as VoiceInput from './VoiceInput.js';
@@ -1072,8 +1079,13 @@ interface ComposerUploadActionProps {
   r2RelayAvailable: boolean;
   uploadMenuOpen: boolean;
   onToggleMenu: () => void;
+  onOpenMenu: () => void;
   onDirectUpload: () => void;
   onRelayUpload: () => void;
+  defaultTransport?: FileRelayMode | null;
+  onClearDefaultTransport?: () => void;
+  defaultCheckedLabel?: string;
+  buttonTitle?: string;
   menuRef: { current: HTMLDivElement | null };
   disabled: boolean;
   uploading: boolean;
@@ -1098,8 +1110,13 @@ function ComposerUploadAction({
   r2RelayAvailable,
   uploadMenuOpen,
   onToggleMenu,
+  onOpenMenu,
   onDirectUpload,
   onRelayUpload,
+  defaultTransport = null,
+  onClearDefaultTransport,
+  defaultCheckedLabel,
+  buttonTitle,
   menuRef,
   disabled,
   uploading,
@@ -1212,21 +1229,45 @@ function ComposerUploadAction({
         ...(placement.maxWidth < 168 ? { minWidth: '0px' } : {}),
       }
     : undefined;
+  const resolvedMenuTitle = uploading ? uploadingText : (buttonTitle || menuLabel);
   return (
     <div ref={menuRef} class="composer-upload-menu-anchor">
       <button
         type="button"
-        class={`${buttonClass} composer-upload-trigger`}
+        class={`${buttonClass} composer-upload-trigger${defaultTransport ? ' has-default-transport' : ''}`}
         data-testid="composer-upload-menu-btn"
+        data-default-transport={defaultTransport ?? undefined}
         aria-haspopup="menu"
         aria-expanded={uploadMenuOpen}
         onPointerDown={preventFocusLoss}
-        onClick={onToggleMenu}
+        onClick={() => {
+          if (defaultTransport === FILE_RELAY_MODE.DIRECT) {
+            onDirectUpload();
+            return;
+          }
+          if (defaultTransport === FILE_RELAY_MODE.R2) {
+            onRelayUpload();
+            return;
+          }
+          onToggleMenu();
+        }}
+        onContextMenu={(e) => {
+          if (disabled) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onOpenMenu();
+        }}
         disabled={disabled}
-        title={uploading ? uploadingText : menuLabel}
-        aria-label={uploading ? uploadingText : menuLabel}
+        title={resolvedMenuTitle}
+        aria-label={resolvedMenuTitle}
       >
         {uploading ? uploadingGlyph : <ComposerUploadPlusIcon />}
+        {defaultTransport && !uploading && (
+          <span
+            class={`composer-upload-default-dot ${defaultTransport === FILE_RELAY_MODE.R2 ? 'is-relay' : 'is-direct'}`}
+            aria-hidden="true"
+          />
+        )}
       </button>
       {uploadMenuOpen && !disabled && (
         <div
@@ -1240,7 +1281,7 @@ function ComposerUploadAction({
           <button
             type="button"
             role="menuitem"
-            class="composer-upload-menu-item"
+            class={`composer-upload-menu-item${defaultTransport === FILE_RELAY_MODE.DIRECT ? ' is-active-default' : ''}`}
             data-testid="composer-upload-direct-btn"
             onPointerDown={preventFocusLoss}
             onClick={onDirectUpload}
@@ -1251,7 +1292,7 @@ function ComposerUploadAction({
           <button
             type="button"
             role="menuitem"
-            class="composer-upload-menu-item"
+            class={`composer-upload-menu-item${defaultTransport === FILE_RELAY_MODE.R2 ? ' is-active-default' : ''}`}
             data-testid="composer-r2-upload-btn"
             onPointerDown={preventFocusLoss}
             onClick={onRelayUpload}
@@ -1261,6 +1302,23 @@ function ComposerUploadAction({
             </span>
             <span class="composer-upload-menu-label">{relayLabel}</span>
           </button>
+          {defaultTransport && (
+            <>
+              <div class="composer-upload-menu-divider" role="separator" />
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked="true"
+                class="composer-upload-menu-item composer-upload-menu-checkbox"
+                data-testid="composer-upload-default-toggle"
+                onPointerDown={preventFocusLoss}
+                onClick={() => onClearDefaultTransport?.()}
+              >
+                <span class="composer-upload-menu-check" aria-hidden="true">{'\u2713'}</span>
+                <span class="composer-upload-menu-label">{defaultCheckedLabel}</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
@@ -3579,15 +3637,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [pendingUploadChoice, setPendingUploadChoice] = useState<{ files: File[]; source: 'paste' | 'drop' } | null>(null);
   const pendingUploadChoiceRef = useRef<{ files: File[]; source: 'paste' | 'drop' } | null>(null);
   pendingUploadChoiceRef.current = pendingUploadChoice;
+  const [rememberUploadDefault, setRememberUploadDefault] = useState(false);
   const uploadChoiceDirectBtnRef = useRef<HTMLButtonElement>(null);
   const wasUploadChoiceOpenRef = useRef(false);
   const [r2RelayAvailable, setR2RelayAvailable] = useState(isServerR2RelayEnabled);
+  const [serverDefaultUploadTransport, setServerDefaultUploadTransport] = useState<FileRelayMode | null>(
+    () => (serverId ? getCurrentServerDefaultUploadTransport(serverId) : null),
+  );
   useEffect(() => {
-    setR2RelayAvailable(isServerR2RelayEnabled());
-    return subscribeR2RelayState(() => {
+    const syncRelayPrefs = () => {
       setR2RelayAvailable(isServerR2RelayEnabled());
-    });
-  }, []);
+      setServerDefaultUploadTransport(serverId ? getCurrentServerDefaultUploadTransport(serverId) : null);
+    };
+    syncRelayPrefs();
+    return subscribeR2RelayState(syncRelayPrefs);
+  }, [serverId]);
+  const effectiveDefaultUploadTransport = r2RelayAvailable && serverId ? serverDefaultUploadTransport : null;
   const [uploadSnapshot, setUploadSnapshot] = useState(() => getComposerUploadSnapshot(composerUploadKey));
   const uploadRows = uploadSnapshot.uploads;
   // A row is pending until its resolved daemon path is attached to the
@@ -9499,7 +9564,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const snapshot = Array.from(files);
     closeQuickSuggestions();
     if (r2RelayAvailable && serverId) {
+      if (effectiveDefaultUploadTransport === FILE_RELAY_MODE.DIRECT) {
+        void uploadAttachmentFiles(snapshot);
+        return;
+      }
+      if (effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2) {
+        void uploadAttachmentFiles(snapshot, { preferRelay: true });
+        return;
+      }
       setPendingUploadChoice((prev) => {
+        if (!prev) {
+          setRememberUploadDefault(false);
+        }
         const next = {
           files: prev ? [...prev.files, ...snapshot] : snapshot,
           source,
@@ -9510,7 +9586,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     void uploadAttachmentFiles(snapshot);
-  }, [closeQuickSuggestions, inputDisabled, r2RelayAvailable, serverId, uploadAttachmentFiles]);
+  }, [closeQuickSuggestions, effectiveDefaultUploadTransport, inputDisabled, r2RelayAvailable, serverId, uploadAttachmentFiles]);
 
   const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -9895,6 +9971,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const clearPendingUploadChoice = useCallback(() => {
     pendingUploadChoiceRef.current = null;
     setPendingUploadChoice(null);
+    setRememberUploadDefault(false);
   }, []);
   const handleCancelUploadChoice = useCallback(() => {
     if (!pendingUploadChoiceRef.current) return;
@@ -9904,10 +9981,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const handleConfirmUploadChoice = useCallback((preferRelay: boolean) => {
     const choice = pendingUploadChoiceRef.current;
     if (!choice) return;
+    const shouldRemember = rememberUploadDefault;
     clearPendingUploadChoice();
+    if (shouldRemember && serverId) {
+      saveServerDefaultUploadTransport(
+        getFileRelayUser(),
+        serverId,
+        preferRelay ? FILE_RELAY_MODE.R2 : FILE_RELAY_MODE.DIRECT,
+      );
+    }
     void uploadAttachmentFiles(choice.files, preferRelay ? { preferRelay: true } : undefined);
     focusComposerForTyping();
-  }, [clearPendingUploadChoice, focusComposerForTyping, uploadAttachmentFiles]);
+  }, [clearPendingUploadChoice, focusComposerForTyping, rememberUploadDefault, serverId, uploadAttachmentFiles]);
+  const handleClearDefaultUploadTransport = useCallback(() => {
+    if (!serverId) return;
+    saveServerDefaultUploadTransport(getFileRelayUser(), serverId, null);
+  }, [serverId]);
   useLayoutEffect(() => {
     setUploadMenuOpen(false);
     clearPendingUploadChoice();
@@ -9971,6 +10060,35 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const triggerRelayFileUpload = () => {
     setUploadMenuOpen(false);
     relayFileInputRef.current?.click();
+  };
+  const defaultUploadModeLabel = effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2
+    ? t('r2_relay.upload_btn')
+    : effectiveDefaultUploadTransport === FILE_RELAY_MODE.DIRECT
+      ? t('upload.choice_direct_btn')
+      : null;
+  const sharedUploadActionProps = {
+    r2RelayAvailable,
+    uploadMenuOpen,
+    onToggleMenu: () => setUploadMenuOpen((open) => !open),
+    onOpenMenu: () => setUploadMenuOpen(true),
+    onDirectUpload: triggerDirectFileUpload,
+    onRelayUpload: triggerRelayFileUpload,
+    defaultTransport: effectiveDefaultUploadTransport,
+    onClearDefaultTransport: handleClearDefaultUploadTransport,
+    defaultCheckedLabel: defaultUploadModeLabel
+      ? t('upload.default_active_menu', { mode: defaultUploadModeLabel })
+      : undefined,
+    buttonTitle: defaultUploadModeLabel
+      ? t('upload.upload_menu_with_default', { mode: defaultUploadModeLabel })
+      : undefined,
+    menuRef: uploadMenuRef,
+    disabled: uploadDisabled,
+    uploading,
+    uploadingText: t('upload.uploading'),
+    directLabel: t('upload.upload_file'),
+    relayLabel: t('r2_relay.upload_btn'),
+    menuLabel: t('upload.upload_menu'),
+    preferAlignRight: isMobileLayout,
   };
   const deliveryModeLabel = directAppendMode
     ? t('session.delivery_mode_append')
@@ -12623,20 +12741,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               {showEmbeddedAttachmentButton && (
                 <ComposerUploadAction
                   buttonClass="btn btn-voice btn-attachment-embedded"
-                  r2RelayAvailable={r2RelayAvailable}
-                  uploadMenuOpen={uploadMenuOpen}
-                  onToggleMenu={() => setUploadMenuOpen((open) => !open)}
-                  onDirectUpload={triggerDirectFileUpload}
-                  onRelayUpload={triggerRelayFileUpload}
-                  menuRef={uploadMenuRef}
-                  disabled={uploadDisabled}
-                  uploading={uploading}
-                  uploadingText={t('upload.uploading')}
+                  {...sharedUploadActionProps}
                   uploadingGlyph="…"
-                  directLabel={t('upload.upload_file')}
-                  relayLabel={t('r2_relay.upload_btn')}
-                  menuLabel={t('upload.upload_menu')}
-                  preferAlignRight={isMobileLayout}
                   preferOpenDown={isMobileLayout && mobileComposerExpanded}
                   preventPointerBlur
                 />
@@ -12649,20 +12755,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             {showMobileStackedAttachmentButton && (
               <ComposerUploadAction
                 buttonClass="btn btn-voice btn-attachment-mobile-stacked"
-                r2RelayAvailable={r2RelayAvailable}
-                uploadMenuOpen={uploadMenuOpen}
-                onToggleMenu={() => setUploadMenuOpen((open) => !open)}
-                onDirectUpload={triggerDirectFileUpload}
-                onRelayUpload={triggerRelayFileUpload}
-                menuRef={uploadMenuRef}
-                disabled={uploadDisabled}
-                uploading={uploading}
-                uploadingText={t('upload.uploading')}
+                {...sharedUploadActionProps}
                 uploadingGlyph="…"
-                directLabel={t('upload.upload_file')}
-                relayLabel={t('r2_relay.upload_btn')}
-                menuLabel={t('upload.upload_menu')}
-                preferAlignRight={isMobileLayout}
                 preferOpenDown={false}
                 preventPointerBlur
               />
@@ -12710,20 +12804,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             {!isMobileLayout && (
               <ComposerUploadAction
                 buttonClass="btn btn-voice"
-                r2RelayAvailable={r2RelayAvailable}
-                uploadMenuOpen={uploadMenuOpen}
-                onToggleMenu={() => setUploadMenuOpen((open) => !open)}
-                onDirectUpload={triggerDirectFileUpload}
-                onRelayUpload={triggerRelayFileUpload}
-                menuRef={uploadMenuRef}
-                disabled={uploadDisabled}
-                uploading={uploading}
-                uploadingText={t('upload.uploading')}
+                {...sharedUploadActionProps}
                 uploadingGlyph="..."
-                directLabel={t('upload.upload_file')}
-                relayLabel={t('r2_relay.upload_btn')}
-                menuLabel={t('upload.upload_menu')}
-                preferAlignRight={isMobileLayout}
               />
             )}
           </>
@@ -13164,6 +13246,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </div>
             )}
             <div class="upload-choice-hint">{t('upload.choice_hint')}</div>
+            <label class="upload-choice-remember">
+              <input
+                type="checkbox"
+                data-testid="upload-choice-remember-checkbox"
+                checked={rememberUploadDefault}
+                onChange={(e) => setRememberUploadDefault((e.target as HTMLInputElement).checked)}
+              />
+              <span class="upload-choice-remember-text">
+                <span>{t('upload.choice_remember_label')}</span>
+                <span class="upload-choice-remember-hint">{t('upload.choice_remember_hint')}</span>
+              </span>
+            </label>
             <div class="ask-actions upload-choice-actions">
               <button
                 type="button"

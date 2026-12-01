@@ -27,7 +27,16 @@ vi.mock('@capacitor/browser', () => ({
   Browser: { open: capacitorState.browserOpen },
 }));
 
-import { saveFileRelayMode, readFileRelayMode, setServerR2RelayEnabled } from '../src/r2-relay-preference.js';
+import {
+  getCurrentServerDefaultUploadTransport,
+  readFileRelayMode,
+  readServerDefaultUploadTransport,
+  saveFileRelayMode,
+  saveServerDefaultUploadTransport,
+  setFileRelayUser,
+  setServerR2RelayEnabled,
+  subscribeR2RelayState,
+} from '../src/r2-relay-preference.js';
 import { configureExpectedUserId, prepareR2AttachmentDownload, tryUploadR2File, isR2RelaySelected, downloadAttachment, uploadFile } from '../src/api.js';
 import { beginDownloadTransfer, getDownloadTransfers, __resetDownloadTransfersForTests, cancelDownloadTransfer,
   reportR2Preparation, updateDownloadTransfer, reportDownloadTransferProgress, DOWNLOAD_TRANSFER_ROUTE, DOWNLOAD_TRANSFER_STATUS } from '../src/download-transfer-store.js';
@@ -789,5 +798,45 @@ describe('auditor round 2 R2 resume boundaries', () => {
     })).rejects.toThrow('r2 socket reset');
     expect(createWritable).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('persists per-machine upload transport defaults isolated by (userId, serverId) and fails safely when storage throws', () => {
+    setFileRelayUser('user-a');
+    expect(readServerDefaultUploadTransport(null, 'srv-1')).toBeNull();
+    expect(readServerDefaultUploadTransport('user-a', null)).toBeNull();
+    expect(getCurrentServerDefaultUploadTransport('srv-1')).toBeNull();
+
+    const listener = vi.fn();
+    const unsub = subscribeR2RelayState(listener);
+    try {
+      saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(getCurrentServerDefaultUploadTransport('srv-1')).toBe(FILE_RELAY_MODE.R2);
+      expect(getCurrentServerDefaultUploadTransport('srv-2')).toBeNull();
+      expect(readServerDefaultUploadTransport('user-b', 'srv-1')).toBeNull();
+
+      // Special separator characters cannot collide between userId and serverId
+      saveServerDefaultUploadTransport('u:1', 's', FILE_RELAY_MODE.DIRECT);
+      expect(readServerDefaultUploadTransport('u', '1:s')).toBeNull();
+
+      // Corrupt storage entries safely return null
+      localStorage.setItem(`imcodes:r2-upload-default:${encodeURIComponent('user-a')}:${encodeURIComponent('srv-corrupt')}`, 'bogus');
+      expect(getCurrentServerDefaultUploadTransport('srv-corrupt')).toBeNull();
+
+      // Clearing removes the stored machine default and notifies subscribers
+      saveServerDefaultUploadTransport('user-a', 'srv-1', null);
+      expect(getCurrentServerDefaultUploadTransport('srv-1')).toBeNull();
+      expect(listener).toHaveBeenCalledTimes(3);
+
+      // localStorage errors must not throw
+      const getSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('storage blocked'); });
+      const setSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota exceeded'); });
+      expect(() => saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2)).not.toThrow();
+      expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+    } finally {
+      unsub();
+    }
   });
 });

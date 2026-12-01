@@ -8,7 +8,13 @@ import { h } from 'preact';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { useState } from 'preact/hooks';
 import { resetPendingUploadStoreForTests } from '../src/pending-upload-store.js';
-import { setServerR2RelayEnabled } from '../src/r2-relay-preference.js';
+import {
+  getCurrentServerDefaultUploadTransport,
+  saveServerDefaultUploadTransport,
+  setFileRelayUser,
+  setServerR2RelayEnabled,
+} from '../src/r2-relay-preference.js';
+import { FILE_RELAY_MODE } from '@shared/r2-relay.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../src/composer-inline-limit.js';
 import type { SessionInfo } from '../src/types.js';
 
@@ -25,6 +31,10 @@ const { directMocks, stableT, stableI18n } = vi.hoisted(() => ({
     if (key === 'upload.choice_multi') return `${String(opts?.count ?? 0)} files selected (${String(opts?.size ?? '')})`;
     if (key === 'upload.choice_more') return `+${String(opts?.count ?? 0)} more`;
     if (key === 'upload.choice_direct_btn') return 'Direct upload';
+    if (key === 'upload.choice_remember_label') return 'Set as default for this machine';
+    if (key === 'upload.choice_remember_hint') return 'Right-click the upload button anytime to change or clear.';
+    if (key === 'upload.default_active_menu') return `Default: ${String(opts?.mode ?? '')}`;
+    if (key === 'upload.upload_menu_with_default') return `${String(opts?.mode ?? '')} (right-click to change default)`;
     if (key === 'r2_relay.upload_btn') return 'Relay upload';
     if (key === 'common.cancel') return 'Cancel';
     return key;
@@ -168,6 +178,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     resetPendingUploadRecoveryForTests();
     resetUploadLifecycleForTests();
     vi.stubGlobal('indexedDB', new IDBFactory());
+    setFileRelayUser('user-a');
     setServerR2RelayEnabled(false);
     directMocks.uploadFileWithDirectFallback.mockReset();
     directMocks.uploadFileWithDirectFallback.mockImplementation(async (opts: { file: File }) => ({
@@ -188,6 +199,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
   afterEach(() => {
     cleanup();
     setServerR2RelayEnabled(false);
+    setFileRelayUser(null);
     resetPendingUploadStoreForTests();
     resetPendingUploadRecoveryForTests();
     resetUploadLifecycleForTests();
@@ -436,5 +448,156 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     );
     await waitFor(() => expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull());
     expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+  });
+
+  it('persists per-machine default when checkbox is checked, scopes cleanly by (userId, serverId), and lets right-click upload menu clear it', async () => {
+    setServerR2RelayEnabled(true);
+    const ws = makeWs();
+    const { container, rerender } = render(
+      <SessionControls
+        ws={ws as never}
+        connected={true}
+        activeSession={makeSession('machine-default')}
+        quickData={makeQuickData() as never}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = screen.getByRole('textbox');
+
+    // 1) Checkbox defaults to unchecked; checking it and cancelling must NOT save any default
+    const firstFile = new File(['abc'], 'draft.png', { type: 'image/png' });
+    fireEvent.paste(input, { clipboardData: { files: [firstFile], getData: () => '' } });
+    await screen.findByTestId('upload-transport-choice-dialog');
+    const rememberBox = screen.getByTestId('upload-choice-remember-checkbox') as HTMLInputElement;
+    expect(rememberBox.checked).toBe(false);
+    fireEvent.click(rememberBox);
+    expect(rememberBox.checked).toBe(true);
+    fireEvent.click(screen.getByTestId('upload-choice-cancel-btn'));
+    expect(getCurrentServerDefaultUploadTransport('srv-1')).toBeNull();
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+    // 2) Re-open modal -> checkbox resets to unchecked; check and confirm Relay upload -> saves 'r2_relay' for (user-a, srv-1)
+    fireEvent.paste(input, { clipboardData: { files: [firstFile], getData: () => '' } });
+    await screen.findByTestId('upload-transport-choice-dialog');
+    const rememberBox2 = screen.getByTestId('upload-choice-remember-checkbox') as HTMLInputElement;
+    expect(rememberBox2.checked).toBe(false);
+    fireEvent.click(rememberBox2);
+    expect(rememberBox2.checked).toBe(true);
+    fireEvent.click(screen.getByTestId('upload-choice-relay-btn'));
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).toHaveProperty('preferRelay', true);
+    expect(getCurrentServerDefaultUploadTransport('srv-1')).toBe(FILE_RELAY_MODE.R2);
+
+    // 3) Subsequent paste & drop on srv-1 skip modal and upload directly with preferRelay: true
+    directMocks.uploadFileWithDirectFallback.mockClear();
+    const autoPasteFile = new File(['p1'], 'auto-relay-paste.bin', { type: 'application/octet-stream' });
+    fireEvent.paste(input, { clipboardData: { files: [autoPasteFile], getData: () => '' } });
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+    expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).toMatchObject({
+      serverId: 'srv-1',
+      file: autoPasteFile,
+      preferRelay: true,
+    });
+
+    const autoDropFile = new File(['d1'], 'auto-relay-drop.bin', { type: 'application/octet-stream' });
+    fireEvent.drop(input, { dataTransfer: { files: [autoDropFile], types: ['Files'], dropEffect: 'copy' } });
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+    expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).toMatchObject({
+      serverId: 'srv-1',
+      file: autoDropFile,
+      preferRelay: true,
+    });
+
+    // 4) Left-click on upload button triggers relay file input immediately (no menu open), while right-click opens menu with checked default checkbox
+    const menuBtn = screen.getByTestId('composer-upload-menu-btn');
+    expect(menuBtn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+    const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+    const r2ClickSpy = vi.spyOn(r2Input, 'click');
+    fireEvent.click(menuBtn);
+    expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+    const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    menuBtn.dispatchEvent(ctxEvent);
+    expect(ctxEvent.defaultPrevented).toBe(true);
+    await screen.findByTestId('composer-upload-menu');
+    const toggleItem = screen.getByTestId('composer-upload-default-toggle');
+    expect(toggleItem.getAttribute('role')).toBe('menuitemcheckbox');
+    expect(toggleItem.getAttribute('aria-checked')).toBe('true');
+    expect(toggleItem.textContent).toContain('Default: Relay upload');
+
+    // 5) Clicking the checkbox item clears the machine default and restores choice modal & left-click menu
+    fireEvent.click(toggleItem);
+    await waitFor(() => expect(getCurrentServerDefaultUploadTransport('srv-1')).toBeNull());
+    expect(screen.queryByTestId('composer-upload-default-toggle')).toBeNull();
+    // Dismiss open menu via Escape, then verify left-click toggles menu again
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+    fireEvent.click(menuBtn);
+    expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // 6) Verify Direct default workflow & left-click direct picker
+    directMocks.uploadFileWithDirectFallback.mockClear();
+    const directSeedFile = new File(['dir'], 'seed-direct.txt', { type: 'text/plain' });
+    fireEvent.paste(input, { clipboardData: { files: [directSeedFile], getData: () => '' } });
+    await screen.findByTestId('upload-transport-choice-dialog');
+    fireEvent.click(screen.getByTestId('upload-choice-remember-checkbox'));
+    fireEvent.click(screen.getByTestId('upload-choice-direct-btn'));
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
+    expect(getCurrentServerDefaultUploadTransport('srv-1')).toBe(FILE_RELAY_MODE.DIRECT);
+
+    const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
+    const normalClickSpy = vi.spyOn(normalInput, 'click');
+    fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+    expect(normalClickSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+    // 7) Machine-level isolation: srv-2 must still prompt independently
+    rerender(
+      <SessionControls
+        ws={ws as never}
+        connected={true}
+        activeSession={makeSession('machine-default')}
+        quickData={makeQuickData() as never}
+        serverId="srv-2"
+      />,
+    );
+    fireEvent.paste(input, { clipboardData: { files: [new File(['s2'], 'srv2.txt')], getData: () => '' } });
+    await screen.findByTestId('upload-transport-choice-dialog');
+    fireEvent.click(screen.getByTestId('upload-choice-cancel-btn'));
+
+    // 8) Account-level isolation: user-b on srv-1 must NOT inherit user-a's srv-1 default
+    rerender(
+      <SessionControls
+        ws={ws as never}
+        connected={true}
+        activeSession={makeSession('machine-default')}
+        quickData={makeQuickData() as never}
+        serverId="srv-1"
+      />,
+    );
+    await act(async () => {
+      setFileRelayUser('user-b');
+    });
+    fireEvent.paste(input, { clipboardData: { files: [new File(['ub'], 'userb.txt')], getData: () => '' } });
+    await screen.findByTestId('upload-transport-choice-dialog');
+    fireEvent.click(screen.getByTestId('upload-choice-cancel-btn'));
+
+    // 9) When R2 relay is disabled, a saved R2 default is ignored (direct upload, no modal)
+    await act(async () => {
+      setFileRelayUser('user-a');
+      saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+      setServerR2RelayEnabled(false);
+    });
+    directMocks.uploadFileWithDirectFallback.mockClear();
+    fireEvent.paste(input, { clipboardData: { files: [new File(['off'], 'r2-off.txt')], getData: () => '' } });
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+    expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
   });
 });
