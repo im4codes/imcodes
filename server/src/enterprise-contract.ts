@@ -39,6 +39,7 @@ export interface TaskPairAuditEventContext {
   eventUpdatedAt?: number;
   eventStatus?: string;
   eventRound?: number;
+  /** Row-diff signal from persistence upsert; cannot alone prove same-source parity with `saved`. */
   summaryChanged?: boolean;
 }
 

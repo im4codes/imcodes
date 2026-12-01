@@ -556,6 +556,51 @@ describe('Phase 2 public core contracts for Enterprise Kanban', () => {
       summaryChanged: false,
     });
     expect(events[2]?.ctx?.eventUpdatedAt).toBe(events[2]?.summary.updatedAt);
+
+    // 4. Out-of-order stale frame carrying a different non-empty auditor + executor:
+    //    real SQL COALESCE updates `auditor` without timestamp gating, so summaryChanged is true even though
+    //    saved row retains newer timestamp/status/round while eventContext reflects the stale frame.
+    ws.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: TASK_PAIR_TIMELINE_EVENT,
+        sessionId: 'deck_proj_brain',
+        ts: staleTs,
+        payload: {
+          taskId: 'tsk_same_source_1',
+          projectName: 'proj',
+          brain: 'deck_proj_brain',
+          executor: 'deck_sub_exec_stale2',
+          auditor: 'deck_sub_aud_stale2',
+          verb: 'WORKING',
+          effect: 'working',
+          toStatus: 'working',
+          round: 1,
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(events).toHaveLength(4);
+    expect(events[3]?.summary).toMatchObject({
+      taskId: 'tsk_same_source_1',
+      status: 'passed',
+      round: 2,
+      updatedAt: newerTs,
+      auditor: 'deck_sub_aud_stale2',
+    });
+    expect(events[3]?.ctx).toMatchObject({
+      isAppliedVerdictEvent: false,
+      executorSession: 'deck_sub_exec_stale2',
+      auditorSession: 'deck_sub_aud_stale2',
+      eventUpdatedAt: staleTs,
+      eventStatus: 'working',
+      eventRound: 1,
+      summaryChanged: true,
+    });
+    expect(events[3]!.ctx!.eventUpdatedAt!).toBeLessThan(events[3]!.summary.updatedAt);
+    expect(events[3]!.ctx!.eventStatus).not.toBe(events[3]!.summary.status);
+    expect(events[3]!.ctx!.eventRound).not.toBe(events[3]!.summary.round);
   });
 
   it('delivers enterprise.delegation strictly via FULL daemon WS and binds enterprise.delegation.receipt to authenticated (serverId, userId)', async () => {
