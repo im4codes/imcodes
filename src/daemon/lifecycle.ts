@@ -15,7 +15,7 @@ import { createSupervisionSessionPresentationResolver } from './supervision-sess
 import { createSupervisionPairRefreshScheduler } from './supervision-pair-refresh.js';
 import { loadStore, flushStore, listSessions, getSession, upsertSession, removeSession, markSessionStoreAuthoritative, configureSessionStoreWriteAuthority, type SessionRecord } from '../store/session-store.js';
 import { markDaemonProcess } from './process-role.js';
-import { stopProject, restoreFromStore, setSessionEventCallback, setSessionPersistCallback, setSessionInfoModelSyncCallback, setTransportSessionRestoredCallback, restartSession, respawnSession, initOnStartup, rebuildProviderRoutes, getTransportRuntime, scrubTransportRuntimeTurnAuthorities, unregisterProviderRoute, resyncTransportSessionStatesAfterLinkRestore, ensureTransportRuntimeForPendingResend } from '../agent/session-manager.js';
+import { stopProject, restoreFromStore, setSessionEventCallback, setSessionPersistCallback, setSessionInfoModelSyncCallback, setTransportSessionRestoredCallback, restartSession, respawnSession, initOnStartup, rebuildProviderRoutes, getTransportRuntime, scrubTransportRuntimeTurnAuthorities, unregisterProviderRoute, resyncTransportSessionStatesAfterLinkRestore, ensureTransportRuntimeForPendingResend, type SessionPersistOptions } from '../agent/session-manager.js';
 import { beginUpgradeReadinessTracking, markGracefulShutdownStarted, markStartupPhaseDone } from './upgrade-readiness.js';
 import {
   captureRestartContinuationsBeforeShutdownDetailed,
@@ -109,6 +109,11 @@ import { isTransportAgent } from '../agent/detect.js';
 import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { DAEMON_VERSION } from '../util/version.js';
 import { createWorkerSessionSyncRetrier, type WorkerSessionSyncRetrier, type WorkerSessionSyncRetryOutcome } from './worker-session-sync-retrier.js';
+import {
+  SessionPersistQueue,
+  WorkerPersistHttpError,
+  type SessionPersistQueueOptions,
+} from './session-persist-queue.js';
 import { createUsageSyncWorker, type UsageSyncWorker } from './usage-sync-worker.js';
 import {
   WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT,
@@ -495,31 +500,47 @@ async function persistSessionToWorker(
   })) {
     return;
   }
-  try {
-    const payload = buildWorkerSessionPersistBody(record);
-    const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) throw new Error(`persistSessionToWorker non-ok response: ${res.status}`);
-  } catch (e) {
-    logger.warn({ err: e, name }, 'persistSessionToWorker: fetch failed');
-    throw e;
-  }
+  const payload = buildWorkerSessionPersistBody(record);
+  const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new WorkerPersistHttpError(`persistSessionToWorker non-ok response: ${res.status}`, res.status);
 }
 
 async function deleteSessionFromWorker(workerUrl: string, serverId: string, token: string, name: string): Promise<void> {
-  try {
-    const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
-    });
-    if (!res.ok) throw new Error(`deleteSessionFromWorker non-ok response: ${res.status}`);
-  } catch (e) {
-    logger.warn({ err: e, name }, 'deleteSessionFromWorker: fetch failed');
-    throw e;
-  }
+  const res = await fetch(`${workerUrl}/api/server/${serverId}/sessions/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}`, 'X-Server-Id': serverId },
+  });
+  if (!res.ok) throw new WorkerPersistHttpError(`deleteSessionFromWorker non-ok response: ${res.status}`, res.status);
+}
+
+export function createLifecycleSessionPersistQueue(
+  workerUrl: string,
+  serverId: string,
+  token: string,
+  overrides: Partial<Omit<SessionPersistQueueOptions, 'persist' | 'remove'>> = {},
+): SessionPersistQueue {
+  return new SessionPersistQueue({
+    persist: (record, name) => persistSessionToWorker(workerUrl, serverId, token, name, record),
+    remove: (name) => deleteSessionFromWorker(workerUrl, serverId, token, name),
+    logger,
+    ...overrides,
+  });
+}
+
+export function createLifecycleSessionPersistCallback(
+  queue: SessionPersistQueue,
+): (record: SessionRecord | null, name: string, opts?: SessionPersistOptions) => Promise<void> {
+  return async (record, name, opts) => {
+    if (opts?.awaited) {
+      await queue.persistNowAwaited(record, name);
+      return;
+    }
+    queue.enqueue(record, name);
+  };
 }
 
 async function deleteSubSessionFromWorker(workerUrl: string, serverId: string, token: string, id: string): Promise<void> {
@@ -741,6 +762,7 @@ export async function syncSessionsFromWorker(
 }
 
 let workerSessionSyncRetrier: WorkerSessionSyncRetrier | null = null;
+let sessionPersistQueue: SessionPersistQueue | null = null;
 
 function scheduleDaemonStartupBackgroundTask(label: string, task: () => Promise<void>, delayMs = 0): void {
   const timer = setTimeout(() => {
@@ -1031,6 +1053,8 @@ export async function startup(): Promise<DaemonContext> {
   let serverLink: ServerLink | null = null;
   let scheduleServerLinkRestoreBroadcast: (() => void) | null = null;
   if (creds) {
+    sessionPersistQueue?.stop();
+    sessionPersistQueue = createLifecycleSessionPersistQueue(workerUrl!, serverId, token);
     serverLink = new ServerLink({ workerUrl: workerUrl!, serverId, token, authorizedSessions: listSessions().map((session) => session.name), authorizedSessionsProvider: () => listSessions().map((session) => session.name) });
     const capabilityBlobClient = createCapabilityBlobHttpClient({
       serverId,
@@ -1144,6 +1168,7 @@ export async function startup(): Promise<DaemonContext> {
     // each RE-connect, re-broadcast every transport session's current state.
     setServerLinkReconnectResyncHandler(() => {
       resyncTransportSessionStatesAfterLinkRestore();
+      sessionPersistQueue?.flushOnReconnect();
       void reconcileDurableTransportQueues();
       // Sub-sessions need the same treatment.
       //
@@ -1439,7 +1464,12 @@ export async function startup(): Promise<DaemonContext> {
 
   // Wire session persist → D1 via Worker API
   if (creds) {
-    setSessionPersistCallback(async (record, name) => {
+    setSessionPersistCallback(async (record, name, opts) => {
+      const queue = sessionPersistQueue;
+      if (queue) {
+        await createLifecycleSessionPersistCallback(queue)(record, name, opts);
+        return;
+      }
       if (record) {
         await persistSessionToWorker(workerUrl!, serverId, token, name, record);
       } else {
@@ -1485,13 +1515,19 @@ export async function startup(): Promise<DaemonContext> {
       for (const [index, s] of pushableSessions.entries()) {
         if (index > 0) await yieldToDaemonEventLoop();
         try {
-          await persistSessionToWorker(workerUrl!, serverId, token, s.name, s);
+          if (sessionPersistQueue) {
+            await sessionPersistQueue.persistStartupEntry(s, s.name);
+          } else {
+            await persistSessionToWorker(workerUrl!, serverId, token, s.name, s);
+          }
         } catch (err) {
           pushFailures += 1;
-          logger.warn(
-            { err, session: s.name },
-            'startup: persistSessionToWorker failed (continuing daemon bootstrap)',
-          );
+          if (!sessionPersistQueue) {
+            logger.warn(
+              { err, session: s.name },
+              'startup: persistSessionToWorker failed (continuing daemon bootstrap)',
+            );
+          }
         }
       }
       if (persistableSessions.length > 0) {
@@ -2211,6 +2247,8 @@ async function performShutdown(exitCode: number): Promise<void> {
       const { terminalStreamer } = await import('./terminal-streamer.js');
       await terminalStreamer.destroyAsync();
       closeDaemonRemoteDesktop();
+      sessionPersistQueue?.stop();
+      sessionPersistQueue = null;
       ctx?.serverLink?.disconnect();
       try {
         const { closeComputerUseRuntimeForProcessExit } = await import('../node/computer-use-runner.js');
@@ -2238,6 +2276,8 @@ async function performShutdown(exitCode: number): Promise<void> {
       logger.error({ phase, failure }, 'Daemon shutdown phase failed; forcing bounded process-group cleanup');
       if (phase === 'browser') {
         closeDaemonRemoteDesktop();
+        sessionPersistQueue?.stop();
+        sessionPersistQueue = null;
         ctx?.serverLink?.disconnect();
       }
     },

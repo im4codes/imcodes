@@ -399,7 +399,10 @@ function emitSessionEvent(event: 'started' | 'stopped' | 'error', session: strin
 }
 
 /** Called after upsert (record provided) or remove (record=null, name provided). */
-type SessionPersistCallback = (record: SessionRecord | null, name: string) => Promise<void>;
+export interface SessionPersistOptions {
+  awaited?: boolean;
+}
+type SessionPersistCallback = (record: SessionRecord | null, name: string, opts?: SessionPersistOptions) => Promise<void>;
 let _onSessionPersist: SessionPersistCallback | null = null;
 
 export function setSessionPersistCallback(cb: SessionPersistCallback): void {
@@ -415,7 +418,7 @@ export function persistSessionRecord(record: SessionRecord | null, name: string)
 }
 
 export async function persistSessionRecordAwaited(record: SessionRecord | null, name: string): Promise<void> {
-  await _onSessionPersist?.(record, name);
+  await _onSessionPersist?.(record, name, { awaited: true });
 }
 
 type TransportSessionRestoredCallback = (sessionName: string) => void;

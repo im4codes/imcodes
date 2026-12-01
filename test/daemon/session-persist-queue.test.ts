@@ -1,0 +1,414 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SessionRecord } from '../../src/store/session-store.js';
+import {
+  SessionPersistQueue,
+  WorkerPersistHttpError,
+  isRetryableSessionPersistError,
+} from '../../src/daemon/session-persist-queue.js';
+import {
+  createLifecycleSessionPersistCallback,
+  createLifecycleSessionPersistQueue,
+} from '../../src/daemon/lifecycle.js';
+import {
+  persistSessionRecord,
+  persistSessionRecordAwaited,
+  setSessionPersistCallback,
+} from '../../src/agent/session-manager.js';
+
+function makeRecord(name: string, overrides: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    name,
+    projectName: 'sample-app',
+    role: 'brain',
+    agentType: 'claude-code-sdk',
+    projectDir: '/home/dev/sample-app',
+    state: 'idle',
+    restarts: 0,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_001_000,
+    ...overrides,
+  };
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void; reject: (err?: unknown) => void } {
+  let resolve!: () => void;
+  let reject!: (err?: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('SessionPersistQueue & lifecycle session persist retry', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('retries network errors, 5xx, 408, and 429 through real lifecycle persistSessionToWorker until fetch succeeds', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+      .mockResolvedValueOnce(new Response('timeout', { status: 408 }))
+      .mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const logger = { warn: vi.fn(), debug: vi.fn() };
+    const queue = createLifecycleSessionPersistQueue('https://worker.example.com', 'srv-1', 'tok-1', {
+      initialDelayMs: 1_000,
+      maxDelayMs: 8_000,
+      maxRetries: 6,
+      warnIntervalMs: 60_000,
+      logger,
+    });
+    setSessionPersistCallback(createLifecycleSessionPersistCallback(queue));
+
+    const record = makeRecord('deck_sample_brain', { state: 'running', activeModel: 'sonnet' });
+    persistSessionRecord(record, record.name);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Exponential backoff: 1s -> 2s -> 4s -> 8s
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+
+    const [url, init] = fetchMock.mock.calls[4]!;
+    expect(String(url)).toBe('https://worker.example.com/api/server/srv-1/sessions/deck_sample_brain');
+    expect(init?.method).toBe('PUT');
+    expect(queue.getStats()).toMatchObject({
+      pendingCount: 0,
+      inFlightCount: 0,
+      totalSucceeded: 1,
+      totalRetryableFailures: 4,
+      totalPermanentDrops: 0,
+    });
+    // Rate-limited warning: 4 failures inside 60s window emit only 1 warn
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    queue.stop();
+  });
+
+  it('drops permanent 4xx errors without retrying or emitting warn spam, while still classifying 408/429/5xx retryably', async () => {
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('bad', 400))).toBe(false);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('unauth', 401))).toBe(false);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('forbidden', 403))).toBe(false);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('missing', 404))).toBe(false);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('conflict', 409))).toBe(false);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('timeout', 408))).toBe(true);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('rate', 429))).toBe(true);
+    expect(isRetryableSessionPersistError(new WorkerPersistHttpError('srv', 503))).toBe(true);
+    expect(isRetryableSessionPersistError(new Error('ECONNRESET'))).toBe(true);
+
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('forbidden', { status: 403 }))
+      .mockResolvedValueOnce(new Response('not found', { status: 404 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const logger = { warn: vi.fn(), debug: vi.fn() };
+    const queue = createLifecycleSessionPersistQueue('https://worker.example.com', 'srv-1', 'tok-1', {
+      initialDelayMs: 500,
+      logger,
+    });
+
+    queue.enqueue(makeRecord('deck_perm_upsert'), 'deck_perm_upsert');
+    await vi.advanceTimersByTimeAsync(0);
+    queue.enqueue(null, 'deck_perm_delete');
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(queue.getStats()).toMatchObject({
+      pendingCount: 0,
+      totalPermanentDrops: 2,
+      totalRetryableFailures: 0,
+    });
+    queue.stop();
+  });
+
+  it('coalesces rapid updates to latest state and ensures delete supersedes older in-flight or backed-off updates', async () => {
+    const ops: Array<{ op: 'upsert' | 'delete'; name: string; model?: string; gate: ReturnType<typeof deferred> }> = [];
+    const queue = new SessionPersistQueue({
+      persist: async (record, name) => {
+        const gate = deferred();
+        ops.push({ op: 'upsert', name, model: record.activeModel, gate });
+        return gate.promise;
+      },
+      remove: async (name) => {
+        const gate = deferred();
+        ops.push({ op: 'delete', name, gate });
+        return gate.promise;
+      },
+      initialDelayMs: 1_000,
+      maxDelayMs: 4_000,
+    });
+
+    // Put v1 in flight, then queue v2 and v3 while v1 is still running -> v2 must be coalesced away.
+    queue.enqueue(makeRecord('deck_order', { activeModel: 'v1' }), 'deck_order');
+    expect(ops).toHaveLength(1);
+    queue.enqueue(makeRecord('deck_order', { activeModel: 'v2' }), 'deck_order');
+    queue.enqueue(makeRecord('deck_order', { activeModel: 'v3' }), 'deck_order');
+    expect(ops).toHaveLength(1);
+
+    // Even if v1 fails, v3 runs immediately next (never retrying v1!).
+    ops[0]!.gate.reject(new Error('read ECONNRESET'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(2);
+    expect(ops[1]).toMatchObject({ op: 'upsert', model: 'v3' });
+
+    // Now delete arrives while v3 is in flight, then v3 fails -> DELETE runs next and v3 never resurrects!
+    queue.enqueue(null, 'deck_order');
+    expect(ops).toHaveLength(2);
+    ops[1]!.gate.reject(new WorkerPersistHttpError('502', 502));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(3);
+    expect(ops[2]).toMatchObject({ op: 'delete', name: 'deck_order' });
+
+    ops[2]!.gate.resolve();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ops).toHaveLength(3);
+
+    // Delete in flight followed by new upsert executes DELETE then PUT(v4) in order
+    queue.enqueue(null, 'deck_order');
+    expect(ops).toHaveLength(4);
+    queue.enqueue(makeRecord('deck_order', { activeModel: 'v4' }), 'deck_order');
+    expect(ops).toHaveLength(4);
+    ops[3]!.gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops).toHaveLength(5);
+    expect(ops[4]).toMatchObject({ op: 'upsert', model: 'v4' });
+    ops[4]!.gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(queue.getStats().pendingCount).toBe(0);
+    queue.stop();
+  });
+
+  it('coalesces active transport resync with flushOnReconnect without duplicate uploads while flushing non-transport and deleted sessions', async () => {
+    let fail = true;
+    const dispatched: Array<{ op: 'upsert' | 'delete'; name: string; state?: string }> = [];
+    const queue = new SessionPersistQueue({
+      persist: async (record, name) => {
+        dispatched.push({ op: 'upsert', name, state: record.state });
+        if (fail) throw new Error('ECONNRESET');
+      },
+      remove: async (name) => {
+        dispatched.push({ op: 'delete', name });
+        if (fail) throw new Error('ECONNRESET');
+      },
+      initialDelayMs: 60_000,
+    });
+    setSessionPersistCallback(createLifecycleSessionPersistCallback(queue));
+
+    // Three kinds of sessions fail while link is down:
+    // 1. active transport session (will be re-emitted by resyncTransportSessionStatesAfterLinkRestore)
+    // 2. process session (NOT covered by resyncTransportSessionStatesAfterLinkRestore)
+    // 3. deleted session (record=null, NOT covered by resyncTransportSessionStatesAfterLinkRestore)
+    persistSessionRecord(makeRecord('deck_tr_brain', { state: 'running' }), 'deck_tr_brain');
+    persistSessionRecord(makeRecord('deck_proc_w1', { state: 'running' }), 'deck_proc_w1');
+    persistSessionRecord(null, 'deck_deleted_old');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queue.getStats().pendingCount).toBe(3);
+
+    // Link reconnects: transport resync pushes fresher state for deck_tr_brain, then flushOnReconnect runs
+    fail = false;
+    dispatched.length = 0;
+    persistSessionRecord(makeRecord('deck_tr_brain', { state: 'idle' }), 'deck_tr_brain');
+    queue.flushOnReconnect();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(queue.getStats().pendingCount).toBe(0);
+    expect(dispatched).toEqual([
+      { op: 'upsert', name: 'deck_tr_brain', state: 'idle' },
+      { op: 'upsert', name: 'deck_proc_w1', state: 'running' },
+      { op: 'delete', name: 'deck_deleted_old' },
+    ]);
+    queue.stop();
+  });
+
+  it('flushes backed-off retries immediately on WS reconnect and enforces backoff cap, maxRetries, and maxQueueSize', async () => {
+    let failMode = true;
+    const sent: Array<{ op: 'upsert' | 'delete'; name: string }> = [];
+    const queue = new SessionPersistQueue({
+      persist: async (_record, name) => {
+        sent.push({ op: 'upsert', name });
+        if (failMode) throw new WorkerPersistHttpError('503', 503);
+      },
+      remove: async (name) => {
+        sent.push({ op: 'delete', name });
+        if (failMode) throw new WorkerPersistHttpError('503', 503);
+      },
+      initialDelayMs: 1_000,
+      maxDelayMs: 3_000,
+      backoffFactor: 2,
+      maxRetries: 4,
+      maxQueueSize: 3,
+      maxConcurrency: 2,
+    });
+
+    // Enqueue 4 distinct sessions while failing -> maxQueueSize=3 evicts oldest once in pending.
+    queue.enqueue(makeRecord('deck_s1'), 'deck_s1');
+    queue.enqueue(makeRecord('deck_s2'), 'deck_s2');
+    queue.enqueue(null, 'deck_s3');
+    queue.enqueue(makeRecord('deck_s4'), 'deck_s4');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sent.length).toBeGreaterThanOrEqual(4);
+    expect(queue.getStats().pendingCount).toBe(3);
+    expect(queue.getStats().totalEvicted).toBe(1);
+
+    // Same-session updates coalesce without evicting another session
+    queue.enqueue(makeRecord('deck_s2', { state: 'running' }), 'deck_s2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queue.getStats().pendingCount).toBe(3);
+
+    // Verify backoff cap at 3_000ms (attempt 1: +1000ms, attempt 2: +2000ms, attempt 3: +3000ms)
+    await vi.advanceTimersByTimeAsync(1_000);
+    const afterFirstRetry = sent.length;
+    expect(afterFirstRetry).toBeGreaterThan(4);
+
+    // Recover and flush immediately on WS reconnect (no need to wait full backoff timer)
+    failMode = false;
+    queue.flushOnReconnect();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queue.getStats().pendingCount).toBe(0);
+    expect(queue.getStats().inFlightCount).toBe(0);
+
+    // Verify maxRetries drops exhausted entries cleanly
+    failMode = true;
+    sent.length = 0;
+    queue.enqueue(makeRecord('deck_exhaust'), 'deck_exhaust');
+    await vi.advanceTimersByTimeAsync(0);       // initial attempt (1)
+    await vi.advanceTimersByTimeAsync(1_000);   // retry 1
+    await vi.advanceTimersByTimeAsync(2_000);   // retry 2
+    await vi.advanceTimersByTimeAsync(3_000);   // retry 3 (capped at 3_000)
+    await vi.advanceTimersByTimeAsync(3_000);   // retry 4 (maxRetries=4 -> 5 total calls)
+    await vi.advanceTimersByTimeAsync(10_000);  // no further retries
+    expect(sent).toHaveLength(5);
+    expect(queue.getStats().totalExhaustedDrops).toBe(1);
+    expect(queue.getStats().pendingCount).toBe(0);
+    queue.stop();
+  });
+
+  it('preserves persistSessionRecordAwaited rejection for session-group-clone rollback while cancelling stale retries', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('500', { status: 500 }))
+      .mockResolvedValueOnce(new Response('409 conflict', { status: 409 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const queue = createLifecycleSessionPersistQueue('https://worker.example.com', 'srv-1', 'tok-1', {
+      initialDelayMs: 500,
+    });
+    setSessionPersistCallback(createLifecycleSessionPersistCallback(queue));
+
+    // Fire-and-forget persist enters retry backoff after 500
+    persistSessionRecord(makeRecord('deck_clone_target'), 'deck_clone_target');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(queue.getStats().pendingCount).toBe(1);
+
+    // Awaited persist (session-group-clone path) supersedes old retry and MUST reject on 409
+    await expect(
+      persistSessionRecordAwaited(makeRecord('deck_clone_target'), 'deck_clone_target'),
+    ).rejects.toThrow('persistSessionToWorker non-ok response: 409');
+
+    // Old 500 retry must NOT run afterwards
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(queue.getStats().pendingCount).toBe(0);
+    queue.stop();
+  });
+
+  it('rate-limits retry warn logs, skips known test sessions, calls unref() on timers, and cleans up on stop()', async () => {
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const logger = { warn: vi.fn(), debug: vi.fn() };
+    const persist = vi.fn(async () => {
+      throw new Error('TLS socket disconnected');
+    });
+    const queue = new SessionPersistQueue({
+      persist,
+      remove: vi.fn(async () => {}),
+      initialDelayMs: 1_000,
+      maxRetries: 6,
+      warnIntervalMs: 10_000,
+      logger,
+    });
+
+    // Known test session must never call persist or enqueue retry
+    queue.enqueue(makeRecord('deck_sub_e2e_fake', { projectDir: '/tmp/e2e-fixture' }), 'deck_sub_e2e_fake');
+    expect(persist).not.toHaveBeenCalled();
+
+    // Multiple failing sessions within warnIntervalMs -> only 1 warn
+    queue.enqueue(makeRecord('deck_a_brain'), 'deck_a_brain');
+    queue.enqueue(makeRecord('deck_b_brain'), 'deck_b_brain');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    expect(queue.getStats().suppressedWarnCount).toBe(1);
+
+    // Verify retry timer was unref'd
+    const timerHandle = setTimeoutSpy.mock.results.at(-1)?.value as { unref?: unknown } | undefined;
+    expect(typeof timerHandle?.unref).toBe('function');
+
+    // After warnIntervalMs elapses (retry at t=15_000 >= 10_000ms), emits warn with suppressedSinceLastWarn
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect(logger.warn.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(logger.warn.mock.calls[1]?.[0]).toMatchObject({ suppressedSinceLastWarn: expect.any(Number) });
+
+    const callsBeforeStop = persist.mock.calls.length;
+    queue.stop();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(persist).toHaveBeenCalledTimes(callsBeforeStop);
+  });
+
+  it('handles persistStartupEntry retries and skips stale startup snapshots once a live update/delete owns the session', async () => {
+    let failFirst = true;
+    const ops: Array<{ op: 'upsert' | 'delete'; name: string }> = [];
+    const queue = new SessionPersistQueue({
+      persist: async (_record, name) => {
+        ops.push({ op: 'upsert', name });
+        if (failFirst) {
+          failFirst = false;
+          throw new Error('connect ETIMEDOUT');
+        }
+      },
+      remove: async (name) => {
+        ops.push({ op: 'delete', name });
+      },
+      initialDelayMs: 1_000,
+    });
+
+    await expect(queue.persistStartupEntry(makeRecord('deck_boot_1'), 'deck_boot_1')).rejects.toThrow('connect ETIMEDOUT');
+    expect(queue.getStats().pendingCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(queue.getStats().pendingCount).toBe(0);
+    expect(ops).toEqual([
+      { op: 'upsert', name: 'deck_boot_1' },
+      { op: 'upsert', name: 'deck_boot_1' },
+    ]);
+
+    // If a live delete already claimed deck_boot_2 while startup push is queued/pending, startup snapshot is skipped
+    queue.enqueue(null, 'deck_boot_2');
+    await queue.persistStartupEntry(makeRecord('deck_boot_2'), 'deck_boot_2');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ops.filter((o) => o.name === 'deck_boot_2')).toEqual([{ op: 'delete', name: 'deck_boot_2' }]);
+    queue.stop();
+  });
+});
