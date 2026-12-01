@@ -2247,16 +2247,18 @@ export async function claimCloudDocAutoSummaryDispatch(
     docId: string;
     userId: string;
     contentSha256: string;
+    claimToken: string;
     leaseMs?: number;
     now?: number;
   },
 ): Promise<CloudDocRow | null> {
   const now = params.now ?? Date.now();
-  const expireBefore = now - Math.max(5_000, params.leaseMs ?? 120_000);
+  const expireBefore = now - Math.max(1_000, params.leaseMs ?? 120_000);
   return db.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
         SET ai_summary_claimed_sha256 = $3,
-            ai_summary_claimed_at = $4
+            ai_summary_claimed_at = $4,
+            ai_summary_claim_token = $6
       WHERE id = $1
         AND user_id = $2
         AND ai_summary_source = 'auto'
@@ -2268,8 +2270,37 @@ export async function claimCloudDocAutoSummaryDispatch(
       RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
         storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
         ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at`,
-    [params.docId, params.userId, params.contentSha256, now, expireBefore],
+    [params.docId, params.userId, params.contentSha256, now, expireBefore, params.claimToken],
   );
+}
+
+export async function refreshCloudDocAutoSummaryDispatchClaim(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    contentSha256: string;
+    claimToken: string;
+    leaseMs?: number;
+    now?: number;
+  },
+): Promise<boolean> {
+  const now = params.now ?? Date.now();
+  const validSince = now - Math.max(1_000, params.leaseMs ?? 120_000);
+  const row = await db.queryOne<{ id: string }>(
+    `UPDATE cloud_docs
+        SET ai_summary_claimed_at = $4
+      WHERE id = $1
+        AND user_id = $2
+        AND ai_summary_source = 'auto'
+        AND content_sha256 = $3
+        AND ai_summary_claimed_sha256 = $3
+        AND ai_summary_claim_token = $5
+        AND ai_summary_claimed_at >= $6
+      RETURNING id`,
+    [params.docId, params.userId, params.contentSha256, now, params.claimToken, validSince],
+  );
+  return Boolean(row?.id);
 }
 
 export async function releaseCloudDocAutoSummaryDispatchClaim(
@@ -2277,16 +2308,21 @@ export async function releaseCloudDocAutoSummaryDispatchClaim(
   params: {
     docId: string;
     contentSha256: string;
+    claimToken: string;
   },
-): Promise<void> {
-  await db.execute(
+): Promise<boolean> {
+  const row = await db.queryOne<{ id: string }>(
     `UPDATE cloud_docs
         SET ai_summary_claimed_sha256 = NULL,
-            ai_summary_claimed_at = 0
+            ai_summary_claimed_at = 0,
+            ai_summary_claim_token = NULL
       WHERE id = $1
-        AND ai_summary_claimed_sha256 = $2`,
-    [params.docId, params.contentSha256],
+        AND ai_summary_claimed_sha256 = $2
+        AND ai_summary_claim_token = $3
+      RETURNING id`,
+    [params.docId, params.contentSha256, params.claimToken],
   );
+  return Boolean(row?.id);
 }
 
 export async function updateCloudDocAutoAiSummaryIfUnchanged(

@@ -396,14 +396,29 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
 
     // 2. Real WsBridge instances registered in WsBridge.instances:
     //    - CLOSING socket (readyState=2, no throw on send) MUST be skipped by isFullDaemonConnected/sendToDaemon/sendToOneOnlineUserDaemon
+    //    - OPEN socket whose async safeSend callback reports an error MUST return false & skip to next candidate
     //    - throwing socket MUST return false
     //    - healthy OPEN socket (readyState=1) receives adapted ['openclaw'] config and preserves it after JSON round-trip!
     vi.mocked(WsBridge.get).mockRestore();
     WsBridge.disposeAll();
     const sentFrames: string[] = [];
     const closingWs = { readyState: 2, send: vi.fn() };
+    const asyncErrWs = {
+      readyState: 1,
+      send: vi.fn((_msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+        const cb = typeof _optsOrCb === 'function' ? _optsOrCb as (err?: Error) => void : maybeCb;
+        queueMicrotask(() => cb?.(new Error('async EPIPE')));
+      }),
+    };
     const badWs = { readyState: 1, send: vi.fn(() => { throw new Error('broken pipe'); }) };
-    const goodWs = { readyState: 1, send: vi.fn((msg: string) => { sentFrames.push(msg); }) };
+    const goodWs = {
+      readyState: 1,
+      send: vi.fn((msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+        sentFrames.push(msg);
+        const cb = typeof _optsOrCb === 'function' ? _optsOrCb as (err?: Error) => void : maybeCb;
+        queueMicrotask(() => cb?.());
+      }),
+    };
     const bClosing = WsBridge.get('srv-closing');
     (bClosing as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
     (bClosing as unknown as { daemonWs: unknown }).daemonWs = closingWs;
@@ -411,6 +426,12 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
     expect(bClosing.isFullDaemonConnected()).toBe(false);
     expect(bClosing.sendToDaemon(JSON.stringify({ type: 'ping' }))).toBe(false);
     expect(closingWs.send).not.toHaveBeenCalled();
+
+    const bAsyncErr = WsBridge.get('srv-async-err');
+    (bAsyncErr as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+    (bAsyncErr as unknown as { daemonWs: unknown }).daemonWs = asyncErrWs;
+    (bAsyncErr as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+    expect(await bAsyncErr.sendToDaemonLiveAsync(JSON.stringify({ type: 'ping' }))).toBe(false);
 
     const b1 = WsBridge.get('srv-fail');
     (b1 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
@@ -425,9 +446,9 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
     (b2 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
     (b2 as unknown as { supportedSharedContextRuntimeBackends: string[] }).supportedSharedContextRuntimeBackends = ['openclaw'];
 
-    // sendToOneOnlineUserDaemon skips bClosing (CLOSING) & b1 (throw -> false) and delivers to b2!
-    const picked = WsBridge.sendToOneOnlineUserDaemon(
-      ['srv-closing', 'srv-fail', 'srv-ok'],
+    // sendToOneOnlineUserDaemon skips bClosing (CLOSING), bAsyncErr (async write cb error), & b1 (sync throw -> false) and delivers to b2!
+    const picked = await WsBridge.sendToOneOnlineUserDaemon(
+      ['srv-closing', 'srv-async-err', 'srv-fail', 'srv-ok'],
       SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
       {
         config: {
@@ -522,20 +543,21 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
       },
     });
 
-    // 4. Local sendToDaemon returning false MUST NOT short-circuit; must still fall back to cross-pod PG NOTIFY!
+    // 4. Local OPEN WsBridge reporting async write completion error MUST NOT short-circuit; falls back cross-pod!
     podBDaemonMsgs.length = 0;
     notifies.length = 0;
-    const failingLocalBridge: RebalanceBridgeTarget = {
-      rebalanceDaemonConnection: () => false,
-      isFullDaemonConnected: () => true,
-      sendToDaemon: () => false,
-    };
+    WsBridge.disposeAll();
+    const bLocalAsyncErr = WsBridge.get('srv-1');
+    (bLocalAsyncErr as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+    (bLocalAsyncErr as unknown as { daemonWs: unknown }).daemonWs = asyncErrWs;
+    (bLocalAsyncErr as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
     await publishLatestSharedContextRuntimeConfigForUser(podADb, 'owner-1', {
-      findBridge: (id) => (id === 'srv-1' ? failingLocalBridge : undefined),
+      findBridge: (id) => (id === 'srv-1' ? bLocalAsyncErr : undefined),
       rebalancer: podARebalancer as unknown as DaemonPodRebalancer,
     });
     await vi.waitFor(() => expect(podBDaemonMsgs).toHaveLength(1));
     expect(notifies.some((n) => n.channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL)).toBe(true);
+    WsBridge.disposeAll();
     await podBRebalancer.stop();
   });
 });

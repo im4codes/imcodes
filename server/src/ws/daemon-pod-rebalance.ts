@@ -97,7 +97,7 @@ export interface DaemonRebalanceNotification {
 export interface RebalanceBridgeTarget {
   rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
   isFullDaemonConnected?: () => boolean;
-  sendToDaemonLive?: (message: string) => boolean;
+  sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
   sendToDaemon?: (message: string) => boolean;
 }
 
@@ -115,6 +115,7 @@ export interface CloudDocAutoSummaryPodNotification {
   userId: string;
   contentSha256: string;
   targetServerIds: string[];
+  attempt?: number;
 }
 
 export type RuntimeConfigPushPodHandler = (
@@ -127,6 +128,10 @@ export type CloudDocAutoSummaryPodHandler = (
   db: Database,
   notification: CloudDocAutoSummaryPodNotification,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+  context?: {
+    rebalancer: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
+    now: () => number;
+  },
 ) => Promise<void> | void;
 
 let defaultRuntimeConfigPushHandler: RuntimeConfigPushPodHandler | null = null;
@@ -721,7 +726,7 @@ export class DaemonPodRebalancer {
   /** Publish a compact cross-pod hint for `cloud_doc.summary_request` (excerpt stays out of NOTIFY). */
   async publishCloudDocAutoSummaryDispatch(
     db: QueryableDb | null | undefined,
-    input: { docId: string; userId: string; contentSha256: string; targetServerIds: string[] },
+    input: { docId: string; userId: string; contentSha256: string; targetServerIds: string[]; attempt?: number },
   ): Promise<boolean> {
     if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
     const envelope: CloudDocAutoSummaryPodNotification = {
@@ -731,6 +736,7 @@ export class DaemonPodRebalancer {
       userId: input.userId,
       contentSha256: input.contentSha256,
       targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
+      ...(typeof input.attempt === 'number' && input.attempt > 0 ? { attempt: input.attempt } : {}),
     };
     if (envelope.targetServerIds.length === 0) return false;
     try {
@@ -826,8 +832,15 @@ export class DaemonPodRebalancer {
         userId: candidate.userId,
         contentSha256: candidate.contentSha256,
         targetServerIds,
+        ...(typeof candidate.attempt === 'number' && Number.isFinite(candidate.attempt) && candidate.attempt > 0
+          ? { attempt: Math.floor(candidate.attempt) }
+          : {}),
       },
       this.findBridge,
+      {
+        rebalancer: this,
+        now: this.getNow,
+      },
     );
     return true;
   }

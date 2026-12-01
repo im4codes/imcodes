@@ -730,6 +730,69 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
       ]);
       expect([winnerB, winnerC].filter(Boolean)).toHaveLength(1);
       expect(podBFrames.length + podCFrames.length).toBe(1);
+
+      // Verify SQL lease-fencing in real PostgreSQL: expired holder tokenA cannot refresh after tokenB claims, and release(tokenA) cannot wipe tokenB!
+      const {
+        claimCloudDocAutoSummaryDispatch,
+        refreshCloudDocAutoSummaryDispatchClaim,
+        releaseCloudDocAutoSummaryDispatchClaim,
+      } = await import('../src/db/cloud-docs.js');
+      const written2 = await storage.write('cd-sum-owner/cd-pg-claim-v2', Buffer.from('# V2 PG Claim\n\nLease fence test.', 'utf8'));
+      const claimDoc2 = await insertCloudDoc(db, {
+        id: 'cd-pg-fence-doc',
+        userId: 'cd-sum-owner',
+        folderId: null,
+        name: 'Fence.md',
+        ext: '.md',
+        mimeType: 'text/markdown',
+        sizeBytes: written2.sizeBytes,
+        contentSha256: written2.sha256,
+        storageKey: 'cd-sum-owner/cd-pg-claim-v2',
+        aiSummary: 'Initial.',
+        aiSummarySource: 'auto',
+      });
+      const t0 = 5_000_000;
+      expect(await claimCloudDocAutoSummaryDispatch(db, {
+        docId: claimDoc2.id,
+        userId: 'cd-sum-owner',
+        contentSha256: written2.sha256,
+        claimToken: 'pg-tok-a',
+        leaseMs: 120_000,
+        now: t0,
+      })).not.toBeNull();
+      // Clock moves past 120s lease -> Pod B takes over with pg-tok-b
+      const t1 = t0 + 121_000;
+      expect(await claimCloudDocAutoSummaryDispatch(db, {
+        docId: claimDoc2.id,
+        userId: 'cd-sum-owner',
+        contentSha256: written2.sha256,
+        claimToken: 'pg-tok-b',
+        leaseMs: 120_000,
+        now: t1,
+      })).not.toBeNull();
+      // Expired holder A cannot refresh fence or wipe B's claim!
+      expect(await refreshCloudDocAutoSummaryDispatchClaim(db, {
+        docId: claimDoc2.id,
+        userId: 'cd-sum-owner',
+        contentSha256: written2.sha256,
+        claimToken: 'pg-tok-a',
+        leaseMs: 120_000,
+        now: t1 + 100,
+      })).toBe(false);
+      expect(await releaseCloudDocAutoSummaryDispatchClaim(db, {
+        docId: claimDoc2.id,
+        contentSha256: written2.sha256,
+        claimToken: 'pg-tok-a',
+      })).toBe(false);
+      // Holder B still owns valid fence & refreshes cleanly
+      expect(await refreshCloudDocAutoSummaryDispatchClaim(db, {
+        docId: claimDoc2.id,
+        userId: 'cd-sum-owner',
+        contentSha256: written2.sha256,
+        claimToken: 'pg-tok-b',
+        leaseMs: 120_000,
+        now: t1 + 100,
+      })).toBe(true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

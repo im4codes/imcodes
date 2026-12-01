@@ -14915,10 +14915,11 @@ export class WsBridge {
   }
 
   /**
-   * Immediate non-queueing live-socket send for dispatch/config helpers where
-   * false/closed/closing sockets must fail cleanly without queuing duplicate frames.
+   * Non-queueing live-socket send that binds to the current connection/generation and awaits
+   * bounded write completion via `safeSend`, so CLOSING sockets or async WS write errors
+   * report `false` instead of silently succeeding or skipping failover.
    */
-  sendToDaemonLive(message: string): boolean {
+  async sendToDaemonLiveAsync(message: string, timeoutMs = 5_000): Promise<boolean> {
     if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
       try {
         return this.sendToDaemon(message) === true;
@@ -14927,16 +14928,54 @@ export class WsBridge {
         return false;
       }
     }
-    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+    const ws = this.daemonWs;
+    const expectedGeneration = this.daemonGeneration;
+    if (!ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    try {
-      this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
-      return true;
-    } catch (err) {
-      logger.error({ serverId: this.serverId, err }, 'Failed live send to daemon');
-      return false;
-    }
+    const adapted = this.adaptOutgoingDaemonMessage(message);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const onCloseOrError = () => finish(false);
+      const boundedMs = Math.max(10, Math.min(timeoutMs, 30_000));
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (typeof (ws as { off?: unknown }).off === 'function') {
+          (ws as { off: (ev: string, fn: () => void) => void }).off('close', onCloseOrError);
+          (ws as { off: (ev: string, fn: () => void) => void }).off('error', onCloseOrError);
+        } else if (typeof (ws as { removeListener?: unknown }).removeListener === 'function') {
+          (ws as { removeListener: (ev: string, fn: () => void) => void }).removeListener('close', onCloseOrError);
+          (ws as { removeListener: (ev: string, fn: () => void) => void }).removeListener('error', onCloseOrError);
+        }
+        resolve(ok);
+      };
+      if (typeof (ws as { once?: unknown }).once === 'function') {
+        (ws as { once: (ev: string, fn: () => void) => void }).once('close', onCloseOrError);
+        (ws as { once: (ev: string, fn: () => void) => void }).once('error', onCloseOrError);
+      }
+      timer = setTimeout(() => finish(false), boundedMs);
+      const started = safeSend(ws, adapted, (err) => {
+        if (err) {
+          logger.error({ serverId: this.serverId, err }, 'Async write failed on daemon WS');
+          finish(false);
+          return;
+        }
+        if (this.daemonWs !== ws || this.daemonGeneration !== expectedGeneration || ws.readyState !== WebSocket.OPEN) {
+          finish(false);
+          return;
+        }
+        finish(true);
+      });
+      if (!started) {
+        finish(false);
+      }
+    });
   }
 
   private readonly pendingCronSettlements = new Map<string, Set<{
@@ -16308,7 +16347,7 @@ export class WsBridge {
     return sent;
   }
 
-  static sendToOneOnlineUserDaemon(
+  static async sendToOneOnlineUserDaemon(
     serverIds: Iterable<string>,
     event: string,
     dataOrBuilder: Record<string, unknown> | ((serverId: string) => Record<string, unknown>),
@@ -16318,11 +16357,13 @@ export class WsBridge {
         authenticated?: boolean;
         daemonWs?: { readyState?: number } | unknown;
         daemonNodeRole?: string;
-        sendToDaemonLive?: (message: string) => boolean;
+        sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
         sendToDaemon?: (message: string) => boolean;
       } | undefined;
+      onAttemptFailed?: (serverId: string) => void;
+      timeoutMs?: number;
     },
-  ): string | null {
+  ): Promise<string | null> {
     const lookup = options?.findBridge ?? ((id: string) => WsBridge.instances.get(id));
     const seen = new Set<string>();
     for (const serverId of serverIds) {
@@ -16335,7 +16376,7 @@ export class WsBridge {
         authenticated?: boolean;
         daemonWs?: { readyState?: number } | null;
         daemonNodeRole?: string;
-        sendToDaemonLive?: (message: string) => boolean;
+        sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
         sendToDaemon?: (message: string) => boolean;
       };
       const isOnlineFull = typeof br.isFullDaemonConnected === 'function'
@@ -16347,17 +16388,19 @@ export class WsBridge {
           && br.daemonNodeRole === NODE_ROLE.FULL,
         );
       if (!isOnlineFull) continue;
-      const sendFn = typeof br.sendToDaemonLive === 'function'
-        ? br.sendToDaemonLive.bind(br)
-        : (typeof br.sendToDaemon === 'function' ? br.sendToDaemon.bind(br) : null);
+      const sendFn = typeof br.sendToDaemonLiveAsync === 'function'
+        ? (msg: string) => br.sendToDaemonLiveAsync!(msg, options?.timeoutMs)
+        : (typeof br.sendToDaemon === 'function' ? async (msg: string) => br.sendToDaemon!(msg) === true : null);
       if (!sendFn) continue;
       try {
         const data = typeof dataOrBuilder === 'function' ? dataOrBuilder(serverId) : dataOrBuilder;
         const serialized = JSON.stringify({ ...data, type: event });
-        if (sendFn(serialized) === true) {
+        if ((await sendFn(serialized)) === true) {
           return serverId;
         }
+        options?.onAttemptFailed?.(serverId);
       } catch (error) {
+        options?.onAttemptFailed?.(serverId);
         logger.warn({ err: error, serverId, event }, 'failed to send event to online user daemon');
       }
     }

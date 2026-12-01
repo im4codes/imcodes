@@ -338,10 +338,10 @@ async function resolveEffectiveSharedContextRuntimeConfig(
   };
 }
 
-function sendRuntimeConfigLiveToBridge(bridge: RebalanceBridgeTarget | undefined, payload: string): boolean {
+async function sendRuntimeConfigLiveToBridge(bridge: RebalanceBridgeTarget | undefined, payload: string): Promise<boolean> {
   if (!bridge || !bridge.isFullDaemonConnected?.()) return false;
-  if (typeof bridge.sendToDaemonLive === 'function') {
-    return bridge.sendToDaemonLive(payload) === true;
+  if (typeof bridge.sendToDaemonLiveAsync === 'function') {
+    return (await bridge.sendToDaemonLiveAsync(payload)) === true;
   }
   if (typeof bridge.sendToDaemon === 'function') {
     return bridge.sendToDaemon(payload) === true;
@@ -365,7 +365,7 @@ export async function deliverSharedContextRuntimeConfigPushLocally(
         const { effective } = await resolveEffectiveSharedContextRuntimeConfig(db, serverId, notification.userId);
         return effective;
       });
-      if (sendRuntimeConfigLiveToBridge(bridge, JSON.stringify({
+      if (await sendRuntimeConfigLiveToBridge(bridge, JSON.stringify({
         type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
         config: latest,
       }))) {
@@ -399,7 +399,7 @@ async function publishLatestSharedContextRuntimeConfig(
     });
     const lookup = options?.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
     const localBridge = lookup ? lookup(serverId) : undefined;
-    if (sendRuntimeConfigLiveToBridge(localBridge, payload)) {
+    if (await sendRuntimeConfigLiveToBridge(localBridge, payload)) {
       return latest;
     }
     const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
@@ -449,7 +449,7 @@ export async function publishLatestSharedContextRuntimeConfigForUser(
           type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
           config: latest,
         });
-        if (!sendRuntimeConfigLiveToBridge(lookup!(srv.id), payload)) {
+        if (!(await sendRuntimeConfigLiveToBridge(lookup!(srv.id), payload))) {
           failedLocalServers.push(srv);
         }
       } catch (err) {
@@ -472,6 +472,20 @@ export async function publishLatestSharedContextRuntimeConfigForUser(
 
   await Promise.all(
     remainingServers.map(async (srv) => {
+      if (failedLocalServers.some((failed) => failed.id === srv.id)) {
+        try {
+          const { effective: latest } = await runSerializedRuntimeConfigPublish(srv.id, async () => {
+            return resolveEffectiveSharedContextRuntimeConfig(db, srv.id, userId);
+          });
+          WsBridge.get(srv.id).sendToDaemon(JSON.stringify({
+            type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
+            config: latest,
+          }));
+        } catch {
+          // ignore offline queue fallback error
+        }
+        return;
+      }
       await publishLatestSharedContextRuntimeConfig(db, srv.id, userId, options).catch((err) => {
         logger.warn({ err, serverId: srv.id, userId }, 'Failed to push shared-context runtime config to server');
       });

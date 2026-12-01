@@ -37,7 +37,7 @@ const DAEMON_TOKEN = 'owner-daemon-secret';
 const CTRL_TOKEN = 'ctrl-daemon-secret';
 
 function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
-  const docs = new Map<string, CloudDocRow & { ai_summary_claimed_sha256?: string | null; ai_summary_claimed_at?: number }>();
+  const docs = new Map<string, CloudDocRow & { ai_summary_claimed_sha256?: string | null; ai_summary_claimed_at?: number; ai_summary_claim_token?: string | null }>();
   const servers = new Map<string, Record<string, unknown>>([
     ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
     ['srv-2', { id: 'srv-2', name: 'Node 2', user_id: 'owner-1', team_id: null, token_hash: sha256Hex('owner-daemon-2-secret'), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
@@ -48,7 +48,7 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
     async queryOne<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
       const s = sql.replace(/\s+/g, ' ').trim();
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = $3')) {
-        const [id, userId, contentSha, now, expireBefore] = params as [string, string, string, number, number];
+        const [id, userId, contentSha, now, expireBefore, claimToken] = params as [string, string, string, number, number, string];
         const doc = docs.get(id);
         if (
           !doc
@@ -61,7 +61,36 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         }
         doc.ai_summary_claimed_sha256 = contentSha;
         doc.ai_summary_claimed_at = now;
+        doc.ai_summary_claim_token = claimToken;
         return { ...doc } as unknown as T;
+      }
+      if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_at = $4')) {
+        const [id, userId, contentSha, now, claimToken, validSince] = params as [string, string, string, number, string, number];
+        const doc = docs.get(id);
+        if (
+          !doc
+          || doc.user_id !== userId
+          || doc.ai_summary_source !== 'auto'
+          || doc.content_sha256 !== contentSha
+          || doc.ai_summary_claimed_sha256 !== contentSha
+          || doc.ai_summary_claim_token !== claimToken
+          || (doc.ai_summary_claimed_at ?? 0) < validSince
+        ) {
+          return null;
+        }
+        doc.ai_summary_claimed_at = now;
+        return { id: doc.id } as unknown as T;
+      }
+      if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = NULL')) {
+        const [id, contentSha, claimToken] = params as [string, string, string];
+        const doc = docs.get(id);
+        if (doc && doc.ai_summary_claimed_sha256 === contentSha && doc.ai_summary_claim_token === claimToken) {
+          doc.ai_summary_claimed_sha256 = null;
+          doc.ai_summary_claimed_at = 0;
+          doc.ai_summary_claim_token = null;
+          return { id: doc.id } as unknown as T;
+        }
+        return null;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary = $1 WHERE id = $2 AND user_id = $3 AND content_sha256 = $4')) {
         const [aiSummary, id, userId, expectedSha] = params as [string, string, string, string];
@@ -401,7 +430,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       await podBRebalancer.stop();
       await podCRebalancer.stop();
 
-      // Closing first WS socket (readyState=2, silent no-throw send) is skipped and second OPEN socket receives the summary frame.
+      // Closing first WS socket (readyState=2) AND async write-callback error on OPEN second socket MUST skip cleanly to third healthy OPEN socket.
       WsBridge.disposeAll();
       const bClosing = WsBridge.get('srv-closing-sum');
       const closingWs = { readyState: 2, send: vi.fn() };
@@ -409,14 +438,32 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       (bClosing as unknown as { daemonWs: unknown }).daemonWs = closingWs;
       (bClosing as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
 
+      const bAsyncErr = WsBridge.get('srv-async-err-sum');
+      (bAsyncErr as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (bAsyncErr as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (_m: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          const cb = typeof _optsOrCb === 'function' ? _optsOrCb as (err?: Error) => void : maybeCb;
+          queueMicrotask(() => cb?.(new Error('async EPIPE')));
+        },
+      };
+      (bAsyncErr as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+
       const bHealthy = WsBridge.get('srv-open-sum');
       const openFrames: string[] = [];
       (bHealthy as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
-      (bHealthy as unknown as { daemonWs: unknown }).daemonWs = { readyState: 1, send: (m: string) => { openFrames.push(m); } };
+      (bHealthy as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (m: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          openFrames.push(m);
+          const cb = typeof _optsOrCb === 'function' ? _optsOrCb as (err?: Error) => void : maybeCb;
+          queueMicrotask(() => cb?.());
+        },
+      };
       (bHealthy as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
 
-      const picked = WsBridge.sendToOneOnlineUserDaemon(
-        ['srv-closing-sum', 'srv-open-sum'],
+      const picked = await WsBridge.sendToOneOnlineUserDaemon(
+        ['srv-closing-sum', 'srv-async-err-sum', 'srv-open-sum'],
         CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
         (serverId) => ({ docId: 'cdoc_mp', name: 'multipod.md', contentSha256: writeRes.sha256, excerpt: 'hi', serverId }),
       );
@@ -429,11 +476,172 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     }
   });
 
+  it('fences expired slow claim holder via claimToken and fails over cross-pod when first winner fails read/WS write', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const docBytes = Buffer.from('# Lease Fencing & Failover\n\nSingle active execution invariant.', 'utf8');
+      const writeRes = await storage.write('owner-1/cdoc_fence_v1', docBytes);
+      ctx.docs.set('cdoc_fence', makeDocRow({
+        id: 'cdoc_fence',
+        name: 'fence.md',
+        storage_key: 'owner-1/cdoc_fence_v1',
+        content_sha256: writeRes.sha256,
+        size_bytes: writeRes.sizeBytes,
+      }));
+
+      // 1. Expired slow holder A vs new winner B (controllable clock + gated storage.read, zero 2-min sleep)
+      let currentNow = 1_000_000;
+      const { deliverCloudDocAutoSummaryLocally } = await import('../src/routes/cloud-docs.js');
+      let unblockSlowRead!: () => void;
+      const slowReadEntered = new Promise<void>((r) => {
+        const realRead = storage.read.bind(storage);
+        let firstRead = true;
+        vi.spyOn(storage, 'read').mockImplementation(async (key: string) => {
+          if (firstRead) {
+            firstRead = false;
+            r();
+            await new Promise<void>((res) => { unblockSlowRead = res; });
+          }
+          return realRead(key);
+        });
+      });
+
+      const podAFrames: string[] = [];
+      const podBFrames: string[] = [];
+      const slowPodAPromise = deliverCloudDocAutoSummaryLocally(
+        ctx.db,
+        storage,
+        SIGNING_KEY,
+        { docId: 'cdoc_fence', userId: 'owner-1', contentSha256: writeRes.sha256, targetServerIds: ['srv-1', 'srv-2'] },
+        (id) => (id === 'srv-1' ? { rebalanceDaemonConnection: () => false, isFullDaemonConnected: () => true, sendToDaemon: (m) => { podAFrames.push(m); return true; } } : undefined),
+        { now: () => currentNow, leaseMs: 120_000 },
+      );
+
+      await slowReadEntered;
+      const tokenA = ctx.docs.get('cdoc_fence')!.ai_summary_claim_token;
+      expect(typeof tokenA).toBe('string');
+
+      // Advance controllable clock past 120s lease; Pod B takes over with new claimToken and delivers ONE frame.
+      currentNow += 121_000;
+      const winnerB = await deliverCloudDocAutoSummaryLocally(
+        ctx.db,
+        storage,
+        SIGNING_KEY,
+        { docId: 'cdoc_fence', userId: 'owner-1', contentSha256: writeRes.sha256, targetServerIds: ['srv-1', 'srv-2'] },
+        (id) => (id === 'srv-2' ? { rebalanceDaemonConnection: () => false, isFullDaemonConnected: () => true, sendToDaemon: (m) => { podBFrames.push(m); return true; } } : undefined),
+        { now: () => currentNow, leaseMs: 120_000 },
+      );
+      expect(winnerB).toBe('srv-2');
+      expect(podBFrames).toHaveLength(1);
+      const tokenB = ctx.docs.get('cdoc_fence')!.ai_summary_claim_token;
+      expect(tokenB).not.toBe(tokenA);
+
+      // Slow holder A wakes up after lease expiry -> refresh fence MUST reject A; A sends 0 frames and leaves tokenB untouched!
+      unblockSlowRead();
+      const slowRes = await slowPodAPromise;
+      expect(slowRes).toBeNull();
+      expect(podAFrames).toHaveLength(0);
+      expect(ctx.docs.get('cdoc_fence')!.ai_summary_claim_token).toBe(tokenB);
+
+      // 2. First winner fails async WS write -> releases fenced claim & notifies remaining Pods via PG NOTIFY -> Pod C succeeds!
+      vi.restoreAllMocks();
+      ctx.docs.get('cdoc_fence')!.ai_summary_claimed_sha256 = null;
+      ctx.docs.get('cdoc_fence')!.ai_summary_claimed_at = 0;
+      ctx.docs.get('cdoc_fence')!.ai_summary_claim_token = null;
+
+      WsBridge.disposeAll();
+      const bFailOpen = WsBridge.get('srv-1');
+      (bFailOpen as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (bFailOpen as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (_m: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          const cb = typeof _optsOrCb === 'function' ? _optsOrCb as (err?: Error) => void : maybeCb;
+          queueMicrotask(() => cb?.(new Error('async socket EPIPE')));
+        },
+      };
+      (bFailOpen as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+
+      const podCFrames: string[] = [];
+      const podCBridge: RebalanceBridgeTarget = {
+        rebalanceDaemonConnection: () => false,
+        isFullDaemonConnected: () => true,
+        sendToDaemon: (m: string) => { podCFrames.push(m); return true; },
+      };
+      const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+      const makePgClient = () => {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        const client = {
+          connect: async () => {},
+          query: async () => ({ rows: [] }),
+          end: async () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          },
+          emitNotification: (channel: string, payload: string) => {
+            for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+          },
+        };
+        fakePgClients.push(client);
+        return client;
+      };
+      const clusterDb = {
+        queryOne: ctx.db.queryOne.bind(ctx.db),
+        query: async (sql: string, params: unknown[] = []) => {
+          if (sql.includes('SELECT pg_notify')) {
+            const ch = String(params[0]);
+            const payload = String(params[1]);
+            queueMicrotask(() => {
+              for (const c of fakePgClients) c.emitNotification(ch, payload);
+            });
+            return [];
+          }
+          return ctx.db.query(sql, params);
+        },
+        execute: ctx.db.execute.bind(ctx.db),
+        exec: ctx.db.exec.bind(ctx.db),
+      } as unknown as Database;
+      registerCloudDocSummaryRuntimeDeps(clusterDb, { storage, jwtSigningKey: SIGNING_KEY });
+
+      const podBRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-b',
+        findBridge: (id) => (id === 'srv-1' ? bFailOpen : undefined),
+        pgClientFactory: makePgClient,
+      });
+      const podCRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-c',
+        findBridge: (id) => (id === 'srv-2' ? podCBridge : undefined),
+        pgClientFactory: makePgClient,
+      });
+      await podBRebalancer.start('postgres://pod-b.local/imcodes', clusterDb);
+      await podCRebalancer.start('postgres://pod-c.local/imcodes', clusterDb);
+
+      // Initial Pod A trigger sees only Pod B (`srv-1`) fail async WS write -> Pod B releases claim and fails over to Pod C (`srv-2`)!
+      const podARebalancer = new DaemonPodRebalancer({ podId: () => 'pod-a' });
+      await podARebalancer.publishCloudDocAutoSummaryDispatch(clusterDb, {
+        docId: 'cdoc_fence',
+        userId: 'owner-1',
+        contentSha256: writeRes.sha256,
+        targetServerIds: ['srv-1', 'srv-2'],
+      });
+
+      await vi.waitFor(() => expect(podCFrames).toHaveLength(1));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(podCFrames).toHaveLength(1);
+
+      await podBRebalancer.stop();
+      await podCRebalancer.stop();
+      WsBridge.disposeAll();
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
   it('scheduleCloudDocAutoSummary uses server completion hook first and falls back to online daemon WS dispatch', async () => {
     const ctx = createFakeCloudDocsSummaryDb();
     try {
     ctx.docs.set('cdoc_1', makeDocRow({ ai_summary: 'Rule fallback' }));
-    const sendDaemonSpy = vi.spyOn(WsBridge, 'sendToOneOnlineUserDaemon').mockReturnValue('srv-1');
+    const sendDaemonSpy = vi.spyOn(WsBridge, 'sendToOneOnlineUserDaemon').mockResolvedValue('srv-1');
 
     // 1. Server plugin hook configured -> updates summary directly without hitting daemon WS
     const runServerTextCompletion = vi.fn().mockResolvedValue({

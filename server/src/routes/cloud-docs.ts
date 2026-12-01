@@ -132,6 +132,7 @@ import {
   parseCloudDocVersion,
   queryCloudDocStorageKey,
   refreshCloudDocEditorSessionsByRoomId,
+  refreshCloudDocAutoSummaryDispatchClaim,
   refreshLegacyNullRoomSessionsByKey,
   rejectCloudDocLiveOpCas,
   releaseCloudDocWriteLease,
@@ -609,45 +610,95 @@ export function signCloudDocAutoSummaryToken(
   );
 }
 
+const MAX_CLOUD_DOC_AUTO_SUMMARY_FAILOVER_ATTEMPTS = 3;
+
 export async function deliverCloudDocAutoSummaryLocally(
   db: Database,
   storage: CloudDocStorage,
   jwtSigningKey: string | undefined,
-  notification: Pick<CloudDocAutoSummaryPodNotification, 'docId' | 'userId' | 'contentSha256' | 'targetServerIds'>,
+  notification: Pick<CloudDocAutoSummaryPodNotification, 'docId' | 'userId' | 'contentSha256' | 'targetServerIds' | 'attempt'>,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined = (id) => WsBridge.find(id),
+  options?: {
+    now?: () => number;
+    leaseMs?: number;
+    rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
+  },
 ): Promise<string | null> {
   const hasCandidateOnlineHere = notification.targetServerIds.some((serverId) =>
     Boolean(findBridge(serverId)?.isFullDaemonConnected?.()),
   );
   if (!hasCandidateOnlineHere) return null;
 
+  const getNow = options?.now ?? Date.now;
+  const leaseMs = options?.leaseMs ?? 120_000;
+  const claimToken = randomUUID();
   const doc = await claimCloudDocAutoSummaryDispatch(db, {
     docId: notification.docId,
     userId: notification.userId,
     contentSha256: notification.contentSha256,
+    claimToken,
+    leaseMs,
+    now: getNow(),
   });
   if (!doc) return null;
+
+  const triggerFailoverIfAllowed = async (excludeServerIds?: ReadonlySet<string>): Promise<void> => {
+    const attempt = notification.attempt ?? 0;
+    if (attempt >= MAX_CLOUD_DOC_AUTO_SUMMARY_FAILOVER_ATTEMPTS) return;
+    const remainingTargetServerIds = excludeServerIds && excludeServerIds.size > 0
+      ? notification.targetServerIds.filter((id) => !excludeServerIds.has(id))
+      : notification.targetServerIds;
+    if (remainingTargetServerIds.length === 0) return;
+    const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
+    if (rebalancer.isPgListening()) {
+      await rebalancer.publishCloudDocAutoSummaryDispatch(db, {
+        docId: notification.docId,
+        userId: notification.userId,
+        contentSha256: notification.contentSha256,
+        targetServerIds: remainingTargetServerIds,
+        attempt: attempt + 1,
+      });
+    }
+  };
 
   let bytes: Buffer;
   try {
     bytes = await storage.read(doc.storage_key);
   } catch {
-    await releaseCloudDocAutoSummaryDispatchClaim(db, {
+    const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
       docId: notification.docId,
       contentSha256: notification.contentSha256,
-    }).catch(() => {});
+      claimToken,
+    }).catch(() => false);
+    if (released) await triggerFailoverIfAllowed();
     return null;
   }
   const excerpt = await extractBoundedSummaryExcerpt(doc.ext, bytes);
   if (!excerpt) {
-    await releaseCloudDocAutoSummaryDispatchClaim(db, {
+    const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
       docId: notification.docId,
       contentSha256: notification.contentSha256,
-    }).catch(() => {});
+      claimToken,
+    }).catch(() => false);
+    if (released) await triggerFailoverIfAllowed();
     return null;
   }
 
-  const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
+  // Fencing check after slow storage.read/extract: verify this holder still owns an unexpired lease before WS write.
+  const fenceValid = await refreshCloudDocAutoSummaryDispatchClaim(db, {
+    docId: notification.docId,
+    userId: notification.userId,
+    contentSha256: notification.contentSha256,
+    claimToken,
+    leaseMs,
+    now: getNow(),
+  });
+  if (!fenceValid) {
+    return null;
+  }
+
+  const failedLocalServerIds = new Set<string>();
+  const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
     notification.targetServerIds,
     CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
     (serverId) => ({
@@ -669,18 +720,23 @@ export async function deliverCloudDocAutoSummaryLocally(
           }
         : {}),
     }),
-    { findBridge },
+    {
+      findBridge,
+      onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
+    },
   );
   if (!deliveredServerId) {
-    await releaseCloudDocAutoSummaryDispatchClaim(db, {
+    const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
       docId: notification.docId,
       contentSha256: notification.contentSha256,
-    }).catch(() => {});
+      claimToken,
+    }).catch(() => false);
+    if (released) await triggerFailoverIfAllowed(failedLocalServerIds);
   }
   return deliveredServerId;
 }
 
-setDefaultCloudDocAutoSummaryHandler(async (db, notification, findBridge) => {
+setDefaultCloudDocAutoSummaryHandler(async (db, notification, findBridge, context) => {
   const runtime = cloudDocSummaryRuntimeByDb.get(db as object) ?? latestCloudDocSummaryRuntime;
   if (!runtime?.storage) return;
   await deliverCloudDocAutoSummaryLocally(
@@ -689,6 +745,7 @@ setDefaultCloudDocAutoSummaryHandler(async (db, notification, findBridge) => {
     runtime.jwtSigningKey,
     notification,
     findBridge,
+    context ? { rebalancer: context.rebalancer, now: context.now } : undefined,
   );
 });
 
@@ -753,14 +810,19 @@ export function scheduleCloudDocAutoSummary(params: {
         : false;
       const rebalancer = params.rebalancer ?? daemonPodRebalancer;
 
+      let targetServerIdsForNotify = orderedServerIds;
+
       if (hasLocalOnlineCandidate) {
+        const claimToken = randomUUID();
         const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
           docId: params.docId,
           userId: params.userId,
           contentSha256: params.contentSha256,
+          claimToken,
         });
         if (!claimed) return;
-        const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
+        const failedLocalServerIds = new Set<string>();
+        const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
           orderedServerIds,
           CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
           (serverId) => ({
@@ -782,16 +844,24 @@ export function scheduleCloudDocAutoSummary(params: {
                 }
               : {}),
           }),
-          ...(params.findBridge ? [{ findBridge: params.findBridge }] : []),
+          {
+            ...(params.findBridge ? { findBridge: params.findBridge } : {}),
+            onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
+          },
         );
         if (deliveredServerId) return;
-        await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+        const released = await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
           docId: params.docId,
           contentSha256: params.contentSha256,
-        }).catch(() => {});
+          claimToken,
+        }).catch(() => false);
+        if (!released) return;
+        const remaining = orderedServerIds.filter((id) => !failedLocalServerIds.has(id));
+        if (remaining.length === 0) return;
+        targetServerIdsForNotify = remaining;
       } else if (!rebalancer.isPgListening()) {
         // Single-pod fallback (or unit test mocks overriding WsBridge.sendToOneOnlineUserDaemon directly).
-        const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
+        const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
           orderedServerIds,
           CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
           (serverId) => ({
@@ -823,7 +893,7 @@ export function scheduleCloudDocAutoSummary(params: {
           docId: params.docId,
           userId: params.userId,
           contentSha256: params.contentSha256,
-          targetServerIds: orderedServerIds,
+          targetServerIds: targetServerIdsForNotify,
         });
       }
     } catch {
