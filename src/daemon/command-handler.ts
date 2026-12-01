@@ -490,7 +490,7 @@ import {
 } from '../../shared/feature-flags.js';
 import { incrementCounter } from '../util/metrics.js';
 import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
-import { isMemoryScope, isOwnerPrivateMemoryScope, isSharedProjectionScope, type MemoryScope } from '../../shared/memory-scope.js';
+import { getMemoryScopePolicy, isMemoryScope, isOwnerPrivateMemoryScope, isSharedProjectionScope, type MemoryScope } from '../../shared/memory-scope.js';
 import { isObservationClass } from '../../shared/memory-observation.js';
 import type { ContextObservationInput } from '../../shared/memory-observation.js';
 import { SKILL_MAX_BYTES } from '../../shared/skill-envelope.js';
@@ -2576,6 +2576,10 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case SESSION_IDENTITY_WS.MIGRATE_RESPONSE:
       void handleSessionIdentityMigrateResponse(cmd, serverLink);
       break;
+    case 'shared_context.acl_invalidated': {
+      void handleSharedContextAclInvalidated(cmd);
+      break;
+    }
     case 'session.send':
       dispatchSessionSend(cmd, serverLink);
       break;
@@ -16701,6 +16705,75 @@ async function handleMemoryPin(cmd: Record<string, unknown>, serverLink: ServerL
  * `target.namespace` is matched against the projection's namespace before
  * its content is returned — same isolation `memoryGetSources` provides.
  */
+function normalizeNullableProjectionMetaId(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** Handle cloud `shared_context.acl_invalidated` events across ACL, SQLite, owner, CloudDocs, and runtime caches. */
+export async function handleSharedContextAclInvalidated(cmd: Record<string, unknown>): Promise<void> {
+  try {
+    const actorUserId = normalizeNullableProjectionMetaId(cmd.actorUserId);
+    const scope = normalizeNullableProjectionMetaId(cmd.scope);
+    const enterpriseId = normalizeNullableProjectionMetaId(cmd.enterpriseId);
+    const hasWorkspaceId = Object.prototype.hasOwnProperty.call(cmd, 'workspaceId') && cmd.workspaceId !== undefined;
+    const workspaceId = hasWorkspaceId ? normalizeNullableProjectionMetaId(cmd.workspaceId) : undefined;
+    const projectId = normalizeNullableProjectionMetaId(cmd.projectId);
+    const memoryId = normalizeNullableProjectionMetaId(cmd.memoryId);
+
+    const [aclMod, ownerCacheMod, cloudDocsMod] = await Promise.all([
+      import('./shared-context-acl-state.js'),
+      import('./memory-projection-owner-cache.js'),
+      import('./cloud-docs-mcp-client.js'),
+    ]);
+
+    aclMod.invalidateSharedMemoryAcl(
+      typeof cmd.aclEpoch === 'number' ? cmd.aclEpoch : undefined,
+      (actorUserId || scope || enterpriseId)
+        ? {
+            ...(actorUserId ? { actorUserId } : {}),
+            ...(scope ? { scope } : {}),
+            ...(enterpriseId ? { enterpriseId } : {}),
+          }
+        : undefined,
+    );
+
+    cloudDocsMod.invalidateCloudSkillDocsIndexCache();
+
+    const client = getContextStoreClient();
+    if (memoryId) {
+      ownerCacheMod.projectionOwnerCache.delete(memoryId);
+      const existing = await client.run<ProcessedContextProjection | undefined>('getProcessedProjectionById', [memoryId]).catch(() => undefined);
+      const existingScope = existing?.namespace.scope ?? null;
+      const scopeIsShared = scope ? (isMemoryScope(scope) && isSharedProjectionScope(scope)) : null;
+      const existingIsShared = existingScope ? isSharedProjectionScope(existingScope) : null;
+      // Never purge owner-private personal rows when processing shared memory invalidation.
+      if (existingIsShared !== false && scopeIsShared !== false) {
+        await client.run<number>('retireProcessedProjectionsByIds', [[memoryId]]).catch(() => {});
+      }
+      publishRuntimeMemoryCacheInvalidation({
+        kind: 'projection',
+        projectionId: memoryId,
+        ...(existing?.namespace ? { namespace: existing.namespace } : {}),
+      });
+    } else if (projectId || scope || enterpriseId || hasWorkspaceId || actorUserId) {
+      ownerCacheMod.projectionOwnerCache.clear();
+      await client.run('purgeSharedMemoryByScope', [{
+        ...(scope ? { scope } : {}),
+        ...(enterpriseId ? { enterpriseId } : {}),
+        ...(hasWorkspaceId ? { workspaceId } : {}),
+        ...(projectId ? { projectId } : {}),
+        ...(actorUserId ? { actorUserId } : {}),
+      }]).catch(() => {});
+      publishRuntimeMemoryCacheInvalidation({
+        kind: 'projection',
+        projectionId: projectId ? `acl:${projectId}` : 'acl:shared',
+      });
+    }
+  } catch (err) {
+    logger.warn({ err }, 'shared_context.acl_invalidated handling failed');
+  }
+}
+
 async function handleMemoryGetSourcesRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const projectionId = typeof cmd.projectionId === 'string' ? cmd.projectionId.trim() : '';
@@ -16728,9 +16801,49 @@ async function handleMemoryGetSourcesRequest(cmd: Record<string, unknown>, serve
 
   try {
     const projection = await getContextStoreClient().run<ProcessedContextProjection | undefined>('getProcessedProjectionById', [projectionId]);
-    if (!projection || !expectedProjectId || projection.namespace.projectId !== expectedProjectId) {
-      // Isomorphic with missing/cross-project rows. The cloud route already
-      // authenticates the caller, but the daemon still enforces project scope
+    const hasExpectedScope = Object.prototype.hasOwnProperty.call(cmd, 'expectedScope');
+    const hasExpectedUserId = Object.prototype.hasOwnProperty.call(cmd, 'expectedUserId');
+    const hasExpectedEnterpriseId = Object.prototype.hasOwnProperty.call(cmd, 'expectedEnterpriseId');
+    const hasExpectedWorkspaceId = Object.prototype.hasOwnProperty.call(cmd, 'expectedWorkspaceId');
+    const expectedScope = hasExpectedScope ? normalizeNullableProjectionMetaId(cmd.expectedScope) : undefined;
+    const expectedUserId = hasExpectedUserId ? normalizeNullableProjectionMetaId(cmd.expectedUserId) : undefined;
+    const expectedEnterpriseId = hasExpectedEnterpriseId ? normalizeNullableProjectionMetaId(cmd.expectedEnterpriseId) : undefined;
+    const expectedWorkspaceId = hasExpectedWorkspaceId ? normalizeNullableProjectionMetaId(cmd.expectedWorkspaceId) : undefined;
+    const projectionStatus: string | undefined = projection
+      ? (projection as ProcessedContextProjection & { status?: string }).status
+      : undefined;
+    const isInactive = projectionStatus === 'archived' || projectionStatus === 'archived_dedup' || projectionStatus === 'deleted';
+    const rawAccessPolicy = projection ? getMemoryScopePolicy(projection.namespace.scope).rawSourceAccess : 'none';
+    const isSharedProjection = projection ? isSharedProjectionScope(projection.namespace.scope) : false;
+    const localUserId = projection ? normalizeNullableProjectionMetaId(projection.namespace.userId) : null;
+    const localEnterpriseId = projection ? normalizeNullableProjectionMetaId(projection.namespace.enterpriseId) : null;
+    const localWorkspaceId = projection ? normalizeNullableProjectionMetaId(projection.namespace.workspaceId) : null;
+    const ownerMismatch = Boolean(
+      projection
+      && hasExpectedUserId
+      && (
+        isSharedProjection
+          ? localUserId !== expectedUserId
+          : (expectedUserId === null
+              ? localUserId !== null
+              : (localUserId !== 'daemon-local' && localUserId !== expectedUserId))
+      ),
+    );
+    const scopeMetaMismatch = Boolean(
+      projection
+      && (
+        isInactive
+        || rawAccessPolicy === 'none'
+        || (isSharedProjection && !expectedScope)
+        || (hasExpectedScope && projection.namespace.scope !== expectedScope)
+        || (hasExpectedEnterpriseId && localEnterpriseId !== expectedEnterpriseId)
+        || (hasExpectedWorkspaceId && localWorkspaceId !== expectedWorkspaceId)
+        || ownerMismatch
+      ),
+    );
+    if (!projection || !expectedProjectId || projection.namespace.projectId !== expectedProjectId || scopeMetaMismatch) {
+      // Isomorphic with missing/cross-project/policy-denied rows. The cloud route already
+      // authenticates the caller, but the daemon still enforces project/scope/raw-source policy
       // before expanding local raw events.
       serverLink.send({
         type: MEMORY_WS.GET_SOURCES_RESPONSE,

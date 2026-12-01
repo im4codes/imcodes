@@ -96,6 +96,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', `${server}/bindings`),
   full('GET', `${server}/shared-context/runtime-config/daemon`),
   full('POST', `${server}/shared-context/processed`),
+  full('POST', `${server}/shared-context/supersede`),
   full('POST', `${server}/shared-context/authored-bindings`),
   full('POST', `${server}/shared-context/resolve-namespace`),
   full('GET', `${server}/supervision/user-defaults/daemon`),
@@ -142,6 +143,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PATCH', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/status`),
   full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/executions`),
   full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/executions`),
+  full('POST', '/api/shared-context/memory/:id/retire'),
 ];
 
 const compiled = DAEMON_TOKEN_ROUTES.map((route) => ({

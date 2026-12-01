@@ -94,6 +94,75 @@ export interface GlobalTaskExtraAccessEntry {
   groupName?: string;
 }
 
+export interface EnterpriseSharedContextNamespaceContext {
+  userId: string;
+  canonicalRepoId: string | null;
+  requestedEnterpriseId?: string | null;
+  requestedWorkspaceId?: string | null;
+}
+
+export interface EnterpriseSharedContextNamespaceResult {
+  enterpriseId: string | null;
+  workspaceId?: string | null;
+  scope?: 'project_shared' | 'workspace_shared' | 'org_shared';
+}
+
+export interface EnterpriseSharedMemoryScopeContext {
+  userId: string;
+  actorUserId: string;
+  enterpriseId?: string | null;
+  projectId?: string | null;
+  requestedScopes?: string[];
+}
+
+export interface EnterpriseSharedMemoryProjectionRef {
+  id: string;
+  scope: string;
+  enterpriseId: string | null;
+  workspaceId: string | null;
+  userId: string | null;
+  projectId: string;
+  status?: string | null;
+}
+
+export interface EnterpriseAuthorizedSharedMemoryScopeResult {
+  enterpriseIds: string[];
+  allowedTeamIds: string[];
+  allowedScopes: string[];
+  /** Enterprises explicitly governed by the plugin; unmanaged team_members rows remain governed by OSS team membership. */
+  managedEnterpriseIds?: string[];
+  /** Enterprises where actorUserId holds admin/owner authority for admin_only raw-source policies. */
+  adminEnterpriseIds?: string[];
+  /** Optional per-scope raw-source access policy resolved by enterprise policy (managed domains default to owner_only). */
+  rawSourcePolicyByScope?: Partial<Record<string, 'owner_only' | 'authorized_members' | 'admin_only' | 'none'>>;
+  canAccessProjection?: (projection: EnterpriseSharedMemoryProjectionRef) => boolean;
+}
+
+export interface EnterpriseSharedMemoryMutationContext {
+  userId: string;
+  actorUserId: string;
+  action: 'write' | 'retire' | 'delete' | 'supersede' | 'read_sources';
+  scope: string;
+  enterpriseId: string | null;
+  workspaceId?: string | null;
+  projectId: string;
+  targetOwnerUserId?: string | null;
+  origin?: string | null;
+}
+
+export type EnterpriseSharedMemoryMutationResult =
+  | { allowed: true }
+  | { allowed: false; status: 403 | 404 | 409; error: string };
+
+export interface EnterpriseSharedContextAclInvalidationTarget {
+  /** Canonical enterprise/domain selectors matching daemon caches and ACL signals. */
+  enterpriseIds?: string[];
+  /** Team/department IDs whose members and bound hosts should receive invalidations. */
+  teamIds?: string[];
+  /** Additional affected user IDs resolved by enterprise authorization policy. */
+  userIds?: string[];
+}
+
 export interface EnterpriseHostDeps {
   requireAuth: typeof import('./security/authorization.js').requireAuth;
   requireUserStatusChecks: {
@@ -116,6 +185,10 @@ export interface EnterpriseHostDeps {
     opts: { kind: 'disable' | 'session_reset'; sessionsValidAfter?: number },
   ) => Promise<void>;
   pushEffectiveUserIdentityToOnlineDaemons: (db: Database, userId: string) => Promise<void>;
+  resolveDaemonCallerAuthority: typeof import('./security/daemon-scope.js').resolveDaemonCallerAuthority;
+  daemonScopeFailure: typeof import('./security/daemon-scope.js').daemonScopeFailure;
+  resolveEffectiveTeamMemberships: typeof import('./security/effective-team-membership.js').resolveEffectiveTeamMemberships;
+  broadcastToUserDaemons: (userId: string, event: string, data: unknown) => Promise<void>;
 }
 
 export interface EnterpriseServerPlugin {
@@ -158,6 +231,29 @@ export interface EnterpriseServerPlugin {
     userId: string,
     now: number,
   ) => Promise<GlobalTaskExtraAccessEntry[]>;
+  resolveSharedContextNamespace?: (
+    db: Database,
+    ctx: EnterpriseSharedContextNamespaceContext,
+  ) => Promise<EnterpriseSharedContextNamespaceResult | null>;
+  resolveAuthorizedSharedMemoryScopes?: (
+    db: Database,
+    ctx: EnterpriseSharedMemoryScopeContext,
+  ) => Promise<EnterpriseAuthorizedSharedMemoryScopeResult>;
+  authorizeSharedMemoryMutation?: (
+    db: Database,
+    ctx: EnterpriseSharedMemoryMutationContext,
+  ) => Promise<EnterpriseSharedMemoryMutationResult>;
+  resolveSharedContextAclInvalidationTargets?: (
+    db: Database,
+    ctx: {
+      enterpriseId?: string | null;
+      teamId?: string | null;
+      teamIds?: string[];
+      actorUserId?: string | null;
+      reason: string;
+    },
+  ) => Promise<EnterpriseSharedContextAclInvalidationTarget | null>;
+  resolveCloudDocShareableTeams?: (db: Database, userId: string) => Promise<EnrichedTeamItem[]>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

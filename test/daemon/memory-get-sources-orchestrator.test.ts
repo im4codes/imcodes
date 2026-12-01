@@ -40,7 +40,7 @@ function localResolvesTo(result: Partial<MemoryGetSourcesResult>): typeof import
 }
 
 describe('get_memory_sources orchestrator', () => {
-  it('uses the local path when cache resolves owner = self serverId', async () => {
+  it('re-verifies SELF_SERVER_ID cache hit with cloud before serving local sources and skips cloud when skipCloudLookup is set', async () => {
     const cache = createProjectionOwnerCache();
     cache.set('proj-1', SELF_SERVER_ID);
     const localGetSources = vi.fn(localResolvesTo({
@@ -50,7 +50,7 @@ describe('get_memory_sources orchestrator', () => {
         { eventId: 'e2', status: 'archived' as const, content: 'event two', eventType: 'chat.assistant', createdAt: 2 },
       ],
     }));
-    const fetchImpl = vi.fn(async () => new Response('{}', { status: 200 }));
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ originServerId: SELF_SERVER_ID }), { status: 200 }));
 
     const result = await getMemorySourcesOrchestrated('proj-1', caller, {
       cache,
@@ -60,12 +60,87 @@ describe('get_memory_sources orchestrator', () => {
     });
 
     expect(localGetSources).toHaveBeenCalledOnce();
-    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(result.status).toBe('ok');
     if (result.status === 'ok') {
       expect(result.originServerId).toBe(SELF_SERVER_ID);
       expect(result.sourceEventCount).toBe(2);
     }
+  });
+
+  it('counterexample (P0 #7): personal projection migrated from cached SELF_SERVER_ID to REMOTE_SERVER_ID re-routes instead of serving stale local SQLite', async () => {
+    const cache = createProjectionOwnerCache();
+    cache.set('proj-1', SELF_SERVER_ID);
+    const localGetSources = vi.fn(localResolvesTo({
+      sourceEventCount: 1,
+      sources: [{ eventId: 'e-stale', status: 'archived' as const, content: 'STALE OLD SERVER', eventType: 'chat.assistant', createdAt: 1 }],
+    }));
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes('projection-owner')) {
+        return new Response(JSON.stringify({
+          originServerId: REMOTE_SERVER_ID,
+          scope: 'personal',
+          userId: 'user-1',
+          projectId: 'proj-1',
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        status: 'ok',
+        projectionId: 'proj-1',
+        sourceEventCount: 1,
+        sources: [{ eventId: 'e-new', status: 'archived', content: 'FRESH NEW SERVER', eventType: 'chat.assistant', createdAt: 2 }],
+        originServerId: REMOTE_SERVER_ID,
+      }), { status: 200 });
+    });
+
+    const result = await getMemorySourcesOrchestrated('proj-1', caller, {
+      cache,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      loadCredentials: async () => fakeCredentials(),
+      localGetSources,
+    });
+
+    expect(localGetSources).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: 'ok',
+      originServerId: REMOTE_SERVER_ID,
+      sources: [expect.objectContaining({ content: 'FRESH NEW SERVER' })],
+    });
+    expect(cache.get('proj-1')).toBe(REMOTE_SERVER_ID);
+  });
+
+  it('counterexample (P0 #7): personal projection migrated away from cached REMOTE_SERVER_ID (404) re-discovers new owner and re-routes', async () => {
+    const cache = createProjectionOwnerCache();
+    cache.set('proj-1', REMOTE_SERVER_ID);
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url.includes(`serverId=${REMOTE_SERVER_ID}&`)) {
+        return new Response(JSON.stringify({ error: 'not_found' }), { status: 404 });
+      }
+      if (url.includes('projection-owner')) {
+        return new Response(JSON.stringify({ originServerId: 'srv-remote-2' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        status: 'ok',
+        projectionId: 'proj-1',
+        sourceEventCount: 1,
+        sources: [{ eventId: 'e-2', status: 'archived', content: 'MIGRATED SERVER 2', eventType: 'chat.assistant', createdAt: 2 }],
+        originServerId: 'srv-remote-2',
+      }), { status: 200 });
+    });
+
+    const result = await getMemorySourcesOrchestrated('proj-1', caller, {
+      cache,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      loadCredentials: async () => fakeCredentials(),
+      localGetSources: vi.fn(),
+    });
+
+    expect(result).toMatchObject({
+      status: 'ok',
+      originServerId: 'srv-remote-2',
+      sources: [expect.objectContaining({ content: 'MIGRATED SERVER 2' })],
+    });
+    expect(cache.get('proj-1')).toBe('srv-remote-2');
   });
 
   it('skips cloud lookup when the cache already has an owner', async () => {
@@ -345,5 +420,32 @@ describe('get_memory_sources orchestrator', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(localGetSources).toHaveBeenCalledOnce();
     expect(result.status).toBe('ok');
+  });
+
+  it('counterexample (Round 5 P0 #5): shared read fails closed when cloud returns minimal { originServerId } without scope/owner metadata', async () => {
+    const sharedCaller = createMemoryToolCaller({
+      userId: 'user-author',
+      namespace: {
+        scope: 'project_shared',
+        enterpriseId: 'ent-1',
+        projectId: 'proj-1',
+        userId: 'user-author',
+      },
+    });
+    const localGetSources = vi.fn(localResolvesTo({
+      sourceEventCount: 1,
+      sources: [{ eventId: 'e-secret', status: 'archived' as const, content: 'SHARED RAW SECRET', eventType: 'chat.assistant', createdAt: 1 }],
+    }));
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ originServerId: SELF_SERVER_ID }), { status: 200 }));
+
+    const res = await getMemorySourcesOrchestrated('proj-shared-legacy', sharedCaller, {
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      loadCredentials: async () => fakeCredentials(),
+      getLocalProjectionScope: async () => 'project_shared',
+      localGetSources,
+    });
+
+    expect(localGetSources).not.toHaveBeenCalled();
+    expect(res).toMatchObject({ status: 'ok', sourceEventCount: 0, sources: [] });
   });
 });

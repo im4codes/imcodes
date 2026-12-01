@@ -1,4 +1,6 @@
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
+import { isMemoryScope, isSharedProjectionScope } from '../../shared/memory-scope.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { SESSION_INCOGNITO_MEMORY_DISABLED } from '../../shared/session-incognito-types.js';
 import { TASK_PAIR_DECISION_LIMITS, validateTaskPairDecisionDetails, type TaskPairDecisionDetails } from '../../shared/task-pair-decision.js';
 import { splitCliArgs } from '../cli/cloud-docs.js';
@@ -1686,7 +1688,7 @@ async function resolveProjectionRefArg(
   return resolved.id;
 }
 
-type MemoryRefTarget = { kind: 'projection' | 'observation'; id: string };
+type MemoryRefTarget = { kind: 'projection' | 'observation'; id: string; namespace?: ContextNamespace };
 
 async function resolveMemoryRefArg(
   args: Record<string, unknown>,
@@ -1704,7 +1706,7 @@ async function resolveMemoryRefArg(
   if (!resolved) {
     return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'memory is not available in the caller namespace');
   }
-  return { kind: resolved.kind, id: resolved.id };
+  return { kind: resolved.kind, id: resolved.id, ...(resolved.namespace ? { namespace: resolved.namespace } : {}) };
 }
 
 function isMemoryRefTarget(value: MemoryRefTarget | ToolResult): value is MemoryRefTarget {
@@ -2975,60 +2977,168 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (caller.isParticipantTurn && (!caller.userId.trim() || caller.userId === AMBIGUOUS_PARTICIPANT_ACTOR)) {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'participant identity is ambiguous or unavailable for saving observations');
       }
-      const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'replacesRef']);
+      const args = pickAllowedMcpArgs(input, ['content', 'tags', 'turnId', 'idempotencyKey', 'replacesRef', 'targetScope']);
+      const targetScopeArg = stringArg(args, 'targetScope');
       const replacesRef = stringArg(args, 'replacesRef');
-      let pendingReplaces: { kind: 'observation' | 'projection'; id: string } | null = null;
+      let pendingReplaces: { kind: 'observation' | 'projection'; id: string; scope?: string; namespace?: ContextNamespace } | null = null;
       let scopedCallerForReplaces: ReturnType<typeof scopedCallerForDeps> | null = null;
       if (replacesRef) {
         const scopedCaller = scopedCallerForDeps(caller, deps);
         scopedCallerForReplaces = scopedCaller;
-        const resolvedReplaces = await resolveMemoryRefArg({ ref: replacesRef }, scopedCaller.namespace);
+        let resolvedReplaces = await resolveMemoryRefArg({ ref: replacesRef }, scopedCaller.namespace);
+        if (!isMemoryRefTarget(resolvedReplaces) && scopedCaller.namespace.projectId) {
+          const sharedScopes: Array<'project_shared' | 'workspace_shared' | 'org_shared'> = ['project_shared', 'workspace_shared', 'org_shared'];
+          for (const candidateScope of sharedScopes) {
+            if (candidateScope === scopedCaller.namespace.scope) continue;
+            const candidateNs: ContextNamespace = { ...scopedCaller.namespace, scope: candidateScope };
+            const alt = await resolveMemoryRefArg({ ref: replacesRef }, candidateNs);
+            if (isMemoryRefTarget(alt)) {
+              resolvedReplaces = alt;
+              break;
+            }
+          }
+        }
         if (!isMemoryRefTarget(resolvedReplaces)) {
           return resolvedReplaces;
         }
         if (resolvedReplaces.kind === 'observation') {
+          if (targetScopeArg && isMemoryScope(targetScopeArg) && isSharedProjectionScope(targetScopeArg)) {
+            return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with local observation replacement`);
+          }
           const observation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [resolvedReplaces.id]);
           if (observation) {
             const scopeError = await checkObservationMutationScope(observation, scopedCaller);
             if (scopeError) return scopeError;
+            if (targetScopeArg && targetScopeArg !== observation.scope) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with replaced observation scope (${observation.scope})`);
+            }
             pendingReplaces = { kind: 'observation', id: resolvedReplaces.id };
           }
         } else {
           const projection = await getProcessedProjectionById(resolvedReplaces.id);
           if (projection) {
-            const manageable = await loadManageableProjection(resolvedReplaces.id, scopedCaller, getProcessedProjectionById);
+            const effectiveManageCaller = (
+              isSharedProjectionScope(projection.namespace.scope)
+              && projection.namespace.scope !== scopedCaller.namespace.scope
+            )
+              ? { ...scopedCaller, namespace: { ...scopedCaller.namespace, scope: projection.namespace.scope } }
+              : scopedCaller;
+            const manageable = await loadManageableProjection(resolvedReplaces.id, effectiveManageCaller, getProcessedProjectionById);
             if (isToolResultValue(manageable)) return manageable;
-            pendingReplaces = { kind: 'projection', id: resolvedReplaces.id };
+            if (targetScopeArg && targetScopeArg !== projection.namespace.scope) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with replaced projection scope (${projection.namespace.scope})`);
+            }
+            pendingReplaces = { kind: 'projection', id: resolvedReplaces.id, scope: projection.namespace.scope, namespace: projection.namespace };
+          } else if (
+            (resolvedReplaces.namespace && isSharedProjectionScope(resolvedReplaces.namespace.scope))
+            || isSharedProjectionScope(scopedCaller.namespace.scope)
+            || (targetScopeArg && isMemoryScope(targetScopeArg) && isSharedProjectionScope(targetScopeArg))
+          ) {
+            const inferredRemoteNs = resolvedReplaces.namespace ?? (
+              isSharedProjectionScope(scopedCaller.namespace.scope) ? scopedCaller.namespace : undefined
+            );
+            if (targetScopeArg && inferredRemoteNs && targetScopeArg !== inferredRemoteNs.scope) {
+              return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, `targetScope (${targetScopeArg}) conflicts with replaced projection scope (${inferredRemoteNs.scope})`);
+            }
+            // Remote-origin shared projection may live on cloud without a local SQLite row.
+            const effectiveRemoteScope = targetScopeArg ?? inferredRemoteNs?.scope ?? scopedCaller.namespace.scope;
+            pendingReplaces = {
+              kind: 'projection',
+              id: resolvedReplaces.id,
+              scope: effectiveRemoteScope,
+              ...(inferredRemoteNs ? { namespace: inferredRemoteNs } : {}),
+            };
+          } else {
+            return error(MCP_ERROR_REASONS.PROJECTION_UNAVAILABLE, 'projection is not available in the caller namespace');
           }
         }
       }
       const memoryCallerInstance = memoryCaller();
-      const result = await saveObservationTool(pickAllowedMcpArgs(args, ['content', 'tags', 'turnId', 'idempotencyKey']), memoryCallerInstance) as unknown as ToolResult;
+      const loadAuthority = deps.cronOptions?.loadSharedMachineAuthority
+        ?? deps.memorySearchOptions?.loadSharedMachineAuthority
+        ?? (caller.isParticipantTurn ? async () => caller.participantAuthority ?? null : undefined);
+      const loadCreds = async () => {
+        const loaded = deps.memorySearchOptions?.loadCredentials
+          ? await deps.memorySearchOptions.loadCredentials()
+          : await (await import('../bind/bind-flow.js')).loadCredentials();
+        return loaded ?? null;
+      };
+      const pendingSharedScope = (
+        pendingReplaces?.kind === 'projection'
+        && pendingReplaces.scope
+        && isMemoryScope(pendingReplaces.scope)
+        && isSharedProjectionScope(pendingReplaces.scope)
+      )
+        ? pendingReplaces.scope
+        : undefined;
+      const effectiveTargetScope = targetScopeArg ?? pendingSharedScope;
+      const isSharedTargetScope = effectiveTargetScope === 'project_shared' || effectiveTargetScope === 'workspace_shared' || effectiveTargetScope === 'org_shared';
+      const atomicSupersedeTargetId = (
+        pendingReplaces?.kind === 'projection'
+        && (Boolean(pendingSharedScope) || isSharedTargetScope)
+      )
+        ? pendingReplaces.id
+        : undefined;
+      const saveObservationDeps = (isSharedTargetScope || loadAuthority || deps.memorySearchOptions?.loadCredentials || atomicSupersedeTargetId)
+        ? {
+            ...(loadAuthority ? { loadSharedMachineAuthority: loadAuthority } : {}),
+            ...(atomicSupersedeTargetId ? { supersedeTargetId: atomicSupersedeTargetId } : {}),
+            ...(pendingReplaces?.namespace ? { supersedeTargetNamespace: pendingReplaces.namespace } : {}),
+            loadCredentials: loadCreds,
+          }
+        : undefined;
+      const saveInputArgs = {
+        ...pickAllowedMcpArgs(args, ['content', 'tags', 'turnId', 'idempotencyKey']),
+        ...(effectiveTargetScope !== undefined ? { targetScope: effectiveTargetScope } : {}),
+      };
+      const result = await saveObservationTool(
+        saveInputArgs,
+        memoryCallerInstance,
+        ...(saveObservationDeps ? [saveObservationDeps] : []),
+      ) as unknown as ToolResult;
       if (result && typeof result === 'object' && 'status' in result && result.status === 'ok' && 'observationId' in result) {
         const observationId = String(result.observationId);
-        let activated = false;
-        try {
-          activated = await getContextStoreClient().run<boolean>('activateContextObservation', [observationId]);
-        } catch {
-          activated = false;
-        }
-        const currentObservation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [observationId]);
-        const isCurrentlyActive = currentObservation?.state === 'active' || currentObservation?.state === 'promoted';
-        if (!activated) {
-          if (isCurrentlyActive) {
-            (result as Record<string, unknown>).state = currentObservation?.state;
+        const savedScope = typeof (result as Record<string, unknown>).scope === 'string'
+          ? String((result as Record<string, unknown>).scope)
+          : undefined;
+        const isSharedProjection = savedScope === 'project_shared' || savedScope === 'workspace_shared' || savedScope === 'org_shared';
+        if (isSharedProjection) {
+          publishRuntimeMemoryCacheInvalidation({
+            kind: 'projection',
+            projectionId: observationId,
+            namespace: {
+              scope: savedScope,
+              projectId: memoryCallerInstance.namespace.projectId ?? '',
+              ...(memoryCallerInstance.namespace.enterpriseId ? { enterpriseId: memoryCallerInstance.namespace.enterpriseId } : {}),
+              ...(memoryCallerInstance.namespace.workspaceId ? { workspaceId: memoryCallerInstance.namespace.workspaceId } : {}),
+              userId: memoryCallerInstance.userId,
+            },
+          });
+        } else {
+          let activated = false;
+          try {
+            activated = await getContextStoreClient().run<boolean>('activateContextObservation', [observationId]);
+          } catch {
+            activated = false;
           }
-          if (replacesRef) {
-            return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to activate observation; replacement not finished');
+          const currentObservation = await getContextStoreClient().run<ContextObservationRow | null>('getContextObservationById', [observationId]);
+          const isCurrentlyActive = currentObservation?.state === 'active' || currentObservation?.state === 'promoted';
+          if (!activated) {
+            if (isCurrentlyActive) {
+              (result as Record<string, unknown>).state = currentObservation?.state;
+            }
+            if (replacesRef) {
+              return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to activate observation; replacement not finished');
+            }
+            return result;
           }
-          return result;
+          (result as Record<string, unknown>).state = 'active';
+          publishRuntimeMemoryCacheInvalidation({
+            kind: 'observation',
+            observationId,
+            namespace: memoryCallerInstance.namespace,
+          });
         }
-        (result as Record<string, unknown>).state = 'active';
-        publishRuntimeMemoryCacheInvalidation({
-          kind: 'observation',
-          observationId,
-          namespace: memoryCallerInstance.namespace,
-        });
         if (pendingReplaces && scopedCallerForReplaces) {
           const isSelfReplacement = pendingReplaces.kind === 'observation' && pendingReplaces.id === observationId;
           if (!isSelfReplacement) {
@@ -3040,6 +3150,27 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 }
               } catch {
                 return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced observation');
+              }
+            } else if (
+              (pendingReplaces.scope && isMemoryScope(pendingReplaces.scope) && isSharedProjectionScope(pendingReplaces.scope))
+              || isSharedTargetScope
+            ) {
+              try {
+                // Single-op atomic shared supersede already verified and executed server-side in saveObservation.
+                const serverRetiredIds = (result as { retiredIds?: unknown }).retiredIds;
+                const supersedeConfirmedOnServer = Boolean(
+                  atomicSupersedeTargetId
+                  && Array.isArray(serverRetiredIds)
+                  && serverRetiredIds.includes(atomicSupersedeTargetId),
+                );
+                if (!supersedeConfirmedOnServer) {
+                  return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'shared supersede was not atomically confirmed by server');
+                }
+                await getContextStoreClient().run<number>('retireProcessedProjectionsByIds', [[pendingReplaces.id]]).catch(() => {});
+                await Promise.resolve(deleteMemory(pendingReplaces.id)).catch(() => false);
+                publishRuntimeMemoryCacheInvalidation({ kind: 'projection', projectionId: pendingReplaces.id, namespace: scopedCallerForReplaces.namespace });
+              } catch {
+                return error(MCP_ERROR_REASONS.INTERNAL_ERROR, 'failed to retire replaced shared projection');
               }
             } else {
               try {
@@ -5861,6 +5992,7 @@ const schemas = {
     turnId: z.string().optional().describe('Source turn/event id.'),
     idempotencyKey: z.string().optional().describe('Retry key.'),
     replacesRef: z.string().optional().describe('Optional observation or projection reference to delete atomically when replacing.'),
+    targetScope: z.enum(['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared']).optional().describe('Optional target scope; defaults to private user_private.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]: z.object({
     text: z.string().describe('Stable preference text.'),

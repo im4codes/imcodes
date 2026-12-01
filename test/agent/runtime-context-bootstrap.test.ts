@@ -836,18 +836,56 @@ describe('resolveTransportContextBootstrap', () => {
       projectId: 'github.com/acme/repo',
       userId: 'user-1',
     });
-    const sharedStartup = await buildTransportStartupMemory({
+    const unverifiedLocalSharedStartup = await buildTransportStartupMemory({
       scope: 'project_shared',
       projectId: 'github.com/acme/repo',
       enterpriseId: 'ent-1',
       workspaceId: 'ws-1',
     });
+    const sharedStartup = await buildTransportStartupMemory({
+      scope: 'project_shared',
+      projectId: 'github.com/acme/repo',
+      enterpriseId: 'ent-1',
+      workspaceId: 'ws-1',
+    }, {
+      remoteItems: [
+        {
+          id: 'proj-shared-ws1',
+          type: 'processed',
+          scope: 'project_shared',
+          projectId: 'github.com/acme/repo',
+          enterpriseId: 'ent-1',
+          workspaceId: 'ws-1',
+          projectionClass: 'recent_summary',
+          summary: 'Shared startup memory',
+          createdAt: now - 90,
+          updatedAt: now - 40,
+          hitCount: 0,
+        },
+        {
+          id: 'proj-shared-other-ws',
+          type: 'processed',
+          scope: 'project_shared',
+          projectId: 'github.com/acme/repo',
+          enterpriseId: 'ent-1',
+          workspaceId: 'ws-other',
+          projectionClass: 'recent_summary',
+          summary: 'Cross-workspace secret memory',
+          createdAt: now - 80,
+          updatedAt: now - 30,
+          hitCount: 0,
+        },
+      ],
+    });
 
     expect(personalStartup?.items).toHaveLength(1);
     expect(personalStartup?.items[0]?.summary).toContain('Personal');
     expect(personalStartup?.injectedText).toContain('reference only');
+    // Unverified local SQLite project_shared rows must never be trusted offline.
+    expect(unverifiedLocalSharedStartup?.items ?? []).toHaveLength(0);
     expect(sharedStartup?.items).toHaveLength(1);
     expect(sharedStartup?.items[0]?.summary).toContain('Shared');
+    expect(sharedStartup?.injectedText).not.toContain('Cross-workspace secret memory');
   });
   describe('a backend that never answers cannot hold the bootstrap', () => {
     /** Accepts the request and never replies; only the caller's abort signal ends it. */

@@ -18,6 +18,7 @@ import {
   SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL,
 } from '../../shared/shared-context-runtime-config.js';
 import { setTransportRelaySend } from './transport-relay.js';
+import { invalidateSharedMemoryAcl } from './shared-context-acl-state.js';
 import { cleanupPreviewRelaysForLink } from './preview-relay.js';
 import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
@@ -322,6 +323,11 @@ export function setServerLinkDisconnectSecurityHandler(handler: (() => void) | n
   serverLinkDisconnectSecurityHandler = handler;
 }
 function clearServerLinkSecurity(reason: string): void {
+  try {
+    invalidateSharedMemoryAcl();
+  } catch (err) {
+    logger.warn({ err, reason }, 'ServerLink: ACL state invalidation failed');
+  }
   try {
     serverLinkDisconnectSecurityHandler?.();
   } catch (err) {

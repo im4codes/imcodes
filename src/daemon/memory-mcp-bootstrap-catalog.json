@@ -87,6 +87,17 @@
           "replacesRef": {
             "description": "Optional observation or projection reference to delete atomically when replacing.",
             "type": "string"
+          },
+          "targetScope": {
+            "description": "Optional target scope; defaults to private user_private.",
+            "type": "string",
+            "enum": [
+              "user_private",
+              "personal",
+              "project_shared",
+              "workspace_shared",
+              "org_shared"
+            ]
           }
         },
         "required": [
@@ -1904,6 +1915,17 @@
           "replacesRef": {
             "description": "Optional observation or projection reference to delete atomically when replacing.",
             "type": "string"
+          },
+          "targetScope": {
+            "description": "Optional target scope; defaults to private user_private.",
+            "type": "string",
+            "enum": [
+              "user_private",
+              "personal",
+              "project_shared",
+              "workspace_shared",
+              "org_shared"
+            ]
           }
         },
         "required": [

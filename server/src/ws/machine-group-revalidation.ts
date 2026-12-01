@@ -2,12 +2,15 @@ import type { Database } from '../db/client.js';
 import { WsBridge } from './bridge.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { mutateMachineGroupAccess } from '../services/machine-group-invalidation.js';
+import { broadcastSharedContextAclInvalidated } from '../util/memory-delete.js';
 import type { MachineGroupInvalidationScope } from '../../../shared/machine-group-invalidation.js';
 import {
   collectMachineGroupScopeTeamIds,
   expandTeamWithAncestors,
+  expandTeamWithDescendants,
   isEffectiveTeamMembershipPluginActive,
 } from '../security/effective-team-membership.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 
 let podMachineGroupInvalidationEpoch = 0;
 
@@ -35,6 +38,54 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
     }
   }
   const revalidateStandard = isEffectiveTeamMembershipPluginActive();
+  const sharedContextInvalidations: Array<Promise<void>> = [];
+  if (scope.actorId) {
+    const scopeTeamIds = collectMachineGroupScopeTeamIds(scope);
+    if (scopeTeamIds.length > 0) {
+      const expandedAncestors = await expandTeamWithAncestors(db, scopeTeamIds).catch(() => scopeTeamIds);
+      const expandedDescendants = await expandTeamWithDescendants(
+        db,
+        [...new Set([...scopeTeamIds, ...expandedAncestors])],
+      ).catch(() => scopeTeamIds);
+      const pluginTargets = await getLoadedEnterpriseServerPlugin()?.resolveSharedContextAclInvalidationTargets?.(db, {
+        teamId: scopeTeamIds[0] ?? null,
+        teamIds: scopeTeamIds,
+        actorUserId: scope.actorId,
+        reason: 'enterprise_membership_changed',
+      }).catch(() => null);
+      const enterpriseTargets = Array.from(
+        new Set(
+          (pluginTargets?.enterpriseIds && pluginTargets.enterpriseIds.length > 0
+            ? pluginTargets.enterpriseIds
+            : expandedAncestors
+          ).map((id) => id.trim()).filter(Boolean),
+        ),
+      );
+      const hostTeamTargets = Array.from(
+        new Set([
+          ...scopeTeamIds,
+          ...expandedAncestors,
+          ...expandedDescendants,
+          ...(pluginTargets?.teamIds ?? []),
+        ].map((id) => id.trim()).filter(Boolean)),
+      );
+      const userTargets = [scope.actorId, ...(pluginTargets?.userIds ?? [])];
+      for (const enterpriseId of enterpriseTargets) {
+        sharedContextInvalidations.push(
+          broadcastSharedContextAclInvalidated(
+            db,
+            {
+              reason: 'enterprise_membership_changed',
+              enterpriseId,
+              actorUserId: scope.actorId,
+            },
+            userTargets,
+            hostTeamTargets,
+          ).catch(() => {}),
+        );
+      }
+    }
+  }
   await Promise.all([
     ...targets.map((serverId) => scope.actorId
       ? WsBridge.find(serverId)?.revalidateShareSocketsForUser(scope.actorId)
@@ -42,6 +93,7 @@ export async function applyMachineGroupInvalidation(db: Database, scope: Machine
     ...(revalidateStandard
       ? targets.map((serverId) => WsBridge.find(serverId)?.revalidateStandardBrowserSockets(scope.actorId, db))
       : []),
+    ...sharedContextInvalidations,
     globalTaskHub.handleMachineGroupInvalidation(db, scope),
   ]);
 }

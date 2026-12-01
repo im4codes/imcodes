@@ -290,11 +290,26 @@ describe('GET /api/memory/sources', () => {
   });
 
   it('does not allow team membership to authorize personal projection rows', async () => {
-    let projectionSql = '';
     const db = makeDb({
       queryOne: async <T>(sql: string) => {
         if (sql.toLowerCase().includes('from shared_context_projections')) {
-          projectionSql = sql;
+          return {
+            id: 'foreign-personal-proj',
+            server_id: serverId,
+            scope: 'personal',
+            enterprise_id: 'ent-1',
+            user_id: 'other-user',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-foreign'],
+            summary: 'Private note',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 123,
+          } as T;
+        }
+        if (sql.toLowerCase().includes('from team_members')) {
+          return { role: 'owner' } as T;
         }
         return null as T;
       },
@@ -303,7 +318,6 @@ describe('GET /api/memory/sources', () => {
 
     const res = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=foreign-personal-proj&projectId=repo-1`);
     expect(res.status).toBe(404);
-    expect(projectionSql).toContain("OR (scope <> 'personal' AND EXISTS");
   });
 
   it('proxies the request to the daemon and returns the response', async () => {

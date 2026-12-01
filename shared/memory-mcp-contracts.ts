@@ -695,6 +695,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       turnId: stringSchema('Optional source turn or event id to associate with the observation.'),
       idempotencyKey: stringSchema('Optional caller-stable key for safe retries of the same observation.'),
       replacesRef: stringSchema('Optional compact ref such as obs:abc123 or proj:abc123 to atomically delete/supersede when saving this observation.'),
+      targetScope: { type: 'string', enum: ['user_private', 'personal', 'project_shared', 'workspace_shared', 'org_shared'], description: 'Optional target scope; defaults to private user_private.' },
     }, ['content']),
     outputSchema: statusSchema,
   },

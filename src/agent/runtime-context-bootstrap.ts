@@ -44,6 +44,11 @@ import { projectionOwnerCache } from '../daemon/memory-projection-owner-cache.js
 import { matchesContextConsumerNamespace } from '../../shared/actionable-consumer-scope.js';
 import { isMemoryInjectionEnabled } from '../context/memory-injection-toggle.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
+import {
+  createSharedMemoryAclSignal,
+  getSharedMemoryAclEpoch,
+  isEnterpriseSharedScope,
+} from '../daemon/shared-context-acl-state.js';
 
 export interface TransportContextBootstrapInput {
   projectDir?: string;
@@ -364,15 +369,39 @@ async function buildTransportStartupMemoryForBootstrap(
   includeCloudSkillDocs = true,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
   const credentials = getSharedContextRuntimeCredentials();
-  const [remoteItems, cloudSkillDocsResult] = await Promise.all([
-    credentials
-      ? fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS }).catch(() => [])
-      : Promise.resolve([] as MemorySearchResultItem[]),
-    includeCloudSkillDocs
-      ? fetchTurnScopedCloudSkillDocs({ sessionId })
-      : Promise.resolve({ index: null, binding: undefined }),
-  ]);
-  return buildTransportStartupMemory(namespace, {
+  const acl = createSharedMemoryAclSignal();
+  let remoteStartupVerified = false;
+  let remoteItems: MemorySearchResultItem[] = [];
+  let cloudSkillDocsResult: { index: CloudSkillDocIndexResponse | null; binding?: CloudSkillDocsBinding } = {
+    index: null,
+    binding: undefined,
+  };
+  try {
+    const [fetchedRemote, fetchedDocs] = await Promise.all([
+      credentials
+        ? fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS })
+            .then((items) => {
+              if (acl.signal.aborted || getSharedMemoryAclEpoch() !== acl.epoch) return [];
+              remoteStartupVerified = true;
+              return items;
+            })
+            .catch(() => [])
+        : Promise.resolve([] as MemorySearchResultItem[]),
+      includeCloudSkillDocs
+        ? fetchTurnScopedCloudSkillDocs({ sessionId })
+        : Promise.resolve({ index: null, binding: undefined }),
+    ]);
+    if (!acl.signal.aborted && getSharedMemoryAclEpoch() === acl.epoch) {
+      remoteItems = fetchedRemote;
+      cloudSkillDocsResult = fetchedDocs;
+    }
+  } finally {
+    acl.cleanup();
+  }
+  const effectiveNamespace = isEnterpriseSharedScope(namespace.scope) && !remoteStartupVerified
+    ? { ...namespace, scope: 'personal' as const }
+    : namespace;
+  return buildTransportStartupMemory(effectiveNamespace, {
     projectDir,
     sessionId,
     providerId,
@@ -380,6 +409,7 @@ async function buildTransportStartupMemoryForBootstrap(
     trustedOwnerId,
     includeCloudSkillDocs,
     remoteItems,
+    expectedAclEpoch: acl.epoch,
     cloudSkillDocsIndex: cloudSkillDocsResult.index,
     ...(cloudSkillDocsResult.binding ? { cloudSkillDocsBinding: cloudSkillDocsResult.binding } : {}),
   });
@@ -401,6 +431,7 @@ export async function buildTransportStartupMemory(
     includeManagedSkills?: boolean;
     includeCloudSkillDocs?: boolean;
     remoteItems?: readonly MemorySearchResultItem[];
+    expectedAclEpoch?: number;
     cloudSkillDocsIndex?: CloudSkillDocIndexResponse | null;
     cloudSkillDocsBinding?: CloudSkillDocsBinding;
     turnOrigin?: CanonicalCloudTurnAuthority;
@@ -410,6 +441,7 @@ export async function buildTransportStartupMemory(
     const options = typeof limitOrOptions === 'number'
       ? { limit: limitOrOptions }
       : limitOrOptions;
+    const startAclEpoch = options.expectedAclEpoch ?? getSharedMemoryAclEpoch();
     const limit = options.limit ?? STARTUP_MEMORY_TOTAL_LIMIT;
     // Every startup-memory caller goes through here, including the first-
     // dispatch fallback that runs when the bootstrap produced nothing. With
@@ -417,15 +449,18 @@ export async function buildTransportStartupMemory(
     const managedSkillsOnly = options.managedSkillsOnly === true
       || !isMemoryDaemonEnabled()
       || !(await isMemoryInjectionEnabled(namespace).catch(() => true));
-    const remoteItems = managedSkillsOnly ? [] : (options.remoteItems ?? []).filter((item) => (
-      matchesContextConsumerNamespace({
-        scope: item.scope as ContextNamespace['scope'],
-        projectId: item.projectId,
-        ...(item.userId ? { userId: item.userId } : {}),
-        ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
-        ...(item.enterpriseId ? { enterpriseId: item.enterpriseId } : {}),
-      }, namespace)
-    ));
+    const isSharedNamespace = isEnterpriseSharedScope(namespace.scope);
+    const remoteItems = (managedSkillsOnly || getSharedMemoryAclEpoch() !== startAclEpoch)
+      ? []
+      : (options.remoteItems ?? []).filter((item) => (
+          matchesContextConsumerNamespace({
+            scope: item.scope as ContextNamespace['scope'],
+            projectId: item.projectId,
+            ...(item.userId ? { userId: item.userId } : {}),
+            ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
+            ...(item.enterpriseId ? { enterpriseId: item.enterpriseId } : {}),
+          }, namespace)
+        ));
     for (const item of remoteItems) {
       if (item.type === 'processed' && item.originServerId) {
         projectionOwnerCache.set(item.id, item.originServerId);
@@ -436,10 +471,12 @@ export async function buildTransportStartupMemory(
     // Startup memory selection runs in the context-store worker (bounded L3
     // RPC), off the daemon main thread; falls back to the in-process selection
     // when the worker is not warm so startup never blocks the post-ack dispatch.
-    const [processedItems, observationItems, cloudSkillDocsResult] = await Promise.all([
+    const [rawProcessedItems, rawObservationItems, cloudSkillDocsResult] = await Promise.all([
       managedSkillsOnly
         ? Promise.resolve([] as MemorySearchResultItem[])
-        : selectStartupMemoryForBootstrap(namespace, selectionOptions).catch(() => remoteItems),
+        : isSharedNamespace && remoteItems.length === 0
+          ? Promise.resolve([] as MemorySearchResultItem[])
+          : selectStartupMemoryForBootstrap(namespace, selectionOptions).catch(() => remoteItems),
       managedSkillsOnly
         ? Promise.resolve([] as MemorySearchResultItem[])
         : selectStartupObservationItems(namespace).catch(() => []),
@@ -455,8 +492,19 @@ export async function buildTransportStartupMemory(
             ...(options.turnOrigin ? { turnOrigin: options.turnOrigin } : {}),
           }),
     ]);
-    const cloudSkillDocsIndex = cloudSkillDocsResult.index;
-    const cloudSkillDocsBinding = cloudSkillDocsResult.binding;
+    const aclInvalidatedMidFlight = getSharedMemoryAclEpoch() !== startAclEpoch;
+    const processedItems = rawProcessedItems.filter((item) => {
+      if (aclInvalidatedMidFlight && (isEnterpriseSharedScope(item.scope) || remoteIds.has(item.id))) {
+        return false;
+      }
+      if (isSharedNamespace && !remoteIds.has(item.id)) {
+        return false;
+      }
+      return true;
+    });
+    const observationItems = rawObservationItems.filter((item) => !isEnterpriseSharedScope(item.scope));
+    const cloudSkillDocsIndex = aclInvalidatedMidFlight ? null : cloudSkillDocsResult.index;
+    const cloudSkillDocsBinding = aclInvalidatedMidFlight ? undefined : cloudSkillDocsResult.binding;
     const memoryById = new Map([...processedItems, ...observationItems].map((item) => [item.id, item]));
     const processedById = new Map(processedItems.map((item) => [item.id, item]));
     const skillCandidates = options.includeManagedSkills === false

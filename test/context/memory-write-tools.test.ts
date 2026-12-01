@@ -130,6 +130,105 @@ describe('memory MCP write tools', () => {
     expect(writeContextObservation).not.toHaveBeenCalled();
   });
 
+  it('routes explicit targetScope=project_shared to shared projection write & replication without tripping forbidden scope firewall', async () => {
+    const sharedCaller = createMemoryToolCaller({
+      userId: 'user-1',
+      sourceSessionName: 'deck_sub_worker',
+      sourceProjectName: 'proj',
+      sourceServerId: 'srv-1',
+      namespace: {
+        scope: 'personal',
+        projectId: 'github.com/acme/repo',
+        enterpriseId: 'ent-1',
+        workspaceId: 'ws-1',
+        userId: 'user-1',
+      },
+    });
+    const writeProcessedProjection = vi.fn((input) => ({
+      id: 'proj-shared-1',
+      namespace: input.namespace,
+      scope: input.namespace.scope,
+      class: input.class,
+      sourceEventIds: input.sourceEventIds,
+      summary: input.summary,
+      content: input.content,
+      createdAt: 100,
+      updatedAt: 100,
+      hitCount: 0,
+    }));
+    const replicateSharedProjection = vi.fn(async () => ({
+      replicatedNamespaces: 1,
+      replicatedProjections: 1,
+      acceptedIds: ['proj-shared-1'],
+      failures: [],
+    }));
+    const result = await saveObservation(
+      { content: 'Shared architectural decision', targetScope: 'project_shared', tags: ['arch'] },
+      sharedCaller,
+      {
+        writeProcessedProjection,
+        replicateSharedProjection,
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-1', token: 'tok-1' }),
+      },
+    );
+    expect(result).toMatchObject({ status: 'ok', projectionId: 'proj-shared-1', scope: 'project_shared', state: 'active' });
+    expect(writeProcessedProjection).toHaveBeenCalledWith(expect.objectContaining({
+      namespace: expect.objectContaining({
+        scope: 'project_shared',
+        projectId: 'github.com/acme/repo',
+        enterpriseId: 'ent-1',
+        workspaceId: 'ws-1',
+      }),
+    }));
+    expect(replicateSharedProjection).toHaveBeenCalledTimes(1);
+
+    // Offline / no-credentials shared save MUST fail closed and NEVER write local 'active' projection
+    const offlineWriteSpy = vi.fn();
+    const offline = await saveObservation(
+      { content: 'Offline shared attempt', targetScope: 'project_shared' },
+      sharedCaller,
+      {
+        writeProcessedProjection: offlineWriteSpy,
+        loadCredentials: async () => null,
+      },
+    );
+    expect(offline).toMatchObject({ status: 'error' });
+    expect(offlineWriteSpy).not.toHaveBeenCalled();
+
+    // Unconfirmed replication (acceptedIds omits id even with failures: []) must NOT fake ok/active
+    const unconfirmed = await saveObservation(
+      { content: 'Unconfirmed shared write', targetScope: 'project_shared' },
+      sharedCaller,
+      {
+        writeProcessedProjection,
+        replicateSharedProjection: vi.fn(async () => ({
+          replicatedNamespaces: 1,
+          replicatedProjections: 0,
+          acceptedIds: [],
+          failures: [],
+        })),
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-1', token: 'tok-1' }),
+      },
+    );
+    expect(unconfirmed).toMatchObject({ status: 'error' });
+
+    const denied = await saveObservation(
+      { content: 'Denied shared decision', targetScope: 'workspace_shared' },
+      sharedCaller,
+      {
+        writeProcessedProjection,
+        replicateSharedProjection: vi.fn(async () => ({
+          replicatedNamespaces: 0,
+          replicatedProjections: 0,
+          acceptedIds: [],
+          failures: [{ namespace: sharedCaller.namespace, error: '403 forbidden' }],
+        })),
+        loadCredentials: async () => ({ workerUrl: 'https://worker.example', serverId: 'srv-1', token: 'tok-1' }),
+      },
+    );
+    expect(denied).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+  });
+
   it('saves preferences through explicit observation writes without @pref parsing authority', async () => {
     const ensureContextNamespace = vi.fn(() => namespaceRow());
     const writeContextObservation = vi.fn((input) => observationRow({

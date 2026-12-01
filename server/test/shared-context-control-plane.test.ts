@@ -155,9 +155,17 @@ function makeMockDb() {
         const document = documents.get(version.document_id);
         return document && document.enterprise_id === params[2] ? ({ id: version.id } as T) : null;
       }
-      if (s.includes('select enterprise_id from shared_project_enrollments where id = $1')) {
+      if (
+        s.includes('select enterprise_id from shared_project_enrollments where id = $1')
+        || s.includes('select enterprise_id, canonical_repo_id, workspace_id, scope from shared_project_enrollments where id = $1')
+      ) {
         const enrollment = enrollments.get(params[0] as string);
-        return enrollment ? ({ enterprise_id: enrollment.enterprise_id } as T) : null;
+        return enrollment ? ({
+          enterprise_id: enrollment.enterprise_id,
+          canonical_repo_id: enrollment.canonical_repo_id,
+          workspace_id: enrollment.workspace_id,
+          scope: enrollment.scope,
+        } as T) : null;
       }
       if (s.includes('select allow_degraded_provider_support, allow_local_fallback, require_full_provider_support from shared_scope_policy_overrides where enrollment_id = $1')) {
         const override = policyOverrides.get(params[0] as string);

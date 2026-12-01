@@ -38,7 +38,8 @@ import { createMemoryConfigResolver, resolveMemoryConfigForNamespace, type Memor
 import { computeFingerprint } from '../../shared/memory-fingerprint.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
 import { incrementCounter } from '../util/metrics.js';
-import { redactSummaryPreservingPinned } from '../util/redact-with-pinned-region.js';
+import { redactSummaryPreservingPinned, stripPinnedNotesSection } from '../util/redact-with-pinned-region.js';
+import { redactSensitiveText } from '../util/redact-secrets.js';
 import { ensureProjectionEmbeddingForProjection } from './projection-embedding-maintenance.js';
 import { isMemoryDaemonEnabled, isMemoryDisabledError } from '../store/memory-daemon-switch.js';
 import { timelineEmitter } from '../daemon/timeline-emitter.js';
@@ -465,7 +466,9 @@ export class MaterializationCoordinator {
     const compressFn = this._compressor ?? compressWithSdk;
     let compression: CompressionResult;
     try {
-      const pinnedNotes = await collectPinnedNotesForNamespace(target.namespace);
+      const pinnedNotes = target.namespace.scope === 'personal'
+        ? await collectPinnedNotesForNamespace(target.namespace)
+        : [];
       if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
       compression = await compressFn({
         events,
@@ -731,13 +734,20 @@ export class MaterializationCoordinator {
       if (!isMemoryDaemonEnabled()) return this.pauseClaimedMaterializationJob(job.id);
     }
 
+    const sanitizedSummary = target.namespace.scope === 'personal'
+      ? compression.summary
+      : redactSensitiveText(
+          stripPinnedNotesSection(compression.summary),
+          memoryConfig.extraRedactPatterns,
+        );
+
     // Build the summary projection input (written atomically below).
     const summaryInput: WriteProcessedProjectionInput = {
       namespace: target.namespace,
       class: 'recent_summary',
       origin: 'chat_compacted',
       sourceEventIds,
-      summary: compression.summary,
+      summary: sanitizedSummary,
       content: {
         trigger,
         targetKind: target.kind,
@@ -762,7 +772,7 @@ export class MaterializationCoordinator {
     let durableInput: WriteProcessedProjectionInput | undefined;
     if (this.isSelfLearningEnabled()) {
       try {
-        durableInput = buildDurableProjectionInput(target.namespace, events, compression.summary, sourceEventIds, now);
+        durableInput = buildDurableProjectionInput(target.namespace, events, sanitizedSummary, sourceEventIds, now);
       } catch (error) {
         incrementCounter('mem.materialization.durable_projection_failed', { source: 'materializeTarget' });
         warnOncePerHour('mem.materialization.durable_projection_failed', { error: error instanceof Error ? error.message : String(error) });
@@ -1112,7 +1122,9 @@ export async function materializeMasterSummary(sessionName: string, namespace?: 
       ? archiveEvents.slice(0, 20).map((event) => `- [${event.eventType}] ${(event.content ?? '').replace(/\s+/g, ' ').slice(0, 240)}`)
       : ['- (none)']),
   ].join('\n');
-  const summary = redactSummaryPreservingPinned(rawSummary, effectiveMemoryConfig.extraRedactPatterns);
+  const summary = resolvedNamespace.scope === 'personal'
+    ? redactSummaryPreservingPinned(rawSummary, effectiveMemoryConfig.extraRedactPatterns)
+    : redactSensitiveText(stripPinnedNotesSection(rawSummary), effectiveMemoryConfig.extraRedactPatterns);
   const masterProjection = await client.run<ProcessedContextProjection>('writeProcessedProjection', [{
     id: `master:${computeFingerprint(`${namespaceKey}:${sessionName}`)}`,
     namespace: resolvedNamespace,
@@ -1179,8 +1191,10 @@ function buildDurableProjectionInput(
   sourceEventIds: string[],
   now: number,
 ): WriteProcessedProjectionInput | undefined {
-  const extracted = extractDurableSignalsFromSummary(summary);
-  const fallback = extractDurableSignalsFromEvents(events);
+  const allowPinnedNotes = namespace.scope === 'personal';
+  const normalizedSummary = allowPinnedNotes ? summary : stripPinnedNotesSection(summary);
+  const extracted = extractDurableSignalsFromSummary(normalizedSummary, { allowPinnedNotes });
+  const fallback = extractDurableSignalsFromEvents(events, { allowPreferences: allowPinnedNotes });
   const signals = {
     decisions: extracted.decisions.length > 0 ? extracted.decisions : fallback.decisions,
     constraints: extracted.constraints.length > 0 ? extracted.constraints : fallback.constraints,
@@ -1211,10 +1225,14 @@ function buildDurableProjectionInput(
   };
 }
 
-function extractDurableSignalsFromEvents(events: LocalContextEvent[]): DurableSignals {
+function extractDurableSignalsFromEvents(
+  events: LocalContextEvent[],
+  options: { allowPreferences?: boolean } = {},
+): DurableSignals {
+  const allowPreferences = options.allowPreferences !== false;
   const grouped = new Map<string, string[]>();
   for (const event of events) {
-    if (event.eventType !== 'decision' && event.eventType !== 'constraint' && event.eventType !== 'preference') continue;
+    if (event.eventType !== 'decision' && event.eventType !== 'constraint' && !(allowPreferences && event.eventType === 'preference')) continue;
     const content = event.content?.trim();
     if (!content) continue;
     const items = grouped.get(event.eventType) ?? [];
@@ -1235,7 +1253,10 @@ type DurableSignals = {
   preferences: string[];
 };
 
-function extractDurableSignalsFromSummary(summary: string): DurableSignals {
+function extractDurableSignalsFromSummary(
+  summary: string,
+  options: { allowPinnedNotes?: boolean } = {},
+): DurableSignals {
   const signals: DurableSignals = { decisions: [], constraints: [], preferences: [] };
 
   const decisionsSection = extractSummarySection(summary, 'Decisions')
@@ -1272,7 +1293,7 @@ function extractDurableSignalsFromSummary(summary: string): DurableSignals {
   // user-authored instructions that persist across sessions; decisions and
   // constraints have implementation-specific semantics the user didn't
   // necessarily intend.
-  const pinnedSection = extractSummarySection(summary, 'User-Pinned Notes');
+  const pinnedSection = options.allowPinnedNotes !== false ? extractSummarySection(summary, 'User-Pinned Notes') : null;
   if (pinnedSection) {
     const lines = pinnedSection
       .split('\n')

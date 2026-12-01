@@ -26,6 +26,7 @@ import { WsBridge } from '../ws/bridge.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { buildMemoryProjectionFallbackSource } from '../../../shared/memory-projection-source-fallback.js';
 import { cleanMemoryProjectId } from '../../../shared/memory-project-scope.js';
+import { verifySharedProjectionReadAccess } from '../util/shared-context-auth.js';
 import logger from '../util/logger.js';
 
 export const memoryRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -52,35 +53,44 @@ interface SharedProjectionSourceFallbackRow {
   created_at?: number | string | null;
 }
 
+type SharedProjectionSourceRowMeta = SharedProjectionSourceFallbackRow & {
+  scope?: string | null;
+  enterprise_id?: string | null;
+  workspace_id?: string | null;
+  user_id?: string | null;
+  project_id?: string | null;
+  status?: string | null;
+};
+
 async function loadAuthorizedProjectionSourceRow(
   db: Env['DB'],
-  input: { projectionId: string; userId: string; originServerId?: string; projectId: string },
-): Promise<SharedProjectionSourceFallbackRow | undefined> {
-  const params: unknown[] = [input.projectionId, input.userId];
+  input: { projectionId: string; userId: string; ownerUserId?: string; originServerId?: string; projectId: string },
+): Promise<SharedProjectionSourceRowMeta | undefined> {
+  const params: unknown[] = [input.projectionId, input.projectId];
+  const projectClause = 'AND project_id = $2';
   let serverClause = '';
   if (input.originServerId) {
     params.push(input.originServerId);
     serverClause = `AND server_id = $${params.length}`;
   }
-  params.push(input.projectId);
-  const projectClause = `AND project_id = $${params.length}`;
-  const row = await db.queryOne<SharedProjectionSourceFallbackRow>(
-    `SELECT id, server_id, source_event_ids_json, summary, content_json, origin, created_at
+  const row = await db.queryOne<SharedProjectionSourceRowMeta>(
+    `SELECT id, server_id, scope, enterprise_id, workspace_id, user_id, project_id, status,
+            source_event_ids_json, summary, content_json, origin, created_at
        FROM shared_context_projections
       WHERE id = $1
-        ${serverClause}
         ${projectClause}
-        AND ((scope = 'personal' AND user_id = $2)
-             OR (scope <> 'personal' AND EXISTS (
-               SELECT 1
-                 FROM team_members tm
-                WHERE tm.team_id = shared_context_projections.enterprise_id
-                  AND tm.user_id = $2
-             )))
+        ${serverClause}
       LIMIT 1`,
     params,
   );
-  return row?.id ? row : undefined;
+  if (!row?.id) return undefined;
+  const allowed = await verifySharedProjectionReadAccess(db, {
+    ownerUserId: input.ownerUserId ?? input.userId,
+    actorUserId: input.userId,
+    projectId: input.projectId,
+    forRawSources: true,
+  }, row);
+  return allowed ? row : undefined;
 }
 
 function parseJsonish(value: unknown): unknown {
@@ -179,33 +189,35 @@ memoryRoutes.get('/memory/projection-owner', requireAuth(), async (c) => {
   if (!projectId) {
     return c.json({ error: 'not_found' }, 404);
   }
-  const params: unknown[] = [projectionId, userId];
-  params.push(projectId);
-  const projectClause = `AND project_id = $${params.length}`;
-
-  // Single row lookup gated on user ownership. 404 vs 200-with-empty is
-  // intentional — see the spec scenario "caller cannot probe foreign
-  // projections": leaking existence creates an oracle for cross-user enum.
-  const row = await c.env.DB.queryOne<{ server_id: string }>(
-    `SELECT server_id
+  const row = await c.env.DB.queryOne<SharedProjectionSourceRowMeta>(
+    `SELECT id, server_id, scope, enterprise_id, workspace_id, user_id, project_id, status, origin
        FROM shared_context_projections
       WHERE id = $1
-        ${projectClause}
-        AND ((scope = 'personal' AND user_id = $2)
-             OR (scope <> 'personal' AND EXISTS (
-               SELECT 1
-                 FROM team_members tm
-                WHERE tm.team_id = shared_context_projections.enterprise_id
-                  AND tm.user_id = $2
-             )))
+        AND project_id = $2
       LIMIT 1`,
-    params,
+    [projectionId, projectId],
   );
 
   if (!row?.server_id) {
     return c.json({ error: 'not_found' }, 404);
   }
-  return c.json({ originServerId: row.server_id });
+  const allowed = await verifySharedProjectionReadAccess(c.env.DB, {
+    ownerUserId: authority.userId,
+    actorUserId: userId,
+    projectId,
+    forRawSources: true,
+  }, { ...row, id: row.id ?? projectionId });
+  if (!allowed) {
+    return c.json({ error: 'not_found' }, 404);
+  }
+  return c.json({
+    originServerId: row.server_id,
+    scope: row.scope ?? null,
+    enterpriseId: row.enterprise_id ?? null,
+    workspaceId: row.workspace_id ?? null,
+    userId: row.user_id ?? null,
+    projectId: row.project_id ?? null,
+  });
 });
 
 // ── pod-sticky memory/sources proxy ─────────────────────────────────────
@@ -236,12 +248,15 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
     return c.json({ error: 'forbidden', reason: access.reason }, 403);
   }
 
-  const projectionRow = await loadAuthorizedProjectionSourceRow(c.env.DB, {
+  const loadAuthorizedRow = () => loadAuthorizedProjectionSourceRow(c.env.DB, {
     projectionId,
     userId,
+    ownerUserId: authority.userId,
     originServerId: serverId,
     projectId,
   });
+
+  const projectionRow = await loadAuthorizedRow();
   if (!projectionRow) return c.json({ error: 'not_found' }, 404);
 
   const bridge = WsBridge.get(serverId);
@@ -256,7 +271,22 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
 
   const requestId = `mem-src-${randomUUID()}`;
   try {
-    const reply = await bridge.sendMemorySourcesRequest(requestId, projectionId, projectId, SOURCES_REQUEST_TIMEOUT_MS);
+    const reply = await bridge.sendMemorySourcesRequest(
+      requestId,
+      projectionId,
+      projectId,
+      SOURCES_REQUEST_TIMEOUT_MS,
+      {
+        expectedScope: projectionRow.scope ?? null,
+        expectedUserId: projectionRow.user_id ?? null,
+        expectedEnterpriseId: projectionRow.enterprise_id ?? null,
+        expectedWorkspaceId: projectionRow.workspace_id ?? null,
+      },
+    );
+    const reverifiedRow = await loadAuthorizedRow();
+    if (!reverifiedRow) {
+      return c.json({ error: 'not_found' }, 404);
+    }
     // Strip our internal correlation field before returning. The reply
     // already carries `status` / `projectionId` / `sourceEventCount` /
     // `sources` / `partial` / `originServerId` from the daemon handler.
@@ -266,7 +296,7 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
     // route's serverId IS the canonical origin (pod-sticky-routed here).
     payload.originServerId = serverId;
     payload.projectionId = projectionId;
-    const hydrated = await withProjectionFallback({ payload, projectionId, originServerId: serverId, row: projectionRow });
+    const hydrated = await withProjectionFallback({ payload, projectionId, originServerId: serverId, row: reverifiedRow });
     return c.json(hydrated);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -274,11 +304,15 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
       // Treat timeout the same as daemon offline so the MCP caller can
       // surface a recoverable error and try again later.
       logger.warn({ serverId, projectionId }, 'memory.get_sources timed out');
-      const fallback = buildProjectionFallbackPayload(projectionId, projectionRow, serverId);
+      const reverifiedRow = await loadAuthorizedRow();
+      if (!reverifiedRow) return c.json({ error: 'not_found' }, 404);
+      const fallback = buildProjectionFallbackPayload(projectionId, reverifiedRow, serverId);
       return fallback ? c.json(fallback) : c.json({ error: 'daemon_offline' }, 409);
     }
     if (message === 'daemon_offline' || message === 'daemon_disconnected' || message === 'daemon_error') {
-      const fallback = buildProjectionFallbackPayload(projectionId, projectionRow, serverId);
+      const reverifiedRow = await loadAuthorizedRow();
+      if (!reverifiedRow) return c.json({ error: 'not_found' }, 404);
+      const fallback = buildProjectionFallbackPayload(projectionId, reverifiedRow, serverId);
       return fallback ? c.json(fallback) : c.json({ error: 'daemon_offline' }, 409);
     }
     logger.warn({ serverId, projectionId, err: message }, 'memory.get_sources failed');

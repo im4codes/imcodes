@@ -3446,6 +3446,19 @@ export class WsBridge {
     return WsBridge.instances;
   }
 
+  static getEarliestConnectedDaemonAt(): number | null {
+    let earliest: number | null = null;
+    for (const bridge of WsBridge.getAll().values()) {
+      if (!bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      const connectedAt = bridge.daemonAuthenticatedAt;
+      if (connectedAt > 0 && (earliest === null || connectedAt < earliest)) {
+        earliest = connectedAt;
+      }
+    }
+    return earliest;
+  }
+
   timelineQueueStatsForTests(ws: WebSocket): { bytes: number; pending: number; pendingGaps: number } {
     return this.timelineQueues.get(ws)?.statsForTests() ?? { bytes: 0, pending: 0, pendingGaps: 0 };
   }
@@ -15362,7 +15375,18 @@ export class WsBridge {
    * correlated reply. Rejects with 'daemon_offline' when the WS is not
    * authenticated, 'timeout' on slow daemons.
    */
-  sendMemorySourcesRequest(requestId: string, projectionId: string, expectedProjectId: string, timeoutMs: number): Promise<Record<string, unknown>> {
+  sendMemorySourcesRequest(
+    requestId: string,
+    projectionId: string,
+    expectedProjectId: string,
+    timeoutMs: number,
+    expectedMeta?: {
+      expectedScope?: string | null;
+      expectedUserId?: string | null;
+      expectedEnterpriseId?: string | null;
+      expectedWorkspaceId?: string | null;
+    },
+  ): Promise<Record<string, unknown>> {
     if (!this.isDaemonConnected()) {
       return Promise.reject(new Error('daemon_offline'));
     }
@@ -15376,6 +15400,10 @@ export class WsBridge {
         // also tell it our expected serverId so its log can flag mis-
         // routing when present.
         expectedServerId: this.serverId,
+        ...(expectedMeta?.expectedScope ? { expectedScope: expectedMeta.expectedScope } : {}),
+        ...(expectedMeta?.expectedUserId ? { expectedUserId: expectedMeta.expectedUserId } : {}),
+        ...(expectedMeta?.expectedEnterpriseId ? { expectedEnterpriseId: expectedMeta.expectedEnterpriseId } : {}),
+        ...(expectedMeta?.expectedWorkspaceId ? { expectedWorkspaceId: expectedMeta.expectedWorkspaceId } : {}),
       }));
     });
   }
@@ -15836,6 +15864,47 @@ export class WsBridge {
       }
       send(bridge);
     }, excludeServerId);
+  }
+
+  static async broadcastToUserDaemons(
+    userId: string,
+    event: string,
+    data: unknown,
+  ): Promise<void> {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    await WsBridge.broadcastSessionIdentityUserPush(userId, (bridge) => {
+      bridge.sendToDaemon(serialized);
+    });
+  }
+
+  static broadcastToServerDaemons(
+    serverIds: Iterable<string>,
+    event: string,
+    data: unknown,
+  ): number {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    let sent = 0;
+    const seen = new Set<string>();
+    for (const serverId of serverIds) {
+      if (!serverId || seen.has(serverId)) continue;
+      seen.add(serverId);
+      const bridge = WsBridge.instances.get(serverId);
+      if (!bridge || !bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      try {
+        bridge.sendToDaemon(serialized);
+        sent += 1;
+      } catch (error) {
+        logger.warn({ err: error, serverId }, 'failed to broadcast event to server daemon');
+      }
+    }
+    return sent;
   }
 
   private static async broadcastSessionIdentityUserPush(

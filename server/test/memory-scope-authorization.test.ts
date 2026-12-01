@@ -223,7 +223,7 @@ describe('memory scope authorization and same-shape citation lookup', () => {
     expect(searchSql).toContain('exists ( select 1 from team_members');
     expect(searchSql).toContain("p.scope <> 'personal'");
     expect(searchSql).not.toContain("p.scope in ('project_shared', 'workspace_shared', 'org_shared')");
-    expect(searchSql).toContain('order by (p.updated_at + case when $7::boolean then least(coalesce(cc.cite_count, 0), 100) else 0 end) desc');
+    expect(searchSql).toMatch(/order by \(p\.updated_at \+ case when \$\d+::boolean then least\(coalesce\(cc\.cite_count, 0\), 100\) else 0 end\) desc/);
   });
 
   it('returns an empty envelope without querying for an empty search', async () => {

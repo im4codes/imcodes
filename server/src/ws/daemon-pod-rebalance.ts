@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { getPodIdentity } from '../util/pod-identity.js';
 import logger from '../util/logger.js';
@@ -5,6 +6,49 @@ import { WsBridge } from './bridge.js';
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
 export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
+
+/** PostgreSQL NOTIFY/LISTEN channel carrying shared_context.acl_invalidated broadcasts across pods. */
+export const SHARED_CONTEXT_ACL_NOTIFY_CHANNEL = 'imcodes_shared_context_acl_invalidated';
+
+const DEFAULT_ACL_POLL_MS = 1_000;
+const DEFAULT_ACL_RECEIVER_LEASE_MS = 300_000;
+const DEFAULT_ACL_RETENTION_MS = 900_000;
+const DB_NOW_MS_SQL = '(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint';
+
+export interface SharedContextAclPodNotification {
+  eventId?: string;
+  originPodId: string;
+  ts: number;
+  payload: Record<string, unknown>;
+  extraUserIds?: string[];
+  extraTeamIds?: string[];
+}
+
+const activeAclReceiversByDb = new WeakMap<object, Map<string, string>>();
+
+export function getActiveSharedContextAclReceiverIds(
+  db: object | null | undefined,
+  originPodId?: string,
+): string[] {
+  if (!db) return [];
+  const map = activeAclReceiversByDb.get(db);
+  if (!map) return [];
+  const out: string[] = [];
+  for (const [receiverId, podId] of map.entries()) {
+    if (!originPodId || podId === originPodId) {
+      out.push(receiverId);
+    }
+  }
+  return out;
+}
+
+function isMissingAclOutboxRelationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === '42P01') return true;
+  const msg = (err as { message?: unknown }).message;
+  return typeof msg === 'string' && /relation ["']?shared_context_acl_(?:receivers|invalidations)["']? does not exist/i.test(msg);
+}
 
 /** RFC 6455 Service Restart — triggers prompt, clean daemon reconnect without credential revocation. */
 export const DAEMON_REBALANCE_WS_CLOSE_CODE = 1012;
@@ -47,8 +91,15 @@ export interface DaemonPodRebalancerOptions {
   maxTrackedEntries?: number;
   connectTimeoutMs?: number;
   listenTimeoutMs?: number;
+  aclPollMs?: number;
   findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
   pgClientFactory?: (connectionString: string) => PgListenerClient;
+  deliverSharedContextAcl?: (
+    db: Database,
+    payload: Record<string, unknown>,
+    extraUserIds: string[],
+    extraTeamIds: string[],
+  ) => Promise<void> | void;
 }
 
 type QueryableDb = Pick<Database, 'query'>;
@@ -107,6 +158,7 @@ function recordBoundedTimestamp(
  * traffic for that server lands on Pod B.
  */
 export class DaemonPodRebalancer {
+  readonly aclReceiverId = randomUUID();
   private readonly getPodId: () => string;
   private readonly getNow: () => number;
   private readonly minConnectionAgeMs: number;
@@ -116,8 +168,15 @@ export class DaemonPodRebalancer {
   private readonly maxTrackedEntries: number;
   private readonly connectTimeoutMs: number;
   private readonly listenTimeoutMs: number;
+  private readonly aclPollMs: number;
   private readonly findBridge: (serverId: string) => RebalanceBridgeTarget | undefined;
   private readonly pgClientFactory?: (connectionString: string) => PgListenerClient;
+  private readonly deliverSharedContextAcl?: (
+    db: Database,
+    payload: Record<string, unknown>,
+    extraUserIds: string[],
+    extraTeamIds: string[],
+  ) => Promise<void> | void;
 
   private readonly publishCooldowns = new Map<string, number>();
   private readonly kickCooldowns = new Map<string, number>();
@@ -128,9 +187,15 @@ export class DaemonPodRebalancer {
   private pgListening = false;
   private connectionString: string | undefined;
   private db: QueryableDb | null = null;
+  private fullDb: Database | null = null;
   private listenerClient: PgListenerClient | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
+  private aclPollTimer: ReturnType<typeof setInterval> | null = null;
+  private aclPollInFlight: Promise<void> | null = null;
+  private aclPollAgain = false;
+  private aclBootCatchupFloorMs = 0;
+  private aclNextCleanupAt = 0;
 
   constructor(options?: DaemonPodRebalancerOptions) {
     this.getPodId = options?.podId ?? getPodIdentity;
@@ -142,8 +207,10 @@ export class DaemonPodRebalancer {
     this.maxTrackedEntries = options?.maxTrackedEntries ?? DEFAULT_MAX_TRACKED_ENTRIES;
     this.connectTimeoutMs = options?.connectTimeoutMs ?? DEFAULT_PG_CONNECT_TIMEOUT_MS;
     this.listenTimeoutMs = options?.listenTimeoutMs ?? DEFAULT_PG_LISTEN_TIMEOUT_MS;
+    this.aclPollMs = options?.aclPollMs ?? DEFAULT_ACL_POLL_MS;
     this.findBridge = options?.findBridge ?? ((serverId) => WsBridge.find(serverId));
     this.pgClientFactory = options?.pgClientFactory;
+    this.deliverSharedContextAcl = options?.deliverSharedContextAcl;
   }
 
   isPgListening(): boolean {
@@ -160,20 +227,54 @@ export class DaemonPodRebalancer {
 
   async start(connectionString?: string, db?: Database): Promise<void> {
     this.stopReconnectTimer();
+    this.stopAclPollTimer();
     const prevClient = this.listenerClient;
+    const prevDb = this.fullDb;
     this.listenerClient = null;
     this.startGeneration += 1;
     this.pgListening = false;
     this.connectionString = connectionString;
     this.db = db ?? null;
+    this.fullDb = db ?? null;
     this.running = true;
     this.reconnectAttempts = 0;
+    this.aclNextCleanupAt = 0;
     const gen = this.startGeneration;
+    if (prevDb && prevDb !== db) {
+      this.unregisterLocalReceiver(prevDb);
+    }
     if (prevClient) {
       await this.retireClient(prevClient);
     }
     if (!this.running || gen !== this.startGeneration || !isPostgresUrl(connectionString)) {
       return;
+    }
+    if (db && typeof db.execute === 'function' && typeof db.query === 'function') {
+      const preBootDaemon = WsBridge.getEarliestConnectedDaemonAt();
+      let recMap = activeAclReceiversByDb.get(db);
+      if (!recMap) {
+        recMap = new Map<string, string>();
+        activeAclReceiversByDb.set(db, recMap);
+      }
+      recMap.set(this.aclReceiverId, this.getPodId());
+      try {
+        await db.execute(
+          `INSERT INTO shared_context_acl_receivers (id, expires_at)
+           VALUES ($1, ${DB_NOW_MS_SQL} + $2)
+           ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+          [this.aclReceiverId, DEFAULT_ACL_RECEIVER_LEASE_MS],
+        );
+      } catch (err) {
+        if (!isMissingAclOutboxRelationError(err)) {
+          logger.warn({ err }, 'Shared-context ACL receiver registration failed');
+        }
+      }
+      const postRegisterDaemon = preBootDaemon ?? WsBridge.getEarliestConnectedDaemonAt();
+      this.aclBootCatchupFloorMs = postRegisterDaemon !== null
+        ? Math.max(0, postRegisterDaemon - 2_000)
+        : Number.MAX_SAFE_INTEGER;
+      this.startAclPollTimer(gen);
+      this.wakeSharedContextAclRecovery();
     }
     await this.connectPgListener(gen);
   }
@@ -182,12 +283,27 @@ export class DaemonPodRebalancer {
     this.running = false;
     this.startGeneration += 1;
     this.pgListening = false;
+    const stoppedDb = this.fullDb;
     this.connectionString = undefined;
     this.db = null;
+    this.fullDb = null;
     this.stopReconnectTimer();
+    this.stopAclPollTimer();
     const client = this.listenerClient;
     this.listenerClient = null;
     await this.retireClient(client);
+    await this.aclPollInFlight?.catch(() => {});
+    if (stoppedDb && typeof stoppedDb.execute === 'function') {
+      this.unregisterLocalReceiver(stoppedDb);
+      await stoppedDb.execute('DELETE FROM shared_context_acl_receivers WHERE id = $1', [this.aclReceiverId])
+        .catch((err) => {
+          if (!isMissingAclOutboxRelationError(err)) {
+            logger.warn({ err }, 'Failed to unregister shared-context ACL receiver');
+          }
+        });
+    } else if (stoppedDb) {
+      this.unregisterLocalReceiver(stoppedDb);
+    }
     this.publishCooldowns.clear();
     this.kickCooldowns.clear();
   }
@@ -301,6 +417,191 @@ export class DaemonPodRebalancer {
     return closed;
   }
 
+  /** Wake serialized recovery poll for missed `shared_context.acl_invalidated` outbox events. */
+  wakeSharedContextAclRecovery(): Promise<void> {
+    if (!this.running || !this.fullDb || !isPostgresUrl(this.connectionString)) {
+      return Promise.resolve();
+    }
+    if (this.aclPollInFlight) {
+      this.aclPollAgain = true;
+      return this.aclPollInFlight;
+    }
+    this.aclPollInFlight = this.pollSharedContextAclInvalidations()
+      .catch((err) => {
+        if (!isMissingAclOutboxRelationError(err)) {
+          logger.warn({ err }, 'Shared-context ACL outbox recovery poll failed');
+        }
+      })
+      .finally(() => {
+        this.aclPollInFlight = null;
+        if (this.aclPollAgain && this.running) {
+          this.aclPollAgain = false;
+          void this.wakeSharedContextAclRecovery();
+        }
+      });
+    return this.aclPollInFlight;
+  }
+
+  private unregisterLocalReceiver(db: object): void {
+    const recMap = activeAclReceiversByDb.get(db);
+    if (!recMap) return;
+    recMap.delete(this.aclReceiverId);
+    if (recMap.size === 0) activeAclReceiversByDb.delete(db);
+  }
+
+  private startAclPollTimer(gen: number): void {
+    this.stopAclPollTimer();
+    const intervalMs = Math.max(20, this.aclPollMs);
+    this.aclPollTimer = setInterval(() => {
+      if (!this.running || gen !== this.startGeneration) return;
+      void this.wakeSharedContextAclRecovery();
+    }, intervalMs);
+    this.aclPollTimer.unref?.();
+  }
+
+  private stopAclPollTimer(): void {
+    if (this.aclPollTimer) {
+      clearInterval(this.aclPollTimer);
+      this.aclPollTimer = null;
+    }
+  }
+
+  private async deliverEnvelope(
+    db: Database,
+    payload: Record<string, unknown>,
+    extraUserIds: string[],
+    extraTeamIds: string[],
+  ): Promise<void> {
+    const deliver = this.deliverSharedContextAcl ?? (async (targetDb, pl, users, teams) => {
+      const mod = await import('../util/memory-delete.js');
+      await mod.deliverSharedContextAclInvalidatedLocally(
+        targetDb,
+        pl as unknown as import('../util/memory-delete.js').SharedContextAclInvalidationBroadcastPayload,
+        users,
+        teams,
+      );
+    });
+    await deliver(db, payload, extraUserIds, extraTeamIds);
+  }
+
+  private async pollSharedContextAclInvalidations(): Promise<void> {
+    const db = this.fullDb;
+    if (!db || !this.running) return;
+
+    await db.execute(
+      `INSERT INTO shared_context_acl_receivers (id, expires_at)
+       VALUES ($1, ${DB_NOW_MS_SQL} + $2)
+       ON CONFLICT (id) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+      [this.aclReceiverId, DEFAULT_ACL_RECEIVER_LEASE_MS],
+    );
+
+    const pending = await db.query<{
+      id: string;
+      created_at: number;
+      payload_json: unknown;
+    }>(
+      `SELECT id, created_at, payload_json
+       FROM shared_context_acl_invalidations
+       WHERE (recipients @> ARRAY[$1]::text[] OR created_at >= $2)
+         AND NOT acknowledgements @> ARRAY[$1]::text[]
+       ORDER BY created_at ASC, id ASC
+       LIMIT 100`,
+      [this.aclReceiverId, this.aclBootCatchupFloorMs],
+    );
+
+    for (const row of pending) {
+      if (!this.running) return;
+      let parsed: Partial<SharedContextAclPodNotification> | null = null;
+      if (typeof row.payload_json === 'string') {
+        try {
+          parsed = JSON.parse(row.payload_json) as Partial<SharedContextAclPodNotification>;
+        } catch {
+          parsed = null;
+        }
+      } else if (row.payload_json && typeof row.payload_json === 'object') {
+        parsed = row.payload_json as Partial<SharedContextAclPodNotification>;
+      }
+
+      if (parsed && parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)) {
+        if (parsed.originPodId !== this.getPodId()) {
+          const extraUserIds = Array.isArray(parsed.extraUserIds)
+            ? parsed.extraUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            : [];
+          const extraTeamIds = Array.isArray(parsed.extraTeamIds)
+            ? parsed.extraTeamIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            : [];
+          await this.deliverEnvelope(db, parsed.payload, extraUserIds, extraTeamIds);
+        }
+      }
+
+      if (!this.running) return;
+      await db.execute(
+        `UPDATE shared_context_acl_invalidations
+         SET acknowledgements = array_append(acknowledgements, $2)
+         WHERE id = $1 AND NOT acknowledgements @> ARRAY[$2]::text[]`,
+        [row.id, this.aclReceiverId],
+      );
+    }
+
+    if (pending.length === 100) {
+      this.aclPollAgain = true;
+    }
+
+    const now = this.getNow();
+    if (now >= this.aclNextCleanupAt) {
+      this.aclNextCleanupAt = now + 60_000;
+      await db.execute(`DELETE FROM shared_context_acl_invalidations WHERE created_at < ${DB_NOW_MS_SQL} - $1`, [DEFAULT_ACL_RETENTION_MS]);
+      await db.execute(`DELETE FROM shared_context_acl_receivers WHERE expires_at < ${DB_NOW_MS_SQL} - $1`, [DEFAULT_ACL_RETENTION_MS]);
+    }
+  }
+
+  /**
+   * Process one PG NOTIFY payload for cross-pod `shared_context.acl_invalidated` delivery.
+   */
+  async handleSharedContextAclPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object') return false;
+    const candidate = parsed as Partial<SharedContextAclPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || !candidate.payload
+      || typeof candidate.payload !== 'object'
+      || Array.isArray(candidate.payload)
+    ) {
+      return false;
+    }
+    if (candidate.originPodId === this.getPodId()) {
+      return false;
+    }
+    if (typeof candidate.eventId === 'string' && candidate.eventId.length > 0 && this.fullDb) {
+      await this.wakeSharedContextAclRecovery();
+      return true;
+    }
+    const now = this.getNow();
+    if (now - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    if (!db) return false;
+    const extraUserIds = Array.isArray(candidate.extraUserIds)
+      ? candidate.extraUserIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+    const extraTeamIds = Array.isArray(candidate.extraTeamIds)
+      ? candidate.extraTeamIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+    await this.deliverEnvelope(db, candidate.payload, extraUserIds, extraTeamIds);
+    return true;
+  }
+
   private stopReconnectTimer(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -356,8 +657,14 @@ export class DaemonPodRebalancer {
 
       client.on('notification', (msg: { channel?: string; payload?: string }) => {
         if (!client || !this.isActiveClient(gen, client)) return;
-        if (msg.channel !== DAEMON_REBALANCE_NOTIFY_CHANNEL || !msg.payload) return;
-        this.handleNotificationPayload(msg.payload);
+        if (!msg.payload) return;
+        if (msg.channel === DAEMON_REBALANCE_NOTIFY_CHANNEL) {
+          this.handleNotificationPayload(msg.payload);
+        } else if (msg.channel === SHARED_CONTEXT_ACL_NOTIFY_CHANNEL) {
+          void this.handleSharedContextAclPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Shared-context ACL invalidation PG NOTIFY dispatch failed');
+          });
+        }
       });
 
       const onDisconnect = () => {
@@ -397,8 +704,19 @@ export class DaemonPodRebalancer {
         return;
       }
 
+      await withTimeout(
+        client.query(`LISTEN ${SHARED_CONTEXT_ACL_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'shared_context_acl_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
       this.pgListening = true;
       this.reconnectAttempts = 0;
+      void this.wakeSharedContextAclRecovery();
     } catch (err) {
       await this.retireClient(client);
       if (!this.running || gen !== this.startGeneration) {

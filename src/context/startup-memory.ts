@@ -9,6 +9,7 @@ import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { normalizeSummaryForFingerprint } from '../../shared/memory-fingerprint.js';
 import { MEMORY_DEFAULTS } from '../../shared/memory-defaults.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
+import { isReplicableSharedProjectionScope } from '../../shared/memory-scope.js';
 import type { ContextNamespaceRow, ContextObservationRow } from '../store/context-store.js';
 
 export const STARTUP_MEMORY_DURABLE_LIMIT = 20;
@@ -203,17 +204,22 @@ export function selectStartupMemoryItems(
   // the resulting summary is part of the project's history. Template-prompt
   // filtering is applied only on the recall/search paths.
 
-  const localDurable = searchLocalMemory({
-    namespace,
-    projectionClass: 'durable_memory_candidate',
-    limit: durableLimit,
-  }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed');
+  const allowLocalProcessed = !isReplicableSharedProjectionScope(namespace.scope);
+  const localDurable = allowLocalProcessed
+    ? searchLocalMemory({
+        namespace,
+        projectionClass: 'durable_memory_candidate',
+        limit: durableLimit,
+      }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed')
+    : [];
 
-  const localRecent = searchLocalMemory({
-    namespace,
-    projectionClass: 'recent_summary',
-    limit: recentLimit,
-  }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed');
+  const localRecent = allowLocalProcessed
+    ? searchLocalMemory({
+        namespace,
+        projectionClass: 'recent_summary',
+        limit: recentLimit,
+      }).items.filter((item): item is MemorySearchResultItem => item.type === 'processed')
+    : [];
   const extraItems = (options.extraItems ?? []).filter((item) => item.type === 'processed');
   const sortByUpdatedDesc = (a: MemorySearchResultItem, b: MemorySearchResultItem): number =>
     (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);

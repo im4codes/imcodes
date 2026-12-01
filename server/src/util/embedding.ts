@@ -77,15 +77,31 @@ export async function storeProjectionEmbedding(db: Database, projectionId: strin
   const embedding = await generateEmbedding(cleaned);
   if (!embedding) return;
 
-  await db.execute(
-    `INSERT INTO shared_context_embeddings (id, source_kind, source_id, embedding_model, embedding, created_at)
+  const upsertSql = `INSERT INTO shared_context_embeddings (id, source_kind, source_id, embedding_model, embedding, created_at)
      VALUES ($1, 'projection', $2, $3, $4, $5)
      ON CONFLICT (id) DO UPDATE SET
        embedding = excluded.embedding,
        embedding_model = excluded.embedding_model,
-       created_at = excluded.created_at`,
-    [`emb:${projectionId}`, projectionId, EMBEDDING_MODEL, embeddingToSql(embedding), Date.now()],
-  );
+       created_at = excluded.created_at`;
+  const upsertParams = [`emb:${projectionId}`, projectionId, EMBEDDING_MODEL, embeddingToSql(embedding), Date.now()];
+
+  if (typeof db.transaction === 'function') {
+    await db.transaction(async (tx) => {
+      const current = await tx.queryOne<{ status: string | null; summary: string }>(
+        `SELECT status, summary
+         FROM shared_context_projections
+         WHERE id = $1
+         FOR UPDATE`,
+        [projectionId],
+      );
+      if (!current || (current.status ?? 'active') !== 'active') return;
+      if (redactSensitiveText(current.summary) !== cleaned) return;
+      await tx.execute(upsertSql, upsertParams);
+    });
+    return;
+  }
+
+  await db.execute(upsertSql, upsertParams);
 }
 
 /**
@@ -97,7 +113,10 @@ export async function backfillEmbeddings(db: Database): Promise<number> {
     `SELECT p.id, p.summary
      FROM shared_context_projections p
      LEFT JOIN shared_context_embeddings e ON e.source_id = p.id AND e.source_kind = 'projection'
-     WHERE e.id IS NULL AND p.summary IS NOT NULL AND p.summary != ''
+     WHERE COALESCE(p.status, 'active') = 'active'
+       AND e.id IS NULL
+       AND p.summary IS NOT NULL
+       AND p.summary != ''
      LIMIT 500`,
   );
 

@@ -97,6 +97,8 @@ export const CONTEXT_STORE_L1_OPS = [
   'updateContextJob',
   'deleteStagedEventsByIds',
   'deleteTentativeProjections',
+  'retireProcessedProjectionsByIds',
+  'purgeSharedMemoryByScope',
   'writeProcessedProjection',
   'writeContextObservation',
   'updateContextObservationText',

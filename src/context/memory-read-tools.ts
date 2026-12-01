@@ -5,6 +5,7 @@ import { buildMemoryMcpSourceProvenance, type MemoryMcpSourceProvenance, type Me
 import { buildMemoryProjectionFallbackSource } from '../../shared/memory-projection-source-fallback.js';
 import { serializeContextNamespace } from './context-keys.js';
 import { LEGACY_DAEMON_LOCAL_USER_ID } from '../../shared/memory-namespace.js';
+import { isSharedProjectionScope } from '../../shared/memory-scope.js';
 import type {
   ArchiveSearchResult,
   ContextNamespaceRow,
@@ -276,7 +277,16 @@ function resolveGetSourcesInput(input: MemoryGetSourcesInput): { projectionId?: 
   return { projectionId, observationId };
 }
 
-export async function memoryGetSources(input: MemoryGetSourcesInput, caller: MemoryToolCaller): Promise<MemoryGetSourcesResult> {
+export interface MemoryGetSourcesDeps {
+  /** Must be true when orchestrator has verified server/cloud read+active+policy for shared projections. */
+  verifiedSharedSourceRead?: boolean;
+}
+
+export async function memoryGetSources(
+  input: MemoryGetSourcesInput,
+  caller: MemoryToolCaller,
+  deps: MemoryGetSourcesDeps = {},
+): Promise<MemoryGetSourcesResult> {
   const resolved = resolveGetSourcesInput(input);
   if (resolved.observationId && !resolved.projectionId) {
     return memoryGetObservationSources(resolved.observationId, caller);
@@ -286,6 +296,13 @@ export async function memoryGetSources(input: MemoryGetSourcesInput, caller: Mem
   const client = getContextStoreClient();
   const projection = await client.run<ProcessedContextProjection | undefined>('getProcessedProjectionById', [projectionId]);
   if (!projection) return { projectionId, sourceEventCount: 0, sources: [] };
+  const projectionStatus: string | undefined = (projection as ProcessedContextProjection & { status?: string }).status;
+  if (projectionStatus === 'archived' || projectionStatus === 'archived_dedup' || projectionStatus === 'deleted') {
+    return { projectionId, sourceEventCount: 0, sources: [] };
+  }
+  if (isSharedProjectionScope(projection.namespace.scope) && deps.verifiedSharedSourceRead !== true) {
+    return { projectionId, sourceEventCount: 0, sources: [] };
+  }
   if (!canAccessNamespace(projection.namespace, checkedCaller)) {
     // Fail closed and keep the response isomorphic with a missing projection.
     // Returning source counts here leaked whether another namespace had a

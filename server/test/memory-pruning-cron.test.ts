@@ -1,21 +1,20 @@
 /**
  * Tests for the cloud memory pruning cron handler.
  *
- * Verifies that memoryPruningCron deletes only archived projections
- * older than 90 days, leaving active and recently archived rows untouched.
+ * Verifies that memoryPruningCron strips expired 'archived' / 'superseded'
+ * projections (>90 days) into permanent lightweight 'deleted' tombstones
+ * without physically deleting rows or touching active/recently retired items.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
-
-// ── Mock DB ─────────────────────────────────────────────────────────────────
 
 interface ExecuteCall {
   sql: string;
   params: unknown[];
 }
 
-function makeMockDb(deletedCount = 0) {
+function makeMockDb(changedCount = 0) {
   const executeCalls: ExecuteCall[] = [];
 
   const db: Database = {
@@ -23,7 +22,7 @@ function makeMockDb(deletedCount = 0) {
     query: async () => [],
     execute: async (sql: string, params: unknown[] = []) => {
       executeCalls.push({ sql, params });
-      return { changes: deletedCount };
+      return { changes: changedCount };
     },
     exec: async () => {},
     close: async () => {},
@@ -49,14 +48,12 @@ function makeEnv(db: Database): Env {
   } as Env;
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
-
 describe('memoryPruningCron', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  it('deletes archived projections older than 90 days', async () => {
+  it('converts expired archived and superseded projections older than 90 days into permanent tombstones', async () => {
     const { db, executeCalls } = makeMockDb(3);
     const env = makeEnv(db);
 
@@ -64,22 +61,21 @@ describe('memoryPruningCron', () => {
     await memoryPruningCron(env);
 
     expect(executeCalls).toHaveLength(1);
-    const call = executeCalls[0];
+    const call = executeCalls[0]!;
+    const sql = call.sql.toLowerCase();
 
-    // Should target archived rows only
-    expect(call.sql.toLowerCase()).toContain("status = 'archived'");
-    expect(call.sql.toLowerCase()).toContain('delete from shared_context_projections');
+    expect(sql).toContain("status in ('archived', 'superseded')");
+    expect(sql).toContain("set status = 'deleted'");
+    expect(sql).not.toContain('delete from shared_context_projections');
 
-    // The cutoff param should be approximately now - 90 days
     const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
-    const cutoff = call.params[0] as number;
+    const cutoff = call.params[1] as number;
     const expectedCutoff = Date.now() - NINETY_DAYS_MS;
-    // Allow 5 seconds of clock drift
     expect(cutoff).toBeGreaterThan(expectedCutoff - 5000);
     expect(cutoff).toBeLessThanOrEqual(expectedCutoff + 5000);
   });
 
-  it('does not delete active projections', async () => {
+  it('does not touch active projections', async () => {
     const { db, executeCalls } = makeMockDb(0);
     const env = makeEnv(db);
 
@@ -87,14 +83,12 @@ describe('memoryPruningCron', () => {
     await memoryPruningCron(env);
 
     expect(executeCalls).toHaveLength(1);
-    const call = executeCalls[0];
-
-    // The SQL filters on status = 'archived', so active rows are never touched
-    expect(call.sql.toLowerCase()).toContain("status = 'archived'");
-    expect(call.sql.toLowerCase()).not.toContain("status = 'active'");
+    const sql = executeCalls[0]!.sql.toLowerCase();
+    expect(sql).toContain("status in ('archived', 'superseded')");
+    expect(sql).not.toContain("status = 'active'");
   });
 
-  it('does not delete recently archived projections', async () => {
+  it('does not expire recently retired projections', async () => {
     const { db, executeCalls } = makeMockDb(0);
     const env = makeEnv(db);
 
@@ -102,15 +96,9 @@ describe('memoryPruningCron', () => {
     await memoryPruningCron(env);
 
     expect(executeCalls).toHaveLength(1);
-    const call = executeCalls[0];
-
-    // The query uses updated_at < cutoff, so recently archived items (with
-    // updated_at close to now) are excluded.
-    expect(call.sql.toLowerCase()).toContain('updated_at');
-    const cutoff = call.params[0] as number;
-    // Cutoff should be in the past (90 days ago), not in the future
+    const call = executeCalls[0]!;
+    expect(call.sql.toLowerCase()).toContain('coalesce(retired_at, updated_at) < $2');
+    const cutoff = call.params[1] as number;
     expect(cutoff).toBeLessThan(Date.now());
-    // A recently archived row (e.g., today) has updated_at > cutoff, so it survives
-    expect(Date.now()).toBeGreaterThan(cutoff);
   });
 });

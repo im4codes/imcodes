@@ -1,6 +1,11 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-auth.js';
 import type { Env } from '../env.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  lookupExactSharedProjectEnrollment,
+  resolveAuthoritativeSharedNamespace,
+} from '../util/shared-context-auth.js';
 import { DAEMON_UPGRADE_FORCE_FIELD, DAEMON_UPGRADE_SOURCE } from '../../../shared/daemon-upgrade.js';
 import {
   getFullServersByUserId,
@@ -60,18 +65,25 @@ import {
   SHARED_CONTEXT_RUNTIME_CONFIG_MSG,
 } from '../../../shared/shared-context-runtime-config.js';
 import { searchSemanticMemoryView } from '../util/semantic-memory-view.js';
-import { deletePersonalMemoryProjection } from '../util/memory-delete.js';
+import {
+  broadcastSharedContextAclInvalidated,
+  deletePersonalMemoryProjection,
+  lockSharedProjectionsByIdsInOrder,
+  recordSharedContextAclInvalidation,
+  retireSharedContextProjectionInTx,
+  type RetireSharedContextProjectionOutcome,
+} from '../util/memory-delete.js';
 import { isMemoryNoiseSummary } from '../../../shared/memory-noise-patterns.js';
 import { MEMORY_ORIGINS } from '../../../shared/memory-origin.js';
 import { OBSERVATION_CLASSES } from '../../../shared/memory-observation.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
   SYNCED_PROJECTION_MEMORY_SCOPES,
-  type AuthoredContextScope,
   type SharedContextProjectionScope,
 } from '../../../shared/memory-scope.js';
 import { computeProjectionContentHash } from '../memory/citation.js';
 import { sanitizePostgresJson, PostgresJsonSafetyError } from '../../../shared/postgres-json-safe.js';
+import { sanitizeNonPersonalContentObject, sanitizeSharedText } from '../../../shared/shared-memory-sanitization.js';
 import logger from '../util/logger.js';
 import { SUPERVISION_USER_DEFAULT_PREF_KEY, parseSupervisorDefaultConfig, normalizeSupervisorDefaultConfig } from '../../../shared/supervision-config.js';
 import {
@@ -124,11 +136,18 @@ const processedProjectionSchema = z.object({
   content: z.record(z.string(), z.unknown()),
   createdAt: z.number(),
   updatedAt: z.number(),
+  supersedeTargetId: z.string().trim().min(1).optional(),
 });
 
 const processedReplicationSchema = z.object({
   namespace: processedProjectionSchema.shape.namespace,
   projections: z.array(processedProjectionSchema).min(1),
+});
+
+const sharedContextSupersedeSchema = z.object({
+  namespace: processedProjectionSchema.shape.namespace.optional(),
+  projection: processedProjectionSchema,
+  supersedeTargetId: z.string().trim().min(1),
 });
 
 const ownerPrivateRecordSchema = z.object({
@@ -177,6 +196,7 @@ const authoredContextQuerySchema = z.object({
 
 const namespaceResolutionSchema = z.object({
   canonicalRepoId: z.string().min(1),
+  workspaceId: z.string().min(1).optional(),
 });
 
 const runtimeConfigSchema = z.object({
@@ -971,7 +991,7 @@ serverRoutes.get('/:id/repo-callbacks/daemon', async (c) => {
  * The daemon calls this after processing a /bind command from a user in chat.
  */
 serverRoutes.post('/:id/bindings', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
   if (denied) return denied;
@@ -1006,7 +1026,7 @@ serverRoutes.post('/:id/bindings', async (c) => {
  * Body: { platform, channelId, botId }
  */
 serverRoutes.delete('/:id/bindings', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
   if (denied) return denied;
@@ -1036,54 +1056,194 @@ function stripPostgresNulBytes(text: string): string {
   return text.replace(/\u0000/g, '�');
 }
 
-serverRoutes.post('/:id/shared-context/processed', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+async function executeSharedContextProjectionReplication(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+  mode: 'batch' | 'supersede',
+): Promise<Response> {
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const access = await resolveDaemonSelfAccess(c, authed.auth);
   if (!access.ok) return access.response;
   const serverRow = authed.auth;
 
-  const body = await c.req.json().catch(() => null) as ProcessedContextReplicationBody | null;
-  const parsed = processedReplicationSchema.safeParse(body);
-  if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
+  const rawBody = await c.req.json().catch(() => null);
+  let projectionsInput: Array<z.infer<typeof processedProjectionSchema> & { supersedeTargetId?: string }>;
+  if (mode === 'supersede') {
+    const parsedSupersede = sharedContextSupersedeSchema.safeParse(rawBody);
+    if (!parsedSupersede.success) return c.json({ error: 'invalid_body' }, 400);
+    const { projection, supersedeTargetId } = parsedSupersede.data;
+    if (projection.namespace.scope === 'personal') {
+      return c.json({ error: 'forbidden', reason: 'shared_supersede_requires_shared_scope', projectionId: projection.id }, 403);
+    }
+    if (projection.supersedeTargetId && projection.supersedeTargetId !== supersedeTargetId) {
+      return c.json({ error: 'invalid_body', reason: 'supersede_target_mismatch', projectionId: projection.id }, 400);
+    }
+    if (supersedeTargetId === projection.id) {
+      return c.json({ error: 'cannot_supersede_self', projectionId: projection.id }, 400);
+    }
+    projectionsInput = [{ ...projection, supersedeTargetId }];
+  } else {
+    const parsed = processedReplicationSchema.safeParse(rawBody as ProcessedContextReplicationBody | null);
+    if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
+    const legacySupersedeItem = parsed.data.projections.find((projection) => Boolean(projection.supersedeTargetId));
+    if (legacySupersedeItem) {
+      return c.json({ error: 'atomic_supersede_endpoint_required', projectionId: legacySupersedeItem.id }, 400);
+    }
+    projectionsInput = parsed.data.projections;
+  }
 
-  // Reject personal-scope replication from participants or bare shared-host daemon tokens
-  // before any DB write so mixed batches cannot upsert partial owner-personal projections.
-  if (parsed.data.projections.some((projection) => projection.namespace.scope === 'personal')) {
-    if (access.authority.kind === 'participant') {
-      return c.json({ error: 'forbidden', reason: 'shared_participant_forbidden' }, 403);
-    }
-    if (access.authority.kind === 'absent' && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)) {
-      return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
-    }
+  // Reject personal-scope replication from participants, AND reject ANY replication from
+  // bare shared-host daemon tokens without turn authority, before any DB write.
+  if (access.authority.kind === 'absent' && await isSharedOrContributedServer(c.env.DB, serverRow.serverId)) {
+    return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
+  }
+  if (
+    access.authority.kind === 'participant'
+    && projectionsInput.some((projection) => projection.namespace.scope === 'personal')
+  ) {
+    return c.json({ error: 'forbidden', reason: 'shared_participant_forbidden' }, 403);
   }
 
   const now = Date.now();
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const verifiedActorUserId = access.authority.kind === 'participant'
+    ? access.authority.actorUserId
+    : serverRow.userId;
   let acceptedCount = 0;
-  const acceptedProjections: typeof parsed.data.projections = [];
-  for (const projection of parsed.data.projections) {
-    if (isMemoryNoiseSummary(projection.summary)) continue;
+  const acceptedProjections: Array<{ id: string; summary: string }> = [];
+  const retiredIds: string[] = [];
+  const atomicRetireInvalidations: Array<{
+    memoryId: string;
+    projectId: string;
+    scope: string;
+    enterpriseId: string | null;
+    workspaceId: string | null;
+    outboxEventId: string | null;
+  }> = [];
+
+  class AtomicSupersedeAbortError extends Error {
+    constructor(
+      readonly status: 403 | 404 | 409,
+      readonly body: { error: string },
+    ) {
+      super(body.error);
+    }
+  }
+
+  for (const projection of projectionsInput) {
+    if (isMemoryNoiseSummary(projection.summary)) {
+      if (mode === 'supersede') {
+        return c.json({ error: 'invalid_supersede_summary', projectionId: projection.id }, 400);
+      }
+      continue;
+    }
     const isPersonal = projection.namespace.scope === 'personal';
     if (isPersonal && projection.namespace.userId && projection.namespace.userId !== serverRow.userId) {
       return c.json({ error: 'namespace_user_mismatch', projectionId: projection.id }, 403);
     }
-    if (!isPersonal && projection.namespace.enterpriseId && projection.namespace.enterpriseId !== serverRow.teamId) {
-      return c.json({ error: 'namespace_enterprise_mismatch', projectionId: projection.id }, 403);
+
+    let safeEnterpriseId: string | null = null;
+    let safeWorkspaceId: string | null = null;
+    let safeScope = projection.namespace.scope;
+    let lockedEnrollmentId: string | null = null;
+    const safeUserId: string | null = isPersonal ? serverRow.userId : verifiedActorUserId;
+
+    if (!isPersonal) {
+      if (projection.namespace.enterpriseId && serverRow.teamId && projection.namespace.enterpriseId !== serverRow.teamId) {
+        return c.json({ error: 'namespace_enterprise_mismatch', projectionId: projection.id }, 403);
+      }
+      const resolvedNs = await resolveAuthoritativeSharedNamespace(c.env.DB, {
+        serverRow,
+        actorUserId: verifiedActorUserId,
+        canonicalRepoId: projection.namespace.projectId,
+        requestedEnterpriseId: projection.namespace.enterpriseId ?? null,
+        requestedWorkspaceId: projection.namespace.workspaceId ?? null,
+      });
+      if (resolvedNs.refused) {
+        return c.json({ error: 'forbidden', reason: 'shared_namespace_denied', projectionId: projection.id }, 403);
+      }
+      if (projection.namespace.enterpriseId && resolvedNs.enterpriseId && projection.namespace.enterpriseId !== resolvedNs.enterpriseId) {
+        return c.json({ error: 'namespace_enterprise_mismatch', projectionId: projection.id }, 403);
+      }
+      if (projection.namespace.enterpriseId && !resolvedNs.enterpriseId) {
+        return c.json({ error: 'namespace_enterprise_mismatch', projectionId: projection.id }, 403);
+      }
+
+      const authoritativeEnterpriseId = resolvedNs.enterpriseId;
+      if (resolvedNs.pluginHandled && !authoritativeEnterpriseId) {
+        return c.json({ error: 'forbidden', reason: 'shared_namespace_denied', projectionId: projection.id }, 403);
+      }
+      if (authoritativeEnterpriseId) {
+        // Without enterprise plugin or bound server.teamId, an unbound daemon (teamId === null)
+        // may write to an enterprise ONLY if the verified actor holds active team membership.
+        if (!resolvedNs.pluginHandled && !serverRow.teamId) {
+          const teamMember = await c.env.DB.queryOne<{ role: string }>(
+            'SELECT role FROM team_members WHERE team_id = $1 AND user_id = $2',
+            [authoritativeEnterpriseId, verifiedActorUserId],
+          );
+          if (!teamMember) {
+            return c.json({ error: 'forbidden', reason: 'shared_namespace_denied', projectionId: projection.id }, 403);
+          }
+        }
+
+        const enrollmentLookup = await lookupExactSharedProjectEnrollment(c.env.DB, {
+          enterpriseId: authoritativeEnterpriseId,
+          canonicalRepoId: projection.namespace.projectId,
+          requestedWorkspaceId: resolvedNs.workspaceId,
+          requestedScope: resolvedNs.scope ?? projection.namespace.scope,
+          allowSingleWorkspaceDiscovery: !resolvedNs.workspaceId && !projection.namespace.workspaceId,
+        });
+        const enrollment = enrollmentLookup.enrollment;
+        if (resolvedNs.pluginHandled && (!enrollment || enrollment.status !== 'active')) {
+          return c.json({ error: 'forbidden', reason: 'project_enrollment_inactive', projectionId: projection.id }, 403);
+        }
+        if (enrollmentLookup.hasAnyRepoEnrollment && (!enrollment || enrollment.status !== 'active')) {
+          return c.json({ error: 'forbidden', reason: 'project_enrollment_inactive', projectionId: projection.id }, 403);
+        }
+        if (enrollmentLookup.scopeMismatch) {
+          return c.json({ error: 'namespace_scope_mismatch', projectionId: projection.id }, 403);
+        }
+        if (resolvedNs.scope && enrollment && resolvedNs.scope !== enrollment.scope) {
+          return c.json({ error: 'namespace_scope_mismatch', projectionId: projection.id }, 403);
+        }
+        const authoritativeScope = enrollment?.scope ?? resolvedNs.scope;
+        if (authoritativeScope && projection.namespace.scope !== authoritativeScope) {
+          return c.json({ error: 'namespace_scope_mismatch', projectionId: projection.id }, 403);
+        }
+        safeScope = authoritativeScope ?? projection.namespace.scope;
+        safeEnterpriseId = enrollment?.enterprise_id ?? authoritativeEnterpriseId;
+        safeWorkspaceId = enrollment ? enrollment.workspace_id : resolvedNs.workspaceId;
+        lockedEnrollmentId = enrollment?.id ?? null;
+        if (projection.namespace.workspaceId && safeWorkspaceId && projection.namespace.workspaceId !== safeWorkspaceId) {
+          return c.json({ error: 'namespace_workspace_mismatch', projectionId: projection.id }, 403);
+        }
+        if (
+          projection.namespace.workspaceId
+          && !safeWorkspaceId
+          && (resolvedNs.pluginHandled || projection.namespace.scope === 'workspace_shared')
+        ) {
+          return c.json({ error: 'namespace_workspace_mismatch', projectionId: projection.id }, 403);
+        }
+      } else {
+        // OSS standalone shared-host participant mode (serverRow.teamId === null, no enterprise).
+        if (projection.namespace.workspaceId || projection.namespace.scope === 'workspace_shared') {
+          return c.json({ error: 'namespace_workspace_mismatch', projectionId: projection.id }, 403);
+        }
+        safeScope = resolvedNs.scope ?? projection.namespace.scope;
+        safeEnterpriseId = null;
+        safeWorkspaceId = null;
+      }
     }
-    const safeEnterpriseId = isPersonal ? null : (serverRow.teamId ?? projection.namespace.enterpriseId ?? null);
-    const safeWorkspaceId = isPersonal ? null : (projection.namespace.workspaceId ?? null);
-    const safeUserId = isPersonal
-      ? serverRow.userId
-      : (access.authority.kind === 'participant' && (!projection.namespace.userId || projection.namespace.userId === serverRow.userId)
-        ? access.authority.actorUserId
-        : (projection.namespace.userId ?? null));
+
     let safeContent: unknown;
     let safeSourceEventIds: unknown;
     let contentWasSanitized = false;
     try {
       const contentResult = sanitizePostgresJson(projection.content);
       const sourceEventIdsResult = sanitizePostgresJson(projection.sourceEventIds);
-      safeContent = contentResult.value;
+      safeContent = isPersonal
+        ? contentResult.value
+        : sanitizeNonPersonalContentObject(contentResult.value);
       safeSourceEventIds = sourceEventIdsResult.value;
       contentWasSanitized = contentResult.changed || sourceEventIdsResult.changed;
     } catch (error) {
@@ -1093,114 +1253,254 @@ serverRoutes.post('/:id/shared-context/processed', async (c) => {
       }
       throw error;
     }
-    const safeSummary = stripPostgresNulBytes(projection.summary);
+    const nulCleanedSummary = stripPostgresNulBytes(projection.summary);
+    const safeSummary = isPersonal ? nulCleanedSummary : sanitizeSharedText(nulCleanedSummary);
     if (safeSummary !== projection.summary) contentWasSanitized = true;
     if (contentWasSanitized) {
-      logger.warn({ projectionId: projection.id }, 'Sanitized NUL bytes from processed projection JSON');
+      logger.warn({ projectionId: projection.id }, 'Sanitized processed projection payload');
     }
     const contentHash = computeProjectionContentHash({
       summary: safeSummary,
       content: safeContent,
     });
-    // `id` is the table's global key and the daemon chooses it. The update half of the upsert may only touch a row this server (or, for
-    // a personal projection, this same user) already owns; without that a daemon that knows another user's projection id rewrote it.
-    let upsert: { changes: number };
+    // Lock ordering in one short tx: shared_context_projections FIRST, then shared_context_records.
+    // The WHERE guard prevents cross-tenant/cross-author overwrite AND resurrecting retired rows.
+    let outcome: 'accepted' | 'retired' | 'skipped' | 'forbidden' = 'skipped';
+    let forbiddenError: string | null = null;
+    let atomicRetireOutcome: RetireSharedContextProjectionOutcome | null = null;
+    let atomicOutboxEventId: string | null = null;
+    const runInTx = <T>(fn: (tx: typeof c.env.DB) => Promise<T>): Promise<T> =>
+      typeof c.env.DB.transaction === 'function' ? c.env.DB.transaction(fn) : fn(c.env.DB);
     try {
-      upsert = await c.env.DB.execute(
-      `INSERT INTO shared_context_projections (
-        id, server_id, scope, enterprise_id, workspace_id, user_id, project_id,
-        projection_class, source_event_ids_json, summary, content_json,
-        content_hash, origin, created_at, updated_at, replicated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12, $13, $14, $15, $16)
-      ON CONFLICT (id) DO UPDATE SET
-        scope = excluded.scope,
-        enterprise_id = excluded.enterprise_id,
-        workspace_id = excluded.workspace_id,
-        user_id = excluded.user_id,
-        project_id = excluded.project_id,
-        projection_class = excluded.projection_class,
-        source_event_ids_json = excluded.source_event_ids_json,
-        summary = excluded.summary,
-        content_json = excluded.content_json,
-        content_hash = excluded.content_hash,
-        origin = excluded.origin,
-        created_at = excluded.created_at,
-        updated_at = excluded.updated_at,
-        replicated_at = excluded.replicated_at
-      WHERE shared_context_projections.server_id = excluded.server_id
-         OR (excluded.scope = 'personal' AND shared_context_projections.scope = 'personal'
-             AND shared_context_projections.user_id = excluded.user_id)`,
-      [
-        projection.id,
-        serverRow.serverId,
-        projection.namespace.scope,
-        safeEnterpriseId,
-        safeWorkspaceId,
-        safeUserId,
-        projection.namespace.projectId,
-        projection.class,
-        JSON.stringify(safeSourceEventIds),
-        safeSummary,
-        JSON.stringify(safeContent),
-        contentHash,
-        projection.origin,
-        projection.createdAt,
-        projection.updatedAt,
-        now,
-      ],
-      );
+      outcome = await runInTx(async (tx) => {
+        if (!isPersonal && lockedEnrollmentId && safeEnterpriseId) {
+          const lockCheckSql = 'SELECT id, enterprise_id, workspace_id, scope, status FROM shared_project_enrollments WHERE enterprise_id = $1 AND canonical_repo_id = $2 FOR SHARE';
+          const enrRows = typeof tx.query === 'function'
+            ? await tx.query<{ id: string; scope: string; status: string }>(lockCheckSql, [safeEnterpriseId, projection.namespace.projectId])
+            : [];
+          const matchedLocked = enrRows.find((r) => r.id === lockedEnrollmentId)
+            ?? await tx.queryOne<{ id: string; scope: string; status: string }>(lockCheckSql, [safeEnterpriseId, projection.namespace.projectId]);
+          if (!matchedLocked || matchedLocked.id !== lockedEnrollmentId || matchedLocked.status !== 'active' || matchedLocked.scope !== safeScope) {
+            forbiddenError = 'project_enrollment_inactive';
+            return 'forbidden';
+          }
+        }
+        if (projection.supersedeTargetId) {
+          await lockSharedProjectionsByIdsInOrder(tx, [projection.id, projection.supersedeTargetId]);
+        }
+        if (!isPersonal && plugin?.authorizeSharedMemoryMutation) {
+          const decision = await plugin.authorizeSharedMemoryMutation(tx, {
+            userId: serverRow.userId,
+            actorUserId: verifiedActorUserId,
+            action: 'write',
+            scope: projection.namespace.scope,
+            enterpriseId: safeEnterpriseId,
+            workspaceId: safeWorkspaceId,
+            projectId: projection.namespace.projectId,
+            targetOwnerUserId: safeUserId,
+            origin: projection.origin,
+          });
+          if (!decision.allowed) {
+            forbiddenError = decision.error;
+            return 'forbidden';
+          }
+        }
+        const upsert = await tx.execute(
+          `INSERT INTO shared_context_projections (
+            id, server_id, scope, enterprise_id, workspace_id, user_id, project_id,
+            projection_class, source_event_ids_json, summary, content_json,
+            content_hash, origin, created_at, updated_at, replicated_at
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11::jsonb, $12, $13, $14, $15, $16)
+          ON CONFLICT (id) DO UPDATE SET
+            scope = excluded.scope,
+            enterprise_id = excluded.enterprise_id,
+            workspace_id = excluded.workspace_id,
+            user_id = excluded.user_id,
+            project_id = excluded.project_id,
+            projection_class = excluded.projection_class,
+            source_event_ids_json = excluded.source_event_ids_json,
+            summary = excluded.summary,
+            content_json = excluded.content_json,
+            content_hash = excluded.content_hash,
+            origin = excluded.origin,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            replicated_at = excluded.replicated_at
+          WHERE COALESCE(shared_context_projections.status, 'active') = 'active'
+            AND (
+              (excluded.scope = 'personal'
+                AND shared_context_projections.scope = 'personal'
+                AND shared_context_projections.user_id = excluded.user_id)
+              OR
+              (excluded.scope <> 'personal'
+                AND shared_context_projections.scope = excluded.scope
+                AND shared_context_projections.server_id = excluded.server_id
+                AND shared_context_projections.user_id IS NOT DISTINCT FROM excluded.user_id
+                AND shared_context_projections.enterprise_id IS NOT DISTINCT FROM excluded.enterprise_id
+                AND shared_context_projections.workspace_id IS NOT DISTINCT FROM excluded.workspace_id
+                AND shared_context_projections.project_id = excluded.project_id)
+            )`,
+          [
+            projection.id,
+            serverRow.serverId,
+            safeScope,
+            safeEnterpriseId,
+            safeWorkspaceId,
+            safeUserId,
+            projection.namespace.projectId,
+            projection.class,
+            JSON.stringify(safeSourceEventIds),
+            safeSummary,
+            JSON.stringify(safeContent),
+            contentHash,
+            projection.origin,
+            projection.createdAt,
+            projection.updatedAt,
+            now,
+          ],
+        );
+
+        if (upsert.changes === 0) {
+          const existing = await tx.queryOne<{
+            server_id: string;
+            scope: string;
+            enterprise_id: string | null;
+            workspace_id: string | null;
+            user_id: string | null;
+            status: string | null;
+          }>(
+            `SELECT server_id, scope, enterprise_id, workspace_id, user_id, status
+             FROM shared_context_projections
+             WHERE id = $1`,
+            [projection.id],
+          );
+          if (
+            existing
+            && (existing.status === 'archived' || existing.status === 'deleted' || existing.status === 'superseded')
+            && (existing.server_id === serverRow.serverId
+              || (isPersonal && existing.scope === 'personal' && existing.user_id === serverRow.userId)
+              || (!isPersonal && safeEnterpriseId && existing.enterprise_id === safeEnterpriseId))
+          ) {
+            return 'retired';
+          }
+          if (
+            !isPersonal
+            && existing
+            && (existing.status ?? 'active') === 'active'
+            && (!safeEnterpriseId || existing.enterprise_id === safeEnterpriseId)
+          ) {
+            forbiddenError = 'cross_author_overwrite_forbidden';
+            return 'forbidden';
+          }
+          return 'skipped';
+        }
+
+        if (projection.supersedeTargetId) {
+          const retireOutcome = await retireSharedContextProjectionInTx(tx, {
+            memoryId: projection.supersedeTargetId,
+            action: 'supersede',
+            supersededById: projection.id,
+            allowIdempotentSupersedeRetry: true,
+            reason: 'mcp_save_observation_replace',
+            actorUserId: verifiedActorUserId,
+            userId: serverRow.userId,
+            isParticipantDaemon: access.authority.kind === 'participant',
+          });
+          if (!retireOutcome.ok) {
+            throw new AtomicSupersedeAbortError(retireOutcome.status, retireOutcome.body);
+          }
+          atomicRetireOutcome = retireOutcome;
+          atomicOutboxEventId = await recordSharedContextAclInvalidation(tx, {
+            reason: 'memory_supersede',
+            memoryId: projection.supersedeTargetId,
+            projectId: retireOutcome.projectId,
+            scope: retireOutcome.scope,
+            enterpriseId: retireOutcome.enterpriseId,
+            workspaceId: retireOutcome.workspaceId,
+          }, [serverRow.userId, verifiedActorUserId]);
+        }
+        if (projection.class === 'durable_memory_candidate') {
+          await tx.execute(
+            `INSERT INTO shared_context_records (
+              id, projection_id, server_id, scope, enterprise_id, workspace_id, user_id, project_id,
+              record_class, summary, content_json, status, origin, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, 'candidate', $12, $13, $14)
+            ON CONFLICT (projection_id) DO UPDATE SET
+              scope = excluded.scope,
+              enterprise_id = excluded.enterprise_id,
+              workspace_id = excluded.workspace_id,
+              user_id = excluded.user_id,
+              project_id = excluded.project_id,
+              record_class = excluded.record_class,
+              summary = excluded.summary,
+              content_json = excluded.content_json,
+              origin = excluded.origin,
+              updated_at = excluded.updated_at
+            WHERE shared_context_records.server_id = excluded.server_id
+              AND shared_context_records.user_id IS NOT DISTINCT FROM excluded.user_id`,
+            [
+              `record:${projection.id}`,
+              projection.id,
+              serverRow.serverId,
+              safeScope,
+              safeEnterpriseId,
+              safeWorkspaceId,
+              safeUserId,
+              projection.namespace.projectId,
+              projection.class,
+              safeSummary,
+              JSON.stringify(safeContent),
+              projection.origin,
+              projection.createdAt,
+              projection.updatedAt,
+            ],
+          );
+        }
+        return 'accepted';
+      });
     } catch (error) {
-      logger.error({ projectionId: projection.id, error }, 'Processed projection persistence failed');
+      if (error instanceof AtomicSupersedeAbortError) {
+        return c.json({ ...error.body, projectionId: projection.id }, error.status);
+      }
+      logger.error({ projectionId: projection.id, error }, 'Processed projection replication failed');
       return c.json({ error: 'processed_replication_failed', projectionId: projection.id }, 503);
     }
-    if (upsert.changes === 0) continue; // an id that belongs to someone else: nothing written, nothing counted
-    acceptedCount += 1;
-    acceptedProjections.push(projection);
-
-    if (projection.class === 'durable_memory_candidate') {
-      try {
-        await c.env.DB.execute(
-        `INSERT INTO shared_context_records (
-          id, projection_id, server_id, scope, enterprise_id, workspace_id, user_id, project_id,
-          record_class, summary, content_json, status, origin, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, 'candidate', $12, $13, $14)
-        ON CONFLICT (projection_id) DO UPDATE SET
-          scope = excluded.scope,
-          enterprise_id = excluded.enterprise_id,
-          workspace_id = excluded.workspace_id,
-          user_id = excluded.user_id,
-          project_id = excluded.project_id,
-          record_class = excluded.record_class,
-          summary = excluded.summary,
-          content_json = excluded.content_json,
-          origin = excluded.origin,
-          updated_at = excluded.updated_at
-        WHERE shared_context_records.server_id = excluded.server_id`,
-        [
-          `record:${projection.id}`,
-          projection.id,
-          serverRow.serverId,
-          projection.namespace.scope,
-          safeEnterpriseId,
-          safeWorkspaceId,
-          safeUserId,
-          projection.namespace.projectId,
-          projection.class,
-          safeSummary,
-          JSON.stringify(safeContent),
-          projection.origin,
-          projection.createdAt,
-          projection.updatedAt,
-        ],
-        );
-      } catch (error) {
-        logger.error({ projectionId: projection.id, error }, 'Processed projection record persistence failed');
-        return c.json({ error: 'processed_replication_failed', projectionId: projection.id }, 503);
-      }
+    if (outcome === 'forbidden') {
+      return c.json({ error: forbiddenError ?? 'forbidden', projectionId: projection.id }, 403);
     }
+    if (outcome === 'retired') {
+      retiredIds.push(projection.id);
+      continue;
+    }
+    if (outcome === 'skipped') continue;
+    if (atomicRetireOutcome && (atomicRetireOutcome as RetireSharedContextProjectionOutcome & { ok: true }).ok) {
+      const okRetire = atomicRetireOutcome as Extract<RetireSharedContextProjectionOutcome, { ok: true }>;
+      retiredIds.push(projection.supersedeTargetId!);
+      atomicRetireInvalidations.push({
+        memoryId: projection.supersedeTargetId!,
+        projectId: okRetire.projectId,
+        scope: okRetire.scope,
+        enterpriseId: okRetire.enterpriseId,
+        workspaceId: okRetire.workspaceId,
+        outboxEventId: atomicOutboxEventId,
+      });
+    }
+    acceptedCount += 1;
+    acceptedProjections.push({ id: projection.id, summary: safeSummary });
   }
 
-  // Fire-and-forget: generate and store embeddings for replicated projections
+  for (const inv of atomicRetireInvalidations) {
+    await broadcastSharedContextAclInvalidated(c.env.DB, {
+      reason: 'memory_supersede',
+      memoryId: inv.memoryId,
+      projectId: inv.projectId,
+      scope: inv.scope,
+      enterpriseId: inv.enterpriseId,
+      workspaceId: inv.workspaceId,
+    }, [serverRow.userId, verifiedActorUserId], [], { preRecordedEventId: inv.outboxEventId });
+  }
+
+  // Fire-and-forget: generate and store embeddings for accepted active projections using sanitized summaries
   import('../util/embedding.js').then(({ storeProjectionEmbedding }) => {
     for (const projection of acceptedProjections) {
       if (projection.summary) {
@@ -1217,11 +1517,21 @@ serverRoutes.post('/:id/shared-context/processed', async (c) => {
     ok: true,
     replicatedAt: now,
     projectionCount: acceptedCount,
+    acceptedIds: acceptedProjections.map((p) => p.id),
+    retiredIds,
   });
-});
+}
+
+serverRoutes.post('/:id/shared-context/processed', (c) =>
+  executeSharedContextProjectionReplication(c, 'batch'),
+);
+
+serverRoutes.post('/:id/shared-context/supersede', (c) =>
+  executeSharedContextProjectionReplication(c, 'supersede'),
+);
 
 serverRoutes.post('/:id/shared-context/owner-private', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
   if (denied) return denied;
@@ -1284,7 +1594,7 @@ serverRoutes.post('/:id/shared-context/owner-private', async (c) => {
 });
 
 serverRoutes.post('/:id/shared-context/owner-private/search', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   // Reject explicit invalid/participant authority headers immediately; defer the DB-backed
   // shared-host check until after the empty-query fast path so blank searches never hit PostgreSQL.
@@ -1455,7 +1765,7 @@ serverRoutes.get('/:id/shared-context/personal-memory', requireAuth(), async (c)
 });
 
 serverRoutes.post('/:id/shared-context/authored-bindings', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const denied = await checkDaemonSelfAccess(c, authed.auth);
   if (denied) return denied;
@@ -1547,7 +1857,7 @@ serverRoutes.post('/:id/shared-context/authored-bindings', async (c) => {
 });
 
 serverRoutes.post('/:id/shared-context/resolve-namespace', async (c) => {
-  const authed = await authenticateDaemonServer(c, c.req.param('id'));
+  const authed = await authenticateDaemonServer(c, c.req.param('id') ?? null);
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const access = await resolveDaemonSelfAccess(c, authed.auth);
   if (!access.ok) return access.response;
@@ -1558,7 +1868,14 @@ serverRoutes.post('/:id/shared-context/resolve-namespace', async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
 
   const canonicalRepoId = parsed.data.canonicalRepoId.trim();
-  const enterpriseId = serverRow.teamId;
+  const actorUserId = access.authority.kind === 'participant' ? access.authority.actorUserId : serverRow.userId;
+  const resolvedNs = await resolveAuthoritativeSharedNamespace(c.env.DB, {
+    serverRow,
+    actorUserId,
+    canonicalRepoId,
+    requestedWorkspaceId: parsed.data.workspaceId ?? null,
+  });
+  const enterpriseId = resolvedNs.refused ? null : resolvedNs.enterpriseId;
   // Never expose owner personal projection existence/freshness to a participant or bare shared-host daemon.
   const personalLookupUserId = access.authority.kind === 'participant'
     ? access.authority.actorUserId
@@ -1583,21 +1900,23 @@ serverRoutes.post('/:id/shared-context/resolve-namespace', async (c) => {
       visibilityState: 'unenrolled',
       remoteProcessedFreshness: personalRemoteFreshness,
       retryExhausted: true,
-      diagnostics: ['server-no-enterprise', `remote-processed:${personalRemoteFreshness}`, 'remote-source:personal'],
+      atomicSupersedeSupported: true,
+      diagnostics: [
+        resolvedNs.refused ? 'shared-namespace-refused' : 'server-no-enterprise',
+        `remote-processed:${personalRemoteFreshness}`,
+        'remote-source:personal',
+      ],
     };
     return c.json(result);
   }
 
-  const enrollment = await c.env.DB.queryOne<{
-    id: string;
-    enterprise_id: string;
-    workspace_id: string | null;
-    scope: AuthoredContextScope;
-    status: 'active' | 'pending_removal' | 'removed';
-  }>(
-    'SELECT id, enterprise_id, workspace_id, scope, status FROM shared_project_enrollments WHERE enterprise_id = $1 AND canonical_repo_id = $2',
-    [enterpriseId, canonicalRepoId],
-  );
+  const { enrollment } = await lookupExactSharedProjectEnrollment(c.env.DB, {
+    enterpriseId,
+    canonicalRepoId,
+    requestedWorkspaceId: resolvedNs.workspaceId,
+    requestedScope: resolvedNs.scope ?? null,
+    allowSingleWorkspaceDiscovery: !resolvedNs.workspaceId,
+  });
   const remoteProjection = await c.env.DB.queryOne<{ id: string; updated_at: number }>(
     'SELECT id, updated_at FROM shared_context_projections WHERE enterprise_id = $1 AND project_id = $2 ORDER BY updated_at DESC LIMIT 1',
     [enterpriseId, canonicalRepoId],
@@ -1633,6 +1952,7 @@ serverRoutes.post('/:id/shared-context/resolve-namespace', async (c) => {
     // Return false when enrollment is active but remote is missing/stale (enables retry)
     // Return true when enrollment is inactive (no point retrying)
     retryExhausted: !isActive,
+    atomicSupersedeSupported: true,
     ...(policy ? {
       sharedPolicyOverride: {
         allowDegradedProvider: !!policy.allow_degraded_provider_support,

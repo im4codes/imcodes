@@ -172,6 +172,23 @@ function makeMockDb() {
         if (params[0] !== 'ent-1' || params[2] !== 'github.com/acme/repo') return [] as T[];
         return authoredBindingRows as T[];
       }
+      if (normalized.includes('from shared_context_projections where id = any($1::text[])')) {
+        const ids = (params[0] as string[]) ?? [];
+        if (ids.includes('shared-projection-1')) {
+          return [{
+            id: 'shared-projection-1',
+            server_id: 'srv-1',
+            scope: 'project_shared',
+            enterprise_id: 'ent-1',
+            workspace_id: 'ws-1',
+            user_id: 'user-1',
+            project_id: 'github.com/acme/repo',
+            status: 'active',
+            origin: 'chat_compacted',
+          }] as T[];
+        }
+        return [] as T[];
+      }
       if (normalized.includes("join shared_context_embeddings e on e.source_id = p.id and e.source_kind = 'projection'")) {
         if (normalized.includes("p.scope = 'personal'")) {
           return [
@@ -459,59 +476,94 @@ describe('shared-context processed remote route', () => {
     expect(recordRows[0].summary).toBe('decision with an embedded�NUL byte');
   });
 
-  it('sanitizes nested NULs before JSONB writes and hashes the persisted content', async () => {
+  it('sanitizes nested NULs before JSONB writes, enforces non-personal field whitelist, and hashes persisted content', async () => {
     const { db, projectionRows, recordRows } = makeMockDb();
     const app = new Hono<{ Bindings: Env }>();
     app.route('/api/server', serverRoutes);
-    const content = {
+    const personalContent = {
       nested: { text: 'a\u0000b', 'key\u0000': ['emoji 😀', 'literal\\u0000'] },
       list: [{ value: '\u0000' }],
     };
     const sourceEventIds = ['evt-1', 'evt\u0000-2'];
-    const response = await app.request('/api/server/srv-1/shared-context/processed', {
+    const personalResponse = await app.request('/api/server/srv-1/shared-context/processed', {
+      method: 'POST',
+      headers: { authorization: 'Bearer daemon-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
+        projections: [{
+          id: 'proj-nested-nul',
+          namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
+          class: 'durable_memory_candidate', origin: 'chat_compacted', sourceEventIds,
+          summary: 'nested NUL', content: personalContent, createdAt: 100, updatedAt: 110,
+        }],
+      }),
+    }, makeEnv(db));
+
+    const safePersonalContent = sanitizePostgresJson(personalContent).value;
+    const safeSourceEventIds = sanitizePostgresJson(sourceEventIds).value;
+    const persistedPersonal = projectionRows[0];
+    expect(personalResponse.status).toBe(200);
+    expect(persistedPersonal).toMatchObject({
+      source_event_ids_json: JSON.stringify(safeSourceEventIds),
+      content_json: JSON.stringify(safePersonalContent),
+      content_hash: computeProjectionContentHash({ summary: 'nested NUL', content: safePersonalContent }),
+    });
+    expect((persistedPersonal.content_json as string).includes('\u0000')).toBe(false);
+
+    // Non-personal projection strips arbitrary keys, invalid field types, pinned notes, and nested durableSignals.preferences
+    const sharedResponse = await app.request('/api/server/srv-1/shared-context/processed', {
       method: 'POST',
       headers: { authorization: 'Bearer daemon-token', 'content-type': 'application/json' },
       body: JSON.stringify({
         namespace: { scope: 'project_shared', projectId: 'github.com/acme/repo', enterpriseId: 'ent-1' },
         projections: [{
-          id: 'proj-nested-nul',
+          id: 'proj-shared-sanitized',
           namespace: { scope: 'project_shared', projectId: 'github.com/acme/repo', enterpriseId: 'ent-1' },
-          class: 'durable_memory_candidate', origin: 'chat_compacted', sourceEventIds,
-          summary: 'nested NUL', content, createdAt: 100, updatedAt: 110,
+          class: 'durable_memory_candidate',
+          origin: 'chat_compacted',
+          sourceEventIds,
+          summary: 'Team decision\n\n## User-Pinned Notes\nsecret personal note',
+          content: {
+            text: 12345,
+            summary: 'ok summary',
+            extraUnlisted: 'must-strip',
+            durableSignals: {
+              decisions: ['Use strict JSON\u0000checks'],
+              preferences: ['personal pref leak'],
+              extraNested: 'strip-me',
+            },
+          },
+          createdAt: 100,
+          updatedAt: 110,
         }],
       }),
     }, makeEnv(db));
-
-    const safeContent = sanitizePostgresJson(content).value;
-    const safeSourceEventIds = sanitizePostgresJson(sourceEventIds).value;
-    const persistedProjection = projectionRows[0];
-    const persistedRecord = recordRows[0];
-    expect(response.status).toBe(200);
-    expect(persistedProjection).toMatchObject({
-      source_event_ids_json: JSON.stringify(safeSourceEventIds),
-      content_json: JSON.stringify(safeContent),
-      content_hash: computeProjectionContentHash({ summary: 'nested NUL', content: safeContent }),
+    expect(sharedResponse.status).toBe(200);
+    const sharedPersisted = projectionRows[1];
+    expect(sharedPersisted.summary).toBe('Team decision');
+    const parsedSharedContent = JSON.parse(sharedPersisted.content_json as string) as Record<string, unknown>;
+    expect(parsedSharedContent).toEqual({
+      summary: 'ok summary',
+      durableSignals: { decisions: ['Use strict JSON\uFFFDchecks'], constraints: [] },
     });
-    expect(JSON.parse(persistedProjection.content_json as string)).toEqual(safeContent);
-    expect(JSON.parse(persistedRecord.content_json as string)).toEqual(safeContent);
-    expect((persistedProjection.content_json as string).includes('\u0000')).toBe(false);
+    expect(recordRows[1]?.summary).toBe('Team decision');
 
     // Replaying the same payload remains successful and produces the same hash.
     const replay = await app.request('/api/server/srv-1/shared-context/processed', {
       method: 'POST',
       headers: { authorization: 'Bearer daemon-token', 'content-type': 'application/json' },
       body: JSON.stringify({
-        namespace: { scope: 'project_shared', projectId: 'github.com/acme/repo', enterpriseId: 'ent-1' },
+        namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
         projections: [{
           id: 'proj-nested-nul',
-          namespace: { scope: 'project_shared', projectId: 'github.com/acme/repo', enterpriseId: 'ent-1' },
-          class: 'durable_memory_candidate', origin: 'chat_compacted', sourceEventIds, summary: 'nested NUL', content,
+          namespace: { scope: 'personal', projectId: 'github.com/acme/repo', userId: 'user-1' },
+          class: 'durable_memory_candidate', origin: 'chat_compacted', sourceEventIds, summary: 'nested NUL', content: personalContent,
           createdAt: 100, updatedAt: 110,
         }],
       }),
     }, makeEnv(db));
     expect(replay.status).toBe(200);
-    expect(projectionRows.at(-1)?.content_hash).toBe(persistedProjection.content_hash);
+    expect(projectionRows.at(-1)?.content_hash).toBe(persistedPersonal.content_hash);
   });
 
   it('turns a rejected projection write into a 503 and keeps the next request healthy', async () => {
@@ -883,6 +935,7 @@ describe('shared-context processed remote route', () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
+      atomicSupersedeSupported: true,
       namespace: {
         scope: 'project_shared',
         projectId: 'github.com/acme/repo',
@@ -931,6 +984,7 @@ describe('shared-context processed remote route', () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
+      atomicSupersedeSupported: true,
       namespace: null,
       canonicalRepoId: 'github.com/acme/repo',
       visibilityState: 'unenrolled',
@@ -1219,7 +1273,7 @@ describe('shared-context processed remote route', () => {
     expect(executeSql.some((sql) => sql.toLowerCase().includes('delete from shared_context_projections where id = $1'))).toBe(true);
   });
 
-  it('deletes enterprise shared memory for admins', async () => {
+  it('retires enterprise shared memory to a permanent tombstone for admins without hard deleting', async () => {
     const { db, executeSql } = makeMockDb();
     const app = new Hono<{ Bindings: Env }>();
     app.route('/api/shared-context', sharedContextRoutes);
@@ -1230,8 +1284,10 @@ describe('shared-context processed remote route', () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, id: 'shared-projection-1' });
+    expect(executeSql.some((sql) => sql.toLowerCase().includes('delete from shared_context_records'))).toBe(true);
     expect(executeSql.some((sql) => sql.toLowerCase().includes('delete from shared_context_embeddings'))).toBe(true);
-    expect(executeSql.some((sql) => sql.toLowerCase().includes('delete from shared_context_projections where id = $1'))).toBe(true);
+    expect(executeSql.some((sql) => sql.toLowerCase().replace(/\s+/g, ' ').includes("update shared_context_projections set status = 'deleted'"))).toBe(true);
+    expect(executeSql.some((sql) => sql.toLowerCase().includes('delete from shared_context_projections'))).toBe(false);
   });
 
 

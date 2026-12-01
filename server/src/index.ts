@@ -5,7 +5,11 @@ import {
   MachineGroupInvalidationRuntime,
   machineGroupInvalidationReady,
 } from './services/machine-group-invalidation.js';
-import { isEffectiveTeamMembershipPluginActive } from './security/effective-team-membership.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamMemberships,
+} from './security/effective-team-membership.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from './security/daemon-scope.js';
 import {
   applyMachineGroupInvalidation,
   failClosedMachineGroupConnections,
@@ -235,6 +239,11 @@ export function buildEnterpriseHostDeps(): EnterpriseHostDeps {
     revokeAccountEverywhere,
     pushEffectiveUserIdentityToOnlineDaemons: (db, userId) =>
       WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId),
+    resolveDaemonCallerAuthority,
+    daemonScopeFailure,
+    resolveEffectiveTeamMemberships,
+    broadcastToUserDaemons: (userId, event, data) =>
+      WsBridge.broadcastToUserDaemons(userId, event, data),
   };
 }
 

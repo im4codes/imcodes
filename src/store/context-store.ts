@@ -4810,6 +4810,148 @@ export function updateProcessedProjectionSummary(input: {
   }
 }
 
+const PURGEABLE_SHARED_SCOPES_SQL = "('project_shared', 'workspace_shared', 'org_shared')";
+
+function deleteObservationsByIdsForDb(database: DatabaseSyncInstance, observationIds: readonly string[]): number {
+  const uniqueIds = Array.from(new Set(observationIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  database.prepare(`DELETE FROM observation_promotion_audit WHERE observation_id IN (${placeholders})`).run(...uniqueIds);
+  const deleted = database.prepare(`DELETE FROM context_observations WHERE id IN (${placeholders})`).run(...uniqueIds) as { changes?: number };
+  return deleted.changes ?? 0;
+}
+
+export function retireProcessedProjectionsByIds(projectionIds: readonly string[]): number {
+  const uniqueIds = Array.from(new Set(projectionIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return 0;
+  clearPanelReadCache();
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'retireProcessedProjectionsByIds', () => {
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    const obsRows = database
+      .prepare(`SELECT id FROM context_observations WHERE projection_id IN (${placeholders})`)
+      .all(...uniqueIds) as Array<{ id: string }>;
+    deleteObservationsByIdsForDb(database, obsRows.map((row) => row.id));
+    const deleted = database.prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`).run(...uniqueIds) as { changes?: number };
+    removeProjectionIdsFromReplicationState(database, uniqueIds);
+    return deleted.changes ?? 0;
+  });
+}
+
+export interface PurgeSharedMemoryByScopeInput {
+  scope?: string | null;
+  enterpriseId?: string | null;
+  workspaceId?: string | null;
+  projectId?: string | null;
+  actorUserId?: string | null;
+}
+
+export interface PurgeSharedMemoryByScopeResult {
+  deletedProjections: number;
+  deletedObservations: number;
+}
+
+function normalizePurgeFilterValue(value?: string | null): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Purge cached shared processed projections and shared observations matching a
+ * scope/container/actor ACL invalidation filter. Never deletes owner-private
+ * (`personal` or `user_private`) rows or non-matching workspaces/projects/users.
+ */
+export function purgeSharedMemoryByScope(input: PurgeSharedMemoryByScopeInput): PurgeSharedMemoryByScopeResult {
+  const scope = normalizePurgeFilterValue(input.scope);
+  const enterpriseId = normalizePurgeFilterValue(input.enterpriseId);
+  const hasWorkspaceId = Object.prototype.hasOwnProperty.call(input, 'workspaceId') && input.workspaceId !== undefined;
+  const workspaceId = hasWorkspaceId ? normalizePurgeFilterValue(input.workspaceId) : undefined;
+  const projectId = normalizePurgeFilterValue(input.projectId);
+  const actorUserId = normalizePurgeFilterValue(input.actorUserId);
+
+  // Fail closed against wiping personal/user_private or empty wildcard calls.
+  if (scope && scope !== 'project_shared' && scope !== 'workspace_shared' && scope !== 'org_shared') {
+    return { deletedProjections: 0, deletedObservations: 0 };
+  }
+  if (!scope && !enterpriseId && !hasWorkspaceId && !projectId && !actorUserId) {
+    return { deletedProjections: 0, deletedObservations: 0 };
+  }
+
+  clearPanelReadCache();
+  const database = ensureDb();
+  return runImmediateWithBusyRetry(database, 'purgeSharedMemoryByScope', () => {
+    const projClauses = [`scope IN ${PURGEABLE_SHARED_SCOPES_SQL}`];
+    const projParams: string[] = [];
+    if (scope) { projClauses.push('scope = ?'); projParams.push(scope); }
+    if (enterpriseId) { projClauses.push('enterprise_id = ?'); projParams.push(enterpriseId); }
+    if (hasWorkspaceId) {
+      if (workspaceId === null) {
+        projClauses.push('workspace_id IS NULL');
+      } else if (workspaceId) {
+        projClauses.push('workspace_id = ?');
+        projParams.push(workspaceId);
+      }
+    }
+    if (projectId) { projClauses.push('project_id = ?'); projParams.push(projectId); }
+    if (actorUserId) { projClauses.push('user_id = ?'); projParams.push(actorUserId); }
+
+    const projRows = database
+      .prepare(`SELECT id FROM context_processed_local WHERE ${projClauses.join(' AND ')}`)
+      .all(...projParams) as Array<{ id: string }>;
+    const projIds = projRows.map((row) => row.id);
+
+    const obsClauses = [
+      `o.scope IN ${PURGEABLE_SHARED_SCOPES_SQL}`,
+      `ns.scope IN ${PURGEABLE_SHARED_SCOPES_SQL}`,
+    ];
+    const obsParams: string[] = [];
+    if (scope) { obsClauses.push('o.scope = ?'); obsParams.push(scope); }
+    if (enterpriseId) { obsClauses.push('ns.org_id = ?'); obsParams.push(enterpriseId); }
+    if (hasWorkspaceId) {
+      if (workspaceId === null) {
+        obsClauses.push('ns.workspace_id IS NULL');
+      } else if (workspaceId) {
+        obsClauses.push('ns.workspace_id = ?');
+        obsParams.push(workspaceId);
+      }
+    }
+    if (projectId) { obsClauses.push('ns.project_id = ?'); obsParams.push(projectId); }
+    if (actorUserId) { obsClauses.push('ns.user_id = ?'); obsParams.push(actorUserId); }
+
+    const matchedObsRows = database
+      .prepare(`
+        SELECT o.id
+        FROM context_observations o
+        JOIN context_namespaces ns ON ns.id = o.namespace_id
+        WHERE ${obsClauses.join(' AND ')}
+      `)
+      .all(...obsParams) as Array<{ id: string }>;
+    const linkedObsRows = projIds.length > 0
+      ? (database
+          .prepare(`SELECT id FROM context_observations WHERE scope IN ${PURGEABLE_SHARED_SCOPES_SQL} AND projection_id IN (${projIds.map(() => '?').join(', ')})`)
+          .all(...projIds) as Array<{ id: string }>)
+      : [];
+
+    const deletedObservations = deleteObservationsByIdsForDb(database, [
+      ...matchedObsRows.map((row) => row.id),
+      ...linkedObsRows.map((row) => row.id),
+    ]);
+
+    let deletedProjections = 0;
+    if (projIds.length > 0) {
+      const placeholders = projIds.map(() => '?').join(', ');
+      const deleted = database
+        .prepare(`DELETE FROM context_processed_local WHERE id IN (${placeholders})`)
+        .run(...projIds) as { changes?: number };
+      deletedProjections = deleted.changes ?? 0;
+      removeProjectionIdsFromReplicationState(database, projIds);
+    }
+
+    return { deletedProjections, deletedObservations };
+  });
+}
+
 export function promoteContextObservation(input: {
   observationId: string;
   actorId: string;

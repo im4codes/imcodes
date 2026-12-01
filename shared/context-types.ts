@@ -24,6 +24,8 @@ export interface RepositoryAlias {
   aliasKey: string;
   canonicalKey: string;
   reason: 'ssh-https-equivalent' | 'explicit-migration' | 'local-fallback';
+  /** Resolved canonical host (including non-default port) when alias was resolved via SSH config. */
+  resolvedAliasHost?: string;
   createdAt?: number;
 }
 
@@ -51,6 +53,7 @@ export interface SharedContextNamespaceResolution {
   visibilityState: 'active' | 'pending_removal' | 'removed' | 'unenrolled';
   remoteProcessedFreshness: ContextFreshness;
   retryExhausted: boolean;
+  atomicSupersedeSupported?: boolean;
   sharedPolicyOverride?: SharedScopePolicyOverride;
   diagnostics: string[];
 }
@@ -408,6 +411,11 @@ export interface ContextMemoryView {
 
 export interface ProcessedContextReplicationBody {
   namespace: ContextNamespace;
-  projections: Array<Omit<ProcessedContextProjection, 'class'> & { class: ReplicableProcessedContextClass }>;
+  projections: Array<
+    Omit<ProcessedContextProjection, 'class'> & {
+      class: ReplicableProcessedContextClass;
+      supersedeTargetId?: string;
+    }
+  >;
 }
 import type { TransportAttachment } from './transport-attachments.js';
