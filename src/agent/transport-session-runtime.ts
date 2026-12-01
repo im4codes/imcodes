@@ -5653,6 +5653,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         description: this._description,
         systemPrompt: this._systemPrompt,
         identityPrompt: this.resolveCurrentTurnIdentityPrompt(),
+        ...(this._identityPlainPrompt !== undefined ? { plainIdentityPrompt: this._identityPlainPrompt } : {}),
         suppressMcpMemorySearchGuidance: false,
         suppressAgentProgressGuidance: false,
         suppressFilePathReportingGuidance: false,

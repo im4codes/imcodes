@@ -55,6 +55,7 @@ const AUDIT_CONVERGENCE_SYSTEM_CONTRACT = buildAuditConvergenceContract();
 const TASK_PAIR_SYSTEM_CONTRACT = buildTaskPairMarkerContract().replace(SSH_TARGET_ROUTING_GUIDANCE, '');
 import type { SessionRecord } from '../store/session-store.js';
 import { identitySpanForSegment, joinSpanned } from './priority-preserving-context-cap.js';
+import { stripProtectedCloudDocsFromUserIdentity } from '../../shared/session-identity-strip.js';
 
 export interface TransportRuntimeAssemblyInput {
   userMessage: string;
@@ -69,6 +70,8 @@ export interface TransportRuntimeAssemblyInput {
   description?: string;
   /** Resolved deterministic user/project/session Agent identity contract. */
   identityPrompt?: string;
+  /** Non-protected baseline identity for fail-closed default dispatch payloads. */
+  plainIdentityPrompt?: string;
   systemPrompt?: string;
   suppressMcpMemorySearchGuidance?: boolean;
   suppressAgentProgressGuidance?: boolean;
@@ -246,50 +249,60 @@ export function dispatchSharedContextSend(
 ): Promise<DispatchSharedContextSendResult> {
   const flags = options?.flags ?? getSharedContextCutoverFlags();
   return resolveTransportRuntimeAssemblyInput(input, options).then(async (resolvedInput) => {
+    const plainIdentity = resolvedInput.plainIdentityPrompt !== undefined
+      ? (resolvedInput.plainIdentityPrompt.trim() || undefined)
+      : (resolvedInput.identityPrompt
+          ? (stripProtectedCloudDocsFromUserIdentity(resolvedInput.identityPrompt).stripped.trim() || undefined)
+          : undefined);
+    const defaultPlainInput: typeof resolvedInput = plainIdentity === resolvedInput.identityPrompt
+      ? resolvedInput
+      : { ...resolvedInput, identityPrompt: plainIdentity };
+
     const registerRebuilder = (
       targetPayload: ProviderContextPayload,
-      payloadInput: typeof resolvedInput,
+      state: { bakedInput: typeof resolvedInput; candidateInput: typeof resolvedInput },
     ): ProviderContextPayload => {
       if (!flags.runtimeSend) return targetPayload;
-      turnPayloadSystemPromptRebuilders.set(targetPayload, {
-        initialSystemPrompt: payloadInput.systemPrompt,
-        rebuild: (nextSystemPrompt) => {
-          const latestIdentity = options?.resolveIdentityBeforeSend
-            ? options.resolveIdentityBeforeSend()
-            : payloadInput.identityPrompt;
-          const nextInput = {
-            ...payloadInput,
-            systemPrompt: nextSystemPrompt,
-            identityPrompt: latestIdentity,
-          };
-          const rebuilt = buildProviderContextPayload(provider, nextInput);
-          enforceDispatchAuthority(rebuilt);
-          return registerRebuilder(rebuilt, nextInput);
-        },
-        rematerializeOutbound: (nextSystemPrompt) => {
-          const latestIdentity = options?.resolveIdentityBeforeSend
-            ? options.resolveIdentityBeforeSend()
-            : payloadInput.identityPrompt;
-          const effectiveSystemPrompt = nextSystemPrompt !== undefined
-            ? nextSystemPrompt
-            : payloadInput.systemPrompt;
-          if (effectiveSystemPrompt === payloadInput.systemPrompt && latestIdentity === payloadInput.identityPrompt) {
-            return targetPayload;
-          }
-          const nextInput = {
-            ...payloadInput,
+      const rebuildWith = (nextSystemPrompt?: string): ProviderContextPayload => {
+        const latestIdentity = options?.resolveIdentityBeforeSend
+          ? options.resolveIdentityBeforeSend()
+          : state.candidateInput.identityPrompt;
+        const effectiveSystemPrompt = nextSystemPrompt !== undefined
+          ? nextSystemPrompt
+          : state.bakedInput.systemPrompt;
+        if (
+          effectiveSystemPrompt === state.bakedInput.systemPrompt
+          && latestIdentity === state.bakedInput.identityPrompt
+        ) {
+          return targetPayload;
+        }
+        const nextBakedInput = {
+          ...state.candidateInput,
+          systemPrompt: effectiveSystemPrompt,
+          identityPrompt: latestIdentity,
+        };
+        const rebuilt = buildProviderContextPayload(provider, nextBakedInput);
+        enforceDispatchAuthority(rebuilt);
+        return registerRebuilder(rebuilt, {
+          bakedInput: nextBakedInput,
+          candidateInput: {
+            ...state.candidateInput,
             systemPrompt: effectiveSystemPrompt,
-            identityPrompt: latestIdentity,
-          };
-          const rebuilt = buildProviderContextPayload(provider, nextInput);
-          enforceDispatchAuthority(rebuilt);
-          return registerRebuilder(rebuilt, nextInput);
-        },
+          },
+        });
+      };
+      turnPayloadSystemPromptRebuilders.set(targetPayload, {
+        initialSystemPrompt: state.bakedInput.systemPrompt,
+        rebuild: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
+        rematerializeOutbound: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
       });
       return targetPayload;
     };
 
-    let payload = registerRebuilder(buildProviderContextPayload(provider, resolvedInput), resolvedInput);
+    const payload = registerRebuilder(
+      buildProviderContextPayload(provider, defaultPlainInput),
+      { bakedInput: defaultPlainInput, candidateInput: resolvedInput },
+    );
     if (flags.shadowDiagnostics) {
       options?.onShadowDiagnostics?.(payload.diagnostics);
     }
@@ -298,18 +311,11 @@ export function dispatchSharedContextSend(
       return { disposition: 'legacy-sent', payload };
     }
     enforceDispatchAuthority(payload);
-    if (options?.onBeforeProviderSend || options?.resolveIdentityBeforeSend) {
+    if (options?.onBeforeProviderSend) {
       const patchedOptions: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> = {
         sendTimeoutMs: options.sendTimeoutMs,
-        onBeforeProviderSend: () => {
-          options.onBeforeProviderSend?.();
-          const rebuilder = turnPayloadSystemPromptRebuilders.get(payload);
-          if (rebuilder) {
-            payload = rebuilder.rematerializeOutbound();
-          }
-        },
+        onBeforeProviderSend: options.onBeforeProviderSend,
       };
-      // Evaluate gate synchronously right before provider.send while keeping rebuilt payload reference.
       await sendProviderWithTimeoutDynamic(provider, sessionId, () => payload, patchedOptions);
       return { disposition: 'sent', payload };
     }

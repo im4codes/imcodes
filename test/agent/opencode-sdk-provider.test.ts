@@ -6213,4 +6213,171 @@ describe('OpenCodeSdkProvider', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('re-materializes outbound system instruction after lock wait and during auth-heal retry', async () => {
+    const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
+    const harness = createHarness();
+    harness.credentials.push({
+      id: 'cred-oc-expired',
+      integrationID: 'opencode',
+      label: 'stale-opencode',
+      active: true,
+      value: { type: 'api', key: 'sk-old-1' },
+    } as any);
+    harness.client.model.list.mockImplementation(async () => ({
+      data: [
+        {
+          id: 'anthropic/claude-sonnet-4-5',
+          modelID: 'claude-sonnet-4-5',
+          providerID: 'anthropic',
+          name: 'Claude Sonnet 4.5',
+          enabled: true,
+          type: 'chat',
+        },
+        {
+          id: DEFAULT_OPENCODE_MODEL_ID,
+          modelID: 'big-pickle',
+          providerID: 'opencode',
+          name: 'Big Pickle',
+          enabled: true,
+          type: 'chat',
+          limit: { context: 200_000, output: 16_000 },
+        },
+      ],
+    }));
+    openCodeSdkRuntimeHooks.start = vi.fn(async (options) => {
+      options.signal.addEventListener('abort', harness.queue.close, { once: true });
+      return { client: harness.client as any, server: harness.server };
+    });
+    const provider = new OpenCodeSdkProvider();
+    const completes: any[] = [];
+    provider.onComplete((_sid, msg) => completes.push(msg));
+    await provider.connect({});
+    const route = await provider.createSession({
+      sessionKey: 'oc-acl-route',
+      sessionName: 'deck_oc_acl',
+      cwd: '/tmp/project',
+      agentId: 'opencode/paid-claude',
+    });
+
+    const plainIdentity = '<imcodes-agent-identity>\n<user>\nOpenCode Plain Rule\n</user>\n</imcodes-agent-identity>';
+    const protectedIdentity = '<imcodes-agent-identity>\n<user>\nOpenCode Plain Rule\n\n[CloudDoc: OcDoc | id=cdoc_oc] OpenCode Secret\n</user>\n</imcodes-agent-identity>';
+    let currentlyAuthorized = true;
+    const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
+    const putMock = harness.client.experimental.session.instructions.entry.put;
+
+    const emitCompleteTurn = (msgId: string, text: string) => {
+      harness.queue.push({
+        type: 'session.step.started',
+        data: { sessionID: 'oc-session-1', assistantMessageID: msgId, agent: 'build', model: { providerID: 'opencode', id: 'paid-claude' }, started: 1 },
+      });
+      harness.queue.push({
+        type: 'session.text.delta',
+        data: { sessionID: 'oc-session-1', assistantMessageID: msgId, ordinal: 0, delta: text },
+      });
+      harness.queue.push({
+        type: 'session.step.ended',
+        data: { sessionID: 'oc-session-1', assistantMessageID: msgId, finish: 'stop' },
+      });
+    };
+
+    // 1. Positive authorized turn sends protected identity in instructions entry.put
+    await dispatchSharedContextSend(provider, route, {
+      userMessage: 'Positive OpenCode turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    emitCompleteTurn('oc-msg-1', 'ok1');
+    await vi.waitFor(() => expect(completes).toHaveLength(1));
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Secret');
+
+    // 2. Revocation during syncSessionMcp wait drops secret before applySystemInstruction & sessions.prompt
+    putMock.mockClear();
+    let enteredSync!: () => void;
+    const syncEntered = new Promise<void>((resolve) => { enteredSync = resolve; });
+    let releaseSync!: () => void;
+    vi.spyOn(provider as any, 'syncSessionMcp').mockImplementationOnce(async () => {
+      enteredSync();
+      await new Promise<void>((resolve) => { releaseSync = resolve; });
+    });
+
+    const revokedSend = dispatchSharedContextSend(provider, route, {
+      userMessage: 'Revoked OpenCode turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    await syncEntered;
+    currentlyAuthorized = false;
+    releaseSync();
+    await revokedSend;
+    emitCompleteTurn('oc-msg-2', 'ok2');
+    await vi.waitFor(() => expect(completes).toHaveLength(2));
+
+    expect(putMock).toHaveBeenCalledTimes(1);
+    const secondPutValue = String(putMock.mock.calls[0]?.[0]?.value ?? '');
+    expect(secondPutValue).toContain('OpenCode Plain Rule');
+    expect(secondPutValue).not.toContain('OpenCode Secret');
+
+    // 3. Auth-heal retry: initial dispatch runs while authorized, then revocation hits before retry executes
+    currentlyAuthorized = true;
+    putMock.mockClear();
+    await dispatchSharedContextSend(provider, route, {
+      userMessage: 'Heal retry OpenCode turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    await vi.waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Secret');
+
+    let enteredCredList!: () => void;
+    const credListEntered = new Promise<void>((resolve) => { enteredCredList = resolve; });
+    let releaseCredList!: () => void;
+    harness.client.credential.list.mockImplementationOnce(async () => {
+      enteredCredList();
+      await new Promise<void>((resolve) => { releaseCredList = resolve; });
+      return [{ id: 'cred-oc-expired', integrationID: 'opencode', active: true, value: { type: 'api', key: 'sk-old-1' } }];
+    });
+    putMock.mockClear();
+    harness.queue.push({
+      type: 'session.step.started',
+      data: {
+        sessionID: 'oc-session-1',
+        assistantMessageID: 'msg-fail-acl',
+        agent: 'build',
+        model: { providerID: 'opencode', id: 'paid-claude' },
+        started: 1,
+      },
+    });
+    harness.queue.push({
+      type: 'session.step.failed',
+      data: {
+        sessionID: 'oc-session-1',
+        assistantMessageID: 'msg-fail-acl',
+        error: {
+          type: 'provider.auth',
+          status: 401,
+          message: 'API key expired',
+          response: { body: '{"error":{"type":"api_key_expired","message":"API key expired"}}' },
+        },
+      },
+    });
+    await credListEntered;
+    currentlyAuthorized = false;
+    releaseCredList();
+
+    await vi.waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
+    const retryPutValue = String(putMock.mock.calls[0]?.[0]?.value ?? '');
+    expect(retryPutValue).toContain('OpenCode Plain Rule');
+    expect(retryPutValue).not.toContain('OpenCode Secret');
+
+    emitCompleteTurn('oc-msg-3', 'ok3');
+    await vi.waitFor(() => expect(completes).toHaveLength(3));
+    await provider.disconnect();
+  });
 });

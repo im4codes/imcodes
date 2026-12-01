@@ -102,6 +102,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         allowedDocIds?: string[];
       }>;
       aclEpoch?: number;
+      omitOuterAclEpoch?: boolean;
       throwError?: boolean;
     },
     spyOut?: { calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> },
@@ -156,7 +157,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         allowedDocIds: state.allowedDocIds,
         authorizedSessionNames,
         targets,
-        aclEpoch: effectiveAclEpoch,
+        ...(state.omitOuterAclEpoch ? {} : { aclEpoch: effectiveAclEpoch }),
       }), { status: 200 });
     });
     vi.stubGlobal('fetch', fn as unknown as typeof fetch);
@@ -2098,5 +2099,252 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     });
     expect(afterInstanceSwap).toContain('Strict Plain');
     expect(afterInstanceSwap).not.toContain('Strict Secret');
+  });
+
+  it('Round 4 P0 1a: default dispatch payload hands only plain identity to unwired adapters while rematerializeOutboundPayload yields live candidate', async () => {
+    const home = makeHome('imcodes-unitb-r4p01a-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const { dispatchSharedContextSend: freshDispatch, rematerializeOutboundPayload } =
+      await import('../../src/agent/transport-runtime-assembly.js');
+
+    const rec = seedStoreSession('sess-unwired', { runtimeType: 'transport', agentType: 'pi', state: 'running' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-unwired' }),
+    };
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Unwired Plain', source: 'web' });
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Unwired Plain\n[CloudDoc: D1 | id=cdoc_1] Unwired Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-unwired']),
+    });
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'], aclEpoch: getSharedMemoryAclEpoch() }));
+
+    const resolved = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(resolved.prompt).toContain('Unwired Secret');
+
+    const receivedPayloads: any[] = [];
+    const unwiredAdapter = {
+      id: 'pi',
+      connectionMode: 'local-sdk' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+      },
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        receivedPayloads.push(payload);
+      }),
+    };
+
+    const liveResolve = () => materializeSessionIdentityPrompt(
+      { prompt: resolved.prompt, plainPrompt: resolved.plainPrompt, proof: resolved.snapshot },
+      resolved.snapshot,
+      { sessionName: 'sess-unwired', runtime: mockRuntime },
+    );
+
+    await freshDispatch(unwiredAdapter as never, 'psid-unwired', {
+      userMessage: 'Direct turn to unwired adapter',
+      identityPrompt: resolved.prompt,
+      plainIdentityPrompt: resolved.plainPrompt,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+
+    expect(receivedPayloads).toHaveLength(1);
+    const serializedDefault = JSON.stringify(receivedPayloads[0]);
+    expect(serializedDefault).toContain('Unwired Plain');
+    expect(serializedDefault).not.toContain('Unwired Secret');
+
+    // Wired callers using rematerializeOutboundPayload on that exact payload still obtain the live authorized secret,
+    // and fall back immediately once invalidated.
+    const materializedAuthorized = rematerializeOutboundPayload(receivedPayloads[0]);
+    expect(materializedAuthorized.sessionSystemText).toContain('Unwired Secret');
+    invalidateSharedMemoryAcl();
+    const materializedRevoked = rematerializeOutboundPayload(receivedPayloads[0]);
+    expect(materializedRevoked.sessionSystemText).toContain('Unwired Plain');
+    expect(materializedRevoked.sessionSystemText).not.toContain('Unwired Secret');
+  });
+
+  it('Round 4 P0 2: enforces per-target aclEpoch freshness when outer aclEpoch is omitted and invalidates at final gate on epoch bump', async () => {
+    const home = makeHome('imcodes-unitb-r4p02-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const ent1Rec = seedStoreSession('sess-epoch-ent1', {
+      runtimeType: 'transport',
+      contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-1', projectId: 'p1' },
+    });
+    const ent2Rec = seedStoreSession('sess-epoch-ent2', {
+      runtimeType: 'transport',
+      contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-2', projectId: 'p2' },
+    });
+    const makeRuntime = (auth: string, actorUserId: string) => ({
+      getTurnOriginSummary: () => ({ state: 'participant' as const, actorUserId, authority: auth }),
+    });
+    const ent1Runtime = makeRuntime('part-ent1', 'user-1');
+    const ent2Runtime = makeRuntime('part-ent2', 'user-2');
+
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Epoch Plain', source: 'web' });
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Epoch Plain\n[CloudDoc: D1 | id=cdoc_1] Epoch Secret',
+      aclEpoch: 5,
+      authorizedSessionNames: new Set(['sess-epoch-ent1', 'sess-epoch-ent2']),
+    });
+
+    // 1. Old per-target aclEpoch (4 < overlay watermark 5) with omitted outer aclEpoch MUST be rejected!
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-epoch-ent1',
+        sessionInstanceId: ent1Rec.sessionInstanceId,
+        runtimeEpoch: ent1Rec.runtimeEpoch,
+        actorKind: 'participant',
+        actorUserId: 'user-1',
+        aclEpoch: 4,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const stalePerTarget = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...ent1Rec, runtime: ent1Runtime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(stalePerTarget.prompt).toContain('Epoch Plain');
+    expect(stalePerTarget.prompt).not.toContain('Epoch Secret');
+    expect(stalePerTarget.snapshot.confirmedTargetAuthorization).toBeUndefined();
+
+    // 2. Current per-target aclEpoch (5 >= 5) with omitted outer aclEpoch MUST succeed cleanly!
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-epoch-ent1',
+        sessionInstanceId: ent1Rec.sessionInstanceId,
+        runtimeEpoch: ent1Rec.runtimeEpoch,
+        actorKind: 'participant',
+        actorUserId: 'user-1',
+        aclEpoch: 5,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const currentPerTarget = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...ent1Rec, runtime: ent1Runtime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(currentPerTarget.prompt).toContain('Epoch Secret');
+    expect(currentPerTarget.snapshot.confirmedTargetAuthorization?.aclEpoch).toBe(5);
+
+    // 3. Also confirm ent-2 at epoch 5, then advance scoped invalidation watermark for ent-1 ONLY to 6:
+    //    ent-1 falls back at final gate while disjoint ent-2 stays valid; subsequent resolve for ent-1 rejects epoch 5.
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-epoch-ent2',
+        sessionInstanceId: ent2Rec.sessionInstanceId,
+        runtimeEpoch: ent2Rec.runtimeEpoch,
+        actorKind: 'participant',
+        actorUserId: 'user-2',
+        aclEpoch: 5,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const ent2Current = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...ent2Rec, runtime: ent2Runtime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(ent2Current.prompt).toContain('Epoch Secret');
+
+    invalidateSharedMemoryAcl(6, { actorUserId: 'user-1', enterpriseId: 'ent-1' });
+    const ent1FinalFallback = enforceCurrentAuthorizationOnPrompt(currentPerTarget, currentPerTarget.snapshot, {
+      sessionName: 'sess-epoch-ent1',
+      sessionInstanceId: ent1Rec.sessionInstanceId,
+      runtimeEpoch: ent1Rec.runtimeEpoch,
+      runtime: ent1Runtime,
+    });
+    expect(ent1FinalFallback).toContain('Epoch Plain');
+    expect(ent1FinalFallback).not.toContain('Epoch Secret');
+
+    const ent2Preserved = enforceCurrentAuthorizationOnPrompt(ent2Current, ent2Current.snapshot, {
+      sessionName: 'sess-epoch-ent2',
+      sessionInstanceId: ent2Rec.sessionInstanceId,
+      runtimeEpoch: ent2Rec.runtimeEpoch,
+      runtime: ent2Runtime,
+    });
+    expect(ent2Preserved).toContain('Epoch Secret');
+
+    // Fresh overlay still pinned at epoch 5 for server -> ent-1 STILL rejects epoch 5 because scoped server watermark is 6,
+    // while accepting epoch 6!
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Epoch Plain\n[CloudDoc: D1 | id=cdoc_1] Epoch Secret',
+      aclEpoch: 5,
+      authorizedSessionNames: new Set(['sess-epoch-ent1']),
+    });
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-epoch-ent1',
+        sessionInstanceId: ent1Rec.sessionInstanceId,
+        runtimeEpoch: ent1Rec.runtimeEpoch,
+        actorKind: 'participant',
+        actorUserId: 'user-1',
+        aclEpoch: 5,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const rejectedAtWatermark = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...ent1Rec, runtime: ent1Runtime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(rejectedAtWatermark.prompt).not.toContain('Epoch Secret');
+
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-epoch-ent1',
+        sessionInstanceId: ent1Rec.sessionInstanceId,
+        runtimeEpoch: ent1Rec.runtimeEpoch,
+        actorKind: 'participant',
+        actorUserId: 'user-1',
+        aclEpoch: 6,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const acceptedAtWatermark = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...ent1Rec, runtime: ent1Runtime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(acceptedAtWatermark.prompt).toContain('Epoch Secret');
+    expect(acceptedAtWatermark.snapshot.confirmedTargetAuthorization?.aclEpoch).toBe(6);
   });
 });

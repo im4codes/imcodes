@@ -1760,4 +1760,55 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     });
     expect(sdkMock.state.permissionResults[1]).toEqual({ behavior: 'allow' });
   });
+
+  it('re-materializes outbound options.systemPrompt after assertSendReady wait (positive and mid-wait revocation)', async () => {
+    const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
+    const p = await makeProvider();
+    const route = await createReadySession(p);
+    const events = collect(p);
+
+    const plainIdentity = '<imcodes-agent-identity>\n<user>\nQoder Plain Rule\n</user>\n</imcodes-agent-identity>';
+    const protectedIdentity = '<imcodes-agent-identity>\n<user>\nQoder Plain Rule\n\n[CloudDoc: QoderDoc | id=cdoc_qd] Qoder Secret\n</user>\n</imcodes-agent-identity>';
+    let currentlyAuthorized = true;
+    const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
+
+    // 1. Positive authorized turn sends protected identity in options.systemPrompt
+    sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-acl-1' }]);
+    await dispatchSharedContextSend(p, route, {
+      userMessage: 'Positive Qoder turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    await vi.waitFor(() => expect(events.completions).toHaveLength(1));
+    expect(String(sdkMock.state.calls[0]?.options.systemPrompt ?? '')).toContain('Qoder Secret');
+
+    // 2. Revocation during assertSendReady wait drops secret before buildSendOptions / sdk.query
+    let enteredReady!: () => void;
+    const readyEntered = new Promise<void>((resolve) => { enteredReady = resolve; });
+    let releaseReady!: () => void;
+    vi.spyOn(p as any, 'assertSendReady').mockImplementationOnce(async () => {
+      enteredReady();
+      await new Promise<void>((resolve) => { releaseReady = resolve; });
+    });
+    sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok2', uuid: 'qd-acl-2' }]);
+
+    const pendingSend = dispatchSharedContextSend(p, route, {
+      userMessage: 'Revoked Qoder turn',
+      identityPrompt: protectedIdentity,
+      plainIdentityPrompt: plainIdentity,
+    }, {
+      resolveIdentityBeforeSend: liveResolve,
+    });
+    await readyEntered;
+    currentlyAuthorized = false;
+    releaseReady();
+    await pendingSend;
+
+    await vi.waitFor(() => expect(events.completions).toHaveLength(2));
+    const secondSystemPrompt = String(sdkMock.state.calls[1]?.options.systemPrompt ?? '');
+    expect(secondSystemPrompt).toContain('Qoder Plain Rule');
+    expect(secondSystemPrompt).not.toContain('Qoder Secret');
+  });
 });

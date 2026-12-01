@@ -52,6 +52,7 @@ import {
 import { normalizeTransportCwd } from '../transport-paths.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { NativeAgentFenceSlot, QODER_NATIVE_AGENT_TOOLS, fenceOf } from '../native-agent-fence.js';
 import {
   NATIVE_AGENT_ADMISSION_MODES,
@@ -573,7 +574,7 @@ export class QoderSdkProvider implements TransportProvider {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Qoder session is already busy', true);
     }
     await this.assertSendReady(state);
-    const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
+    const payload = rematerializeOutboundPayload(normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt));
     const generation = state.activeGeneration + 1;
     this.settleActiveTurn(state);
     state.activeGeneration = generation;

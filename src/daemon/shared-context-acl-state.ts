@@ -22,6 +22,7 @@ export interface AclEpochSelector {
 
 let currentAclEpoch = 0;
 const scopedAclEpochs = new Map<string, number>();
+const scopedServerWatermarks = new Map<string, { selector: AclEpochSelector; epoch: number }>();
 const inflightByScopeKey = new Map<string, Set<AbortController>>();
 const globalInflightControllers = new Set<AbortController>();
 let aclInvalidationListeners = new Set<(epoch: number, selector?: AclEpochSelector) => void>();
@@ -167,6 +168,30 @@ export function getSharedMemoryAclEpoch(selector?: AclEpochSelector): number {
   return currentAclEpoch + getScopedAclEpoch(selector);
 }
 
+function selectorsOverlapInAclState(a?: AclEpochSelector, b?: AclEpochSelector): boolean {
+  const actorA = a?.actorUserId?.trim() || undefined;
+  const scopeA = a?.scope?.trim() || undefined;
+  const entA = a?.enterpriseId?.trim() || undefined;
+  const actorB = b?.actorUserId?.trim() || undefined;
+  const scopeB = b?.scope?.trim() || undefined;
+  const entB = b?.enterpriseId?.trim() || undefined;
+  if ((!actorA && !scopeA && !entA) || (!actorB && !scopeB && !entB)) return true;
+  if (actorA && actorB && actorA !== actorB) return false;
+  if (scopeA && scopeB && scopeA !== scopeB) return false;
+  if (entA && entB && entA !== entB) return false;
+  return true;
+}
+
+export function getKnownServerAclEpochWatermark(selector?: AclEpochSelector): number {
+  let maxEpoch = currentAclEpoch;
+  for (const entry of scopedServerWatermarks.values()) {
+    if (selectorsOverlapInAclState(selector, entry.selector) && entry.epoch > maxEpoch) {
+      maxEpoch = entry.epoch;
+    }
+  }
+  return maxEpoch;
+}
+
 export function onSharedMemoryAclInvalidated(listener: (epoch: number, selector?: AclEpochSelector) => void): () => void {
   aclInvalidationListeners.add(listener);
   return () => {
@@ -193,12 +218,21 @@ export function invalidateSharedMemoryAcl(nextEpoch?: number, selector?: AclEpoc
   const hasScopedSelector = Boolean(actor || scope || ent);
 
   if (hasScopedSelector) {
-    const exactBucket = scopeBucketKey({
+    const normalizedSelector: AclEpochSelector = {
       ...(actor ? { actorUserId: actor } : {}),
       ...(scope ? { scope } : {}),
       ...(ent ? { enterpriseId: ent } : {}),
-    });
+    };
+    const exactBucket = scopeBucketKey(normalizedSelector);
     scopedAclEpochs.set(exactBucket, (scopedAclEpochs.get(exactBucket) ?? 0) + 1);
+    if (typeof nextEpoch === 'number' && Number.isFinite(nextEpoch)) {
+      const normalizedEpoch = Math.trunc(nextEpoch);
+      const prev = scopedServerWatermarks.get(exactBucket);
+      scopedServerWatermarks.set(exactBucket, {
+        selector: normalizedSelector,
+        epoch: prev ? Math.max(prev.epoch, normalizedEpoch) : normalizedEpoch,
+      });
+    }
     // Abort ALL in-flight controllers whose (actor, scope, enterpriseId) matches the selector.
     for (const [key, controllers] of inflightByScopeKey.entries()) {
       const [kActor, kScope, kEnt] = key.split('|');
@@ -300,6 +334,7 @@ export function createSharedMemoryAclSignal(
 export function __resetSharedMemoryAclStateForTests(): void {
   currentAclEpoch = 0;
   scopedAclEpochs.clear();
+  scopedServerWatermarks.clear();
   abortControllerSet(globalInflightControllers);
   for (const controllers of inflightByScopeKey.values()) {
     abortControllerSet(controllers);

@@ -33,6 +33,7 @@ import {
 import {
   createSharedMemoryAclSignal,
   getCrossProcessAclEpochToken,
+  getKnownServerAclEpochWatermark,
   getSharedMemoryAclEpoch,
   onSharedMemoryAclInvalidated,
   type AclEpochSelector,
@@ -568,6 +569,24 @@ export function captureIdentityAuthorizationSnapshot(
   };
 }
 
+function getKnownTargetServerAclEpochWatermark(
+  selector?: AclEpochSelector,
+  overlay?: ActiveProtectedOverlay | null,
+): number {
+  const base = Math.max(
+    getSharedMemoryAclEpoch(),
+    lastKnownGlobalServerAclEpoch,
+    getKnownServerAclEpochWatermark(selector),
+  );
+  if (
+    overlay
+    && (!selector || !overlay.aclSelector || selectorsOverlap(selector, overlay.aclSelector))
+  ) {
+    return Math.max(base, overlay.aclEpoch);
+  }
+  return base;
+}
+
 function targetBindingsMatch(a: SessionTargetAuthorityBinding, b: SessionTargetAuthorityBinding): boolean {
   return (
     a.sessionName === b.sessionName
@@ -626,6 +645,10 @@ export function isIdentityAuthorizationSnapshotCurrent(
     }
     if (options?.requireConfirmedAuthorization !== false) {
       const confirmed = snapshot.confirmedTargetAuthorization;
+      const minConfirmedAclEpoch = Math.max(
+        snapshot.aclEpoch,
+        getKnownTargetServerAclEpochWatermark(snapshot.selector, liveProtectedUserIdentityOverlay),
+      );
       if (
         !confirmed
         || !confirmed.serverId
@@ -635,7 +658,9 @@ export function isIdentityAuthorizationSnapshotCurrent(
         || confirmed.actorKind !== live.binding.actorKind
         || !confirmed.actorUserId
         || (live.binding.actorUserId !== null && confirmed.actorUserId !== live.binding.actorUserId)
+        || typeof confirmed.aclEpoch !== 'number'
         || !Number.isFinite(confirmed.aclEpoch)
+        || confirmed.aclEpoch < minConfirmedAclEpoch
         || !Array.isArray(confirmed.allowedDocIds)
         || confirmed.allowedDocIds.length === 0
       ) {
@@ -1107,6 +1132,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     session: IdentitySessionRef;
     ctx: VerifiedSessionTargetContext;
     proof: IdentityAuthorizationSnapshot;
+    minServerAclEpoch: number;
   }> = [];
   for (const session of sessions) {
     const ctx = await resolveVerifiedSessionTargetContext(session);
@@ -1117,7 +1143,8 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     if (!isOverlayValidForSelector(active, ctx.selector)) continue;
     const perTargetSelector = ctx.selector ?? active.aclSelector ?? baseSelector;
     const proof = captureIdentityAuthorizationSnapshot(perTargetSelector, ctx.binding);
-    eligibleSessions.push({ session, ctx, proof });
+    const minServerAclEpoch = getKnownTargetServerAclEpochWatermark(perTargetSelector, active);
+    eligibleSessions.push({ session, ctx, proof, minServerAclEpoch });
   }
 
   const summarySnapshot = eligibleSessions.length === 1
@@ -1152,7 +1179,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     if (!batchDecision) {
       return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
     }
-    for (const { session, ctx, proof } of eligibleSessions) {
+    for (const { session, ctx, proof, minServerAclEpoch } of eligibleSessions) {
       if (!isTargetProofStillCurrent(session, proof)) continue;
       const targetAuth = batchDecision.get(ctx.sessionName);
       if (!targetAuth || !targetAuth.authorized || targetAuth.allowedDocIds.size === 0) continue;
@@ -1168,7 +1195,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
           runtimeEpoch: ctx.binding.runtimeEpoch,
           actorKind: ctx.binding.actorKind,
           actorUserId: ctx.binding.actorUserId ?? 'owner-local',
-          aclEpoch: proof.aclEpoch,
+          aclEpoch: Math.max(proof.aclEpoch, minServerAclEpoch),
           allowedDocIds: [...targetAuth.allowedDocIds],
         }));
       }
@@ -1180,7 +1207,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
   }
 
   if (deps.fetchAuthorizedCloudDocIds) {
-    await Promise.all(eligibleSessions.map(async ({ session, ctx, proof }) => {
+    await Promise.all(eligibleSessions.map(async ({ session, ctx, proof, minServerAclEpoch }) => {
       const allowedDocs = await deps.fetchAuthorizedCloudDocIds!(session).catch(() => null);
       if (!allowedDocs || allowedDocs.size === 0 || !isTargetProofStillCurrent(session, proof)) return;
       const kept = filterProtectedEntriesByAuthorizedDocs(active.entries, allowedDocs);
@@ -1195,7 +1222,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
           runtimeEpoch: ctx.binding.runtimeEpoch,
           actorKind: ctx.binding.actorKind,
           actorUserId: ctx.binding.actorUserId ?? 'owner-local',
-          aclEpoch: proof.aclEpoch,
+          aclEpoch: Math.max(proof.aclEpoch, minServerAclEpoch),
           allowedDocIds: [...allowedDocs],
         }));
       }
@@ -1223,6 +1250,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     session: IdentitySessionRef;
     ctx: VerifiedSessionTargetContext;
     proof: IdentityAuthorizationSnapshot;
+    minServerAclEpoch: number;
   }>>();
   for (const item of eligibleSessions) {
     const authKey = item.ctx.sharedMachineAuthority ?? '';
@@ -1271,8 +1299,12 @@ async function resolveAuthorizedEntriesForSessionsAsync(
       const globalAllowedDocs = new Set(res.allowedDocIds.filter(Boolean));
       const responseTargets = Array.isArray(res.targets) ? res.targets : [];
 
-      for (const { session, ctx, proof } of bucketItems) {
+      for (const { session, ctx, proof, minServerAclEpoch } of bucketItems) {
         if (!isTargetProofStillCurrent(session, proof)) continue;
+        const requiredTargetAclEpoch = Math.max(
+          minServerAclEpoch,
+          getKnownTargetServerAclEpochWatermark(proof.selector, active),
+        );
         // Require complete strict server-confirmed per-target result (server, session, instance, epoch, actor, aclEpoch, allowedDocIds).
         const matchedTarget = responseTargets.find((entry) => (
           entry
@@ -1292,6 +1324,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
           )
           && typeof entry.aclEpoch === 'number'
           && Number.isFinite(entry.aclEpoch)
+          && entry.aclEpoch >= requiredTargetAclEpoch
           && (typeof res.aclEpoch !== 'number' || entry.aclEpoch === res.aclEpoch)
           && Array.isArray(entry.allowedDocIds)
         ));
