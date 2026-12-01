@@ -2020,18 +2020,24 @@ function createPairSupportHelpers(
   const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
     const store = getTaskPairStore();
     if (store.getPair(project, taskId)?.state.status === 'queued') return [];
-    const prior = store.listEvents(project, taskId, 200)
-      .filter((event) => event.verb === TASK_PAIR_MCP_DELIVERY_EVENT && event.attrs.requestEventId === requestEventId);
-    const delivered = new Map(prior.map((event) => [event.attrs.role, event.attrs.status]));
     const retryRoles = new Set<'executor' | 'auditor'>();
     for (const role of ['executor', 'auditor'] as const) {
-      const status = delivered.get(role);
-      if (!status || (status !== 'sent' && status !== 'queued' && status !== 'skipped_pending')) retryRoles.add(role);
+      const deliveryEvent = store.getEventById(`${requestEventId}:delivery:${role}`);
+      const matchesDelivery = deliveryEvent !== null
+        && deliveryEvent.project === project
+        && deliveryEvent.taskId === taskId
+        && deliveryEvent.verb === TASK_PAIR_MCP_DELIVERY_EVENT
+        && deliveryEvent.attrs.requestEventId === requestEventId
+        && deliveryEvent.attrs.role === role;
+      const status = matchesDelivery ? deliveryEvent.attrs.status : undefined;
+      if (!status || (status !== 'sent' && status !== 'queued' && status !== 'skipped_pending')) {
+        retryRoles.add(role);
+      }
     }
     if (retryRoles.size === 0) return [];
     const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
     for (const receipt of receipts) {
-      store.recordEvent({
+      store.upsertEvent({
         id: `${requestEventId}:delivery:${receipt.role}`,
         project, taskId, writer: 'daemon', role: receipt.role,
         verb: TASK_PAIR_MCP_DELIVERY_EVENT,

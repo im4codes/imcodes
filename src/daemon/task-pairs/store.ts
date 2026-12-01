@@ -924,6 +924,33 @@ export class TaskPairStore {
     return Number(result.changes) > 0;
   }
 
+  /**
+   * Insert or update an idempotency-keyed outcome event when a prior failed
+   * delivery attempt later succeeds (scoped to same project/task_id/verb).
+   */
+  upsertEvent(event: TaskPairEventRecord): void {
+    this.#db.prepare(`
+      INSERT INTO task_pair_events (id, project, task_id, writer, role, verb, attrs_json, effect, unusual, source, from_status, to_status, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        writer = excluded.writer,
+        role = excluded.role,
+        attrs_json = excluded.attrs_json,
+        effect = excluded.effect,
+        unusual = excluded.unusual,
+        source = excluded.source,
+        from_status = excluded.from_status,
+        to_status = excluded.to_status,
+        at = excluded.at
+      WHERE task_pair_events.project = excluded.project
+        AND task_pair_events.task_id = excluded.task_id
+        AND task_pair_events.verb = excluded.verb
+    `).run(
+      event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
+      event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
+    );
+  }
+
   hasEvent(id: string): boolean {
     return !!this.#db.prepare('SELECT 1 FROM task_pair_events WHERE id = ?').get(id);
   }

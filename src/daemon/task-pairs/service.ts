@@ -3042,18 +3042,33 @@ export class TaskPairService {
       const pair = await this.ensureWorkspace(project, taskId);
       if (!pair) return deliveries;
       if (pair.executor && (!roles || roles.has('executor'))) {
-        const status = await sendTaskPairMessage(pair.executor, pair.taskId, 'pair-brief', buildExecutorPairBrief(pair), undefined, bindings);
-        deliveries.push({ role: 'executor', target: pair.executor, status });
+        try {
+          const status = await sendTaskPairMessage(pair.executor, pair.taskId, 'pair-brief', buildExecutorPairBrief(pair), undefined, bindings);
+          deliveries.push({ role: 'executor', target: pair.executor, status });
+        } catch (error) {
+          logger.warn({ err: error, taskId, role: 'executor' }, 'task-pair: executor brief failed');
+          deliveries.push({ role: 'executor', target: pair.executor, status: 'failed' });
+        }
       }
       if (pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR && (!roles || roles.has('auditor'))) {
-        const status = await sendTaskPairMessage(pair.auditor, pair.taskId, 'auditor-assigned', buildAuditorAssignmentMessage(pair), undefined, bindings);
-        deliveries.push({ role: 'auditor', target: pair.auditor, status });
+        try {
+          const status = await sendTaskPairMessage(pair.auditor, pair.taskId, 'auditor-assigned', buildAuditorAssignmentMessage(pair), undefined, bindings);
+          deliveries.push({ role: 'auditor', target: pair.auditor, status });
+        } catch (error) {
+          logger.warn({ err: error, taskId, role: 'auditor' }, 'task-pair: auditor brief failed');
+          deliveries.push({ role: 'auditor', target: pair.auditor, status: 'failed' });
+        }
       }
     } catch (error) {
       logger.warn({ err: error, taskId }, 'task-pair: participant brief failed');
       const state = getTaskPairStore().getPair(project, taskId)?.state;
-      if (state?.executor) deliveries.push({ role: 'executor', target: state.executor, status: 'failed' });
-      if (state?.auditor && state.auditor !== TASK_PAIR_NO_AUDITOR) deliveries.push({ role: 'auditor', target: state.auditor, status: 'failed' });
+      const recordedRoles = new Set(deliveries.map((d) => d.role));
+      if (state?.executor && (!roles || roles.has('executor')) && !recordedRoles.has('executor')) {
+        deliveries.push({ role: 'executor', target: state.executor, status: 'failed' });
+      }
+      if (state?.auditor && state.auditor !== TASK_PAIR_NO_AUDITOR && (!roles || roles.has('auditor')) && !recordedRoles.has('auditor')) {
+        deliveries.push({ role: 'auditor', target: state.auditor, status: 'failed' });
+      }
     }
     return deliveries;
   }

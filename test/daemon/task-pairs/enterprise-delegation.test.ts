@@ -65,6 +65,7 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
     opts: {
       baseDir: string;
       sessions: SessionRecord[];
+      send?: (target: string, text: string, messageId: string) => Promise<void>;
     } | undefined,
   ) {
     if (!opts) {
@@ -89,11 +90,11 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
       rebuildPairWorkspace: () => undefined,
     });
     setTaskPairDeliveryDepsForTests({
-      sendBrief: async () => 'sent',
+      send: opts.send ?? (async () => undefined),
     });
   }
 
-  it('verifies creation event by PK even past >100 later events, prevents hijacking by an unrelated PASS pair, and survives daemon restart', async () => {
+  it('verifies creation event by PK even past >250 later events, prevents hijacking by an unrelated PASS pair, does not resend briefs, and survives daemon restart', async () => {
     const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
     process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
     const base = mkdtempSync(join(tmpdir(), 'imcodes-ee-deleg-'));
@@ -107,7 +108,12 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
     const audSess = session(AUD, 'w2', 'idle', base);
     const sessions = [brainSess, execSess, audSess];
     for (const s of sessions) upsertSession(s);
-    setPairDeps({ baseDir: base, sessions });
+    const sentBriefTargets: string[] = [];
+    setPairDeps({
+      baseDir: base,
+      sessions,
+      send: async (target) => { sentBriefTargets.push(target); },
+    });
 
     const sentFrames: Array<Record<string, unknown>> = [];
     const serverLink = { send: (msg: Record<string, unknown>) => sentFrames.push(msg) };
@@ -170,10 +176,12 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
         auditorSession: AUD,
       });
 
-      // 3. Flood >150 later events on the same pair so listEvents(100) could miss the creation row,
-      //    while getEventById(pk) still finds the exact creation event cleanly.
+      expect(sentBriefTargets).toEqual([EXEC, AUD]);
+
+      // 3. Flood 250 later events on the same pair so listEvents(200) misses BOTH the creation row
+      //    and the initial :delivery: rows, while getEventById(pk) still finds both cleanly.
       const baseTs = Date.now() + 1000;
-      for (let i = 0; i < 150; i += 1) {
+      for (let i = 0; i < 250; i += 1) {
         store1.recordEvent({
           id: `evt-noise-${i}`,
           project: PROJECT,
@@ -188,7 +196,8 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
           at: baseTs + i,
         });
       }
-      expect(store1.listEvents(PROJECT, firstOutcome.taskId, 100).some((e) => e.id === expectedEventId)).toBe(false);
+      expect(store1.listEvents(PROJECT, firstOutcome.taskId, 200).some((e) => e.id === expectedEventId)).toBe(false);
+      expect(store1.listEvents(PROJECT, firstOutcome.taskId, 200).some((e) => e.id.startsWith(`${expectedEventId}:delivery:`))).toBe(false);
       expect(store1.getEventById(expectedEventId)).toMatchObject({
         id: expectedEventId,
         project: PROJECT,
@@ -199,6 +208,7 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
       expect(store1.getEventById('mcp:pair-create:missing:event')).toBeNull();
 
       // 4. Simulate receipt drop + Daemon restart (brand new TaskPairStore on same SQLite DB)
+      //    Must re-emit device receipt without re-delivering already-sent participant briefs.
       store1.close();
       const store2 = new TaskPairStore(dbPath);
       setTaskPairStoreForTests(store2);
@@ -232,9 +242,153 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
       expect(persistedEvent?.attrs[ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID]).toBe(dispatchId);
       expect(sentFrames).toHaveLength(1);
       expect(sentFrames[0]?.taskId).toBe(firstOutcome.taskId);
+      expect(sentBriefTargets).toHaveLength(2);
       // Only two physical pairs in store2 (the seeded unrelated pair + the 1 created pair)
       expect(store2.listPairsForBrain(BRAIN, PROJECT, true, 500)).toHaveLength(2);
       store2.close();
+    } finally {
+      if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+    }
+  });
+
+  it('retries only failed brief role on replay, updates delivery event state via upsertEvent, and avoids duplicate sends past >250 events', async () => {
+    const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    const base = mkdtempSync(join(tmpdir(), 'imcodes-ee-deleg-retry-'));
+    dirs.push(base);
+    const dbPath = join(base, 'task-pairs.sqlite');
+    const store1 = new TaskPairStore(dbPath);
+    setTaskPairStoreForTests(store1);
+
+    const brainSess = session(BRAIN, 'brain', 'idle', base);
+    const execSess = session(EXEC, 'w1', 'idle', base);
+    const audSess = session(AUD, 'w2', 'idle', base);
+    const sessions = [brainSess, execSess, audSess];
+    for (const s of sessions) upsertSession(s);
+
+    const sentBriefTargets: string[] = [];
+    let failAuditorOnce = true;
+    setPairDeps({
+      baseDir: base,
+      sessions,
+      send: async (target) => {
+        sentBriefTargets.push(target);
+        if (target === AUD && failAuditorOnce) {
+          failAuditorOnce = false;
+          throw new Error('transient auditor send error');
+        }
+      },
+    });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: Record<string, unknown>) => sentFrames.push(msg) };
+    const dispatchId = 'disp-retry-partial-1';
+    const expectedEventId = buildEnterpriseDelegationPairCreateEventId(PROJECT, dispatchId);
+
+    try {
+      // 1. Initial dispatch: executor succeeds ('sent'), auditor throws ('failed')
+      const res1 = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId,
+            title: 'Partial brief failure recovery',
+            brief: '- [ ][ ] 1. Verify retry recovery',
+            executor: EXEC,
+            auditor: AUD,
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        { listSessions: () => sessions, hasRuntime: () => true, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
+      );
+      expect(res1.ok).toBe(true);
+      if (!res1.ok) throw new Error('expected ok');
+      expect(sentBriefTargets).toEqual([EXEC, AUD]);
+      expect(store1.getEventById(`${expectedEventId}:delivery:executor`)?.attrs.status).toBe('sent');
+      expect(store1.getEventById(`${expectedEventId}:delivery:auditor`)?.attrs.status).toBe('failed');
+
+      // 2. Flood 250 later events and reopen SQLite (past 200-event window)
+      const baseTs = Date.now() + 1000;
+      for (let i = 0; i < 250; i += 1) {
+        store1.recordEvent({
+          id: `evt-retry-noise-${i}`,
+          project: PROJECT,
+          taskId: res1.taskId,
+          writer: EXEC,
+          role: 'executor',
+          verb: 'WORKING',
+          attrs: {},
+          effect: 'recorded',
+          unusual: false,
+          source: 'marker',
+          at: baseTs + i,
+        });
+      }
+      store1.close();
+
+      const store2 = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(store2);
+      sentFrames.length = 0;
+
+      // 3. First replay after restart: skips executor (already 'sent'), retries ONLY auditor,
+      //    and upserts auditor's delivery row from 'failed' -> 'sent'.
+      const res2 = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId,
+            title: 'Partial brief failure recovery',
+            brief: '- [ ][ ] 1. Verify retry recovery',
+            executor: EXEC,
+            auditor: AUD,
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        { listSessions: () => sessions, hasRuntime: () => true, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
+      );
+      expect(res2).toEqual({
+        ok: true,
+        taskId: res1.taskId,
+        project: PROJECT,
+        eventId: expectedEventId,
+      });
+      expect(sentBriefTargets).toEqual([EXEC, AUD, AUD]);
+      expect(store2.getEventById(`${expectedEventId}:delivery:executor`)?.attrs.status).toBe('sent');
+      expect(store2.getEventById(`${expectedEventId}:delivery:auditor`)?.attrs.status).toBe('sent');
+      expect(sentFrames).toHaveLength(1);
+      store2.close();
+
+      // 4. Second replay after another SQLite reopen: both roles are now 'sent',
+      //    so NO participant brief is resent (count remains 3), while device receipt is emitted cleanly.
+      const store3 = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(store3);
+      sentFrames.length = 0;
+
+      const res3 = await handleEnterpriseDelegation(
+        {
+          type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+          sessionName: BRAIN,
+          delegation: {
+            dispatchId,
+            title: 'Partial brief failure recovery',
+            brief: '- [ ][ ] 1. Verify retry recovery',
+            executor: EXEC,
+            auditor: AUD,
+            workspace: 'dir',
+          },
+        },
+        serverLink,
+        { listSessions: () => sessions, hasRuntime: () => true, projectBrainSession: () => BRAIN, isTaskPairsAvailable: () => true },
+      );
+      expect(res3.ok).toBe(true);
+      expect(sentBriefTargets).toEqual([EXEC, AUD, AUD]);
+      expect(sentFrames).toHaveLength(1);
+      store3.close();
     } finally {
       if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
       else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
