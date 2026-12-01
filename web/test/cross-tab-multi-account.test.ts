@@ -10,16 +10,38 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 function createSharedWebLocks() {
   const tails = new Map<string, Promise<void>>();
   return {
-    request: vi.fn(async <T,>(name: string, callback: () => Promise<T>): Promise<T> => {
+    request: vi.fn(async <T,>(
+      name: string,
+      optionsOrCallback: { signal?: AbortSignal } | (() => Promise<T>),
+      maybeCallback?: () => Promise<T>,
+    ): Promise<T> => {
+      const options = typeof optionsOrCallback === 'function' ? undefined : optionsOrCallback;
+      const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       const prev = tails.get(name) ?? Promise.resolve();
       let release!: () => void;
       const mine = new Promise<void>((resolve) => { release = resolve; });
       const next = prev.then(() => mine, () => mine);
       tails.set(name, next);
-      await prev;
+      let turnedOver = false;
       try {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+          signal?.addEventListener('abort', onAbort, { once: true });
+          void prev.then(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        turnedOver = true;
         return await callback();
       } finally {
+        if (!turnedOver) {
+          // Acquisition aborted before turn: chain must still advance past our placeholder.
+        }
         release();
         if (tails.get(name) === next) tails.delete(name);
       }
@@ -304,5 +326,88 @@ describe('P0 #1 cross-tab cookie serialization & account-change propagation', ()
     releaseRefresh();
     await Promise.all([p1, p2]);
     expect(order).toEqual(['refresh:start', 'refresh:end', 'switch']);
+  });
+
+  it('fails closed with 503 when Web Locks or localStorage mutex times out or storage errors, and retries cleanly once released', async () => {
+    const tab1Api = await import('../src/api.js?timeout=1');
+    const tab2Api = await import('../src/api.js');
+    const tab2Multi = await import('../src/api/multi-account.js?timeout=2');
+    tab1Api.configure('http://localhost');
+    tab2Api.configure('http://localhost');
+    tab1Api.configureExpectedUserId('user-a');
+    tab2Api.configureExpectedUserId('user-a');
+    tab1Api.syncWebCookieUserMarker('user-a');
+    tab2Api.setAuthCookieLockWaitMsForTesting(50);
+
+    let releaseSlowRefresh!: () => void;
+    let switchCalledWhileLocked = false;
+    let refreshLocked = false;
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), 'http://localhost').pathname;
+      if (path === '/api/auth/refresh') {
+        refreshLocked = true;
+        await new Promise<void>((r) => { releaseSlowRefresh = r; });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (path === '/api/auth/switch-account') {
+        switchCalledWhileLocked = !refreshFinished;
+        return new Response(JSON.stringify({ ok: true, user: { id: 'user-b', username: 'bob', displayName: 'Bob' } }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    let refreshFinished = false;
+
+    const pRefresh = tab1Api.refreshSession().finally(() => { refreshFinished = true; });
+    await vi.waitFor(() => expect(refreshLocked).toBe(true));
+
+    // 1. Web Locks wait timeout MUST fail closed (503) and NEVER call /api/auth/switch-account unlocked.
+    const err = await tab2Multi.switchAuthAccount('user-b').catch((e) => e);
+    expect(err).toMatchObject({ status: 503 });
+    expect(switchCalledWhileLocked).toBe(false);
+
+    releaseSlowRefresh();
+    await pRefresh;
+
+    // 2. Retry succeeds once lock is free.
+    const retried = await tab2Multi.switchAuthAccount('user-b');
+    expect(retried.user.id).toBe('user-b');
+
+    // 3. Same fail-closed guarantee for localStorage fallback on timeout and SecurityError.
+    vi.resetModules();
+    localStorage.clear();
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: undefined,
+    });
+    const fbTab1 = await import('../src/api.js?ls-timeout=1');
+    const fbTab2 = await import('../src/api.js');
+    const fbMulti2 = await import('../src/api/multi-account.js?ls-timeout=2');
+    fbTab1.configure('http://localhost');
+    fbTab2.configure('http://localhost');
+    fbTab1.syncWebCookieUserMarker('user-a');
+    fbTab2.setAuthCookieLockWaitMsForTesting(50);
+
+    refreshLocked = false;
+    refreshFinished = false;
+    switchCalledWhileLocked = false;
+    const pFbRefresh = fbTab1.refreshSession().finally(() => { refreshFinished = true; });
+    await vi.waitFor(() => expect(refreshLocked).toBe(true));
+
+    const fbErr = await fbMulti2.switchAuthAccount('user-b').catch((e) => e);
+    expect(fbErr).toMatchObject({ status: 503 });
+    expect(switchCalledWhileLocked).toBe(false);
+
+    releaseSlowRefresh();
+    await pFbRefresh;
+    expect((await fbMulti2.switchAuthAccount('user-b')).user.id).toBe('user-b');
+
+    // Storage access throw fails closed (never falls through unlocked).
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('Blocked', 'SecurityError');
+    });
+    const secErr = await fbMulti2.switchAuthAccount('user-b').catch((e) => e);
+    expect(secErr).toMatchObject({ status: 503 });
+    getItemSpy.mockRestore();
   });
 });

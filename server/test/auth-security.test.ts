@@ -492,10 +492,14 @@ describe('OAuth origin allowlist', () => {
         },
       });
 
-      expect(res.status).toBe(302);
-      const location = res.headers.get('location') ?? '';
-      expect(location).toBe('https://app.im.codes');
-      expect(location).not.toContain('evil.example.com');
+      expect(res.status).toBe(200);
+      const setCookie = res.headers.get('set-cookie') ?? '';
+      expect(setCookie).not.toContain(COOKIE_SESSION);
+      expect(setCookie).not.toContain('rcc_refresh');
+      expect(setCookie).not.toContain('rcc_acct_slots');
+      const html = await res.text();
+      expect(html).toContain('https://app.im.codes');
+      expect(html).not.toContain('evil.example.com');
     } finally {
       vi.unstubAllGlobals();
     }

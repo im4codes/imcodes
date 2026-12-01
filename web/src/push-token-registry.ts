@@ -15,6 +15,7 @@ export interface RegisteredPushTarget {
   serverUrl: string;
   userId?: string | null;
   generation: number;
+  confirmed?: boolean;
 }
 
 interface PersistedPushTarget {
@@ -23,6 +24,7 @@ interface PersistedPushTarget {
   serverUrl: string;
   userId: string | null;
   updatedAt: number;
+  confirmed?: boolean;
 }
 
 const PUSH_TARGET_STORAGE_PREFIX = 'deck_push_target_v1:';
@@ -57,10 +59,30 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
   const normalized = normalizeCredentialServerUrl(target.serverUrl) ?? target.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
   const bucketKey = targetBucketKey(normalized, cleanUserId);
+  let confirmed = target.confirmed !== false;
+  if (bucketKey && target.confirmed !== true) {
+    const existingMem = inMemoryTargets.get(bucketKey);
+    if (existingMem && existingMem.token === target.token && existingMem.confirmed !== false) {
+      confirmed = true;
+    } else if (!existingMem) {
+      try {
+        const raw = await readStoredValue(bucketKey);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
+          if (parsed?.token === target.token && parsed.confirmed !== false) {
+            confirmed = true;
+          }
+        }
+      } catch {
+        // Ignore storage read failure
+      }
+    }
+  }
   const entry: RegisteredPushTarget = {
     ...target,
     serverUrl: normalized,
     userId: cleanUserId,
+    confirmed,
   };
   if (bucketKey) {
     inMemoryTargets.set(bucketKey, entry);
@@ -70,6 +92,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       serverUrl: normalized,
       userId: cleanUserId,
       updatedAt: Date.now(),
+      confirmed,
     };
     try {
       await writeStoredValue(bucketKey, JSON.stringify(persisted));
@@ -117,6 +140,7 @@ export async function getRegisteredPushTargets(
           serverUrl: parsed.serverUrl,
           userId: typeof parsed.userId === 'string' ? parsed.userId : cleanUserId,
           generation: 0,
+          confirmed: parsed.confirmed !== false,
         };
         const dedup = `${entry.serverUrl}|${entry.userId ?? ''}|${entry.token}`;
         if (!results.has(dedup)) {
@@ -155,12 +179,13 @@ export async function clearRegisteredPushTarget(
       const raw = await readStoredValue(unknownBucket);
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
-        if (!token || parsed?.token === token) {
+        const matchesUser = !cleanUserId || !parsed?.userId || parsed.userId === cleanUserId;
+        if (matchesUser && (!token || parsed?.token === token)) {
           keysToClear.add(unknownBucket);
         }
       }
     } catch {
-      keysToClear.add(unknownBucket);
+      if (!cleanUserId) keysToClear.add(unknownBucket);
     }
   }
   for (const key of keysToClear) {

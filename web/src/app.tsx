@@ -424,11 +424,13 @@ import {
   initializeServerScopedAuth,
 } from './biometric-auth.js';
 import {
+  clearActiveAccountSession,
   getActiveAccountId,
   getSavedAccountCredentials,
   listSavedAccounts,
   removeSavedAccount,
   clearAllSavedAccounts,
+  runWithServerAuthStorageLock,
   storeAccountCredentials,
   switchActiveAccount,
   syncSavedAccountProfile,
@@ -552,13 +554,24 @@ import {
   type AppUpdateRequiredDetail,
 } from './app-update.js';
 
-async function clearStoredAuthForServer(serverUrl?: string | null, userId?: string | null): Promise<void> {
+async function clearStoredAuthForServer(
+  serverUrl?: string | null,
+  userId?: string | null,
+  options?: { clearActiveSession?: boolean },
+): Promise<void> {
+  if (options?.clearActiveSession) {
+    try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
+  }
   try { await clearAuthKey(serverUrl); } catch { /* local revocation is best-effort */ }
   try { await clearAuthKeyId(serverUrl); } catch { /* local revocation is best-effort */ }
   if (serverUrl) {
     const resolvedUserId = userId || await getActiveAccountId(serverUrl).catch(() => null);
     if (resolvedUserId) {
       try { await removeSavedAccount(serverUrl, resolvedUserId); } catch { /* local revocation is best-effort */ }
+    }
+    if (options?.clearActiveSession) {
+      // Unconditionally clear active v3 pointer + v2 mirror so a late switch write never outlives logout.
+      try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
     }
   }
 }
@@ -1374,7 +1387,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // let it settle first so this cleanup is guaranteed to be the last writer.
       await Promise.allSettled([...staleAuthAttempts, stopPushPromise]);
       if (!options?.preserveCredentials) {
-        await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId);
+        await runWithServerAuthStorageLock(options?.credentialServerUrl, async () => {
+          await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
+        });
       }
     } finally {
       releaseCleanupGate();
@@ -1400,7 +1415,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     clearApiKey();
     clearCachedDaemonCapabilities();
     try {
-      const storedKey = await getAuthKey(url);
+      const storedKey = await runWithServerAuthStorageLock(url, () => getAuthKey(url));
       if (!storedKey || !attempt.isCurrent()) return;
       configureApiKey(storedKey);
       try {
@@ -1420,7 +1435,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // attempt may already be stale here; the URL-scoped deletion is still
         // required and cannot affect a different server selected afterward.
         if (err instanceof ApiError && err.status === 401) {
-          await clearStoredAuthForServer(url);
+          await runWithServerAuthStorageLock(url, () => clearStoredAuthForServer(url, null, { clearActiveSession: true }));
         }
         if (!attempt.isCurrent()) return;
         clearApiKey();
@@ -8903,13 +8918,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleLogout = useCallback(async () => {
     const activeUserId = authRef.current?.userId ?? null;
     const activeApiKey = getApiKey();
-    const credentialServerUrl = auth?.baseUrl ?? nativeServerUrl;
+    const credentialServerUrl = authRef.current?.baseUrl ?? auth?.baseUrl ?? nativeServerUrlRef.current ?? nativeServerUrl;
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
-    // User intent to leave is authoritative immediately; a shared-open response
-    // that settles while logout I/O is pending must not restore the old route.
+    // Bump generation synchronously so any in-flight login/switch/boot is invalidated immediately.
+    authMutationGenerationRef.current += 1;
+    const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
+    // User intent to leave is authoritative immediately; clear volatile & UI session state right away.
     resetVolatileSessionState();
+    clearApiKey();
+    configureExpectedUserId(null);
+    setFileRelayUser(null);
+    setServerR2RelayEnabled(false);
+    localStorage.removeItem('rcc_auth');
+    setAuth(null);
+    authRef.current = null;
     try {
       if (isNative()) {
+        const activeKeyIdPromise = (
+          credentialServerUrl && activeUserId
+            ? getSavedAccountCredentials(credentialServerUrl, activeUserId).then((c) => c?.keyId ?? null).catch(() => null)
+            : Promise.resolve(null)
+        );
         // Unregister server push token using active key BEFORE revoking that key on server.
         await preparePushNotificationsForAccountSwitch({
           serverUrl: credentialServerUrl,
@@ -8918,7 +8947,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           requireConfirmed: false,
         }).catch(() => {});
         try {
-          const keyId = await getAuthKeyId(credentialServerUrl);
+          const keyId = (await activeKeyIdPromise) ?? (await getAuthKeyId(credentialServerUrl));
           if (keyId) {
             await apiFetch(`/api/auth/user/me/keys/${keyId}`, {
               method: 'DELETE',
@@ -8926,20 +8955,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }).catch(() => {});
           }
         } catch { /* ignore */ }
-        await clearStoredAuthForServer(credentialServerUrl, activeUserId);
-        clearApiKey();
+        // Wait for any already-started auth attempt on this server to finish or abort,
+        // then clear active session + departing account slot inside the per-server lock.
+        await Promise.allSettled(staleAuthAttempts);
+        await runWithServerAuthStorageLock(credentialServerUrl, async () => {
+          await clearStoredAuthForServer(credentialServerUrl, activeUserId, { clearActiveSession: true });
+        });
       } else {
+        await Promise.allSettled(staleAuthAttempts);
         try {
           await apiFetch('/api/auth/logout', { method: 'POST' });
         } catch { /* ignore — clear local state regardless */ }
       }
-      setAuth(null);
-      authRef.current = null;
       await refreshSavedAccounts();
     } finally {
       releaseCleanupGate();
     }
-  }, [auth?.baseUrl, clearStoredAuthForServer, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState]);
+  }, [auth?.baseUrl, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState]);
 
   const handleSwitchAccount = useCallback(async (targetUserId: string) => {
     setAccountSwitchError(null);
@@ -8978,7 +9010,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const creds = await getSavedAccountCredentials(targetServerUrl, targetUserId);
       if (!isCurrentNativeContext()) return;
       if (!creds) {
-        await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          if (!isCurrentNativeContext()) return;
+          await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        });
         if (!isCurrentNativeContext()) return;
         setAccountSwitchError(trans('account.switch_error_expired'));
         await refreshSavedAccounts();
@@ -8994,7 +9029,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       } catch (err) {
         if (!isCurrentNativeContext()) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+          await runWithServerAuthStorageLock(targetServerUrl, async () => {
+            if (!isCurrentNativeContext()) return;
+            await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+          });
           if (!isCurrentNativeContext()) return;
           setAccountSwitchError(
             err.status === 403 ? trans('account.switch_error_disabled') : trans('account.switch_error_expired'),
@@ -9007,38 +9045,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       if (!isCurrentNativeContext()) return;
 
-      // Target verified cleanly — confirm old account push unregister before committing target.
-      const pushTeardown = await preparePushNotificationsForAccountSwitch({
-        serverUrl: targetServerUrl,
-        fromUserId: authRef.current?.userId ?? null,
-        fromApiKey: getApiKey(),
-        requireConfirmed: true,
+      await runWithServerAuthStorageLock(targetServerUrl, async () => {
+        if (!isCurrentNativeContext()) return;
+        // Target verified cleanly — confirm old account push unregister before committing target.
+        const pushTeardown = await preparePushNotificationsForAccountSwitch({
+          serverUrl: targetServerUrl,
+          fromUserId: authRef.current?.userId ?? null,
+          fromApiKey: getApiKey(),
+          requireConfirmed: true,
+        });
+        if (!isCurrentNativeContext()) return;
+        if (!pushTeardown.ok) {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+          return;
+        }
+
+        const switchResult = await switchActiveAccount(targetServerUrl, me.id);
+        if (!isCurrentNativeContext()) return;
+        if (!switchResult) {
+          setAccountSwitchError(trans('account.switch_error_expired'));
+          await refreshSavedAccounts();
+          return;
+        }
+
+        resetVolatileSessionState();
+        const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+        configureApi(targetServerUrl);
+        configureApiKey(creds.apiKey);
+        configureExpectedUserId(me.id);
+        setFileRelayUser(me.id);
+        setServerR2RelayEnabled(me.r2RelayEnabled === true);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth(nextAuth);
+        authRef.current = nextAuth;
+        onRemountAccountRoot?.();
       });
-      if (!isCurrentNativeContext()) return;
-      if (!pushTeardown.ok) {
-        setAccountSwitchError(trans('account.switch_error_generic'));
-        return;
-      }
-
-      const switchResult = await switchActiveAccount(targetServerUrl, me.id);
-      if (!isCurrentNativeContext()) return;
-      if (!switchResult) {
-        setAccountSwitchError(trans('account.switch_error_expired'));
-        await refreshSavedAccounts();
-        return;
-      }
-
-      resetVolatileSessionState();
-      const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
-      configureApi(targetServerUrl);
-      configureApiKey(creds.apiKey);
-      configureExpectedUserId(me.id);
-      setFileRelayUser(me.id);
-      setServerR2RelayEnabled(me.r2RelayEnabled === true);
-      localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
-      setAuth(nextAuth);
-      authRef.current = nextAuth;
-      onRemountAccountRoot?.();
     } catch (err) {
       if (!appMountedRef.current || !attempt.isCurrent()) return;
       const status = err instanceof ApiError ? err.status : 0;
@@ -9067,7 +9108,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (isNative()) {
       const targetServerUrl = authRef.current?.baseUrl ?? nativeServerUrlRef.current;
       if (targetServerUrl) {
-        await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          await removeSavedAccount(targetServerUrl, targetUserId).catch(() => {});
+        });
       }
     } else {
       await logoutAuthAccount({ userId: targetUserId }).catch(() => {});
@@ -9080,9 +9123,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const activeUserId = authRef.current?.userId ?? null;
     const activeApiKey = getApiKey();
     const releaseCleanupGate = holdAuthCredentialCleanupGate();
+    authMutationGenerationRef.current += 1;
+    const staleAuthAttempts = [...activeAuthAttemptSettlementsRef.current];
     resetVolatileSessionState();
+    clearApiKey();
+    configureExpectedUserId(null);
+    setFileRelayUser(null);
+    setServerR2RelayEnabled(false);
+    localStorage.removeItem('rcc_auth');
+    setAuth(null);
+    authRef.current = null;
     try {
       if (isNative() && targetServerUrl) {
+        const activeKeyIdPromise = activeUserId
+          ? getSavedAccountCredentials(targetServerUrl, activeUserId).then((c) => c?.keyId ?? null).catch(() => null)
+          : Promise.resolve(null);
         await preparePushNotificationsForAccountSwitch({
           serverUrl: targetServerUrl,
           fromUserId: activeUserId,
@@ -9090,7 +9145,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           requireConfirmed: false,
         }).catch(() => {});
         try {
-          const keyId = await getAuthKeyId(targetServerUrl);
+          const keyId = (await activeKeyIdPromise) ?? (await getAuthKeyId(targetServerUrl));
           if (keyId) {
             await apiFetch(`/api/auth/user/me/keys/${keyId}`, {
               method: 'DELETE',
@@ -9098,13 +9153,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }).catch(() => {});
           }
         } catch { /* ignore */ }
-        await clearAllSavedAccounts(targetServerUrl).catch(() => {});
-        clearApiKey();
+        await Promise.allSettled(staleAuthAttempts);
+        await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          await clearAllSavedAccounts(targetServerUrl).catch(() => {});
+        });
       } else {
+        await Promise.allSettled(staleAuthAttempts);
         await logoutAuthAccount({ all: true }).catch(() => {});
       }
-      setAuth(null);
-      authRef.current = null;
       setSavedAccounts([]);
       onRemountAccountRoot?.();
     } finally {
@@ -10379,8 +10435,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [activeSessionInfo?.name, activeSessionInfo?.project, auth?.userId, canViewTaskConsole, selectedServerId]);
 
-  const handleCommitNativeLogin = useCallback(async (submission: NativeLoginSubmission) => {
-    const attempt = beginAuthAttempt();
+  const handleCommitNativeLogin = useCallback(async (
+    submission: NativeLoginSubmission,
+    parentAttempt?: { isCurrent: () => boolean; finish: () => void },
+  ) => {
+    const ownedAttempt = parentAttempt ? null : beginAuthAttempt();
+    const attempt = parentAttempt ?? ownedAttempt!;
     const targetServerUrl = submission.serverUrl;
     const prevUserId = authRef.current?.userId ?? null;
     const prevApiKey = getApiKey();
@@ -10400,54 +10460,64 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
       if (!isCurrentNativeContext()) return;
 
-      if (isAddAccountSwitch) {
-        const pushTeardown = await preparePushNotificationsForAccountSwitch({
+      await runWithServerAuthStorageLock(targetServerUrl, async () => {
+        if (!isCurrentNativeContext()) return;
+
+        // Phase 1: store credentials as non-active first so cancellation/logout
+        // during storage I/O or push teardown never leaves the new user active.
+        await storeAccountCredentials({
           serverUrl: targetServerUrl,
-          fromUserId: prevUserId,
-          fromApiKey: prevApiKey,
-          requireConfirmed: true,
+          userId: me.id,
+          apiKey: submission.apiKey,
+          keyId: submission.keyId,
+          username: submission.username ?? null,
+          displayName: submission.displayName ?? null,
+          makeActive: false,
         });
         if (!isCurrentNativeContext()) return;
-        if (!pushTeardown.ok) {
-          throw new Error(trans('account.switch_error_generic'));
+
+        if (isAddAccountSwitch) {
+          const pushTeardown = await preparePushNotificationsForAccountSwitch({
+            serverUrl: targetServerUrl,
+            fromUserId: prevUserId,
+            fromApiKey: prevApiKey,
+            requireConfirmed: true,
+          });
+          if (!isCurrentNativeContext()) return;
+          if (!pushTeardown.ok) {
+            throw new Error(trans('account.switch_error_generic'));
+          }
         }
-      }
 
-      await storeAccountCredentials({
-        serverUrl: targetServerUrl,
-        userId: me.id,
-        apiKey: submission.apiKey,
-        keyId: submission.keyId,
-        username: submission.username ?? null,
-        displayName: submission.displayName ?? null,
-        makeActive: true,
+        // Phase 2: promote saved slot to active and commit runtime auth inside the same lock.
+        const promoted = await switchActiveAccount(targetServerUrl, me.id);
+        if (!isCurrentNativeContext() || !promoted) return;
+
+        if (isAddAccountSwitch) {
+          resetVolatileSessionState();
+        } else {
+          setAddAccountMode(false);
+        }
+        const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
+        authMutationGenerationRef.current += 1;
+        configureApi(targetServerUrl);
+        configureApiKey(submission.apiKey);
+        configureExpectedUserId(me.id);
+        setFileRelayUser(me.id);
+        setServerR2RelayEnabled(submission.r2RelayEnabled ?? me.r2RelayEnabled === true);
+        localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
+        setAuth((prev) => (
+          prev && prev.userId === nextAuth.userId && prev.baseUrl === nextAuth.baseUrl ? prev : nextAuth
+        ));
+        authRef.current = nextAuth;
+        if (isAddAccountSwitch) {
+          onRemountAccountRoot?.();
+          return;
+        }
+        void refreshSavedAccounts();
       });
-      if (!isCurrentNativeContext()) return;
-
-      if (isAddAccountSwitch) {
-        resetVolatileSessionState();
-      } else {
-        setAddAccountMode(false);
-      }
-      const nextAuth: AuthState = { userId: me.id, baseUrl: targetServerUrl };
-      authMutationGenerationRef.current += 1;
-      configureApi(targetServerUrl);
-      configureApiKey(submission.apiKey);
-      configureExpectedUserId(me.id);
-      setFileRelayUser(me.id);
-      setServerR2RelayEnabled(submission.r2RelayEnabled ?? me.r2RelayEnabled === true);
-      localStorage.setItem('rcc_auth', JSON.stringify(nextAuth));
-      setAuth((prev) => (
-        prev && prev.userId === nextAuth.userId && prev.baseUrl === nextAuth.baseUrl ? prev : nextAuth
-      ));
-      authRef.current = nextAuth;
-      if (isAddAccountSwitch) {
-        onRemountAccountRoot?.();
-        return;
-      }
-      void refreshSavedAccounts();
     } finally {
-      attempt.finish();
+      ownedAttempt?.finish();
     }
   }, [
     addAccountMode,
@@ -14081,7 +14151,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onBeforeWebComplete={prepareWebAddAccountReload}
             addAccountMode
             onCancelAddAccount={() => {
-              beginAuthAttempt();
+              authMutationGenerationRef.current += 1;
               setAddAccountMode(false);
             }}
           />

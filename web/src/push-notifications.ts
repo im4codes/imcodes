@@ -78,6 +78,7 @@ import { getActiveAccountId } from './biometric-auth-v3.js';
 import { ACTIVE_TIMELINE_REFRESH_EVENT } from './hooks/useTimeline.js';
 import {
   clearRegisteredPushTarget,
+  getRegisteredPushTargets,
   recordRegisteredPushTarget,
   resetPushTokenRegistryForTests,
   trackInFlightPushRegistration,
@@ -941,6 +942,8 @@ async function registerDeviceToken(
       const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
       const activeUserId = await getActiveAccountId(normalizedUrl).catch(() => null);
       if (generation !== undefined && generation !== nativePushGeneration) return;
+      const existingTargets = await getRegisteredPushTargets(normalizedUrl, activeUserId).catch(() => []);
+      const wasConfirmed = existingTargets.some((t) => t.token === token && t.confirmed !== false);
       await recordRegisteredPushTarget({
         token,
         platform,
@@ -948,6 +951,7 @@ async function registerDeviceToken(
         serverUrl: normalizedUrl,
         userId: activeUserId,
         generation: generation ?? nativePushGeneration,
+        confirmed: wasConfirmed,
       });
       const res = await fetch(`${normalizedUrl}/api/push/register`, {
         method: 'POST',
@@ -958,11 +962,29 @@ async function registerDeviceToken(
         body: JSON.stringify(body),
       });
       if (!res?.ok) {
-        if (res && res.status >= 400) {
+        // Keep previously confirmed targets and unknown-outcome failures (5xx, 408, 429)
+        // until DELETE /api/push/unregister confirms removal with 2xx.
+        if (
+          res
+          && res.status >= 400
+          && res.status < 500
+          && res.status !== 408
+          && res.status !== 429
+          && !wasConfirmed
+        ) {
           await clearRegisteredPushTarget(normalizedUrl, activeUserId, token);
         }
         return;
       }
+      await recordRegisteredPushTarget({
+        token,
+        platform,
+        apiKey,
+        serverUrl: normalizedUrl,
+        userId: activeUserId,
+        generation: generation ?? nativePushGeneration,
+        confirmed: true,
+      });
       if (generation === undefined || generation === nativePushGeneration) {
         if (!includeNotificationTypes) {
           void fetchPushNotificationSettings();

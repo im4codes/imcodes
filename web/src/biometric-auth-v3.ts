@@ -366,6 +366,48 @@ export async function removeSavedAccount(
   return listSavedAccounts(normalized);
 }
 
+const serverStorageMutexTails = new Map<string, Promise<void>>();
+
+/**
+ * Serialize native credential reads/writes/clears for the same serverUrl so
+ * concurrent add/switch/logout/signOutAll/clear operations never interleave.
+ */
+export async function runWithServerAuthStorageLock<T>(
+  serverUrl: string | null | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = normalizeCredentialServerUrl(serverUrl) ?? '__default__';
+  const prev = serverStorageMutexTails.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = prev.then(() => gate, () => gate);
+  serverStorageMutexTails.set(key, next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (serverStorageMutexTails.get(key) === next) {
+      serverStorageMutexTails.delete(key);
+    }
+  }
+}
+
+/** Clear active v3 account pointer and mirrored v2 session keys while preserving saved v3 slots. */
+export async function clearActiveAccountSession(serverUrl?: string | null): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (normalized) {
+    const activeKey = scopedCredentialKey(AUTH_ACTIVE_ACCOUNT_V3_PREFIX, normalized);
+    if (activeKey) await removeStoredValue(activeKey);
+    await syncV2ActiveSlot(normalized, null, null);
+    return;
+  }
+  await removeStoredValue(AUTH_KEY);
+  await removeStoredValue(AUTH_KEY_ID);
+}
+
 /** Remove all saved accounts and v2 credentials for a single server URL. */
 export async function clearAllSavedAccounts(serverUrl?: string | null): Promise<void> {
   const normalized = normalizeCredentialServerUrl(serverUrl);

@@ -416,7 +416,10 @@ pushRoutes.delete('/unregister', async (c) => {
   try {
     await c.env.DB.execute('DELETE FROM push_tokens WHERE user_id = $1 AND token = $2',
       [userId, body.token]);
-  } catch { /* ignore */ }
+  } catch (err) {
+    logger.error({ err, userId }, 'Failed to unregister push token');
+    return c.json({ error: 'failed to unregister push token' }, 500);
+  }
 
   return c.json({ ok: true });
 });

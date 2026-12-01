@@ -492,7 +492,24 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     releaseBobPersist();
     await new Promise((r) => setTimeout(r, 30));
 
-  expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+    expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+    // Persisted active slot & legacy v2 mirror must both be cleared (only non-active v3 slot for Bob may remain).
+    expect(prefsStore.get('deck_active_account_v3:https%3A%2F%2Fnative.example')).toBeUndefined();
+    expect(prefsStore.get('deck_auth_key_v2:https%3A%2F%2Fnative.example')).toBeUndefined();
+    expect(await bio.getActiveAccountId('https://native.example')).toBeNull();
+    expect(await bio.getAuthKey('https://native.example')).toBeNull();
+    const afterLogoutAccounts = await bio.listSavedAccounts('https://native.example');
+    expect(afterLogoutAccounts.some((a) => a.userId === 'user-a')).toBe(false);
+
+    // Cold restart after logout must show login picker cleanly (never auto-login as Bob).
+    cleanup();
+    vi.resetModules();
+    fetchCalls.length = 0;
+    const { App: AppRestart } = await import('../src/app.js');
+    render(<AppRestart />);
+    await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
+    expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+    expect(fetchCalls.some((c) => c.url.includes('/api/auth/user/me') && c.headers['authorization'] === 'Bearer key-user-b')).toBe(false);
   }, 15000);
 
   it('P0 #2b: paused native switch A -> B cancelled by logout does not log B back in, and null switchActiveAccount aborts cleanly', async () => {
@@ -576,8 +593,27 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     releaseSwitchWrite();
     await new Promise((r) => setTimeout(r, 30));
 
-    // Stale switch completion must NOT restore Bob's authenticated shell.
+    // Stale switch completion must NOT restore Bob's authenticated shell OR leave Bob active/v2 in vault.
     expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+    expect(prefsStore.get('deck_active_account_v3:https%3A%2F%2Fnative.example')).toBeUndefined();
+    expect(prefsStore.get('deck_auth_key_v2:https%3A%2F%2Fnative.example')).toBeUndefined();
+    expect(await bio.getActiveAccountId('https://native.example')).toBeNull();
+    expect(await bio.getAuthKey('https://native.example')).toBeNull();
+    const accountsAfterLogout = await bio.listSavedAccounts('https://native.example');
+    expect(accountsAfterLogout.map((a) => ({ userId: a.userId, isActive: a.isActive }))).toEqual([
+      { userId: 'user-b', isActive: false },
+    ]);
+
+    // Real cold restart must stay on LoginPage with Bob selectable (NOT auto-logged in as Bob).
+    cleanup();
+    vi.resetModules();
+    fetchCalls.length = 0;
+    const { App: ColdBootApp } = await import('../src/app.js');
+    render(<ColdBootApp />);
+    await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
+    expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
+    await waitFor(() => expect(screen.getByText('Bob')).toBeTruthy());
+    expect(fetchCalls.some((c) => c.url.includes('/api/auth/user/me') && c.headers['authorization'] === 'Bearer key-user-b')).toBe(false);
 
     // Also verify missing/null switchActiveAccount aborts safely without logging in as null/corrupt user:
     cleanup();
@@ -916,4 +952,172 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     expect(await bio.getActiveAccountId('https://native.example')).toBe('user-b');
     expect(await registryMod.getRegisteredPushTargets('https://native.example', 'user-a')).toEqual([]);
   }, 15000);
+
+  it('P0 #4d: real pushRoutes DELETE /unregister returns 500 on DB error, preserves confirmed token across 500 re-register, and switches cleanly after DB recovery', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'android';
+    nativeState.serverUrl = 'https://native.example';
+    (globalThis as Record<string, unknown>).__PUSH_FCM__ = true;
+
+    const { Hono } = await import('hono');
+    const { sha256Hex } = await import('../../server/src/security/crypto.js');
+    const pushTokens = new Map<string, { userId: string; token: string; platform: string }>();
+    let failDelete = false;
+    let failRegister = false;
+    const keyHashA = sha256Hex('deck_key_user_a');
+    const keyHashB = sha256Hex('deck_key_user_b');
+
+    const mockDb = {
+      queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
+        const s = sql.toLowerCase();
+        if (s.includes('from api_keys') && s.includes('key_hash = $1')) {
+          if (params[0] === keyHashA) {
+            return { id: 'kid-a', user_id: 'user-a', user_status: 'active', password_must_change: false, sessions_valid_after: 0 };
+          }
+          if (params[0] === keyHashB) {
+            return { id: 'kid-b', user_id: 'user-b', user_status: 'active', password_must_change: false, sessions_valid_after: 0 };
+          }
+        }
+        return null;
+      }),
+      query: vi.fn(async () => []),
+      execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO push_tokens')) {
+          if (failRegister) throw new Error('db_insert_failed');
+          const [userId, token, platform] = params as [string, string, string];
+          pushTokens.set(`${userId}:${token}`, { userId, token, platform });
+          return { rowCount: 1 };
+        }
+        if (sql.includes('DELETE FROM push_tokens')) {
+          if (failDelete) throw new Error('db_delete_failed');
+          const [userId, token] = params as [string, string];
+          const existed = pushTokens.delete(`${userId}:${token}`);
+          return { rowCount: existed ? 1 : 0 };
+        }
+        return { rowCount: 0 };
+      }),
+    };
+
+    const { pushRoutes } = await import('../../server/src/routes/push.js');
+    const serverApp = new Hono();
+    serverApp.use('/*', async (c, next) => {
+      (c as any).env = { DB: mockDb };
+      return next();
+    });
+    serverApp.route('/api/push', pushRoutes);
+
+    // Real route sanity check: DELETE /api/push/unregister propagates 500 on DB error (never 200).
+    pushTokens.set('user-a:tok-real-e2e', { userId: 'user-a', token: 'tok-real-e2e', platform: 'android-fcm' });
+    failDelete = true;
+    const directFail = await serverApp.request('/api/push/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer deck_key_user_a', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-real-e2e' }),
+    });
+    expect(directFail.status).toBe(500);
+    expect(pushTokens.has('user-a:tok-real-e2e')).toBe(true);
+    failDelete = false;
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'deck_key_user_a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      apiKey: 'deck_key_user_b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+
+    let return500OnReRegister = false;
+    fetchMock.mockImplementation(async (url: string, init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/push/register') {
+        if (return500OnReRegister) {
+          return makeJsonResponse({ error: 'temporary_register_500' }, 500);
+        }
+        return serverApp.request(path, {
+          method: init?.method ?? 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: init?.body,
+        });
+      }
+      if (path === '/api/push/unregister') {
+        return serverApp.request(path, {
+          method: init?.method ?? 'DELETE',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: init?.body,
+        });
+      }
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer deck_key_user_b') return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_a',
+            project_name: 'A',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/a',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      return makeJsonResponse({ servers: {} });
+    });
+
+    const { App } = await import('../src/app.js');
+    const registryMod = await import('../src/push-token-registry.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_a')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+    await waitFor(() => expect(pushListeners.registration).toBeTypeOf('function'));
+
+    // 1. Confirmed registration for Alice -> DB holds tok-real-e2e.
+    await pushListeners.registration!({ value: 'tok-real-e2e' });
+    expect(pushTokens.has('user-a:tok-real-e2e')).toBe(true);
+
+    // 2. Re-registration receives 500 -> client MUST retain confirmed target!
+    return500OnReRegister = true;
+    await pushListeners.registration!({ value: 'tok-real-e2e' });
+    return500OnReRegister = false;
+    const retainedAfter500 = await registryMod.getRegisteredPushTargets('https://native.example', 'user-a');
+    expect(retainedAfter500.map((t) => t.token)).toEqual(['tok-real-e2e']);
+
+    // 3. Inject DB error on DELETE /api/push/unregister -> real pushRoutes returns 500 -> switch A->B aborts cleanly keeping Alice & DB row.
+    failDelete = true;
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await waitFor(async () => {
+      expect(await bio.getActiveAccountId('https://native.example')).toBe('user-a');
+    });
+    expect(pushTokens.has('user-a:tok-real-e2e')).toBe(true);
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0));
+
+    // 4. DB recovers -> retry switch A->B -> real DELETE returns 200, DB row & local target cleared, Bob commits.
+    failDelete = false;
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await waitFor(() => expect(screen.getAllByText('Bob').length).toBeGreaterThan(0));
+    expect(pushTokens.has('user-a:tok-real-e2e')).toBe(false);
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-b');
+    expect(await registryMod.getRegisteredPushTargets('https://native.example', 'user-a')).toEqual([]);
+  }, 30000);
 });

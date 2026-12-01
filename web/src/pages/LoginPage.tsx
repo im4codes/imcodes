@@ -50,7 +50,7 @@ interface Props {
   onLogin?: () => void;
   serverUrl?: string | null;
   onLoginSuccess?: (userId: string, serverUrl: string, r2RelayEnabled?: boolean) => void;
-  onCommitNativeLogin?: (submission: NativeLoginSubmission) => Promise<void> | void;
+  onCommitNativeLogin?: (submission: NativeLoginSubmission, attempt?: LoginAuthAttempt) => Promise<void> | void;
   onChangeServer?: () => void | Promise<void>;
   beginAuthAttempt?: () => LoginAuthAttempt;
   /** Completion strategy after web auth: reload the page (default) or run callback in-place. */
@@ -195,9 +195,11 @@ export function LoginPage({
     }
   }, [multiAccountIsolationActive]);
 
+  const activeLoginAttemptRef = useRef<LoginAuthAttempt | null>(null);
+
   const submitNativeCredentials = async (submission: NativeLoginSubmission) => {
     if (onCommitNativeLogin) {
-      await onCommitNativeLogin(submission);
+      await onCommitNativeLogin(submission, activeLoginAttemptRef.current ?? undefined);
       return;
     }
     const { configureApiKey } = await import('../api.js');
@@ -281,11 +283,14 @@ export function LoginPage({
       throw error;
     }
     let finished = false;
-    return {
+    const wrapped: LoginAuthAttempt = {
       isCurrent: parentAttempt.isCurrent,
       finish: () => {
         if (finished) return;
         finished = true;
+        if (activeLoginAttemptRef.current === wrapped) {
+          activeLoginAttemptRef.current = null;
+        }
         try {
           parentAttempt.finish();
         } finally {
@@ -293,6 +298,8 @@ export function LoginPage({
         }
       },
     };
+    activeLoginAttemptRef.current = wrapped;
+    return wrapped;
   };
 
   useEffect(() => {
@@ -732,7 +739,7 @@ export function LoginPage({
               keyId: fallbackKeyId,
               username: username.trim() || null,
               r2RelayEnabled: me.r2RelayEnabled === true,
-            });
+            }, activeLoginAttemptRef.current ?? undefined);
           } else {
             onLoginSuccess?.(me.id, serverUrl, me.r2RelayEnabled === true);
           }

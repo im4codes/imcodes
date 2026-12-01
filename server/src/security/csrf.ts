@@ -60,9 +60,14 @@ export function csrfMiddleware() {
     // Unauthenticated email OTP & password reset flows must work even if a stale cookie remains
     if (path === '/api/auth/password/reset' || path === '/api/auth/email/send-code') { await next(); return; }
 
-    // Token exchange — native app exchanges a one-time nonce for an API key
-    // after passkey auth. No session exists yet, and the nonce itself is single-use.
-    if (path === '/api/auth/token-exchange') { await next(); return; }
+    // Token exchange & primary OAuth handover exchange redeem a single-use,
+    // origin-bound cryptographic nonce/relayToken (inherently CSRF-safe and
+    // must overwrite any prior session cookie when switching accounts via OAuth).
+    if (
+      path === '/api/auth/token-exchange'
+      || path === '/api/auth/github/exchange'
+      || path === '/api/auth/google/exchange'
+    ) { await next(); return; }
 
     // Token refresh must bypass CSRF — it's the recovery mechanism when CSRF
     // cookie has expired. Refresh uses HttpOnly refresh_token cookie which

@@ -12,10 +12,12 @@ import {
 import { getActiveV3AuthKey, getActiveV3AuthKeyId } from './biometric-auth-v3.js';
 
 export {
+  clearActiveAccountSession,
   clearAllSavedAccounts,
   getActiveAccountId,
   listSavedAccounts,
   removeSavedAccount,
+  runWithServerAuthStorageLock,
   storeAccountCredentials,
   switchActiveAccount,
   syncSavedAccountProfile,
