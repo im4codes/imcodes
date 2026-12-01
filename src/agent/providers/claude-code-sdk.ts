@@ -489,6 +489,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     sessionRestore: true,
     multiTurn: true,
     attachments: false,
+    sessionSystemPrompt: true,
     reasoningEffort: true,
     // Every query names its cwd (the pair workspace, else the session cwd); a resumed session keeps its history under another cwd.
     turnCwd: true,

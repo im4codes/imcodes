@@ -37,7 +37,7 @@ const DAEMON_TOKEN = 'owner-daemon-secret';
 const CTRL_TOKEN = 'ctrl-daemon-secret';
 
 function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
-  const docs = new Map<string, CloudDocRow>();
+  const docs = new Map<string, CloudDocRow & { ai_summary_claimed_sha256?: string | null; ai_summary_claimed_at?: number }>();
   const servers = new Map<string, Record<string, unknown>>([
     ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
     ['srv-2', { id: 'srv-2', name: 'Node 2', user_id: 'owner-1', team_id: null, token_hash: sha256Hex('owner-daemon-2-secret'), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
@@ -47,6 +47,22 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
   const db = {
     async queryOne<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = $3')) {
+        const [id, userId, contentSha, now, expireBefore] = params as [string, string, string, number, number];
+        const doc = docs.get(id);
+        if (
+          !doc
+          || doc.user_id !== userId
+          || doc.ai_summary_source !== 'auto'
+          || doc.content_sha256 !== contentSha
+          || (doc.ai_summary_claimed_sha256 === contentSha && (doc.ai_summary_claimed_at ?? 0) >= expireBefore)
+        ) {
+          return null;
+        }
+        doc.ai_summary_claimed_sha256 = contentSha;
+        doc.ai_summary_claimed_at = now;
+        return { ...doc } as unknown as T;
+      }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary = $1 WHERE id = $2 AND user_id = $3 AND content_sha256 = $4')) {
         const [aiSummary, id, userId, expectedSha] = params as [string, string, string, string];
         const doc = docs.get(id);
@@ -82,7 +98,18 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
       }
       return [] as T[];
     },
-    async execute(): Promise<{ changes: number }> {
+    async execute(sql?: string, params: unknown[] = []): Promise<{ changes: number }> {
+      const s = (sql ?? '').replace(/\s+/g, ' ').trim();
+      if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = NULL')) {
+        const [id, contentSha] = params as [string, string];
+        const doc = docs.get(id);
+        if (doc && doc.ai_summary_claimed_sha256 === contentSha) {
+          doc.ai_summary_claimed_sha256 = null;
+          doc.ai_summary_claimed_at = 0;
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      }
       return { changes: 1 };
     },
     async exec(): Promise<void> {},
@@ -256,7 +283,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     fs.rmSync(sharedCtx.storageDir, { recursive: true, force: true });
   });
 
-  it('delivers exactly one summary cross-pod via compact PG NOTIFY (no excerpt) on Pod B holding the online FULL daemon', async () => {
+  it('delivers globally once across 3 pods (Pod A writes, Pod B & Pod C each hold an online FULL daemon) and skips CLOSING sockets', async () => {
     const ctx = createFakeCloudDocsSummaryDb();
     try {
       const storage = new LocalCloudDocStorage(ctx.storageDir);
@@ -274,6 +301,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
 
       const notifies: Array<{ channel: string; payload: string }> = [];
       const podBMessages: string[] = [];
+      const podCMessages: string[] = [];
       const podBBridge: RebalanceBridgeTarget = {
         rebalanceDaemonConnection: () => false,
         isFullDaemonConnected: () => true,
@@ -282,26 +310,40 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
           return true;
         },
       };
+      const podCBridge: RebalanceBridgeTarget = {
+        rebalanceDaemonConnection: () => false,
+        isFullDaemonConnected: () => true,
+        sendToDaemon: (msg: string) => {
+          podCMessages.push(msg);
+          return true;
+        },
+      };
       const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+      const makePgClient = () => {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        const client = {
+          connect: async () => {},
+          query: async () => ({ rows: [] }),
+          end: async () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          },
+          emitNotification: (channel: string, payload: string) => {
+            for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+          },
+        };
+        fakePgClients.push(client);
+        return client;
+      };
       const podBRebalancer = new DaemonPodRebalancer({
         podId: () => 'pod-b',
         findBridge: (id) => (id === 'srv-1' ? podBBridge : undefined),
-        pgClientFactory: () => {
-          const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-          const client = {
-            connect: async () => {},
-            query: async () => ({ rows: [] }),
-            end: async () => {},
-            on: (ev: string, fn: (...args: unknown[]) => void) => {
-              listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
-            },
-            emitNotification: (channel: string, payload: string) => {
-              for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
-            },
-          };
-          fakePgClients.push(client);
-          return client;
-        },
+        pgClientFactory: makePgClient,
+      });
+      const podCRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-c',
+        findBridge: (id) => (id === 'srv-2' ? podCBridge : undefined),
+        pgClientFactory: makePgClient,
       });
       const clusterDb = {
         queryOne: ctx.db.queryOne.bind(ctx.db),
@@ -318,6 +360,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       } as unknown as Database;
       registerCloudDocSummaryRuntimeDeps(clusterDb, { storage, jwtSigningKey: SIGNING_KEY });
       await podBRebalancer.start('postgres://pod-b.local/imcodes', clusterDb);
+      await podCRebalancer.start('postgres://pod-c.local/imcodes', clusterDb);
 
       const podARebalancer = {
         isPgListening: () => true,
@@ -341,19 +384,46 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
         rebalancer: podARebalancer as unknown as DaemonPodRebalancer,
       });
 
-      await vi.waitFor(() => expect(podBMessages).toHaveLength(1));
+      await vi.waitFor(() => expect(podBMessages.length + podCMessages.length).toBe(1));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(podBMessages.length + podCMessages.length).toBe(1);
       const summaryNotify = notifies.find((n) => n.channel === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL);
       expect(summaryNotify).toBeDefined();
       expect(summaryNotify!.payload).not.toContain('多节点同步设计说明');
       expect(Buffer.byteLength(summaryNotify!.payload, 'utf8')).toBeLessThan(1024);
 
-      const dispatched = JSON.parse(podBMessages[0]!) as Record<string, unknown>;
+      const dispatched = JSON.parse((podBMessages[0] ?? podCMessages[0])!) as Record<string, unknown>;
       expect(dispatched.type).toBe(CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST);
       expect(dispatched.docId).toBe('cdoc_mp');
       expect(Buffer.byteLength(String(dispatched.excerpt), 'utf8')).toBeLessThanOrEqual(8192);
       expect(typeof dispatched.summaryToken).toBe('string');
 
       await podBRebalancer.stop();
+      await podCRebalancer.stop();
+
+      // Closing first WS socket (readyState=2, silent no-throw send) is skipped and second OPEN socket receives the summary frame.
+      WsBridge.disposeAll();
+      const bClosing = WsBridge.get('srv-closing-sum');
+      const closingWs = { readyState: 2, send: vi.fn() };
+      (bClosing as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (bClosing as unknown as { daemonWs: unknown }).daemonWs = closingWs;
+      (bClosing as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+
+      const bHealthy = WsBridge.get('srv-open-sum');
+      const openFrames: string[] = [];
+      (bHealthy as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (bHealthy as unknown as { daemonWs: unknown }).daemonWs = { readyState: 1, send: (m: string) => { openFrames.push(m); } };
+      (bHealthy as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+
+      const picked = WsBridge.sendToOneOnlineUserDaemon(
+        ['srv-closing-sum', 'srv-open-sum'],
+        CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+        (serverId) => ({ docId: 'cdoc_mp', name: 'multipod.md', contentSha256: writeRes.sha256, excerpt: 'hi', serverId }),
+      );
+      expect(picked).toBe('srv-open-sum');
+      expect(closingWs.send).not.toHaveBeenCalled();
+      expect(openFrames).toHaveLength(1);
+      WsBridge.disposeAll();
     } finally {
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     }
@@ -363,7 +433,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     const ctx = createFakeCloudDocsSummaryDb();
     try {
     ctx.docs.set('cdoc_1', makeDocRow({ ai_summary: 'Rule fallback' }));
-    const sendDaemonSpy = vi.spyOn(WsBridge, 'sendToOneOnlineUserDaemon').mockReturnValue(true);
+    const sendDaemonSpy = vi.spyOn(WsBridge, 'sendToOneOnlineUserDaemon').mockReturnValue('srv-1');
 
     // 1. Server plugin hook configured -> updates summary directly without hitting daemon WS
     const runServerTextCompletion = vi.fn().mockResolvedValue({

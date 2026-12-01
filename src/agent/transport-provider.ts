@@ -250,6 +250,8 @@ export interface ProviderCapabilities {
   multiTurn: boolean;
   /** Provider can accept file/image attachments in send(). */
   attachments: boolean;
+  /** Provider persists and applies `createSession({ systemPrompt })` across turns natively. */
+  sessionSystemPrompt?: boolean;
   /** Provider supports configurable reasoning/thinking effort. */
   reasoningEffort?: boolean;
   /**

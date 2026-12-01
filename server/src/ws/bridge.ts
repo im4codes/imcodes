@@ -14898,7 +14898,7 @@ export class WsBridge {
       logger.warn({ serverId: this.serverId, type: parsedType }, 'Dropped control command sent via generic sendToDaemon');
       return false;
     }
-    if (this.daemonWs && this.authenticated) {
+    if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN) {
       try {
         this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
         return true;
@@ -14910,6 +14910,31 @@ export class WsBridge {
       if (this.queue.length < MAX_QUEUE_SIZE) {
         this.queue.push({ message, queuedAt: Date.now() });
       }
+      return false;
+    }
+  }
+
+  /**
+   * Immediate non-queueing live-socket send for dispatch/config helpers where
+   * false/closed/closing sockets must fail cleanly without queuing duplicate frames.
+   */
+  sendToDaemonLive(message: string): boolean {
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      try {
+        return this.sendToDaemon(message) === true;
+      } catch (err) {
+        logger.error({ serverId: this.serverId, err }, 'Failed live send to daemon');
+        return false;
+      }
+    }
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+      return true;
+    } catch (err) {
+      logger.error({ serverId: this.serverId, err }, 'Failed live send to daemon');
       return false;
     }
   }
@@ -16291,8 +16316,9 @@ export class WsBridge {
       findBridge?: (serverId: string) => {
         isFullDaemonConnected?: () => boolean;
         authenticated?: boolean;
-        daemonWs?: unknown;
+        daemonWs?: { readyState?: number } | unknown;
         daemonNodeRole?: string;
+        sendToDaemonLive?: (message: string) => boolean;
         sendToDaemon?: (message: string) => boolean;
       } | undefined;
     },
@@ -16307,18 +16333,28 @@ export class WsBridge {
       const br = bridge as {
         isFullDaemonConnected?: () => boolean;
         authenticated?: boolean;
-        daemonWs?: unknown;
+        daemonWs?: { readyState?: number } | null;
         daemonNodeRole?: string;
+        sendToDaemonLive?: (message: string) => boolean;
         sendToDaemon?: (message: string) => boolean;
       };
       const isOnlineFull = typeof br.isFullDaemonConnected === 'function'
         ? br.isFullDaemonConnected()
-        : Boolean(br.authenticated && br.daemonWs && br.daemonNodeRole === NODE_ROLE.FULL);
-      if (!isOnlineFull || typeof br.sendToDaemon !== 'function') continue;
+        : Boolean(
+          br.authenticated
+          && br.daemonWs
+          && br.daemonWs.readyState === WebSocket.OPEN
+          && br.daemonNodeRole === NODE_ROLE.FULL,
+        );
+      if (!isOnlineFull) continue;
+      const sendFn = typeof br.sendToDaemonLive === 'function'
+        ? br.sendToDaemonLive.bind(br)
+        : (typeof br.sendToDaemon === 'function' ? br.sendToDaemon.bind(br) : null);
+      if (!sendFn) continue;
       try {
         const data = typeof dataOrBuilder === 'function' ? dataOrBuilder(serverId) : dataOrBuilder;
         const serialized = JSON.stringify({ ...data, type: event });
-        if (br.sendToDaemon(serialized)) {
+        if (sendFn(serialized) === true) {
           return serverId;
         }
       } catch (error) {
@@ -17950,7 +17986,12 @@ export class WsBridge {
   }
 
   isFullDaemonConnected(): boolean {
-    return Boolean(this.daemonWs && this.authenticated && this.daemonNodeRole === NODE_ROLE.FULL);
+    return Boolean(
+      this.daemonWs
+      && this.authenticated
+      && this.daemonNodeRole === NODE_ROLE.FULL
+      && this.daemonWs.readyState === WebSocket.OPEN,
+    );
   }
 
   getSupportedSharedContextRuntimeBackends(): readonly string[] | null {

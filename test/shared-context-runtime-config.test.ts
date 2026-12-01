@@ -1,10 +1,3 @@
-import {
-  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
-  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
-  sanitizeCloudDocAiSummary,
-  sanitizeCloudDocAutoAiSummary,
-  truncateUtf8ByBytes,
-} from '../shared/cloud-docs.js';
 import { describe, expect, it } from 'vitest';
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
@@ -698,14 +691,14 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
       backupContextModel: 'haiku',
     });
 
-    // Legacy daemon lacking server-proxy promotes its supported backup backend.
+    // Legacy daemon lacking server-proxy promotes its supported backup backend and keeps backup inside declared set.
     expect(
       adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS),
     ).toMatchObject({
       primaryContextBackend: 'claude-code-sdk',
       primaryContextModel: 'haiku',
-      backupContextBackend: undefined,
-      backupContextModel: undefined,
+      backupContextBackend: 'codex-sdk',
+      backupContextModel: 'gpt-6-luna',
     });
 
     // When both primary and backup are unsupported, falls back to supported default.
@@ -719,8 +712,8 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
     ).toMatchObject({
       primaryContextBackend: 'codex-sdk',
       primaryContextModel: 'gpt-6-luna',
-      backupContextBackend: undefined,
-      backupContextModel: undefined,
+      backupContextBackend: 'codex-sdk',
+      backupContextModel: 'gpt-6-luna',
     });
 
     // Modern daemon advertising server-proxy keeps server-proxy intact.
@@ -728,7 +721,7 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
       adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, SHARED_CONTEXT_RUNTIME_BACKENDS),
     ).toEqual(proxyWithBackup);
 
-    // Single-backend daemon ['openclaw'] must NOT receive undeclared codex-sdk backup.
+    // Single-backend daemon ['openclaw'] must NOT receive undeclared codex-sdk backup — even after JSON wire round-trip + normalizeSharedContextRuntimeConfig!
     const singleBackend = adaptSharedContextRuntimeConfigForSupportedBackends(
       normalizeSharedContextRuntimeConfig({
         modelSelectionMode: 'manual',
@@ -747,11 +740,34 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
       primaryContextModel: 'default',
       primaryContextPreset: undefined,
       primaryContextSdk: undefined,
-      backupContextBackend: undefined,
-      backupContextModel: undefined,
+      backupContextBackend: 'openclaw',
+      backupContextModel: 'default',
       backupContextPreset: undefined,
       backupContextSdk: undefined,
     });
+    const roundTrippedSingleBackend = normalizeSharedContextRuntimeConfig(
+      JSON.parse(JSON.stringify(singleBackend)) as Partial<ContextModelConfig>,
+    );
+    expect(roundTrippedSingleBackend.primaryContextBackend).toBe('openclaw');
+    expect(roundTrippedSingleBackend.backupContextBackend).toBe('openclaw');
+    expect(roundTrippedSingleBackend.backupContextModel).toBe('default');
+
+    // Also when input backup was omitted on explicit ['openclaw'] daemon, wire round-trip stays within ['openclaw'].
+    const openclawWithMissingBackup = adaptSharedContextRuntimeConfigForSupportedBackends(
+      {
+        ...proxyOnly,
+        primaryContextBackend: 'openclaw',
+        primaryContextModel: 'default',
+        backupContextBackend: undefined,
+        backupContextModel: undefined,
+      },
+      ['openclaw'],
+    );
+    const roundTrippedMissingBackup = normalizeSharedContextRuntimeConfig(
+      JSON.parse(JSON.stringify(openclawWithMissingBackup)) as Partial<ContextModelConfig>,
+    );
+    expect(roundTrippedMissingBackup.primaryContextBackend).toBe('openclaw');
+    expect(roundTrippedMissingBackup.backupContextBackend).toBe('openclaw');
 
     // Missing header (null/undefined) preserves LEGACY default fallback behavior.
     expect(
@@ -759,6 +775,8 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
     ).toMatchObject({
       primaryContextBackend: 'codex-sdk',
       primaryContextModel: 'gpt-6-luna',
+      backupContextBackend: 'codex-sdk',
+      backupContextModel: 'gpt-6-luna',
     });
   });
 

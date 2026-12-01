@@ -110,7 +110,7 @@ export class ClaudeCodeCliSdkProvider implements TransportProvider {
   readonly sessionOwnership = SESSION_OWNERSHIP.LOCAL;
   readonly capabilities: ProviderCapabilities = {
     streaming: true, toolCalling: false, approval: false, sessionRestore: true,
-    multiTurn: true, attachments: false, turnCwd: true,
+    multiTurn: true, attachments: false, sessionSystemPrompt: true, turnCwd: true,
     contextSupport: 'full-normalized-context-injection',
     backgroundSubagentWake: BACKGROUND_SUBAGENT_WAKE_MODES.UNSUPPORTED,
     activeDelegationNotification: 'unsupported',

@@ -2241,6 +2241,55 @@ export async function commitCloudDocContentWithLeaseInTx(
   return { status: 'committed', doc: row };
 }
 
+export async function claimCloudDocAutoSummaryDispatch(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    contentSha256: string;
+    leaseMs?: number;
+    now?: number;
+  },
+): Promise<CloudDocRow | null> {
+  const now = params.now ?? Date.now();
+  const expireBefore = now - Math.max(5_000, params.leaseMs ?? 120_000);
+  return db.queryOne<CloudDocRow>(
+    `UPDATE cloud_docs
+        SET ai_summary_claimed_sha256 = $3,
+            ai_summary_claimed_at = $4
+      WHERE id = $1
+        AND user_id = $2
+        AND deleted_at IS NULL
+        AND ai_summary_source = 'auto'
+        AND content_sha256 = $3
+        AND (
+          ai_summary_claimed_sha256 IS DISTINCT FROM $3
+          OR ai_summary_claimed_at < $5
+        )
+      RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+        storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+        ai_index_mode, ai_summary, ai_summary_source, created_at, updated_at, last_opened_at`,
+    [params.docId, params.userId, params.contentSha256, now, expireBefore],
+  );
+}
+
+export async function releaseCloudDocAutoSummaryDispatchClaim(
+  db: Database,
+  params: {
+    docId: string;
+    contentSha256: string;
+  },
+): Promise<void> {
+  await db.execute(
+    `UPDATE cloud_docs
+        SET ai_summary_claimed_sha256 = NULL,
+            ai_summary_claimed_at = 0
+      WHERE id = $1
+        AND ai_summary_claimed_sha256 = $2`,
+    [params.docId, params.contentSha256],
+  );
+}
+
 export async function updateCloudDocAutoAiSummaryIfUnchanged(
   db: Database,
   params: {

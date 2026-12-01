@@ -423,8 +423,9 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
   config: ContextModelConfig,
   supportedBackends: readonly string[] | null | undefined,
 ): ContextModelConfig {
-  const advertised = supportedBackends && supportedBackends.length > 0
-    ? supportedBackends
+  const hasExplicitCapabilities = Boolean(supportedBackends && supportedBackends.length > 0);
+  const advertised = hasExplicitCapabilities
+    ? supportedBackends!
     : LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS;
   const supportedList = SHARED_CONTEXT_RUNTIME_BACKENDS.filter((backend) => advertised.includes(backend));
   const effectiveList: SharedContextRuntimeBackend[] =
@@ -432,8 +433,13 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
   const supported = new Set<SharedContextRuntimeBackend>(effectiveList);
 
   const primarySupported = supported.has(config.primaryContextBackend);
-  const backupSupported = !config.backupContextBackend || supported.has(config.backupContextBackend);
-  if (primarySupported && backupSupported) return config;
+  const backupSupported = Boolean(config.backupContextBackend && config.backupContextModel)
+    ? supported.has(config.backupContextBackend!)
+    : false;
+  const missingExplicitBackup = !config.backupContextBackend || !config.backupContextModel;
+  if (primarySupported && (backupSupported || (!hasExplicitCapabilities && missingExplicitBackup))) {
+    return config;
+  }
 
   const fallbackDefaultBackend: SharedContextRuntimeBackend =
     supported.has(DEFAULT_PRIMARY_CONTEXT_BACKEND)
@@ -460,39 +466,46 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
       };
   const resolvedPrimaryBackend =
     primaryPatch.primaryContextBackend ?? config.primaryContextBackend;
+  const resolvedPrimaryModel =
+    primaryPatch.primaryContextModel ?? config.primaryContextModel;
+  const resolvedPrimaryPreset = primarySupported
+    ? config.primaryContextPreset
+    : primaryPatch.primaryContextPreset;
+  const resolvedPrimarySdk = primarySupported
+    ? config.primaryContextSdk
+    : primaryPatch.primaryContextSdk;
 
-  let backupPatch: Partial<ContextModelConfig> = {};
-  if (promotedBackup) {
-    backupPatch = {
-      backupContextBackend: undefined,
-      backupContextModel: undefined,
-      backupContextPreset: undefined,
-      backupContextSdk: undefined,
-    };
-  } else if (!backupSupported) {
+  const pickCompatibleBackupPatch = (): Partial<ContextModelConfig> => {
     if (supported.has(DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND)) {
-      backupPatch = {
+      return {
         backupContextBackend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
         backupContextModel: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
         backupContextPreset: undefined,
         backupContextSdk: undefined,
       };
-    } else {
-      const altBackup = effectiveList.find((backend) => backend !== resolvedPrimaryBackend);
-      backupPatch = altBackup
-        ? {
-            backupContextBackend: altBackup,
-            backupContextModel: getDefaultSharedContextModelForBackend(altBackup),
-            backupContextPreset: undefined,
-            backupContextSdk: undefined,
-          }
-        : {
-            backupContextBackend: undefined,
-            backupContextModel: undefined,
-            backupContextPreset: undefined,
-            backupContextSdk: undefined,
-          };
     }
+    const altBackend = effectiveList.find((backend) => backend !== resolvedPrimaryBackend);
+    if (altBackend) {
+      return {
+        backupContextBackend: altBackend,
+        backupContextModel: getDefaultSharedContextModelForBackend(altBackend),
+        backupContextPreset: undefined,
+        backupContextSdk: undefined,
+      };
+    }
+    // Single-backend receiver (e.g. ['openclaw']): reuse declared primary as the wire backup
+    // so receiver normalizeSharedContextRuntimeConfig never falls back to default codex-sdk.
+    return {
+      backupContextBackend: resolvedPrimaryBackend,
+      backupContextModel: resolvedPrimaryModel,
+      backupContextPreset: resolvedPrimaryPreset,
+      backupContextSdk: resolvedPrimarySdk,
+    };
+  };
+
+  let backupPatch: Partial<ContextModelConfig> = {};
+  if (promotedBackup || !backupSupported || (hasExplicitCapabilities && missingExplicitBackup)) {
+    backupPatch = pickCompatibleBackupPatch();
   }
 
   return {

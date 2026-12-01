@@ -689,5 +689,49 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
       aiSummary: 'Auto attempt after manual',
     })).toBe(false);
     expect((await getCloudDocById(db, autoDoc.id))?.ai_summary).toBe('Pinned manual summary. Second line kept.');
+
+    // Cross-pod atomic dispatch claim in real PostgreSQL: concurrent Pod B + Pod C receivers produce ONLY 1 WS frame globally.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdoc-pg-claim-'));
+    try {
+      const storage = new LocalCloudDocStorage(tmpDir);
+      const docBytes = Buffer.from('# Multi-pod PG Claim\n\nSingle winner across Pod B and Pod C.', 'utf8');
+      const written = await storage.write('cd-sum-owner/cd-pg-claim-v1', docBytes);
+      const claimDoc = await insertCloudDoc(db, {
+        id: 'cd-pg-claim-doc',
+        userId: 'cd-sum-owner',
+        folderId: null,
+        name: 'Claim.md',
+        ext: '.md',
+        mimeType: 'text/markdown',
+        sizeBytes: written.sizeBytes,
+        contentSha256: written.sha256,
+        storageKey: 'cd-sum-owner/cd-pg-claim-v1',
+        aiSummary: 'Initial claim summary.',
+        aiSummarySource: 'auto',
+      });
+      const { deliverCloudDocAutoSummaryLocally } = await import('../src/routes/cloud-docs.js');
+      const podBFrames: string[] = [];
+      const podCFrames: string[] = [];
+      const notification = {
+        docId: claimDoc.id,
+        userId: 'cd-sum-owner',
+        contentSha256: written.sha256,
+        targetServerIds: ['srv-pg-b', 'srv-pg-c'],
+      };
+      const [winnerB, winnerC] = await Promise.all([
+        deliverCloudDocAutoSummaryLocally(db, storage, 'pg-claim-signing-key-32bytes-minimum', notification, (id) =>
+          id === 'srv-pg-b'
+            ? { rebalanceDaemonConnection: () => false, isFullDaemonConnected: () => true, sendToDaemon: (m) => { podBFrames.push(m); return true; } }
+            : undefined),
+        deliverCloudDocAutoSummaryLocally(db, storage, 'pg-claim-signing-key-32bytes-minimum', notification, (id) =>
+          id === 'srv-pg-c'
+            ? { rebalanceDaemonConnection: () => false, isFullDaemonConnected: () => true, sendToDaemon: (m) => { podCFrames.push(m); return true; } }
+            : undefined),
+      ]);
+      expect([winnerB, winnerC].filter(Boolean)).toHaveLength(1);
+      expect(podBFrames.length + podCFrames.length).toBe(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

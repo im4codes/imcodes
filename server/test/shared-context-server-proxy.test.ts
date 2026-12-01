@@ -372,7 +372,8 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
       }),
     } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
 
-    // 1. Single-backend HTTP pull header ['openclaw'] must NOT receive undeclared codex-sdk backup
+    // 1. Single-backend HTTP pull header ['openclaw'] adapts backup onto declared 'openclaw' (never codex-sdk)
+    //    AND survives real JSON round-trip + daemon normalizeSharedContextRuntimeConfig!
     const openclawPull = await ctx.app.request('/api/server/srv-1/shared-context/runtime-config/daemon', {
       headers: {
         Authorization: `Bearer ${DAEMON_TOKEN}`,
@@ -380,21 +381,37 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
       },
     });
     expect(openclawPull.status).toBe(200);
-    const openclawPullBody = await openclawPull.json() as { config: Record<string, unknown> };
+    const openclawPullRaw = await openclawPull.text();
+    const openclawPullBody = JSON.parse(openclawPullRaw) as { config: Record<string, unknown> };
     expect(openclawPullBody.config).toMatchObject({
       primaryContextBackend: 'openclaw',
       primaryContextModel: 'default',
+      backupContextBackend: 'openclaw',
+      backupContextModel: 'default',
     });
-    expect(openclawPullBody.config.backupContextBackend).toBeUndefined();
-    expect(openclawPullBody.config.backupContextModel).toBeUndefined();
+    const { normalizeSharedContextRuntimeConfig } = await import('../../shared/shared-context-runtime-config.js');
+    const receiverNormalizedHttp = normalizeSharedContextRuntimeConfig(openclawPullBody.config as never);
+    expect(receiverNormalizedHttp.primaryContextBackend).toBe('openclaw');
+    expect(receiverNormalizedHttp.backupContextBackend).toBe('openclaw');
 
-    // 2. Real WsBridge instances registered in WsBridge.instances: sendToDaemon returns false on offline/throw,
-    //    true on live socket, and WS adaptOutgoingDaemonMessage strips undeclared codex-sdk backup for ['openclaw'].
+    // 2. Real WsBridge instances registered in WsBridge.instances:
+    //    - CLOSING socket (readyState=2, no throw on send) MUST be skipped by isFullDaemonConnected/sendToDaemon/sendToOneOnlineUserDaemon
+    //    - throwing socket MUST return false
+    //    - healthy OPEN socket (readyState=1) receives adapted ['openclaw'] config and preserves it after JSON round-trip!
     vi.mocked(WsBridge.get).mockRestore();
     WsBridge.disposeAll();
     const sentFrames: string[] = [];
-    const badWs = { send: vi.fn(() => { throw new Error('broken pipe'); }) };
-    const goodWs = { send: vi.fn((msg: string) => { sentFrames.push(msg); }) };
+    const closingWs = { readyState: 2, send: vi.fn() };
+    const badWs = { readyState: 1, send: vi.fn(() => { throw new Error('broken pipe'); }) };
+    const goodWs = { readyState: 1, send: vi.fn((msg: string) => { sentFrames.push(msg); }) };
+    const bClosing = WsBridge.get('srv-closing');
+    (bClosing as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+    (bClosing as unknown as { daemonWs: unknown }).daemonWs = closingWs;
+    (bClosing as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+    expect(bClosing.isFullDaemonConnected()).toBe(false);
+    expect(bClosing.sendToDaemon(JSON.stringify({ type: 'ping' }))).toBe(false);
+    expect(closingWs.send).not.toHaveBeenCalled();
+
     const b1 = WsBridge.get('srv-fail');
     (b1 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
     (b1 as unknown as { daemonWs: unknown }).daemonWs = badWs;
@@ -408,9 +425,9 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
     (b2 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
     (b2 as unknown as { supportedSharedContextRuntimeBackends: string[] }).supportedSharedContextRuntimeBackends = ['openclaw'];
 
-    // sendToOneOnlineUserDaemon skips b1 (sendToDaemon threw -> returned false) and delivers to b2!
+    // sendToOneOnlineUserDaemon skips bClosing (CLOSING) & b1 (throw -> false) and delivers to b2!
     const picked = WsBridge.sendToOneOnlineUserDaemon(
-      ['srv-fail', 'srv-ok'],
+      ['srv-closing', 'srv-fail', 'srv-ok'],
       SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
       {
         config: {
@@ -431,9 +448,12 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
     expect(wsCfg).toMatchObject({
       primaryContextBackend: 'openclaw',
       primaryContextModel: 'default',
+      backupContextBackend: 'openclaw',
+      backupContextModel: 'default',
     });
-    expect(wsCfg.backupContextBackend).toBeUndefined();
-    expect(wsCfg.backupContextModel).toBeUndefined();
+    const receiverNormalizedWs = normalizeSharedContextRuntimeConfig(wsCfg as never);
+    expect(receiverNormalizedWs.primaryContextBackend).toBe('openclaw');
+    expect(receiverNormalizedWs.backupContextBackend).toBe('openclaw');
     WsBridge.disposeAll();
 
     // 3. Cross-pod 2-Pod single owner FULL daemon runtime config push:
@@ -501,6 +521,21 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
         primaryContextModel: 'default',
       },
     });
+
+    // 4. Local sendToDaemon returning false MUST NOT short-circuit; must still fall back to cross-pod PG NOTIFY!
+    podBDaemonMsgs.length = 0;
+    notifies.length = 0;
+    const failingLocalBridge: RebalanceBridgeTarget = {
+      rebalanceDaemonConnection: () => false,
+      isFullDaemonConnected: () => true,
+      sendToDaemon: () => false,
+    };
+    await publishLatestSharedContextRuntimeConfigForUser(podADb, 'owner-1', {
+      findBridge: (id) => (id === 'srv-1' ? failingLocalBridge : undefined),
+      rebalancer: podARebalancer as unknown as DaemonPodRebalancer,
+    });
+    await vi.waitFor(() => expect(podBDaemonMsgs).toHaveLength(1));
+    expect(notifies.some((n) => n.channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL)).toBe(true);
     await podBRebalancer.stop();
   });
 });

@@ -92,6 +92,7 @@ import {
   type CloudDocRow,
   type DbCloudDocLiveOpRow,
   acquireCloudDocWriteLeaseInTx,
+  claimCloudDocAutoSummaryDispatch,
   closeCloudDocEditorSessionsByRoomIdInTx,
   commitCloudDocContent,
   commitCloudDocContentWithLeaseInTx,
@@ -113,6 +114,7 @@ import {
   insertPendingCloudDocLiveOp,
   isCloudDocWopiDbLocksReady,
   isDefinitelyUncommittedDbError,
+  releaseCloudDocAutoSummaryDispatchClaim,
   isDescendantFolder,
   listActiveCloudDocEditorSessions,
   listActiveCloudDocLiveOpsForDoc,
@@ -619,26 +621,33 @@ export async function deliverCloudDocAutoSummaryLocally(
   );
   if (!hasCandidateOnlineHere) return null;
 
-  const doc = await getCloudDocById(db, notification.docId);
-  if (
-    !doc
-    || doc.user_id !== notification.userId
-    || doc.ai_summary_source !== 'auto'
-    || doc.content_sha256 !== notification.contentSha256
-  ) {
-    return null;
-  }
+  const doc = await claimCloudDocAutoSummaryDispatch(db, {
+    docId: notification.docId,
+    userId: notification.userId,
+    contentSha256: notification.contentSha256,
+  });
+  if (!doc) return null;
 
   let bytes: Buffer;
   try {
     bytes = await storage.read(doc.storage_key);
   } catch {
+    await releaseCloudDocAutoSummaryDispatchClaim(db, {
+      docId: notification.docId,
+      contentSha256: notification.contentSha256,
+    }).catch(() => {});
     return null;
   }
   const excerpt = await extractBoundedSummaryExcerpt(doc.ext, bytes);
-  if (!excerpt) return null;
+  if (!excerpt) {
+    await releaseCloudDocAutoSummaryDispatchClaim(db, {
+      docId: notification.docId,
+      contentSha256: notification.contentSha256,
+    }).catch(() => {});
+    return null;
+  }
 
-  return WsBridge.sendToOneOnlineUserDaemon(
+  const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
     notification.targetServerIds,
     CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
     (serverId) => ({
@@ -662,6 +671,13 @@ export async function deliverCloudDocAutoSummaryLocally(
     }),
     { findBridge },
   );
+  if (!deliveredServerId) {
+    await releaseCloudDocAutoSummaryDispatchClaim(db, {
+      docId: notification.docId,
+      contentSha256: notification.contentSha256,
+    }).catch(() => {});
+  }
+  return deliveredServerId;
 }
 
 setDefaultCloudDocAutoSummaryHandler(async (db, notification, findBridge) => {
@@ -731,33 +747,77 @@ export function scheduleCloudDocAutoSummary(params: {
         .sort((a, b) => Number((b.status === 'online')) - Number((a.status === 'online')))
         .map((srv) => srv.id);
 
-      const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
-        orderedServerIds,
-        CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
-        (serverId) => ({
-          docId: params.docId,
-          name: params.name,
-          contentSha256: params.contentSha256,
-          excerpt,
-          ...(params.jwtSigningKey
-            ? {
-                summaryToken: signCloudDocAutoSummaryToken(
-                  {
-                    docId: params.docId,
-                    userId: params.userId,
-                    serverId,
-                    contentSha256: params.contentSha256,
-                  },
-                  params.jwtSigningKey,
-                ),
-              }
-            : {}),
-        }),
-        ...(params.findBridge ? [{ findBridge: params.findBridge }] : []),
-      );
-      if (deliveredServerId) return;
-
+      const lookupBridge = params.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
+      const hasLocalOnlineCandidate = lookupBridge
+        ? orderedServerIds.some((serverId) => Boolean(lookupBridge(serverId)?.isFullDaemonConnected?.()))
+        : false;
       const rebalancer = params.rebalancer ?? daemonPodRebalancer;
+
+      if (hasLocalOnlineCandidate) {
+        const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
+          docId: params.docId,
+          userId: params.userId,
+          contentSha256: params.contentSha256,
+        });
+        if (!claimed) return;
+        const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
+          orderedServerIds,
+          CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+          (serverId) => ({
+            docId: params.docId,
+            name: params.name,
+            contentSha256: params.contentSha256,
+            excerpt,
+            ...(params.jwtSigningKey
+              ? {
+                  summaryToken: signCloudDocAutoSummaryToken(
+                    {
+                      docId: params.docId,
+                      userId: params.userId,
+                      serverId,
+                      contentSha256: params.contentSha256,
+                    },
+                    params.jwtSigningKey,
+                  ),
+                }
+              : {}),
+          }),
+          ...(params.findBridge ? [{ findBridge: params.findBridge }] : []),
+        );
+        if (deliveredServerId) return;
+        await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+          docId: params.docId,
+          contentSha256: params.contentSha256,
+        }).catch(() => {});
+      } else if (!rebalancer.isPgListening()) {
+        // Single-pod fallback (or unit test mocks overriding WsBridge.sendToOneOnlineUserDaemon directly).
+        const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
+          orderedServerIds,
+          CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+          (serverId) => ({
+            docId: params.docId,
+            name: params.name,
+            contentSha256: params.contentSha256,
+            excerpt,
+            ...(params.jwtSigningKey
+              ? {
+                  summaryToken: signCloudDocAutoSummaryToken(
+                    {
+                      docId: params.docId,
+                      userId: params.userId,
+                      serverId,
+                      contentSha256: params.contentSha256,
+                    },
+                    params.jwtSigningKey,
+                  ),
+                }
+              : {}),
+          }),
+          ...(params.findBridge ? [{ findBridge: params.findBridge }] : []),
+        );
+        if (deliveredServerId) return;
+      }
+
       if (rebalancer.isPgListening()) {
         await rebalancer.publishCloudDocAutoSummaryDispatch(params.db, {
           docId: params.docId,

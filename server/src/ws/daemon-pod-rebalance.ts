@@ -97,6 +97,7 @@ export interface DaemonRebalanceNotification {
 export interface RebalanceBridgeTarget {
   rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
   isFullDaemonConnected?: () => boolean;
+  sendToDaemonLive?: (message: string) => boolean;
   sendToDaemon?: (message: string) => boolean;
 }
 

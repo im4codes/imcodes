@@ -889,6 +889,15 @@ async function executeWithPrimaryAndBackupBreaker(
   const now = Date.now();
   let lastErr: unknown;
 
+  const isDistinctBackup = Boolean(
+    modelConfig.backupContextBackend
+    && modelConfig.backupContextModel
+    && (
+      modelConfig.backupContextBackend !== modelConfig.primaryContextBackend
+      || modelConfig.backupContextModel !== modelConfig.primaryContextModel
+      || (modelConfig.backupContextPreset ?? '') !== (modelConfig.primaryContextPreset ?? '')
+    ),
+  );
   const tiers: Array<{ backend: ContextModelConfig['primaryContextBackend']; model: string; preset?: string; usedBackup: boolean }> = [
     {
       backend: modelConfig.primaryContextBackend,
@@ -896,10 +905,10 @@ async function executeWithPrimaryAndBackupBreaker(
       preset: modelConfig.primaryContextPreset,
       usedBackup: false,
     },
-    ...(modelConfig.backupContextBackend && modelConfig.backupContextModel
+    ...(isDistinctBackup
       ? [{
-          backend: modelConfig.backupContextBackend,
-          model: modelConfig.backupContextModel,
+          backend: modelConfig.backupContextBackend!,
+          model: modelConfig.backupContextModel!,
           preset: modelConfig.backupContextPreset,
           usedBackup: true,
         }]
@@ -1060,7 +1069,12 @@ async function sendToProvider(
     provider = acquired.provider;
     sessionId = acquired.sessionId;
   }
-  const effectivePrompt = !isIsolatedDocSummary && callOptions?.systemPrompt && callOptions.systemPrompt !== COMPRESSOR_SYSTEM_PROMPT
+  const supportsSessionSystemPrompt = provider.capabilities?.sessionSystemPrompt === true;
+  const effectivePrompt = callOptions?.systemPrompt && (
+    !isIsolatedDocSummary
+      ? callOptions.systemPrompt !== COMPRESSOR_SYSTEM_PROMPT
+      : !supportsSessionSystemPrompt
+  )
     ? `${callOptions.systemPrompt}\n\n${prompt}`
     : prompt;
   const compressionTimeoutMs = getCompressionTimeoutMs();
