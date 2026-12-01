@@ -7,15 +7,103 @@ import {
   upsertQuickData,
   upsertQuickDataConditional,
 } from '../db/queries.js';
+import {
+  QUICK_DATA_CUSTOM_LIST_MAX,
+  QUICK_DATA_ENTRY_MAX_LENGTH,
+  QUICK_DATA_HISTORY_MAX,
+  isSyncableQuickDataEntry,
+} from '../../../shared/quick-data.js';
 
 export const quickDataRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
 quickDataRoutes.use('/*', requireAuth());
 
-const QUICK_DATA_HISTORY_MAX = 200;
-
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidTimestampValue(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && Number.isFinite(value) && value >= 0;
+}
+
+function stripDroppedOverlongTimestampKeys(
+  rawMap: unknown,
+  droppedKeys: ReadonlySet<string>,
+): unknown {
+  if (!isPlainRecord(rawMap)) return rawMap;
+  const cleaned = new Map<string, unknown>();
+  for (const [key, value] of Object.entries(rawMap)) {
+    if ((droppedKeys.has(key) || key.length > QUICK_DATA_ENTRY_MAX_LENGTH) && isValidTimestampValue(value)) {
+      continue;
+    }
+    cleaned.set(key, value);
+  }
+  return Object.fromEntries(cleaned);
+}
+
+/**
+ * Strip >500 UTF-16-code-unit history entries (and their valid timestamp keys)
+ * before schema validation so older clients sending a single long message still
+ * sync the rest of the snapshot. Non-string entries, >200 item counts, invalid
+ * timestamps, and oversized commands/phrases remain rejected with HTTP 400.
+ */
+function sanitizeIncomingQuickData(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) return raw;
+  const out = new Map<string, unknown>(Object.entries(raw));
+  const droppedGlobal = new Set<string>();
+
+  const rawHistory = out.get('history');
+  if (Array.isArray(rawHistory)) {
+    const filteredHistory: unknown[] = [];
+    for (const item of rawHistory) {
+      if (typeof item === 'string' && !isSyncableQuickDataEntry(item)) {
+        droppedGlobal.add(item);
+        continue;
+      }
+      filteredHistory.push(item);
+    }
+    out.set('history', filteredHistory);
+  }
+
+  const droppedBySession = new Map<string, Set<string>>();
+  const rawSessionHistory = out.get('sessionHistory');
+  if (isPlainRecord(rawSessionHistory)) {
+    const cleanedSessions = new Map<string, unknown>();
+    for (const [session, rawEntries] of Object.entries(rawSessionHistory)) {
+      if (!Array.isArray(rawEntries)) {
+        cleanedSessions.set(session, rawEntries);
+        continue;
+      }
+      const droppedForSession = new Set<string>();
+      const filteredEntries: unknown[] = [];
+      for (const item of rawEntries) {
+        if (typeof item === 'string' && !isSyncableQuickDataEntry(item)) {
+          droppedForSession.add(item);
+          continue;
+        }
+        filteredEntries.push(item);
+      }
+      if (droppedForSession.size > 0) droppedBySession.set(session, droppedForSession);
+      cleanedSessions.set(session, filteredEntries);
+    }
+    out.set('sessionHistory', Object.fromEntries(cleanedSessions));
+  }
+
+  if (out.has('historyTimestamps')) {
+    out.set('historyTimestamps', stripDroppedOverlongTimestampKeys(out.get('historyTimestamps'), droppedGlobal));
+  }
+
+  const rawSessionTs = out.get('sessionHistoryTimestamps');
+  if (isPlainRecord(rawSessionTs)) {
+    const cleanedSessionTs = new Map<string, unknown>();
+    for (const [session, rawMap] of Object.entries(rawSessionTs)) {
+      const droppedSet = droppedBySession.get(session) ?? new Set<string>();
+      cleanedSessionTs.set(session, stripDroppedOverlongTimestampKeys(rawMap, droppedSet));
+    }
+    out.set('sessionHistoryTimestamps', Object.fromEntries(cleanedSessionTs));
+  }
+
+  return Object.fromEntries(out);
 }
 
 function parseSessionHistory(raw: unknown, ctx: z.RefinementCtx): Record<string, string[]> {
@@ -31,7 +119,7 @@ function parseSessionHistory(raw: unknown, ctx: z.RefinementCtx): Record<string,
       return z.NEVER;
     }
     for (const item of entries) {
-      if (typeof item !== 'string' || item.length > 500) {
+      if (typeof item !== 'string' || item.length > QUICK_DATA_ENTRY_MAX_LENGTH) {
         ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid sessionHistory entry in ${session}` });
         return z.NEVER;
       }
@@ -49,11 +137,11 @@ function validateTimestampMap(raw: unknown, ctx: z.RefinementCtx): Record<string
   }
   const map = new Map<string, number>();
   for (const [key, value] of Object.entries(raw)) {
-    if (key.length > 500) {
+    if (key.length > QUICK_DATA_ENTRY_MAX_LENGTH) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Timestamp key exceeds 500 characters' });
       return z.NEVER;
     }
-    if (typeof value !== 'number' || !Number.isInteger(value) || !Number.isFinite(value) || value < 0) {
+    if (!isValidTimestampValue(value)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Invalid history timestamp' });
       return z.NEVER;
     }
@@ -83,12 +171,12 @@ function validateSessionTimestampMaps(
 // Custom prototype-safe transforms avoid Zod v4 `z.record()` assigning into `{}`
 // via `obj[key] = ...`, which silently drops `__proto__` own keys.
 const quickDataSchema = z.object({
-  history: z.array(z.string().max(500)).max(QUICK_DATA_HISTORY_MAX),
+  history: z.array(z.string().max(QUICK_DATA_ENTRY_MAX_LENGTH)).max(QUICK_DATA_HISTORY_MAX),
   sessionHistory: z.unknown().optional().transform((val, ctx) => parseSessionHistory(val, ctx)),
   historyTimestamps: z.unknown().optional().transform((val, ctx) => validateTimestampMap(val, ctx)),
   sessionHistoryTimestamps: z.unknown().optional().transform((val, ctx) => validateSessionTimestampMaps(val, ctx)),
-  commands: z.array(z.string().max(500)).max(200),
-  phrases: z.array(z.string().max(500)).max(200),
+  commands: z.array(z.string().max(QUICK_DATA_ENTRY_MAX_LENGTH)).max(QUICK_DATA_CUSTOM_LIST_MAX),
+  phrases: z.array(z.string().max(QUICK_DATA_ENTRY_MAX_LENGTH)).max(QUICK_DATA_CUSTOM_LIST_MAX),
 });
 
 function pruneHistoryTimestamps(
@@ -151,7 +239,7 @@ quickDataRoutes.put('/', async (c) => {
     }
   }
 
-  const parsed = quickDataSchema.safeParse(dataCandidate);
+  const parsed = quickDataSchema.safeParse(sanitizeIncomingQuickData(dataCandidate));
   if (!parsed.success) {
     return c.json({ error: 'invalid_data', detail: parsed.error.flatten() }, 400);
   }

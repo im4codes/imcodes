@@ -88,9 +88,13 @@ import {
   formatHistoryTimestamp,
   getHistoryTimestamp,
   getAccountHistory,
+  mergeQuickDataThreeWay,
   mergeQuickDataForHydration,
+  normalizeQuickData,
+  sanitizeQuickDataForSync,
   SESSION_HISTORY_MAX,
   GLOBAL_HISTORY_MAX,
+  CUSTOM_LIST_MAX,
   type QuickData,
 } from '../../src/components/QuickInputPanel.js';
 import { AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
@@ -2602,5 +2606,351 @@ describe('QuickInputPanel structured layout, manage toggle, and copy actions', (
     resolvePending();
     await act(async () => { await Promise.resolve(); });
     expect(copyBtns[1]!.classList.contains('is-copied')).toBe(true);
+  });
+});
+
+describe('useQuickData oversized entry filtering & sync resilience', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    apiFetchMock.mockReset();
+    localStorage.clear();
+    mockExpectedUserId = 'user-1';
+    mockApiBaseUrl = 'https://im.test';
+    mockAuthIdentityEpoch = 1;
+    __resetQuickDataForTests();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    __resetQuickDataForTests();
+    localStorage.clear();
+    mockExpectedUserId = null;
+  });
+
+  function renderQuickDataHarness() {
+    let apiRef!: ReturnType<typeof useQuickData>;
+    function Harness() {
+      apiRef = useQuickData();
+      return <div data-testid="hist">{apiRef.data.history.join('|')}</div>;
+    }
+    const view = render(<Harness />);
+    return { view, getQuick: () => apiRef };
+  }
+
+  it('omits >500-char entries from PUT body while still syncing subsequent normal history entries', async () => {
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:1' });
+
+    const { getQuick } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const overlong = 'L'.repeat(501);
+    act(() => {
+      getQuick().recordHistory(overlong, 'sess-1');
+      getQuick().recordHistory('normal-1', 'sess-1');
+      getQuick().recordHistory('normal-2', 'sess-1');
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const putCall = apiFetchMock.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+    expect(putCall).toBeDefined();
+    const sent = JSON.parse((putCall![1] as RequestInit).body as string) as { data: QuickData };
+    expect(sent.data.history).toEqual(['normal-2', 'normal-1']);
+    expect(sent.data.sessionHistory['sess-1']).toEqual(['normal-2', 'normal-1']);
+    expect(sent.data.historyTimestamps?.[overlong]).toBeUndefined();
+    expect(sent.data.sessionHistoryTimestamps?.['sess-1']?.[overlong]).toBeUndefined();
+    expect(getQuick().data.history).toEqual(['normal-2', 'normal-1', overlong]);
+  });
+
+  it('enforces exact UTF-16 length boundary (500 synced, 501 local-only) for ASCII, CJK, and emoji', async () => {
+    const exact500Emoji = '😀'.repeat(250);
+    const over501Emoji = `${exact500Emoji}x`;
+    const exact500Cjk = '中'.repeat(500);
+    const over501Cjk = '中'.repeat(501);
+    expect(exact500Emoji.length).toBe(500);
+    expect(over501Emoji.length).toBe(501);
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:1' });
+
+    const { getQuick } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    act(() => {
+      getQuick().recordHistory(exact500Emoji, 'sess-1');
+      getQuick().recordHistory(over501Emoji, 'sess-1');
+      getQuick().recordHistory(exact500Cjk, 'sess-1');
+      getQuick().recordHistory(over501Cjk, 'sess-1');
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const putCall = apiFetchMock.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+    const sent = JSON.parse((putCall![1] as RequestInit).body as string) as { data: QuickData };
+    expect(sent.data.history).toEqual([exact500Cjk, exact500Emoji]);
+    expect(getQuick().data.history).toEqual([over501Cjk, exact500Cjk, over501Emoji, exact500Emoji]);
+  });
+
+  it('preserves >500-char local entries across GET refetch, 409 CAS rebase without retry loop, and reload without reviving deleted items', async () => {
+    const overlong = 'O'.repeat(505);
+    const conflictBody = JSON.stringify({
+      error: 'version_conflict',
+      data: {
+        history: ['from-other-device'],
+        sessionHistory: { 'sess-1': ['from-other-device'] },
+        historyTimestamps: { 'from-other-device': 2000 },
+        sessionHistoryTimestamps: { 'sess-1': { 'from-other-device': 2000 } },
+        commands: [],
+        phrases: [],
+      },
+      version: 'v1:remote',
+    });
+
+    apiFetchMock
+      .mockResolvedValueOnce({
+        data: {
+          history: ['to-delete'],
+          sessionHistory: { 'sess-1': ['to-delete'] },
+          historyTimestamps: { 'to-delete': 1000 },
+          sessionHistoryTimestamps: { 'sess-1': { 'to-delete': 1000 } },
+          commands: [],
+          phrases: [],
+        },
+        version: 'v1:init',
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('conflict'), { status: 409, body: conflictBody }))
+      .mockResolvedValueOnce({ ok: true, version: 'v1:after-rebase' })
+      .mockResolvedValueOnce({
+        data: {
+          history: ['later-remote', 'from-other-device', 'local-normal'],
+          sessionHistory: { 'sess-1': ['later-remote', 'from-other-device', 'local-normal'] },
+          historyTimestamps: { 'later-remote': 4000, 'from-other-device': 2000, 'local-normal': 3000 },
+          sessionHistoryTimestamps: { 'sess-1': { 'later-remote': 4000, 'from-other-device': 2000, 'local-normal': 3000 } },
+          commands: [],
+          phrases: [],
+        },
+        version: 'v1:later',
+      });
+
+    const { getQuick, view } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    act(() => {
+      getQuick().removeHistory('to-delete');
+      getQuick().recordHistory(overlong, 'sess-1');
+      getQuick().recordHistory('local-normal', 'sess-1');
+    });
+
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Only 1 conflict + 1 rebased PUT (no infinite 409 loop), PUT excludes overlong & deleted item.
+    const putCalls = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+    expect(putCalls).toHaveLength(2);
+    const rebasedPut = JSON.parse((putCalls[1]![1] as RequestInit).body as string) as { data: QuickData; expectedVersion?: string };
+    expect(rebasedPut.expectedVersion).toBe('v1:remote');
+    expect(rebasedPut.data.history).not.toContain(overlong);
+    expect(rebasedPut.data.history).not.toContain('to-delete');
+    expect(rebasedPut.data.history).toContain('local-normal');
+    expect(rebasedPut.data.history).toContain('from-other-device');
+
+    // Local UI keeps overlong item alongside remote & normal items, without deleted item.
+    expect(getQuick().data.history).toContain(overlong);
+    expect(getQuick().data.history).toContain('local-normal');
+    expect(getQuick().data.history).toContain('from-other-device');
+    expect(getQuick().data.history).not.toContain('to-delete');
+
+    // Visibility refetch from server (which never has overlong) MUST preserve overlong locally.
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(getQuick().data.history).toContain(overlong);
+    expect(getQuick().data.history).toContain('later-remote');
+    expect(getQuick().data.history).not.toContain('to-delete');
+
+    // Full reload on same device/user preserves overlong locally while staying isolated from other users.
+    view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-2' });
+    apiFetchMock.mockResolvedValueOnce({
+      data: {
+        history: ['later-remote', 'from-other-device', 'local-normal'],
+        sessionHistory: { 'sess-1': ['later-remote', 'from-other-device', 'local-normal'] },
+        commands: [],
+        phrases: [],
+      },
+      version: 'v1:later',
+    });
+    const reloaded = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(reloaded.getQuick().data.history).toContain(overlong);
+
+    // Other user never sees user-1's local-only overlong entry.
+    reloaded.view.unmount();
+    setMockAuthIdentity('user-2');
+    apiFetchMock.mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:u2' });
+    const otherUser = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(otherUser.getQuick().data.history).toEqual([]);
+  });
+
+  it('filters >500 items on pending snapshot replay and rate-limits permanent 4xx warnings', async () => {
+    const scopeKey = 'https://im.test|user-1';
+    const pendingKey = `imcodes.quick_data.pending:${encodeURIComponent(scopeKey)}:stuck-tab`;
+    const overlong = 'P'.repeat(502);
+    // Simulate a legacy pending snapshot created before the fix with overlong entries in baseline and target.
+    localStorage.setItem(pendingKey, JSON.stringify({
+      v: 3,
+      entryId: 'stuck-tab:1',
+      clientId: 'stuck-tab',
+      scopeKey,
+      updatedAt: 1000,
+      baseline: { history: [overlong], sessionHistory: { 'sess-1': [overlong] }, commands: [], phrases: [] },
+      target: {
+        history: ['recovered-normal', overlong],
+        sessionHistory: { 'sess-1': ['recovered-normal', overlong] },
+        historyTimestamps: { 'recovered-normal': 2000, [overlong]: 1500 },
+        sessionHistoryTimestamps: { 'sess-1': { 'recovered-normal': 2000, [overlong]: 1500 } },
+        commands: [],
+        phrases: [],
+      },
+    }));
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:1' });
+
+    const { getQuick } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    const replayPut = apiFetchMock.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+    expect(replayPut).toBeDefined();
+    const sent = JSON.parse((replayPut![1] as RequestInit).body as string) as { data: QuickData };
+    expect(sent.data.history).toEqual(['recovered-normal']);
+    expect(sent.data.sessionHistory['sess-1']).toEqual(['recovered-normal']);
+    expect(getQuick().data.history).toEqual(['recovered-normal', overlong]);
+
+    // Rate-limited permanent 4xx warning (at most once per cooldown, no console.error spam).
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const permanent400 = Object.assign(new Error('API 400: invalid_data'), {
+        status: 400,
+        code: 'invalid_data',
+        body: JSON.stringify({ error: 'invalid_data' }),
+      });
+      apiFetchMock.mockRejectedValueOnce(permanent400).mockRejectedValueOnce(permanent400);
+
+      act(() => { getQuick().recordHistory('trigger-400-1', 'sess-1'); });
+      await act(async () => { vi.advanceTimersByTime(2100); await Promise.resolve(); await Promise.resolve(); });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.[1]).toEqual({ status: 400, error: 'invalid_data' });
+      expect(errSpy).not.toHaveBeenCalled();
+
+      // Immediate second 400 within 60s window MUST be suppressed by rate limiter.
+      act(() => { getQuick().recordHistory('trigger-400-2', 'sess-1'); });
+      await act(async () => { vi.advanceTimersByTime(2100); await Promise.resolve(); await Promise.resolve(); });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      // After 60s cooldown, next 400 logs again cleanly.
+      vi.advanceTimersByTime(60_001);
+      apiFetchMock.mockRejectedValueOnce(permanent400);
+      act(() => { getQuick().recordHistory('trigger-400-3', 'sess-1'); });
+      await act(async () => { vi.advanceTimersByTime(2100); await Promise.resolve(); await Promise.resolve(); });
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      warnSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
+  it('bounds commands and phrases across consecutive adds, normalizeQuickData, three-way merge (>200), and >500 PUT filtering', async () => {
+    // 1. normalizeQuickData caps commands/phrases at 200
+    const normalized = normalizeQuickData({
+      history: [],
+      sessionHistory: {},
+      commands: Array.from({ length: 215 }, (_, i) => `/c-${i}`),
+      phrases: Array.from({ length: 215 }, (_, i) => `p-${i}`),
+    });
+    expect(normalized.commands).toHaveLength(CUSTOM_LIST_MAX);
+    expect(normalized.phrases).toHaveLength(CUSTOM_LIST_MAX);
+
+    // 2. Cross-device three-way merge where server (120) + local new (120) exceeds 200 MUST cap at 200
+    const mergedOver200 = mergeQuickDataThreeWay(
+      { history: [], sessionHistory: {}, commands: [], phrases: [] },
+      {
+        history: [],
+        sessionHistory: {},
+        commands: Array.from({ length: 120 }, (_, i) => `/local-${i}`),
+        phrases: Array.from({ length: 120 }, (_, i) => `local-p-${i}`),
+      },
+      {
+        history: [],
+        sessionHistory: {},
+        commands: Array.from({ length: 120 }, (_, i) => `/srv-${i}`),
+        phrases: Array.from({ length: 120 }, (_, i) => `srv-p-${i}`),
+      },
+    );
+    expect(mergedOver200.commands).toHaveLength(CUSTOM_LIST_MAX);
+    expect(mergedOver200.phrases).toHaveLength(CUSTOM_LIST_MAX);
+
+    // 3. Consecutive adds (>200) and >500 commands/phrases keep client state <=200 and PUT body strictly <=500 & <=200
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:1' });
+
+    const { getQuick } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const longCmd = `/${'x'.repeat(505)}`;
+    const longPhrase = 'y'.repeat(505);
+    act(() => {
+      for (let i = 0; i < 205; i++) {
+        getQuick().addCommand(`/cmd-${i}`);
+        getQuick().addPhrase(`phrase-${i}`);
+      }
+      getQuick().addCommand(longCmd);
+      getQuick().addPhrase(longPhrase);
+    });
+    expect(getQuick().data.commands).toHaveLength(CUSTOM_LIST_MAX);
+    expect(getQuick().data.phrases).toHaveLength(CUSTOM_LIST_MAX);
+
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const putCall = apiFetchMock.mock.calls.find((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+    const sent = JSON.parse((putCall![1] as RequestInit).body as string) as { data: QuickData };
+    expect(sent.data.commands.length).toBeLessThanOrEqual(CUSTOM_LIST_MAX);
+    expect(sent.data.phrases.length).toBeLessThanOrEqual(CUSTOM_LIST_MAX);
+    expect(sent.data.commands.every((c) => c.length <= 500)).toBe(true);
+    expect(sent.data.phrases.every((p) => p.length <= 500)).toBe(true);
+
+    // Direct helper sanity check
+    const sanitized = sanitizeQuickDataForSync({
+      history: [],
+      sessionHistory: {},
+      commands: ['/ok', longCmd],
+      phrases: ['ok-phrase', longPhrase],
+    });
+    expect(sanitized.commands).toEqual(['/ok']);
+    expect(sanitized.phrases).toEqual(['ok-phrase']);
   });
 });

@@ -261,4 +261,172 @@ describe('quick-data routes', () => {
       version: 'v1:after-ba',
     });
   });
+
+  it('drops >500-char global and session history entries (and their timestamp keys) on PUT while saving remaining valid entries', async () => {
+    const overGlobal = 'g'.repeat(501);
+    const overSession = 's'.repeat(501);
+    const exact500Ascii = 'a'.repeat(500);
+    // 250 emoji pairs = 500 UTF-16 code units -> must sync; adding 'x' makes 501 UTF-16 code units -> must drop
+    const exact500Emoji = '😀'.repeat(250);
+    const over501Emoji = `${exact500Emoji}x`;
+    expect(exact500Emoji.length).toBe(500);
+    expect(over501Emoji.length).toBe(501);
+
+    const res = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: [overGlobal, exact500Ascii, exact500Emoji, 'valid global'],
+          sessionHistory: {
+            deck_a: [overSession, over501Emoji, 'valid session'],
+          },
+          historyTimestamps: {
+            [overGlobal]: 1700000001000,
+            [exact500Ascii]: 1700000002000,
+            [exact500Emoji]: 1700000003000,
+            'valid global': 1700000004000,
+          },
+          sessionHistoryTimestamps: {
+            deck_a: {
+              [overSession]: 1700000005000,
+              [over501Emoji]: 1700000006000,
+              'valid session': 1700000007000,
+            },
+          },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(upsertQuickDataMock).toHaveBeenCalledWith({}, 'test-user', {
+      history: [exact500Ascii, exact500Emoji, 'valid global'],
+      sessionHistory: {
+        deck_a: ['valid session'],
+      },
+      historyTimestamps: {
+        [exact500Ascii]: 1700000002000,
+        [exact500Emoji]: 1700000003000,
+        'valid global': 1700000004000,
+      },
+      sessionHistoryTimestamps: {
+        deck_a: {
+          'valid session': 1700000007000,
+        },
+      },
+      commands: [],
+      phrases: [],
+    });
+  });
+
+  it('continues to reject non-strings, >200 remaining entries, bad timestamps, oversized commands/phrases, and keeps __proto__ keys safe alongside dropped >500 items', async () => {
+    // 1. Non-string entry in history still returns 400
+    const nonStringRes = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: { history: ['x'.repeat(501), 123], sessionHistory: {}, commands: [], phrases: [] },
+      }),
+    });
+    expect(nonStringRes.status).toBe(400);
+
+    // 2. 201 valid entries still returns 400 even if >500 entries were stripped
+    const valid201 = Array.from({ length: 201 }, (_, i) => `valid-${i}`);
+    const over200AfterFilter = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: ['o'.repeat(501), ...valid201],
+          sessionHistory: {},
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(over200AfterFilter.status).toBe(400);
+
+    // 3. Non-integer / negative timestamps still return 400 (even on >500 keys)
+    const floatTs = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: ['ok'],
+          sessionHistory: {},
+          historyTimestamps: { ok: 1234.5 },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(floatTs.status).toBe(400);
+
+    const negLongTs = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: ['o'.repeat(501)],
+          sessionHistory: {},
+          historyTimestamps: { ['o'.repeat(501)]: -1 },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(negLongTs.status).toBe(400);
+
+    // 4. Oversized commands/phrases (>500 or >200) still rejected as 400
+    const badCmd = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: { history: [], sessionHistory: {}, commands: ['c'.repeat(501)], phrases: [] },
+      }),
+    });
+    expect(badCmd.status).toBe(400);
+
+    const badPhrases = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: { history: [], sessionHistory: {}, commands: [], phrases: Array.from({ length: 201 }, (_, i) => `p-${i}`) },
+      }),
+    });
+    expect(badPhrases.status).toBe(400);
+
+    // 5. Prototype keys survive alongside dropped >500 entries, plus max-scale payload (200 global + 3x200 sessions)
+    const entries200 = Array.from({ length: 200 }, (_, i) => `m-${i}`);
+    const protoAndScaleRes = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: ['z'.repeat(501), '__proto__', 'keep'],
+          sessionHistory: {
+            deck_a: ['y'.repeat(501), 'constructor'],
+            deck_b: entries200,
+            deck_c: entries200,
+          },
+          historyTimestamps: JSON.parse(`{"__proto__":111,"${'z'.repeat(501)}":222}`),
+          sessionHistoryTimestamps: {
+            deck_a: JSON.parse(`{"constructor":333,"${'y'.repeat(501)}":444}`),
+          },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(protoAndScaleRes.status).toBe(200);
+    const saved = upsertQuickDataMock.mock.calls[0][2] as Record<string, any>;
+    expect(saved.history).toEqual(['__proto__', 'keep']);
+    expect(Object.hasOwn(saved.historyTimestamps, '__proto__')).toBe(true);
+    expect(saved.historyTimestamps['__proto__']).toBe(111);
+    expect(Object.hasOwn(saved.historyTimestamps, 'z'.repeat(501))).toBe(false);
+    expect(saved.sessionHistory.deck_b).toHaveLength(200);
+    expect(saved.sessionHistory.deck_c).toHaveLength(200);
+  });
 });
