@@ -62,6 +62,7 @@ import {
   type CapabilityErrorResult,
 } from '../../shared/capability-management.js';
 import { registerMcpToolDiscovery } from './mcp-tool-discovery.js';
+import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
@@ -125,6 +126,7 @@ export interface MemoryMcpServerOptions {
   resourceGuard?: MemoryMcpResourceGuard;
   /** Tools this connection never publishes (see resolveTaskPairWithheldMcpTools). */
   withheldTools?: readonly string[];
+  remoteMcpExtensions?: RemoteMcpExtensionsClient;
 }
 
 export interface MemoryMcpServerCatalogOptions {
@@ -134,6 +136,8 @@ export interface MemoryMcpServerCatalogOptions {
   daemonAdmissionOwner?: SessionResourceOwner | null;
   withheldTools?: readonly string[];
   verifyDispatchIdentity?: () => void | Promise<void>;
+  remoteMcpExtensions?: RemoteMcpExtensionsClient;
+  resolveActorUserId?: () => string | undefined;
 }
 
 /** Narrow daemon-bridge seams used to make transient hook outages deterministic in tests. */
@@ -566,7 +570,12 @@ export function createMemoryMcpServer(
     registered.get(name)?.remove();
     registered.delete(name);
   }
-  registerMcpToolDiscovery(server, registered, { catalogMode: catalogOptions.toolCatalogMode });
+  registerMcpToolDiscovery(server, registered, {
+    catalogMode: catalogOptions.toolCatalogMode,
+    remoteExtensions: catalogOptions.remoteMcpExtensions,
+    actorUserId: caller.userId,
+    resolveActorUserId: catalogOptions.resolveActorUserId,
+  });
   return server;
 }
 
@@ -1069,9 +1078,26 @@ export function createMemoryMcpServerFromEnv(options: MemoryMcpServerOptions = {
   const env = options.env ?? process.env;
   const caller = parseMcpRuntimeCallerFromEnv(env, 'stdio');
   const admissionOwner = sessionResourceOwnerFromEnv(env as NodeJS.ProcessEnv);
+  const mergedDeps = mergeDefaultToolDeps(caller, options.toolDeps ?? {}, admissionOwner, { env: env as NodeJS.ProcessEnv });
+  const remoteMcpExtensions = options.remoteMcpExtensions
+    ?? (caller.serverId
+      ? createRemoteMcpExtensionsClient({
+          env,
+          actorUserId: caller.userId,
+          loadSharedMachineAuthority: mergedDeps.cronOptions?.loadSharedMachineAuthority,
+          resolveCallerPartitionKey: () => [
+            caller.transport,
+            caller.serverId ?? '',
+            caller.sessionName ?? '',
+            admissionOwner?.sessionInstanceId ?? '',
+            caller.userId ?? '',
+            caller.isParticipantTurn ? 'participant' : 'owner',
+          ].join('|'),
+        })
+      : undefined);
   return createMemoryMcpServer(
     caller,
-    mergeDefaultToolDeps(caller, options.toolDeps ?? {}, admissionOwner, { env: env as NodeJS.ProcessEnv }),
+    mergedDeps,
     options.messagePinToolDeps,
     // Fourth argument was MISSING, so supervisionToolDeps defaulted to {} and
     // every supervision tool reported `supervision registry not bound`.
@@ -1084,6 +1110,7 @@ export function createMemoryMcpServerFromEnv(options: MemoryMcpServerOptions = {
       ),
       daemonAdmissionOwner: admissionOwner,
       ...(options.withheldTools ? { withheldTools: options.withheldTools } : {}),
+      ...(remoteMcpExtensions ? { remoteMcpExtensions } : {}),
     },
     options.executionPoolToolDeps,
   );

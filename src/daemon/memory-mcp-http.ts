@@ -27,6 +27,7 @@ import { sameHookCredential } from './hook-session-credential.js';
 import { readSenderParticipantTurn } from './sender-participant-turn.js';
 import type { SessionResourceOwner } from './session-resource-registry.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
+import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from './hook-server-state.js';
 
 export {
@@ -51,6 +52,7 @@ export interface MemoryMcpHttpHandlerOptions {
   port: () => number;
   memoryMcpServerId?: string;
   invokeMemoryMcpTool: MemoryMcpToolInvoker;
+  remoteMcpExtensions?: RemoteMcpExtensionsClient;
   idleTtlMs?: number;
   sweepIntervalMs?: number;
   maxSessions?: number;
@@ -74,6 +76,7 @@ interface HttpMcpSessionEntry {
   hookCredential: string;
   server: McpServer | null;
   transport: StreamableHTTPServerTransport | null;
+  ownedRemoteMcpExtensions?: RemoteMcpExtensionsClient;
   lastActiveAt: number;
   activePostCount: number;
   closed: boolean;
@@ -154,6 +157,7 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
     if (entry.sessionId && entries.get(entry.sessionId) === entry) {
       entries.delete(entry.sessionId);
     }
+    entry.ownedRemoteMcpExtensions?.dispose?.();
     await Promise.allSettled([
       entry.transport?.close(),
       entry.server?.close(),
@@ -464,6 +468,26 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
         },
       );
 
+      const resolveHttpActorUserId = (): string | undefined => {
+        const current = verifyBoundConnection();
+        if (!current) return undefined;
+        return readSenderParticipantTurn(current.name)?.actorUserId ?? callerCtx.caller.userId;
+      };
+      const ownedRemoteMcpExtensions = !options.remoteMcpExtensions && callerCtx.caller.serverId
+        ? createRemoteMcpExtensionsClient({
+            actorUserId: callerCtx.caller.userId,
+            resolveActorUserId: resolveHttpActorUserId,
+            loadSharedMachineAuthority: deps.cronOptions?.loadSharedMachineAuthority,
+            resolveCallerPartitionKey: () => {
+              const current = verifyBoundConnection();
+              const actor = current ? (readSenderParticipantTurn(current.name)?.actorUserId ?? 'owner') : 'none';
+              return `streamable_http|${callerCtx.caller.serverId ?? ''}|${boundSessionName}|${boundInstanceId}|${actor}`;
+            },
+          })
+        : undefined;
+      const remoteMcpExtensions = options.remoteMcpExtensions ?? ownedRemoteMcpExtensions;
+      entry.ownedRemoteMcpExtensions = ownedRemoteMcpExtensions;
+
       const server = createMemoryMcpServer(
         callerCtx.caller,
         deps,
@@ -471,6 +495,8 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
         createSupervisionMcpToolDeps(),
         {
           toolCatalogMode,
+          resolveActorUserId: resolveHttpActorUserId,
+          ...(remoteMcpExtensions ? { remoteMcpExtensions } : {}),
           verifyDispatchIdentity: () => {
             if (!verifyBoundConnection()) {
               throw new Error('daemon_memory_worker_identity_unavailable');

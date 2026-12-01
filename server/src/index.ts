@@ -105,6 +105,7 @@ import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
 import { capabilityRoutes } from './routes/capabilities.js';
 import { memoryRoutes } from './routes/memory.js';
+import { mcpExtensionsRoutes } from './routes/mcp-extensions.js';
 import { agentSkillsRoutes } from './routes/agent-skills.js';
 import { agentMcpRoutes } from './routes/agent-mcp.js';
 import { sessionMgmtRoutes } from './routes/session-mgmt.js';
@@ -921,6 +922,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   // string by the ingress for pod routing; the projection-owner resolver
   // ignores serverId entirely (cloud-only PG lookup).
   app.route('/api', memoryRoutes);
+  app.route('/api', mcpExtensionsRoutes);
   app.route('/api', agentSkillsRoutes);
   app.route('/api', agentMcpRoutes);
   // fileTransferRoutes MUST be first among remaining `/api/server` routers — its

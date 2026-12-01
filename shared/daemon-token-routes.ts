@@ -20,6 +20,7 @@ import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
 import { PORT_FORWARD_API_PATH } from './port-forward.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
 import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
+import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -143,21 +144,42 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PATCH', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/status`),
   full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/executions`),
   full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/executions`),
+  full('GET', MCP_EXTENSIONS_API_PATH),
+  full('POST', MCP_EXTENSIONS_INVOKE_API_PATH),
   full('POST', '/api/shared-context/memory/:id/retire'),
 ];
 
-const compiled = DAEMON_TOKEN_ROUTES.map((route) => ({
-  route,
-  segments: route.path.split('/'),
-}));
+type CompiledDaemonTokenRoute = {
+  route: DaemonTokenRoute;
+  segments: string[];
+};
 
-/** Match the raw URL path, as Hono does: encoded identifiers stay one segment. */
-export function matchDaemonTokenRoute(method: string, path: string, role: NodeRole): DaemonTokenRoute | undefined {
+const compileDaemonTokenRoutes = (routes: readonly DaemonTokenRoute[]): CompiledDaemonTokenRoute[] =>
+  routes.map((route) => ({
+    route,
+    segments: route.path.split('/'),
+  }));
+
+const compiled = compileDaemonTokenRoutes(DAEMON_TOKEN_ROUTES);
+
+/** Match a declared route allowlist against the raw URL path. */
+export function matchDeclaredDaemonTokenRoute(
+  routes: readonly DaemonTokenRoute[],
+  method: string,
+  path: string,
+  role: NodeRole,
+): DaemonTokenRoute | undefined {
   const segments = path.split('?')[0]!.split('/');
-  return compiled.find(({ route, segments: pattern }) => route.method === method
+  const entries = routes === DAEMON_TOKEN_ROUTES ? compiled : compileDaemonTokenRoutes(routes);
+  return entries.find(({ route, segments: pattern }) => route.method === method
     && route.roles.includes(role)
     && pattern.length === segments.length
     && pattern.every((segment, i) => segment.startsWith(':') ? Boolean(segments[i]) : segment === segments[i]))?.route;
+}
+
+/** Match the raw URL path, as Hono does: encoded identifiers stay one segment. */
+export function matchDaemonTokenRoute(method: string, path: string, role: NodeRole): DaemonTokenRoute | undefined {
+  return matchDeclaredDaemonTokenRoute(DAEMON_TOKEN_ROUTES, method, path, role);
 }
 
 /** Shared client-side admission check. Preserve the path AND pod-sticky query. */

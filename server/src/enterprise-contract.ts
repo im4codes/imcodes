@@ -9,6 +9,12 @@ import type {
   CloudDocShareTargetKind,
 } from '../../shared/cloud-docs.js';
 import type { BlobStorageService } from './storage/blob-storage.js';
+import type {
+  EnterprisePluginDaemonTokenRoute,
+  RemoteMcpExtensionCatalogResponse,
+  RemoteMcpExtensionInvokeRequest,
+  RemoteMcpExtensionInvokeResponse,
+} from '../../shared/mcp-extensions.js';
 
 export interface EnterpriseCloudDocExtraGrantSingle {
   role: CloudDocShareRole;
@@ -130,6 +136,13 @@ export interface GlobalTaskExtraAccessEntry {
   role?: 'viewer';
   groupId?: string;
   groupName?: string;
+}
+
+export interface EnterpriseMcpCallerContext {
+  userId: string;
+  actorUserId: string;
+  isDaemon: boolean;
+  sourceServerId?: string;
 }
 
 export interface EnterpriseSharedContextNamespaceContext {
@@ -259,6 +272,7 @@ export interface EnterpriseServerPlugin {
   readonly name: string;
   readonly schemaCompat: EnterpriseSchemaCompat;
   readonly migrationsDir?: string;
+  readonly daemonTokenRoutes?: readonly EnterprisePluginDaemonTokenRoute[];
   resolveLoginUser?: (db: Database, normalizedIdentifier: string) => Promise<DbUser | null>;
   getUserEnterpriseInfo?: (db: Database, userId: string) => Promise<EnterpriseUserSummary | null>;
   composeEffectiveUserIdentity?: (
@@ -313,6 +327,15 @@ export interface EnterpriseServerPlugin {
     userId: string,
     teams: Array<{ id: string; name: string; role: string }>,
   ) => Promise<EnrichedTeamItem[]>;
+  listRemoteMcpExtensions?: (
+    db: Database,
+    caller: EnterpriseMcpCallerContext,
+  ) => Promise<RemoteMcpExtensionCatalogResponse>;
+  invokeRemoteMcpExtension?: (
+    db: Database,
+    caller: EnterpriseMcpCallerContext,
+    req: RemoteMcpExtensionInvokeRequest,
+  ) => Promise<RemoteMcpExtensionInvokeResponse>;
   resolveGlobalTaskExtraAccess?: (
     db: Database,
     userId: string,

@@ -8,6 +8,9 @@ import {
   withSessionAdvisoryLock,
 } from './db/migrate.js';
 import type { CreateEnterprisePlugin, EnterpriseServerPlugin } from './enterprise-contract.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+
+const VALID_PLUGIN_DAEMON_TOKEN_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
 export const ENTERPRISE_SCHEMA_GUARD_ERRORS = {
   PLUGIN_REQUIRED: 'enterprise_plugin_required',
@@ -109,6 +112,30 @@ function validateEnterpriseServerPlugin(candidate: unknown, source: string): Ent
   }
   if (plugin.migrationsDir !== undefined && (typeof plugin.migrationsDir !== 'string' || plugin.migrationsDir.trim().length === 0)) {
     throw new Error(`[enterprise-host] Invalid plugin "${plugin.name}" from "${source}": invalid "migrationsDir"`);
+  }
+  if (plugin.daemonTokenRoutes !== undefined) {
+    if (!Array.isArray(plugin.daemonTokenRoutes)) {
+      throw new Error(`[enterprise-host] Invalid plugin "${plugin.name}" from "${source}": "daemonTokenRoutes" must be an array`);
+    }
+    for (const route of plugin.daemonTokenRoutes) {
+      if (
+        !route
+        || typeof route !== 'object'
+        || !VALID_PLUGIN_DAEMON_TOKEN_METHODS.has(route.method)
+        || typeof route.path !== 'string'
+        || !route.path.startsWith('/api/')
+        || route.path.length <= 5
+        || route.path.includes('//')
+        || route.path.includes('*')
+        || route.path.includes('?')
+        || /\s/.test(route.path)
+        || !Array.isArray(route.roles)
+        || route.roles.length === 0
+        || route.roles.some((role: unknown) => role !== NODE_ROLE.FULL)
+      ) {
+        throw new Error(`[enterprise-host] Invalid plugin "${plugin.name}" from "${source}": invalid "daemonTokenRoutes" entry`);
+      }
+    }
   }
   return plugin as EnterpriseServerPlugin;
 }

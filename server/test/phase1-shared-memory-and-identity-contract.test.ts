@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import { buildApp } from '../src/index.js';
+import { enforceDaemonTokenRoute } from '../src/security/daemon-token-policy.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { storeProjectionEmbedding } from '../src/util/embedding.js';
 import { memoryPruningCron } from '../src/cron/memory-pruning.js';
 import { searchSemanticMemoryView } from '../src/util/semantic-memory-view.js';
@@ -390,5 +393,130 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
       query: 'policy',
     });
     expect(emptyView?.records).toEqual([]);
+  });
+
+  it('validates plugin daemonTokenRoutes strictly and serves remote MCP extension routes with OSS empty/404 fallbacks', async () => {
+    const app = buildApp({
+      DB: {},
+      BOT_ENCRYPTION_KEY: 'a'.repeat(32),
+      JWT_SIGNING_KEY: 'test',
+      TRUSTED_PROXIES: '',
+      SERVER_URL: 'http://localhost',
+    } as never);
+
+    // 1. OSS mode (no plugin): GET /api/mcp/extensions returns empty catalog; POST /api/mcp/extensions/invoke returns 404
+    const ossListRes = await app.request('/api/mcp/extensions', { method: 'GET' });
+    expect(ossListRes.status).toBe(200);
+    expect(await ossListRes.json()).toEqual({ groups: [], tools: [] });
+
+    const ossInvokeRes = await app.request('/api/mcp/extensions/invoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toolName: 'ext_plugin_tool', arguments: { q: 'hello' } }),
+    });
+    expect(ossInvokeRes.status).toBe(404);
+    expect(await ossInvokeRes.json()).toEqual({ error: 'extension_tool_not_found' });
+
+    // 2. Stub plugin with daemonTokenRoutes + extension hooks
+    const goodPlugin = makeStubPlugin({
+      daemonTokenRoutes: [{ method: 'POST', path: '/api/ext/custom', roles: [NODE_ROLE.FULL] }],
+      listRemoteMcpExtensions: async (_db, caller) => ({
+        groups: [{ id: 'ext_team', summary: 'Team extensions' }],
+        tools: [{
+          name: 'ext_plugin_tool',
+          groupId: 'ext_team',
+          description: `Tool for ${caller.actorUserId}`,
+          inputSchema: { type: 'object', properties: { q: { type: 'string' } } },
+        }],
+      }),
+      invokeRemoteMcpExtension: async (_db, caller, req) => ({
+        structuredContent: { actor: caller.actorUserId, toolName: req.toolName, args: req.arguments },
+        content: [{ type: 'text', text: JSON.stringify({ actor: caller.actorUserId, toolName: req.toolName, args: req.arguments }) }],
+      }),
+    });
+    __setLoadedEnterpriseServerPluginForTests(goodPlugin);
+
+    // Built-in extension routes & plugin-declared literal FULL routes permit FULL daemon tokens and reject controlled/unlisted
+    for (const allowed of [
+      { method: 'GET', path: '/api/mcp/extensions' },
+      { method: 'POST', path: '/api/mcp/extensions/invoke' },
+      { method: 'POST', path: '/api/ext/custom' },
+    ]) {
+      expect(() => enforceDaemonTokenRoute({
+        method: allowed.method,
+        path: allowed.path,
+        matchedRoutes: [],
+      } as never, 'srv-1', NODE_ROLE.FULL)).not.toThrow();
+    }
+
+    expect(() => enforceDaemonTokenRoute({
+      method: 'DELETE',
+      path: '/api/ext/custom',
+      matchedRoutes: [],
+    } as never, 'srv-1', NODE_ROLE.FULL)).toThrow();
+
+    const listRes = await app.request('/api/mcp/extensions', { method: 'GET' });
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toMatchObject({
+      groups: [{ id: 'ext_team', summary: 'Team extensions' }],
+      tools: [{ name: 'ext_plugin_tool', groupId: 'ext_team', description: 'Tool for user-1' }],
+    });
+
+    const invokeRes = await app.request('/api/mcp/extensions/invoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toolName: 'ext_plugin_tool', arguments: { q: 'hello' } }),
+    });
+    expect(invokeRes.status).toBe(200);
+    expect((await invokeRes.json()).structuredContent).toEqual({
+      actor: 'user-1',
+      toolName: 'ext_plugin_tool',
+      args: { q: 'hello' },
+    });
+
+    // Malformed invoke body returns 400
+    const badInvokeRes = await app.request('/api/mcp/extensions/invoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ toolName: '', arguments: [] }),
+    });
+    expect(badInvokeRes.status).toBe(400);
+
+    // 3. loadEnterpriseServerPlugin validates plugin daemonTokenRoutes strictly (rejects wildcard / non-FULL / query)
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const { loadEnterpriseServerPlugin } = await import('../src/enterprise-host.js');
+    const tmpPluginDir = mkdtempSync(join(tmpdir(), 'imcodes-plugin-route-val-'));
+    try {
+      const wildcardPlugin = join(tmpPluginDir, 'wildcard.mjs');
+      writeFileSync(wildcardPlugin, `
+        export function createEnterprisePlugin() {
+          return {
+            name: 'bad-wildcard',
+            schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+            daemonTokenRoutes: [{ method: 'POST', path: '/api/ext/*', roles: ['full'] }],
+            registerRoutes() {},
+          };
+        }
+      `);
+      await expect(loadEnterpriseServerPlugin(wildcardPlugin)).rejects.toThrow('invalid "daemonTokenRoutes" entry');
+
+      const controlledPlugin = join(tmpPluginDir, 'controlled.mjs');
+      writeFileSync(controlledPlugin, `
+        export function createEnterprisePlugin() {
+          return {
+            name: 'bad-role',
+            schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+            daemonTokenRoutes: [{ method: 'GET', path: '/api/ext/ok', roles: ['controlled'] }],
+            registerRoutes() {},
+          };
+        }
+      `);
+      await expect(loadEnterpriseServerPlugin(controlledPlugin)).rejects.toThrow('invalid "daemonTokenRoutes" entry');
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      rmSync(tmpPluginDir, { recursive: true, force: true });
+    }
   });
 });

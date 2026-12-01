@@ -1288,4 +1288,124 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     expect(nativeCloseServer.listening).toBe(false);
     expect(trackedReapTimers.size).toBe(0);
   });
+
+  it('wires remote MCP extensions into Streamable HTTP /mcp with live activation, fallbackCall, verbatim schema rejection, 403 revocation, and ACL invalidation', async () => {
+    getSessionMock.mockImplementation((name: string) => ({
+      name,
+      projectName: 'http-ext-proj',
+      projectDir: '/tmp/http-ext-proj',
+      agentType: 'codex-sdk',
+      providerId: 'codex-sdk',
+      state: 'running',
+      sessionInstanceId: `inst-${name}`,
+      runtimeEpoch: `epoch-${name}`,
+      hookCredential: `cred-${name}`,
+      contextNamespace: { scope: 'project_shared', projectId: 'repo-1', enterpriseId: 'ent-1', userId: 'user-owner' },
+    }));
+
+    const { createRemoteMcpExtensionsClient } = await import('../../src/daemon/mcp-extensions-client.js');
+    const { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } = await import('../../shared/mcp-extensions.js');
+    const { MCP_TOOL_DISCOVERY_NAME } = await import('../../shared/mcp-tool-discovery.js');
+    const { invalidateSharedMemoryAcl, __resetSharedMemoryAclStateForTests } = await import('../../src/daemon/shared-context-acl-state.js');
+    cleanups.push(() => { __resetSharedMemoryAclStateForTests(); });
+
+    let allowCatalog = true;
+    const descriptor = {
+      name: 'ext_http_remote_tool',
+      groupId: 'ext_governance',
+      groupSummary: 'Remote extension governance',
+      groupAliases: ['http_gov'],
+      description: 'HTTP transport remote MCP extension tool',
+      inputSchema: {
+        type: 'object',
+        properties: { workspaceId: { type: 'string', minLength: 2 } },
+        required: ['workspaceId'],
+        additionalProperties: false,
+      },
+    };
+    const invokeCalls: unknown[] = [];
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.invalid',
+      serverId: 'srv-local',
+      token: 'tok-http',
+      resolveCallerPartitionKey: () => 'streamable_http|srv-local|deck_http_ext',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith(MCP_EXTENSIONS_API_PATH)) {
+          if (!allowCatalog) return new Response('forbidden', { status: 403 });
+          return new Response(JSON.stringify({
+            groups: [{ id: 'ext_governance', summary: 'Remote extension governance', aliases: ['http_gov'] }],
+            tools: [descriptor],
+          }), { status: 200 });
+        }
+        if (String(url).endsWith(MCP_EXTENSIONS_INVOKE_API_PATH)) {
+          const payload = JSON.parse(String(init?.body ?? '{}'));
+          invokeCalls.push(payload);
+          return new Response(JSON.stringify({
+            structuredContent: { ok: true, payload },
+            content: [{ type: 'text', text: JSON.stringify({ ok: true, payload }) }],
+          }), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+
+    let boundPort = 0;
+    const handler = createMemoryMcpHttpHandler({
+      port: () => boundPort,
+      memoryMcpServerId: 'srv-local',
+      invokeMemoryMcpTool: async () => ({ status: 'ok' }),
+      remoteMcpExtensions: remoteClient,
+    });
+    const srv = http.createServer((req, res) => {
+      void handler.handleRequest(req, res);
+    });
+    await listenEphemeral(srv);
+    boundPort = (srv.address() as { port: number }).port;
+    cleanups.push(async () => {
+      await handler.closeAll();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      remoteClient.dispose?.();
+    });
+
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${boundPort}${MEMORY_MCP_HTTP_PATH}`), {
+      requestInit: {
+        headers: {
+          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_http_ext',
+          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-deck_http_ext',
+          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-deck_http_ext',
+        },
+      },
+    });
+    const client = new Client({ name: 'http-ext-client', version: '1.0.0' });
+    cleanups.unshift(async () => client.close().catch(() => {}));
+    await client.connect(transport);
+
+    // 1. Initial tools/list hides remote extension tool
+    expect((await client.listTools()).tools.some((t) => t.name === 'ext_http_remote_tool')).toBe(false);
+
+    // 2. Activate over Streamable HTTP -> published + direct call + fallbackCall share unified validation/handler
+    await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_http_remote_tool', activate: true } });
+    expect((await client.listTools()).tools.some((t) => t.name === 'ext_http_remote_tool')).toBe(true);
+    const badDirect = await client.callTool({ name: 'ext_http_remote_tool', arguments: { workspaceId: 'a' } });
+    expect(badDirect.isError).toBe(true);
+    const badFallback = await client.callTool({
+      name: MCP_TOOL_DISCOVERY_NAME,
+      arguments: { query: 'ext_http_remote_tool', fallbackCall: { name: 'ext_http_remote_tool', arguments: { workspaceId: 'a' } } },
+    });
+    expect(badFallback.isError).toBe(true);
+    expect(invokeCalls).toHaveLength(0);
+
+    const goodFallback = await client.callTool({
+      name: MCP_TOOL_DISCOVERY_NAME,
+      arguments: { query: 'ext_http_remote_tool', fallbackCall: { name: 'ext_http_remote_tool', arguments: { workspaceId: 'ws-http-1' } } },
+    });
+    expect(goodFallback.isError).not.toBe(true);
+    expect(invokeCalls).toHaveLength(1);
+
+    // 3. Reconnect/ACL invalidation + 403 revocation drops remote tools immediately from tools/list
+    allowCatalog = false;
+    invalidateSharedMemoryAcl();
+    await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'memory' } });
+    expect((await client.listTools()).tools.some((t) => t.name === 'ext_http_remote_tool')).toBe(false);
+  });
 });
