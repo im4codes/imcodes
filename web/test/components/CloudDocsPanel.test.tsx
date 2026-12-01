@@ -3264,4 +3264,94 @@ describe('CloudDocsPanel', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps polling past 28s across rename/move updatedAt changes until aiSummaryUpToDate becomes true while preserving inline drafts', async () => {
+    const staleDoc = makeDoc({
+      id: 'doc-long-1',
+      name: 'OldName.md',
+      aiSummary: 'Old stale summary',
+      aiSummarySource: 'auto',
+      aiSummaryUpToDate: false,
+    });
+    let listCall = 0;
+
+    listCloudDocsApiMock.mockImplementation(async () => {
+      listCall += 1;
+      // Calls 1..6 (0s..~40s): doc was renamed/moved (updatedAt changed!), still aiSummaryUpToDate: false & stale summary!
+      // Call 7 (~50s, well past the old 28s cutoff): late daemon summary arrives with aiSummaryUpToDate: true!
+      const completed = listCall >= 7;
+      return {
+        folders: [],
+        docs: [
+          completed
+            ? {
+                ...staleDoc,
+                name: 'RenamedName.md',
+                aiSummary: 'Fresh late daemon summary.',
+                aiSummaryUpToDate: true,
+                updatedAt: staleDoc.updatedAt + 9_000,
+              }
+            : listCall >= 3
+              ? {
+                  ...staleDoc,
+                  name: 'RenamedName.md',
+                  aiSummary: 'Old stale summary',
+                  aiSummaryUpToDate: false,
+                  updatedAt: staleDoc.updatedAt + 4_000,
+                }
+              : staleDoc,
+        ],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+
+    generateCloudDocSummaryApiMock.mockResolvedValueOnce({ status: 'queued' });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-long-1');
+
+    // Open inline edit and type an unsaved draft while queued generation is running
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-long-1'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-long-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-long-1');
+
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-long-1'));
+      fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-long-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const draftInput = screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement;
+      fireEvent.input(draftInput, { target: { value: 'Unsaved user summary draft' } });
+
+      // Advance 35s (> 28s old cutoff): rename updated updatedAt at poll 2 (+5s), NOT treated as completion!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      // Still polling past 28s, row subtitle still shows stale summary, user draft is preserved
+      expect(listCloudDocsApiMock.mock.calls.length).toBeGreaterThanOrEqual(5);
+      expect(screen.getByTestId('cloud-doc-row-doc-long-1').textContent).toContain('Old stale summary');
+      expect((screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement).value).toBe('Unsaved user summary draft');
+
+      // Advance another 15s (total 50s -> poll 7): late completion with aiSummaryUpToDate: true arrives!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.getByTestId('cloud-doc-row-doc-long-1').textContent).toContain('Fresh late daemon summary.');
+      expect((screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement).value).toBe('Unsaved user summary draft');
+
+      const settledCalls = listCloudDocsApiMock.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(settledCalls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

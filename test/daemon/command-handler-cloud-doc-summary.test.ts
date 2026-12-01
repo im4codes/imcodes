@@ -91,11 +91,18 @@ describe('command-handler cloud_doc.summary_request', () => {
     });
   });
 
-  it('deduplicates same doc+sha and drops concurrent requests beyond cap=1', async () => {
+  it('deduplicates same doc+sha, queues distinct requests sequentially at cap=1, and drops queue overflow', async () => {
     let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let callCount = 0;
     const summarize = vi.fn().mockImplementation(
       () => new Promise<{ summary: string; model: string; backend: string }>((resolve) => {
-        releaseFirst = () => resolve({ summary: 'Concise summary.', model: 'haiku', backend: 'claude-code-sdk' });
+        callCount += 1;
+        if (callCount === 1) {
+          releaseFirst = () => resolve({ summary: 'Concise summary 1.', model: 'haiku', backend: 'claude-code-sdk' });
+          return;
+        }
+        releaseSecond = () => resolve({ summary: 'Concise summary 2.', model: 'haiku', backend: 'claude-code-sdk' });
       }),
     );
     const loadCreds = vi.fn().mockResolvedValue({
@@ -107,25 +114,43 @@ describe('command-handler cloud_doc.summary_request', () => {
 
     const p1 = handleCloudDocSummaryRequest(
       { docId: 'cdoc_1', name: 'a.md', contentSha256: 'sha_1', excerpt: 'Body A' },
-      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch },
+      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch, maxQueueSize: 1 },
     );
     // Same doc+sha in flight -> dropped
-    const pDup = handleCloudDocSummaryRequest(
+    const pDupActive = handleCloudDocSummaryRequest(
       { docId: 'cdoc_1', name: 'a.md', contentSha256: 'sha_1', excerpt: 'Body A' },
-      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch },
+      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch, maxQueueSize: 1 },
     );
-    // Different doc while slot active (max 1 concurrent) -> dropped
+    // Different doc while slot active -> queued (max active=1, FIFO queue)
     const p2 = handleCloudDocSummaryRequest(
       { docId: 'cdoc_2', name: 'b.md', contentSha256: 'sha_2', excerpt: 'Body B' },
-      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch },
+      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch, maxQueueSize: 1 },
+    );
+    // Same doc+sha already queued -> dropped
+    const pDupQueued = handleCloudDocSummaryRequest(
+      { docId: 'cdoc_2', name: 'b.md', contentSha256: 'sha_2', excerpt: 'Body B' },
+      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch, maxQueueSize: 1 },
+    );
+    // 3rd distinct doc exceeds maxQueueSize=1 -> dropped
+    const pOverflow = handleCloudDocSummaryRequest(
+      { docId: 'cdoc_3', name: 'c.md', contentSha256: 'sha_3', excerpt: 'Body C' },
+      { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch, maxQueueSize: 1 },
     );
 
-    expect(await pDup).toBe(false);
-    expect(await p2).toBe(false);
+    expect(await pDupActive).toBe(false);
+    expect(await pDupQueued).toBe(false);
+    expect(await pOverflow).toBe(false);
     expect(summarize).toHaveBeenCalledTimes(1);
 
     releaseFirst();
     expect(await p1).toBe(true);
+    await vi.waitFor(() => {
+      expect(summarize).toHaveBeenCalledTimes(2);
+    });
+
+    releaseSecond();
+    expect(await p2).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
   it('bounds multibyte excerpts/auto-summaries and releases slot on hung writeback timeout', async () => {

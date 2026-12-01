@@ -688,7 +688,7 @@ export function CloudDocsPanel({
   const previewTitleCancelledRef = useRef(false);
   const savedStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedSummaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingSummaryDocsRef = useRef<Map<string, { baselineSummary: string; baselineUpdatedAt: number }>>(new Map());
+  const pendingSummaryDocsRef = useRef<Map<string, { baselineSummary: string }>>(new Map());
   const queuedSummaryPollAttemptRef = useRef(0);
   const folderSummaryCursorRef = useRef<Map<string, string>>(new Map());
   const editGenCounterRef = useRef(0);
@@ -1399,7 +1399,10 @@ export function CloudDocsPanel({
     applyDocsProjection((prev) => prev.map((d) => byId.get(d.id) ?? d));
   }, [applyDocsProjection]);
 
-  const QUEUED_SUMMARY_POLL_DELAYS_MS = [2_000, 3_000, 4_000, 5_000, 6_000, 8_000] as const;
+  // Bounded schedule: fast initial checks over 60s, then low-frequency 30s polls up to 15m (matching claim lease / max model timeout).
+  const QUEUED_SUMMARY_POLL_DELAYS_MS = [2_000, 3_000, 5_000, 5_000, 10_000, 15_000, 20_000] as const;
+  const QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS = 30_000;
+  const QUEUED_SUMMARY_POLL_MAX_ATTEMPTS = QUEUED_SUMMARY_POLL_DELAYS_MS.length + 28;
 
   const scheduleQueuedSummaryRefresh = useCallback((docIds: readonly string[]) => {
     const byId = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
@@ -1407,7 +1410,6 @@ export function CloudDocsPanel({
       const existing = byId.get(id);
       pendingSummaryDocsRef.current.set(id, {
         baselineSummary: existing?.aiSummary ?? '',
-        baselineUpdatedAt: existing?.updatedAt ?? 0,
       });
     }
     queuedSummaryPollAttemptRef.current = 0;
@@ -1415,11 +1417,13 @@ export function CloudDocsPanel({
 
     const scheduleNext = () => {
       const idx = queuedSummaryPollAttemptRef.current;
-      if (idx >= QUEUED_SUMMARY_POLL_DELAYS_MS.length || pendingSummaryDocsRef.current.size === 0) {
+      if (idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS || pendingSummaryDocsRef.current.size === 0) {
         pendingSummaryDocsRef.current.clear();
         return;
       }
-      const delayMs = QUEUED_SUMMARY_POLL_DELAYS_MS[idx]!;
+      const delayMs = idx < QUEUED_SUMMARY_POLL_DELAYS_MS.length
+        ? QUEUED_SUMMARY_POLL_DELAYS_MS[idx]!
+        : QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS;
       queuedSummaryPollAttemptRef.current = idx + 1;
       queuedSummaryRefreshTimerRef.current = setTimeout(() => {
         queuedSummaryRefreshTimerRef.current = null;
@@ -1432,9 +1436,10 @@ export function CloudDocsPanel({
               const doc = freshById.get(pendingId);
               if (!doc) continue;
               const nextSummary = doc.aiSummary ?? '';
-              const hasUpdatedSummary = nextSummary.trim().length > 0
-                && (nextSummary !== baseline.baselineSummary || doc.updatedAt !== baseline.baselineUpdatedAt);
-              if (hasUpdatedSummary) {
+              const isResolved = doc.aiSummaryUpToDate !== undefined
+                ? (doc.aiSummaryUpToDate && nextSummary.trim().length > 0)
+                : (nextSummary.trim().length > 0 && nextSummary !== baseline.baselineSummary);
+              if (isResolved) {
                 pendingSummaryDocsRef.current.delete(pendingId);
                 setRenamingTarget((prev) => {
                   if (!prev || prev.kind !== 'doc' || prev.id !== pendingId) return prev;

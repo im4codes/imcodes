@@ -18,6 +18,8 @@ import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import type { EnterpriseCloudDocShareChangeContext } from '../src/enterprise-contract.js';
 import {
+  applyCloudDocAutoAiSummaryIfUnchanged,
+  claimCloudDocAutoSummaryDispatch,
   commitCloudDocContent,
   createCloudDocFolder,
   deleteCloudDocFolderTree,
@@ -1108,5 +1110,101 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
     expect(page2.candidates.map((c) => c.id)).toEqual(['cd-pg-batch-106', 'cd-pg-batch-107']);
     expect(page2.truncated).toBe(false);
     expect(page2.nextCursor).toBeNull();
+  });
+
+  it('rotates expectedClaimToken atomically and rejects legacy callbacks against active claims or verified summaries', async () => {
+    const uid = 'u-pg-handoff-1';
+    await createUser(db, uid, 'pg_handoff_1', 'Handoff User');
+    await insertCloudDoc(db, {
+      id: 'cd-pg-handoff-1',
+      userId: uid,
+      folderId: null,
+      name: 'handoff.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 32,
+      contentSha256: 'sha-handoff-v1',
+      storageKey: 'u-pg-handoff-1/cd-pg-handoff-1/v1',
+    });
+
+    const t0 = Date.now();
+    // Initial claim binds T1
+    const c1 = await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      contentSha256: 'sha-handoff-v1',
+      claimToken: 'tok-pg-1',
+      now: t0,
+    });
+    expect(c1?.ai_summary_claim_token).toBe('tok-pg-1');
+
+    // Concurrent cross-pod handoff CAS rotates tok-pg-1 -> tok-pg-2 for exactly ONE winner
+    const [winnerA, winnerB] = await Promise.all([
+      claimCloudDocAutoSummaryDispatch(db, {
+        docId: 'cd-pg-handoff-1',
+        userId: uid,
+        contentSha256: 'sha-handoff-v1',
+        expectedClaimToken: 'tok-pg-1',
+        claimToken: 'tok-pg-2a',
+        now: t0 + 100,
+      }),
+      claimCloudDocAutoSummaryDispatch(db, {
+        docId: 'cd-pg-handoff-1',
+        userId: uid,
+        contentSha256: 'sha-handoff-v1',
+        expectedClaimToken: 'tok-pg-1',
+        claimToken: 'tok-pg-2b',
+        now: t0 + 100,
+      }),
+    ]);
+    const winners = [winnerA, winnerB].filter(Boolean);
+    expect(winners).toHaveLength(1);
+    const activeToken = winners[0]!.ai_summary_claim_token!;
+
+    // Legacy callback without claimToken MUST be rejected while active claim holds and must NOT clear activeToken
+    const legacyWhileClaimed = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      expectedContentSha256: 'sha-handoff-v1',
+      aiSummary: 'Stale legacy write',
+      now: t0 + 200,
+    });
+    expect(legacyWhileClaimed).toBeNull();
+
+    // PATCH clear revokes claimToken -> delayed handoff carrying activeToken MUST be rejected
+    await updateCloudDocMetadata(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      aiSummary: '',
+      aiSummarySource: 'auto',
+    });
+    const afterPatchHandoff = await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      contentSha256: 'sha-handoff-v1',
+      expectedClaimToken: activeToken,
+      claimToken: 'tok-pg-3',
+      now: t0 + 300,
+    });
+    expect(afterPatchHandoff).toBeNull();
+
+    // Write verified auto summary directly and prove legacy callback without claimToken cannot overwrite same-SHA verified row
+    const verified = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      expectedContentSha256: 'sha-handoff-v1',
+      aiSummary: 'Verified PG summary',
+      now: t0 + 400,
+    });
+    expect(verified?.ai_summary).toBe('Verified PG summary');
+
+    const legacyOverVerified = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      expectedContentSha256: 'sha-handoff-v1',
+      aiSummary: 'Late legacy overwrite',
+      now: t0 + 500,
+    });
+    expect(legacyOverVerified).toBeNull();
   });
 });

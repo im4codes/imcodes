@@ -162,8 +162,10 @@ import {
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
   CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
   CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS,
   CLOUD_DOC_AUTO_SUMMARY_WS,
   CLOUD_DOC_CONTENT_MAX_CHARS,
   CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS,
@@ -604,9 +606,14 @@ export function signCloudDocAutoSummaryToken(
     contentSha256: string;
     claimToken?: string;
     overrideManual?: boolean;
+    ttlSeconds?: number;
   },
   jwtSigningKey: string,
 ): string {
+  const ttlSeconds = Math.max(
+    CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS,
+    Math.ceil(params.ttlSeconds ?? CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS),
+  );
   return signJwt(
     {
       scope: 'cloud_doc_auto_summary',
@@ -618,7 +625,7 @@ export function signCloudDocAutoSummaryToken(
       ...(params.overrideManual ? { overrideManual: true } : {}),
     },
     jwtSigningKey,
-    300,
+    ttlSeconds,
   );
 }
 
@@ -630,7 +637,7 @@ export async function deliverCloudDocAutoSummaryLocally(
   jwtSigningKey: string | undefined,
   notification: Pick<
     CloudDocAutoSummaryPodNotification,
-    'docId' | 'userId' | 'contentSha256' | 'targetServerIds' | 'attempt' | 'allowManualOverride'
+    'docId' | 'userId' | 'contentSha256' | 'targetServerIds' | 'attempt' | 'allowManualOverride' | 'claimToken'
   >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined = (id) => WsBridge.find(id),
   options?: {
@@ -647,59 +654,66 @@ export async function deliverCloudDocAutoSummaryLocally(
 
   const allowManualOverride = Boolean(notification.allowManualOverride);
   const getNow = options?.now ?? Date.now;
-  const leaseMs = options?.leaseMs ?? 120_000;
+  const leaseMs = options?.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS;
   const claimToken = randomUUID();
+  const expectedClaimToken = typeof notification.claimToken === 'string' && notification.claimToken.trim()
+    ? notification.claimToken.trim()
+    : undefined;
   const doc = await claimCloudDocAutoSummaryDispatch(db, {
     docId: notification.docId,
     userId: notification.userId,
     contentSha256: notification.contentSha256,
     claimToken,
+    ...(expectedClaimToken ? { expectedClaimToken } : {}),
     leaseMs,
     now: getNow(),
     allowManualOverride,
   });
   if (!doc) return null;
 
-  const triggerFailoverIfAllowed = async (excludeServerIds?: ReadonlySet<string>): Promise<void> => {
+  const releaseLocalClaim = async (): Promise<boolean> =>
+    releaseCloudDocAutoSummaryDispatchClaim(db, {
+      docId: notification.docId,
+      contentSha256: notification.contentSha256,
+      claimToken,
+    }).catch(() => false);
+
+  // Handoff failure across pods preserving the active claimToken CAS; releases claim only when no failover occurs.
+  const failoverOrRelease = async (excludeServerIds?: ReadonlySet<string>): Promise<void> => {
     const attempt = notification.attempt ?? 0;
-    if (attempt >= MAX_CLOUD_DOC_AUTO_SUMMARY_FAILOVER_ATTEMPTS) return;
     const remainingTargetServerIds = excludeServerIds && excludeServerIds.size > 0
       ? notification.targetServerIds.filter((id) => !excludeServerIds.has(id))
       : notification.targetServerIds;
-    if (remainingTargetServerIds.length === 0) return;
     const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
-    if (rebalancer.isPgListening()) {
-      await rebalancer.publishCloudDocAutoSummaryDispatch(db, {
+    if (
+      attempt < MAX_CLOUD_DOC_AUTO_SUMMARY_FAILOVER_ATTEMPTS
+      && remainingTargetServerIds.length > 0
+      && rebalancer.isPgListening()
+    ) {
+      const published = await rebalancer.publishCloudDocAutoSummaryDispatch(db, {
         docId: notification.docId,
         userId: notification.userId,
         contentSha256: notification.contentSha256,
         targetServerIds: remainingTargetServerIds,
         attempt: attempt + 1,
         ...(allowManualOverride ? { allowManualOverride: true } : {}),
+        claimToken,
       });
+      if (published) return;
     }
+    await releaseLocalClaim();
   };
 
   let bytes: Buffer;
   try {
     bytes = await storage.read(doc.storage_key);
   } catch {
-    const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
-      docId: notification.docId,
-      contentSha256: notification.contentSha256,
-      claimToken,
-    }).catch(() => false);
-    if (released) await triggerFailoverIfAllowed();
+    await failoverOrRelease();
     return null;
   }
   const excerpt = await extractBoundedSummaryExcerpt(doc.ext, bytes);
   if (!excerpt) {
-    const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
-      docId: notification.docId,
-      contentSha256: notification.contentSha256,
-      claimToken,
-    }).catch(() => false);
-    if (released) await triggerFailoverIfAllowed();
+    await failoverOrRelease();
     return null;
   }
 
@@ -719,6 +733,7 @@ export async function deliverCloudDocAutoSummaryLocally(
 
   const failedLocalServerIds = new Set<string>();
   const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
+  const tokenTtlSeconds = Math.max(CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS, Math.ceil(leaseMs / 1000));
   const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
     notification.targetServerIds,
     CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
@@ -737,6 +752,7 @@ export async function deliverCloudDocAutoSummaryLocally(
                 contentSha256: notification.contentSha256,
                 claimToken,
                 ...(allowManualOverride ? { overrideManual: true } : {}),
+                ttlSeconds: tokenTtlSeconds,
               },
               jwtSigningKey,
             ),
@@ -754,12 +770,7 @@ export async function deliverCloudDocAutoSummaryLocally(
     // Uncertain write outcome (e.g. write callback timeout): bytes already entered socket;
     // keep the claim held and rule summary intact so another daemon never double-executes.
     if (outcomeState.status === 'uncertain') return null;
-    const released = await releaseCloudDocAutoSummaryDispatchClaim(db, {
-      docId: notification.docId,
-      contentSha256: notification.contentSha256,
-      claimToken,
-    }).catch(() => false);
-    if (released) await triggerFailoverIfAllowed(failedLocalServerIds);
+    await failoverOrRelease(failedLocalServerIds);
   }
   return deliveredServerId;
 }
@@ -815,7 +826,11 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
   findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
   allowManualOverride?: boolean;
   existingClaimToken?: string;
+  leaseMs?: number;
+  now?: () => number;
 }): Promise<'queued' | 'unavailable'> {
+  const leaseMs = params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS;
+  const getNow = params.now ?? Date.now;
   const releaseClaim = async (claimToken: string): Promise<boolean> =>
     releaseCloudDocAutoSummaryDispatchClaim(params.db, {
       docId: params.docId,
@@ -830,6 +845,8 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
         userId: params.userId,
         contentSha256: params.contentSha256,
         claimToken: params.existingClaimToken,
+        leaseMs,
+        now: getNow(),
         allowManualOverride: params.allowManualOverride,
       });
       return valid ? { claimToken: params.existingClaimToken, owned: true } : null;
@@ -840,6 +857,8 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
       userId: params.userId,
       contentSha256: params.contentSha256,
       claimToken,
+      leaseMs,
+      now: getNow(),
       allowManualOverride: params.allowManualOverride,
     });
     return claimed ? { claimToken, owned: true } : null;
@@ -861,6 +880,7 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
     ? orderedServerIds.some((serverId) => Boolean(lookupBridge(serverId)?.isFullDaemonConnected?.()))
     : false;
   const rebalancer = params.rebalancer ?? daemonPodRebalancer;
+  const tokenTtlSeconds = Math.max(CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS, Math.ceil(leaseMs / 1000));
 
   const buildPayload = (serverId: string, claimToken: string) => ({
     docId: params.docId,
@@ -877,6 +897,7 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
               contentSha256: params.contentSha256,
               claimToken,
               ...(params.allowManualOverride ? { overrideManual: true } : {}),
+              ttlSeconds: tokenTtlSeconds,
             },
             params.jwtSigningKey,
           ),
@@ -904,11 +925,11 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
       },
     );
     if (deliveredServerId || outcomeState.status === 'uncertain') return 'queued';
-    const released = await releaseClaim(activeClaim.claimToken);
-    heldClaimToken = undefined;
-    if (!released) return 'unavailable';
     const remaining = orderedServerIds.filter((id) => !failedLocalServerIds.has(id));
-    if (remaining.length === 0) return 'unavailable';
+    if (remaining.length === 0) {
+      await releaseClaim(activeClaim.claimToken);
+      return 'unavailable';
+    }
     targetServerIdsForNotify = remaining;
   } else if (!rebalancer.isPgListening()) {
     const activeClaim = await ensureClaim();
@@ -929,27 +950,64 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
   }
 
   if (rebalancer.isPgListening()) {
-    // Release any local pre-claim before publishing pg_notify so target pod's deliverCloudDocAutoSummaryLocally can claim.
-    if (heldClaimToken) {
-      await releaseClaim(heldClaimToken);
-      heldClaimToken = undefined;
-    }
+    const activeClaim = heldClaimToken
+      ? await ensureClaim()
+      : await ensureClaim();
+    if (!activeClaim) return 'unavailable';
+    heldClaimToken = activeClaim.claimToken;
     const hasOnlineCandidate = ownerServers.some((srv) => srv.status === 'online' && targetServerIdsForNotify.includes(srv.id));
-    if (!hasOnlineCandidate) return 'unavailable';
+    if (!hasOnlineCandidate) {
+      await releaseClaim(heldClaimToken);
+      return 'unavailable';
+    }
+    // Keep the active claimToken pinned in DB and hand it off in the notification for single-winner CAS rotation.
     const published = await rebalancer.publishCloudDocAutoSummaryDispatch(params.db, {
       docId: params.docId,
       userId: params.userId,
       contentSha256: params.contentSha256,
       targetServerIds: targetServerIdsForNotify,
       ...(params.allowManualOverride ? { allowManualOverride: true } : {}),
+      claimToken: heldClaimToken,
     });
-    return published ? 'queued' : 'unavailable';
+    if (!published) {
+      await releaseClaim(heldClaimToken);
+      return 'unavailable';
+    }
+    return 'queued';
   }
 
   if (heldClaimToken) {
     await releaseClaim(heldClaimToken);
   }
   return 'unavailable';
+}
+
+function startClaimRefreshTimer(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    contentSha256: string;
+    claimToken: string;
+    leaseMs: number;
+    allowManualOverride: boolean;
+  },
+): () => void {
+  const intervalMs = Math.max(1_000, Math.floor(params.leaseMs / 3));
+  const timer = setInterval(() => {
+    void refreshCloudDocAutoSummaryDispatchClaim(db, {
+      docId: params.docId,
+      userId: params.userId,
+      contentSha256: params.contentSha256,
+      claimToken: params.claimToken,
+      leaseMs: params.leaseMs,
+      allowManualOverride: params.allowManualOverride,
+    }).catch(() => {});
+  }, intervalMs);
+  if (typeof (timer as { unref?: () => void }).unref === 'function') {
+    (timer as { unref: () => void }).unref();
+  }
+  return () => clearInterval(timer);
 }
 
 export function scheduleCloudDocAutoSummary(params: {
@@ -966,6 +1024,8 @@ export function scheduleCloudDocAutoSummary(params: {
   jwtSigningKey?: string;
   rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
   findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+  leaseMs?: number;
+  now?: () => number;
 }): void {
   if ((params.aiSummarySource ?? 'auto') !== 'auto') return;
   if (!params.bytes || params.bytes.length === 0) return;
@@ -980,15 +1040,20 @@ export function scheduleCloudDocAutoSummary(params: {
   ) {
     return;
   }
+  const leaseMs = params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS;
+  const getNow = params.now ?? Date.now;
   void (async () => {
     const claimToken = randomUUID();
     let claimOwned = false;
+    let stopHeartbeat: (() => void) | null = null;
     try {
       const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
         docId: params.docId,
         userId: params.userId,
         contentSha256: params.contentSha256,
         claimToken,
+        leaseMs,
+        now: getNow(),
         allowManualOverride: false,
       });
       if (!claimed) return;
@@ -1010,6 +1075,8 @@ export function scheduleCloudDocAutoSummary(params: {
         userId: params.userId,
         contentSha256: params.contentSha256,
         claimToken,
+        leaseMs,
+        now: getNow(),
         allowManualOverride: false,
       });
       if (!fenceValid) {
@@ -1017,12 +1084,22 @@ export function scheduleCloudDocAutoSummary(params: {
         return;
       }
 
+      stopHeartbeat = startClaimRefreshTimer(params.db, {
+        docId: params.docId,
+        userId: params.userId,
+        contentSha256: params.contentSha256,
+        claimToken,
+        leaseMs,
+        allowManualOverride: false,
+      });
       const summary = await tryServerCompressionSummary({
         db: params.db,
         userId: params.userId,
         name: params.name,
         excerpt,
       });
+      stopHeartbeat();
+      stopHeartbeat = null;
       if (summary) {
         claimOwned = false;
         await applyCloudDocAutoAiSummaryIfUnchanged(params.db, {
@@ -1049,6 +1126,8 @@ export function scheduleCloudDocAutoSummary(params: {
         findBridge: params.findBridge,
         allowManualOverride: false,
         existingClaimToken: claimToken,
+        leaseMs,
+        now: getNow,
       });
     } catch {
       if (claimOwned) {
@@ -1059,6 +1138,8 @@ export function scheduleCloudDocAutoSummary(params: {
         }).catch(() => {});
       }
       // Async refinement must never throw or disturb document write responses.
+    } finally {
+      stopHeartbeat?.();
     }
   })();
 }
@@ -1076,35 +1157,59 @@ async function generateCloudDocSummaryOnDemand(params: {
   storage: CloudDocStorage;
   doc: CloudDocRow;
   jwtSigningKey?: string;
+  leaseMs?: number;
+  now?: () => number;
 }): Promise<OnDemandSummaryOutcome> {
-  if (isCloudDocSummaryUpToDate(params.doc)) {
-    return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(params.doc) };
-  }
+  const leaseMs = params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS;
+  const getNow = params.now ?? Date.now;
+  let targetDoc = params.doc;
+  let claimed: CloudDocRow | null = null;
+  let claimToken = '';
 
-  const claimToken = randomUUID();
-  const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
-    docId: params.doc.id,
-    userId: params.doc.user_id,
-    contentSha256: params.doc.content_sha256,
-    claimToken,
-    allowManualOverride: true,
-  });
-  if (!claimed) {
-    const latest = await getCloudDocById(params.db, params.doc.id, params.doc.user_id);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (isCloudDocSummaryUpToDate(targetDoc)) {
+      return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(targetDoc) };
+    }
+    claimToken = randomUUID();
+    claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
+      docId: targetDoc.id,
+      userId: targetDoc.user_id,
+      contentSha256: targetDoc.content_sha256,
+      claimToken,
+      leaseMs,
+      now: getNow(),
+      allowManualOverride: true,
+    });
+    if (claimed) break;
+
+    const latest = await getCloudDocById(params.db, targetDoc.id, targetDoc.user_id);
     if (!latest) return { outcome: 'failed' };
     if (isCloudDocSummaryUpToDate(latest)) {
       return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(latest) };
     }
-    return { outcome: 'queued' };
+    if (latest.content_sha256 !== targetDoc.content_sha256 && attempt === 0) {
+      targetDoc = latest;
+      continue;
+    }
+    const nowMs = getNow();
+    const hasActiveClaim = latest.ai_summary_claimed_sha256 === latest.content_sha256
+      && Boolean(latest.ai_summary_claim_token)
+      && Number(latest.ai_summary_claimed_at ?? 0) >= nowMs - leaseMs;
+    return hasActiveClaim ? { outcome: 'queued' } : { outcome: 'failed' };
+  }
+
+  if (!claimed) {
+    return { outcome: 'failed' };
   }
 
   let claimOwned = true;
+  let stopHeartbeat: (() => void) | null = null;
   const releaseIfOwned = async (): Promise<void> => {
     if (!claimOwned) return;
     claimOwned = false;
     await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
-      docId: claimed.id,
-      contentSha256: claimed.content_sha256,
+      docId: claimed!.id,
+      contentSha256: claimed!.content_sha256,
       claimToken,
     }).catch(() => {});
   };
@@ -1133,6 +1238,8 @@ async function generateCloudDocSummaryOnDemand(params: {
       userId: claimed.user_id,
       contentSha256: claimed.content_sha256,
       claimToken,
+      leaseMs,
+      now: getNow(),
       allowManualOverride: true,
     });
     if (!fenceValid) {
@@ -1144,12 +1251,22 @@ async function generateCloudDocSummaryOnDemand(params: {
       return { outcome: 'failed' };
     }
 
+    stopHeartbeat = startClaimRefreshTimer(params.db, {
+      docId: claimed.id,
+      userId: claimed.user_id,
+      contentSha256: claimed.content_sha256,
+      claimToken,
+      leaseMs,
+      allowManualOverride: true,
+    });
     const summary = await tryServerCompressionSummary({
       db: params.db,
       userId: claimed.user_id,
       name: claimed.name,
       excerpt,
     });
+    stopHeartbeat();
+    stopHeartbeat = null;
     if (summary) {
       const updatedRow = await applyCloudDocAutoAiSummaryIfUnchanged(params.db, {
         docId: claimed.id,
@@ -1182,6 +1299,8 @@ async function generateCloudDocSummaryOnDemand(params: {
       jwtSigningKey: params.jwtSigningKey,
       allowManualOverride: true,
       existingClaimToken: claimToken,
+      leaseMs,
+      now: getNow,
     });
     if (dispatched === 'queued') {
       return { outcome: 'queued' };
@@ -1194,6 +1313,8 @@ async function generateCloudDocSummaryOnDemand(params: {
   } catch {
     await releaseIfOwned();
     return { outcome: 'failed' };
+  } finally {
+    stopHeartbeat?.();
   }
 }
 

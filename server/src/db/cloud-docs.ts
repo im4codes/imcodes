@@ -20,6 +20,7 @@ import type {
 } from '../../../shared/cloud-docs.js';
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOCS_RECENT_MAX_LIMIT,
   buildRecentDocumentSourceKey,
@@ -75,6 +76,9 @@ export interface CloudDocRow {
   ai_summary?: string;
   ai_summary_source?: CloudDocAiSummarySource;
   ai_summary_content_sha256?: string | null;
+  ai_summary_claimed_sha256?: string | null;
+  ai_summary_claimed_at?: number | string;
+  ai_summary_claim_token?: string | null;
   created_at: number | string;
   updated_at: number | string;
   last_opened_at: number | string | null;
@@ -237,6 +241,7 @@ export function rowToCloudDocItem(row: CloudDocRow): CloudDocItem {
     aiIndexMode: normalizeCloudDocAiIndexMode(row.ai_index_mode),
     aiSummary: typeof row.ai_summary === 'string' ? row.ai_summary : '',
     aiSummarySource: normalizeCloudDocAiSummarySource(row.ai_summary_source),
+    aiSummaryUpToDate: isCloudDocSummaryUpToDate(row),
     createdAt: toNum(row.created_at),
     updatedAt: toNum(row.updated_at),
     lastOpenedAt: row.last_opened_at !== null && row.last_opened_at !== undefined
@@ -660,7 +665,9 @@ export async function getCloudDocById(
     return db.queryOne<CloudDocRow>(
       `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
               storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
-              ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at
+              ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+              ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+              created_at, updated_at, last_opened_at
        FROM cloud_docs
        WHERE id = $1 AND user_id = $2`,
       [docId, userId],
@@ -669,7 +676,9 @@ export async function getCloudDocById(
   return db.queryOne<CloudDocRow>(
     `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
             storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
-            ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at
+            ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+            ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+            created_at, updated_at, last_opened_at
      FROM cloud_docs
      WHERE id = $1`,
     [docId],
@@ -2412,14 +2421,39 @@ export async function claimCloudDocAutoSummaryDispatch(
     userId: string;
     contentSha256: string;
     claimToken: string;
+    expectedClaimToken?: string;
     leaseMs?: number;
     now?: number;
     allowManualOverride?: boolean;
   },
 ): Promise<CloudDocRow | null> {
   const now = params.now ?? Date.now();
-  const expireBefore = now - Math.max(1_000, params.leaseMs ?? 120_000);
+  const expireBefore = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
   const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
+  if (params.expectedClaimToken) {
+    // Handoff CAS: atomically rotate expectedClaimToken -> claimToken so exactly one pod wins and revoked/expired generations fail closed.
+    return db.queryOne<CloudDocRow>(
+      `UPDATE cloud_docs
+          SET ai_summary_claimed_at = $4,
+              ai_summary_claim_token = $7
+        WHERE id = $1
+          AND user_id = $2
+          AND content_sha256 = $3${sourceClause}
+          AND (
+            COALESCE(BTRIM(ai_summary), '') = ''
+            OR ai_summary_content_sha256 IS DISTINCT FROM $3
+          )
+          AND ai_summary_claimed_sha256 = $3
+          AND ai_summary_claim_token = $6
+          AND ai_summary_claimed_at >= $5
+        RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+          storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+          ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+          ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+          created_at, updated_at, last_opened_at`,
+      [params.docId, params.userId, params.contentSha256, now, expireBefore, params.expectedClaimToken, params.claimToken],
+    );
+  }
   return db.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
         SET ai_summary_claimed_sha256 = $3,
@@ -2438,7 +2472,9 @@ export async function claimCloudDocAutoSummaryDispatch(
         )
       RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
         storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
-        ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at`,
+        ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+        created_at, updated_at, last_opened_at`,
     [params.docId, params.userId, params.contentSha256, now, expireBefore, params.claimToken],
   );
 }
@@ -2456,7 +2492,7 @@ export async function refreshCloudDocAutoSummaryDispatchClaim(
   },
 ): Promise<boolean> {
   const now = params.now ?? Date.now();
-  const validSince = now - Math.max(1_000, params.leaseMs ?? 120_000);
+  const validSince = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
   const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
   const row = await db.queryOne<{ id: string }>(
     `UPDATE cloud_docs
@@ -2508,6 +2544,8 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
     aiSummary: string;
     allowManualOverride?: boolean;
     claimToken?: string;
+    now?: number;
+    leaseMs?: number;
   },
 ): Promise<CloudDocRow | null> {
   const normalized = sanitizeCloudDocAutoAiSummary(params.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
@@ -2518,12 +2556,23 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
     'user_id = $3',
     'content_sha256 = $4',
   ];
-  if (!params.allowManualOverride) {
-    conditions.push("ai_summary_source = 'auto'");
-  }
   if (params.claimToken) {
+    if (!params.allowManualOverride) {
+      conditions.push("ai_summary_source = 'auto'");
+    }
     values.push(params.claimToken);
     conditions.push('ai_summary_claimed_sha256 = $4', `ai_summary_claim_token = $${values.length}`);
+  } else {
+    // Legacy callback without claimToken: only allow unverified 'auto' rows that have no active unexpired claim.
+    const now = params.now ?? Date.now();
+    const expireBefore = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
+    values.push(expireBefore);
+    const expireIdx = values.length;
+    conditions.push(
+      "ai_summary_source = 'auto'",
+      "(ai_summary_claim_token IS NULL OR ai_summary_claimed_sha256 IS DISTINCT FROM $4 OR ai_summary_claimed_at < $" + expireIdx + ")",
+      "(COALESCE(BTRIM(ai_summary), '') = '' OR ai_summary_content_sha256 IS DISTINCT FROM $4)",
+    );
   }
   return db.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
@@ -2536,7 +2585,9 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
       WHERE ${conditions.join('\n        AND ')}
       RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
         storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
-        ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at`,
+        ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+        created_at, updated_at, last_opened_at`,
     values,
   );
 }

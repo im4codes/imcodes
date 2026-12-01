@@ -118,6 +118,7 @@ export interface CloudDocAutoSummaryPodNotification {
   targetServerIds: string[];
   attempt?: number;
   allowManualOverride?: boolean;
+  claimToken?: string;
 }
 
 export type RuntimeConfigPushPodHandler = (
@@ -735,6 +736,7 @@ export class DaemonPodRebalancer {
       targetServerIds: string[];
       attempt?: number;
       allowManualOverride?: boolean;
+      claimToken?: string;
     },
   ): Promise<boolean> {
     if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
@@ -747,6 +749,7 @@ export class DaemonPodRebalancer {
       targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
       ...(typeof input.attempt === 'number' && input.attempt > 0 ? { attempt: input.attempt } : {}),
       ...(input.allowManualOverride ? { allowManualOverride: true } : {}),
+      ...(typeof input.claimToken === 'string' && input.claimToken.trim() ? { claimToken: input.claimToken.trim() } : {}),
     };
     if (envelope.targetServerIds.length === 0) return false;
     try {
@@ -844,6 +847,10 @@ export class DaemonPodRebalancer {
         targetServerIds,
         ...(typeof candidate.attempt === 'number' && Number.isFinite(candidate.attempt) && candidate.attempt > 0
           ? { attempt: Math.floor(candidate.attempt) }
+          : {}),
+        ...(candidate.allowManualOverride === true ? { allowManualOverride: true } : {}),
+        ...(typeof candidate.claimToken === 'string' && candidate.claimToken.trim().length > 0
+          ? { claimToken: candidate.claimToken.trim() }
           : {}),
       },
       this.findBridge,

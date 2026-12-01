@@ -369,6 +369,12 @@ export function extractCloudDocAiSummary(content: string, ext: string): string {
 
 export const CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_CHARS = 8_000;
 export const CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES = 8_192;
+/** Default claim lease for background/on-demand summaries (>= 10m max compression timeout + queue + writeback). */
+export const CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS = 15 * 60_000;
+/** Default callback JWT TTL aligned with the claim lease. */
+export const CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS = 15 * 60;
+/** Maximum distinct (docId, contentSha256) requests buffered on a single daemon while busy. */
+export const CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX = 100;
 
 export function buildCloudDocAutoSummaryPrompts(
   title: string,
@@ -568,6 +574,7 @@ export interface CloudDocItem {
   aiIndexMode?: CloudDocAiIndexMode;
   aiSummary?: string;
   aiSummarySource?: CloudDocAiSummarySource;
+  aiSummaryUpToDate?: boolean;
   createdAt: number;
   updatedAt: number;
   lastOpenedAt: number | null;
