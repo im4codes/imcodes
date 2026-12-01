@@ -8,6 +8,11 @@ import {
   readCloudSkillDocsCacheEpoch,
 } from '../../src/daemon/cloud-docs-mcp-client.js';
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import {
+  AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
+  AGENT_DELEGATION_NOTIFICATION_RESULTS,
+} from '../../shared/agent-delegation.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/session-send-delivery.js';
 import { CLOUD_SKILL_DOCS_WS } from '../../shared/cloud-docs.js';
 import { OpenCodeSdkProvider, openCodeSdkRuntimeHooks } from '../../src/agent/providers/opencode-sdk.js';
 import { SESSION_COMPACT_COMMAND } from '../../shared/session-control-commands.js';
@@ -1709,7 +1714,10 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       await rtOwnerRot.kill();
       removeSession(ownerShareRotSess);
 
-      // Fail-closed check: if createSession throws during rotation, old thread MUST NOT receive participant turn
+      // Fail-closed + recoverable retry check (R2 P0 #3 + R3 P0 #3):
+      // 1) If createSession transiently fails once during rotation, old thread MUST stay retired (0 sends to oldSid),
+      // 2) Follow-up runtime.send() while _pendingThreadRotation is true MUST queue safely instead of throwing "not initialized",
+      // 3) Auto-retry recovers onto fail-rot-thread-2 cleanly without leaking private docs.
       const failRotSess = 'deck_sub_r2_fail_rot';
       upsertSession({
         name: failRotSess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
@@ -1723,7 +1731,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         createSession: vi.fn(async () => {
           failCreateCount += 1;
           if (failCreateCount === 1) return 'fail-rot-thread-1';
-          throw new Error('simulated thread create failure');
+          if (failCreateCount === 2) throw new Error('simulated transient thread create failure');
+          return 'fail-rot-thread-2';
         }),
         send: vi.fn(async (sid) => {
           setTimeout(() => {
@@ -1735,7 +1744,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       const failRotErrors: unknown[] = [];
       skillIndexPayload = {
         docs: [{ id: 'cdoc_priv_fail', name: 'priv2.md', folderId: null, folderPath: null, summary: 'PRIV_FAIL_ROT', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 100 }],
-        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
       };
       const rtFailRot = new TransportSessionRuntime(failRotProvider, failRotSess);
       rtFailRot.onStatusChange = (status) => {
@@ -1745,12 +1754,32 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       await rtFailRot.initialize({ sessionKey: failRotSess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
       rtFailRot.send('Owner turn before rotation failure', 'm-fr-1');
       await vi.waitFor(() => expect(failRotProvider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
-      rtFailRot.send('Participant turn fails closed', 'm-fr-2', undefined, undefined, {
+      expect(failRotProvider.send).toHaveBeenLastCalledWith('fail-rot-thread-1', expect.any(Object));
+
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:bob+owner',
+      };
+      const fr2Status = rtFailRot.send('Participant turn fails closed then recovers', 'm-fr-2', undefined, undefined, {
         sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
         sharedMachineAuthority: 'sma-bob-fail',
       });
-      await vi.waitFor(() => expect(failRotErrors.length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+      expect(['sent', 'queued']).toContain(fr2Status);
+      await vi.waitFor(() => expect(failCreateCount).toBe(2), { timeout: 5_000 });
+      // Old thread must NEVER receive the participant message; and follow-up send during pending rotation must queue cleanly
       expect(failRotProvider.send).toHaveBeenCalledTimes(1);
+      expect(failRotErrors).toEqual([]);
+      const fr3Status = rtFailRot.send('Follow-up during pending rotation', 'm-fr-3', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-fail',
+      });
+      expect(fr3Status).toBe('queued');
+      expect((rtFailRot as any)._pendingThreadRotation).toBe(true);
+      await vi.waitFor(() => expect(failRotProvider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      const failRotCalls = (failRotProvider.send as ReturnType<typeof vi.fn>).mock.calls;
+      expect(failRotCalls[1]![0]).toBe('fail-rot-thread-2');
+      expect(failRotCalls[2]![0]).toBe('fail-rot-thread-2');
+      expect(JSON.stringify(failRotCalls[1]![1])).not.toContain('PRIV_FAIL_ROT');
+      expect(failRotErrors).toEqual([]);
       await rtFailRot.kill();
       removeSession(failRotSess);
 
@@ -1874,6 +1903,376 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       removeSession(legacySession);
       removeSession(rotateSession);
       removeSession(opencodeSession);
+    }
+  });
+
+  it('Round 3 P0 #1/#2/#3 counterexamples: shared_common audience/contraction/fail-closed rotation, in-turn append/delegation isolation, and recoverable endSession retry', async () => {
+    expect(EXECUTION_CLONE_IDENTITY_DENYLIST).toContain('cloudSkillDocsThreadScope');
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner' });
+    setMemoryInjectionEnabled(false);
+    setMemoryDaemonEnabled(false);
+
+    let now = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const scSess = 'deck_sub_r3_shared_common';
+    const appSess = 'deck_sub_r3_append_iso';
+    const endRetrySess = 'deck_sub_r3_end_retry';
+
+    const attachPersistence = (rt: TransportSessionRuntime, sessionName: string) => {
+      rt.onCloudSkillDocsStartupDelivered = (meta) => {
+        const cur = getSession(sessionName);
+        if (!cur) return;
+        upsertSession({
+          ...cur,
+          cloudSkillDocsStartupDelivered: true,
+          cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+          cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+          cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+          cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+          cloudSkillDocsActorStates: meta?.actorStates,
+          ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+          ...(meta?.privateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+          ...(meta?.threadScope ? { cloudSkillDocsThreadScope: meta.threadScope } : {}),
+          updatedAt: Date.now(),
+        });
+      };
+      rt.onCloudSkillDocsStartupCleared = (clearOpts) => {
+        const cur = getSession(sessionName);
+        if (!cur) return;
+        upsertSession({
+          ...cur,
+          cloudSkillDocsStartupDelivered: undefined,
+          cloudSkillDocsDeliveredEpoch: undefined,
+          cloudSkillDocsDeliveredFingerprint: undefined,
+          cloudSkillDocsLastVerifiedAt: undefined,
+          cloudSkillDocsDeliveredActorKey: undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: undefined,
+          cloudSkillDocsActorStates: undefined,
+          cloudSkillDocsSharedHistory: clearOpts?.preserveSharedHistory
+            ? cur.cloudSkillDocsSharedHistory
+            : clearOpts?.sharedHistory
+              ? true
+              : undefined,
+          cloudSkillDocsPrivateInThread: clearOpts?.clearPrivateInThread ? undefined : cur.cloudSkillDocsPrivateInThread,
+          cloudSkillDocsThreadScope: clearOpts?.clearThreadScope ? undefined : cur.cloudSkillDocsThreadScope,
+          updatedAt: Date.now(),
+        });
+      };
+    };
+
+    try {
+      // ── 1) R3 P0 #1: shared_common audience join, permission contraction, and unverified fail-closed rotation
+      const scHistories = new Map<string, string[]>();
+      let scSeq = 0;
+      const scCompletes: Array<(sid: string, msg: AgentMessage) => void> = [];
+      const scProvider: TransportProvider = {
+        id: 'codex-sdk',
+        connectionMode: 'persistent',
+        sessionOwnership: 'shared',
+        capabilities: {
+          streaming: false, toolCalling: false, approval: false, sessionRestore: true,
+          multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+          actorHistoryIsolation: false,
+        },
+        connect: vi.fn(async () => {}),
+        disconnect: vi.fn(async () => {}),
+        createSession: vi.fn(async () => {
+          const sid = `r3-sc-${++scSeq}`;
+          scHistories.set(sid, []);
+          return sid;
+        }),
+        endSession: vi.fn(async () => {}),
+        send: vi.fn(async (sid, payload) => {
+          const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+          scHistories.set(sid, [...(scHistories.get(sid) ?? []), text]);
+          setTimeout(() => {
+            const msg: AgentMessage = { id: `sc-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of scCompletes) cb(sid, msg);
+          }, 0);
+        }),
+        cancel: vi.fn(async () => {}),
+        onDelta: () => () => {},
+        onComplete: (cb) => { scCompletes.push(cb); return () => {}; },
+        onError: () => () => {},
+        onToolCall: () => {},
+        onStatus: () => () => {},
+        onUsage: () => () => {},
+        onSessionInfo: () => () => {},
+        onApprovalRequest: () => () => {},
+      };
+
+      upsertSession({
+        name: scSess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+        state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+      });
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_sc_1', name: 'sc1.md', folderId: null, folderPath: null, summary: 'SC1_SUMMARY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      const rtSc = new TransportSessionRuntime(scProvider, scSess);
+      attachPersistence(rtSc, scSess);
+      await rtSc.initialize({ sessionKey: scSess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+
+      // Turn 1: owner gets shared_common {owner, bob} [cdoc_sc_1] -> r3-sc-1
+      rtSc.send('Owner turn on shared_common ab', 'sc-m1');
+      await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      expect(scHistories.get('r3-sc-1')?.join('\n')).toContain('SC1_SUMMARY');
+
+      // Turn 2: Bob's initial turn (same audience 'shared:ab', same [cdoc_sc_1]) stays on r3-sc-1 and delivers SC1 once for Bob;
+      // Turn 2b: Bob's repeat turn deduplicates with zero re-injection and stays on r3-sc-1
+      rtSc.send('Bob turn same audience ab', 'sc-m2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-sc',
+      });
+      await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(scSeq).toBe(1);
+      expect(scHistories.get('r3-sc-1')?.[1]).toContain('SC1_SUMMARY');
+
+      rtSc.send('Bob repeat turn same audience ab', 'sc-m2b', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-sc',
+      });
+      await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      expect(scSeq).toBe(1);
+      expect(scHistories.get('r3-sc-1')?.[2]).not.toContain('SC1_SUMMARY');
+
+      // Turn 3: Carol joins ({owner, bob, carol} -> audienceDigest 'shared:abc', plus cdoc_sc_2) -> MUST rotate to r3-sc-2!
+      skillIndexPayload = {
+        docs: [
+          { id: 'cdoc_sc_1', name: 'sc1.md', folderId: null, folderPath: null, summary: 'SC1_SUMMARY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 100 },
+          { id: 'cdoc_sc_2', name: 'sc2.md', folderId: null, folderPath: null, summary: 'SC2_SUMMARY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 110 },
+        ],
+        foldedFolders: [], totalMatched: 2, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:abc',
+      };
+      rtSc.send('Carol joins audience abc', 'sc-m3', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-carol', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-carol-sc',
+      });
+      await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      expect(scSeq).toBe(2);
+      expect(scHistories.get('r3-sc-2')?.join('\n')).toContain('SC2_SUMMARY');
+
+      // Turn 4: Same audience 'shared:abc', but cdoc_sc_1 is unshared/revoked -> permission contraction MUST rotate to r3-sc-3!
+      const epochBeforeT4 = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeT4), { timeout: 5_000 });
+      skillIndexPayload = {
+        docs: [
+          { id: 'cdoc_sc_2', name: 'sc2.md', folderId: null, folderPath: null, summary: 'SC2_SUMMARY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 110 },
+        ],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:abc',
+      };
+      rtSc.send('Bob after cdoc_sc_1 revoked', 'sc-m4', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-sc',
+      });
+      await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+      expect(scSeq).toBe(3);
+      expect(scHistories.get('r3-sc-3')?.join('\n')).not.toContain('SC1_SUMMARY');
+      expect(scHistories.get('r3-sc-3')?.join('\n')).toContain('SC2_SUMMARY');
+
+      // Turn 5: Invalidation followed by server 500 error on shared_common thread -> fail-closed rotates to r3-sc-4!
+      const epochBeforeT5 = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeT5), { timeout: 5_000 });
+      skillIndexStatus = 500;
+      skillIndexPayload = { error: 'boom' };
+      rtSc.send('Owner turn when server fails verify after invalidation', 'sc-m5');
+      await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+      expect(scSeq).toBe(4);
+      expect(scHistories.get('r3-sc-4')?.join('\n')).not.toContain('SC2_SUMMARY');
+
+      await rtSc.kill();
+      removeSession(scSess);
+
+      // ── 2) R3 P0 #2: In-turn active append & delegation isolation
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_priv_app', name: 'priv-app.md', folderId: null, folderPath: null, summary: 'PRIV_APPEND_SKILL', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      const appHistories = new Map<string, string[]>();
+      const appDelegates: string[] = [];
+      let appSeq = 0;
+      let holdTurn1Complete!: () => void;
+      const appCompletes: Array<(sid: string, msg: AgentMessage) => void> = [];
+      const appProvider: TransportProvider = {
+        id: 'codex-sdk',
+        connectionMode: 'persistent',
+        sessionOwnership: 'shared',
+        capabilities: {
+          streaming: false, toolCalling: false, approval: false, sessionRestore: true,
+          multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+          actorHistoryIsolation: false,
+          activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+        },
+        connect: vi.fn(async () => {}),
+        disconnect: vi.fn(async () => {}),
+        createSession: vi.fn(async () => {
+          const sid = `r3-app-${++appSeq}`;
+          appHistories.set(sid, []);
+          return sid;
+        }),
+        endSession: vi.fn(async () => {}),
+        notifyActiveDelegation: vi.fn(async (_sid, notif) => {
+          appDelegates.push(notif.text);
+          return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+        }),
+        send: vi.fn(async (sid, payload) => {
+          const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+          appHistories.set(sid, [...(appHistories.get(sid) ?? []), text]);
+          if (sid === 'r3-app-1') {
+            void new Promise<void>((res) => { holdTurn1Complete = res; }).then(() => {
+              const msg: AgentMessage = { id: `app-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+              for (const cb of appCompletes) cb(sid, msg);
+            });
+            return;
+          }
+          setTimeout(() => {
+            const msg: AgentMessage = { id: `app-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of appCompletes) cb(sid, msg);
+          }, 0);
+        }),
+        cancel: vi.fn(async () => {}),
+        onDelta: () => () => {},
+        onComplete: (cb) => { appCompletes.push(cb); return () => {}; },
+        onError: () => () => {},
+        onToolCall: () => {},
+        onStatus: () => () => {},
+        onUsage: () => () => {},
+        onSessionInfo: () => () => {},
+        onApprovalRequest: () => () => {},
+      };
+      upsertSession({
+        name: appSess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+        state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+      });
+      const rtApp = new TransportSessionRuntime(appProvider, appSess);
+      attachPersistence(rtApp, appSess);
+      await rtApp.initialize({ sessionKey: appSess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+
+      // Start owner private Turn 1 and hold until active append checks run
+      rtApp.send('Owner Turn 1 private', 'app-m1');
+      await vi.waitFor(() => expect(holdTurn1Complete).toBeTypeOf('function'), { timeout: 5_000 });
+      expect(appHistories.get('r3-app-1')?.[0]).toContain('PRIV_APPEND_SKILL');
+
+      // Owner append onto same private thread succeeds via notifyActiveDelegation
+      rtApp.send('Owner append ok', 'app-m2', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      });
+      await vi.waitFor(() => expect(appDelegates).toContain('Owner append ok'), { timeout: 5_000 });
+
+      // Participant append while Turn 1 is active MUST be deferred cleanly and NEVER invoke notifyActiveDelegation
+      rtApp.send('Bob append must defer', 'app-m3', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-app',
+      });
+      const manualAppendRes = await rtApp.appendPendingMessagesToActiveTurn(['app-m3'], 'manual-app-m3');
+      expect(manualAppendRes).toEqual({ status: 'deferred' });
+      expect(appDelegates).toEqual(['Owner append ok']);
+
+      // Simulate pending thread rotation blocking deliverDelegationNotification too
+      (rtApp as any)._pendingThreadRotation = true;
+      expect(await rtApp.deliverDelegationNotification({
+        notificationId: 'del-rot-1',
+        delegationId: 'del-rot-1',
+        sourceSessionName: 'sub-1',
+        text: 'delegation while rotating',
+      })).toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE);
+      (rtApp as any)._pendingThreadRotation = false;
+
+      // Finish Turn 1 -> Bob's deferred message drains, rotates onto r3-app-2 cleanly without PRIV_APPEND_SKILL
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_sc_app', name: 'sc-app.md', folderId: null, folderPath: null, summary: 'SHARED_APP_SKILL', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 210 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      holdTurn1Complete();
+      await vi.waitFor(() => expect(appProvider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(appSeq).toBe(2);
+      expect(appHistories.get('r3-app-2')?.[0]).toContain('Bob append must defer');
+      expect(appHistories.get('r3-app-2')?.[0]).not.toContain('PRIV_APPEND_SKILL');
+
+      // Also verify mid-turn epoch invalidation defers active append even on shared_common thread
+      let holdSharedTurn!: () => void;
+      (appProvider.send as ReturnType<typeof vi.fn>).mockImplementationOnce(async (sid: string, payload: any) => {
+        const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+        appHistories.set(sid, [...(appHistories.get(sid) ?? []), text]);
+        void new Promise<void>((res) => { holdSharedTurn = res; }).then(() => {
+          const msg: AgentMessage = { id: `app-sh-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of appCompletes) cb(sid, msg);
+        });
+      });
+      rtApp.send('Start active shared turn', 'app-m4');
+      await vi.waitFor(() => expect(holdSharedTurn).toBeTypeOf('function'), { timeout: 5_000 });
+      const epochBeforeAppInv = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeAppInv), { timeout: 5_000 });
+      const m5Status = rtApp.send('Append after WS invalidation', 'app-m5', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      });
+      expect(m5Status).toBe('queued');
+      expect(appDelegates).toEqual(['Owner append ok']);
+      const invAppendRes = await rtApp.appendPendingMessagesToActiveTurn(['app-m5'], 'manual-app-m5');
+      expect(invAppendRes).toEqual({ status: 'deferred' });
+      holdSharedTurn();
+      await vi.waitFor(() => expect(appProvider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+
+      await rtApp.kill();
+      removeSession(appSess);
+
+      // ── 3) R3 P0 #3: Transient endSession failure during rotation recovers cleanly without sending on oldSid
+      let endAttempts = 0;
+      let endSeq = 0;
+      const endCompletes: Array<(sid: string, msg: AgentMessage) => void> = [];
+      const endRetryProvider: TransportProvider = {
+        ...scProvider,
+        createSession: vi.fn(async () => `r3-end-${++endSeq}`),
+        endSession: vi.fn(async () => {
+          endAttempts += 1;
+          if (endAttempts === 1) throw new Error('transient endSession failure');
+        }),
+        send: vi.fn(async (sid) => {
+          setTimeout(() => {
+            const msg: AgentMessage = { id: `end-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of endCompletes) cb(sid, msg);
+          }, 0);
+        }),
+        onComplete: (cb) => { endCompletes.push(cb); return () => {}; },
+      };
+      upsertSession({
+        name: endRetrySess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+        state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+      });
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_priv_end', name: 'priv-end.md', folderId: null, folderPath: null, summary: 'PRIV_END_SKILL', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 300 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      const rtEndRetry = new TransportSessionRuntime(endRetryProvider, endRetrySess);
+      attachPersistence(rtEndRetry, endRetrySess);
+      await rtEndRetry.initialize({ sessionKey: endRetrySess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+      rtEndRetry.send('Owner turn before endSession failure', 'er-1');
+      await vi.waitFor(() => expect(endRetryProvider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rtEndRetry.send('Participant turn recovers after endSession failure', 'er-2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-er',
+      });
+      await vi.waitFor(() => expect(endRetryProvider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(endAttempts).toBe(2);
+      expect((endRetryProvider.send as ReturnType<typeof vi.fn>).mock.calls[1]![0]).toBe('r3-end-2');
+      await rtEndRetry.kill();
+      removeSession(endRetrySess);
+    } finally {
+      nowSpy.mockRestore();
+      removeSession(scSess);
+      removeSession(appSess);
+      removeSession(endRetrySess);
     }
   });
 });

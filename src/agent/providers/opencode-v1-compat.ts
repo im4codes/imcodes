@@ -462,8 +462,6 @@ interface OpenCodeAuthSnapshot {
 interface ActiveOpenCodeV1TurnParams {
   generation: number;
   payload: ProviderContextPayload;
-  parts: Array<Record<string, unknown>>;
-  system?: string;
   model?: { providerID: string; modelID: string };
   frozenModelId?: string;
   frozenProviderId?: string;
@@ -1823,24 +1821,15 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         return;
       }
       this.assertRouteOwner(state);
-      payload = rematerializeOutboundPayload(payload);
-      const parts: Array<Record<string, unknown>> = [
-        { type: 'text', text: payload.assembledMessage },
-        ...attachmentParts(payload.attachments),
-      ];
-      const system = composeProviderSystemText(payload);
       const submission = {
         messageId,
         model,
         variant,
-        system,
-        parts,
+        payload,
       };
       state.activeTurnParams = {
         generation,
         payload,
-        parts,
-        ...(system ? { system } : {}),
         ...(model ? { model } : {}),
         ...(frozenModelId ? { frozenModelId } : {}),
         ...(frozenProviderId ? { frozenProviderId } : {}),
@@ -3430,8 +3419,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       messageId: string;
       model?: { providerID: string; modelID: string };
       variant?: string;
+      payload?: ProviderContextPayload;
       system?: string;
-      parts: Array<Record<string, unknown>>;
+      parts?: Array<Record<string, unknown>>;
     },
     signal: AbortSignal,
     checkExistingAcceptance = true,
@@ -3452,6 +3442,14 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           return;
         }
         this.assertRouteOwner(state);
+        const effectivePayload = submission.payload ? rematerializeOutboundPayload(submission.payload) : undefined;
+        const effectiveSystem = effectivePayload ? composeProviderSystemText(effectivePayload) : submission.system;
+        const effectiveParts: Array<Record<string, unknown>> = effectivePayload
+          ? [
+              { type: 'text', text: effectivePayload.assembledMessage },
+              ...attachmentParts(effectivePayload.attachments),
+            ]
+          : (submission.parts ?? []);
         await withOpenCodeRequestTimeout(
           invokeWithOptionalAbort(
             state.client.session.promptAsync.bind(state.client.session),
@@ -3462,8 +3460,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
                 messageID: submission.messageId,
                 ...(submission.model ? { model: submission.model } : {}),
                 ...(submission.variant ? { variant: submission.variant } : {}),
-                ...(submission.system ? { system: submission.system } : {}),
-                parts: submission.parts,
+                ...(effectiveSystem ? { system: effectiveSystem } : {}),
+                parts: effectiveParts,
               },
               throwOnError: true,
             },
@@ -3729,13 +3727,6 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       state.authHealRetrySubmitted = true;
 
       try {
-        const retryPayload = rematerializeOutboundPayload(turnParams.payload);
-        turnParams.payload = retryPayload;
-        const retrySystem = composeProviderSystemText(retryPayload);
-        const retryParts: Array<Record<string, unknown>> = [
-          { type: 'text', text: retryPayload.assembledMessage },
-          ...attachmentParts(retryPayload.attachments),
-        ];
         await this.submitPromptWithAcceptanceCheck(
           state,
           healGeneration,
@@ -3743,8 +3734,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
             messageId: retryMessageId,
             ...(retryModel ? { model: retryModel } : {}),
             ...(turnParams.variant ? { variant: turnParams.variant } : {}),
-            ...(retrySystem ? { system: retrySystem } : {}),
-            parts: retryParts,
+            payload: turnParams.payload,
           },
           healAbort.signal,
           false,

@@ -93,6 +93,7 @@ export const EXECUTION_CLONE_IDENTITY_DENYLIST: string[] = [
   'cloudSkillDocsActorStates',
   'cloudSkillDocsSharedHistory',
   'cloudSkillDocsPrivateInThread',
+  'cloudSkillDocsThreadScope',
   'recentInjectionHistory',
   'summarySyncFingerprints',
   'qwenFreshOnResume',

@@ -12,6 +12,14 @@ import logger from '../../src/util/logger.js';
 import { resetOpenCodeCliCache } from '../../src/agent/providers/opencode-cli.js';
 import { DEFAULT_OPENCODE_MODEL_ID } from '../../src/shared/models/options.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
+import { dispatchSharedContextSend } from '../../src/agent/transport-runtime-assembly.js';
+import { configureSharedContextRuntime } from '../../src/context/shared-context-runtime.js';
+import {
+  __clearCloudSkillDocsIndexCacheForTests,
+  invalidateCloudSkillDocsIndexCache,
+  readCloudSkillDocsCacheEpoch,
+} from '../../src/daemon/cloud-docs-mcp-client.js';
+import { buildCloudSkillDocsBinding } from '../../src/agent/runtime-context-bootstrap.js';
 
 function createAsyncQueue<T>() {
   const items: T[] = [];
@@ -1568,5 +1576,211 @@ describe('OpenCodeV1CliProvider expired API key self-healing', () => {
     await vi.waitFor(() => expect(completes).toEqual(['TURN1_OK', 'TURN2_AFTER_EOF', 'TURN4_RECONNECTED']));
 
     await provider.disconnect();
+  });
+
+  it('Round4-R3-P0-4 counterexample: OpenCodeV1CliProvider rematerializes inside withProviderSessionLock right before promptAsync on initial send and expired-auth retry', async () => {
+    const root = mkTemp('oc-v1-r4-remat-');
+    const xdg = join(root, 'xdg');
+    writeTempAuthStore(xdg, { opencode: { type: 'api', key: 'sk-expired-remat' } });
+    const v1Bin = makeFakeExecutable(join(root, 'bin'), 'opencode');
+    const h = makeV1Harness({ withInstanceDispose: true });
+
+    let pauseLockCount = 0;
+    const lock1Entered = deferred<void>();
+    const lock1Release = deferred<void>();
+    const origMessage = h.client.session.message;
+    h.client.session.message = vi.fn(async (...args: any[]) => {
+      pauseLockCount += 1;
+      if (pauseLockCount === 1) {
+        // Acquire the provider session lock right before returning from hasAcceptedPrompt
+        // so the initial send waits inside submitPromptWithAcceptanceCheck for lock release.
+        void (provider as any).withProviderSessionLock('oc-v1-heal-ses-1', async () => {
+          lock1Entered.resolve();
+          await lock1Release.promise;
+        });
+        await lock1Entered.promise;
+      }
+      return origMessage(...args);
+    });
+
+    const provider = new OpenCodeV1CliProvider({ binaryPath: v1Bin, env: { ...process.env, XDG_DATA_HOME: xdg } });
+    const completes: string[] = [];
+    const errors: any[] = [];
+    provider.onComplete((_s, m) => completes.push(m.content));
+    provider.onError((_s, e) => errors.push(e));
+    await provider.connect({ binaryPath: v1Bin });
+
+    const r1 = await provider.createSession({ sessionKey: 'v1-r4-remat', cwd: root, agentId: DEFAULT_OPENCODE_MODEL_ID });
+    const serverId = 'srv-v1-remat';
+    configureSharedContextRuntime({ workerUrl: 'http://127.0.0.1:1', serverId, token: 'tok-v1' });
+    invalidateCloudSkillDocsIndexCache(serverId);
+    const epoch1 = readCloudSkillDocsCacheEpoch(serverId);
+
+    try {
+      const dispatch1Promise = dispatchSharedContextSend(provider, r1, {
+        userMessage: 'Initial send waiting on provider lock',
+        deliveryId: 'd-v1-1',
+        authority: {
+          namespace: { scope: 'personal', projectId: 'p1', userId: 'u1' },
+          authoritySource: 'processed_local',
+          freshness: 'fresh',
+          fallbackMode: 'none',
+          providerId: 'opencode',
+        },
+        startupMemory: {
+          reason: 'startup',
+          runtimeFamily: 'transport',
+          authoritySource: 'processed_local',
+          sourceKind: 'local_processed',
+          injectionSurface: 'message-preamble',
+          items: [],
+          startupBaseText: '',
+          injectedText: '<cloud-skill-docs>\nV1_STALE_LOCK_SKILL\n</cloud-skill-docs>',
+          managedSkillsOnly: true,
+          cloudSkillDocsIndex: {
+            docs: [{ id: 'd1', name: 'd1.md', folderId: null, folderPath: null, summary: 'V1_STALE_LOCK_SKILL', aiIndexMode: 'pin', shared: false, updatedAt: 1 }],
+            foldedFolders: [],
+            totalMatched: 1,
+            truncated: false,
+            visibility: 'actor_private',
+          },
+          cloudSkillDocsBinding: buildCloudSkillDocsBinding({ serverId, token: 'tok-v1', epoch: epoch1 }),
+        },
+        expectedCloudSkillDocsBinding: buildCloudSkillDocsBinding({ serverId, token: 'tok-v1', epoch: epoch1 }),
+      }, {
+        resolveCloudSkillDocsBeforeSend: () => {
+          const liveEpoch = readCloudSkillDocsCacheEpoch(serverId);
+          return {
+            valid: liveEpoch === epoch1,
+            expectedBinding: buildCloudSkillDocsBinding({ serverId, token: 'tok-v1', epoch: liveEpoch }),
+          };
+        },
+      });
+
+      await lock1Entered.promise;
+      // Bump Cloud Skill Docs epoch while submitPromptWithAcceptanceCheck is blocked waiting for withProviderSessionLock
+      invalidateCloudSkillDocsIndexCache(serverId);
+      lock1Release.resolve();
+
+      const res1 = await dispatch1Promise;
+      expect(h.promptCalls).toHaveLength(1);
+      const sent1Text = String(h.promptCalls[0]!.body.parts[0]?.text ?? '');
+      expect(sent1Text).not.toContain('V1_STALE_LOCK_SKILL');
+      expect(String(h.promptCalls[0]!.body.system ?? '')).not.toContain('V1_STALE_LOCK_SKILL');
+      expect(res1.payload.startupMemory?.cloudSkillDocsIndex).toBeUndefined();
+
+      const q1 = h.getQueueForSession('oc-v1-heal-ses-1');
+      q1.push({ type: 'message.updated', properties: { info: { id: 'm-r4-1', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[0]!.body.messageID, role: 'assistant' } } });
+      q1.push({ type: 'message.part.updated', properties: { part: { id: 'p-r4-1', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-r4-1', type: 'text', text: 'R4_T1_OK' } } });
+      q1.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+      await vi.waitFor(() => expect(completes).toEqual(['R4_T1_OK']));
+
+      // Turn 2: fresh skill index arrives, hits 401 api_key_expired, and while auth-heal waits for lock,
+      // epoch invalidates AGAIN -> the retry promptAsync MUST rematerialize inside lock and strip V1_HEAL_LOCK_SKILL!
+      invalidateCloudSkillDocsIndexCache(serverId);
+      const epoch2 = readCloudSkillDocsCacheEpoch(serverId);
+      const healLockEntered = deferred<void>();
+      const healLockRelease = deferred<void>();
+      const origDispose = h.client.instance.dispose;
+      h.client.instance.dispose = vi.fn(async (...args: any[]) => {
+        const res = await origDispose(...args);
+        void (provider as any).withProviderSessionLock('oc-v1-heal-ses-1', async () => {
+          healLockEntered.resolve();
+          await healLockRelease.promise;
+        });
+        await healLockEntered.promise;
+        return res;
+      });
+
+      const dispatch2Promise = dispatchSharedContextSend(provider, r1, {
+        userMessage: 'Turn 2 hits 401 then invalidates before retry promptAsync',
+        deliveryId: 'd-v1-2',
+        authority: {
+          namespace: { scope: 'personal', projectId: 'p1', userId: 'u1' },
+          authoritySource: 'processed_local',
+          freshness: 'fresh',
+          fallbackMode: 'none',
+          providerId: 'opencode',
+        },
+        startupMemory: {
+          reason: 'startup',
+          runtimeFamily: 'transport',
+          authoritySource: 'processed_local',
+          sourceKind: 'local_processed',
+          injectionSurface: 'message-preamble',
+          items: [],
+          startupBaseText: '',
+          injectedText: '<cloud-skill-docs>\nV1_HEAL_LOCK_SKILL\n</cloud-skill-docs>',
+          managedSkillsOnly: true,
+          cloudSkillDocsIndex: {
+            docs: [{ id: 'd2', name: 'd2.md', folderId: null, folderPath: null, summary: 'V1_HEAL_LOCK_SKILL', aiIndexMode: 'pin', shared: false, updatedAt: 2 }],
+            foldedFolders: [],
+            totalMatched: 1,
+            truncated: false,
+            visibility: 'actor_private',
+          },
+          cloudSkillDocsBinding: buildCloudSkillDocsBinding({ serverId, token: 'tok-v1', epoch: epoch2 }),
+        },
+        expectedCloudSkillDocsBinding: buildCloudSkillDocsBinding({ serverId, token: 'tok-v1', epoch: epoch2 }),
+      }, {
+        resolveCloudSkillDocsBeforeSend: () => {
+          const liveEpoch = readCloudSkillDocsCacheEpoch(serverId);
+          return {
+            valid: liveEpoch === epoch2,
+            expectedBinding: buildCloudSkillDocsBinding({ serverId, token: 'tok-v1', epoch: liveEpoch }),
+          };
+        },
+      });
+      await dispatch2Promise;
+      expect(h.promptCalls).toHaveLength(2);
+      expect(String(h.promptCalls[1]!.body.parts[0]?.text ?? '')).toContain('V1_HEAL_LOCK_SKILL');
+
+      const q2 = h.getQueueForSession('oc-v1-heal-ses-1');
+      q2.push({
+        type: 'message.updated',
+        properties: {
+          info: {
+            id: 'm-r4-asst-2',
+            sessionID: 'oc-v1-heal-ses-1',
+            parentID: h.promptCalls[1]!.body.messageID,
+            role: 'assistant',
+            providerID: 'opencode',
+            modelID: 'big-pickle',
+          },
+        },
+      });
+      q2.push({
+        type: 'session.error',
+        properties: {
+          sessionID: 'oc-v1-heal-ses-1',
+          error: {
+            name: 'APIError',
+            data: {
+              message: 'API key expired',
+              statusCode: 401,
+              responseBody: '{"error":{"type":"api_key_expired","message":"API key expired"}}',
+            },
+          },
+        },
+      });
+
+      await healLockEntered.promise;
+      invalidateCloudSkillDocsIndexCache(serverId);
+      healLockRelease.resolve();
+
+      await vi.waitFor(() => expect(h.promptCalls).toHaveLength(3), { timeout: 5_000 });
+      expect(String(h.promptCalls[2]!.body.parts[0]?.text ?? '')).not.toContain('V1_HEAL_LOCK_SKILL');
+      expect(String(h.promptCalls[2]!.body.system ?? '')).not.toContain('V1_HEAL_LOCK_SKILL');
+      expect(errors).toEqual([]);
+
+      const q3 = h.getQueueForSession('oc-v1-heal-ses-1');
+      q3.push({ type: 'message.updated', properties: { info: { id: 'm-r4-3', sessionID: 'oc-v1-heal-ses-1', parentID: h.promptCalls[2]!.body.messageID, role: 'assistant' } } });
+      q3.push({ type: 'message.part.updated', properties: { part: { id: 'p-r4-3', sessionID: 'oc-v1-heal-ses-1', messageID: 'm-r4-3', type: 'text', text: 'R4_T2_HEALED_OK' } } });
+      q3.push({ type: 'session.idle', properties: { sessionID: 'oc-v1-heal-ses-1' } });
+      await vi.waitFor(() => expect(completes).toEqual(['R4_T1_OK', 'R4_T2_HEALED_OK']));
+    } finally {
+      __clearCloudSkillDocsIndexCacheForTests();
+      await provider.disconnect();
+    }
   });
 });

@@ -434,6 +434,8 @@ export interface SessionConfig extends SessionIncognitoConfig {
   cloudSkillDocsSharedHistory?: boolean;
   /** True once actor_private Cloud Skill Docs have entered this persistent provider thread. */
   cloudSkillDocsPrivateInThread?: boolean;
+  /** Persistent thread Cloud Skill Docs scope (visibility/audienceDigest/itemIds) for contraction & audience rotation. */
+  cloudSkillDocsThreadScope?: import('../../shared/cloud-docs.js').CloudSkillDocsThreadScope;
   /** One-shot cross-vendor context, delivered as message-side preamble. */
   pendingHandoff?: CrossVendorHandoffPack;
 }

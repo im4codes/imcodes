@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from './client.js';
 import type {
   CloudDocAiIndexMode,
@@ -2445,6 +2445,18 @@ function packMatchedSkillCandidates(matched: MatchedSkillCandidate[]): CloudSkil
   });
 }
 
+export function computeCloudSkillAudienceDigest(
+  scope: 'private' | 'shared',
+  userIds: readonly string[],
+): string {
+  const normalized = [...new Set(userIds.map((id) => id.trim()).filter(Boolean))].sort();
+  const digest = createHash('sha256')
+    .update(`${scope}\0${normalized.join(',')}`, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+  return `${scope}:${digest}`;
+}
+
 export async function listCloudSkillDocsIndex(
   db: Database,
   userId: string,
@@ -2513,6 +2525,7 @@ export async function listCommonCloudSkillDocsIndex(
   return {
     ...packMatchedSkillCandidates(commonCandidates),
     visibility: 'shared_common',
+    audienceDigest: computeCloudSkillAudienceDigest('shared', audience),
   };
 }
 

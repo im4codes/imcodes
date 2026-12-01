@@ -197,6 +197,7 @@ export async function fetchCloudSkillDocsIndex(
     totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
     truncated: Boolean(res.truncated),
     ...(res.visibility === 'actor_private' || res.visibility === 'shared_common' ? { visibility: res.visibility } : {}),
+    ...(typeof res.audienceDigest === 'string' && res.audienceDigest.length > 0 ? { audienceDigest: res.audienceDigest } : {}),
   });
 
   const isDelegatedActor = Boolean(creds.sharedMachineAuthority?.trim());

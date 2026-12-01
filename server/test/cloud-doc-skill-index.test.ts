@@ -1432,6 +1432,7 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(unsharedRes.status).toBe(200);
     const unsharedIdx = (await unsharedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(unsharedIdx.visibility).toBe('actor_private');
+    expect(unsharedIdx.audienceDigest).toMatch(/^private:[a-f0-9]{16}$/);
     expect(unsharedIdx.docs.map((d) => d.id)).toContain('doc_owner_private');
 
     const sharedCommonRes = await app.request('/api/cloud-docs/skill-index', {
@@ -1445,9 +1446,33 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(sharedCommonRes.status).toBe(200);
     const sharedCommonIdx = (await sharedCommonRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(sharedCommonIdx.visibility).toBe('shared_common');
+    expect(sharedCommonIdx.audienceDigest).toMatch(/^shared:[a-f0-9]{16}$/);
     expect(sharedCommonIdx.docs.map((d) => d.id)).toEqual(['doc_direct']);
     expect(sharedCommonIdx.docs[0]!.folderPath).toBeNull();
     expect(sharedCommonIdx.docs[0]!.folderId).toBeNull();
+
+    // Adding a 3rd audience member (carol) must change audienceDigest even if doc_direct stays common or contracts
+    mem.subSessionShares.push({
+      server_id: 'srv-full',
+      sub_session_id: 'shared_codex_1',
+      target_user_id: 'user-carol',
+      revoked_at: null,
+      expires_at: null,
+    });
+    const sharedExpandedAudienceRes = await app.request('/api/cloud-docs/skill-index', {
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_sub_shared_codex_1',
+        [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: '0',
+      },
+    });
+    expect(sharedExpandedAudienceRes.status).toBe(200);
+    const sharedExpandedAudienceIdx = (await sharedExpandedAudienceRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
+    expect(sharedExpandedAudienceIdx.visibility).toBe('shared_common');
+    expect(sharedExpandedAudienceIdx.audienceDigest).toMatch(/^shared:[a-f0-9]{16}$/);
+    expect(sharedExpandedAudienceIdx.audienceDigest).not.toBe(sharedCommonIdx.audienceDigest);
+    expect(sharedExpandedAudienceIdx.docs.map((d) => d.id)).toEqual(['doc_direct']);
 
     // History-isolated provider on same shared sub-session retains actor_private view
     const isolatedRes = await app.request('/api/cloud-docs/skill-index', {
@@ -1539,6 +1564,7 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(failClosedRes.status).toBe(200);
     const failClosedIdx = (await failClosedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(failClosedIdx.visibility).toBe('shared_common');
+    expect(failClosedIdx.audienceDigest).toBe('fail_closed');
     expect(failClosedIdx.docs).toEqual([]);
     expect(failClosedIdx.foldedFolders).toEqual([]);
 

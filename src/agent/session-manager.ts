@@ -2759,6 +2759,7 @@ function wireTransportCallbacks(
     const nextActorStates = meta?.actorStates;
     const nextSharedHistory = meta?.sharedHistory === true ? true : existing.cloudSkillDocsSharedHistory;
     const nextPrivateInThread = meta?.privateInThread === true ? true : existing.cloudSkillDocsPrivateInThread;
+    const nextThreadScope = meta?.threadScope !== undefined ? meta.threadScope : existing.cloudSkillDocsThreadScope;
     if (
       existing.cloudSkillDocsStartupDelivered === true
       && existing.cloudSkillDocsDeliveredEpoch === nextEpoch
@@ -2768,6 +2769,7 @@ function wireTransportCallbacks(
       && existing.cloudSkillDocsDeliveredHadNonEmpty === nextHadNonEmpty
       && existing.cloudSkillDocsSharedHistory === nextSharedHistory
       && existing.cloudSkillDocsPrivateInThread === nextPrivateInThread
+      && JSON.stringify(existing.cloudSkillDocsThreadScope ?? null) === JSON.stringify(nextThreadScope ?? null)
       && JSON.stringify(existing.cloudSkillDocsActorStates ?? null) === JSON.stringify(nextActorStates ?? null)
     ) {
       return;
@@ -2783,6 +2785,7 @@ function wireTransportCallbacks(
       cloudSkillDocsActorStates: nextActorStates,
       ...(nextSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
       ...(nextPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+      ...(nextThreadScope ? { cloudSkillDocsThreadScope: nextThreadScope } : {}),
       updatedAt: Date.now(),
     });
     logger.info({ sessionName }, 'Persisted cloudSkillDocsStartupDelivered state');
@@ -2792,6 +2795,7 @@ function wireTransportCallbacks(
     if (!existing) return;
     const preserveSharedHistory = clearOpts?.preserveSharedHistory === true;
     const clearPrivateInThread = clearOpts?.clearPrivateInThread === true;
+    const clearThreadScope = clearOpts?.clearThreadScope === true;
     const clearResumeIds = clearOpts?.clearResumeIds === true;
     const nextSharedHistory = preserveSharedHistory
       ? existing.cloudSkillDocsSharedHistory
@@ -2801,6 +2805,9 @@ function wireTransportCallbacks(
     const nextPrivateInThread = clearPrivateInThread
       ? undefined
       : existing.cloudSkillDocsPrivateInThread;
+    const nextThreadScope = clearThreadScope
+      ? undefined
+      : existing.cloudSkillDocsThreadScope;
     if (
       existing.cloudSkillDocsStartupDelivered === undefined
       && existing.cloudSkillDocsDeliveredEpoch === undefined
@@ -2811,6 +2818,7 @@ function wireTransportCallbacks(
       && existing.cloudSkillDocsActorStates === undefined
       && existing.cloudSkillDocsSharedHistory === nextSharedHistory
       && existing.cloudSkillDocsPrivateInThread === nextPrivateInThread
+      && existing.cloudSkillDocsThreadScope === nextThreadScope
       && (!clearResumeIds || (
         existing.ccSessionId === undefined
         && existing.codexSessionId === undefined
@@ -2832,6 +2840,7 @@ function wireTransportCallbacks(
       cloudSkillDocsActorStates: undefined,
       cloudSkillDocsSharedHistory: nextSharedHistory,
       cloudSkillDocsPrivateInThread: nextPrivateInThread,
+      cloudSkillDocsThreadScope: nextThreadScope,
       ...(clearResumeIds ? {
         ccSessionId: undefined,
         codexSessionId: undefined,
@@ -4055,6 +4064,7 @@ export async function restoreTransportSessions(
       const preserveCloudDocsActorStatesOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsActorStates : undefined;
       const preserveCloudDocsSharedHistoryOnRestore = !freshOnRestore && s.cloudSkillDocsSharedHistory === true;
       const preserveCloudDocsPrivateInThreadOnRestore = !freshOnRestore && s.cloudSkillDocsPrivateInThread === true;
+      const preserveCloudDocsThreadScopeOnRestore = !freshOnRestore ? s.cloudSkillDocsThreadScope : undefined;
       if (freshQoderRestore) {
         logger.info({
           session: s.name,
@@ -4328,6 +4338,7 @@ export async function restoreTransportSessions(
         ...(preserveCloudDocsActorStatesOnRestore ? { cloudSkillDocsActorStates: preserveCloudDocsActorStatesOnRestore } : {}),
         ...(preserveCloudDocsSharedHistoryOnRestore ? { cloudSkillDocsSharedHistory: true } : {}),
         ...(preserveCloudDocsPrivateInThreadOnRestore ? { cloudSkillDocsPrivateInThread: true } : {}),
+        ...(preserveCloudDocsThreadScopeOnRestore ? { cloudSkillDocsThreadScope: preserveCloudDocsThreadScopeOnRestore } : {}),
       });
       if (rejectStaleRestoreInstance('after_runtime_initialize')) {
         await runtime.kill({ detachProviderSession: true }).catch((err) => {
@@ -4401,6 +4412,7 @@ export async function restoreTransportSessions(
           cloudSkillDocsActorStates: undefined,
           cloudSkillDocsSharedHistory: undefined,
           cloudSkillDocsPrivateInThread: undefined,
+          cloudSkillDocsThreadScope: undefined,
         } : {}),
         ...(freshQoderRestore
           ? { providerResumeId: undefined }
@@ -4914,6 +4926,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   const preserveCloudDocsActorStates = preserveCloudDocsDelivered ? existing?.cloudSkillDocsActorStates : undefined;
   const preserveCloudDocsSharedHistory = !opts.fresh && existing?.cloudSkillDocsSharedHistory === true;
   const preserveCloudDocsPrivateInThread = !opts.fresh && existing?.cloudSkillDocsPrivateInThread === true;
+  const preserveCloudDocsThreadScope = !opts.fresh ? existing?.cloudSkillDocsThreadScope : undefined;
   const boundServerId = await loadBoundServerIdForManagedMcp();
   const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
   const resolveRuntimeContextBootstrap = (
@@ -5313,6 +5326,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     ...(preserveCloudDocsActorStates ? { cloudSkillDocsActorStates: preserveCloudDocsActorStates } : {}),
     ...(preserveCloudDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
     ...(preserveCloudDocsPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+    ...(preserveCloudDocsThreadScope ? { cloudSkillDocsThreadScope: preserveCloudDocsThreadScope } : {}),
   });
   if (agentType === AGY_SDK_PROVIDER_ID && !ownsAgyLaunch(getSession(name))) {
     await runtime.kill({ detachProviderSession: true });
@@ -5438,6 +5452,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
         } : {}),
         ...(preserveCloudDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
     ...(preserveCloudDocsPrivateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+    ...(preserveCloudDocsThreadScope ? { cloudSkillDocsThreadScope: preserveCloudDocsThreadScope } : {}),
         // Carry the dedup ring buffer over so previously-injected memories
         // are not re-injected into the same conversation after a rebuild.
         // recent-injection-history.ts owns writes; we just avoid clobbering.

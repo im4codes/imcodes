@@ -626,6 +626,12 @@ export interface CloudSkillDocIndexFolderSummary {
 
 export type CloudSkillDocsVisibility = 'actor_private' | 'shared_common';
 
+export interface CloudSkillDocsThreadScope {
+  visibility?: CloudSkillDocsVisibility;
+  audienceDigest?: string;
+  itemIds: string[];
+}
+
 export interface CloudSkillDocIndexResponse {
   docs: CloudSkillDocIndexItem[];
   foldedFolders: CloudSkillDocIndexFolderSummary[];
@@ -633,6 +639,21 @@ export interface CloudSkillDocIndexResponse {
   truncated: boolean;
   /** Optional server-declared catalog visibility (`shared_common` when intersected across shared session users). */
   visibility?: CloudSkillDocsVisibility;
+  /** Opaque digest of the resolved session audience (`private:<h>` / `shared:<h>` / `fail_closed`). */
+  audienceDigest?: string;
+}
+
+export function collectCloudSkillDocScopeItemIds(
+  index: Pick<CloudSkillDocIndexResponse, 'docs' | 'foldedFolders'>,
+): string[] {
+  const ids = new Set<string>();
+  for (const doc of index.docs) {
+    if (doc.id) ids.add(`d:${doc.id}`);
+  }
+  for (const folder of index.foldedFolders) {
+    if (folder.id) ids.add(`f:${folder.id}`);
+  }
+  return [...ids].sort();
 }
 
 export interface CloudSkillDocsBinding {

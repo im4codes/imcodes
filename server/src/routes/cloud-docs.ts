@@ -2162,7 +2162,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             c.req.header(CLOUD_DOCS_SESSION_NAME_HEADER),
           );
           if (!audience.ownerUserId) {
-            return c.json({ docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' });
+            return c.json({
+              docs: [],
+              foldedFolders: [],
+              totalMatched: 0,
+              truncated: false,
+              visibility: 'shared_common',
+              audienceDigest: 'fail_closed',
+            });
           }
           if (audience.collaboratorUserIds.length > 0) {
             const commonIndex = await listCommonCloudSkillDocsIndex(c.env.DB, {
@@ -2173,11 +2180,22 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             return c.json(commonIndex);
           }
         } catch {
-          return c.json({ docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' });
+          return c.json({
+            docs: [],
+            foldedFolders: [],
+            totalMatched: 0,
+            truncated: false,
+            visibility: 'shared_common',
+            audienceDigest: 'fail_closed',
+          });
         }
       }
       const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
-      return c.json({ ...index, visibility: 'actor_private' });
+      return c.json({
+        ...index,
+        visibility: 'actor_private',
+        audienceDigest: `private:${createHash('sha256').update(`private\0${auth.userId}`, 'utf8').digest('hex').slice(0, 16)}`,
+      });
     }
     const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
     return c.json(index);
