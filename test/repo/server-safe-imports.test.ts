@@ -9,7 +9,7 @@ import ts from 'typescript';
 // which pulls in the Windows lock and watchdog .mjs) breaks the server build and
 // its module-load check. Keep src/repo on node builtins and its own files.
 describe('src/repo stays server-safe', () => {
-  it('imports only node builtins and sibling files', () => {
+  it('imports only node builtins, sibling files, or pure shared/ files copied into the server image', () => {
     const dir = join(process.cwd(), 'src', 'repo');
     const offenders: string[] = [];
     for (const file of readdirSync(dir).filter((name) => name.endsWith('.ts'))) {
@@ -17,6 +17,16 @@ describe('src/repo stays server-safe', () => {
       for (const match of source.matchAll(/from\s+'([^']+)'/g)) {
         const spec = match[1]!;
         if (spec.startsWith('node:') || spec.startsWith('./')) continue;
+        if (spec.startsWith('../../shared/')) {
+          const sharedTarget = join(process.cwd(), spec.slice('../../'.length).replace(/\.js$/, '.ts'));
+          const sharedSource = readFileSync(sharedTarget, 'utf8');
+          const badSharedImport = [...sharedSource.matchAll(/from\s+['"]([^'"]+)['"]/g)]
+            .map((m) => m[1]!)
+            .find((dep) => !dep.startsWith('node:') && !dep.startsWith('./'));
+          if (!badSharedImport) continue;
+          offenders.push(`${file}: ${spec} -> ${badSharedImport}`);
+          continue;
+        }
         offenders.push(`${file}: ${spec}`);
       }
     }

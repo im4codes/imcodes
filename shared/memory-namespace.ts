@@ -1,3 +1,4 @@
+import { normalizeCanonicalRepoId } from './canonical-repo.js';
 import {
   assertMemoryScopeIdentity,
   getMemoryScopePolicy,
@@ -5,6 +6,8 @@ import {
   type MemoryScopeIdentity,
 } from './memory-scope.js';
 import type { ContextNamespace as LegacyContextNamespace } from './context-types.js';
+
+export { normalizeCanonicalRepoId };
 
 /**
  * Legacy owner id used for daemon-local personal memory rows that predate
@@ -190,28 +193,6 @@ export function createOrgSharedNamespace(input: Omit<MemoryNamespaceInput, 'scop
 function clean(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
-}
-
-function stripGitSuffix(value: string): string {
-  return value.endsWith('.git') ? value.slice(0, -4) : value;
-}
-
-export function normalizeCanonicalRepoId(raw: string | undefined): string | undefined {
-  const value = clean(raw);
-  if (!value) return undefined;
-  const lower = value.toLowerCase();
-  const sshMatch = lower.match(/^git@([^:]+):(.+)$/);
-  if (sshMatch) return stripGitSuffix(`${sshMatch[1]}/${sshMatch[2]}`).replace(/\/+/g, '/');
-  try {
-    const url = new URL(lower);
-    if (url.hostname && url.pathname) {
-      const host = url.protocol === 'ssh:' ? url.hostname : url.host;
-      return stripGitSuffix(`${host}/${url.pathname.replace(/^\/+|\/+$/g, '')}`).replace(/\/+/g, '/');
-    }
-  } catch {
-    // Plain canonical keys such as github.com/owner/repo are accepted below.
-  }
-  return stripGitSuffix(lower).replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
 }
 
 function bindingVisibility(input: CanonicalNamespaceInput, ownerPrivate: boolean): 'private' | 'shared' {

@@ -18,6 +18,8 @@ export interface CanonicalRepositoryId {
   originUrl?: string;
   remoteName?: string;
   cwd?: string;
+  /** False when SSH alias resolution failed or remained unverified so callers can keep aliases isolated. */
+  sshVerified?: boolean;
 }
 
 export interface RepositoryAlias {

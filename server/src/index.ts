@@ -66,7 +66,7 @@ import { gzip as gzipCallback } from 'node:zlib';
 const gzipAsync = promisify(gzipCallback);
 import { STATUS_CODES, type IncomingMessage } from 'node:http';
 
-import { loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
+import { createConfiguredSshAliasResolver, loadEnv, isAutoMigrateEnabled, type Env, type EnvConfig } from './env.js';
 import { createDatabase, type Database } from './db/client.js';
 import {
   disableUserEndingSessions,
@@ -688,10 +688,16 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
       runtimeAuthorityAvailable: durableRemoteDesktopEndpointEligible,
     });
 
+  const configuredSshAliasResolver = env.resolveSshAliasEndpoint
+    ?? createConfiguredSshAliasResolver(env.SSH_ALIAS_ENDPOINTS_JSON);
+  const effectiveEnv: Env = configuredSshAliasResolver && configuredSshAliasResolver !== env.resolveSshAliasEndpoint
+    ? { ...env, resolveSshAliasEndpoint: configuredSshAliasResolver }
+    : env;
+
   // Inject env into every request context
   app.use('*', async (c, next) => {
     if (!c.env) (c as unknown as { env: Env }).env = {} as Env;
-    Object.assign(c.env, env);
+    Object.assign(c.env, effectiveEnv);
     await next();
   });
 

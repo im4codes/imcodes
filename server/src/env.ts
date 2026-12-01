@@ -202,15 +202,77 @@ export interface EnvConfig {
    */
   IMCODES_AUTO_MIGRATE?: string;
 
+  /** Optional JSON map of trusted server-side SSH alias endpoints ({"alias":{"hostname":"...","port":2222}}). */
+  SSH_ALIAS_ENDPOINTS_JSON?: string;
+
   // Runtime
   NODE_ENV?: string;
   ENVIRONMENT?: string;
 }
 
+export type ServerSshAliasContext = {
+  username?: string;
+  port?: string;
+  hasExplicitPort?: boolean;
+};
+
+export type ServerSshAliasResult = {
+  hostname: string;
+  port?: string | number | null;
+};
+
+export type ServerSshAliasResolver = (
+  alias: string,
+  context?: ServerSshAliasContext,
+) => ServerSshAliasResult | null | Promise<ServerSshAliasResult | null>;
+
 /** Full Env type used in Hono context — includes the injected Database instance. */
 export interface Env extends EnvConfig {
   /** Injected at app startup via createDatabase(). */
   DB: Database;
+  /** Optional server-trusted SSH alias resolver for repository-alias equivalence checks (never client-supplied). */
+  resolveSshAliasEndpoint?: ServerSshAliasResolver;
+}
+
+/** Build a trusted server-side SSH alias resolver from `SSH_ALIAS_ENDPOINTS_JSON` when configured. */
+export function createConfiguredSshAliasResolver(rawJson: string | undefined): ServerSshAliasResolver | undefined {
+  const trimmed = rawJson?.trim();
+  if (!trimmed) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const entries = new Map<string, { hostname: string; port?: string | number | null }>();
+  for (const [rawKey, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+    const rec = rawVal as Record<string, unknown>;
+    if (typeof rec.hostname !== 'string' || !rec.hostname.trim()) continue;
+    const atIdx = rawKey.indexOf('@');
+    const normalizedKey = atIdx > 0
+      ? `${rawKey.slice(0, atIdx).trim()}@${rawKey.slice(atIdx + 1).trim().toLowerCase()}`
+      : rawKey.trim().toLowerCase();
+    if (!normalizedKey) continue;
+    const portVal = typeof rec.port === 'number' || typeof rec.port === 'string' || rec.port === null
+      ? rec.port
+      : undefined;
+    entries.set(normalizedKey, {
+      hostname: rec.hostname.trim(),
+      ...(portVal !== undefined ? { port: portVal } : {}),
+    });
+  }
+  if (entries.size === 0) return undefined;
+  return (alias: string, context?: ServerSshAliasContext) => {
+    const bare = alias.trim().toLowerCase();
+    const user = context?.username?.trim();
+    if (user) {
+      const userScoped = entries.get(`${user}@${bare}`);
+      if (userScoped) return userScoped;
+    }
+    return entries.get(bare) ?? null;
+  };
 }
 
 /** Parse and validate env from process.env. Exits on missing required vars. */
@@ -317,6 +379,7 @@ export function loadEnv(): EnvConfig {
     IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
     IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
     IMCODES_AUTO_MIGRATE: process.env.IMCODES_AUTO_MIGRATE,
+    SSH_ALIAS_ENDPOINTS_JSON: process.env.SSH_ALIAS_ENDPOINTS_JSON,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,
   };

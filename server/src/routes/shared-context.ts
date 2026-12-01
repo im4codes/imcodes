@@ -4,8 +4,13 @@ import { requireAuth, resolveServerRole } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
-import { parseRemoteUrl } from '../../../src/repo/detector.js';
-import { parseCanonicalRepositoryKey } from '../../../src/agent/repository-identity-service.js';
+import {
+  formatHostWithNonDefaultPort,
+  isValidNetworkPort,
+  parseCanonicalRepositoryKey,
+  parseRemoteTarget,
+  parseRemoteUrl,
+} from '../../../shared/canonical-repo.js';
 import { classifyTimestampFreshness } from '../../../shared/context-freshness.js';
 import type { ContextMemoryProjectView, ContextMemoryRecordView, ContextMemoryStatsView, ContextMemoryView } from '../../../shared/context-types.js';
 import { computeRelevanceScore, applyRecallCapRule, type ProjectionClass } from '../../../shared/memory-scoring.js';
@@ -117,27 +122,78 @@ function isRepositoryAliasReason(value: unknown): value is RepositoryAliasReason
   return value === 'ssh-https-equivalent' || value === 'explicit-migration';
 }
 
-function validateRepositoryAliasMutation(
+const ALIAS_HOST_PATTERN = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+
+async function validateRepositoryAliasMutation(
   canonicalRepoId: string,
   aliasRepoId: string,
   reason: RepositoryAliasReason,
-): { ok: true } | { ok: false; error: string } {
+  resolveTrustedSshEndpoint?: Env['resolveSshAliasEndpoint'],
+): Promise<{ ok: true } | { ok: false; error: string }> {
   const canonical = parseCanonicalRepositoryKey(canonicalRepoId);
   if (!canonical) return { ok: false, error: 'invalid_canonical_repo_id' };
 
-  const aliasCanonical = parseCanonicalRepositoryKey(aliasRepoId);
-  const aliasRemote = aliasCanonical ? null : parseRemoteUrl(aliasRepoId);
-  const aliasHost = aliasCanonical?.host ?? aliasRemote?.host?.toLowerCase();
-  const aliasOwner = aliasCanonical?.owner ?? aliasRemote?.owner;
-  const aliasRepo = aliasCanonical?.repo ?? aliasRemote?.repo;
+  const aliasRemoteTarget = parseRemoteTarget(aliasRepoId);
+  const aliasRemote = aliasRemoteTarget ?? parseRemoteUrl(aliasRepoId);
+  const aliasCanonical = aliasRemote ? null : parseCanonicalRepositoryKey(aliasRepoId);
+  const aliasParts = aliasRemote ?? aliasCanonical;
+  let aliasHost = aliasParts?.host.toLowerCase();
+  const aliasOwner = aliasParts?.owner.toLowerCase();
+  const aliasRepo = aliasParts?.repo.toLowerCase();
   if (!aliasHost || !aliasOwner || !aliasRepo) return { ok: false, error: 'invalid_alias' };
   if (canonical.owner !== aliasOwner || canonical.repo !== aliasRepo) {
     return { ok: false, error: 'invalid_alias_target' };
   }
-  if (canonical.host !== aliasHost && reason !== 'explicit-migration') {
+
+  let aliasEquivalenceProven = true;
+  // Never trust client-reported host fields or raw SSH strings as equivalence proof; OpenSSH
+  // HostName/Port can rewrite even public domains or explicit-port IPs, so SSH/SCP equivalence
+  // requires a trusted server-verified host+port (or verified host + explicit CLI port).
+  if (aliasRemoteTarget && (aliasRemoteTarget.kind === 'scp' || aliasRemoteTarget.protocol === 'ssh')) {
+    let trusted: { hostname: string; port?: string | number | null } | null = null;
+    if (resolveTrustedSshEndpoint) {
+      try {
+        trusted = await Promise.resolve(resolveTrustedSshEndpoint(aliasRemoteTarget.hostname, {
+          ...(aliasRemoteTarget.username ? { username: aliasRemoteTarget.username } : {}),
+          ...(aliasRemoteTarget.port ? { port: aliasRemoteTarget.port } : {}),
+          hasExplicitPort: aliasRemoteTarget.hasExplicitPort,
+        }));
+      } catch {
+        trusted = null;
+      }
+    }
+
+    let trustedApplied = false;
+    if (trusted && typeof trusted.hostname === 'string' && trusted.hostname.trim()) {
+      const rawHost = trusted.hostname.trim().toLowerCase();
+      const bracketedHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
+      const rawTrustedPort = trusted.port === undefined || trusted.port === null ? '' : String(trusted.port).trim();
+      const trustedPortValid = rawTrustedPort === ''
+        ? aliasRemoteTarget.hasExplicitPort
+        : isValidNetworkPort(rawTrustedPort);
+      const effectivePort = aliasRemoteTarget.hasExplicitPort
+        ? (aliasRemoteTarget.port?.trim() ?? '')
+        : rawTrustedPort;
+      if (
+        !rawHost.startsWith('-')
+        && ALIAS_HOST_PATTERN.test(bracketedHost)
+        && trustedPortValid
+        && isValidNetworkPort(effectivePort)
+      ) {
+        aliasHost = formatHostWithNonDefaultPort(bracketedHost, effectivePort, '22').toLowerCase();
+        trustedApplied = true;
+      }
+    }
+
+    if (!trustedApplied) {
+      aliasEquivalenceProven = false;
+    }
+  }
+
+  if ((!aliasEquivalenceProven || canonical.host !== aliasHost) && reason !== 'explicit-migration') {
     return { ok: false, error: 'explicit_migration_required' };
   }
-  if (canonical.host === aliasHost && reason === 'explicit-migration') {
+  if (aliasEquivalenceProven && canonical.host === aliasHost && reason === 'explicit-migration') {
     return { ok: false, error: 'redundant_migration_reason' };
   }
   return { ok: true };
@@ -1246,7 +1302,12 @@ sharedContextRoutes.post('/enterprises/:enterpriseId/repository-aliases', async 
   const reason = body?.reason ?? 'ssh-https-equivalent';
   if (!canonicalRepoId || !aliasRepoId) return c.json({ error: 'invalid_alias' }, 400);
   if (!isRepositoryAliasReason(reason)) return c.json({ error: 'invalid_alias_reason' }, 400);
-  const validation = validateRepositoryAliasMutation(canonicalRepoId, aliasRepoId, reason);
+  const validation = await validateRepositoryAliasMutation(
+    canonicalRepoId,
+    aliasRepoId,
+    reason,
+    c.env.resolveSshAliasEndpoint,
+  );
   if (!validation.ok) return c.json({ error: validation.error }, 400);
 
   const aliasId = randomHex(16);

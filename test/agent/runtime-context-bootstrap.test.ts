@@ -12,6 +12,9 @@ import { setMemoryInjectionEnabled } from '../../src/context/memory-injection-to
 import { getContextStoreClient } from '../../src/store/context-store-worker-client.js';
 import { setMemoryDaemonEnabled } from '../../src/store/memory-daemon-switch.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
+import { __clearSshEndpointCacheForTests } from '../../src/repo/detector.js';
+import { setRepoExecFile } from '../../src/repo/repo-exec.js';
+import { GitOriginRepositoryIdentityService } from '../../src/agent/repository-identity-service.js';
 
 const detectRepoMock = vi.hoisted(() => vi.fn());
 
@@ -37,6 +40,8 @@ describe('resolveTransportContextBootstrap', () => {
   beforeEach(() => {
     detectRepoMock.mockReset();
     __clearOriginUrlCacheForTests();
+    __clearSshEndpointCacheForTests();
+    setRepoExecFile(null);
     resetMemoryShortRefsForTests();
     projectionOwnerCache.clear();
     configureSharedContextRuntime(null);
@@ -49,6 +54,8 @@ describe('resolveTransportContextBootstrap', () => {
   });
 
   afterEach(async () => {
+    setRepoExecFile(null);
+    __clearSshEndpointCacheForTests();
     await cleanupIsolatedSharedContextDb(tempDir);
     if (tempProjectDir) await rm(tempProjectDir, { recursive: true, force: true });
     tempProjectDir = undefined;
@@ -1128,5 +1135,62 @@ describe('resolveTransportContextBootstrap', () => {
     expect(reenabledBootstrap.startupMemory?.injectedText).toContain('testing/always-skill');
     expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Project fact that must disappear');
     expect(reenabledBootstrap.startupMemory?.injectedText).toContain('Global user preference that must disappear');
+  });
+
+  it('uses async non-blocking SSH alias resolution in production bootstrap when cold sync resolution cannot resolve aliases', async () => {
+    const originUrl = 'git@gitlab-custom-bootstrap:org/sub/repo.git';
+    detectRepoMock.mockResolvedValue({
+      info: {
+        remoteUrl: originUrl,
+      },
+    });
+
+    // Counterexample: on a cold cache, sync resolve() stays non-blocking and isolates unverified aliases.
+    const coldService = new GitOriginRepositoryIdentityService();
+    const coldSync = coldService.resolve({ originUrl });
+    expect(coldSync.sshVerified).toBe(false);
+    expect(coldSync.key).not.toBe('gitlab-custom-bootstrap/org/sub/repo');
+    expect(coldSync.key).not.toBe('10.20.30.211:2222/org/sub/repo');
+
+    let timerTickedWhileSshPending = false;
+    const sshMock = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return { stdout: 'hostname 10.20.30.211\nport 2222\n', stderr: '' };
+    });
+    setRepoExecFile({
+      offMain: sshMock as never,
+      offMainIdempotent: sshMock as never,
+    });
+
+    const bootstrapPromise = resolveTransportContextBootstrap({
+      projectDir: '/tmp/project-ssh-alias',
+      transportConfig: {},
+    });
+    setTimeout(() => {
+      timerTickedWhileSshPending = true;
+    }, 5);
+
+    const result = await bootstrapPromise;
+    expect(timerTickedWhileSshPending).toBe(true);
+    expect(sshMock).toHaveBeenCalledWith('ssh', ['-G', 'git@gitlab-custom-bootstrap'], { timeout: 3000 });
+    expect(result.namespace).toEqual({
+      scope: 'personal',
+      projectId: '10.20.30.211:2222/org/sub/repo',
+    });
+  });
+
+  it('falls back safely without throwing URIError when originUrl has malformed percent-encoding', async () => {
+    detectRepoMock.mockResolvedValue({
+      info: {
+        remoteUrl: 'ssh://%ZZ@gitlab.corp.com/org/sub/repo.git',
+      },
+    });
+    const result = await resolveTransportContextBootstrap({
+      projectDir: '/tmp/malformed-ssh-bootstrap',
+      transportConfig: {},
+    });
+    expect(result.namespace.scope).toBe('personal');
+    expect(result.namespace.projectId).toMatch(/^local\/[0-9a-f]{12}$/);
+    expect(result.diagnostics).toContain('namespace:local-fallback');
   });
 });

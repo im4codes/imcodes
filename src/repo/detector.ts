@@ -4,6 +4,17 @@ import type { RepoContext, RepoPlatform, RepoStatus } from './types.js';
 import { getCurrentBranch as getLocalCurrentBranch } from './local-git.js';
 import { getRepoGenerationSnapshot } from './generation.js';
 import { repoExecFileIdempotent as execFileAsync } from './repo-exec.js';
+import {
+  formatHostWithNonDefaultPort,
+  isValidNetworkPort,
+  parseRemoteTarget,
+  parseRemoteUrl,
+  stripHostPort,
+  type ParsedRemoteTarget,
+} from '../../shared/canonical-repo.js';
+
+export type { ParsedRemoteTarget };
+export { formatHostWithNonDefaultPort, parseRemoteTarget, stripHostPort };
 
 
 const GH_MIN_VERSION = '2.0.0';
@@ -20,6 +31,11 @@ interface ParsedRemote {
   name: string;
   url: string;
   host: string;
+  hostname?: string;
+  protocol?: 'http' | 'https' | 'ssh';
+  username?: string;
+  port?: string;
+  hasExplicitPort?: boolean;
   owner: string;
   repo: string;
 }
@@ -32,40 +48,6 @@ interface DetectRepoCacheEntry {
 const detectRepoDirectCache = new Map<string, DetectRepoCacheEntry>();
 const detectRepoDirectInflight = new Map<string, Promise<RepoContext>>();
 
-function stripGitSuffix(value: string): string {
-  return value.endsWith('.git') ? value.slice(0, -4) : value;
-}
-
-function parseUrlRemote(value: string): { host: string; owner: string; repo: string } | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(value);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') return null;
-  const parts = parsed.pathname.split('/').filter(Boolean);
-  if (parts.length !== 2) return null;
-  const host = parsed.protocol === 'ssh:' ? parsed.hostname : parsed.host;
-  const owner = parts[0];
-  const repo = stripGitSuffix(parts[1]);
-  if (!host || !owner || !repo) return null;
-  return { host, owner, repo };
-}
-
-/** Parse a single remote URL (HTTPS or SSH) into components. */
-function parseRemoteUrl(url: string): { host: string; owner: string; repo: string } | null {
-  const value = url.trim();
-  const urlRemote = parseUrlRemote(value);
-  if (urlRemote) return urlRemote;
-
-  // SSH: git@github.com:owner/repo.git
-  const sshMatch = value.match(/^git@([^:]+):([^/]+)\/([^/\s]+?)(?:\.git)?$/);
-  if (sshMatch) return { host: sshMatch[1], owner: sshMatch[2], repo: stripGitSuffix(sshMatch[3]) };
-
-  return null;
-}
-
 /** Parse `git remote -v` output into structured remotes. */
 function parseRemotes(output: string): ParsedRemote[] {
   const seen = new Set<string>();
@@ -77,23 +59,144 @@ function parseRemotes(output: string): ParsedRemote[] {
     const [, name, url] = match;
     if (seen.has(name)) continue;
     seen.add(name);
-    const parsed = parseRemoteUrl(url);
-    if (parsed) {
-      remotes.push({ name, url, ...parsed });
+    const parsedTarget = parseRemoteTarget(url);
+    if (parsedTarget) {
+      remotes.push({
+        name,
+        url,
+        host: parsedTarget.host,
+        hostname: parsedTarget.hostname,
+        protocol: parsedTarget.protocol,
+        ...(parsedTarget.username ? { username: parsedTarget.username } : {}),
+        ...(parsedTarget.port ? { port: parsedTarget.port } : {}),
+        hasExplicitPort: parsedTarget.hasExplicitPort,
+        owner: parsedTarget.owner,
+        repo: parsedTarget.repo,
+      });
     }
   }
   return remotes;
 }
 
-/** Resolve SSH alias to actual hostname via `ssh -G`. */
-async function resolveSSHHost(alias: string): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync('ssh', ['-G', alias], { timeout: 3000 });
-    const match = stdout.match(/^hostname\s+(\S+)/m);
-    return match ? match[1] : alias;
-  } catch {
-    return alias;
+export interface SshResolutionContext {
+  username?: string;
+  port?: string;
+  hasExplicitPort?: boolean;
+}
+
+export interface ResolvedSshEndpoint {
+  hostname: string;
+  port: string;
+  verified: boolean;
+}
+
+const SSH_ENDPOINT_CACHE_TTL_MS = 5 * 60 * 1000;
+const sshEndpointCache = new Map<string, { value: ResolvedSshEndpoint; expiresAt: number }>();
+const sshEndpointInflight = new Map<string, Promise<ResolvedSshEndpoint>>();
+
+function normalizeSshContext(alias: string, context?: SshResolutionContext): {
+  bare: string;
+  username?: string;
+  explicitPort?: string;
+  cacheKey: string;
+} {
+  const bare = stripHostPort(alias).trim();
+  const username = context?.username?.trim() || undefined;
+  const explicitPort = context?.hasExplicitPort && context.port ? context.port.trim() : undefined;
+  const cacheKey = `${username ?? ''}\0${bare.toLowerCase()}\0${explicitPort ?? ''}`;
+  return { bare, username, explicitPort, cacheKey };
+}
+
+export function parseSshGConfigOutput(stdout: string, fallbackAlias: string): ResolvedSshEndpoint {
+  const hostMatch = stdout.match(/^\s*hostname\s+(\S+)/mi);
+  const portMatch = stdout.match(/^\s*port\s+(\d+)/mi);
+  const parsedPort = portMatch ? portMatch[1]! : '';
+  const validPort = Boolean(portMatch && isValidNetworkPort(parsedPort));
+  const validHost = Boolean(hostMatch?.[1] && !hostMatch[1].startsWith('-'));
+  return {
+    hostname: validHost ? hostMatch![1]! : fallbackAlias,
+    port: validPort ? parsedPort : '22',
+    verified: Boolean(validHost && validPort),
+  };
+}
+
+export function getCachedSSHHostEndpoint(alias: string, context?: SshResolutionContext): ResolvedSshEndpoint | null {
+  const { bare, cacheKey } = normalizeSshContext(alias, context);
+  if (!bare) return null;
+  const cached = sshEndpointCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
   }
+  return null;
+}
+
+/** Resolve SSH alias to actual hostname + port via async `ssh -G` with TTL + inflight deduplication. */
+export async function resolveSSHHostEndpoint(
+  alias: string,
+  context?: SshResolutionContext,
+): Promise<ResolvedSshEndpoint> {
+  const { bare, username, explicitPort, cacheKey } = normalizeSshContext(alias, context);
+  const fallbackPort = explicitPort && isValidNetworkPort(explicitPort) ? explicitPort : '22';
+  if (
+    !bare
+    || bare.startsWith('-')
+    || (username && username.startsWith('-'))
+    || (explicitPort && !isValidNetworkPort(explicitPort))
+  ) {
+    return { hostname: bare, port: fallbackPort, verified: false };
+  }
+  const cached = sshEndpointCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+  const inflight = sshEndpointInflight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const promise = (async (): Promise<ResolvedSshEndpoint> => {
+    try {
+      const args: string[] = ['-G'];
+      if (explicitPort) {
+        args.push('-p', explicitPort);
+      }
+      args.push(username ? `${username}@${bare}` : bare);
+      const { stdout } = await execFileAsync('ssh', args, { timeout: 3000 });
+      const resolved = parseSshGConfigOutput(stdout, bare);
+      if (!resolved.verified) {
+        return { hostname: bare, port: fallbackPort, verified: false };
+      }
+      sshEndpointCache.set(cacheKey, {
+        value: resolved,
+        expiresAt: Date.now() + SSH_ENDPOINT_CACHE_TTL_MS,
+      });
+      return resolved;
+    } catch {
+      return { hostname: bare, port: fallbackPort, verified: false };
+    } finally {
+      sshEndpointInflight.delete(cacheKey);
+    }
+  })();
+  sshEndpointInflight.set(cacheKey, promise);
+  return promise;
+}
+
+/**
+ * Non-blocking SSH alias lookup backed strictly by cached async resolution
+ * (never blocks the daemon event loop with synchronous `ssh -G`).
+ */
+export function resolveSSHHostEndpointSync(alias: string, context?: SshResolutionContext): ResolvedSshEndpoint {
+  const { bare, explicitPort } = normalizeSshContext(alias, context);
+  const fallbackPort = explicitPort && isValidNetworkPort(explicitPort) ? explicitPort : '22';
+  return getCachedSSHHostEndpoint(bare, context) ?? { hostname: bare, port: fallbackPort, verified: false };
+}
+
+export function __clearSshEndpointCacheForTests(): void {
+  sshEndpointCache.clear();
+  sshEndpointInflight.clear();
+}
+
+/** Resolve SSH alias to actual hostname via `ssh -G`. */
+async function resolveSSHHost(alias: string, context?: SshResolutionContext): Promise<string> {
+  return (await resolveSSHHostEndpoint(alias, context)).hostname;
 }
 
 /**
@@ -120,16 +223,30 @@ async function glabAuthStatusOutput(): Promise<string> {
 }
 
 /** Determine platform for a host — known hosts first, SSH alias, then CLI probe. */
-async function detectPlatform(host: string): Promise<RepoPlatform> {
+async function detectPlatform(
+  host: string,
+  options?: { protocol?: 'http' | 'https' | 'ssh'; username?: string; port?: string; hasExplicitPort?: boolean },
+): Promise<RepoPlatform> {
+  const isHttpScheme = options?.protocol === 'http' || options?.protocol === 'https';
+  const bareHost = stripHostPort(host);
+  // HTTP(S) remotes keep their service port for API/CLI probing; SSH remotes strip transport port.
+  const serviceHost = isHttpScheme ? host : bareHost;
+
   // 1. Known hosts (direct match)
-  if (KNOWN_HOSTS[host]) return KNOWN_HOSTS[host];
+  if (KNOWN_HOSTS[bareHost]) return KNOWN_HOSTS[bareHost];
 
   // 2. Resolve SSH alias (e.g. github-work → github.com via ~/.ssh/config)
-  const resolved = await resolveSSHHost(host);
-  if (resolved !== host && KNOWN_HOSTS[resolved]) return KNOWN_HOSTS[resolved];
+  const resolved = isHttpScheme
+    ? bareHost
+    : await resolveSSHHost(bareHost, {
+        username: options?.username,
+        port: options?.port,
+        hasExplicitPort: options?.hasExplicitPort,
+      });
+  if (resolved !== bareHost && KNOWN_HOSTS[resolved]) return KNOWN_HOSTS[resolved];
 
-  // 3. CLI auth host probe — try gh on both alias and resolved hostname
-  const hostsToTry = resolved !== host ? [resolved, host] : [host];
+  // 3. CLI auth host probe — try gh on resolved hostname and HTTP(S) service host
+  const hostsToTry = resolved !== bareHost ? [resolved, serviceHost] : [serviceHost];
   for (const h of hostsToTry) {
     try {
       await execFileAsync('gh', ['auth', 'status', '--hostname', h], { timeout: 5000 });
@@ -261,7 +378,7 @@ async function detectRepoUncached(projectDir: string): Promise<RepoContext> {
       return finish({
         info: null,
         status: 'multiple_remotes',
-        remotes: remotes.map((r) => ({ name: r.name, url: r.url, platform: KNOWN_HOSTS[r.host] ?? 'unknown' })),
+        remotes: remotes.map((r) => ({ name: r.name, url: r.url, platform: KNOWN_HOSTS[stripHostPort(r.host)] ?? 'unknown' })),
       });
     }
   }
@@ -272,8 +389,22 @@ async function detectRepoUncached(projectDir: string): Promise<RepoContext> {
   ]);
 
   // 3. Detect platform (resolve SSH aliases like github-work → github.com)
-  const resolvedHost = await resolveSSHHost(selected.host);
-  const platform = await detectPlatform(selected.host);
+  const isHttpScheme = selected.protocol === 'http' || selected.protocol === 'https';
+  const bareSelectedHost = stripHostPort(selected.host);
+  const serviceSelectedHost = isHttpScheme ? selected.host : bareSelectedHost;
+  const resolvedHost = isHttpScheme
+    ? bareSelectedHost
+    : await resolveSSHHost(bareSelectedHost, {
+        username: selected.username,
+        port: selected.port,
+        hasExplicitPort: selected.hasExplicitPort,
+      });
+  const platform = await detectPlatform(selected.host, {
+    protocol: selected.protocol,
+    username: selected.username,
+    port: selected.port,
+    hasExplicitPort: selected.hasExplicitPort,
+  });
   if (platform === 'unknown') {
     return finish({
       info: { platform, owner: selected.owner, repo: selected.repo, remoteUrl: selected.url, defaultBranch, currentBranch },
@@ -281,8 +412,10 @@ async function detectRepoUncached(projectDir: string): Promise<RepoContext> {
     });
   }
 
-  // Use resolved host for CLI auth checks (alias won't work with gh auth --hostname)
-  const authHost = KNOWN_HOSTS[resolvedHost] ? resolvedHost : selected.host;
+  // Use resolved host for known-host SSH CLI auth checks; keep full HTTP(S) service host (including non-default ports).
+  const authHost = isHttpScheme
+    ? serviceSelectedHost
+    : (KNOWN_HOSTS[resolvedHost] ? resolvedHost : serviceSelectedHost);
 
   // 4. Check CLI
   const cliCheck = await checkCli(platform, projectDir);
@@ -314,8 +447,8 @@ async function detectRepoUncached(projectDir: string): Promise<RepoContext> {
       remoteUrl: selected.url,
       defaultBranch,
       currentBranch,
-      ...(selected.host !== 'github.com' && selected.host !== 'gitlab.com'
-        ? { apiUrl: `https://${selected.host}${platform === 'github' ? '/api/v3' : '/api/v4'}` }
+      ...(serviceSelectedHost !== 'github.com' && serviceSelectedHost !== 'gitlab.com'
+        ? { apiUrl: `https://${serviceSelectedHost}${platform === 'github' ? '/api/v3' : '/api/v4'}` }
         : {}),
     },
     status: 'ok',

@@ -273,14 +273,15 @@ vi.mock('../../src/context/summary-sync.js', async (importOriginal) => ({
   collectRecentSummarySyncCandidates: collectRecentSummarySyncCandidatesMock,
 }));
 
-vi.mock('../../src/repo/detector.js', () => ({
+vi.mock('../../src/repo/detector.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/repo/detector.js')>()),
   detectRepo: detectRepoMock,
   parseRemoteUrl: vi.fn((url: string) => {
     if (url === 'git@github.com:imcodes/codedeck.git') {
       return { host: 'github.com', owner: 'imcodes', repo: 'codedeck' };
     }
     if (url === 'ssh://git@10.20.30.211:2224/Hermit/ai_purchase2.git') {
-      return { host: '10.20.30.211', owner: 'Hermit', repo: 'ai_purchase2' };
+      return { host: '10.20.30.211:2224', owner: 'Hermit', repo: 'ai_purchase2' };
     }
     return null;
   }),
@@ -558,7 +559,7 @@ describe('handleWebCommand memory context timeline', () => {
           requestId: 'resolve-gitlab-ssh-port',
           success: true,
           status: 'resolved',
-          canonicalRepoId: '10.20.30.211/hermit/ai_purchase2',
+          canonicalRepoId: '10.20.30.211:2224/hermit/ai_purchase2',
         }));
       });
     } finally {

@@ -7018,7 +7018,7 @@ async function resolveProcessRecallQueryContext(
     }
   }
 
-  const canonical = processRecallRepositoryIdentityService.resolve({
+  const canonical = await processRecallRepositoryIdentityService.resolveAsync({
     cwd: projectDir,
     originUrl,
   });
@@ -15246,7 +15246,7 @@ async function validateCanonicalProjectIdentity(projectDir: string, projectIdent
     const remotes = parseRemotes(stdout);
     const selected = remotes.find((remote) => remote.name === 'origin') ?? remotes[0];
     if (!selected) return false;
-    const canonical = processRecallRepositoryIdentityService.resolve({ originUrl: selected.url });
+    const canonical = await processRecallRepositoryIdentityService.resolveAsync({ originUrl: selected.url });
     return canonical.key === projectIdentity.trim();
   } catch {
     return false;
@@ -15649,7 +15649,7 @@ async function handleMemoryProjectResolve(cmd: Record<string, unknown>, serverLi
       return;
     }
 
-    const canonical = processRecallRepositoryIdentityService.resolve({
+    const canonical = await processRecallRepositoryIdentityService.resolveAsync({
       cwd: projectDir,
       originUrl: repo.info.remoteUrl,
     });

@@ -155,7 +155,7 @@ export async function resolveTransportContextBootstrap(
       originUrl = null;
     }
   }
-  const canonical = repositoryIdentityService.resolve({
+  const canonical = await repositoryIdentityService.resolveAsync({
     cwd: projectDir,
     originUrl,
   });
