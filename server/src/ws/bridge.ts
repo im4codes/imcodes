@@ -15751,6 +15751,9 @@ export class WsBridge {
       ...(typeof profile.protectedCloudDocsOverlay === 'string'
         ? { protectedCloudDocsOverlay: profile.protectedCloudDocsOverlay }
         : {}),
+      ...(Array.isArray(profile.protectedCloudDocEntries)
+        ? { protectedCloudDocEntries: profile.protectedCloudDocEntries }
+        : {}),
     }));
   }
 

@@ -125,6 +125,27 @@ export interface EffectiveUserIdentityPayload {
   authorizedSessionNames?: string[];
   aclEpoch?: number;
   protectedCloudDocsOverlay?: string;
+  protectedCloudDocEntries?: Array<{ docId: string; text: string }>;
+}
+
+export interface EnterpriseIdentityAuthorizationTarget {
+  sessionName: string;
+  projectId?: string | null;
+  projectName?: string | null;
+}
+
+export interface EnterpriseIdentityTargetAuthorizationContext {
+  actorUserId: string;
+  daemonOwnerUserId: string;
+  serverId: string;
+  docIds: readonly string[];
+  targets: readonly EnterpriseIdentityAuthorizationTarget[];
+}
+
+export interface EnterpriseIdentityTargetAuthorizationResult {
+  authorizedSessionNames: string[];
+  allowedDocIdsBySession?: Record<string, string[]>;
+  aclEpoch?: number;
 }
 
 export interface EnterpriseSchemaCompat {
@@ -413,6 +434,10 @@ export interface EnterpriseServerPlugin {
     db: Database,
     receipt: EnterpriseDelegationReceipt,
   ) => Promise<void>;
+  authorizeSessionIdentityTargets?: (
+    db: Database,
+    ctx: EnterpriseIdentityTargetAuthorizationContext,
+  ) => Promise<EnterpriseIdentityTargetAuthorizationResult | null>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

@@ -8,6 +8,7 @@ import {
   CLOUD_DOCS_CONVERT_SUBPATH,
   CLOUD_DOCS_DOCBUILDER_SUBPATH,
   CLOUD_DOCS_FILE_SUBPATH,
+  CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_INSPECT_SUBPATH,
   CLOUD_DOCS_OPS_SUBPATH,
   CLOUD_DOC_CONVERT_DEFAULT_TIMEOUT_MS,
@@ -24,6 +25,8 @@ import {
   type CloudDocEditMode,
   type CloudDocFileUpdateResponse,
   type CloudDocFolder,
+  type CloudDocIdentityAuthorizationRequest,
+  type CloudDocIdentityAuthorizationResponse,
   type CloudDocInspectRequest,
   type CloudDocInspectResponse,
   type CloudDocItem,
@@ -269,6 +272,39 @@ export async function fetchCloudSkillDocsIndex(
 
   cloudSkillDocsInflight.set(inflightKey, lookup);
   return lookup;
+}
+
+/**
+ * Live (uncached) server check for candidate CloudDoc read access and target session eligibility.
+ * Uses the exact canonical per-document ACL on the server, never display-index truncation.
+ */
+export async function fetchCloudDocIdentityAuthorizations(
+  creds: CloudDocsHttpCredentials,
+  request: CloudDocIdentityAuthorizationRequest,
+): Promise<CloudDocIdentityAuthorizationResponse | null> {
+  const cleanServerUrl = creds.serverUrl.trim().replace(/\/+$/, '');
+  const cleanServerId = creds.serverId.trim();
+  const cleanToken = creds.token.trim();
+  if (!cleanServerUrl || !cleanServerId || !cleanToken || request.targets.length === 0) return null;
+  try {
+    const res = await cloudDocsRequest<CloudDocIdentityAuthorizationResponse>(
+      creds,
+      'POST',
+      `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`,
+      request,
+    );
+    if (res.status !== 'ok' || !Array.isArray(res.allowedDocIds) || !Array.isArray(res.authorizedSessionNames)) {
+      return null;
+    }
+    return {
+      allowedDocIds: res.allowedDocIds,
+      authorizedSessionNames: res.authorizedSessionNames,
+      ...(Array.isArray(res.targets) ? { targets: res.targets } : {}),
+      ...(typeof res.aclEpoch === 'number' ? { aclEpoch: res.aclEpoch } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface CloudDocsHttpCredentials {

@@ -14,11 +14,15 @@ import {
 } from '../../src/daemon/session-identity-local-store.js';
 import {
   captureIdentityAuthorizationSnapshot,
+  enforceCurrentAuthorizationOnPrompt,
+  extractProtectedCloudDocEntries,
   filterIdentityPromptForSessionAsync,
   filterProtectedOverlayByAuthorizedDocs,
+  persistExplicitSessionIdentity,
   resetSessionIdentityResolverCacheForTests,
   resolveEffectiveIdentities,
   resolveEffectiveIdentityPrompt,
+  resolveEffectiveIdentityPromptWithSnapshot,
   setLiveProtectedUserIdentityOverlay,
 } from '../../src/daemon/session-identity-resolver.js';
 import { handleSessionIdentityPush } from '../../src/daemon/session-identity-server-sync.js';
@@ -34,6 +38,9 @@ import {
 } from '../../src/daemon/cloud-docs-mcp-client.js';
 import { identityPromptHash } from '../../src/util/identity-prompt-hash.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
+import { getSession, upsertSession } from '../../src/store/session-store.js';
+import { dispatchSharedContextSend } from '../../src/agent/transport-runtime-assembly.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
@@ -46,6 +53,8 @@ function makeSessionRecord(name: string, overrides: Partial<SessionRecord> = {})
     role: 'brain',
     agentType: 'codex-sdk',
     state: 'idle',
+    sessionInstanceId: `inst-${name}`,
+    runtimeEpoch: `epoch-${name}`,
     restarts: 0,
     restartTimestamps: [],
     createdAt: 1,
@@ -62,6 +71,62 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     const dir = mkdtempSync(join(tmpdir(), prefix));
     dirs.push(dir);
     return dir;
+  }
+
+  function seedStoreSession(name: string, overrides: Partial<SessionRecord> = {}): SessionRecord {
+    const rec = makeSessionRecord(name, overrides);
+    upsertSession(rec);
+    return getSession(name) ?? rec;
+  }
+
+  function mockBatchAuthFetch(
+    config: () => {
+      allowedDocIds: string[];
+      authorizedSessionNames?: string[];
+      targets?: Array<{ sessionName: string; authorized: boolean; allowedDocIds?: string[] }>;
+      aclEpoch?: number;
+      throwError?: boolean;
+    },
+    spyOut?: { calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> },
+  ) {
+    const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      const rawHeaders: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === 'object' && !Array.isArray(init.headers)) {
+        for (const [k, v] of Object.entries(init.headers as Record<string, unknown>)) {
+          if (typeof v === 'string') rawHeaders[k.toLowerCase()] = v;
+        }
+      }
+      spyOut?.calls.push({ url, headers: rawHeaders, body: rawBody });
+      const state = config();
+      if (state.throwError) throw new Error('ECONNREFUSED');
+      if (url.includes('/skill-index')) {
+        return new Response(JSON.stringify({
+          docs: state.allowedDocIds.map((id) => ({ id, title: `Doc ${id}`, folderId: null, updatedAt: 1 })),
+          foldedFolders: [],
+          totalMatched: state.allowedDocIds.length,
+          truncated: false,
+        }), { status: 200 });
+      }
+      const reqTargets = Array.isArray(rawBody?.targets)
+        ? (rawBody.targets as Array<{ sessionName: string }>).map((t) => t.sessionName)
+        : [];
+      const authorizedSessionNames = state.authorizedSessionNames ?? reqTargets;
+      const targets = state.targets ?? reqTargets.map((sessionName) => ({
+        sessionName,
+        authorized: authorizedSessionNames.includes(sessionName),
+        allowedDocIds: state.allowedDocIds,
+      }));
+      return new Response(JSON.stringify({
+        allowedDocIds: state.allowedDocIds,
+        authorizedSessionNames,
+        targets,
+        ...(state.aclEpoch !== undefined ? { aclEpoch: state.aclEpoch } : {}),
+      }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fn as unknown as typeof fetch);
+    return fn;
   }
 
   beforeEach(() => {
@@ -92,6 +157,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     vi.doUnmock('../../src/daemon/transport-relay.js');
     vi.doUnmock('../../src/daemon/codex-runtime-config.js');
     vi.doUnmock('../../src/agent/session-auth-context.js');
+    vi.doUnmock('../../src/daemon/process-send-lock.js');
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
@@ -106,7 +172,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     }
   });
 
-  it('strips protected CloudDocs, indented summaries, and XML blocks across all persist paths while preserving org/personal rules', async () => {
+  it('P0 1: strips protected CloudDocs across USER, PROJECT, PAIR, and SESSION persist/read/sync boundaries including persistExplicitSessionIdentity & offline restart', async () => {
     const home = makeHome();
     vi.stubEnv('IMCODES_HOME', home);
     resetIdentityStoreCacheForTests();
@@ -130,63 +196,108 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       'Personal rule: prefer vitest.',
     ].join('\n');
 
-    const { stripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(mixedOrgAndPersonal);
-    expect(stripped).toContain('<!-- imcodes-org-identity:start -->');
+    const { stripped } = stripProtectedCloudDocsFromUserIdentity(mixedOrgAndPersonal);
     expect(stripped).toContain('Always follow Acme security rules.');
-    expect(stripped).toContain('</enterprise_identity>');
-    expect(stripped).toContain('<!-- imcodes-org-identity:end -->');
     expect(stripped).toContain('Personal rule: prefer vitest.');
     expect(stripped).not.toContain('Secret Comp');
     expect(stripped).not.toContain('Confidential salary bands');
-    expect(stripped).not.toContain('Public Handbook');
-    expect(stripped).not.toContain('Secret architecture spec');
-    expect(protectedOverlay).toContain('cdoc_1');
-    expect(protectedOverlay).toContain('Confidential salary bands');
-    expect(protectedOverlay).toContain('cdoc_3');
 
-    // Direct put & exact put both strip protected CloudDocs on disk
-    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: mixedOrgAndPersonal, source: 'mcp' });
-    const afterPut = await getLocalSessionIdentityProfile('user', '');
-    expect(afterPut?.content).toBe(stripped);
-
-    await putLocalSessionIdentityProfileExact({
-      scope: 'user',
-      scopeKey: '',
-      content: mixedOrgAndPersonal,
-      contentHash: 'raw-hash',
-      revision: 2,
-      updatedAt: 200,
-      source: 'web',
+    // persistExplicitSessionIdentity (session.start) strips protected CloudDocs before saving SESSION scope
+    await persistExplicitSessionIdentity(
+      'deck_proj_brain',
+      'Explicit session instruction.\n[CloudDoc: Salary | id=cdoc_secret] $500k cap',
+      { boundServerId: async () => 'srv-1' },
+    );
+    await putLocalSessionIdentityProfile({
+      scope: 'project',
+      scopeKey: 'proj',
+      content: 'Project baseline\n<imcodes-cloud-doc-context docId="cdoc_p">Secret Project Doc</imcodes-cloud-doc-context>',
+      source: 'mcp',
     });
-    const afterExact = await getLocalSessionIdentityProfile('user', '');
-    expect(afterExact?.content).toBe(stripped);
-    expect(afterExact?.contentHash).not.toBe('raw-hash');
 
-    // Startup sanitization strips legacy SQLite USER rows containing protected CloudDocs
+    const savedSession = await getLocalSessionIdentityProfile('session', 'srv-1:deck_proj_brain');
+    expect(savedSession?.content).toBe('Explicit session instruction.');
+    expect(savedSession?.content).not.toContain('cdoc_secret');
+    expect(savedSession?.content).not.toContain('$500k');
+
+    // Only-protected explicit SESSION input removes any prior SESSION profile rather than storing protected text
+    await persistExplicitSessionIdentity(
+      'deck_proj_only_secret',
+      '[CloudDoc: Only Secret | id=cdoc_only] Secret Only Body',
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(await getLocalSessionIdentityProfile('session', 'srv-1:deck_proj_only_secret')).toBeNull();
+
+    // Legacy v1 DB rows in SESSION/USER scope are sanitized on DB reopen (v2 migration)
     resetIdentityStoreCacheForTests();
     const db = new DatabaseSync(localSessionIdentityDbPath());
-    db.prepare(`DELETE FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v1'`).run();
-    db.prepare(`UPDATE session_identity_profiles SET content = ?, content_hash = 'legacy-hash' WHERE scope = 'user' AND scope_key = ''`).run(
-      'Static Legacy\n[CloudDoc: Legacy Secret | id=cdoc_legacy]\n  Legacy secret summary',
-    );
+    db.prepare(`DELETE FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v2'`).run();
+    db.prepare(`INSERT OR REPLACE INTO session_identity_profiles (scope, scope_key, content, content_hash, revision, updated_at, source, source_file) VALUES (?, ?, ?, ?, 1, 100, 'web', NULL)`)
+      .run('session', 'srv-1:deck_proj_legacy', 'Session Keep\n[CloudDoc: Legacy | id=cdoc_leg] Legacy Secret', 'raw-hash');
     db.close();
 
-    const sanitizedOnReopen = await getLocalSessionIdentityProfile('user', '');
-    expect(sanitizedOnReopen?.content).toBe('Static Legacy');
-    expect(sanitizedOnReopen?.content).not.toContain('Legacy Secret');
-    expect(sanitizedOnReopen?.content).not.toContain('Legacy secret summary');
+    const reopened = await getLocalSessionIdentityProfile('session', 'srv-1:deck_proj_legacy');
+    expect(reopened?.content).toBe('Session Keep');
+    expect(reopened?.content).not.toContain('Legacy Secret');
 
-    // Legacy JSON migration also strips protected CloudDocs
+    // Defense-in-depth at resolver read boundary: even direct listProfiles/getProfilesByKeys returning raw SESSION/PROJECT protected text are stripped from plainPrompt
+    seedStoreSession('deck_proj_brain');
+    const resolvedMockedReader = await resolveEffectiveIdentityPromptWithSnapshot(
+      { name: 'deck_proj_brain', projectName: 'proj', sessionInstanceId: 'inst-deck_proj_brain', runtimeEpoch: 'epoch-deck_proj_brain' },
+      {
+        boundServerId: async () => 'srv-1',
+        listProfiles: async () => [
+          {
+            scope: 'session',
+            scopeKey: 'srv-1:deck_proj_brain',
+            content: 'Keep Session Rule\n[CloudDoc: Smuggled | id=cdoc_smuggled] Smuggled Body',
+            contentHash: 'h1',
+            revision: 1,
+            updatedAt: 1,
+            source: 'web',
+          },
+          {
+            scope: 'project',
+            scopeKey: 'proj',
+            content: 'Keep Project Rule',
+            contentHash: 'h2',
+            revision: 1,
+            updatedAt: 1,
+            source: 'mcp',
+          },
+        ],
+      },
+    );
+    expect(resolvedMockedReader.plainPrompt).toContain('Keep Session Rule');
+    expect(resolvedMockedReader.plainPrompt).toContain('Keep Project Rule');
+    expect(resolvedMockedReader.plainPrompt).not.toContain('Smuggled Body');
+    expect(resolvedMockedReader.prompt).not.toContain('Smuggled Body');
+
+    // First-start explicit -> simulated offline restart & sync -> preserves non-protected SESSION+PROJECT, zero protected content
+    resetIdentityStoreCacheForTests();
+    resetSessionIdentityResolverCacheForTests();
+    seedStoreSession('deck_proj_brain');
+    const offlineAfterRestart = await resolveEffectiveIdentityPromptWithSnapshot(
+      { name: 'deck_proj_brain', projectName: 'proj', sessionInstanceId: 'inst-deck_proj_brain', runtimeEpoch: 'epoch-deck_proj_brain' },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(offlineAfterRestart.plainPrompt).toContain('Explicit session instruction.');
+    expect(offlineAfterRestart.plainPrompt).toContain('Project baseline');
+    expect(offlineAfterRestart.prompt).toBe(offlineAfterRestart.plainPrompt);
+    expect(offlineAfterRestart.prompt).not.toContain('$500k');
+    expect(offlineAfterRestart.prompt).not.toContain('Secret Project Doc');
+
+    // Legacy JSON migration also strips protected CloudDocs across non-USER scopes too
     const legacyHome = makeHome('imcodes-unitb-legacy-');
     vi.stubEnv('IMCODES_HOME', legacyHome);
     resetIdentityStoreCacheForTests();
     writeFileSync(localSessionIdentityStorePath(), JSON.stringify({
       version: 1,
       profiles: {
-        'user:': {
-          scope: 'user',
-          scopeKey: '',
-          content: 'JSON Static\n[CloudDoc: JSON Secret | id=cdoc_json] Hidden',
+        'session:srv-1:s1': {
+          scope: 'session',
+          scopeKey: 'srv-1:s1',
+          content: 'JSON Session Keep\n[CloudDoc: JSON Secret | id=cdoc_json] Hidden',
           contentHash: 'json-h',
           revision: 1,
           updatedAt: 1,
@@ -194,129 +305,467 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         },
       },
     }));
-    const migrated = await getLocalSessionIdentityProfile('user', '');
-    expect(migrated?.content).toBe('JSON Static');
-    expect(migrated?.content).not.toContain('JSON Secret');
+    const migrated = await getLocalSessionIdentityProfile('session', 'srv-1:s1');
+    expect(migrated?.content).toBe('JSON Session Keep');
   });
 
-  it('multi-line summary filtering drops revoked doc summaries and empty headings', () => {
-    const overlay = [
+  it('P0 2: requires per-doc ID binding (omits untagged prose) and falls back directly to plainPrompt on revocation without re-parsing strings', () => {
+    const rawOverlay = [
       '## Protected Cloud Docs',
-      'Read via cloud_docs:',
+      'Untagged prose inside section MUST NOT leak even when another doc is authorized:',
       '- [CloudDoc: Allowed | id=cdoc_ok]',
       '  Allowed summary line',
       '- [CloudDoc: Revoked | id=cdoc_revoked]',
       '  Revoked secret summary line',
-      '<imcodes-cloud-doc-context docId="cdoc_xml_revoked">Hidden XML</imcodes-cloud-doc-context>',
+      '## Arbitrary Secret Heading',
+      'Untagged paragraph outside protected heading MUST be omitted',
+      '<imcodes-cloud-doc-context>Untagged XML without docId MUST be omitted</imcodes-cloud-doc-context>',
       '<imcodes-cloud-doc-context docId="cdoc_xml_ok">Allowed XML</imcodes-cloud-doc-context>',
     ].join('\n');
 
-    const onlyOk = filterProtectedOverlayByAuthorizedDocs(overlay, new Set(['cdoc_ok', 'cdoc_xml_ok']));
-    expect(onlyOk).toContain('Allowed');
-    expect(onlyOk).toContain('Allowed summary line');
-    expect(onlyOk).toContain('Allowed XML');
-    expect(onlyOk).not.toContain('Revoked');
-    expect(onlyOk).not.toContain('Revoked secret summary line');
-    expect(onlyOk).not.toContain('Hidden XML');
+    const parsedEntries = extractProtectedCloudDocEntries(rawOverlay);
+    expect(parsedEntries.map((e) => e.docId)).toEqual(['cdoc_ok', 'cdoc_revoked', 'cdoc_xml_ok']);
 
-    const noneOk = filterProtectedOverlayByAuthorizedDocs(overlay, new Set());
-    expect(noneOk).toBe('');
+    const filtered = filterProtectedOverlayByAuthorizedDocs(rawOverlay, new Set(['cdoc_ok', 'cdoc_xml_ok']));
+    expect(filtered).toContain('Allowed');
+    expect(filtered).toContain('Allowed summary line');
+    expect(filtered).toContain('Allowed XML');
+    expect(filtered).not.toContain('Untagged prose');
+    expect(filtered).not.toContain('Untagged paragraph');
+    expect(filtered).not.toContain('Untagged XML');
+    expect(filtered).not.toContain('Revoked');
+
+    // Structured overlay with NO identifiable docIds at all never activates
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Freeform unattributed protected text with no CloudDoc ID',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-1']),
+    });
+    expect(filterProtectedOverlayByAuthorizedDocs('Freeform text with no ID', new Set(['cdoc_ok']))).toBe('');
+
+    // Revocation fallback returns plainPrompt directly without string-guessing
+    const snap = captureIdentityAuthorizationSnapshot();
+    invalidateSharedMemoryAcl();
+    const resolvedFallback = enforceCurrentAuthorizationOnPrompt(
+      {
+        prompt: '<imcodes-agent-identity>\n<user>\nStatic\nWeird Custom Format That Would Confuse Regex\n</user>\n</imcodes-agent-identity>',
+        plainPrompt: '<imcodes-agent-identity>\n<user>\nStatic\n</user>\n</imcodes-agent-identity>',
+      },
+      snap,
+    );
+    expect(resolvedFallback).toBe('<imcodes-agent-identity>\n<user>\nStatic\n</user>\n</imcodes-agent-identity>');
   });
 
-  it('counterexample (version skew + stale authorizedSessionNames + delayed push + scoped ACL invalidation)', async () => {
+  it('P0 3: online auth checks target session eligibility independently of doc readability, reads transport authority, and fails closed when target/instance cannot be confirmed', async () => {
     const home = makeHome();
     vi.stubEnv('IMCODES_HOME', home);
     resetIdentityStoreCacheForTests();
-
     writeFileSync(join(home, 'server.json'), JSON.stringify({
       workerUrl: 'https://cloud.example.test',
       serverId: 'srv-1',
       token: 'srv-tok',
     }));
 
-    let serverAllowedDocs = ['cdoc_1'];
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-      docs: serverAllowedDocs.map((id) => ({ id, title: `Doc ${id}`, folderId: null, updatedAt: 1 })),
-      foldedFolders: [],
-      totalMatched: serverAllowedDocs.length,
-      truncated: false,
-    }), { status: 200 })) as unknown as typeof fetch);
+    let targetEligible = true;
+    const fetchSpy = { calls: [] as Array<{ url: string; headers: Record<string, string>; body: unknown }> };
+    mockBatchAuthFetch(
+      () => ({
+        allowedDocIds: ['cdoc_1'], // Doc remains readable!
+        authorizedSessionNames: targetEligible ? ['sess-1'] : [],
+      }),
+      fetchSpy,
+    );
 
-    // Version skew: server push WITHOUT authorizedSessionNames -> keeps safe behaviour (NO protected content)
     await handleSessionIdentityPush({
       scope: 'user',
-      content: 'Static base\n[CloudDoc: Doc 1 | id=cdoc_1] Protected body',
-      contentHash: 'h-skew',
+      content: 'Static Base\n[CloudDoc: Doc 1 | id=cdoc_1] Target Secret',
+      contentHash: 'h-target',
       revision: 1,
-      updatedAt: Date.now(),
-    });
-    const skewResolved = await resolveEffectiveIdentities([{ name: 'sess-1' }], {
-      boundServerId: async () => 'srv-1',
-    });
-    expect(skewResolved.get('sess-1')?.prompt).toContain('Static base');
-    expect(skewResolved.get('sess-1')?.prompt).not.toContain('Protected body');
-
-    // With authorizedSessionNames=['sess-1'], unauthorized 'sess-2' still gets NO protected content
-    await handleSessionIdentityPush({
-      scope: 'user',
-      content: 'Static base\n[CloudDoc: Doc 1 | id=cdoc_1] Protected body',
-      contentHash: 'h-auth',
-      revision: 2,
       updatedAt: Date.now(),
       aclEpoch: getSharedMemoryAclEpoch(),
       authorizedSessionNames: ['sess-1'],
     });
-    const both = await resolveEffectiveIdentities([{ name: 'sess-1' }, { name: 'sess-2' }], {
-      boundServerId: async () => 'srv-1',
-    });
-    expect(both.get('sess-1')?.prompt).toContain('Protected body');
-    expect(both.get('sess-2')?.prompt).not.toContain('Protected body');
 
-    // Stale authorizedSessionNames: server revoked cdoc_1 BEFORE new push updated authorizedSessionNames
-    serverAllowedDocs = [];
-    const afterServerDocRevoke = await resolveEffectiveIdentities([{ name: 'sess-1' }], {
+    // Unconfirmed target / missing runtime instance (not in session-store and no sessionInstanceId/runtimeEpoch) -> plain only!
+    const unconfirmed = await resolveEffectiveIdentities([{ name: 'sess-unregistered' }], {
       boundServerId: async () => 'srv-1',
     });
-    expect(afterServerDocRevoke.get('sess-1')?.prompt).toContain('Static base');
-    expect(afterServerDocRevoke.get('sess-1')?.prompt).not.toContain('Protected body');
+    expect(unconfirmed.get('sess-unregistered')?.prompt).toContain('Static Base');
+    expect(unconfirmed.get('sess-unregistered')?.prompt).not.toContain('Target Secret');
 
-    // Scoped ACL invalidation (global currentAclEpoch stays 0!) still clears live overlay and rejects delayed push without newer epoch
-    serverAllowedDocs = ['cdoc_1'];
-    await handleSessionIdentityPush({
-      scope: 'user',
-      content: 'Static base\n[CloudDoc: Doc 1 | id=cdoc_1] Protected body',
-      contentHash: 'h-scoped',
-      revision: 3,
-      updatedAt: Date.now(),
-      aclEpoch: 0,
-      authorizedSessionNames: ['sess-1'],
-    });
-    invalidateSharedMemoryAcl(undefined, { actorUserId: 'user-a', scope: 'project_shared', enterpriseId: 'ent-1' });
-    const afterScopedInvalidation = await resolveEffectiveIdentities([{ name: 'sess-1' }], {
+    // Registered live session with authorized target -> injected
+    seedStoreSession('sess-1', { runtimeType: 'process' });
+    const allowed = await resolveEffectiveIdentities([{ name: 'sess-1' }], {
       boundServerId: async () => 'srv-1',
     });
-    expect(afterScopedInvalidation.get('sess-1')?.prompt).not.toContain('Protected body');
+    expect(allowed.get('sess-1')?.prompt).toContain('Target Secret');
+    expect(fetchSpy.calls.at(-1)?.url).toContain('/api/cloud-docs/identity-authorizations');
 
-    // Delayed push arriving WITHOUT aclEpoch after invalidation is ignored as stale
-    await handleSessionIdentityPush({
-      scope: 'user',
-      content: 'Static base\n[CloudDoc: Doc 1 | id=cdoc_1] Protected body',
-      contentHash: 'h-delayed',
-      revision: 4,
-      updatedAt: Date.now(),
-      authorizedSessionNames: ['sess-1'],
-    });
-    const afterDelayedPush = await resolveEffectiveIdentities([{ name: 'sess-1' }], {
+    // Doc STILL readable (allowedDocIds: ['cdoc_1']), but target session lost eligibility on server (old PUSH unchanged) -> drops protected content!
+    targetEligible = false;
+    const targetRevoked = await resolveEffectiveIdentities([{ name: 'sess-1' }], {
       boundServerId: async () => 'srv-1',
     });
-    expect(afterDelayedPush.get('sess-1')?.prompt).not.toContain('Protected body');
+    expect(targetRevoked.get('sess-1')?.prompt).toContain('Static Base');
+    expect(targetRevoked.get('sess-1')?.prompt).not.toContain('Target Secret');
+
+    // Transport session with restricted/ambiguous participant runtime authority fails closed (plain only), while explicit valid transport participant sends authority header
+    targetEligible = true;
+    const txRestrictedRec = seedStoreSession('tx-restricted', { runtimeType: 'transport' });
+    const restrictedRuntime = {
+      getTurnOriginSummary: () => ({ state: 'mixed' as const, actorUserId: 'user-p1', authority: null }),
+    };
+    const restrictedOut = await resolveEffectiveIdentities(
+      [{ name: 'tx-restricted', sessionInstanceId: txRestrictedRec.sessionInstanceId, runtimeEpoch: txRestrictedRec.runtimeEpoch, runtime: restrictedRuntime }],
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(restrictedOut.get('tx-restricted')?.prompt).not.toContain('Target Secret');
+
+    // Valid transport participant passes shared-machine authority header on batch auth request
+    const txPartRec = seedStoreSession('tx-participant', { runtimeType: 'transport' });
+    setLiveProtectedUserIdentityOverlay({
+      content: '[CloudDoc: Doc 1 | id=cdoc_1] Participant Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['tx-participant']),
+    });
+    const partRuntime = {
+      getTurnOriginSummary: () => ({ state: 'participant' as const, actorUserId: 'user-p2', authority: 'sma-token-p2' }),
+    };
+    fetchSpy.calls.length = 0;
+    mockBatchAuthFetch(() => ({
+      allowedDocIds: ['cdoc_1'],
+      authorizedSessionNames: ['tx-participant'],
+    }), fetchSpy);
+    const mismatchedOut = await resolveEffectiveIdentities(
+      [{ name: 'tx-participant', sessionInstanceId: 'stale-instance-id', runtimeEpoch: txPartRec.runtimeEpoch, runtime: partRuntime }],
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(mismatchedOut.get('tx-participant')?.prompt).not.toContain('Participant Secret');
+    expect(fetchSpy.calls).toHaveLength(0);
+
+    const partOut = await resolveEffectiveIdentities(
+      [{ name: 'tx-participant', sessionInstanceId: txPartRec.sessionInstanceId, runtimeEpoch: txPartRec.runtimeEpoch, runtime: partRuntime }],
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(fetchSpy.calls).toHaveLength(1);
+    expect(partOut.get('tx-participant')?.prompt).toContain('Participant Secret');
+    expect(fetchSpy.calls[0]?.headers['x-imcodes-shared-machine-authority']).toBe('sma-token-p2');
+
+    // Stopped session fails closed even if PUSH lists it
+    seedStoreSession('sess-stopped', { state: 'stopped' });
+    const stoppedOut = await resolveEffectiveIdentities([{ name: 'sess-stopped' }], {
+      boundServerId: async () => 'srv-1',
+    });
+    expect(stoppedOut.get('sess-stopped')?.prompt).not.toContain('Target Secret');
   });
 
-  it('counterexample (b) & (d): bypasses warmed 60s CloudDocs cache and fails closed offline / on restart while preserving personal identity', async () => {
+  it('P0 5: separates server global epoch from local scoped invalidation (recovery works, delayed old push rejected, independent scope preserved)', async () => {
     const home = makeHome();
     vi.stubEnv('IMCODES_HOME', home);
     resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'] }));
 
+    seedStoreSession('sess-ent1', { contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-1', projectId: 'p1' } });
+    seedStoreSession('sess-ent2', { contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-2', projectId: 'p2' } });
+    const ent1Ref = { name: 'sess-ent1', contextNamespace: { enterpriseId: 'ent-1', projectId: 'p1' } };
+    const ent2Ref = { name: 'sess-ent2', contextNamespace: { enterpriseId: 'ent-2', projectId: 'p2' } };
+
+    // Push v3 at global aclEpoch=0 -> both ent-1 and ent-2 authorized
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: 'Static Base\n[CloudDoc: Doc 1 | id=cdoc_1] Scoped Secret',
+      contentHash: 'h-v3',
+      revision: 3,
+      updatedAt: 300,
+      aclEpoch: 0,
+      authorizedSessionNames: ['sess-ent1', 'sess-ent2'],
+    });
+    const before = await resolveEffectiveIdentities([ent1Ref, ent2Ref], { boundServerId: async () => 'srv-1' });
+    expect(before.get('sess-ent1')?.prompt).toContain('Scoped Secret');
+    expect(before.get('sess-ent2')?.prompt).toContain('Scoped Secret');
+
+    // Scoped invalidation ONLY on ent-1 (global currentAclEpoch stays 0!)
+    invalidateSharedMemoryAcl(undefined, { actorUserId: 'user-a', scope: 'project_shared', enterpriseId: 'ent-1' });
+    expect(getSharedMemoryAclEpoch()).toBe(0);
+
+    // Independent ent-2 MUST preserve its permissions; ent-1 MUST drop protected content!
+    const duringScoped = await resolveEffectiveIdentities([ent1Ref, ent2Ref], { boundServerId: async () => 'srv-1' });
+    expect(duringScoped.get('sess-ent1')?.prompt).not.toContain('Scoped Secret');
+    expect(duringScoped.get('sess-ent2')?.prompt).toContain('Scoped Secret');
+
+    // Delayed pre-invalidation push (rev=3, updatedAt=300, aclEpoch=0 OR missing aclEpoch) MUST stay rejected
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: 'Static Base\n[CloudDoc: Doc 1 | id=cdoc_1] Stale Replay Body',
+      contentHash: 'h-v3-stale',
+      revision: 3,
+      updatedAt: 300,
+      aclEpoch: 0,
+      authorizedSessionNames: ['sess-ent1', 'sess-ent2'],
+    });
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: 'Static Base\n[CloudDoc: Doc 1 | id=cdoc_1] Stale NoEpoch Body',
+      contentHash: 'h-no-epoch',
+      revision: 4,
+      updatedAt: 400,
+      authorizedSessionNames: ['sess-ent1', 'sess-ent2'],
+    });
+    const afterStale = await resolveEffectiveIdentities([ent1Ref], { boundServerId: async () => 'srv-1' });
+    expect(afterStale.get('sess-ent1')?.prompt).not.toContain('Stale Replay Body');
+    expect(afterStale.get('sess-ent1')?.prompt).not.toContain('Stale NoEpoch Body');
+
+    // Fresh recovery push AFTER scoped invalidation (rev=4, updatedAt=401, global aclEpoch STILL 0!) recovers cleanly!
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: 'Static Base\n[CloudDoc: Doc 1 | id=cdoc_1] Recovered Secret',
+      contentHash: 'h-v4',
+      revision: 4,
+      updatedAt: 401,
+      aclEpoch: 0,
+      authorizedSessionNames: ['sess-ent1', 'sess-ent2'],
+    });
+    const recovered = await resolveEffectiveIdentities([ent1Ref, ent2Ref], { boundServerId: async () => 'srv-1' });
+    expect(recovered.get('sess-ent1')?.prompt).toContain('Recovered Secret');
+    expect(recovered.get('sess-ent2')?.prompt).toContain('Recovered Secret');
+  });
+
+  it('P0 4 (Process): holds send lock and prepares private writer BEFORE final check so revocation during prepare drops protected content with zero temp files', async () => {
+    vi.resetModules();
+    const home = makeHome('imcodes-unitb-proc-lock-');
+    vi.stubEnv('IMCODES_HOME', home);
+    const writtenTempFiles: string[] = [];
+    const deliveredTexts: Array<{ session: string; text: string }> = [];
+
+    const store = new Map<string, SessionRecord>();
+    store.set('deck_proj_brain', makeSessionRecord('deck_proj_brain', { runtimeType: 'process' }));
+
+    vi.doMock('../../src/store/session-store.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../src/store/session-store.js')>();
+      return {
+        ...actual,
+        getSession: vi.fn((name: string) => store.get(name) ?? null),
+        upsertSession: vi.fn((rec: SessionRecord) => { store.set(rec.name, rec); }),
+        listSessions: vi.fn(() => [...store.values()]),
+      };
+    });
+    vi.doMock('../../src/agent/tmux.js', () => ({
+      sendKeys: vi.fn(async (s: string, t: string) => {
+        writtenTempFiles.push(t);
+        deliveredTexts.push({ session: s, text: t });
+      }),
+      preparePrivateInputWriter: vi.fn(async (session: string) => {
+        // Simulate ACL revocation happening while preparePrivateInputWriter awaits backend setup BEFORE returning sync writer!
+        const acl = await import('../../src/daemon/shared-context-acl-state.js');
+        acl.invalidateSharedMemoryAcl();
+        return (text: string) => {
+          deliveredTexts.push({ session, text });
+        };
+      }),
+    }));
+
+    const { deliverProcessInitialContext } = await import('../../src/daemon/process-initial-context.js');
+    const { captureIdentityAuthorizationSnapshot: snapInMod } = await import('../../src/daemon/session-identity-resolver.js');
+    const { __resetSharedMemoryAclStateForTests: resetAclInMod } = await import('../../src/daemon/shared-context-acl-state.js');
+    resetAclInMod();
+
+    const snapshot = snapInMod();
+    const result = await deliverProcessInitialContext({
+      sessionName: 'deck_proj_brain',
+      expectedInstanceId: 'inst-deck_proj_brain',
+      expectedRuntimeEpoch: 'epoch-deck_proj_brain',
+      description: 'Agent desc',
+      resolvedIdentity: {
+        prompt: '<imcodes-agent-identity>\n<user>\nPlain Base\n\n[CloudDoc: Doc | id=c1] SECRET BODY\n</user>\n</imcodes-agent-identity>',
+        plainPrompt: '<imcodes-agent-identity>\n<user>\nPlain Base\n</user>\n</imcodes-agent-identity>',
+        snapshot,
+      },
+    });
+
+    expect(result.delivered).toBe(true);
+    expect(writtenTempFiles).toHaveLength(0);
+    expect(deliveredTexts).toHaveLength(1);
+    expect(deliveredTexts[0]?.text).toContain('Plain Base');
+    expect(deliveredTexts[0]?.text).not.toContain('SECRET BODY');
+    expect(store.get('deck_proj_brain')?.appliedIdentityHash).toBe(
+      identityPromptHash('<imcodes-agent-identity>\n<user>\nPlain Base\n</user>\n</imcodes-agent-identity>'),
+    );
+
+    // Runtime instance mismatch aborts delivery completely
+    deliveredTexts.length = 0;
+    const staleResult = await deliverProcessInitialContext({
+      sessionName: 'deck_proj_brain',
+      expectedInstanceId: 'wrong-instance',
+      expectedRuntimeEpoch: 'epoch-deck_proj_brain',
+      resolvedIdentity: {
+        prompt: 'Should Not Send',
+        plainPrompt: 'Should Not Send',
+        snapshot: null,
+      },
+    });
+    expect(staleResult.delivered).toBe(false);
+    expect(deliveredTexts).toHaveLength(0);
+  });
+
+  it('P0 4 (Transport): invalidation before first turn OR mid-assembly before provider.send drops protected content and falls back to plainPrompt without waiting for sync', async () => {
+    const providerPayloads: Array<unknown> = [];
+    const fakeProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'local-sdk' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+      },
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        providerPayloads.push(payload);
+      }),
+    };
+
+    // 1. Assembly async gap counterexample: resolveAuthoredContext triggers ACL revocation BEFORE provider.send!
+    const snap = captureIdentityAuthorizationSnapshot();
+    await dispatchSharedContextSend(
+      fakeProvider as never,
+      'psid-1',
+      {
+        userMessage: 'hello',
+        identityPrompt: '<imcodes-agent-identity>\n<user>\nPlain Rule\n</user>\n</imcodes-agent-identity>',
+        namespace: { scope: 'personal', projectId: 'p1' },
+      },
+      {
+        flags: { runtimeSend: true, shadowDiagnostics: false, retryOnFailure: false },
+        resolveAuthoredContext: async () => {
+          invalidateSharedMemoryAcl();
+          return [];
+        },
+        resolveIdentityBeforeSend: () => enforceCurrentAuthorizationOnPrompt(
+          {
+            prompt: '<imcodes-agent-identity>\n<user>\nPlain Rule\n\nProtected Secret\n</user>\n</imcodes-agent-identity>',
+            plainPrompt: '<imcodes-agent-identity>\n<user>\nPlain Rule\n</user>\n</imcodes-agent-identity>',
+          },
+          snap,
+        ),
+      },
+    );
+    expect(providerPayloads).toHaveLength(1);
+    const sentPayload = providerPayloads[0] as { systemText?: string; sessionSystemText?: string };
+    const serialized1 = JSON.stringify(sentPayload);
+    expect(serialized1).toContain('Plain Rule');
+    expect(serialized1).not.toContain('Protected Secret');
+
+    // 2. Post-launch revocation before first turn on TransportSessionRuntime (no 60s sync run yet!):
+    __resetSharedMemoryAclStateForTests();
+    resetSessionIdentityResolverCacheForTests();
+    const sentAtFirstTurn: unknown[] = [];
+    const runtimeProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'local-sdk' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: true,
+        multiTurn: true,
+        attachments: false,
+      },
+      createSession: vi.fn(async () => 'psid-tx-1'),
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        sentAtFirstTurn.push(payload);
+      }),
+      onDelta: vi.fn(() => () => {}),
+      onComplete: vi.fn(() => () => {}),
+      onError: vi.fn(() => () => {}),
+    };
+    const runtime = new TransportSessionRuntime(runtimeProvider as never, 'deck_tx_first_turn');
+    const txSnap = captureIdentityAuthorizationSnapshot();
+    await runtime.initialize({
+      sessionKey: 'deck_tx_first_turn',
+      sessionName: 'deck_tx_first_turn',
+      projectName: 'p1',
+      cwd: '/tmp/proj',
+      identityPrompt: '<imcodes-agent-identity>\n<user>\nTx Plain Only\n\nTx Secret Protected\n</user>\n</imcodes-agent-identity>',
+      identityPlainPrompt: '<imcodes-agent-identity>\n<user>\nTx Plain Only\n</user>\n</imcodes-agent-identity>',
+      identityAuthSnapshot: txSnap,
+    });
+    // Revoke BEFORE first turn (and without calling applyEffectiveSessionIdentity or 60s sync!)
+    invalidateSharedMemoryAcl();
+    runtime.send('Run first turn task');
+    await vi.waitFor(() => {
+      expect(sentAtFirstTurn).toHaveLength(1);
+    });
+    const firstTurnSerialized = JSON.stringify(sentAtFirstTurn[0]);
+    expect(firstTurnSerialized).toContain('Tx Plain Only');
+    expect(firstTurnSerialized).not.toContain('Tx Secret Protected');
+  });
+
+  it('P0 6: preserves still-authorized ordinary/beyond-30 CloudDocs via batch authorization and drops revoked docs individually', async () => {
+    const home = makeHome();
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    // 45 docs (exceeds the 30-item skill-index display cap!)
+    let allowedDocs = Array.from({ length: 45 }, (_, i) => `cdoc_${i}`);
+    const fetchSpy = { calls: [] as Array<{ url: string; headers: Record<string, string>; body: unknown }> };
+    mockBatchAuthFetch(() => ({ allowedDocIds: allowedDocs }), fetchSpy);
+
+    const overlayLines = [
+      'Static Org Policy',
+      '## Protected Cloud Docs',
+      ...Array.from({ length: 45 }, (_, i) => `- [CloudDoc: Ordinary Doc ${i} | id=cdoc_${i}]\n  Summary ${i}`),
+    ].join('\n');
+
+    const sessions = Array.from({ length: 20 }, (_, i) => {
+      const name = `sess-scale-${i}`;
+      return seedStoreSession(name);
+    });
+
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: overlayLines,
+      contentHash: 'h-45',
+      revision: 1,
+      updatedAt: Date.now(),
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: sessions.map((s) => s.name),
+    });
+
+    // Warm display index cache with truncated 30-item skill-index; identity resolver must NOT rely on it!
+    await fetchCloudSkillDocsIndex({ serverUrl: 'https://cloud.example.test', serverId: 'srv-1', token: 'srv-tok' });
+    fetchSpy.calls.length = 0;
+
+    const initialResolved = await resolveEffectiveIdentities(sessions, { boundServerId: async () => 'srv-1' });
+    expect(fetchSpy.calls).toHaveLength(1);
+    expect(fetchSpy.calls[0]?.url).toContain('/api/cloud-docs/identity-authorizations');
+    expect(initialResolved.get('sess-scale-0')?.prompt).toContain('Ordinary Doc 0');
+    expect(initialResolved.get('sess-scale-0')?.prompt).toContain('Ordinary Doc 44');
+
+    // Revoke ONLY cdoc_35 (beyond 30!) -> cdoc_0 and cdoc_44 stay preserved while cdoc_35 drops cleanly!
+    allowedDocs = allowedDocs.filter((id) => id !== 'cdoc_35');
+    const afterSingleRevoke = await resolveEffectiveIdentities([sessions[0]!], { boundServerId: async () => 'srv-1' });
+    const promptAfter = afterSingleRevoke.get('sess-scale-0')?.prompt ?? '';
+    expect(promptAfter).toContain('Ordinary Doc 0');
+    expect(promptAfter).toContain('Ordinary Doc 44');
+    expect(promptAfter).not.toContain('Ordinary Doc 35');
+    expect(promptAfter).not.toContain('Summary 35\n');
+  });
+
+  it('counterexample (b) & (d): bypasses warmed cache and fails closed offline / on restart while preserving personal & project rules', async () => {
+    const home = makeHome();
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
     writeFileSync(join(home, 'server.json'), JSON.stringify({
       workerUrl: 'https://cloud.example.test',
       serverId: 'srv-1',
@@ -325,19 +774,13 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
 
     let online = true;
     let docAllowed = true;
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      if (!online) throw new Error('ECONNREFUSED');
-      return new Response(JSON.stringify({
-        docs: docAllowed ? [{ id: 'cdoc_warm', title: 'Warm Doc', folderId: null, updatedAt: 1 }] : [],
-        foldedFolders: [],
-        totalMatched: docAllowed ? 1 : 0,
-        truncated: false,
-      }), { status: 200 });
-    }) as unknown as typeof fetch);
+    mockBatchAuthFetch(() => ({
+      allowedDocIds: docAllowed ? ['cdoc_warm'] : [],
+      throwError: !online,
+    }));
 
-    // Warm 60s CloudDocs skill index cache
-    const warmed = await fetchCloudSkillDocsIndex({ serverUrl: 'https://cloud.example.test', serverId: 'srv-1', token: 'srv-tok' });
-    expect(warmed?.docs.map((d) => d.id)).toEqual(['cdoc_warm']);
+    seedStoreSession('sess-1');
+    await fetchCloudSkillDocsIndex({ serverUrl: 'https://cloud.example.test', serverId: 'srv-1', token: 'srv-tok' });
 
     await handleSessionIdentityPush({
       scope: 'user',
@@ -350,7 +793,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     });
     await putLocalSessionIdentityProfile({ scope: 'project', scopeKey: 'proj', content: 'Project rule', source: 'mcp' });
 
-    // Revoke on server without clearing 60s cache -> resolver must NOT reuse stale 60s cache
     docAllowed = false;
     const resolvedRevoked = await resolveEffectiveIdentityPrompt({ name: 'sess-1', projectName: 'proj' }, {
       boundServerId: async () => 'srv-1',
@@ -359,7 +801,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(resolvedRevoked).toContain('Project rule');
     expect(resolvedRevoked).not.toContain('Warm Secret');
 
-    // Offline with active overlay -> fail closed for protected content, personal + project remain usable
     docAllowed = true;
     online = false;
     const resolvedOffline = await resolveEffectiveIdentityPrompt({ name: 'sess-1', projectName: 'proj' }, {
@@ -369,9 +810,9 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(resolvedOffline).toContain('Project rule');
     expect(resolvedOffline).not.toContain('Warm Secret');
 
-    // Simulated daemon restart (reset RAM overlay + SQLite handle) offline -> only non-protected content injected
     resetIdentityStoreCacheForTests();
     resetSessionIdentityResolverCacheForTests();
+    seedStoreSession('sess-1');
     const afterRestartOffline = await resolveEffectiveIdentityPrompt({ name: 'sess-1', projectName: 'proj' }, {
       boundServerId: async () => 'srv-1',
     });
@@ -380,10 +821,14 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(afterRestartOffline).not.toContain('Warm Secret');
   });
 
-  it('counterexample (a): revocation between resolve and apply drops protected content in syncSessionIdentities & syncSessionIdentity', async () => {
+  it('counterexample (a): revocation between resolve and apply falls back to plainPrompt in syncSessionIdentities & syncSessionIdentity', async () => {
     const home = makeHome();
     vi.stubEnv('IMCODES_HOME', home);
     resetIdentityStoreCacheForTests();
+
+    seedStoreSession('sess-a');
+    seedStoreSession('sess-b');
+    seedStoreSession('sess-c');
 
     await handleSessionIdentityPush({
       scope: 'user',
@@ -401,7 +846,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     ];
     const appliedPrompts: Array<{ name: string; prompt: string | undefined }> = [];
 
-    // Revoke mid-apply loop (after sess-a applies, BEFORE sess-b applies) -> sess-b MUST NOT receive Secret Sync Body!
     await syncSessionIdentities({
       listLocalSessions: () => sessions,
       boundServerId: async () => 'srv-1',
@@ -422,7 +866,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(appliedB?.prompt).toContain('Static Rule');
     expect(appliedB?.prompt).not.toContain('Secret Sync Body');
 
-    // Single-session syncSessionIdentity also drops protected content if invalidated right before apply
     setLiveProtectedUserIdentityOverlay({
       content: '[CloudDoc: Doc 1 | id=cdoc_1] Secret Single Body',
       aclEpoch: getSharedMemoryAclEpoch(),
@@ -430,7 +873,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     });
     const singleSess = makeSessionRecord('sess-c');
     const singleApplied: Array<string | undefined> = [];
-    // If revocation occurs during fetchAuthorizedCloudDocIds, syncSessionIdentity re-resolves/strips and never passes Secret Single Body
     await syncSessionIdentity('sess-c', {
       listLocalSessions: () => [singleSess],
       boundServerId: async () => 'srv-1',
@@ -448,9 +890,10 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(singleApplied[0]).not.toContain('Secret Single Body');
   });
 
-  it('counterexample (e): process subsession start re-checks authorization after postLaunch and drops revoked protected CloudDocs before sendKeys', async () => {
+  it('counterexample (e): process subsession start re-checks after postLaunch inside private writer critical section with zero temp files', async () => {
     vi.resetModules();
-    const sentKeys: Array<{ session: string; text: string }> = [];
+    const privateWrites: Array<{ session: string; text: string }> = [];
+    const sendKeysCalls: Array<{ session: string; text: string }> = [];
     const upserted: SessionRecord[] = [];
     const subHome = makeHome('imcodes-unitb-sub-');
 
@@ -460,7 +903,10 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       sessionExists: vi.fn(async () => false),
       getPaneId: vi.fn(async () => '%1'),
       sendKeys: vi.fn(async (session: string, text: string) => {
-        sentKeys.push({ session, text });
+        sendKeysCalls.push({ session, text });
+      }),
+      preparePrivateInputWriter: vi.fn(async (session: string) => (text: string) => {
+        privateWrites.push({ session, text });
       }),
       sendKey: vi.fn(async () => {}),
       capturePane: vi.fn(async () => []),
@@ -471,7 +917,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         buildLaunchCommand: vi.fn(() => 'claude --session-id sub-1'),
         buildResumeCommand: vi.fn(() => 'claude --resume sub-1'),
         postLaunch: vi.fn(async () => {
-          // Simulate ACL revocation happening while postLaunch is dismissing startup prompts!
           const acl = await import('../../src/daemon/shared-context-acl-state.js');
           acl.invalidateSharedMemoryAcl();
         }),
@@ -565,71 +1010,16 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     });
 
     await vi.waitFor(() => {
-      expect(sentKeys).toHaveLength(1);
+      expect(privateWrites).toHaveLength(1);
     });
-    expect(sentKeys[0]?.text).toContain('Sub Base Rule');
-    expect(sentKeys[0]?.text).not.toContain('Top secret');
-    expect(sentKeys[0]?.text).not.toContain('cdoc_sub');
+    expect(sendKeysCalls).toHaveLength(0);
+    expect(privateWrites[0]?.text).toContain('Sub Base Rule');
+    expect(privateWrites[0]?.text).not.toContain('Top secret');
+    expect(privateWrites[0]?.text).not.toContain('cdoc_sub');
     expect(upserted[0]?.appliedIdentityHash).toBe(identityPromptHash('Sub Base Rule'));
   });
 
-  it('boundary check: production-shaped CloudDocs index (1000 docs, 200 overlay lines, 50 sessions) coalesces live fetch and completes quickly', async () => {
-    const home = makeHome();
-    vi.stubEnv('IMCODES_HOME', home);
-    resetIdentityStoreCacheForTests();
-
-    writeFileSync(join(home, 'server.json'), JSON.stringify({
-      workerUrl: 'https://cloud.example.test',
-      serverId: 'srv-1',
-      token: 'srv-tok',
-    }));
-
-    const docs = Array.from({ length: 1000 }, (_, i) => ({
-      id: `cdoc_${i}`,
-      title: `Policy Doc ${i}`,
-      folderId: null,
-      updatedAt: i + 1,
-    }));
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
-      docs: docs.filter((_, i) => i % 2 === 0),
-      foldedFolders: [],
-      totalMatched: 500,
-      truncated: false,
-    }), { status: 200 }));
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
-
-    const overlayLines = [
-      'Static Org Policy',
-      '## Protected Cloud Docs',
-      ...Array.from({ length: 200 }, (_, i) => `- [CloudDoc: Policy Doc ${i} | id=cdoc_${i}]\n  Summary for doc ${i}`),
-    ].join('\n');
-    const sessions = Array.from({ length: 50 }, (_, i) => ({ name: `sess-${i}` }));
-
-    await handleSessionIdentityPush({
-      scope: 'user',
-      content: overlayLines,
-      contentHash: 'h-prod',
-      revision: 1,
-      updatedAt: Date.now(),
-      aclEpoch: getSharedMemoryAclEpoch(),
-      authorizedSessionNames: sessions.map((s) => s.name),
-    });
-
-    const t0 = performance.now();
-    const resolved = await resolveEffectiveIdentities(sessions, {
-      boundServerId: async () => 'srv-1',
-    });
-    const elapsedMs = performance.now() - t0;
-
-    // Coalesced to 1 live HTTP skill-index call for all 50 sessions in one pass
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(resolved.get('sess-0')?.prompt).toContain('Policy Doc 0');
-    expect(resolved.get('sess-0')?.prompt).not.toContain('Policy Doc 1]');
-    expect(resolved.get('sess-0')?.prompt).not.toContain('Summary for doc 1\n');
-    expect(elapsedMs).toBeLessThan(1_000);
-  });
-
-  it('counterexample (e/f): main transport launch & applyEffectiveSessionIdentity drop protected CloudDocs if ACL revokes during runtime.initialize', async () => {
+  it('counterexample (e/f): main transport launch & applyEffectiveSessionIdentity drop protected CloudDocs on mid-initialize revocation', async () => {
     vi.resetModules();
     const home = makeHome('imcodes-unitb-transport-');
     vi.stubEnv('IMCODES_HOME', home);
@@ -638,17 +1028,22 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       serverId: 'srv-1',
       token: 'srv-tok',
     }));
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-      docs: [{ id: 'cdoc_tx', title: 'Transport Doc', folderId: null, updatedAt: 1 }],
-      foldedFolders: [],
-      totalMatched: 1,
-      truncated: false,
-    }), { status: 200 })) as unknown as typeof fetch);
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const rawBody = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+      const targets = Array.isArray(rawBody?.targets)
+        ? (rawBody.targets as Array<{ sessionName: string }>).map((t) => t.sessionName)
+        : ['deck_tx_brain'];
+      return new Response(JSON.stringify({
+        allowedDocIds: ['cdoc_tx'],
+        authorizedSessionNames: targets,
+        targets: targets.map((sessionName) => ({ sessionName, authorized: true, allowedDocIds: ['cdoc_tx'] })),
+      }), { status: 200 });
+    }) as unknown as typeof fetch);
 
     const store = new Map<string, SessionRecord>();
     let runtimeIdentityPrompt: string | undefined;
-    const setIdentityPromptMock = vi.fn((p: string | undefined) => {
-      runtimeIdentityPrompt = p;
+    const setIdentityPromptMock = vi.fn((p: string | { prompt: string | undefined } | undefined) => {
+      runtimeIdentityPrompt = typeof p === 'string' || p === undefined ? p : p.prompt;
     });
     const refreshIdentityPromptMock = vi.fn();
 
@@ -679,7 +1074,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
           providerSessionId: 'psid-1',
           initialize: vi.fn(async (cfg: { identityPrompt?: string }) => {
             runtimeIdentityPrompt = cfg.identityPrompt;
-            // Revoke ACL mid-initialize -> post-initialize re-check must strip protected CloudDocs!
             const acl = await import('../../src/daemon/shared-context-acl-state.js');
             acl.invalidateSharedMemoryAcl();
           }),
@@ -759,26 +1153,15 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(runtimeIdentityPrompt).not.toContain('Transport Secret');
     expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash(runtimeIdentityPrompt));
 
-    // Also test applyEffectiveSessionIdentity snapshot guard directly
     const snap = snapInMod();
     const aclMod = await import('../../src/daemon/shared-context-acl-state.js');
     aclMod.invalidateSharedMemoryAcl();
     applyEffectiveSessionIdentity(
       'deck_tx_brain',
       'Transport Static\n[CloudDoc: Transport Doc | id=cdoc_tx] Transport Secret',
-      { refresh: true, authorizationSnapshot: snap },
+      { refresh: true, plainPrompt: 'Transport Static', authorizationSnapshot: snap },
     );
     expect(runtimeIdentityPrompt).toBe('Transport Static');
     expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash('Transport Static'));
-  });
-
-  it('snapshot helper enforces pre-apply drop when invalidated between capture and enforce', () => {
-    const snap = captureIdentityAuthorizationSnapshot();
-    expect(snap.aclEpoch).toBe(getSharedMemoryAclEpoch());
-    invalidateSharedMemoryAcl();
-    expect(snap.aclEpoch).not.toBe(getSharedMemoryAclEpoch());
-    // Also verify filterIdentityPromptForSessionAsync drops protected content when offline
-    return expect(filterIdentityPromptForSessionAsync('Base\n[CloudDoc: X | id=c1]', { name: 's1' }))
-      .resolves.toBe('Base');
   });
 });

@@ -1,6 +1,7 @@
 import { sanitizeUploadFilename } from './upload-filename.js';
 
 export const CLOUD_DOCS_API_PATH = '/api/cloud-docs';
+export const CLOUD_DOCS_IDENTITY_AUTH_SUBPATH = '/identity-authorizations';
 export const CLOUD_DOCS_DOCBUILDER_SUBPATH = '/docbuilder';
 export const CLOUD_DOCS_INSPECT_SUBPATH = '/inspect';
 export const CLOUD_DOCS_OPS_SUBPATH = '/ops';
@@ -1255,4 +1256,28 @@ export function extractEligiblePhase2SingleCellOp(
     cellRef: rawCellRef!.toUpperCase(),
     value: normalizedValue,
   };
+}
+
+export interface CloudDocIdentityAuthorizationTarget {
+  sessionName: string;
+  projectId?: string | null;
+  projectName?: string | null;
+}
+
+export interface CloudDocIdentityAuthorizationRequest {
+  docIds: string[];
+  targets: CloudDocIdentityAuthorizationTarget[];
+}
+
+export interface CloudDocIdentityTargetAuthorizationResult {
+  sessionName: string;
+  authorized: boolean;
+  allowedDocIds?: string[];
+}
+
+export interface CloudDocIdentityAuthorizationResponse {
+  allowedDocIds: string[];
+  authorizedSessionNames: string[];
+  targets?: CloudDocIdentityTargetAuthorizationResult[];
+  aclEpoch?: number;
 }

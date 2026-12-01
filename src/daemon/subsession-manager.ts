@@ -49,6 +49,7 @@ import { isNativeAgentFenceRequiredForLaunch } from './native-collaboration-guar
 import { processLaunchFence } from '../agent/native-agent-fence.js';
 import * as identityResolver from './session-identity-resolver.js';
 import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from './session-identity-resolver.js';
+import { deliverProcessInitialContext } from './process-initial-context.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import type { TaskPairCreatedSessionMetadata } from '../../shared/task-pair.js';
 
@@ -403,32 +404,34 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
           ? identityResolver.filterIdentityPromptForSession(sub.identityPrompt, { name: sessionName, projectName })
           : sub.identityPrompt)
       : undefined;
+    const stripRuntimeFieldsForMock = (ref: IdentitySessionRef): IdentitySessionRef => ({
+      name: ref.name,
+      ...(ref.projectName !== undefined ? { projectName: ref.projectName } : {}),
+    });
     const resolveSubIdentityWithGuard = async (
       sessionRef: IdentitySessionRef,
       explicitPrompt?: string,
-    ): Promise<{ prompt: string | undefined; snapshot: IdentityAuthorizationSnapshot | null }> => {
+    ): Promise<{ prompt: string | undefined; plainPrompt: string | undefined; snapshot: IdentityAuthorizationSnapshot | null }> => {
       if (explicitPrompt !== undefined) {
         if (hasResolverExport('filterIdentityPromptForSessionWithSnapshotAsync')
           && typeof identityResolver.filterIdentityPromptForSessionWithSnapshotAsync === 'function') {
-          return identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, sessionRef);
+          const res = await identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, sessionRef);
+          return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
         }
         if (hasResolverExport('filterIdentityPromptForSessionAsync')
           && typeof identityResolver.filterIdentityPromptForSessionAsync === 'function') {
-          return {
-            prompt: await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, sessionRef),
-            snapshot: null,
-          };
+          const prompt = await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, stripRuntimeFieldsForMock(sessionRef));
+          return { prompt, plainPrompt: baselineSubIdentity, snapshot: null };
         }
-        return { prompt: explicitPrompt, snapshot: null };
+        return { prompt: explicitPrompt, plainPrompt: explicitPrompt, snapshot: null };
       }
       if (hasResolverExport('resolveEffectiveIdentityPromptWithSnapshot')
         && typeof identityResolver.resolveEffectiveIdentityPromptWithSnapshot === 'function') {
-        return identityResolver.resolveEffectiveIdentityPromptWithSnapshot(sessionRef);
+        const res = await identityResolver.resolveEffectiveIdentityPromptWithSnapshot(sessionRef);
+        return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
       }
-      return {
-        prompt: await identityResolver.resolveEffectiveIdentityPrompt(sessionRef),
-        snapshot: null,
-      };
+      const prompt = await identityResolver.resolveEffectiveIdentityPrompt(stripRuntimeFieldsForMock(sessionRef));
+      return { prompt, plainPrompt: prompt, snapshot: null };
     };
     const injectInit = async () => {
       try {
@@ -441,32 +444,29 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
           ).catch(() => {});
         }
         if (isShellLike) return;
-        const initParts: string[] = [];
-        if (sub.description) initParts.push(sub.description);
-        const { prompt: resolvedInitIdentity, snapshot: initSnapshot } = await resolveSubIdentityWithGuard(
-          { name: sessionName, projectName },
+        const subResolved = await resolveSubIdentityWithGuard(
+          {
+            name: sessionName,
+            projectName,
+            sessionInstanceId: resourceSessionInstanceId,
+            runtimeEpoch: resourceRuntimeEpoch,
+            state: 'idle',
+          },
           sub.identityPrompt ?? undefined,
         );
-        const initIdentity = initSnapshot
-          && hasResolverExport('enforceCurrentAuthorizationOnPrompt')
-          && typeof identityResolver.enforceCurrentAuthorizationOnPrompt === 'function'
-          ? identityResolver.enforceCurrentAuthorizationOnPrompt(resolvedInitIdentity, initSnapshot)
-          : resolvedInitIdentity;
-        const liveStored = getSession(sessionName);
-        if (liveStored && liveStored.appliedIdentityHash !== identityPromptHash(initIdentity)) {
-          upsertSession({ ...liveStored, appliedIdentityHash: identityPromptHash(initIdentity), updatedAt: Date.now() });
-        }
-        if (initIdentity) initParts.push(initIdentity);
-        if (presetInitMessage) initParts.push(presetInitMessage);
-        if (sub.ccInitPrompt) initParts.push(sub.ccInitPrompt);
         if (sub.fresh) {
           retireRestartContinuation(sessionName);
         }
-        if (initParts.length > 0) {
-          const { sendKeys } = await import('../agent/tmux.js');
-          const initMsg = `[Context — absorb silently, do not respond to this message]\n${initParts.join('\n\n')}`;
-          try { await sendKeys(sessionName, initMsg); } catch { /* ignore */ }
-        }
+        try {
+          await deliverProcessInitialContext({
+            sessionName,
+            expectedInstanceId: resourceSessionInstanceId,
+            expectedRuntimeEpoch: resourceRuntimeEpoch,
+            description: sub.description ?? undefined,
+            resolvedIdentity: subResolved,
+            extraPartsAfterIdentity: [presetInitMessage, sub.ccInitPrompt ?? undefined],
+          });
+        } catch { /* ignore */ }
         if (!sub.fresh) {
           try {
             const { sendKeys } = await import('../agent/tmux.js');
@@ -485,8 +485,6 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
         releaseRecovery?.();
       }
     };
-    recoveryHandedOff = true;
-    void injectInit();
     timelineEmitter.emit(sessionName, 'session.state', { state: 'started' });
 
     const record = markSessionLaunchIdentity<SessionRecord>({
@@ -536,6 +534,8 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       throw error;
     }
     upsertSession(record);
+    recoveryHandedOff = true;
+    void injectInit();
   } catch (error) {
     if (!recoveryHandedOff) releaseRecovery?.();
     throw error;

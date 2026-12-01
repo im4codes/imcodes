@@ -3,6 +3,8 @@ import { AGY_SDK_PROVIDER_ID, AGY_NATIVE_START_NOT_ATTEMPTED } from '../../share
 import { AGY_ACP_SESSION_RPC_TIMEOUT_MS } from './providers/agy-acp.js';
 import { resolveAcpSessionRpcTimeoutMs } from './providers/kimi-sdk.js';
 import { queuedPairWakeAllowed } from '../daemon/task-pairs/wake-authority.js';
+import * as identityResolver from '../daemon/session-identity-resolver.js';
+import type { IdentityAuthorizationSnapshot } from '../daemon/session-identity-resolver.js';
 import {
   allocateTurnAuthorityIssueSeq,
   captureTurnAuthorityFence,
@@ -716,6 +718,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _description: string | undefined;
   private _systemPrompt: string | undefined;
   private _identityPrompt: string | undefined;
+  private _identityPlainPrompt: string | undefined;
+  private _identityAuthSnapshot: IdentityAuthorizationSnapshot | null = null;
   private _modelIntentRevision = 0;
   private _pendingModelConfirmPromise: Promise<void> | null = null;
   /**
@@ -1534,8 +1538,49 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
   setDescription(desc: string): void { this._description = clampUserSessionText(desc); }
   setSystemPrompt(prompt: string): void { this._systemPrompt = clampUserSessionText(prompt); }
-  setIdentityPrompt(prompt: string | undefined): void {
-    this._identityPrompt = prompt?.trim() || undefined;
+  private isSnapshotCurrent(snapshot: IdentityAuthorizationSnapshot | null): boolean {
+    if (!snapshot) return true;
+    if (Object.keys(identityResolver).includes('isIdentityAuthorizationSnapshotCurrent')
+      && typeof identityResolver.isIdentityAuthorizationSnapshotCurrent === 'function') {
+      return identityResolver.isIdentityAuthorizationSnapshotCurrent(snapshot);
+    }
+    return true;
+  }
+  private resolveCurrentTurnIdentityPrompt(): string | undefined {
+    if (!this._identityPrompt) return undefined;
+    if (this._identityAuthSnapshot && !this.isSnapshotCurrent(this._identityAuthSnapshot)) {
+      const prev = this._identityPrompt;
+      this._identityPrompt = this._identityPlainPrompt;
+      this._identityAuthSnapshot = null;
+      if (this._identityPrompt !== prev) {
+        this.reinjectAfterCompaction();
+      }
+      return this._identityPlainPrompt;
+    }
+    return this._identityPrompt;
+  }
+  setIdentityPrompt(
+    promptOrContract:
+      | string
+      | { prompt: string | undefined; plainPrompt?: string; snapshot?: IdentityAuthorizationSnapshot | null }
+      | undefined,
+  ): void {
+    if (promptOrContract && typeof promptOrContract === 'object') {
+      const nextPlain = promptOrContract.plainPrompt?.trim() || undefined;
+      const nextSnapshot = promptOrContract.snapshot ?? null;
+      this._identityPlainPrompt = nextPlain;
+      if (nextSnapshot && !this.isSnapshotCurrent(nextSnapshot)) {
+        this._identityPrompt = nextPlain;
+        this._identityAuthSnapshot = null;
+      } else {
+        this._identityPrompt = promptOrContract.prompt?.trim() || undefined;
+        this._identityAuthSnapshot = nextSnapshot;
+      }
+      return;
+    }
+    this._identityPrompt = promptOrContract?.trim() || undefined;
+    this._identityPlainPrompt = this._identityPrompt;
+    this._identityAuthSnapshot = null;
   }
   refreshIdentityPrompt(): void {
     this.reinjectAfterCompaction();
@@ -3205,9 +3250,14 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   async initialize(config: SessionConfig): Promise<void> {
     this.incognito = config.incognito === true;
+    const initPlainIdentity = config.identityPlainPrompt?.trim() || undefined;
+    const initSnapshot = config.identityAuthSnapshot ?? null;
+    const preCreateIdentity = initSnapshot && !this.isSnapshotCurrent(initSnapshot)
+      ? initPlainIdentity
+      : config.identityPrompt?.trim() || undefined;
     config = this.incognito
-      ? { ...config, providerId: this.provider.id }
-      : withMemoryMcpSessionEnv({ ...config, providerId: this.provider.id });
+      ? { ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id }
+      : withMemoryMcpSessionEnv({ ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id });
     this._pendingHandoff = config.pendingHandoff ?? null;
     // When resuming/restoring an existing conversation, mark startup memory
     // injected BEFORE applyContextBootstrap runs so the bootstrap's
@@ -3255,7 +3305,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     // every model call. See `shared/user-session-text-caps.ts`.
     this._description = clampUserSessionText(config.description);
     this._systemPrompt = clampUserSessionText(config.systemPrompt);
-    this._identityPrompt = config.identityPrompt?.trim() || undefined;
+    this.setIdentityPrompt(
+      initSnapshot !== null || config.identityPlainPrompt !== undefined
+        ? { prompt: config.identityPrompt, plainPrompt: initPlainIdentity, snapshot: initSnapshot }
+        : config.identityPrompt,
+    );
     // Capture identity for assembly-time injection. Daemon-injected and
     // NOT subject to the user-authored cap — see p2p audit 37bfbb85-430 N-A.
     this._projectDir = config.cwd;
@@ -5569,7 +5623,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // prepending `sessionSystemText` when `userMessage` is a slash control.
         description: this._description,
         systemPrompt: this._systemPrompt,
-        identityPrompt: this._identityPrompt,
+        identityPrompt: this.resolveCurrentTurnIdentityPrompt(),
         suppressMcpMemorySearchGuidance: false,
         suppressAgentProgressGuidance: false,
         suppressFilePathReportingGuidance: false,
@@ -5600,6 +5654,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           });
         },
         sendTimeoutMs: getTransportProviderSendTimeoutMs(this.provider.id, this.provider.getSessionRpcTimeoutMs?.()),
+        resolveIdentityBeforeSend: () => this.resolveCurrentTurnIdentityPrompt(),
         onBeforeProviderSend: () => {
           // Context assembly/recall can await after FIFO admission. Invalidate
           // pre-pause automation at the actual provider boundary, preserving

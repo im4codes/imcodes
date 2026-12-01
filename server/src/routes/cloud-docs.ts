@@ -126,6 +126,7 @@ import {
   rejectCloudDocLiveOpCas,
   releaseCloudDocWriteLease,
   resolveCloudDocAccess,
+  resolveCloudDocsBatchAccess,
   resolveCloudDocFolderAccess,
   revokeCloudDocShare,
   rowToCloudDocItem,
@@ -140,6 +141,7 @@ import {
 } from '../db/cloud-docs.js';
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
+  CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOC_CONTENT_MAX_CHARS,
@@ -947,7 +949,15 @@ function buildInternalOnlyOfficeDocUrl(
   return `${serverBaseUrl}${CLOUD_DOCS_ONLYOFFICE_FILE_PATH}/${fileToken}`;
 }
 
-async function requireRegularUser(c: RouteContext): Promise<{ userId: string; sva?: number; issuedAt?: number } | Response> {
+interface RegularUserAuthContext {
+  userId: string;
+  daemonOwnerUserId?: string;
+  serverId?: string;
+  sva?: number;
+  issuedAt?: number;
+}
+
+async function resolveRegularUserAuth(c: RouteContext): Promise<RegularUserAuthContext | Response> {
   const outcome = await resolveAuthOutcome(c);
   if (!outcome.auth) {
     return authFailureResponse(c, outcome);
@@ -972,12 +982,26 @@ async function requireRegularUser(c: RouteContext): Promise<{ userId: string; sv
     if (operational.authorityKind === 'absent' && await isSharedOrContributedServer(c.env.DB, outcome.auth.serverId)) {
       return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
     }
-    return { userId: operational.delegatedActorUserId ?? operational.userId };
+    return {
+      userId: operational.delegatedActorUserId ?? operational.userId,
+      daemonOwnerUserId: outcome.auth.userId,
+      serverId: outcome.auth.serverId,
+    };
   }
   return {
     userId: outcome.auth.userId,
     ...(typeof outcome.auth.sva === 'number' ? { sva: outcome.auth.sva } : {}),
     ...(typeof outcome.auth.issuedAt === 'number' ? { issuedAt: outcome.auth.issuedAt } : {}),
+  };
+}
+
+async function requireRegularUser(c: RouteContext): Promise<{ userId: string; sva?: number; issuedAt?: number } | Response> {
+  const resolved = await resolveRegularUserAuth(c);
+  if (resolved instanceof Response) return resolved;
+  return {
+    userId: resolved.userId,
+    ...(resolved.sva !== undefined ? { sva: resolved.sva } : {}),
+    ...(resolved.issuedAt !== undefined ? { issuedAt: resolved.issuedAt } : {}),
   };
 }
 
@@ -1022,6 +1046,126 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (auth instanceof Response) return auth;
     const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
     return c.json(index);
+  });
+
+  // ── Cloud Docs: Exact per-doc & per-target authorization for session identity ──
+  routes.post(`/cloud-docs${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`, async (c): Promise<Response> => {
+    const auth = await resolveRegularUserAuth(c);
+    if (auth instanceof Response) return auth;
+
+    let body: {
+      docIds?: unknown;
+      targets?: unknown;
+    };
+    try {
+      body = (await c.req.json()) as { docIds?: unknown; targets?: unknown };
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+
+    const rawDocIds = Array.isArray(body.docIds) ? body.docIds : [];
+    const docIds: string[] = [];
+    const seenDocIds = new Set<string>();
+    for (const rawId of rawDocIds) {
+      if (typeof rawId !== 'string') continue;
+      const clean = rawId.trim();
+      if (!clean || seenDocIds.has(clean)) continue;
+      seenDocIds.add(clean);
+      docIds.push(clean);
+      if (docIds.length >= 500) break;
+    }
+
+    const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+    const targets: Array<{ sessionName: string; projectId?: string | null; projectName?: string | null }> = [];
+    const seenTargets = new Set<string>();
+    for (const rawTarget of rawTargets) {
+      if (!rawTarget || typeof rawTarget !== 'object') continue;
+      const item = rawTarget as Record<string, unknown>;
+      const sessionName = typeof item.sessionName === 'string' ? item.sessionName.trim() : '';
+      if (!sessionName || seenTargets.has(sessionName)) continue;
+      seenTargets.add(sessionName);
+      targets.push({
+        sessionName,
+        ...(typeof item.projectId === 'string' && item.projectId.trim()
+          ? { projectId: item.projectId.trim() }
+          : {}),
+        ...(typeof item.projectName === 'string' && item.projectName.trim()
+          ? { projectName: item.projectName.trim() }
+          : {}),
+      });
+      if (targets.length >= 500) break;
+    }
+
+    if (targets.length === 0) {
+      return c.json({ error: 'identity_authorization_target_required' }, 400);
+    }
+
+    const allowedDocSet = await resolveCloudDocsBatchAccess(c.env.DB, docIds, auth.userId);
+    const allowedDocIds = [...allowedDocSet];
+
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (typeof plugin?.authorizeSessionIdentityTargets === 'function') {
+      try {
+        const decision = await plugin.authorizeSessionIdentityTargets(c.env.DB, {
+          actorUserId: auth.userId,
+          daemonOwnerUserId: auth.daemonOwnerUserId ?? auth.userId,
+          serverId: auth.serverId ?? '',
+          docIds: allowedDocIds,
+          targets,
+        });
+        if (!decision) {
+          return c.json({
+            allowedDocIds,
+            authorizedSessionNames: [],
+            targets: targets.map((t) => ({ sessionName: t.sessionName, authorized: false, allowedDocIds: [] })),
+          });
+        }
+        const pluginAllowedSessions = new Set(
+          (Array.isArray(decision.authorizedSessionNames) ? decision.authorizedSessionNames : [])
+            .filter((name): name is string => typeof name === 'string')
+            .map((name) => name.trim())
+            .filter(Boolean),
+        );
+        const authorizedSessionNames: string[] = [];
+        const targetResults = targets.map((t) => {
+          const authorized = pluginAllowedSessions.has(t.sessionName);
+          if (!authorized) {
+            return { sessionName: t.sessionName, authorized: false, allowedDocIds: [] as string[] };
+          }
+          authorizedSessionNames.push(t.sessionName);
+          const customDocs = decision.allowedDocIdsBySession?.[t.sessionName];
+          const perTargetAllowed = Array.isArray(customDocs)
+            ? [...new Set(customDocs.filter((id): id is string => typeof id === 'string' && allowedDocSet.has(id.trim())).map((id) => id.trim()))]
+            : allowedDocIds;
+          return { sessionName: t.sessionName, authorized: true, allowedDocIds: perTargetAllowed };
+        });
+        return c.json({
+          allowedDocIds,
+          authorizedSessionNames,
+          targets: targetResults,
+          ...(typeof decision.aclEpoch === 'number' ? { aclEpoch: decision.aclEpoch } : {}),
+        });
+      } catch {
+        // Fail closed when enterprise target authorization errors.
+        return c.json({
+          allowedDocIds: [],
+          authorizedSessionNames: [],
+          targets: targets.map((t) => ({ sessionName: t.sessionName, authorized: false, allowedDocIds: [] })),
+        });
+      }
+    }
+
+    // Without enterprise target restrictions, exact document access already proved actor eligibility for this daemon.
+    const authorizedSessionNames = targets.map((t) => t.sessionName);
+    return c.json({
+      allowedDocIds,
+      authorizedSessionNames,
+      targets: targets.map((t) => ({
+        sessionName: t.sessionName,
+        authorized: true,
+        allowedDocIds,
+      })),
+    });
   });
 
   // ── Cloud Docs: Global controlled-node groups (teams) available for sharing ─

@@ -167,6 +167,7 @@ import { SESSION_ERROR_WORKING_DIRECTORY_NOT_FOUND } from '../../shared/session-
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import * as identityResolver from '../daemon/session-identity-resolver.js';
 import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from '../daemon/session-identity-resolver.js';
+import { deliverProcessInitialContext } from '../daemon/process-initial-context.js';
 import {
   bindSdkTurnOriginsAuthority,
   markTreeSessionActive,
@@ -1278,20 +1279,25 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
           const preset = await getPreset(record.ccPreset);
           presetInitMsg = preset ? getPresetInitMessage(preset) : undefined;
         }
-        const { prompt: resolvedRespawnIdentity, snapshot: respawnSnapshot } = await resolveIdentityWithGuard(record);
-        const identityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedRespawnIdentity, respawnSnapshot);
-        const currentStored = getSession(record.name);
-        if (currentStored && currentStored.appliedIdentityHash !== identityPromptHash(identityPrompt)) {
-          upsertSession({ ...currentStored, appliedIdentityHash: identityPromptHash(identityPrompt), updatedAt: Date.now() });
-        }
-        const initParts: string[] = [];
-        if (record.description) initParts.push(record.description);
-        if (identityPrompt) initParts.push(identityPrompt);
-        if (presetInitMsg) initParts.push(presetInitMsg);
-        if (initParts.length > 0) {
-          const initMsg = `[Context — absorb silently, do not respond to this message]\n${initParts.join('\n\n')}`;
-          try { await sendKeys(record.name, initMsg); } catch { /* ignore */ }
-        }
+        const respawnRef: IdentitySessionRef = {
+          name: record.name,
+          projectName: record.projectName,
+          contextNamespace: record.contextNamespace,
+          sessionInstanceId: resourceSessionInstanceId,
+          runtimeEpoch: resourceRuntimeEpoch,
+          state: 'idle',
+        };
+        const respawnResolved = await resolveIdentityWithGuard(respawnRef);
+        try {
+          await deliverProcessInitialContext({
+            sessionName: record.name,
+            expectedInstanceId: resourceSessionInstanceId,
+            expectedRuntimeEpoch: resourceRuntimeEpoch,
+            description: record.description,
+            resolvedIdentity: respawnResolved,
+            extraPartsAfterIdentity: [presetInitMsg],
+          });
+        } catch { /* ignore */ }
         try {
           await maybeDispatchProcessRestartContinuation(record.name, record);
         } catch (err) {
@@ -1691,13 +1697,18 @@ export async function relaunchSessionWithSettings(
     });
   }
   const [resolvedIdentity, cutoffEvents] = await Promise.all([
-    overrides.identityPrompt !== undefined
-      ? Promise.resolve({ prompt: overrides.identityPrompt ?? undefined, snapshot: null })
-      : (isShellLikeTarget ? Promise.resolve({ prompt: undefined, snapshot: null }) : resolveIdentityWithGuard(record)),
+    overrides.identityPrompt === null
+      ? Promise.resolve({ prompt: undefined, plainPrompt: undefined, snapshot: null })
+      : (isShellLikeTarget
+          ? Promise.resolve({ prompt: undefined, plainPrompt: undefined, snapshot: null })
+          : resolveIdentityWithGuard(
+              { ...record, runtime: transportRuntimes.get(record.name) ?? null },
+              overrides.identityPrompt,
+            )),
     wantsHandoff ? timelineStore.readPreferred(record.name, { limit: 1 }).catch(() => []) : Promise.resolve([]),
   ]);
   assertSessionOwnership();
-  const targetIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedIdentity.prompt, resolvedIdentity.snapshot);
+  const targetIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedIdentity, resolvedIdentity.snapshot);
   let handoffPromise: Promise<import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack | undefined> | undefined;
   let handoffCutoff: CrossVendorHandoffCutoff | undefined;
   if (wantsHandoff) {
@@ -3208,43 +3219,63 @@ function hasResolverExport(name: string): boolean {
   return Object.keys(identityResolver).includes(name);
 }
 
+function stripSessionRuntimeFieldsForMockedFallback(session: IdentitySessionRef): IdentitySessionRef {
+  return {
+    name: session.name,
+    ...(session.projectName !== undefined ? { projectName: session.projectName } : {}),
+    ...(session.contextNamespace !== undefined ? { contextNamespace: session.contextNamespace } : {}),
+    ...(session.pairTaskId !== undefined ? { pairTaskId: session.pairTaskId } : {}),
+  };
+}
+
 async function resolveIdentityWithGuard(
   session: IdentitySessionRef,
   explicitPrompt?: string,
-): Promise<{ prompt: string | undefined; snapshot: IdentityAuthorizationSnapshot | null }> {
+): Promise<{
+  prompt: string | undefined;
+  plainPrompt: string | undefined;
+  snapshot: IdentityAuthorizationSnapshot | null;
+}> {
   if (explicitPrompt !== undefined) {
     if (hasResolverExport('filterIdentityPromptForSessionWithSnapshotAsync')
       && typeof identityResolver.filterIdentityPromptForSessionWithSnapshotAsync === 'function') {
-      return identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, session);
+      const res = await identityResolver.filterIdentityPromptForSessionWithSnapshotAsync(explicitPrompt, session);
+      return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
     }
     if (hasResolverExport('filterIdentityPromptForSessionAsync')
       && typeof identityResolver.filterIdentityPromptForSessionAsync === 'function') {
+      const prompt = await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, stripSessionRuntimeFieldsForMockedFallback(session));
       return {
-        prompt: await identityResolver.filterIdentityPromptForSessionAsync(explicitPrompt, session),
+        prompt,
+        plainPrompt: baselineExplicitIdentity(explicitPrompt, session),
         snapshot: null,
       };
     }
-    return { prompt: explicitPrompt, snapshot: null };
+    return { prompt: explicitPrompt, plainPrompt: explicitPrompt, snapshot: null };
   }
   if (hasResolverExport('resolveEffectiveIdentityPromptWithSnapshot')
     && typeof identityResolver.resolveEffectiveIdentityPromptWithSnapshot === 'function') {
-    return identityResolver.resolveEffectiveIdentityPromptWithSnapshot(session);
+    const res = await identityResolver.resolveEffectiveIdentityPromptWithSnapshot(session);
+    return { prompt: res.prompt, plainPrompt: res.plainPrompt, snapshot: res.snapshot };
   }
+  const prompt = await identityResolver.resolveEffectiveIdentityPrompt(stripSessionRuntimeFieldsForMockedFallback(session));
   return {
-    prompt: await identityResolver.resolveEffectiveIdentityPrompt(session),
+    prompt,
+    plainPrompt: prompt,
     snapshot: null,
   };
 }
 
 function enforceIdentityAuthorizationBeforeApply(
-  prompt: string | undefined,
+  promptOrResolved: string | { prompt?: string; plainPrompt?: string } | undefined,
   snapshot: IdentityAuthorizationSnapshot | null,
 ): string | undefined {
+  const prompt = typeof promptOrResolved === 'string' ? promptOrResolved : promptOrResolved?.prompt;
   if (!prompt) return undefined;
   if (snapshot
     && hasResolverExport('enforceCurrentAuthorizationOnPrompt')
     && typeof identityResolver.enforceCurrentAuthorizationOnPrompt === 'function') {
-    return identityResolver.enforceCurrentAuthorizationOnPrompt(prompt, snapshot);
+    return identityResolver.enforceCurrentAuthorizationOnPrompt(promptOrResolved, snapshot);
   }
   return prompt;
 }
@@ -3265,12 +3296,12 @@ function baselineExplicitIdentity(
 export function applyEffectiveSessionIdentity(
   sessionName: string,
   identityPrompt: string | undefined,
-  options: { refresh?: boolean; authorizationSnapshot?: IdentityAuthorizationSnapshot } = {},
+  options: { refresh?: boolean; plainPrompt?: string; authorizationSnapshot?: IdentityAuthorizationSnapshot } = {},
 ): { applied: boolean; runtimeType?: 'process' | 'transport'; refreshPending?: boolean } {
   const record = getSession(sessionName);
   if (!record) return { applied: false };
   const guarded = enforceIdentityAuthorizationBeforeApply(
-    identityPrompt,
+    { prompt: identityPrompt, plainPrompt: options.plainPrompt },
     options.authorizationSnapshot ?? null,
   );
   const normalized = guarded?.trim() || undefined;
@@ -3280,7 +3311,15 @@ export function applyEffectiveSessionIdentity(
   if (!runtime) {
     return { applied: true, runtimeType: 'process', refreshPending: true };
   }
-  runtime.setIdentityPrompt(normalized);
+  runtime.setIdentityPrompt(
+    options.authorizationSnapshot !== undefined || options.plainPrompt !== undefined
+      ? {
+          prompt: normalized,
+          plainPrompt: options.plainPrompt,
+          snapshot: normalized === identityPrompt?.trim() ? (options.authorizationSnapshot ?? null) : null,
+        }
+      : normalized,
+  );
   if (options.refresh !== false) runtime.refreshIdentityPrompt();
   return { applied: true, runtimeType: 'transport', refreshPending: false };
 }
@@ -4054,8 +4093,13 @@ export async function restoreTransportSessions(
         (provider as { setRouteModelConfirmAwaiter?: (routeId: string, fn: (() => Promise<string | undefined>) | undefined) => void })
           .setRouteModelConfirmAwaiter?.(restoreRouteId, () => runtime.awaitPendingModelConfirmation());
       }
-      const { prompt: resolvedRestoreIdentity, snapshot: restoreIdentitySnapshot } = await resolveIdentityWithGuard(s);
-      const preInitRestoreIdentity = enforceIdentityAuthorizationBeforeApply(resolvedRestoreIdentity, restoreIdentitySnapshot);
+      const resolvedRestore = await resolveIdentityWithGuard({
+        ...s,
+        ...(restoredSessionInstanceId ? { sessionInstanceId: restoredSessionInstanceId } : {}),
+        ...(restoredRuntimeEpoch ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+        runtime,
+      });
+      const preInitRestoreIdentity = enforceIdentityAuthorizationBeforeApply(resolvedRestore, resolvedRestore.snapshot);
       await runtime.initialize({
         sessionKey: effectiveSessionKey,
         sessionName: s.name,
@@ -4080,6 +4124,8 @@ export async function restoreTransportSessions(
         label: s.label ?? s.name,
         description: s.description,
         identityPrompt: preInitRestoreIdentity,
+        identityPlainPrompt: resolvedRestore.plainPrompt,
+        identityAuthSnapshot: preInitRestoreIdentity === resolvedRestore.prompt ? resolvedRestore.snapshot : null,
         // User-authored systemPrompt only; the IM.codes identity block and
         // Generated Image Reporting protocol are injected at the assembly
         // layer (peer-level with `MCP_MEMORY_SEARCH_SYSTEM_GUIDANCE`) via
@@ -4136,10 +4182,12 @@ export async function restoreTransportSessions(
         await runtime.kill({ detachProviderSession: true, preserveTransportQueue: true });
         return;
       }
-      const finalRestoreIdentity = enforceIdentityAuthorizationBeforeApply(preInitRestoreIdentity, restoreIdentitySnapshot);
-      if (finalRestoreIdentity !== preInitRestoreIdentity) {
-        runtime.setIdentityPrompt(finalRestoreIdentity);
-      }
+      const finalRestoreIdentity = enforceIdentityAuthorizationBeforeApply(resolvedRestore, resolvedRestore.snapshot);
+      runtime.setIdentityPrompt({
+        prompt: finalRestoreIdentity,
+        plainPrompt: resolvedRestore.plainPrompt,
+        snapshot: finalRestoreIdentity === resolvedRestore.prompt ? resolvedRestore.snapshot : null,
+      });
       transportRuntimes.set(s.name, runtime);
       const actualProviderSid = runtime.providerSessionId ?? effectiveSessionKey;
       registerProviderRoute(actualProviderSid, s.name);
@@ -4889,11 +4937,17 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   if (isLaunchProviderStale()) {
     throw new Error(`Provider ${agentType} changed before session initialize`);
   }
-  const { prompt: resolvedIdentityPrompt, snapshot: identitySnapshot } = await resolveIdentityWithGuard(
-    sessionIdentityRef,
+  const resolvedLaunchIdentity = await resolveIdentityWithGuard(
+    {
+      ...sessionIdentityRef,
+      sessionInstanceId: resourceSessionInstanceId,
+      runtimeEpoch: resourceRuntimeEpoch,
+      state: 'idle',
+      runtime,
+    },
     opts.identityPrompt,
   );
-  const preInitIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedIdentityPrompt, identitySnapshot);
+  const preInitIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedLaunchIdentity, resolvedLaunchIdentity.snapshot);
   await runtime.initialize({
     ...(opts.incognito ? { incognito: true } : {}),
     sessionKey: effectiveSessionKey,
@@ -4915,6 +4969,8 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     label: label || name,
     description,
     identityPrompt: preInitIdentityPrompt,
+    identityPlainPrompt: resolvedLaunchIdentity.plainPrompt,
+    identityAuthSnapshot: preInitIdentityPrompt === resolvedLaunchIdentity.prompt ? resolvedLaunchIdentity.snapshot : null,
     // User-authored only. Identity + image-reporting are injected at
     // the assembly layer via `SessionConfig.sessionName` / `label` ->
     // `runtime.setSessionIdentity`, peer-level with
@@ -4957,10 +5013,12 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     throw new Error(`Provider ${agentType} changed during session launch`);
   }
   const latestSessionInfo = getLatestSessionInfo();
-  const finalIdentityPrompt = enforceIdentityAuthorizationBeforeApply(preInitIdentityPrompt, identitySnapshot);
-  if (finalIdentityPrompt !== preInitIdentityPrompt) {
-    runtime.setIdentityPrompt(finalIdentityPrompt);
-  }
+  const finalIdentityPrompt = enforceIdentityAuthorizationBeforeApply(resolvedLaunchIdentity, resolvedLaunchIdentity.snapshot);
+  runtime.setIdentityPrompt({
+    prompt: finalIdentityPrompt,
+    plainPrompt: resolvedLaunchIdentity.plainPrompt,
+    snapshot: finalIdentityPrompt === resolvedLaunchIdentity.prompt ? resolvedLaunchIdentity.snapshot : null,
+  });
   // Atomic: store runtime + register provider route + persist — rollback all on failure
   const providerSid = runtime.providerSessionId;
   transportRuntimes.set(name, runtime);
@@ -5618,23 +5676,25 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         }
         // The same session reference as a restore uses: its PROJECT-scope identity is keyed by the context namespace's project id
         // when the session has one, so leaving it out would look up the project NAME and miss that profile.
-        const launchIdentityRef = { name, projectName, contextNamespace: storedBeforeLaunch?.contextNamespace };
-        const { prompt: resolvedLaunchIdentity, snapshot: launchIdentitySnapshot } = await resolveIdentityWithGuard(
-          launchIdentityRef,
-          opts.identityPrompt,
-        );
-        const launchIdentity = enforceIdentityAuthorizationBeforeApply(resolvedLaunchIdentity, launchIdentitySnapshot);
-        const storedNow = getSession(name);
-        if (storedNow && storedNow.appliedIdentityHash !== identityPromptHash(launchIdentity)) {
-          upsertSession({ ...storedNow, appliedIdentityHash: identityPromptHash(launchIdentity), updatedAt: Date.now() });
-        }
-        const initialContext = [opts.description, launchIdentity].filter(Boolean).join('\n\n');
-        if (initialContext) {
-          try {
-            await sendKeys(name, `[Context — absorb silently, do not respond to this message]\n${initialContext}`);
-          } catch (error) {
-            logger.warn({ err: error, session: name }, 'Initial session identity injection failed');
-          }
+        const launchIdentityRef: IdentitySessionRef = {
+          name,
+          projectName,
+          contextNamespace: storedBeforeLaunch?.contextNamespace,
+          sessionInstanceId: resourceSessionInstanceId,
+          runtimeEpoch: resourceRuntimeEpoch,
+          state: 'idle',
+        };
+        const launchResolved = await resolveIdentityWithGuard(launchIdentityRef, opts.identityPrompt);
+        try {
+          await deliverProcessInitialContext({
+            sessionName: name,
+            expectedInstanceId: resourceSessionInstanceId,
+            expectedRuntimeEpoch: resourceRuntimeEpoch,
+            description: opts.description,
+            resolvedIdentity: launchResolved,
+          });
+        } catch (error) {
+          logger.warn({ err: error, session: name }, 'Initial session identity injection failed');
         }
         if (!fresh && opts.onPostLaunchReady) {
           try {

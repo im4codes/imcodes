@@ -179,6 +179,8 @@ export interface DispatchSharedContextSendOptions {
    *  provider sees the turn, while a cancel after this callback delegates to
    *  the provider interrupt/abort implementation. */
   onBeforeProviderSend?: () => void;
+  /** Optional synchronous final-boundary identity recheck immediately before `provider.send()`. */
+  resolveIdentityBeforeSend?: () => string | undefined;
 }
 
 export interface DispatchSharedContextSendResult {
@@ -231,7 +233,7 @@ export function dispatchSharedContextSend(
 ): Promise<DispatchSharedContextSendResult> {
   const flags = options?.flags ?? getSharedContextCutoverFlags();
   return resolveTransportRuntimeAssemblyInput(input, options).then(async (resolvedInput) => {
-    const payload = buildProviderContextPayload(provider, resolvedInput);
+    let payload = buildProviderContextPayload(provider, resolvedInput);
     if (flags.runtimeSend) {
       turnPayloadSystemPromptRebuilders.set(payload, {
         initialSystemPrompt: resolvedInput.systemPrompt,
@@ -249,19 +251,42 @@ export function dispatchSharedContextSend(
       return { disposition: 'legacy-sent', payload };
     }
     enforceDispatchAuthority(payload);
+    if (options?.onBeforeProviderSend || options?.resolveIdentityBeforeSend) {
+      const patchedOptions: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> = {
+        sendTimeoutMs: options.sendTimeoutMs,
+        onBeforeProviderSend: () => {
+          options.onBeforeProviderSend?.();
+          if (options.resolveIdentityBeforeSend) {
+            const finalIdentity = options.resolveIdentityBeforeSend();
+            if (finalIdentity !== resolvedInput.identityPrompt) {
+              const rebuilt = buildProviderContextPayload(provider, {
+                ...resolvedInput,
+                identityPrompt: finalIdentity,
+              });
+              enforceDispatchAuthority(rebuilt);
+              payload = rebuilt;
+            }
+          }
+        },
+      };
+      // Evaluate gate synchronously right before provider.send while keeping rebuilt payload reference.
+      await sendProviderWithTimeoutDynamic(provider, sessionId, () => payload, patchedOptions);
+      return { disposition: 'sent', payload };
+    }
     await sendProviderWithTimeout(provider, sessionId, payload, options);
     return { disposition: 'sent', payload };
   });
 }
 
-async function sendProviderWithTimeout(
+async function sendProviderWithTimeoutDynamic(
   provider: TransportProvider,
   sessionId: string,
-  payload: string | ProviderContextPayload,
+  getPayload: () => string | ProviderContextPayload,
   options: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> | undefined,
 ): Promise<void> {
   const timeoutMs = options?.sendTimeoutMs;
   options?.onBeforeProviderSend?.();
+  const payload = getPayload();
   const sendPromise = provider.send(sessionId, payload);
   if (!timeoutMs || timeoutMs <= 0 || !Number.isFinite(timeoutMs)) {
     await sendPromise;
@@ -293,6 +318,15 @@ async function sendProviderWithTimeout(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+async function sendProviderWithTimeout(
+  provider: TransportProvider,
+  sessionId: string,
+  payload: string | ProviderContextPayload,
+  options: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> | undefined,
+): Promise<void> {
+  return sendProviderWithTimeoutDynamic(provider, sessionId, () => payload, options);
 }
 
 export function buildProviderContextPayload(

@@ -1825,13 +1825,20 @@ export class KimiV2Provider implements TransportProvider {
       }
       const cwd = normalizeTransportCwd(canonicalizeTransportCwd(config.cwd)) || process.cwd();
       const mcpServers = getDefaultAcpMcpServers(config);
+      let effectiveIdentityPrompt = config.identityPrompt;
+      if (config.identityAuthSnapshot) {
+        const { isIdentityAuthorizationSnapshotCurrent } = await import('../../daemon/session-identity-resolver.js');
+        if (!isIdentityAuthorizationSnapshotCurrent(config.identityAuthSnapshot)) {
+          effectiveIdentityPrompt = config.identityPlainPrompt;
+        }
+      }
       const systemParts = getProviderSystemTextParts({
         userMessage: '',
         assembledMessage: '',
-        sessionSystemText: config.identityPrompt ?? config.systemPrompt,
+        sessionSystemText: effectiveIdentityPrompt ?? config.systemPrompt,
         systemText: config.systemPrompt ?? config.description,
         context: {
-          sessionSystemText: config.identityPrompt ?? config.systemPrompt,
+          sessionSystemText: effectiveIdentityPrompt ?? config.systemPrompt,
           systemText: config.systemPrompt ?? config.description,
           requiredAuthoredContext: [],
           advisoryAuthoredContext: [],

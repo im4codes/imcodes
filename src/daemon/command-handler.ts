@@ -237,6 +237,7 @@ import { fetchCodexResetCredits, consumeCodexResetCredit } from '../agent/codex-
 import { supervisionAutomation } from './supervision-automation.js';
 import { refreshSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { syncSessionIdentitiesForCommand } from './session-identity-sync.js';
+import { getProcessSessionSendMutex as getMutex, runWithProcessSessionSendLock } from './process-send-lock.js';
 import { persistExplicitSessionIdentity } from './session-identity-resolver.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import {
@@ -602,33 +603,6 @@ const MAX_P2P_FILE_PULL_COUNT = 20;
 const TRANSPORT_QUEUE_SEND_SYNC_WAIT_MS = 15_000;
 const TRANSPORT_QUEUE_SEND_SYNC_POLL_MS = 25;
 
-// ── AsyncMutex (per-session serialized stdin writes) ─────────────────────────
-
-class AsyncMutex {
-  private queue: Array<() => void> = [];
-  private locked = false;
-
-  async acquire(): Promise<() => void> {
-    return new Promise<() => void>((resolve) => {
-      const tryLock = () => {
-        if (!this.locked) {
-          this.locked = true;
-          resolve(() => this.release());
-        } else {
-          this.queue.push(tryLock);
-        }
-      };
-      tryLock();
-    });
-  }
-
-  private release(): void {
-    this.locked = false;
-    const next = this.queue.shift();
-    if (next) next();
-  }
-}
-
 // ── CommandId dedup cache (100 entries / 5 min TTL per session) ──────────────
 
 class CommandDedup {
@@ -689,7 +663,6 @@ const DISCUSS_TOKEN_RE = /@@discuss\(([^,]+),\s*([^)]+)\)/g;
 const ALL_TOKEN_RE = /@@all\(([^)]+)\)/g;
 const P2P_CONFIG_TOKEN_RE = /@@p2p-config\([^)]*\)/g;
 const FILE_TOKEN_RE = /@((?:[a-zA-Z0-9_.\-/]+\/)*[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+)/g;
-const sessionMutexes = new Map<string, AsyncMutex>();
 const PROCESS_MEMORY_RECALL_DEADLINE_MS = 2_500;
 const processDeliveryChains = new Map<string, Promise<void>>();
 const sessionDedups = new Map<string, CommandDedup>();
@@ -2307,15 +2280,6 @@ function packRawFrame(sessionName: string, data: Buffer): Buffer {
   header.writeUInt16BE(nameBytes.length, 1);
   nameBytes.copy(header, 3);
   return Buffer.concat([header, data]);
-}
-
-function getMutex(sessionName: string): AsyncMutex {
-  let mutex = sessionMutexes.get(sessionName);
-  if (!mutex) {
-    mutex = new AsyncMutex();
-    sessionMutexes.set(sessionName, mutex);
-  }
-  return mutex;
 }
 
 async function withDeadline<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
@@ -4631,14 +4595,7 @@ function resolveProcessSendOptions(sessionName: string, agentType: string, verba
  * to be one atomic critical section, so it must acquire the same mutex that
  * serializes ordinary process sends rather than a private one.
  */
-export async function runWithProcessSessionSendLock<T>(sessionName: string, fn: () => Promise<T>): Promise<T> {
-  const release = await getMutex(sessionName).acquire();
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
-}
+export { runWithProcessSessionSendLock };
 
 /**
  * Peer-audit seam: inject verbatim text into a process session with none of the

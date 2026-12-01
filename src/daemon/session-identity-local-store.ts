@@ -98,9 +98,7 @@ function rowToProfileMeta(row: ProfileMetaRow): SessionIdentityProfileMeta {
 }
 
 function rowToProfile(row: ProfileRow): SessionIdentityProfile {
-  const sanitizedContent = row.scope === 'user'
-    ? stripProtectedCloudDocsFromUserIdentity(row.content).stripped
-    : row.content;
+  const sanitizedContent = stripProtectedCloudDocsFromUserIdentity(row.content).stripped;
   const effectiveHash = sanitizedContent === row.content
     ? row.content_hash
     : contentHash(sanitizedContent);
@@ -302,6 +300,8 @@ export function stripProtectedCloudDocsFromUserIdentity(content: string): {
   return { stripped, protectedOverlay };
 }
 
+export const stripProtectedCloudDocsFromIdentity = stripProtectedCloudDocsFromUserIdentity;
+
 const readStats = {
   loads: 0,
   cacheHits: 0,
@@ -409,9 +409,12 @@ function migrateLegacyJson(db: DatabaseSyncInstance): void {
       `);
       for (const profile of Object.values(parsed.profiles)) {
         if (!profile || typeof profile !== 'object') continue;
-        const sanitizedContent = profile.scope === 'user' && typeof profile.content === 'string'
+        const sanitizedContent = typeof profile.content === 'string'
           ? stripProtectedCloudDocsFromUserIdentity(profile.content).stripped
           : profile.content;
+        if (profile.scope !== 'user' && typeof sanitizedContent === 'string' && !sanitizedContent) {
+          continue;
+        }
         const sanitizedHash = sanitizedContent === profile.content
           ? profile.contentHash
           : contentHash(sanitizedContent);
@@ -545,13 +548,12 @@ function checkpointWal(db: DatabaseSyncInstance, dbPath: string, reason: 'startu
 }
 
 function sanitizeStoredProtectedCloudDocs(db: DatabaseSyncInstance): void {
-  const already = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v1'`).get() as { value: string } | undefined;
+  const already = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v2'`).get() as { value: string } | undefined;
   if (already?.value === '1') return;
 
   const rows = db.prepare(`
     SELECT scope, scope_key, content, content_hash
     FROM session_identity_profiles
-    WHERE scope = 'user'
   `).all() as Array<{ scope: SessionIdentityScope; scope_key: string; content: string; content_hash: string }>;
 
   db.exec('BEGIN IMMEDIATE');
@@ -561,13 +563,22 @@ function sanitizeStoredProtectedCloudDocs(db: DatabaseSyncInstance): void {
       SET content = ?, content_hash = ?
       WHERE scope = ? AND scope_key = ?
     `);
+    const remove = db.prepare(`
+      DELETE FROM session_identity_profiles
+      WHERE scope = ? AND scope_key = ?
+    `);
     for (const row of rows) {
       const stripped = stripProtectedCloudDocsFromUserIdentity(row.content).stripped;
       if (stripped !== row.content) {
-        update.run(stripped, contentHash(stripped), row.scope, row.scope_key);
+        if (row.scope !== 'user' && !stripped) {
+          remove.run(row.scope, row.scope_key);
+        } else {
+          update.run(stripped, contentHash(stripped), row.scope, row.scope_key);
+        }
       }
     }
     db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('protected_clouddocs_sanitized_v1', '1')`).run();
+    db.prepare(`INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES ('protected_clouddocs_sanitized_v2', '1')`).run();
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -822,9 +833,7 @@ export async function getLocalSessionIdentityProfile(
 }
 
 export async function putLocalSessionIdentityProfile(input: LocalIdentityWrite): Promise<SessionIdentityProfile> {
-  const diskRaw = input.scope === 'user'
-    ? stripProtectedCloudDocsFromUserIdentity(input.content).stripped
-    : input.content;
+  const diskRaw = stripProtectedCloudDocsFromUserIdentity(input.content).stripped;
   const content = normalizeSessionIdentityContent(diskRaw);
   const error = sessionIdentityContentError(content, input.scope);
   if (error) throw new Error(error);
@@ -903,9 +912,7 @@ export async function putLocalSessionIdentityProfileExact(input: {
   sourceFile?: string;
 }): Promise<SessionIdentityProfile> {
   const normalizedOriginal = normalizeSessionIdentityContent(input.content);
-  const content = input.scope === 'user'
-    ? stripProtectedCloudDocsFromUserIdentity(normalizedOriginal).stripped
-    : normalizedOriginal;
+  const content = stripProtectedCloudDocsFromUserIdentity(normalizedOriginal).stripped;
   const effectiveHash = content === normalizedOriginal ? input.contentHash : contentHash(content);
   return enqueueMutation(async () => {
     const db = getDb();

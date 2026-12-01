@@ -355,6 +355,10 @@ export interface SessionConfig extends SessionIncognitoConfig {
   systemPrompt?: string;
   /** Resolved user/project/session Agent identity contract; stable and prefix-cacheable. */
   identityPrompt?: string;
+  /** Non-protected plain baseline of `identityPrompt` used on last-hop ACL revocation fallback. */
+  identityPlainPrompt?: string;
+  /** Opaque authorization snapshot bound to `identityPrompt`. */
+  identityAuthSnapshot?: import('../daemon/session-identity-resolver.js').IdentityAuthorizationSnapshot | null;
   /** Resolved shared-context namespace for the live send path. */
   contextNamespace?: ProviderContextPayload['authority']['namespace'];
   /** Diagnostics describing how the runtime namespace was derived. */

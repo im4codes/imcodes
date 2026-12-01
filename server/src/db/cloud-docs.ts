@@ -1439,18 +1439,29 @@ export async function lockCloudDocReadAclChainInTx(
   return 'locked';
 }
 
-export async function resolveCloudDocAccess(
+interface CloudDocBatchAccessCaches {
+  actingUser: UserStatusRow | null | undefined;
+  userTeamMap: Map<string, string>;
+  ownersById: Map<string, UserStatusRow | null>;
+  foldersByKey: Map<string, CloudDocFolderRow | null>;
+  folderSharesById: Map<string, CloudDocShareRow[]>;
+}
+
+async function evaluateCloudDocAccessWithCaches(
   db: Database,
   docId: string,
   userId: string,
+  caches?: CloudDocBatchAccessCaches,
 ): Promise<CloudDocAccessResult> {
   const doc = await getCloudDocById(db, docId);
   if (!doc) return { allowed: false, reason: 'not_found' };
 
-  const actingUser = await db.queryOne<UserStatusRow>(
-    'SELECT id, status, username, display_name FROM users WHERE id = $1',
-    [userId],
-  );
+  const actingUser = caches
+    ? caches.actingUser
+    : await db.queryOne<UserStatusRow>(
+        'SELECT id, status, username, display_name FROM users WHERE id = $1',
+        [userId],
+      );
   if (!actingUser || actingUser.status !== 'active') {
     return { allowed: false, reason: 'access_denied' };
   }
@@ -1469,16 +1480,22 @@ export async function resolveCloudDocAccess(
     };
   }
 
-  const ownerUser = await db.queryOne<UserStatusRow>(
-    'SELECT id, status, username, display_name FROM users WHERE id = $1',
-    [doc.user_id],
-  );
+  let ownerUser: UserStatusRow | null | undefined;
+  if (caches?.ownersById.has(doc.user_id)) {
+    ownerUser = caches.ownersById.get(doc.user_id);
+  } else {
+    ownerUser = await db.queryOne<UserStatusRow>(
+      'SELECT id, status, username, display_name FROM users WHERE id = $1',
+      [doc.user_id],
+    );
+    caches?.ownersById.set(doc.user_id, ownerUser ?? null);
+  }
   if (!ownerUser || ownerUser.status !== 'active') {
     return { allowed: false, reason: 'access_denied' };
   }
   const ownerName = formatCloudDocOwnerName(ownerUser);
 
-  const userTeamMap = await getUserTeamMap(db, userId);
+  const userTeamMap = caches ? caches.userTeamMap : await getUserTeamMap(db, userId);
 
   let explicitGrant: { role: CloudDocShareRole; allowDownload: boolean; sharedTeamName: string | null } | null = null;
   let explicitVia: 'doc' | 'folder' = 'doc';
@@ -1495,9 +1512,22 @@ export async function resolveCloudDocAccess(
     const visited = new Set<string>();
     while (curFolderId && !visited.has(curFolderId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
       visited.add(curFolderId);
-      const folder = await getCloudDocFolderById(db, doc.user_id, curFolderId);
+      const folderCacheKey = `${doc.user_id}:${curFolderId}`;
+      let folder: CloudDocFolderRow | null | undefined;
+      if (caches?.foldersByKey.has(folderCacheKey)) {
+        folder = caches.foldersByKey.get(folderCacheKey);
+      } else {
+        folder = await getCloudDocFolderById(db, doc.user_id, curFolderId);
+        caches?.foldersByKey.set(folderCacheKey, folder ?? null);
+      }
       if (!folder) break;
-      const folderShares = await getActiveSharesByTarget(db, 'folder', folder.id);
+      let folderShares: CloudDocShareRow[];
+      if (caches?.folderSharesById.has(folder.id)) {
+        folderShares = caches.folderSharesById.get(folder.id) ?? [];
+      } else {
+        folderShares = await getActiveSharesByTarget(db, 'folder', folder.id);
+        caches?.folderSharesById.set(folder.id, folderShares);
+      }
       const folderGrant = pickGrantFromShares(folderShares, userId, userTeamMap);
       if (folderGrant) {
         explicitGrant = folderGrant;
@@ -1533,6 +1563,59 @@ export async function resolveCloudDocAccess(
     ownerName,
     doc,
   };
+}
+
+export async function resolveCloudDocAccess(
+  db: Database,
+  docId: string,
+  userId: string,
+): Promise<CloudDocAccessResult> {
+  return evaluateCloudDocAccessWithCaches(db, docId, userId);
+}
+
+/**
+ * Evaluate exact CloudDoc read eligibility across a batch of candidate docIds
+ * using the canonical `resolveCloudDocAccess` rules (not skill-index display truncation).
+ */
+export async function resolveCloudDocsBatchAccess(
+  db: Database,
+  docIds: readonly string[],
+  userId: string,
+): Promise<Set<string>> {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of docIds) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    uniqueIds.push(clean);
+  }
+  const allowed = new Set<string>();
+  if (uniqueIds.length === 0) return allowed;
+
+  const actingUser = await db.queryOne<UserStatusRow>(
+    'SELECT id, status, username, display_name FROM users WHERE id = $1',
+    [userId],
+  );
+  if (!actingUser || actingUser.status !== 'active') {
+    return allowed;
+  }
+  const userTeamMap = await getUserTeamMap(db, userId);
+  const caches: CloudDocBatchAccessCaches = {
+    actingUser,
+    userTeamMap,
+    ownersById: new Map(),
+    foldersByKey: new Map(),
+    folderSharesById: new Map(),
+  };
+
+  for (const docId of uniqueIds) {
+    const access = await evaluateCloudDocAccessWithCaches(db, docId, userId, caches);
+    if (access.allowed) {
+      allowed.add(docId);
+    }
+  }
+  return allowed;
 }
 
 export async function resolveCloudDocFolderAccess(
