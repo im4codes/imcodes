@@ -275,6 +275,24 @@ vi.mock('../src/components/pinnedPanelTypes.js', () => ({
   SHARED_CONTEXT_MANAGEMENT_PANEL_TYPE: 'shared-context-management',
 }));
 
+// Server-only modules loaded transitively by pushRoutes/authRoutes import `pg` and
+// `@simplewebauthn/server` from server/node_modules, which CI `Web Tests (Unit)` does not install.
+// Hoist lightweight mocks at top level so they persist across `vi.resetModules()` calls.
+vi.mock('../../server/src/ws/account-watch.js', () => ({
+  publishAccountRevocationTx: vi.fn(async () => undefined),
+  revokeAccountEverywhere: vi.fn(async () => undefined),
+}));
+vi.mock('../../server/src/services/global-task-hub.js', () => ({
+  globalTaskHub: {
+    notifyPushCredentialRevoked: vi.fn(async () => undefined),
+  },
+}));
+vi.mock('../../server/src/ws/bridge.js', () => ({
+  WsBridge: {
+    get: vi.fn(() => ({ kickDaemon: vi.fn() })),
+  },
+}));
+
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
