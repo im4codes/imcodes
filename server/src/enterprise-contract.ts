@@ -8,6 +8,17 @@ import type {
   CloudDocShareRole,
   CloudDocShareTargetKind,
 } from '../../shared/cloud-docs.js';
+import type { BlobStorageService } from './storage/blob-storage.js';
+
+export interface EnterpriseCloudDocExtraGrantSingle {
+  role: CloudDocShareRole;
+  allowDownload?: boolean;
+  sharedTeamName?: string | null;
+}
+
+export interface EnterpriseCloudDocExtraGrant extends EnterpriseCloudDocExtraGrantSingle {
+  docId: string;
+}
 
 export type EnterpriseTeamMutationAction =
   | 'rename'
@@ -238,6 +249,10 @@ export interface EnterpriseHostDeps {
   daemonScopeFailure: typeof import('./security/daemon-scope.js').daemonScopeFailure;
   resolveEffectiveTeamMemberships: typeof import('./security/effective-team-membership.js').resolveEffectiveTeamMemberships;
   broadcastToUserDaemons: (userId: string, event: string, data: unknown) => Promise<void>;
+  blobStorage: BlobStorageService;
+  encryptSecret: (plaintext: string, aad?: string) => string;
+  decryptSecret: (encoded: string, aad?: string) => string;
+  notifyCloudDocAccessChanged: (db: Database, docIds: string[]) => Promise<void>;
 }
 
 export interface EnterpriseServerPlugin {
@@ -325,6 +340,14 @@ export interface EnterpriseServerPlugin {
       reason: string;
     },
   ) => Promise<EnterpriseSharedContextAclInvalidationTarget | null>;
+  resolveCloudDocExtraGrant?: (
+    db: Database,
+    params: { docId: string; ownerUserId: string; userId: string },
+  ) => Promise<EnterpriseCloudDocExtraGrantSingle | null>;
+  listCloudDocExtraGrants?: (
+    db: Database,
+    userId: string,
+  ) => Promise<EnterpriseCloudDocExtraGrant[]>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

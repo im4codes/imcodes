@@ -1836,6 +1836,23 @@ function OfficePreviewDocument({
             setAuthDeniedError(event.reason || 'Access denied');
             return;
           }
+          if (event.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED) {
+            if (!event.allowed) {
+              setAuthDeniedError(event.reason || 'Access denied');
+            } else if (event.reason === 'role_downgraded') {
+              editSyncStateRef.current = 'clean';
+              liveEditorGenerationRef.current = undefined;
+              setExternalUpdateBanner(false);
+              setOoState({
+                loading: true,
+                config: null,
+                forceLocal: false,
+              });
+              setMode('view');
+              setOoRetryKey((k) => k + 1);
+            }
+            return;
+          }
           if (event.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK) {
             if (!loadedRevisionRef.current) {
               scheduleDocStateCheck();

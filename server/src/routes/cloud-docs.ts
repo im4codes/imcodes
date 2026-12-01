@@ -111,6 +111,7 @@ import {
   listActiveCloudDocLiveSockets,
   listActiveWopiLocksForDoc,
   listCloudDocFolders,
+  listCloudDocIdsForShareTarget,
   listCloudDocSharesForTarget,
   listCloudDocs,
   listCloudSkillDocsIndex,
@@ -1203,6 +1204,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         }
         return mutation.share;
       });
+      const affectedDocIds = await listCloudDocIdsForShareTarget(c.env.DB, targetKind, targetId).catch(() => []);
+      if (affectedDocIds.length > 0) {
+        await hub.notifyCloudDocAccessChanged(c.env.DB, affectedDocIds).catch(() => {});
+      }
       return c.json({ share }, 201);
     } catch (err) {
       const handled = toShareTxErrorResponse(c, err);
@@ -1218,14 +1223,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     const shareId = c.req.param('shareId');
     const plugin = getLoadedEnterpriseServerPlugin();
     try {
-      await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+      const revokedTarget = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
         await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
         const initialShare = await getCloudDocShareById(tx, shareId);
         if (!initialShare) {
           throw new CloudDocShareRouteAbortError(404, 'not_found');
         }
-        // Preserve parent-before-share lock ordering to serialize concurrent share mutations on the same doc/folder.
+        // Preserve parent-before-share lock ordering to serialize concurrent share mutations on the same doc/folder and with subscribe FOR SHARE locks.
         if (initialShare.target_kind === 'doc') {
           await getCloudDocByIdForUpdate(tx, initialShare.target_id);
         } else {
@@ -1264,7 +1269,21 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             newAllowDownload: null,
           });
         }
+
+        return {
+          targetKind: existingShare.target_kind,
+          targetId: existingShare.target_id,
+        };
       });
+
+      const affectedDocIds = await listCloudDocIdsForShareTarget(
+        c.env.DB,
+        revokedTarget.targetKind,
+        revokedTarget.targetId,
+      ).catch(() => []);
+      if (affectedDocIds.length > 0) {
+        await hub.notifyCloudDocAccessChanged(c.env.DB, affectedDocIds).catch(() => {});
+      }
       return c.json({ ok: true });
     } catch (err) {
       const handled = toShareTxErrorResponse(c, err);

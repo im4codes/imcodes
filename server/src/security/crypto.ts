@@ -176,6 +176,43 @@ export function decryptAliasField(
   }
 }
 
+/** Encrypt an arbitrary secret string using AES-256-GCM with optional AAD context binding. */
+export function encryptSecret(plaintext: string, encryptionKey: string, aad?: string): string {
+  if (!encryptionKey) throw new Error('BOT_ENCRYPTION_KEY is required');
+  const key = deriveAesKey(encryptionKey);
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  if (aad !== undefined) {
+    cipher.setAAD(Buffer.from(aad, 'utf8'));
+  }
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return Buffer.concat([iv, ciphertext, authTag]).toString('base64');
+}
+
+/** Decrypt a secret string previously produced by encryptSecret. */
+export function decryptSecret(encoded: string, encryptionKey: string, aad?: string): string {
+  if (!encryptionKey) throw new Error('BOT_ENCRYPTION_KEY is required');
+  const combined = Buffer.from(encoded, 'base64');
+  if (combined.length < 28) {
+    throw new Error('secret_decryption_failed');
+  }
+  const iv = combined.subarray(0, 12);
+  const authTag = combined.subarray(combined.length - 16);
+  const ciphertext = combined.subarray(12, combined.length - 16);
+  const key = deriveAesKey(encryptionKey);
+  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  if (aad !== undefined) {
+    decipher.setAAD(Buffer.from(aad, 'utf8'));
+  }
+  decipher.setAuthTag(authTag);
+  try {
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    throw new Error('secret_decryption_failed');
+  }
+}
+
 /** Constant-time string comparison */
 export function timingSafeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');

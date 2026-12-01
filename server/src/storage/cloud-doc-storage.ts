@@ -28,7 +28,7 @@ export interface CloudDocStorage {
   delete(storageKey: string): Promise<void>;
 }
 
-const STORAGE_KEY_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9._-]+)?$/;
+export const STORAGE_KEY_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9._-]+)?$/;
 
 export function resolveCloudDocsStorageDir(configuredDir?: string | null, nodeEnv?: string): string {
   const trimmed = configuredDir?.trim();

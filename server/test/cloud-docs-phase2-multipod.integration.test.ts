@@ -637,11 +637,8 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
       expect(resConcurrent.status).toBe(409);
       expect(((await resConcurrent.json()) as { error: string }).error).toBe(CLOUD_DOC_ERROR_CODES.LIVE_OP_IN_FLIGHT);
 
-      // Revoke Bob's editor share while op is outcome_unknown -> stale ACK triggers 4003 close!
+      // Revoke Bob's editor share while op is outcome_unknown -> stale ACK triggers per-doc CLOUD_DOC_ACCESS_CHANGED without closing shared WS!
       await adminDb.execute(`UPDATE cloud_doc_shares SET revoked_at = $2 WHERE target_id = $1 AND target_user_id = 'mp2-bob'`, [docId, Date.now()]);
-      const closedPromise = new Promise<number>((resolveClose) => {
-        bobClient.ws.once('close', (code) => resolveClose(code));
-      });
       bobClient.ws.send(JSON.stringify({
         type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK,
         docId,
@@ -649,7 +646,15 @@ describe('Phase 2 Multi-Pod L2 PostgreSQL Integration', () => {
         editorGeneration: 1,
         applied: true,
       }));
-      expect(await closedPromise).toBe(4003);
+      await vi.waitFor(() => {
+        expect(bobClient.frames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === docId
+          && f.allowed === false
+          && f.reason === 'share_revoked',
+        )).toBe(true);
+      }, { timeout: 5_000 });
+      expect(bobClient.ws.readyState).toBe(WebSocket.OPEN);
 
       // Update storage bytes with C3 = 'Reconcile Me' BEFORE room closes with status=4 -> status=4 reconciles to reconciled_applied!
       await storage.write(key, await buildModifiedXlsxBytes('Sheet1', 'C3', 'Reconcile Me'));

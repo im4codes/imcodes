@@ -35,6 +35,11 @@ import {
   isEffectiveTeamMembershipPluginActive,
   resolveEffectiveTeamMemberships,
 } from '../security/effective-team-membership.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import type {
+  EnterpriseCloudDocExtraGrant,
+  EnterpriseCloudDocExtraGrantSingle,
+} from '../enterprise-contract.js';
 
 /** Maximum ancestor folder hops walked when resolving folder-inherited share ACLs. */
 const CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH = 64;
@@ -1245,8 +1250,16 @@ export async function upsertCloudDocShare(
     createdBy: string;
   },
 ): Promise<CloudDocShareRecord> {
-  const result = await upsertCloudDocShareWithChange(db, params);
-  return result.share;
+  return runInTx(db, async (tx) => {
+    // Parent-before-share lock ordering: matches DELETE/POST share routes and subscribe FOR SHARE chain.
+    if (params.targetKind === 'doc') {
+      await getCloudDocByIdForUpdate(tx, params.targetId);
+    } else {
+      await getCloudDocFolderByIdForUpdate(tx, params.targetId);
+    }
+    const result = await upsertCloudDocShareWithChange(tx, params);
+    return result.share;
+  });
 }
 
 export async function getCloudDocShareById(
@@ -1266,20 +1279,164 @@ export async function revokeCloudDocShare(
   db: Database,
   params: { shareId: string; createdBy: string },
 ): Promise<boolean> {
-  const now = Date.now();
-  const res = await db.execute(
-    `UPDATE cloud_doc_shares
-     SET revoked_at = $1, updated_at = $2
-     WHERE id = $3 AND created_by = $4 AND revoked_at IS NULL`,
-    [now, now, params.shareId, params.createdBy],
+  return runInTx(db, async (tx) => {
+    const existing = await getCloudDocShareById(tx, params.shareId);
+    if (!existing || existing.revoked_at !== null) {
+      return false;
+    }
+    // Parent-before-share lock ordering: serializes revoke with concurrent subscribe FOR SHARE chain.
+    if (existing.target_kind === 'doc') {
+      await getCloudDocByIdForUpdate(tx, existing.target_id);
+    } else {
+      await getCloudDocFolderByIdForUpdate(tx, existing.target_id);
+    }
+    const now = Date.now();
+    const res = await tx.execute(
+      `UPDATE cloud_doc_shares
+       SET revoked_at = $1, updated_at = $2
+       WHERE id = $3 AND created_by = $4 AND revoked_at IS NULL`,
+      [now, now, params.shareId, params.createdBy],
+    );
+    return res.changes > 0;
+  });
+}
+
+export async function listCloudDocIdsForShareTarget(
+  db: Database,
+  targetKind: CloudDocShareTargetKind,
+  targetId: string,
+): Promise<string[]> {
+  if (targetKind === 'doc') {
+    return [targetId];
+  }
+  const ownerRow = await db.queryOne<{ user_id: string }>(
+    `SELECT user_id FROM cloud_doc_folders WHERE id = $1`,
+    [targetId],
   );
-  return res.changes > 0;
+  if (!ownerRow) return [];
+  const allFolders = await db.query<{ id: string; parent_id: string | null }>(
+    `SELECT id, parent_id FROM cloud_doc_folders WHERE user_id = $1`,
+    [ownerRow.user_id],
+  );
+  const childrenByParent = new Map<string, string[]>();
+  for (const row of allFolders) {
+    if (!row.parent_id) continue;
+    const list = childrenByParent.get(row.parent_id) ?? [];
+    list.push(row.id);
+    childrenByParent.set(row.parent_id, list);
+  }
+  const subtreeIds = new Set<string>([targetId]);
+  const queue = [targetId];
+  while (queue.length > 0 && subtreeIds.size < 2000) {
+    const cur = queue.shift()!;
+    for (const childId of childrenByParent.get(cur) ?? []) {
+      if (!subtreeIds.has(childId)) {
+        subtreeIds.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+  const docRows = await db.query<{ id: string }>(
+    `SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])`,
+    [ownerRow.user_id, [...subtreeIds]],
+  );
+  return docRows.map((d) => d.id);
 }
 
 export function formatCloudDocOwnerName(
   user: Pick<UserStatusRow, 'id' | 'username' | 'display_name'>,
 ): string {
   return user.display_name || user.username || user.id;
+}
+
+function pickHighestRole(a: CloudDocShareRole, b: CloudDocShareRole): CloudDocShareRole {
+  return a === 'editor' || b === 'editor' ? 'editor' : 'viewer';
+}
+
+function mergeExplicitAndExtraGrant(
+  explicit: { role: CloudDocShareRole; allowDownload: boolean; sharedTeamName: string | null } | null,
+  extra: EnterpriseCloudDocExtraGrantSingle | null,
+  explicitVia: 'doc' | 'folder',
+): {
+  role: CloudDocShareRole;
+  allowDownload: boolean;
+  sharedTeamName: string | null;
+  sharedVia: 'doc' | 'folder';
+} | null {
+  if (!explicit && !extra) return null;
+  if (explicit && !extra) {
+    return { ...explicit, sharedVia: explicitVia };
+  }
+  if (!explicit && extra) {
+    return {
+      role: extra.role,
+      allowDownload: extra.allowDownload ?? true,
+      sharedTeamName: extra.sharedTeamName ?? null,
+      sharedVia: 'doc',
+    };
+  }
+  return {
+    role: pickHighestRole(explicit!.role, extra!.role),
+    allowDownload: explicit!.allowDownload || extra!.allowDownload === true,
+    sharedTeamName: explicit!.sharedTeamName ?? extra!.sharedTeamName ?? null,
+    sharedVia: explicitVia,
+  };
+}
+
+/**
+ * Acquire FOR SHARE row locks in strict top-down parent-before-child-before-doc order
+ * (`topmost ancestor folder -> ... -> immediate parent folder -> doc`) matching Unit D's
+ * parent-first share/delete lock hierarchy. Returns `'retry'` if the doc's folder or any
+ * ancestor link mutated while locking so the caller rolls back and retries cleanly.
+ */
+export async function lockCloudDocReadAclChainInTx(
+  tx: Database,
+  docId: string,
+): Promise<'locked' | 'missing' | 'retry'> {
+  const initialDoc = await getCloudDocById(tx, docId);
+  if (!initialDoc) return 'missing';
+
+  const bottomUp: Array<{ id: string; parentId: string | null }> = [];
+  let curFolderId = initialDoc.folder_id;
+  const visited = new Set<string>();
+  while (curFolderId && !visited.has(curFolderId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
+    visited.add(curFolderId);
+    const folder = await getCloudDocFolderById(tx, initialDoc.user_id, curFolderId);
+    if (!folder) break;
+    bottomUp.push({ id: folder.id, parentId: folder.parent_id });
+    curFolderId = folder.parent_id;
+  }
+
+  for (let i = bottomUp.length - 1; i >= 0; i -= 1) {
+    const expected = bottomUp[i]!;
+    const lockedFolder = await tx.queryOne<{ id: string; user_id: string; parent_id: string | null }>(
+      `SELECT id, user_id, parent_id
+       FROM cloud_doc_folders
+       WHERE id = $1
+       FOR SHARE`,
+      [expected.id],
+    );
+    if (
+      !lockedFolder
+      || lockedFolder.user_id !== initialDoc.user_id
+      || lockedFolder.parent_id !== expected.parentId
+    ) {
+      return 'retry';
+    }
+  }
+
+  const lockedDoc = await tx.queryOne<{ id: string; user_id: string; folder_id: string | null }>(
+    `SELECT id, user_id, folder_id
+     FROM cloud_docs
+     WHERE id = $1
+     FOR SHARE`,
+    [docId],
+  );
+  if (!lockedDoc) return 'missing';
+  if (lockedDoc.user_id !== initialDoc.user_id || lockedDoc.folder_id !== initialDoc.folder_id) {
+    return 'retry';
+  }
+  return 'locked';
 }
 
 export async function resolveCloudDocAccess(
@@ -1323,49 +1480,59 @@ export async function resolveCloudDocAccess(
 
   const userTeamMap = await getUserTeamMap(db, userId);
 
+  let explicitGrant: { role: CloudDocShareRole; allowDownload: boolean; sharedTeamName: string | null } | null = null;
+  let explicitVia: 'doc' | 'folder' = 'doc';
+
   // 1. Doc-level share strictly overrides any ancestor folder share
   const docShares = await getActiveSharesByTarget(db, 'doc', doc.id);
   const docGrant = pickGrantFromShares(docShares, userId, userTeamMap);
   if (docGrant) {
-    return {
-      allowed: true,
-      isOwner: false,
-      canManageShare: false,
-      role: docGrant.role,
-      allowDownload: docGrant.allowDownload,
-      sharedVia: 'doc',
-      sharedTeamName: docGrant.sharedTeamName,
-      ownerName,
-      doc,
-    };
-  }
-
-  // 2. Walk ancestor folders (nearest folder wins, bounded by shared ACL depth cap)
-  let curFolderId = doc.folder_id;
-  const visited = new Set<string>();
-  while (curFolderId && !visited.has(curFolderId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
-    visited.add(curFolderId);
-    const folder = await getCloudDocFolderById(db, doc.user_id, curFolderId);
-    if (!folder) break;
-    const folderShares = await getActiveSharesByTarget(db, 'folder', folder.id);
-    const folderGrant = pickGrantFromShares(folderShares, userId, userTeamMap);
-    if (folderGrant) {
-      return {
-        allowed: true,
-        isOwner: false,
-        canManageShare: false,
-        role: folderGrant.role,
-        allowDownload: folderGrant.allowDownload,
-        sharedVia: 'folder',
-        sharedTeamName: folderGrant.sharedTeamName,
-        ownerName,
-        doc,
-      };
+    explicitGrant = docGrant;
+    explicitVia = 'doc';
+  } else {
+    // 2. Walk ancestor folders (nearest folder wins, bounded by shared ACL depth cap)
+    let curFolderId = doc.folder_id;
+    const visited = new Set<string>();
+    while (curFolderId && !visited.has(curFolderId) && visited.size < CLOUD_DOC_SHARE_ANCESTOR_MAX_DEPTH) {
+      visited.add(curFolderId);
+      const folder = await getCloudDocFolderById(db, doc.user_id, curFolderId);
+      if (!folder) break;
+      const folderShares = await getActiveSharesByTarget(db, 'folder', folder.id);
+      const folderGrant = pickGrantFromShares(folderShares, userId, userTeamMap);
+      if (folderGrant) {
+        explicitGrant = folderGrant;
+        explicitVia = 'folder';
+        break;
+      }
+      curFolderId = folder.parent_id;
     }
-    curFolderId = folder.parent_id;
   }
 
-  return { allowed: false, reason: 'access_denied' };
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const extraGrant = plugin?.resolveCloudDocExtraGrant
+    ? await plugin.resolveCloudDocExtraGrant(db, {
+        docId: doc.id,
+        ownerUserId: doc.user_id,
+        userId,
+      })
+    : null;
+
+  const merged = mergeExplicitAndExtraGrant(explicitGrant, extraGrant, explicitVia);
+  if (!merged) {
+    return { allowed: false, reason: 'access_denied' };
+  }
+
+  return {
+    allowed: true,
+    isOwner: false,
+    canManageShare: false,
+    role: merged.role,
+    allowDownload: merged.allowDownload,
+    sharedVia: merged.sharedVia,
+    sharedTeamName: merged.sharedTeamName,
+    ownerName,
+    doc,
+  };
 }
 
 export async function resolveCloudDocFolderAccess(
@@ -1452,7 +1619,8 @@ async function listSharedCloudItemsInternal(
 
   const userTeamMap = await getUserTeamMap(db, userId);
   const teamIds = [...userTeamMap.keys()];
-  const [directUserShares, teamShares] = await Promise.all([
+  const plugin = getLoadedEnterpriseServerPlugin();
+  const [directUserShares, teamShares, extraGrants] = await Promise.all([
     db.query<CloudDocShareRow>(
       `SELECT id, target_kind, target_id, share_mode, target_team_id, target_user_id,
               role, allow_download, created_by, created_at, updated_at, revoked_at
@@ -1469,16 +1637,38 @@ async function listSharedCloudItemsInternal(
           [teamIds],
         )
       : Promise.resolve([] as CloudDocShareRow[]),
+    plugin?.listCloudDocExtraGrants
+      ? plugin.listCloudDocExtraGrants(db, userId)
+      : Promise.resolve([] as EnterpriseCloudDocExtraGrant[]),
   ]);
 
+  const extraGrantByDocId = new Map<string, EnterpriseCloudDocExtraGrantSingle>();
+  for (const eg of extraGrants) {
+    if (!eg || !eg.docId) continue;
+    const prev = extraGrantByDocId.get(eg.docId);
+    if (!prev) {
+      extraGrantByDocId.set(eg.docId, {
+        role: eg.role,
+        allowDownload: eg.allowDownload,
+        sharedTeamName: eg.sharedTeamName,
+      });
+    } else {
+      extraGrantByDocId.set(eg.docId, {
+        role: pickHighestRole(prev.role, eg.role),
+        allowDownload: (prev.allowDownload ?? true) || (eg.allowDownload ?? true),
+        sharedTeamName: prev.sharedTeamName ?? eg.sharedTeamName ?? null,
+      });
+    }
+  }
+
   const relevantShares = [...directUserShares, ...teamShares];
-  if (relevantShares.length === 0) {
+  if (relevantShares.length === 0 && extraGrantByDocId.size === 0) {
     return { sharedFolders: [], sharedDocs: [], ownerFolderMapsByOwner: new Map() };
   }
 
   const sharesByTargetKey = new Map<string, CloudDocShareRow[]>();
   const directFolderIds = new Set<string>();
-  const directDocIds = new Set<string>();
+  const directDocIds = new Set<string>(extraGrantByDocId.keys());
   for (const s of relevantShares) {
     const key = `${s.target_kind}:${s.target_id}`;
     const list = sharesByTargetKey.get(key) ?? [];
@@ -1612,7 +1802,12 @@ async function listSharedCloudItemsInternal(
     for (const d of dRows) {
       const docGrant = pickGrantFromShares(sharesByTargetKey.get(`doc:${d.id}`) ?? [], userId, userTeamMap);
       const folderGrant = d.folder_id ? resolveFolderGrantFromLoaded(d.folder_id) : null;
-      const effectiveGrant = docGrant ?? folderGrant;
+      const extraGrant = extraGrantByDocId.get(d.id) ?? null;
+      const effectiveGrant = mergeExplicitAndExtraGrant(
+        docGrant ?? folderGrant,
+        extraGrant,
+        docGrant ? 'doc' : 'folder',
+      );
       if (!effectiveGrant) continue;
       const folderName = d.folder_id ? (fById.get(d.folder_id)?.name ?? null) : null;
       const ancestorExcluded = d.folder_id
@@ -1624,7 +1819,7 @@ async function listSharedCloudItemsInternal(
         allowDownload: effectiveGrant.allowDownload,
         ownerName,
         ownerUsername,
-        sharedVia: docGrant ? 'doc' : 'folder',
+        sharedVia: effectiveGrant.sharedVia,
         sharedTeamName: effectiveGrant.sharedTeamName,
         folderName,
         aiAncestorExcluded: ancestorExcluded,

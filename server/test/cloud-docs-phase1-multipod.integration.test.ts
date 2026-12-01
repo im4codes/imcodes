@@ -15,6 +15,9 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createUser } from '../src/db/queries.js';
 import {
+  createCloudDocFolder,
+  deleteCloudDocFolderTree,
+  deleteCloudDocRecord,
   insertCloudDoc,
   setCloudDocWopiDbLocksReady,
   upsertCloudDocShare,
@@ -67,7 +70,7 @@ async function attachPodHttpAndWs(
   wsBase: string;
   close: () => Promise<void>;
 }> {
-  const app = buildApp(env, { cloudDocStorage: storage });
+  const app = buildApp(env, { cloudDocStorage: storage, globalTaskHub: hub });
   const wss = createServerWebSocketServer();
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -643,7 +646,7 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
       expect(caughtUpState.docVersion).toBe(2);
       expect(caughtUpState.contentSha256).toBe(updatedSha256);
 
-      // 4. Revoke Bob's share BEFORE a second real PG LISTEN disconnect -> reconnect MUST close Bob's socket 4003 with zero extra DOC_RESYNC!
+      // 4. Revoke Bob's share BEFORE a second real PG LISTEN disconnect -> reconnect MUST emit CLOUD_DOC_ACCESS_CHANGED (keeping WS open) with zero extra DOC_RESYNC!
       const resyncBeforeRevoke = bobFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC).length;
       await adminDb.execute(`UPDATE cloud_doc_shares SET revoked_at = $1 WHERE id = $2`, [Date.now(), share.id]);
 
@@ -658,13 +661,713 @@ describe('Phase 1 Multi-Pod PostgreSQL Integration', () => {
         await adminDb.queryOne('SELECT pg_terminate_backend($1)', [row.pid]).catch(() => {});
       }
 
-      expect(await bobClosePromise).toBe(4003);
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === docId
+          && f.allowed === false
+          && f.reason === 'share_revoked',
+        )).toBe(true);
+      }, { timeout: 10_000 });
+      expect(bobWs.readyState).toBe(WebSocket.OPEN);
       expect(bobFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC).length).toBe(resyncBeforeRevoke);
+      bobWs.close();
+      await bobClosePromise;
     } finally {
       await podA.close();
       await podB.close();
       await hubA.stop();
       await hubB.stop();
     }
+  }, 30_000);
+
+  it('CE-3 two-PG-connection lock fence: share downgrade/revoke waits for subscribe FOR SHARE across direct doc & nested ancestor folders (and never commits edit after ACL commit)', async () => {
+    const url = process.env.TEST_DATABASE_URL!;
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const bytes = await buildBlankDocumentBytes('.docx');
+
+    // Create sibling doc_b (stays editor), direct-shared doc_direct, reverse-case doc_reverse,
+    // and nested folder hierarchy rootFolder -> childFolder -> doc_nested (rootFolder shared as editor).
+    const rootFolder = await createCloudDocFolder(adminDb, { userId: 'mp-owner', name: `Root_${suffix}` });
+    const childFolder = await createCloudDocFolder(adminDb, { userId: 'mp-owner', name: `Child_${suffix}`, parentId: rootFolder.id });
+
+    const docSibling = `cdoc_sib_${suffix}`;
+    const docDirect = `cdoc_dir_${suffix}`;
+    const docReverse = `cdoc_rev_${suffix}`;
+    const docNested = `cdoc_nst_${suffix}`;
+
+    for (const [id, folderId, name] of [
+      [docSibling, null, 'Sibling.docx'],
+      [docDirect, null, 'Direct.docx'],
+      [docReverse, null, 'Reverse.docx'],
+      [docNested, childFolder.id, 'Nested.docx'],
+    ] as const) {
+      const storageKey = buildCloudDocStorageKey('mp-owner', id, 1);
+      const written = await storage.write(storageKey, bytes);
+      await insertCloudDoc(adminDb, {
+        id,
+        userId: 'mp-owner',
+        folderId,
+        name,
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: written.sizeBytes,
+        contentSha256: written.sha256,
+        storageKey,
+      });
+    }
+
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'doc',
+      targetId: docSibling,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'editor',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'doc',
+      targetId: docDirect,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'editor',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'doc',
+      targetId: docReverse,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'editor',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+    const rootFolderShare = await upsertCloudDocShare(adminDb, {
+      targetKind: 'folder',
+      targetId: rootFolder.id,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'editor',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+
+    // Build two distinct PG-backed Database handles with optional pre/post-COMMIT hooks on real PoolClients.
+    let subPreCommitHook: ((docId: string) => Promise<void>) | null = null;
+    let onSubTxCommitted: ((docId: string) => void) | null = null;
+    let writePreCommitHook: (() => Promise<void>) | null = null;
+    let onWriteTxCommitted: (() => void) | null = null;
+
+    const gatedDbA: Database = {
+      hasPool: dbA.hasPool.bind(dbA),
+      isDedicatedConnection: dbA.isDedicatedConnection.bind(dbA),
+      query: dbA.query.bind(dbA),
+      queryOne: dbA.queryOne.bind(dbA),
+      execute: dbA.execute.bind(dbA),
+      exec: dbA.exec.bind(dbA),
+      withConnection: dbA.withConnection.bind(dbA),
+      close: dbA.close.bind(dbA),
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        let touchedDocId: string | null = null;
+        const result = await dbA.transaction(async (realTx) => {
+          const wrappedTx: Database = {
+            hasPool: realTx.hasPool.bind(realTx),
+            isDedicatedConnection: realTx.isDedicatedConnection.bind(realTx),
+            query: realTx.query.bind(realTx),
+            queryOne: realTx.queryOne.bind(realTx),
+            exec: realTx.exec.bind(realTx),
+            withConnection: realTx.withConnection.bind(realTx),
+            close: realTx.close.bind(realTx),
+            async execute(sql: string, params: unknown[] = []) {
+              if (sql.includes('INSERT INTO cloud_doc_live_sockets') && typeof params[0] === 'string') {
+                touchedDocId = params[0];
+              }
+              return realTx.execute(sql, params);
+            },
+            async transaction<R>(nestedFn: (ntx: Database) => Promise<R>): Promise<R> {
+              return nestedFn(wrappedTx);
+            },
+          } as unknown as Database;
+          const inner = await fn(wrappedTx);
+          if (touchedDocId && subPreCommitHook) {
+            await subPreCommitHook(touchedDocId);
+          }
+          return inner;
+        });
+        if (touchedDocId && onSubTxCommitted) {
+          onSubTxCommitted(touchedDocId);
+        }
+        return result;
+      },
+    } as unknown as Database;
+
+    const gatedDbB: Database = {
+      hasPool: dbB.hasPool.bind(dbB),
+      isDedicatedConnection: dbB.isDedicatedConnection.bind(dbB),
+      query: dbB.query.bind(dbB),
+      queryOne: dbB.queryOne.bind(dbB),
+      execute: dbB.execute.bind(dbB),
+      exec: dbB.exec.bind(dbB),
+      withConnection: dbB.withConnection.bind(dbB),
+      close: dbB.close.bind(dbB),
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        let touchedShares = false;
+        const result = await dbB.transaction(async (realTx) => {
+          const wrappedTx: Database = {
+            hasPool: realTx.hasPool.bind(realTx),
+            isDedicatedConnection: realTx.isDedicatedConnection.bind(realTx),
+            query: realTx.query.bind(realTx),
+            queryOne: realTx.queryOne.bind(realTx),
+            exec: realTx.exec.bind(realTx),
+            withConnection: realTx.withConnection.bind(realTx),
+            close: realTx.close.bind(realTx),
+            async execute(sql: string, params: unknown[] = []) {
+              if (sql.includes('cloud_doc_shares')) {
+                touchedShares = true;
+              }
+              return realTx.execute(sql, params);
+            },
+            async transaction<R>(nestedFn: (ntx: Database) => Promise<R>): Promise<R> {
+              return nestedFn(wrappedTx);
+            },
+          } as unknown as Database;
+          const inner = await fn(wrappedTx);
+          if (touchedShares && writePreCommitHook) {
+            await writePreCommitHook();
+          }
+          return inner;
+        });
+        if (touchedShares && onWriteTxCommitted) {
+          onWriteTxCommitted();
+        }
+        return result;
+      },
+    } as unknown as Database;
+
+    const hubA = new GlobalTaskHub();
+    const hubB = new GlobalTaskHub();
+    await hubA.start(url, gatedDbA);
+    await hubB.start(url, gatedDbB);
+    const podA = await attachPodHttpAndWs(gatedDbA, makeEnv(gatedDbA), storage, hubA);
+    const podB = await attachPodHttpAndWs(gatedDbB, makeEnv(gatedDbB), storage, hubB);
+
+    // Delay cross-pod notifications from Pod B -> Pod A until test releases them explicitly.
+    let notifyGate: Promise<void> | null = null;
+    const origHubBNotify = hubB.notifyCloudDocAccessChanged.bind(hubB);
+    hubB.notifyCloudDocAccessChanged = async (dbArg, docIds) => {
+      if (notifyGate) {
+        await notifyGate;
+      }
+      return origHubBNotify(dbArg, docIds);
+    };
+
+    const releaseOnTeardown: Array<() => void> = [];
+    let bobWsRef: WebSocket | null = null;
+    try {
+      const gtRes = await fetch(`${podA.baseUrl}${GLOBAL_TASK_TICKET_PATH}`, {
+        method: 'POST',
+        headers: bearer('mp-bob'),
+      });
+      const { ticket: gtTicket } = (await gtRes.json()) as { ticket: string };
+      const bobFrames: Array<Record<string, unknown>> = [];
+      const bobWs = new WebSocket(`${podA.wsBase}${GLOBAL_TASK_WS_PATH}?ticket=${encodeURIComponent(gtTicket)}`, {
+        origin: 'https://app.im.codes',
+      });
+      bobWsRef = bobWs;
+      bobWs.on('error', () => {});
+      await new Promise<void>((r) => bobWs.once('open', () => r()));
+      bobWs.on('message', (d) => {
+        try { bobFrames.push(JSON.parse(String(d)) as Record<string, unknown>); } catch { /* ignore */ }
+      });
+
+      // Baseline subscribe sibling doc_b
+      bobWs.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId: docSibling, mode: 'edit', editorGeneration: 1 }));
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK && f.docId === docSibling)).toBe(true);
+      });
+
+      const events: string[] = [];
+
+      // ── Case 1: Direct doc subscribe holds FOR SHARE after final ACL read & BEFORE COMMIT; Connection 2 downgrade waits on PG lock ──
+      let enterBarrier1!: () => void;
+      const enteredBarrier1 = new Promise<void>((r) => { enterBarrier1 = r; });
+      let releaseSubCommit1!: () => void;
+      const subCommitGate1 = new Promise<void>((r) => { releaseSubCommit1 = r; });
+      releaseOnTeardown.push(releaseSubCommit1);
+      let releaseNotify1!: () => void;
+      notifyGate = new Promise<void>((r) => { releaseNotify1 = r; });
+      releaseOnTeardown.push(releaseNotify1);
+
+      subPreCommitHook = async (docId) => {
+        if (docId === docDirect) {
+          events.push('sub1:post_final_acl_pre_commit');
+          enterBarrier1();
+          await subCommitGate1;
+        }
+      };
+      onSubTxCommitted = (docId) => {
+        if (docId === docDirect) {
+          events.push('sub1:tx_committed');
+        }
+      };
+
+      bobWs.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId: docDirect, mode: 'edit', editorGeneration: 1 }));
+      await enteredBarrier1;
+
+      // While Connection 1 is paused before COMMIT, live_sockets MUST NOT have committed docDirect yet.
+      const preCommitRows1 = await adminDb.query<{ doc_id: string }>(
+        'SELECT doc_id FROM cloud_doc_live_sockets WHERE doc_id = $1',
+        [docDirect],
+      );
+      expect(preCommitRows1).toHaveLength(0);
+
+      // Connection 2 concurrently downgrades docDirect -> viewer.
+      let write1TxCommitted = false;
+      let markWrite1Committed!: () => void;
+      const write1TxCommittedPromise = new Promise<void>((r) => { markWrite1Committed = r; });
+      onWriteTxCommitted = () => {
+        write1TxCommitted = true;
+        events.push('write1:committed');
+        markWrite1Committed();
+      };
+      const write1Promise = podB.app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: docDirect,
+          shareMode: 'user',
+          targetUserId: 'mp-bob',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+
+      // Wait briefly and prove PostgreSQL FOR UPDATE on Connection 2 is blocked by Connection 1's FOR SHARE!
+      await new Promise((r) => setTimeout(r, 150));
+      expect(write1TxCommitted).toBe(false);
+      const midShare1 = await adminDb.queryOne<{ role: string }>(
+        `SELECT role FROM cloud_doc_shares WHERE target_kind = 'doc' AND target_id = $1 AND revoked_at IS NULL`,
+        [docDirect],
+      );
+      expect(midShare1?.role).toBe('editor');
+
+      // Release Connection 1 COMMIT -> sub commits BEFORE write1 commits!
+      events.push('sub1:releasing_commit');
+      releaseSubCommit1();
+      await write1TxCommittedPromise;
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK && f.docId === docDirect)).toBe(true);
+      });
+      onSubTxCommitted = null;
+      onWriteTxCommitted = null;
+      subPreCommitHook = null;
+
+      expect(events.indexOf('sub1:tx_committed')).toBeGreaterThan(-1);
+      expect(events.indexOf('write1:committed')).toBeGreaterThan(-1);
+      expect(events.indexOf('sub1:tx_committed')).toBeLessThan(events.indexOf('write1:committed'));
+
+      // Now release delayed PG notification -> write1 HTTP finishes and docDirect downgrades on Bob's WS.
+      releaseNotify1();
+      notifyGate = null;
+      const write1Res = await write1Promise;
+      expect(write1Res.status).toBe(201);
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === docDirect
+          && f.allowed === true
+          && f.role === 'viewer'
+          && f.reason === 'role_downgraded',
+        )).toBe(true);
+      }, { timeout: 10_000 });
+      const liveDirectAfter1 = await adminDb.queryOne<{ mode: string }>(
+        'SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1',
+        [docDirect],
+      );
+      expect(liveDirectAfter1?.mode).toBe('view');
+
+      // ── Case 2: Nested ancestor folder share (rootFolder -> childFolder -> docNested) holds FOR SHARE on rootFolder; revoke rootFolder waits on PG lock ──
+      let enterBarrier2!: () => void;
+      const enteredBarrier2 = new Promise<void>((r) => { enterBarrier2 = r; });
+      let releaseSubCommit2!: () => void;
+      const subCommitGate2 = new Promise<void>((r) => { releaseSubCommit2 = r; });
+      releaseOnTeardown.push(releaseSubCommit2);
+      let releaseNotify2!: () => void;
+      notifyGate = new Promise<void>((r) => { releaseNotify2 = r; });
+      releaseOnTeardown.push(releaseNotify2);
+      const events2: string[] = [];
+
+      subPreCommitHook = async (docId) => {
+        if (docId === docNested) {
+          events2.push('sub2:post_final_acl_pre_commit');
+          enterBarrier2();
+          await subCommitGate2;
+        }
+      };
+      onSubTxCommitted = (docId) => {
+        if (docId === docNested) {
+          events2.push('sub2:tx_committed');
+        }
+      };
+
+      bobWs.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId: docNested, mode: 'edit', editorGeneration: 1 }));
+      await enteredBarrier2;
+
+      let write2TxCommitted = false;
+      let markWrite2Committed!: () => void;
+      const write2TxCommittedPromise = new Promise<void>((r) => { markWrite2Committed = r; });
+      onWriteTxCommitted = () => {
+        write2TxCommitted = true;
+        events2.push('write2:committed');
+        markWrite2Committed();
+      };
+      const write2Promise = podB.app.request(`/api/cloud-docs/shares/${rootFolderShare.id}`, {
+        method: 'DELETE',
+        headers: bearer('mp-owner'),
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(write2TxCommitted).toBe(false);
+      const midFolderShare = await adminDb.queryOne<{ revoked_at: number | null }>(
+        'SELECT revoked_at FROM cloud_doc_shares WHERE id = $1',
+        [rootFolderShare.id],
+      );
+      expect(midFolderShare?.revoked_at).toBeNull();
+
+      releaseSubCommit2();
+      await write2TxCommittedPromise;
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK && f.docId === docNested)).toBe(true);
+      });
+      onSubTxCommitted = null;
+      onWriteTxCommitted = null;
+      subPreCommitHook = null;
+
+      expect(events2.indexOf('sub2:tx_committed')).toBeGreaterThan(-1);
+      expect(events2.indexOf('write2:committed')).toBeGreaterThan(-1);
+      expect(events2.indexOf('sub2:tx_committed')).toBeLessThan(events2.indexOf('write2:committed'));
+
+      releaseNotify2();
+      notifyGate = null;
+      const write2Res = await write2Promise;
+      expect(write2Res.status).toBe(200);
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === docNested
+          && f.allowed === false
+          && f.reason === 'share_revoked',
+        )).toBe(true);
+      }, { timeout: 10_000 });
+      const liveNestedRows = await adminDb.query<{ doc_id: string }>(
+        'SELECT doc_id FROM cloud_doc_live_sockets WHERE doc_id = $1',
+        [docNested],
+      );
+      expect(liveNestedRows).toHaveLength(0);
+
+      // ── Case 3: Reverse race — share downgrade holds FOR UPDATE before COMMIT while subscribe starts; notify suppressed/delayed -> ZERO edit ever committed or ACKed ──
+      let enterWriteBarrier3!: () => void;
+      const enteredWriteBarrier3 = new Promise<void>((r) => { enterWriteBarrier3 = r; });
+      let releaseWriteCommit3!: () => void;
+      const writeCommitGate3 = new Promise<void>((r) => { releaseWriteCommit3 = r; });
+      releaseOnTeardown.push(releaseWriteCommit3);
+      let releaseNotify3!: () => void;
+      notifyGate = new Promise<void>((r) => { releaseNotify3 = r; });
+      releaseOnTeardown.push(releaseNotify3);
+
+      let markWrite3Committed!: () => void;
+      const write3TxCommittedPromise = new Promise<void>((r) => { markWrite3Committed = r; });
+      onWriteTxCommitted = () => {
+        markWrite3Committed();
+      };
+      writePreCommitHook = async () => {
+        enterWriteBarrier3();
+        await writeCommitGate3;
+      };
+
+      const write3Promise = podB.app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: { ...bearer('mp-owner'), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: docReverse,
+          shareMode: 'user',
+          targetUserId: 'mp-bob',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      await enteredWriteBarrier3;
+
+      bobWs.send(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE, docId: docReverse, mode: 'edit', editorGeneration: 1 }));
+      await new Promise((r) => setTimeout(r, 150));
+      // Subscribe MUST be blocked waiting on Connection 2's FOR UPDATE lock: no ACK, no access_changed, no live_socket row!
+      expect(bobFrames.some((f) => f.docId === docReverse)).toBe(false);
+      expect(await adminDb.query('SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1', [docReverse])).toHaveLength(0);
+
+      // Commit viewer downgrade while notification stays blocked -> subscribe unblocks, reads committed viewer, NEVER writes edit or ACKs edit!
+      releaseWriteCommit3();
+      await write3TxCommittedPromise;
+      onWriteTxCommitted = null;
+      writePreCommitHook = null;
+
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === docReverse
+          && f.allowed === true
+          && f.role === 'viewer'
+          && f.reason === 'role_downgraded',
+        )).toBe(true);
+      }, { timeout: 10_000 });
+      expect(bobFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK && f.docId === docReverse)).toBe(false);
+      const liveRevAfter3 = await adminDb.queryOne<{ mode: string }>(
+        'SELECT mode FROM cloud_doc_live_sockets WHERE doc_id = $1',
+        [docReverse],
+      );
+      expect(liveRevAfter3?.mode).toBe('view');
+      releaseNotify3();
+      notifyGate = null;
+      const write3Res = await write3Promise;
+      expect(write3Res.status).toBe(201);
+
+      // Sibling docSibling on the SAME WS MUST still receive live updates cleanly!
+      await hubA.notifyCloudDocUpdated(gatedDbA, {
+        docId: docSibling,
+        docVersion: 2,
+        saveSeq: 3,
+        contentSha256: 'sha-sibling-alive',
+      });
+      await vi.waitFor(() => {
+        expect(bobFrames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED
+          && f.docId === docSibling
+          && f.saveSeq === 3,
+        )).toBe(true);
+      });
+
+      bobWs.close();
+    } finally {
+      for (const rel of releaseOnTeardown) {
+        try { rel(); } catch { /* ignore */ }
+      }
+      notifyGate = null;
+      subPreCommitHook = null;
+      onSubTxCommitted = null;
+      writePreCommitHook = null;
+      onWriteTxCommitted = null;
+      try { bobWsRef?.close(); } catch { /* ignore */ }
+      await podA.close();
+      await podB.close();
+      await hubA.stop();
+      await hubB.stop();
+    }
+  }, 30_000);
+
+  it('concurrent deleteCloudDocFolderTree and shared child deleteCloudDocRecord on two PG connections never deadlock (40P01) and clean up shares consistently', async () => {
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const bytes = await buildBlankDocumentBytes('.docx');
+
+    // Helper: wrap db.transaction to pause inside a real PG PoolClient right after matching execute() + COMMIT fence.
+    const withPostShareDeletePause = (
+      baseDb: Database,
+      shouldPauseSql: (sql: string) => boolean,
+      onEntered: () => void,
+      gate: Promise<void>,
+    ): Database => ({
+      hasPool: baseDb.hasPool.bind(baseDb),
+      isDedicatedConnection: baseDb.isDedicatedConnection.bind(baseDb),
+      query: baseDb.query.bind(baseDb),
+      queryOne: baseDb.queryOne.bind(baseDb),
+      execute: baseDb.execute.bind(baseDb),
+      exec: baseDb.exec.bind(baseDb),
+      withConnection: baseDb.withConnection.bind(baseDb),
+      close: baseDb.close.bind(baseDb),
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        return baseDb.transaction(async (realTx) => {
+          const wrappedTx: Database = {
+            hasPool: realTx.hasPool.bind(realTx),
+            isDedicatedConnection: realTx.isDedicatedConnection.bind(realTx),
+            query: realTx.query.bind(realTx),
+            queryOne: realTx.queryOne.bind(realTx),
+            exec: realTx.exec.bind(realTx),
+            withConnection: realTx.withConnection.bind(realTx),
+            close: realTx.close.bind(realTx),
+            async execute(sql: string, params: unknown[] = []) {
+              const res = await realTx.execute(sql, params);
+              if (shouldPauseSql(sql)) {
+                onEntered();
+                await gate;
+              }
+              return res;
+            },
+            async transaction<R>(nestedFn: (ntx: Database) => Promise<R>): Promise<R> {
+              return nestedFn(wrappedTx);
+            },
+          } as unknown as Database;
+          return fn(wrappedTx);
+        });
+      },
+    } as unknown as Database);
+
+    // ── Direction A: Folder delete holds share lock (after DELETE FROM cloud_doc_shares, BEFORE DELETE FROM cloud_docs / COMMIT) while child doc delete runs on Connection 2 ──
+    const rootA = await createCloudDocFolder(adminDb, { userId: 'mp-owner', name: `DelRootA_${suffix}` });
+    const childA = await createCloudDocFolder(adminDb, { userId: 'mp-owner', name: `DelChildA_${suffix}`, parentId: rootA.id });
+    const docA1 = `cdoc_del_a1_${suffix}`;
+    const docA2 = `cdoc_del_a2_${suffix}`;
+    for (const id of [docA1, docA2]) {
+      const storageKey = buildCloudDocStorageKey('mp-owner', id, 1);
+      const written = await storage.write(storageKey, bytes);
+      await insertCloudDoc(adminDb, {
+        id,
+        userId: 'mp-owner',
+        folderId: childA.id,
+        name: `${id}.docx`,
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: written.sizeBytes,
+        contentSha256: written.sha256,
+        storageKey,
+      });
+    }
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'doc',
+      targetId: docA1,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'editor',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'folder',
+      targetId: rootA.id,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'viewer',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+
+    let folderEnteredPauseA!: () => void;
+    const folderPausedA = new Promise<void>((r) => { folderEnteredPauseA = r; });
+    let releaseFolderA!: () => void;
+    const folderGateA = new Promise<void>((r) => { releaseFolderA = r; });
+
+    let docSettledA = false;
+    let docDeletePromiseA!: Promise<Awaited<ReturnType<typeof deleteCloudDocRecord>>>;
+    try {
+      const pausedFolderDbA = withPostShareDeletePause(
+        dbA,
+        (sql) => sql.includes("DELETE FROM cloud_doc_shares WHERE target_kind = 'doc'"),
+        () => folderEnteredPauseA(),
+        folderGateA,
+      );
+      const folderDeletePromiseA = deleteCloudDocFolderTree(pausedFolderDbA, 'mp-owner', rootA.id);
+      await folderPausedA;
+
+      docDeletePromiseA = deleteCloudDocRecord(dbB, docA1, 'mp-owner').then((res) => {
+        docSettledA = true;
+        return res;
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(docSettledA).toBe(false);
+
+      releaseFolderA();
+      const [folderResA, docResA] = await Promise.all([folderDeletePromiseA, docDeletePromiseA]);
+      expect(folderResA?.deletedFolderIds).toEqual(expect.arrayContaining([rootA.id, childA.id]));
+      expect(docResA).toBeNull();
+    } finally {
+      releaseFolderA();
+    }
+
+    expect(await adminDb.query('SELECT id FROM cloud_docs WHERE id = ANY($1::text[])', [[docA1, docA2]])).toHaveLength(0);
+    expect(await adminDb.query('SELECT id FROM cloud_doc_folders WHERE id = ANY($1::text[])', [[rootA.id, childA.id]])).toHaveLength(0);
+    expect(await adminDb.query(
+      "SELECT id FROM cloud_doc_shares WHERE (target_kind = 'doc' AND target_id = ANY($1::text[])) OR (target_kind = 'folder' AND target_id = ANY($2::text[]))",
+      [[docA1, docA2], [rootA.id, childA.id]],
+    )).toHaveLength(0);
+
+    // ── Direction B (exact Cx1 deadlock reproducer): child doc delete pauses holding cloud_docs + cloud_doc_shares row locks BEFORE COMMIT while folder tree delete runs on Connection 1 ──
+    const rootB = await createCloudDocFolder(adminDb, { userId: 'mp-owner', name: `DelRootB_${suffix}` });
+    const childB = await createCloudDocFolder(adminDb, { userId: 'mp-owner', name: `DelChildB_${suffix}`, parentId: rootB.id });
+    const docB1 = `cdoc_del_b1_${suffix}`;
+    const docB2 = `cdoc_del_b2_${suffix}`;
+    for (const id of [docB1, docB2]) {
+      const storageKey = buildCloudDocStorageKey('mp-owner', id, 1);
+      const written = await storage.write(storageKey, bytes);
+      await insertCloudDoc(adminDb, {
+        id,
+        userId: 'mp-owner',
+        folderId: childB.id,
+        name: `${id}.docx`,
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: written.sizeBytes,
+        contentSha256: written.sha256,
+        storageKey,
+      });
+    }
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'doc',
+      targetId: docB1,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'editor',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+    await upsertCloudDocShare(adminDb, {
+      targetKind: 'folder',
+      targetId: rootB.id,
+      shareMode: 'user',
+      targetUserId: 'mp-bob',
+      role: 'viewer',
+      allowDownload: true,
+      createdBy: 'mp-owner',
+    });
+
+    let docEnteredPauseB!: () => void;
+    const docPausedB = new Promise<void>((r) => { docEnteredPauseB = r; });
+    let releaseDocB!: () => void;
+    const docGateB = new Promise<void>((r) => { releaseDocB = r; });
+
+    let folderSettledB = false;
+    let folderDeletePromiseB!: Promise<Awaited<ReturnType<typeof deleteCloudDocFolderTree>>>;
+    try {
+      const pausedDocDbB = withPostShareDeletePause(
+        dbB,
+        (sql) => sql.includes("DELETE FROM cloud_doc_shares WHERE target_kind = 'doc'"),
+        () => docEnteredPauseB(),
+        docGateB,
+      );
+      const docDeletePromiseB = deleteCloudDocRecord(pausedDocDbB, docB1, 'mp-owner');
+      await docPausedB;
+
+      folderDeletePromiseB = deleteCloudDocFolderTree(dbA, 'mp-owner', rootB.id).then((res) => {
+        folderSettledB = true;
+        return res;
+      });
+      // Folder tree delete MUST block on cloud_docs FOR UPDATE (before touching cloud_doc_shares), with zero 40P01 deadlock!
+      await new Promise((r) => setTimeout(r, 150));
+      expect(folderSettledB).toBe(false);
+
+      releaseDocB();
+      const [docResB, folderResB] = await Promise.all([docDeletePromiseB, folderDeletePromiseB]);
+      expect(docResB?.id).toBe(docB1);
+      expect(folderResB?.deletedFolderIds).toEqual(expect.arrayContaining([rootB.id, childB.id]));
+    } finally {
+      releaseDocB();
+    }
+
+    expect(await adminDb.query('SELECT id FROM cloud_docs WHERE id = ANY($1::text[])', [[docB1, docB2]])).toHaveLength(0);
+    expect(await adminDb.query('SELECT id FROM cloud_doc_folders WHERE id = ANY($1::text[])', [[rootB.id, childB.id]])).toHaveLength(0);
+    expect(await adminDb.query(
+      "SELECT id FROM cloud_doc_shares WHERE (target_kind = 'doc' AND target_id = ANY($1::text[])) OR (target_kind = 'folder' AND target_id = ANY($2::text[]))",
+      [[docB1, docB2], [rootB.id, childB.id]],
+    )).toHaveLength(0);
   }, 30_000);
 });

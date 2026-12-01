@@ -36,6 +36,7 @@ import {
   findCloudDocLiveOpByOpId,
   getCloudDocEditorSessionById,
   listActiveCloudDocEditorSessions,
+  lockCloudDocReadAclChainInTx,
   markDispatchedCloudDocLiveOpOutcomeUnknownCas,
   parseCloudDocVersion,
   rejectCloudDocLiveOpCas,
@@ -45,6 +46,7 @@ import {
 import {
   CLOUD_DOC_LIVE_OP_ACK_TIMEOUT_MS,
   CLOUD_DOC_LIVE_OP_SWEEP_INTERVAL_MS,
+  type CloudDocShareRole,
 } from '../../../shared/cloud-docs.js';
 import {
   buildExpiredOpResultJson,
@@ -67,6 +69,7 @@ interface CloudDocSubMeta {
   editorRoomId: string | null;
   engine: string | null;
   mode: string | null;
+  role: CloudDocShareRole | null;
 }
 
 interface ClientServerAccessEntry {
@@ -107,6 +110,8 @@ interface ClientSubscription {
   mutedProjectKeys: Set<string>;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   docSubs: Map<string, CloudDocSubMeta>;
+  docSubSeq: Map<string, number>;
+  docSubMutations: Map<string, Promise<void>>;
 }
 
 interface VerifiedRecipientAccess {
@@ -337,8 +342,13 @@ type GlobalTaskNotifyEnvelope =
     status: string;
     ts: number;
   }
+  | { kind: 'cloud_doc_access_changed'; docIds: string[]; ts: number }
   | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
+export const CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS = 60_000;
+export const CLOUD_DOC_ACCESS_REVALIDATE_INTERVAL_MS = 30_000;
+export const CLOUD_DOC_ACCESS_REVALIDATE_TIMEOUT_MS = 10_000;
+const CLOUD_DOC_REVALIDATE_CONCURRENCY = 8;
 const RECONNECT_INITIAL_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 const MAX_MUTED_IDS = 1000;
@@ -394,6 +404,25 @@ function safeSendWs(ws: WebSocket, frame: GlobalTaskServerFrame): void {
   }
 }
 
+class DocSubscribeRetryTxError extends Error {
+  constructor() {
+    super('doc_subscribe_retry_tx');
+  }
+}
+
+class DocSubscribeAbortTxError extends Error {
+  constructor() {
+    super('doc_subscribe_abort_tx');
+  }
+}
+
+async function runCloudDocSubInTx<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
+  if (typeof db.transaction === 'function') {
+    return db.transaction(fn);
+  }
+  return fn(db);
+}
+
 export class GlobalTaskHub {
   private clients = new Map<WebSocket, ClientSubscription>();
   private docWsClients = new Map<WebSocket, DocWsSubscription>();
@@ -406,6 +435,12 @@ export class GlobalTaskHub {
   } | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private liveOpSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private cloudDocRevalidateTimer: ReturnType<typeof setInterval> | null = null;
+  private cloudDocRevalidateIntervalMs = CLOUD_DOC_ACCESS_REVALIDATE_INTERVAL_MS;
+  private cloudDocRevalidateTimeoutMs = CLOUD_DOC_ACCESS_REVALIDATE_TIMEOUT_MS;
+  private inFlightDocRevalidations = new Map<string, Promise<unknown>>();
+  private cloudDocAclEpoch = new Map<string, number>();
+  private globalCloudDocAclEpoch = 0;
   private liveOpConfig: {
     db: Database;
     storage: CloudDocStorage;
@@ -462,6 +497,91 @@ export class GlobalTaskHub {
     this.liveOpSweepTimer.unref?.();
   }
 
+  private bumpCloudDocAclEpoch(docIds?: readonly string[]): void {
+    if (!docIds || docIds.length === 0) {
+      this.globalCloudDocAclEpoch += 1;
+      return;
+    }
+    for (const rawId of docIds) {
+      const id = rawId.trim();
+      if (!id) continue;
+      this.cloudDocAclEpoch.set(id, (this.cloudDocAclEpoch.get(id) ?? 0) + 1);
+    }
+  }
+
+  private getCloudDocAclEpochKey(docId: string): string {
+    return `${this.globalCloudDocAclEpoch}:${this.cloudDocAclEpoch.get(docId) ?? 0}`;
+  }
+
+  private serializeCloudDocAccessChangedChunks(docIds: readonly string[], ts: number): string[] {
+    const chunks: string[] = [];
+    let current: string[] = [];
+    for (const id of docIds) {
+      const candidate = [...current, id];
+      const payload = JSON.stringify({
+        kind: 'cloud_doc_access_changed',
+        docIds: candidate,
+        ts,
+      } satisfies Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_access_changed' }>);
+      if (Buffer.byteLength(payload, 'utf8') <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
+        current = candidate;
+        continue;
+      }
+      if (current.length > 0) {
+        chunks.push(JSON.stringify({
+          kind: 'cloud_doc_access_changed',
+          docIds: current,
+          ts,
+        } satisfies Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_access_changed' }>));
+        current = [];
+      }
+      const singlePayload = JSON.stringify({
+        kind: 'cloud_doc_access_changed',
+        docIds: [id],
+        ts,
+      } satisfies Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_access_changed' }>);
+      if (Buffer.byteLength(singlePayload, 'utf8') <= GLOBAL_TASK_PG_NOTIFY_MAX_BYTES) {
+        current = [id];
+      }
+    }
+    if (current.length > 0) {
+      chunks.push(JSON.stringify({
+        kind: 'cloud_doc_access_changed',
+        docIds: current,
+        ts,
+      } satisfies Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_doc_access_changed' }>));
+    }
+    return chunks;
+  }
+
+  private startCloudDocRevalidateTimer(): void {
+    if (this.cloudDocRevalidateTimer) return;
+    this.cloudDocRevalidateTimer = setInterval(() => {
+      void this.revalidateCloudDocSubscribers(undefined, undefined, { skipInFlight: true }).catch((err) => {
+        logger.warn({ err }, 'Cloud doc periodic access revalidation failed');
+      });
+    }, this.cloudDocRevalidateIntervalMs);
+    this.cloudDocRevalidateTimer.unref?.();
+  }
+
+  /** Test/runtime override bounded by CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS (<= 60s). */
+  setCloudDocAccessRevalidateIntervalMs(intervalMs: number): void {
+    const bounded = Math.max(25, Math.min(CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS, Math.trunc(intervalMs)));
+    this.cloudDocRevalidateIntervalMs = bounded;
+    if (this.cloudDocRevalidateTimer) {
+      clearInterval(this.cloudDocRevalidateTimer);
+      this.cloudDocRevalidateTimer = null;
+      if (this.running) {
+        this.startCloudDocRevalidateTimer();
+      }
+    }
+  }
+
+  /** Test/runtime override for bounded per-doc revalidation timeout. */
+  setCloudDocAccessRevalidateTimeoutMs(timeoutMs: number): void {
+    this.cloudDocRevalidateTimeoutMs = Math.max(10, Math.min(CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS, Math.trunc(timeoutMs)));
+  }
+
   async runCloudDocLiveOpSweep(): Promise<void> {
     if (!this.liveOpConfig) return;
     const transitioned = await reconcileStaleCloudDocLiveOps(
@@ -495,6 +615,7 @@ export class GlobalTaskHub {
     this.connectionString = connectionString;
     if (db) this.db = db;
     this.running = true;
+    this.startCloudDocRevalidateTimer();
     if (this.liveOpConfig) {
       this.startLiveOpSweepTimer();
     }
@@ -520,6 +641,13 @@ export class GlobalTaskHub {
       clearInterval(this.liveOpSweepTimer);
       this.liveOpSweepTimer = null;
     }
+    if (this.cloudDocRevalidateTimer) {
+      clearInterval(this.cloudDocRevalidateTimer);
+      this.cloudDocRevalidateTimer = null;
+    }
+    this.inFlightDocRevalidations.clear();
+    this.cloudDocAclEpoch.clear();
+    this.globalCloudDocAclEpoch = 0;
     const client = this.listenerClient;
     this.listenerClient = null;
     if (client) {
@@ -631,6 +759,8 @@ export class GlobalTaskHub {
       mutedProjectKeys: new Set<string>(),
       expiryTimer: null,
       docSubs: new Map(),
+      docSubSeq: new Map(),
+      docSubMutations: new Map(),
     };
     this.clients.set(ws, sub);
 
@@ -681,6 +811,8 @@ export class GlobalTaskHub {
       if (msg.type === GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE) {
         const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
         if (!docId) return;
+        const seq = (sub.docSubSeq.get(docId) ?? 0) + 1;
+        sub.docSubSeq.set(docId, seq);
         const meta: CloudDocSubMeta = {
           editorGeneration: typeof msg.editorGeneration === 'number' && Number.isFinite(msg.editorGeneration)
             ? Math.trunc(msg.editorGeneration)
@@ -694,8 +826,9 @@ export class GlobalTaskHub {
           editorRoomId: null,
           engine: typeof msg.engine === 'string' ? msg.engine : null,
           mode: typeof msg.mode === 'string' ? msg.mode : null,
+          role: null,
         };
-        void this.handleDocSubscribe(sub, docId, meta).catch((err) => {
+        void this.handleDocSubscribe(sub, docId, meta, seq).catch((err) => {
           logger.warn({ err, userId, docId }, 'Failed handling cloud_doc.subscribe');
         });
         return;
@@ -703,8 +836,13 @@ export class GlobalTaskHub {
       if (msg.type === GLOBAL_TASK_MODE_MSG.DOC_UNSUBSCRIBE) {
         const docId = typeof msg.docId === 'string' ? msg.docId.trim() : '';
         if (!docId) return;
+        const seq = (sub.docSubSeq.get(docId) ?? 0) + 1;
+        sub.docSubSeq.set(docId, seq);
         sub.docSubs.delete(docId);
-        void deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
+        void this.enqueueDocSubMutation(sub, docId, async () => {
+          if (sub.docSubSeq.get(docId) !== seq) return;
+          await deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
+        });
         return;
       }
       if (msg.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_ACK) {
@@ -746,7 +884,7 @@ export class GlobalTaskHub {
     userId: string,
     sessionEpoch: number,
     docId: string,
-  ): Promise<{ allowed: true; role: string; docVersion: number; saveSeq: number } | { allowed: false }> {
+  ): Promise<{ allowed: true; role: CloudDocShareRole; docVersion: number; saveSeq: number } | { allowed: false }> {
     const userAccess = await loadUserAccess(db, userId);
     const decision = evaluateUserAccess(userAccess, undefined);
     if (!decision.ok || userAccess?.passwordMustChange) {
@@ -767,20 +905,189 @@ export class GlobalTaskHub {
     };
   }
 
-  private async handleDocSubscribe(sub: ClientSubscription, docId: string, meta: CloudDocSubMeta): Promise<void> {
-    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
-    const live = await this.verifyUserCloudDocLiveAccess(sub.db, sub.userId, sub.sessionEpoch, docId);
+  private enqueueDocSubMutation<T>(
+    sub: ClientSubscription,
+    docId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = sub.docSubMutations.get(docId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const tail = next.then(() => undefined, () => undefined);
+    sub.docSubMutations.set(docId, tail);
+    void tail.then(() => {
+      if (sub.docSubMutations.get(docId) === tail) {
+        sub.docSubMutations.delete(docId);
+      }
+    });
+    return next;
+  }
+
+  private async enforceSubscriptionDocAccess(
+    sub: ClientSubscription,
+    docId: string,
+    db: Database,
+    options?: { subscribeMeta?: CloudDocSubMeta; expectedSeq?: number; isCancelled?: () => boolean },
+  ): Promise<
+    | { allowed: true; role: CloudDocShareRole; downgraded: boolean; docVersion: number; saveSeq: number; aclEpochKey: string }
+    | { allowed: false; stale?: boolean }
+  > {
+    return this.enqueueDocSubMutation(sub, docId, () =>
+      this.enforceSubscriptionDocAccessLocked(sub, docId, db, options),
+    );
+  }
+
+  private async enforceSubscriptionDocAccessLocked(
+    sub: ClientSubscription,
+    docId: string,
+    db: Database,
+    options?: {
+      subscribeMeta?: CloudDocSubMeta;
+      expectedSeq?: number;
+      isCancelled?: () => boolean;
+      deferSideEffects?: boolean;
+    },
+  ): Promise<
+    | {
+        allowed: true;
+        role: CloudDocShareRole;
+        downgraded: boolean;
+        docVersion: number;
+        saveSeq: number;
+        aclEpochKey: string;
+        downgradedMeta?: CloudDocSubMeta;
+      }
+    | { allowed: false; stale?: boolean; pendingRevoke?: boolean }
+  > {
+    if (options?.isCancelled?.() || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) {
+      return { allowed: false, stale: true };
+    }
+    const checkSeq = options?.expectedSeq ?? sub.docSubSeq.get(docId);
+    let live: { allowed: true; role: CloudDocShareRole; docVersion: number; saveSeq: number } | { allowed: false } | null = null;
+    let validatedEpochKey = '';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const aclEpochBefore = this.getCloudDocAclEpochKey(docId);
+      const res = await this.verifyUserCloudDocLiveAccess(db, sub.userId, sub.sessionEpoch, docId);
+      if (options?.isCancelled?.() || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) {
+        return { allowed: false, stale: true };
+      }
+      if (checkSeq !== undefined && sub.docSubSeq.get(docId) !== checkSeq) {
+        return { allowed: false, stale: true };
+      }
+      if (this.getCloudDocAclEpochKey(docId) !== aclEpochBefore) {
+        continue;
+      }
+      live = res;
+      validatedEpochKey = aclEpochBefore;
+      break;
+    }
+    if (!live) {
+      return { allowed: false, stale: true };
+    }
+    const currentMeta = options?.subscribeMeta ?? sub.docSubs.get(docId);
+    if (!currentMeta) {
+      return { allowed: false, stale: true };
+    }
+
     if (!live.allowed) {
-      sub.docSubs.delete(docId);
-      this.clients.delete(sub.ws);
-      try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+      if (!options?.deferSideEffects) {
+        // Emit revocation and remove from active subscriptions BEFORE awaiting DB cleanup
+        // so a slow/timed-out DB delete never swallows CLOUD_DOC_ACCESS_CHANGED.
+        sub.docSubs.delete(docId);
+        if (sub.ws.readyState === WebSocket.OPEN && this.clients.has(sub.ws)) {
+          safeSendWs(sub.ws, {
+            type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED,
+            docId,
+            allowed: false,
+            reason: 'share_revoked',
+          });
+        }
+      }
+      await deleteCloudDocLiveSocket(db, this.podId, sub.connId, docId).catch(() => {});
+      if (options?.deferSideEffects && this.getCloudDocAclEpochKey(docId) !== validatedEpochKey) {
+        throw new DocSubscribeRetryTxError();
+      }
+      return { allowed: false, ...(options?.deferSideEffects ? { pendingRevoke: true } : {}) };
+    }
+
+    const wasEditOrEditor = currentMeta.mode === 'edit' || currentMeta.role === 'editor';
+    if (live.role !== 'editor' && wasEditOrEditor) {
+      const downgradedMeta: CloudDocSubMeta = {
+        ...currentMeta,
+        mode: 'view',
+        role: live.role,
+        editorRoomId: null,
+        editorSessionToken: null,
+      };
+      if (!options?.deferSideEffects) {
+        // Emit downgrade and update in-memory mode BEFORE awaiting DB cleanup so
+        // a slow/timed-out DB upsert never swallows CLOUD_DOC_ACCESS_CHANGED.
+        sub.docSubs.set(docId, downgradedMeta);
+        if (sub.ws.readyState === WebSocket.OPEN && this.clients.has(sub.ws)) {
+          safeSendWs(sub.ws, {
+            type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED,
+            docId,
+            allowed: true,
+            role: live.role,
+            reason: 'role_downgraded',
+          });
+        }
+      }
+      const now = Date.now();
+      await upsertCloudDocLiveSocket(db, {
+        docId,
+        podId: this.podId,
+        connId: sub.connId,
+        userId: sub.userId,
+        role: live.role,
+        editorGeneration: downgradedMeta.editorGeneration,
+        editorSessionKey: downgradedMeta.editorSessionKey,
+        editorRoomId: null,
+        engine: downgradedMeta.engine,
+        mode: 'view',
+        expiresAt: now + 4 * 3600_000,
+        lastSeenAt: now,
+      }).catch(() => {});
+      if (options?.deferSideEffects && this.getCloudDocAclEpochKey(docId) !== validatedEpochKey) {
+        throw new DocSubscribeRetryTxError();
+      }
+      return {
+        allowed: true,
+        role: live.role,
+        downgraded: true,
+        docVersion: live.docVersion,
+        saveSeq: live.saveSeq,
+        aclEpochKey: validatedEpochKey,
+        ...(options?.deferSideEffects ? { downgradedMeta } : {}),
+      };
+    }
+
+    if (!options?.deferSideEffects) {
+      currentMeta.role = live.role;
+    }
+    return {
+      allowed: true,
+      role: live.role,
+      downgraded: false,
+      docVersion: live.docVersion,
+      saveSeq: live.saveSeq,
+      aclEpochKey: validatedEpochKey,
+    };
+  }
+
+  private async handleDocSubscribe(
+    sub: ClientSubscription,
+    docId: string,
+    meta: CloudDocSubMeta,
+    seq: number,
+  ): Promise<void> {
+    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
       return;
     }
-    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
+
     const now = Date.now();
     let verifiedRoomId: string | null = null;
     let verifiedSessionKey: string | null = meta.editorSessionKey;
-    if (meta.editorSessionToken && live.role === 'editor' && meta.mode === 'edit') {
+    if (meta.editorSessionToken && meta.mode === 'edit') {
       const claims = verifyCloudDocEditorSessionToken(
         meta.editorSessionToken,
         this.liveOpConfig?.env?.JWT_SIGNING_KEY,
@@ -808,30 +1115,151 @@ export class GlobalTaskHub {
         }
       }
     }
-    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) return;
-    meta.editorRoomId = verifiedRoomId;
-    meta.editorSessionKey = verifiedSessionKey;
-    sub.docSubs.set(docId, meta);
-    await upsertCloudDocLiveSocket(sub.db, {
-      docId,
-      podId: this.podId,
-      connId: sub.connId,
-      userId: sub.userId,
-      role: live.role,
-      editorGeneration: meta.editorGeneration,
-      editorSessionKey: meta.editorSessionKey,
-      editorRoomId: verifiedRoomId,
-      engine: meta.engine,
-      mode: meta.mode,
-      expiresAt: now + 4 * 3600_000,
-      lastSeenAt: now,
-    }).catch(() => {});
-    safeSendWs(sub.ws, {
-      type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
-      docId,
-      docVersion: live.docVersion,
-      saveSeq: live.saveSeq,
-      ...(verifiedRoomId ? { editorRoomId: verifiedRoomId } : {}),
+    if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
+      return;
+    }
+
+    // Unified single transactional decision + commit path under per-(connId, docId) serialization.
+    // All candidate DB writes execute inside `runCloudDocSubInTx`; any concurrent ACL epoch bump or
+    // post-upsert live-ACL mismatch rolls back the transaction before COMMIT so a second DB
+    // connection never observes an uncommitted/stale `mode='edit'` row, and memory state / ACK
+    // are only published after transaction commit succeeds.
+    await this.enqueueDocSubMutation(sub, docId, async () => {
+      let currentMeta = meta;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
+          return;
+        }
+        try {
+          const outcome = await runCloudDocSubInTx(sub.db, async (tx) => {
+            const lockStatus = await lockCloudDocReadAclChainInTx(tx, docId);
+            if (lockStatus === 'retry') {
+              throw new DocSubscribeRetryTxError();
+            }
+            const access = await this.enforceSubscriptionDocAccessLocked(sub, docId, tx, {
+              subscribeMeta: currentMeta,
+              expectedSeq: seq,
+              deferSideEffects: true,
+            });
+            if (!access.allowed) {
+              return { kind: 'revoked' as const, pendingRevoke: access.pendingRevoke === true };
+            }
+            if (access.downgraded) {
+              return {
+                kind: 'downgraded' as const,
+                role: access.role,
+                downgradedMeta: access.downgradedMeta!,
+                aclEpochKey: access.aclEpochKey,
+              };
+            }
+            if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
+              throw new DocSubscribeAbortTxError();
+            }
+            if (this.getCloudDocAclEpochKey(docId) !== access.aclEpochKey) {
+              throw new DocSubscribeRetryTxError();
+            }
+
+            const committedMeta: CloudDocSubMeta = {
+              ...currentMeta,
+              editorRoomId: access.role === 'editor' && currentMeta.mode === 'edit' ? verifiedRoomId : null,
+              editorSessionKey: verifiedSessionKey,
+              role: access.role,
+            };
+            const commitNow = Date.now();
+            await upsertCloudDocLiveSocket(tx, {
+              docId,
+              podId: this.podId,
+              connId: sub.connId,
+              userId: sub.userId,
+              role: access.role,
+              editorGeneration: committedMeta.editorGeneration,
+              editorSessionKey: committedMeta.editorSessionKey,
+              editorRoomId: committedMeta.editorRoomId,
+              engine: committedMeta.engine,
+              mode: committedMeta.mode,
+              expiresAt: commitNow + 4 * 3600_000,
+              lastSeenAt: commitNow,
+            });
+
+            if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
+              throw new DocSubscribeAbortTxError();
+            }
+            if (this.getCloudDocAclEpochKey(docId) !== access.aclEpochKey) {
+              throw new DocSubscribeRetryTxError();
+            }
+            const postUpsertLive = await this.verifyUserCloudDocLiveAccess(tx, sub.userId, sub.sessionEpoch, docId);
+            if (!postUpsertLive.allowed || postUpsertLive.role !== access.role) {
+              throw new DocSubscribeRetryTxError();
+            }
+            return {
+              kind: 'ack' as const,
+              committedMeta,
+              docVersion: access.docVersion,
+              saveSeq: access.saveSeq,
+              aclEpochKey: access.aclEpochKey,
+            };
+          });
+
+          if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws) || sub.docSubSeq.get(docId) !== seq) {
+            sub.docSubs.delete(docId);
+            await deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
+            return;
+          }
+          if (outcome.kind === 'revoked') {
+            sub.docSubs.delete(docId);
+            if (outcome.pendingRevoke) {
+              safeSendWs(sub.ws, {
+                type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED,
+                docId,
+                allowed: false,
+                reason: 'share_revoked',
+              });
+            }
+            return;
+          }
+          if (outcome.kind === 'downgraded') {
+            if (this.getCloudDocAclEpochKey(docId) !== outcome.aclEpochKey) {
+              currentMeta = outcome.downgradedMeta;
+              continue;
+            }
+            sub.docSubs.set(docId, outcome.downgradedMeta);
+            safeSendWs(sub.ws, {
+              type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED,
+              docId,
+              allowed: true,
+              role: outcome.role,
+              reason: 'role_downgraded',
+            });
+            return;
+          }
+
+          if (this.getCloudDocAclEpochKey(docId) !== outcome.aclEpochKey) {
+            currentMeta = outcome.committedMeta;
+            continue;
+          }
+          sub.docSubs.set(docId, outcome.committedMeta);
+          safeSendWs(sub.ws, {
+            type: GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK,
+            docId,
+            docVersion: outcome.docVersion,
+            saveSeq: outcome.saveSeq,
+            ...(outcome.committedMeta.editorRoomId ? { editorRoomId: outcome.committedMeta.editorRoomId } : {}),
+          });
+          return;
+        } catch (err) {
+          if (err instanceof DocSubscribeRetryTxError) {
+            continue;
+          }
+          if (err instanceof DocSubscribeAbortTxError) {
+            sub.docSubs.delete(docId);
+            return;
+          }
+          throw err;
+        }
+      }
+      // Fail closed if concurrent invalidations continued through all retries
+      sub.docSubs.delete(docId);
+      await deleteCloudDocLiveSocket(sub.db, this.podId, sub.connId, docId).catch(() => {});
     });
   }
 
@@ -866,31 +1294,83 @@ export class GlobalTaskHub {
     });
   }
 
-  async broadcastDocResync(dbOverride?: Database): Promise<void> {
-    const ts = Date.now();
-    const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.DOC_RESYNC, ts };
+  async revalidateCloudDocSubscribers(
+    dbOverride?: Database,
+    docIds?: readonly string[],
+    options?: { skipInFlight?: boolean; timeoutMs?: number },
+  ): Promise<void> {
+    const targetDocIds = docIds ? new Set(docIds.map((d) => d.trim()).filter(Boolean)) : null;
+    if (targetDocIds && targetDocIds.size === 0) return;
+
+    const tasks: Array<{ sub: ClientSubscription; docId: string; db: Database; itemKey: string }> = [];
     for (const sub of [...this.clients.values()]) {
       if (sub.docSubs.size === 0 || sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) {
         continue;
       }
       const activeDb = dbOverride ?? sub.db ?? this.db;
       if (!activeDb) continue;
-      let revokedDocId: string | null = null;
       for (const docId of [...sub.docSubs.keys()]) {
-        const live = await this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, docId);
-        if (!live.allowed) {
-          revokedDocId = docId;
-          break;
+        if (targetDocIds && !targetDocIds.has(docId)) continue;
+        const itemKey = `${sub.connId}:${docId}`;
+        if (options?.skipInFlight && this.inFlightDocRevalidations.has(itemKey)) {
+          continue;
         }
+        tasks.push({ sub, docId, db: activeDb, itemKey });
       }
-      if (revokedDocId !== null) {
-        sub.docSubs.delete(revokedDocId);
-        this.clients.delete(sub.ws);
-        void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
-        try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
-        continue;
-      }
-      if (sub.ws.readyState === WebSocket.OPEN && this.clients.has(sub.ws)) {
+    }
+    if (tasks.length === 0) return;
+
+    const itemTimeoutMs = options?.timeoutMs ?? this.cloudDocRevalidateTimeoutMs;
+    let cursor = 0;
+    const workerCount = Math.min(CLOUD_DOC_REVALIDATE_CONCURRENCY, tasks.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < tasks.length) {
+          const item = tasks[cursor++];
+          if (!item) break;
+          if (options?.skipInFlight && this.inFlightDocRevalidations.has(item.itemKey)) {
+            continue;
+          }
+          let timedOut = false;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const work = this.enforceSubscriptionDocAccess(item.sub, item.docId, item.db, {
+            isCancelled: () => timedOut,
+          })
+            .catch((err) => {
+              logger.warn({ err, docId: item.docId, userId: item.sub.userId }, 'Cloud doc revalidation failed');
+            })
+            .finally(() => {
+              if (this.inFlightDocRevalidations.get(item.itemKey) === work) {
+                this.inFlightDocRevalidations.delete(item.itemKey);
+              }
+            });
+          this.inFlightDocRevalidations.set(item.itemKey, work);
+          try {
+            await Promise.race([
+              work,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  resolve();
+                }, itemTimeoutMs);
+                timer.unref?.();
+              }),
+            ]);
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+      }),
+    );
+  }
+
+  async broadcastDocResync(dbOverride?: Database): Promise<void> {
+    this.bumpCloudDocAclEpoch();
+    const ts = Date.now();
+    const frame: GlobalTaskServerFrame = { type: GLOBAL_TASK_MODE_MSG.DOC_RESYNC, ts };
+    await this.revalidateCloudDocSubscribers(dbOverride);
+    for (const sub of [...this.clients.values()]) {
+      if (sub.docSubs.size > 0 && sub.ws.readyState === WebSocket.OPEN && this.clients.has(sub.ws)) {
         safeSendWs(sub.ws, frame);
       }
     }
@@ -1662,6 +2142,12 @@ export class GlobalTaskHub {
       return;
     }
 
+    if (parsed.kind === 'cloud_doc_access_changed' && Array.isArray(parsed.docIds)) {
+      this.bumpCloudDocAclEpoch(parsed.docIds);
+      await this.revalidateCloudDocSubscribers(dbOverride, parsed.docIds);
+      return;
+    }
+
     if (parsed.kind === 'cloud_doc_live_op_dispatch' && parsed.opId) {
       await this.handleLiveOpDispatchEnvelope(parsed, dbOverride);
       return;
@@ -1675,6 +2161,18 @@ export class GlobalTaskHub {
     if (parsed.kind === 'server_doc_updated' && parsed.serverId && parsed.path) {
       await this.broadcastServerDocUpdated(parsed, dbOverride);
     }
+  }
+
+  async notifyCloudDocAccessChanged(db: Database | null, docIds: readonly string[]): Promise<void> {
+    const uniqueDocIds = [...new Set(docIds.map((d) => d.trim()).filter(Boolean))];
+    if (uniqueDocIds.length === 0) return;
+    this.bumpCloudDocAclEpoch(uniqueDocIds);
+    const activeDb = db ?? this.db ?? null;
+    const chunks = this.serializeCloudDocAccessChangedChunks(uniqueDocIds, Date.now());
+    await Promise.all(
+      chunks.map((payload) => emitGlobalTaskPgNotify(activeDb, payload).catch(() => {})),
+    );
+    await this.revalidateCloudDocSubscribers(activeDb ?? undefined, uniqueDocIds);
   }
 
   async notifyCloudDocUpdated(
@@ -1811,8 +2309,8 @@ export class GlobalTaskHub {
     }
 
     // Re-verify live DB ACL for BOTH socket subscriber and op actor, plus active editor room, before CAS & ws.send
-    const [socketLive, actorLive, actorAccess, activeSessions] = await Promise.all([
-      this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, envelope.docId),
+    const [socketAccess, actorLive, actorAccess, activeSessions] = await Promise.all([
+      this.enforceSubscriptionDocAccess(sub, envelope.docId, activeDb),
       resolveCloudDocAccess(activeDb, envelope.docId, envelope.actorUserId),
       loadUserAccess(activeDb, envelope.actorUserId),
       listActiveCloudDocEditorSessions(activeDb, envelope.docId, now),
@@ -1821,11 +2319,7 @@ export class GlobalTaskHub {
       return;
     }
     const actorDecision = evaluateUserAccess(actorAccess, undefined);
-    if (!socketLive.allowed || socketLive.role !== 'editor') {
-      sub.docSubs.delete(envelope.docId);
-      this.clients.delete(sub.ws);
-      void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
-      try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+    if (!socketAccess.allowed || socketAccess.role !== 'editor') {
       await rejectCloudDocLiveOpCas(activeDb, {
         opId: envelope.opId,
         allowedStatuses: ['pending_dispatch'],
@@ -1916,12 +2410,8 @@ export class GlobalTaskHub {
     const activeDb = sub.db ?? this.db;
     if (!activeDb) return;
 
-    const live = await this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, ack.docId);
-    if (!live.allowed || live.role !== 'editor') {
-      sub.docSubs.delete(ack.docId);
-      this.clients.delete(sub.ws);
-      void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
-      try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+    const access = await this.enforceSubscriptionDocAccess(sub, ack.docId, activeDb);
+    if (!access.allowed || access.role !== 'editor') {
       return;
     }
 
@@ -2051,12 +2541,8 @@ export class GlobalTaskHub {
       if (sub.ws.readyState !== WebSocket.OPEN || !this.clients.has(sub.ws)) continue;
       const activeDb = dbOverride ?? sub.db ?? this.db;
       if (!activeDb) continue;
-      const live = await this.verifyUserCloudDocLiveAccess(activeDb, sub.userId, sub.sessionEpoch, event.docId);
-      if (!live.allowed) {
-        sub.docSubs.delete(event.docId);
-        this.clients.delete(sub.ws);
-        void deleteCloudDocLiveSocketsForConn(activeDb, this.podId, sub.connId).catch(() => {});
-        try { sub.ws.close(4003, 'share_revoked'); } catch { /* ignore */ }
+      const access = await this.enforceSubscriptionDocAccess(sub, event.docId, activeDb);
+      if (!access.allowed) {
         continue;
       }
       safeSendWs(sub.ws, frame);

@@ -55,6 +55,7 @@ export const GLOBAL_TASK_MODE_MSG = {
   CLOUD_DOC_UPDATED: 'cloud_doc.updated',
   CLOUD_DOC_LIVE_OP: 'cloud_doc.live_op',
   CLOUD_DOC_LIVE_ACK: 'cloud_doc.live_ack',
+  CLOUD_DOC_ACCESS_CHANGED: 'cloud_doc.access_changed',
   SERVER_DOC_UPDATED: 'server_doc.updated',
   DOC_RESYNC: 'doc.resync',
   DOC_WS_OPEN: 'doc_ws.open',
@@ -269,6 +270,15 @@ export interface CloudDocUpdatedEvent {
   ts: number;
 }
 
+export type CloudDocAccessChangedReason = 'share_revoked' | 'role_downgraded';
+
+export interface CloudDocAccessChangedEvent {
+  docId: string;
+  allowed: boolean;
+  role?: 'viewer' | 'editor';
+  reason: CloudDocAccessChangedReason;
+}
+
 export interface ServerDocUpdatedEvent {
   serverId: string;
   path: string;
@@ -286,6 +296,7 @@ export type GlobalTaskServerFrame =
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_SUBSCRIBE_ACK; docId: string; docVersion: number; saveSeq: number; editorRoomId?: string }
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP } & CloudDocLiveOpEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED } & CloudDocAccessChangedEvent)
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.SERVER_DOC_UPDATED } & ServerDocUpdatedEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN; serverId: string; path: string; ts: number }

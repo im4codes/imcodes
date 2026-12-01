@@ -7,6 +7,7 @@ import {
   isGlobalTaskServerSessionScoped,
   isGlobalTaskTerminalStatus,
   isGlobalTaskWithinSyncWindow,
+  type CloudDocAccessChangedEvent,
   type CloudDocLiveOpEvent,
   type CloudDocUpdatedEvent,
   type GlobalTaskAccessScope,
@@ -135,6 +136,7 @@ export type CloudDocStoreEvent =
     }
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED } & CloudDocUpdatedEvent)
   | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_LIVE_OP } & CloudDocLiveOpEvent)
+  | ({ type: typeof GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED } & CloudDocAccessChangedEvent)
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
   | { type: 'doc.closed'; code: number; reason: string };
 
@@ -2071,6 +2073,19 @@ export class GlobalTaskModeStore {
     }
 
     if (frame.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED) {
+      const entries = this.cloudDocSubscriptions.get(frame.docId);
+      if (!entries) return;
+      for (const entry of [...entries]) {
+        try {
+          entry.listener(frame);
+        } catch {
+          // isolate subscriber failures
+        }
+      }
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED) {
       const entries = this.cloudDocSubscriptions.get(frame.docId);
       if (!entries) return;
       for (const entry of [...entries]) {

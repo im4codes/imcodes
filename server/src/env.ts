@@ -56,6 +56,17 @@ export interface EnvConfig {
   COLLABORA_WOPI_INTERNAL_HOST?: string;
   COLLABORA_WOPI_INTERNAL_PORT?: string;
   IMCODES_CLOUD_DOCS_DIR?: string;
+  /** Default blob storage backend ('local' | 's3'; 's3_compatible' accepted as alias). Defaults to 'local'. */
+  BLOB_STORAGE_BACKEND?: string;
+  /** Local blob root directory override for the 'local' blob driver. */
+  IMCODES_BLOB_DIR?: string;
+  S3_ENDPOINT?: string;
+  S3_REGION?: string;
+  S3_BUCKET?: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+  S3_FORCE_PATH_STYLE?: string;
+  S3_ADDRESSING_STYLE?: string;
   /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
   CLOUD_DOC_AI_WRITES_ENABLED?: string;
   /** Phase 2 container preflight gate proving Collabora Calc pre-mutation sheet/cell targeting + X-COOL-WOPI-ExtendedData. */
@@ -318,6 +329,15 @@ export function loadEnv(): EnvConfig {
     COLLABORA_WOPI_INTERNAL_HOST: process.env.COLLABORA_WOPI_INTERNAL_HOST,
     COLLABORA_WOPI_INTERNAL_PORT: process.env.COLLABORA_WOPI_INTERNAL_PORT,
     IMCODES_CLOUD_DOCS_DIR: process.env.IMCODES_CLOUD_DOCS_DIR,
+    BLOB_STORAGE_BACKEND: process.env.BLOB_STORAGE_BACKEND,
+    IMCODES_BLOB_DIR: process.env.IMCODES_BLOB_DIR,
+    S3_ENDPOINT: process.env.S3_ENDPOINT,
+    S3_REGION: process.env.S3_REGION,
+    S3_BUCKET: process.env.S3_BUCKET,
+    S3_ACCESS_KEY_ID: process.env.S3_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: process.env.S3_SECRET_ACCESS_KEY,
+    S3_FORCE_PATH_STYLE: process.env.S3_FORCE_PATH_STYLE,
+    S3_ADDRESSING_STYLE: process.env.S3_ADDRESSING_STYLE,
     TTS_BASE_URL: process.env.TTS_BASE_URL,
     TTS_API_KEY: process.env.TTS_API_KEY,
     TTS_MODEL: process.env.TTS_MODEL,

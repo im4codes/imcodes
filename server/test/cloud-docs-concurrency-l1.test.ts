@@ -824,7 +824,7 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
       expect((await s1.json()).contentSha256).toBe('abc123sha256');
       expect(statCalls).toBe(1);
 
-      // 2. GlobalTaskHub cloud_doc subscription: subscribe ACK, live update, ws.close preserves editorSessions, share revoke closes 4003
+      // 2. GlobalTaskHub cloud_doc subscription: subscribe ACK, live update, ws.close preserves editorSessions, share revoke sends per-doc CLOUD_DOC_ACCESS_CHANGED without closing shared WS
       const gtRes = await fetch(`${baseUrl}${GLOBAL_TASK_TICKET_PATH}`, { method: 'POST', headers: bearer('user-bob') });
       expect(gtRes.status).toBe(200);
       const { ticket: gtTicket } = (await gtRes.json()) as { ticket: string };
@@ -856,13 +856,22 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
         expect(gtFrames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC)).toBe(true);
       });
 
-      // If Bob's share was revoked before PG reconnect, broadcastDocResync MUST close 4003 with zero extra DOC_RESYNC frame!
+      // If Bob's share was revoked before PG reconnect, broadcastDocResync MUST emit CLOUD_DOC_ACCESS_CHANGED without closing shared WS or sending extra DOC_RESYNC!
       const resyncCountBeforeRevoke = gtFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC).length;
       mem.shares.get('cs_ws_bob')!.revoked_at = Date.now();
       await globalTaskHub.broadcastDocResync(mem.db);
-      const gtClosedOnResync = await gtClosePromise;
-      expect(gtClosedOnResync.code).toBe(4003);
+      await vi.waitFor(() => {
+        expect(gtFrames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === 'cdoc_ws'
+          && f.allowed === false
+          && f.reason === 'share_revoked',
+        )).toBe(true);
+      });
+      expect(gtWs.readyState).toBe(WebSocket.OPEN);
       expect(gtFrames.filter((f) => f.type === GLOBAL_TASK_MODE_MSG.DOC_RESYNC).length).toBe(resyncCountBeforeRevoke);
+      gtWs.close();
+      await gtClosePromise;
 
       // Re-open Bob's GlobalTaskHub socket with restored share to test notifyCloudDocUpdated live ACL revocation too
       mem.shares.get('cs_ws_bob')!.revoked_at = null;
@@ -904,7 +913,7 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
       await new Promise((r) => setTimeout(r, 40));
       expect(mem.editorSessions.has('cdoc_ws:k1:sess-keep')).toBe(true);
 
-      // Revoke Bob's cloud_doc share -> outbound cloud_doc.updated closes Bob's socket with 4003 share_revoked
+      // Revoke Bob's cloud_doc share -> outbound cloud_doc.updated sends per-doc CLOUD_DOC_ACCESS_CHANGED without closing WS or leaking CLOUD_DOC_UPDATED
       mem.shares.get('cs_ws_bob')!.revoked_at = Date.now();
       await globalTaskHub.notifyCloudDocUpdated(mem.db, {
         docId: 'cdoc_ws',
@@ -912,9 +921,18 @@ describe('Phase 1 Concurrency Fence, Tri-State, Drain Gate & L1 Hot-Sync', () =>
         saveSeq: 0,
         contentSha256: 'deadbeef',
       });
-      const gt2Closed = await gt2ClosePromise;
-      expect(gt2Closed.code).toBe(4003);
+      await vi.waitFor(() => {
+        expect(gtWs2Frames.some((f) =>
+          f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED
+          && f.docId === 'cdoc_ws'
+          && f.allowed === false
+          && f.reason === 'share_revoked',
+        )).toBe(true);
+      });
+      expect(gtWs2.readyState).toBe(WebSocket.OPEN);
       expect(gtWs2Frames.some((f) => f.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED)).toBe(false);
+      gtWs2.close();
+      await gt2ClosePromise;
 
       // 3. Dedicated /api/onlyoffice/doc-ws opaque ticket carries ZERO raw share/device tokens in URL, is single-use, and live revocation closes 4003
       const docTicketRes = await fetch(`${baseUrl}/api/onlyoffice/doc-ws-ticket`, {

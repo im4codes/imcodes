@@ -75,7 +75,7 @@ import {
 } from './db/queries.js';
 import { dedupeMigrationDirs, runMigrations, verifyMigrationsUpToDate } from './db/migrate.js';
 import { migratePlaintextAliasesToEncrypted } from './db/alias-queries.js';
-import { randomHex, hashPassword } from './security/crypto.js';
+import { randomHex, hashPassword, encryptSecret, decryptSecret } from './security/crypto.js';
 import { authRoutes, initializeAuthNonceCleanup } from './routes/auth.js';
 import { githubAuthRoutes } from './routes/github-auth.js';
 import { googleAuthRoutes } from './routes/google-auth.js';
@@ -120,6 +120,7 @@ import {
   resolveCloudDocsStorageDir,
   type CloudDocStorage,
 } from './storage/cloud-doc-storage.js';
+import { createBlobStorageFromEnv, type BlobStorageService } from './storage/blob-storage.js';
 import { documentSharingRoutes } from './routes/document-sharing.js';
 import { preferencesRoutes } from './routes/preferences.js';
 import { ttsRoutes } from './routes/tts.js';
@@ -219,7 +220,14 @@ import {
 } from './enterprise-host.js';
 import type { EnterpriseHostDeps } from './enterprise-contract.js';
 
-export function buildEnterpriseHostDeps(): EnterpriseHostDeps {
+export function buildEnterpriseHostDeps(options: {
+  env?: Partial<EnvConfig>;
+  blobStorage?: BlobStorageService;
+  hub?: typeof globalTaskHub;
+} = {}): EnterpriseHostDeps {
+  const effectiveEnv: Partial<EnvConfig> = options.env ?? process.env;
+  const blobStorage = options.blobStorage ?? createBlobStorageFromEnv(effectiveEnv);
+  const activeHub = options.hub ?? globalTaskHub;
   return {
     requireAuth,
     requireUserStatusChecks: {
@@ -244,6 +252,13 @@ export function buildEnterpriseHostDeps(): EnterpriseHostDeps {
     resolveEffectiveTeamMemberships,
     broadcastToUserDaemons: (userId, event, data) =>
       WsBridge.broadcastToUserDaemons(userId, event, data),
+    blobStorage,
+    encryptSecret: (plaintext, aad) =>
+      encryptSecret(plaintext, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
+    decryptSecret: (encoded, aad) =>
+      decryptSecret(encoded, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
+    notifyCloudDocAccessChanged: (db, docIds) =>
+      activeHub.notifyCloudDocAccessChanged(db, docIds),
   };
 }
 
@@ -639,6 +654,8 @@ export interface BuildAppOptions {
   unattendedPasswordProofService?: Pick<RemoteDesktopUnattendedPasswordProofService, 'prove'>;
   /** Test seam for Cloud Docs blob persistence (defaults to LocalCloudDocStorage). */
   cloudDocStorage?: CloudDocStorage;
+  /** Test seam for pluggable generic blob storage (defaults to env-backed local/s3 driver). */
+  blobStorage?: BlobStorageService;
   /** Optional static asset cache instance or limits (for focused tests). */
   staticCache?: StaticAssetCache;
   /** Optional directory containing built web assets (app-build.json, index.html, assets/). Defaults to WEB_DIST. */
@@ -932,7 +949,10 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
 
   const enterprisePlugin = getLoadedEnterpriseServerPlugin();
   if (enterprisePlugin) {
-    enterprisePlugin.registerRoutes(app as unknown as Hono<{ Bindings: Env; Variables: any }>, buildEnterpriseHostDeps());
+    enterprisePlugin.registerRoutes(
+      app as unknown as Hono<{ Bindings: Env; Variables: any }>,
+      buildEnterpriseHostDeps({ env, blobStorage: options.blobStorage, hub: activeHub }),
+    );
   }
 
   app.get('/health', (c) => c.json({ ok: true, ts: Date.now() }));
