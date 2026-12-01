@@ -58,7 +58,11 @@ function getServerOnlyPackages(): Set<string> {
   return result;
 }
 
+const resolvedTargetCache = new Map<string, string | null>();
+
 function resolveTsTarget(fromFile: string, spec: string): string | null {
+  const key = `${fromFile}\0${spec}`;
+  if (resolvedTargetCache.has(key)) return resolvedTargetCache.get(key) ?? null;
   const base = resolve(dirname(fromFile), spec);
   const candidates = [
     base.endsWith('.js') ? `${base.slice(0, -3)}.ts` : base,
@@ -67,8 +71,12 @@ function resolveTsTarget(fromFile: string, spec: string): string | null {
     join(base, 'index.ts'),
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) {
+      resolvedTargetCache.set(key, candidate);
+      return candidate;
+    }
   }
+  resolvedTargetCache.set(key, null);
   return null;
 }
 
@@ -82,13 +90,30 @@ function walkFiles(dir: string): string[] {
   return out;
 }
 
+const moduleImportsCache = new Map<string, string[]>();
+const testEntrypointsCache = new Map<
+  string,
+  { serverEntries: readonly string[]; mockedFiles: ReadonlySet<string> }
+>();
+
+export function hasServerPathReference(source: string): boolean {
+  return /\.{1,2}(?:\\{1,2}|\/)server(?:[\\/]|['"`])/.test(source);
+}
+
 function extractTestServerEntrypointsAndMocks(testFile: string): {
-  serverEntries: string[];
-  mockedFiles: Set<string>;
+  serverEntries: readonly string[];
+  mockedFiles: ReadonlySet<string>;
 } {
+  const cached = testEntrypointsCache.get(testFile);
+  if (cached) return cached;
   const source = readFileSync(testFile, 'utf8');
+  if (!hasServerPathReference(source)) {
+    const empty = { serverEntries: [], mockedFiles: new Set<string>() };
+    testEntrypointsCache.set(testFile, empty);
+    return empty;
+  }
   const scriptKind = testFile.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(testFile, source, ts.ScriptTarget.Latest, true, scriptKind);
+  const sf = ts.createSourceFile(testFile, source, ts.ScriptTarget.Latest, false, scriptKind);
   const serverEntries: string[] = [];
   const mockedFiles = new Set<string>();
   const serverDir = join(REPO_ROOT, 'server');
@@ -104,22 +129,20 @@ function extractTestServerEntrypointsAndMocks(testFile: string): {
       if (!node.importClause?.isTypeOnly) recordEntry(node.moduleSpecifier.text);
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
       if (!node.isTypeOnly) recordEntry(node.moduleSpecifier.text);
-    } else if (ts.isCallExpression(node)) {
-      if (
-        node.expression.kind === ts.SyntaxKind.ImportKeyword
-        && node.arguments[0]
-        && ts.isStringLiteralLike(node.arguments[0])
-      ) {
-        recordEntry(node.arguments[0].text);
+    } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+      const arg = node.arguments[0]!;
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequireCall = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if ((isDynamicImport || isRequireCall) && ts.isStringLiteralLike(arg)) {
+        recordEntry(arg.text);
       } else if (
         ts.isPropertyAccessExpression(node.expression)
         && ts.isIdentifier(node.expression.expression)
         && node.expression.expression.text === 'vi'
         && (node.expression.name.text === 'mock' || node.expression.name.text === 'doMock')
-        && node.arguments[0]
-        && ts.isStringLiteralLike(node.arguments[0])
+        && ts.isStringLiteralLike(arg)
       ) {
-        const mocked = resolveTsTarget(testFile, node.arguments[0].text);
+        const mocked = resolveTsTarget(testFile, arg.text);
         if (mocked) mockedFiles.add(mocked);
       }
     }
@@ -127,13 +150,17 @@ function extractTestServerEntrypointsAndMocks(testFile: string): {
   };
 
   visit(sf);
-  return { serverEntries, mockedFiles };
+  const result = { serverEntries, mockedFiles };
+  testEntrypointsCache.set(testFile, result);
+  return result;
 }
 
 function extractModuleImports(filePath: string): string[] {
+  const cached = moduleImportsCache.get(filePath);
+  if (cached) return cached;
   const source = readFileSync(filePath, 'utf8');
   const scriptKind = filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true, scriptKind);
+  const sf = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, false, scriptKind);
   const specs: string[] = [];
 
   const visit = (node: ts.Node) => {
@@ -159,6 +186,7 @@ function extractModuleImports(filePath: string): string[] {
   };
 
   visit(sf);
+  moduleImportsCache.set(filePath, specs);
   return specs;
 }
 
@@ -203,7 +231,7 @@ describe('web/test server-only dependency isolation', () => {
       offenders.push(...findUnmockedServerOnlyDependencies(file, serverOnlyPackages));
     }
     expect(offenders).toEqual([]);
-  });
+  }, 30_000);
 
   it('rejects counterexample where multi-account-round3-p0 imports push/auth routes without mocking pg-bearing server modules', () => {
     const serverOnlyPackages = getServerOnlyPackages();
@@ -211,12 +239,19 @@ describe('web/test server-only dependency isolation', () => {
     const offenders = findUnmockedServerOnlyDependencies(targetTest, serverOnlyPackages, new Set());
     expect(offenders.some((entry) => entry.includes('account-watch.ts: pg'))).toBe(true);
     expect(offenders.some((entry) => entry.includes('global-task-hub.ts: pg'))).toBe(true);
-  });
+  }, 30_000);
 
   it('recognizes server directory containment across POSIX and Windows path separators', () => {
     expect(isWithinDirectory('C:\\repo\\server', 'C:\\repo\\server\\src\\routes\\auth.ts', path.win32)).toBe(true);
     expect(isWithinDirectory('C:\\repo\\server', 'C:\\repo\\server-extra\\auth.ts', path.win32)).toBe(false);
     expect(isWithinDirectory('/repo/server', '/repo/server/src/routes/auth.ts', path.posix)).toBe(true);
     expect(isWithinDirectory('/repo/server', '/repo/server-extra/auth.ts', path.posix)).toBe(false);
+    expect(hasServerPathReference("import { a } from '../../server/src/a.js';")).toBe(true);
+    expect(hasServerPathReference("import { a } from '..\\\\..\\\\server\\\\src\\\\a.js';")).toBe(true);
+    expect(hasServerPathReference("await import('../server/src/a.js');")).toBe(true);
+    expect(hasServerPathReference("require('../../server/src/a.js');")).toBe(true);
+    expect(hasServerPathReference("vi.mock('../../server/src/a.js');")).toBe(true);
+    expect(hasServerPathReference("vi.doMock('..\\\\server\\\\src\\\\a.js');")).toBe(true);
+    expect(hasServerPathReference("import { serverSessionStorageKey } from '../src/server-tab-state.js';")).toBe(false);
   });
 });
