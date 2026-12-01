@@ -1096,6 +1096,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       const actual = await importOriginal<typeof import('../../src/agent/provider-registry.js')>();
       return {
         ...actual,
+        ensureProviderConnected: vi.fn(async () => ({ id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} })),
         getProvider: vi.fn(() => ({ id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} })),
         connectProvider: vi.fn(async () => {}),
         registerProviderRoute: vi.fn(),

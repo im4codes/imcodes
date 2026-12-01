@@ -9,14 +9,20 @@ import { putLocalSessionIdentityProfile, removeLocalSessionIdentityProfileQuiet 
 
 // ── Mocks ─────────────────────────────────────────────────────────────────────
 
-const mocks = vi.hoisted(() => ({
-  newSession: vi.fn().mockResolvedValue(undefined),
-  upsertSession: vi.fn(),
-  getSession: vi.fn(() => null),
-  sessionExists: vi.fn().mockResolvedValue(false),
-  sendKeys: vi.fn().mockResolvedValue(undefined),
-  capturePane: vi.fn().mockResolvedValue(['›']),
-}));
+const mocks = vi.hoisted(() => {
+  const store = new Map<string, Record<string, unknown>>();
+  return {
+    store,
+    newSession: vi.fn().mockResolvedValue(undefined),
+    upsertSession: vi.fn((record: Record<string, unknown>) => {
+      if (typeof record?.name === 'string') store.set(record.name, record);
+    }),
+    getSession: vi.fn((name: string) => store.get(name) ?? null),
+    sessionExists: vi.fn().mockResolvedValue(false),
+    sendKeys: vi.fn().mockResolvedValue(undefined),
+    capturePane: vi.fn().mockResolvedValue(['›']),
+  };
+});
 
 vi.mock('../../src/store/session-store.js', () => ({
   listSessions: vi.fn(() => []),
@@ -109,6 +115,11 @@ const waitForIdentityInjection = (text: string) => vi.waitFor(() => {
 describe('IMCODES_SESSION env injection', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.store.clear();
+    mocks.upsertSession.mockImplementation((record: Record<string, unknown>) => {
+      if (typeof record?.name === 'string') mocks.store.set(record.name, record);
+    });
+    mocks.getSession.mockImplementation((name: string) => mocks.store.get(name) ?? null);
     mocks.sessionExists.mockResolvedValue(false);
   });
 
@@ -237,7 +248,7 @@ describe('IMCODES_SESSION env injection', () => {
       const typed = mocks.sendKeys.mock.calls.map(([, keys]) => String(keys)).join('\n');
       expect(typed).not.toContain('Project identity keyed by name.');
     } finally {
-      mocks.getSession.mockReturnValue(null as never);
+      mocks.getSession.mockImplementation((name: string) => mocks.store.get(name) ?? null);
       await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.PROJECT, projectId);
       await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.PROJECT, 'proj');
     }

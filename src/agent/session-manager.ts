@@ -4607,13 +4607,14 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     }
   }
 
-  let provider: TransportProvider;
-  const cachedPreConnected = launchState?.preConnectedProvider;
-  if (opts.connectTimeProvider) {
-    provider = opts.connectTimeProvider;
-  } else if (cachedPreConnected && isRegistryProviderCurrent(agentType, cachedPreConnected)) {
-    provider = cachedPreConnected;
-  } else {
+  const acquireLaunchProvider = async (): Promise<TransportProvider> => {
+    const cachedPreConnected = launchState?.preConnectedProvider;
+    if (opts.connectTimeProvider) {
+      return opts.connectTimeProvider;
+    }
+    if (cachedPreConnected && isRegistryProviderCurrent(agentType, cachedPreConnected)) {
+      return cachedPreConnected;
+    }
     if (launchState && cachedPreConnected && !isRegistryProviderCurrent(agentType, cachedPreConnected)) {
       // Handoff only unblocks waiting; if reconnect/disconnect already replaced or retired it, never trust stale handle.
       launchState.preConnectedProvider = undefined;
@@ -4628,13 +4629,14 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     const ensurePromise = ensureProviderConnected(agentType, {}, { signal: controller.signal });
     ensurePromise.catch(() => {});
     try {
-      provider = await Promise.race([ensurePromise, handoffPromise]);
+      return await Promise.race([ensurePromise, handoffPromise]);
     } finally {
       if (launchState) launchState.resolveProviderHandoff = undefined;
       controller.abort();
     }
-  }
-  const providerTrackedInRegistry = !opts.connectTimeProvider && isRegistryProviderCurrent(agentType, provider);
+  };
+  let provider = await acquireLaunchProvider();
+  let providerTrackedInRegistry = !opts.connectTimeProvider && isRegistryProviderCurrent(agentType, provider);
   const isLaunchProviderStale = (): boolean => {
     const staleSource = Boolean(
       opts.expectedProvider
@@ -4652,29 +4654,33 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     sessionInstanceId: resourceSessionInstanceId,
     runtimeEpoch: resourceRuntimeEpoch,
   };
-  const runtime = new TransportSessionRuntime(
-    provider,
-    name,
-    launchRecipient,
-    launchRecord ? { sessionCreatedAt: launchRecord.createdAt } : undefined,
-  );
-  wireTransportCallbacks(runtime, name, { deferProviderReadyDrain: agentType === AGY_SDK_PROVIDER_ID });
   let agyLaunchCommitted = false;
-  const ownsAgyLaunch = (record: SessionRecord | null | undefined): boolean => {
-    const pending = transportLaunchInFlight.get(name);
-    if (pending && cancelledTransportStarts.has(pending)) return false;
-    if (agyLaunchCommitted) {
-      const owner = runtime.recipientIdentity;
-      return !!record && transportRuntimes.get(name) === runtime && record.providerSessionId === runtime.providerSessionId
-        && (!owner || (record.sessionInstanceId === owner.sessionInstanceId && record.runtimeEpoch === owner.runtimeEpoch));
-    }
-    return existing ? !!record && record.sessionInstanceId === existing.sessionInstanceId
-      && record.runtimeEpoch === existing.runtimeEpoch && record.providerSessionId === existing.providerSessionId
-      && record.providerResumeId === existing.providerResumeId && record.createdAt === existing.createdAt
-      && record.agentType === existing.agentType : !record;
+  const createWiredRuntime = (targetProvider: TransportProvider) => {
+    const rt = new TransportSessionRuntime(
+      targetProvider,
+      name,
+      launchRecipient,
+      launchRecord ? { sessionCreatedAt: launchRecord.createdAt } : undefined,
+    );
+    wireTransportCallbacks(rt, name, { deferProviderReadyDrain: agentType === AGY_SDK_PROVIDER_ID });
+    const ownsRtAgyLaunch = (record: SessionRecord | null | undefined): boolean => {
+      const pending = transportLaunchInFlight.get(name);
+      if (pending && cancelledTransportStarts.has(pending)) return false;
+      if (agyLaunchCommitted) {
+        const owner = rt.recipientIdentity;
+        return !!record && transportRuntimes.get(name) === rt && record.providerSessionId === rt.providerSessionId
+          && (!owner || (record.sessionInstanceId === owner.sessionInstanceId && record.runtimeEpoch === owner.runtimeEpoch));
+      }
+      return existing ? !!record && record.sessionInstanceId === existing.sessionInstanceId
+        && record.runtimeEpoch === existing.runtimeEpoch && record.providerSessionId === existing.providerSessionId
+        && record.providerResumeId === existing.providerResumeId && record.createdAt === existing.createdAt
+        && record.agentType === existing.agentType : !record;
+    };
+    const latestInfoGetter = wireTransportSessionInfo(rt, name, agentType,
+      agentType === AGY_SDK_PROVIDER_ID ? { canPersist: record => agyLaunchCommitted && ownsRtAgyLaunch(record) } : undefined);
+    return { runtime: rt, getLatestSessionInfo: latestInfoGetter, ownsAgyLaunch: ownsRtAgyLaunch };
   };
-  const getLatestSessionInfo = wireTransportSessionInfo(runtime, name, agentType,
-    agentType === AGY_SDK_PROVIDER_ID ? { canPersist: record => agyLaunchCommitted && ownsAgyLaunch(record) } : undefined);
+  let { runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider);
   let effectiveSessionKey = name;
   let effectiveBindExistingKey = bindExistingKey;
   let effectiveSkipCreate = skipCreate;
@@ -4783,8 +4789,6 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   const { bootstrap: contextBootstrap, deferred: deferredContextBootstrap } = opts.incognito
     ? { bootstrap: {}, deferred: undefined }
     : await resolveLaunchContextBootstrap(name, resolveRuntimeContextBootstrap);
-  if (!opts.incognito) runtime.setContextBootstrapResolver((refreshOpts) => resolveRuntimeContextBootstrap(undefined, refreshOpts));
-  if (deferredContextBootstrap) runtime.deferContextBootstrap(deferredContextBootstrap);
     if (agentType === 'qwen') {
       const qwenRuntime = await getQwenRuntimeConfig().catch(() => null);
       qwenAuthType = qwenRuntime?.authType;
@@ -4972,10 +4976,6 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     effectiveBindExistingKey = undefined;
     transportResumeId = opts.incognito ? undefined : (opts.providerResumeId ?? storedProviderResumeId);
     effectiveSkipCreate = !!transportResumeId;
-    if (hermesPresetConfig) {
-      (provider as { setRouteModelConfirmAwaiter?: (routeId: string, fn: (() => Promise<string | undefined>) | undefined) => void })
-        .setRouteModelConfirmAwaiter?.(effectiveBindExistingKey ?? effectiveSessionKey, () => runtime.awaitPendingModelConfirmation());
-    }
   } else if (usesProviderResumeId(agentType)) {
     effectiveSessionKey = randomUUID();
     effectiveBindExistingKey = undefined;
@@ -5006,18 +5006,6 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   // authoritative "force fresh" signal from /clear or explicit user action.
 
   const restoredHandoff = existing?.crossVendorHandoff?.pending;
-  if (restoredHandoff && !opts.fresh) {
-    // Install before initialize: initialize notifies readiness and may drain a
-    // queued send immediately, so acceptance must already have a durable clear.
-    runtime.setPendingHandoffConsumedHandler(() => {
-      const current = getSession(name);
-      const pending = current?.crossVendorHandoff?.pending;
-      if (!pending || pending.cutoff.epoch !== restoredHandoff.cutoff.epoch || pending.cutoff.seq !== restoredHandoff.cutoff.seq) return;
-      const state = current.crossVendorHandoff ?? {};
-      upsertSession({ ...current, crossVendorHandoff: { ...state, pending: undefined, cutoffs: { ...(state.cutoffs ?? {}), [agentType]: restoredHandoff.cutoff } }, updatedAt: Date.now() });
-      incrementCounter('handoff.injected', { runtime: RUNTIME_TYPES.TRANSPORT, source: 'restart' });
-    });
-  }
 
   // Inject both the display identity and the exact logical/runtime owner tuple.
   const hookCredential = (!opts.fresh && existing?.agentType === agentType && existing?.hookCredential)
@@ -5028,44 +5016,92 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   if (isLaunchProviderStale()) {
     throw new Error(`Provider ${agentType} changed before session initialize`);
   }
-  const launchBindingToken = (
-    hasResolverExport('registerIdentityLaunchBinding')
-    && typeof identityResolver.registerIdentityLaunchBinding === 'function'
-  )
-    ? identityResolver.registerIdentityLaunchBinding({
-        sessionName: name,
-        sessionInstanceId: resourceSessionInstanceId,
-        runtimeEpoch: resourceRuntimeEpoch,
-        ...(existing?.runtimeEpoch ? { priorRuntimeEpoch: existing.runtimeEpoch } : {}),
-        runtimeType: 'transport',
-        runtime,
-      })
-    : undefined;
+  let launchBindingToken: string | undefined;
   let providerSid: string | null = null;
+  const clearCurrentLaunchBinding = (): void => {
+    if (launchBindingToken
+      && hasResolverExport('clearIdentityLaunchBinding')
+      && typeof identityResolver.clearIdentityLaunchBinding === 'function') {
+      identityResolver.clearIdentityLaunchBinding(name, launchBindingToken);
+      launchBindingToken = undefined;
+    }
+  };
+  const buildLiveIdentityTarget = (targetRuntime: TransportSessionRuntime, token?: string) => ({
+    sessionName: name,
+    sessionInstanceId: resourceSessionInstanceId,
+    runtimeEpoch: resourceRuntimeEpoch,
+    state: 'idle' as const,
+    runtime: targetRuntime,
+    ...(token ? { launchToken: token } : {}),
+  });
+  const bindAndResolveLaunchIdentity = async (targetRuntime: TransportSessionRuntime) => {
+    clearCurrentLaunchBinding();
+    launchBindingToken = (
+      hasResolverExport('registerIdentityLaunchBinding')
+      && typeof identityResolver.registerIdentityLaunchBinding === 'function'
+    )
+      ? identityResolver.registerIdentityLaunchBinding({
+          sessionName: name,
+          sessionInstanceId: resourceSessionInstanceId,
+          runtimeEpoch: resourceRuntimeEpoch,
+          ...(existing?.runtimeEpoch ? { priorRuntimeEpoch: existing.runtimeEpoch } : {}),
+          runtimeType: 'transport',
+          runtime: targetRuntime,
+        })
+      : undefined;
+    const liveTarget = buildLiveIdentityTarget(targetRuntime, launchBindingToken);
+    const resolved = await resolveIdentityWithGuard(
+      { ...sessionIdentityRef, ...liveTarget },
+      opts.identityPrompt,
+    );
+    const preInitPrompt = enforceIdentityAuthorizationBeforeApply(
+      resolved,
+      resolved.snapshot,
+      liveTarget,
+    );
+    return { resolved, preInitPrompt };
+  };
+  const configurePostSetupHooks = (targetRuntime: TransportSessionRuntime, targetProvider: TransportProvider): void => {
+    if (!opts.incognito) {
+      targetRuntime.setContextBootstrapResolver((refreshOpts) => resolveRuntimeContextBootstrap(undefined, refreshOpts));
+    }
+    if (deferredContextBootstrap) targetRuntime.deferContextBootstrap(deferredContextBootstrap);
+    if (hermesPresetConfig) {
+      (targetProvider as { setRouteModelConfirmAwaiter?: (routeId: string, fn: (() => Promise<string | undefined>) | undefined) => void })
+        .setRouteModelConfirmAwaiter?.(effectiveBindExistingKey ?? effectiveSessionKey, () => targetRuntime.awaitPendingModelConfirmation());
+    }
+    if (restoredHandoff && !opts.fresh) {
+      // Install before initialize: initialize notifies readiness and may drain a
+      // queued send immediately, so acceptance must already have a durable clear.
+      targetRuntime.setPendingHandoffConsumedHandler(() => {
+        const current = getSession(name);
+        const pending = current?.crossVendorHandoff?.pending;
+        if (!pending || pending.cutoff.epoch !== restoredHandoff.cutoff.epoch || pending.cutoff.seq !== restoredHandoff.cutoff.seq) return;
+        const state = current.crossVendorHandoff ?? {};
+        upsertSession({ ...current, crossVendorHandoff: { ...state, pending: undefined, cutoffs: { ...(state.cutoffs ?? {}), [agentType]: restoredHandoff.cutoff } }, updatedAt: Date.now() });
+        incrementCounter('handoff.injected', { runtime: RUNTIME_TYPES.TRANSPORT, source: 'restart' });
+      });
+    }
+  };
+  configurePostSetupHooks(runtime, provider);
   try {
-  const resolvedLaunchIdentity = await resolveIdentityWithGuard(
-    {
-      ...sessionIdentityRef,
-      sessionInstanceId: resourceSessionInstanceId,
-      runtimeEpoch: resourceRuntimeEpoch,
-      state: 'idle',
-      runtime,
-      ...(launchBindingToken ? { launchToken: launchBindingToken } : {}),
-    },
-    opts.identityPrompt,
-  );
-  const preInitIdentityPrompt = enforceIdentityAuthorizationBeforeApply(
-    resolvedLaunchIdentity,
-    resolvedLaunchIdentity.snapshot,
-    {
-      sessionName: name,
-      sessionInstanceId: resourceSessionInstanceId,
-      runtimeEpoch: resourceRuntimeEpoch,
-      state: 'idle',
-      runtime,
-      ...(launchBindingToken ? { launchToken: launchBindingToken } : {}),
-    },
-  );
+  let { resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime);
+  if (isLaunchProviderStale()) {
+    if (opts.expectedProvider || opts.connectTimeProvider) {
+      throw new Error(`Provider ${agentType} changed before session initialize`);
+    }
+    provider = await acquireLaunchProvider();
+    providerTrackedInRegistry = !opts.connectTimeProvider && isRegistryProviderCurrent(agentType, provider);
+    if (isLaunchProviderStale()) {
+      throw new Error(`Provider ${agentType} changed before session initialize`);
+    }
+    ({ runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider));
+    configurePostSetupHooks(runtime, provider);
+    ({ resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime));
+    if (isLaunchProviderStale()) {
+      throw new Error(`Provider ${agentType} changed before session initialize`);
+    }
+  }
   await runtime.initialize({
     ...(opts.incognito ? { incognito: true } : {}),
     sessionKey: effectiveSessionKey,
@@ -5135,14 +5171,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   const finalIdentityPrompt = enforceIdentityAuthorizationBeforeApply(
     resolvedLaunchIdentity,
     resolvedLaunchIdentity.snapshot,
-    {
-      sessionName: name,
-      sessionInstanceId: resourceSessionInstanceId,
-      runtimeEpoch: resourceRuntimeEpoch,
-      state: 'idle',
-      runtime,
-      ...(launchBindingToken ? { launchToken: launchBindingToken } : {}),
-    },
+    buildLiveIdentityTarget(runtime, launchBindingToken),
   );
   const launchUsedProtected = Boolean(
     resolvedLaunchIdentity.snapshot?.targetBinding
@@ -5321,11 +5350,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     throw err;
   }
   } finally {
-    if (launchBindingToken
-      && hasResolverExport('clearIdentityLaunchBinding')
-      && typeof identityResolver.clearIdentityLaunchBinding === 'function') {
-      identityResolver.clearIdentityLaunchBinding(name, launchBindingToken);
-    }
+    clearCurrentLaunchBinding();
   }
 
   // Drain any messages queued while the runtime was being (re)built — e.g. if a

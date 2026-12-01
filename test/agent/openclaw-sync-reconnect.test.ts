@@ -145,6 +145,15 @@ vi.mock('../../src/daemon/session-identity-resolver.js', async () => {
       if (state.identityHook) return await state.identityHook(input.name);
       return await actual.resolveEffectiveIdentityPrompt(input);
     }),
+    resolveEffectiveIdentityPromptWithSnapshot: vi.fn(
+      async (input: Parameters<typeof actual.resolveEffectiveIdentityPromptWithSnapshot>[0]) => {
+        if (state.identityHook) {
+          const prompt = await state.identityHook(input.name);
+          return { prompt, plainPrompt: prompt, snapshot: null };
+        }
+        return await actual.resolveEffectiveIdentityPromptWithSnapshot(input);
+      },
+    ),
   };
 });
 
@@ -428,17 +437,16 @@ describe('OpenClaw reconnect syncOcSessions + registry serialization', () => {
     });
     state.listSessionsResult = [{ key: 'agent___main___main', displayName: 'OpenClaw Main' }];
 
-    let identityEnteredResolve!: () => void;
-    const identityEntered = new Promise<void>((res) => { identityEnteredResolve = res; });
-    let identityGateResolve!: () => void;
-    const identityGate = new Promise<void>((res) => { identityGateResolve = res; });
-    state.identityHook = async () => {
-      identityEnteredResolve();
-      await identityGate;
-      return undefined;
+    let cleanupEnteredResolve!: () => void;
+    const cleanupEntered = new Promise<void>((res) => { cleanupEnteredResolve = res; });
+    let cleanupGateResolve!: () => void;
+    const cleanupGate = new Promise<void>((res) => { cleanupGateResolve = res; });
+    // Cleanup suspends pre-provider launch, then consistently fails -> neither launch can build a runtime.
+    state.releaseResourcesHook = async () => {
+      cleanupEnteredResolve();
+      await cleanupGate;
+      return { ok: 0, failed: 1 };
     };
-    // Cleanup consistently fails -> neither launch can build a runtime.
-    state.releaseResourcesHook = async () => ({ ok: 0, failed: 1 });
 
     const outerLaunch = launchTransportSession({
       name: 'deck_agent___main',
@@ -449,11 +457,11 @@ describe('OpenClaw reconnect syncOcSessions + registry serialization', () => {
       bindExistingKey: 'agent___main___main',
       skipCreate: true,
     });
-    await identityEntered;
+    await cleanupEntered;
 
     const explicitConnect = connectProvider('openclaw', { url: 'ws://127.0.0.1:18789', token: 'tok' });
     await new Promise((res) => setTimeout(res, 20));
-    identityGateResolve();
+    cleanupGateResolve();
 
     await expect(outerLaunch).rejects.toThrow('session resource cleanup failed');
     await explicitConnect;
@@ -648,8 +656,11 @@ describe('OpenClaw reconnect syncOcSessions + registry serialization', () => {
     });
     await identityEntered;
 
-    // connectProvider hands P1 to outerLaunch, waits 80ms timeout in syncOcSessions, and finishes.
-    await connectProvider('openclaw', { url: 'ws://127.0.0.1:18789', token: 'tok-1' });
+    // ensureProviderConnected's syncOcSessions hands P1 to outerLaunch, waits 80ms timeout, and finishes.
+    await vi.waitFor(() => {
+      expect(mocks.mockBroadcastProviderStatus).toHaveBeenCalledWith('openclaw', true);
+    });
+    expect(state.instances).toHaveLength(1);
     const instance1 = state.instances[0]!;
 
     // Disconnect removes P1 BEFORE identityGate releases.

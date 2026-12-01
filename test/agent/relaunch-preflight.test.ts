@@ -46,6 +46,10 @@ vi.mock('../../src/daemon/session-identity-resolver.js', async (importOriginal) 
       if (resolveIdentityHook.fn) await resolveIdentityHook.fn();
       return undefined;
     }),
+    resolveEffectiveIdentityPromptWithSnapshot: vi.fn(async () => {
+      if (resolveIdentityHook.fn) await resolveIdentityHook.fn();
+      return { prompt: undefined, plainPrompt: undefined, snapshot: null };
+    }),
   };
 });
 vi.mock('../../src/agent/notify-setup.js', () => ({

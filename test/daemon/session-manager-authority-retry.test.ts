@@ -48,6 +48,7 @@ vi.mock('../../src/agent/transport-session-runtime.js', () => ({
 
     setContextBootstrapResolver(): void {}
     setSupervisionSnapshotResolver(): void {}
+    setIdentityPrompt(): void {}
     async initialize(input: { sessionKey?: string }): Promise<void> {
       this.providerSessionId = input.sessionKey ?? 'retry-test-route';
     }
