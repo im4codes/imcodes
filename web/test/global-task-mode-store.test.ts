@@ -1660,7 +1660,7 @@ describe('task mode open-state persistence', () => {
     await vi.waitFor(() => expect(httpUrls.length).toBe(1));
     expect(httpUrls[0]).toContain('mutedServerIds=srv-2');
 
-    // Server sends initial unconfirmed WS SNAPSHOT (with srv-3 added in ACL, and unfiltered stats=99!) BEFORE HTTP resolves
+    // Server sends initial unconfirmed WS SNAPSHOT (with SAME ACL [srv-1, srv-2], and unfiltered stats=99!) BEFORE HTTP resolves
     ws2.simulateMessage({
       type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
       ts: 2_000,
@@ -1669,7 +1669,6 @@ describe('task mode open-state persistence', () => {
       servers: [
         { id: 'srv-1', name: 'Host 1', online: true },
         { id: 'srv-2', name: 'Host 2', online: true },
-        { id: 'srv-3', name: 'Host 3', online: true },
       ],
       brains: [
         makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
@@ -1687,9 +1686,9 @@ describe('task mode open-state persistence', () => {
       },
     });
 
-    // Unconfirmed initial WS snapshot updated ACL options (servers) but NEVER replaced filtered stats or aborted HTTP fallback!
+    // Unconfirmed same-ACL initial WS snapshot preserves HTTP fallback and does NOT replace filtered stats!
     expect(aborted[0]).toBe(false);
-    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2', 'srv-3']);
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2']);
     expect(store.getState().stats?.h24.completedCount).toBe(4);
     expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_initial_filtered']);
 
@@ -1699,7 +1698,6 @@ describe('task mode open-state persistence', () => {
       servers: [
         { id: 'srv-1', name: 'Host 1', online: true },
         { id: 'srv-2', name: 'Host 2', online: true },
-        { id: 'srv-3', name: 'Host 3', online: true },
       ],
       brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' })],
       tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_http_authoritative' })],
@@ -1712,8 +1710,198 @@ describe('task mode open-state persistence', () => {
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
 
     await vi.waitFor(() => expect(store.getState().stats?.h24.completedCount).toBe(12));
-    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2', 'srv-3']);
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2']);
     expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_http_authoritative']);
+
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('invalidates in-flight older HTTP and clears stale stats when ACL-only WS snapshot revokes/narrows permissions, and uses mute-independent allowedBrainSessions (R5 P0-2)', async () => {
+    MockWebSocket.instances = [];
+    configureApi('https://app.im.codes');
+    configureApiKey('test-bearer-key');
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+
+    const httpUrls: string[] = [];
+    const aborted: boolean[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return Promise.resolve(new Response(JSON.stringify({ ticket: 'tok-r5-p02' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      }
+      if (url.includes(GLOBAL_TASK_SNAPSHOT_PATH)) {
+        httpUrls.push(url);
+        const idx = httpUrls.length - 1;
+        aborted[idx] = false;
+        init?.signal?.addEventListener('abort', () => { aborted[idx] = true; });
+        return new Promise<Response>((resolve) => {
+          resolvers[idx] = resolve;
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } }));
+    }));
+
+    const store = new GlobalTaskModeStore();
+    store.setMutedServerIds(['srv-muted-proj']);
+    const release = store.acquire();
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    ws1.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 1_000,
+      filterConfirmed: true,
+      appliedFilter: { mutedServerIds: ['srv-muted-proj'], mutedProjectKeys: [] },
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true, scope: 'full', accessScope: 'server_share', shareRole: 'participant' },
+        {
+          id: 'srv-muted-proj',
+          name: 'Muted Project Server',
+          online: true,
+          scope: 'sessions',
+          allowedBrainSessions: ['deck_allowed'],
+          accessScope: 'session_share',
+          shareRole: 'participant',
+        },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-2', sessionName: 'deck_b', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      tasks: [
+        makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' }),
+        makeTask({ serverId: 'srv-2', brainSession: 'deck_b', taskId: 'tsk_srv2_revoked', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      stats: {
+        h24: { completedCount: 10, avgDurationMs: 10_000 },
+        h48: { completedCount: 10, avgDurationMs: 10_000 },
+        w1: { completedCount: 10, avgDurationMs: 10_000 },
+        m1: { completedCount: 10, avgDurationMs: 10_000 },
+      },
+    });
+    expect(store.getState().stats?.h24.completedCount).toBe(10);
+
+    // Closed WS + filter toggle starts HTTP fallback #0 BEFORE revocation happens on server!
+    ws1.simulateUnexpectedClose();
+    store.setMutedProjectKeys([brainKey('srv-1', 'deck_muted_p')]);
+    await vi.waitFor(() => expect(httpUrls.length).toBe(1));
+
+    // Reconnect WS where SET_FILTER fails, and initial unconfirmed WS SNAPSHOT delivers REVOKED srv-2!
+    await vi.waitFor(() => expect(MockWebSocket.instances.length).toBe(2), { timeout: 3_000 });
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.send = () => { throw new Error('ws2 set_filter failed'); };
+    ws2.simulateOpen();
+    await vi.waitFor(() => expect(httpUrls.length).toBe(2));
+
+    // Initial unconfirmed WS SNAPSHOT has srv-2 revoked!
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: 2_000,
+      filterConfirmed: false,
+      appliedFilter: { mutedServerIds: [], mutedProjectKeys: [] },
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        {
+          id: 'srv-muted-proj',
+          name: 'Muted Project Server',
+          online: true,
+          scope: 'sessions',
+          allowedBrainSessions: ['deck_allowed'],
+          accessScope: 'session_share',
+          shareRole: 'participant',
+        },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-muted-proj', sessionName: 'deck_allowed', accessScope: 'session_share', shareRole: 'participant' }),
+      ],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' })],
+      stats: {
+        h24: { completedCount: 77, avgDurationMs: 77_000 },
+        h48: { completedCount: 77, avgDurationMs: 77_000 },
+        w1: { completedCount: 77, avgDurationMs: 77_000 },
+        m1: { completedCount: 77, avgDurationMs: 77_000 },
+      },
+    });
+
+    // Substantive ACL change resets stale stats to null, revokes srv-2 + task, aborts pre-revocation HTTP, and triggers fresh HTTP refetch!
+    expect(aborted[1]).toBe(true);
+    expect(store.getState().stats).toBeNull();
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-muted-proj']);
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_kept']);
+    await vi.waitFor(() => expect(httpUrls.length).toBe(3));
+
+    // Stale pre-revocation HTTP #1 arrives late with srv-2, tsk_srv2_revoked, and stats=10 -> MUST NOT restore!
+    resolvers[1]!(new Response(JSON.stringify({
+      ts: 1_500,
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        { id: 'srv-2', name: 'Host 2', online: true, scope: 'full', accessScope: 'server_share', shareRole: 'participant' },
+      ],
+      brains: [
+        makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
+        makeBrain({ serverId: 'srv-2', sessionName: 'deck_b', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      tasks: [
+        makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' }),
+        makeTask({ serverId: 'srv-2', brainSession: 'deck_b', taskId: 'tsk_srv2_revoked', accessScope: 'server_share', shareRole: 'participant' }),
+      ],
+      stats: {
+        h24: { completedCount: 10, avgDurationMs: 10_000 },
+        h48: { completedCount: 10, avgDurationMs: 10_000 },
+        w1: { completedCount: 10, avgDurationMs: 10_000 },
+        m1: { completedCount: 10, avgDurationMs: 10_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.getState().stats).toBeNull();
+    expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-muted-proj']);
+    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_kept']);
+
+    // Authoritative refetched HTTP #2 resolves -> applies clean narrowed stats & mute-independent allowedBrainSessions
+    resolvers[2]!(new Response(JSON.stringify({
+      ts: 3_000,
+      servers: [
+        { id: 'srv-1', name: 'Host 1', online: true },
+        {
+          id: 'srv-muted-proj',
+          name: 'Muted Project Server',
+          online: true,
+          scope: 'sessions',
+          allowedBrainSessions: ['deck_allowed'],
+          accessScope: 'session_share',
+          shareRole: 'participant',
+        },
+      ],
+      brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' })],
+      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' })],
+      stats: {
+        h24: { completedCount: 3, avgDurationMs: 4_000 },
+        h48: { completedCount: 3, avgDurationMs: 4_000 },
+        w1: { completedCount: 3, avgDurationMs: 4_000 },
+        m1: { completedCount: 3, avgDurationMs: 4_000 },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await vi.waitFor(() => expect(store.getState().stats?.h24.completedCount).toBe(3));
+
+    // Unmute srv-muted-proj (note brains list had zero entries for it while muted!) ->
+    // mute-independent allowedBrainSessions STILL allows deck_allowed and rejects deck_forbidden!
+    store.setMutedServerIds([]);
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-muted-proj', brainSession: 'deck_allowed', taskId: 'tsk_allowed_unmuted' }),
+    });
+    ws2.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: makeTask({ serverId: 'srv-muted-proj', brainSession: 'deck_forbidden', taskId: 'tsk_forbidden_unmuted' }),
+    });
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_allowed_unmuted', 'tsk_kept']);
 
     release();
     store.stop();

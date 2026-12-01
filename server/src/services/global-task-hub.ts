@@ -225,6 +225,11 @@ function isBrainSessionAllowed(entry: ClientServerAccessEntry | undefined, brain
   return Boolean(trimmed && entry.allowedBrainSessions?.has(trimmed));
 }
 
+function isClientAccessEntryEqual(a: ClientServerAccessEntry, b: ClientServerAccessEntry): boolean {
+  const d = diffClientAccessMaps(new Map([['_', a]]), new Map([['_', b]]));
+  return !d.lost && !d.gained;
+}
+
 function decorateTaskForClientAccess(task: GlobalTaskSummaryRow, entry: ClientServerAccessEntry): GlobalTaskSummaryRow {
   const effectiveRole = (task.brainSession ? entry.sessionRoles?.get(task.brainSession) : undefined) ?? entry.shareRole;
   const needsMeta = entry.accessScope !== 'owner' || effectiveRole !== 'owner' || Boolean(entry.groupId) || Boolean(entry.groupName);
@@ -986,6 +991,35 @@ export class GlobalTaskHub {
     return promise;
   }
 
+  /**
+   * Single synchronous ACL commit path shared by snapshot fetches and broadcast re-checks.
+   * Accepts updates only when `aclSeq >= sub.latestAclSeq` and always advances
+   * `effectiveAclGeneration` when effective server/session permissions actually change.
+   */
+  private commitSubAccessMap(
+    sub: ClientSubscription,
+    nextMap: Map<string, ClientServerAccessEntry>,
+    aclSeq: number,
+    earliestExpiresAt: number | null,
+  ): {
+    accepted: boolean;
+    diffFromPublished: { lost: boolean; gained: boolean };
+    diffFromCurrent: { lost: boolean; gained: boolean };
+  } {
+    const diffFromPublished = diffClientAccessMaps(sub.publishedAccessByServer, nextMap);
+    const diffFromCurrent = diffClientAccessMaps(sub.accessByServer, nextMap);
+    if (aclSeq < sub.latestAclSeq) {
+      return { accepted: false, diffFromPublished, diffFromCurrent };
+    }
+    if (diffFromCurrent.lost || diffFromCurrent.gained) {
+      sub.effectiveAclGeneration += 1;
+    }
+    sub.accessByServer = cloneClientAccessMap(nextMap);
+    sub.latestAclSeq = aclSeq;
+    this.scheduleClientExpiryTimer(sub, earliestExpiresAt);
+    return { accepted: true, diffFromPublished, diffFromCurrent };
+  }
+
   private async sendSnapshotToClient(
     sub: ClientSubscription,
     opts?: { expectedEffectiveAclGeneration?: number; expectedInvalidationEpoch?: number },
@@ -1009,7 +1043,7 @@ export class GlobalTaskHub {
       filterRevision: capturedFilterRev,
       aclSeq: myQueryAclSeq,
     };
-    let rescheduleWithNewerAcl = false;
+    let shouldReschedule = false;
     try {
       const { snapshot, accesses, earliestExpiresAt } = await listGlobalTaskSnapshotWithAccessForUser(
         sub.db,
@@ -1017,53 +1051,50 @@ export class GlobalTaskHub {
         [...sub.mutedServerIds],
         [...sub.mutedProjectKeys],
       );
-      if (
-        !this.clients.has(sub.ws)
-        || sub.ws.readyState !== WebSocket.OPEN
-        || sub.snapshotSeq !== mySnapshotSeq
-        || sub.filterRevision !== capturedFilterRev
-        || sub.invalidationEpoch !== expectedInvalidationEpoch
-        || this.getUserEpochKey(sub.userId) !== startUserEpochKey
-        || sub.effectiveAclGeneration !== expectedAclGen
-      ) {
-        return;
-      }
-      if (earliestExpiresAt !== null && Date.now() >= earliestExpiresAt) {
-        void this.syncSubscriptionsBatch([sub], true, true, true).catch(() => {});
-        return;
-      }
-      const nextMap = toClientAccessMap(accesses);
-      // Only install currently effective permissions; never overwrite a newer live ACL re-check whose scope differs.
-      const hasNewerAcl = sub.latestAclSeq > myQueryAclSeq;
-      if (hasNewerAcl) {
-        const diffVsLatest = diffClientAccessMaps(sub.accessByServer, nextMap);
-        if (diffVsLatest.lost || diffVsLatest.gained) {
-          rescheduleWithNewerAcl = true;
-          return;
+      const stillOpenAndUnreplaced = (
+        this.clients.has(sub.ws)
+        && sub.ws.readyState === WebSocket.OPEN
+        && sub.snapshotSeq === mySnapshotSeq
+        && sub.filterRevision === capturedFilterRev
+      );
+      const matchesEpochAndGen = (
+        sub.invalidationEpoch === expectedInvalidationEpoch
+        && this.getUserEpochKey(sub.userId) === startUserEpochKey
+        && sub.effectiveAclGeneration === expectedAclGen
+      );
+      if (stillOpenAndUnreplaced && !matchesEpochAndGen) {
+        shouldReschedule = true;
+      } else if (stillOpenAndUnreplaced && matchesEpochAndGen) {
+        if (earliestExpiresAt !== null && Date.now() >= earliestExpiresAt) {
+          void this.syncSubscriptionsBatch([sub], true, true, true).catch(() => {});
+        } else {
+          const nextMap = toClientAccessMap(accesses);
+          const commit = this.commitSubAccessMap(sub, nextMap, myQueryAclSeq, earliestExpiresAt);
+          if (!commit.accepted && (commit.diffFromCurrent.lost || commit.diffFromCurrent.gained)) {
+            shouldReschedule = true;
+          } else {
+            const publishedMap = commit.accepted ? nextMap : sub.accessByServer;
+            sub.publishedAccessByServer = cloneClientAccessMap(publishedMap);
+            sub.publishedFilterRevision = capturedFilterRev;
+            sub.initialSnapshotSent = true;
+            safeSendWs(sub.ws, {
+              type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+              ...snapshot,
+              filterConfirmed: capturedHasReceivedFilter,
+              appliedFilter: {
+                mutedServerIds: capturedMutedServers,
+                mutedProjectKeys: capturedMutedProjects,
+              },
+            });
+          }
         }
-      } else {
-        sub.accessByServer = nextMap;
-        sub.latestAclSeq = myQueryAclSeq;
-        this.scheduleClientExpiryTimer(sub, earliestExpiresAt);
       }
-      sub.publishedAccessByServer = cloneClientAccessMap(hasNewerAcl ? sub.accessByServer : nextMap);
-      sub.publishedFilterRevision = capturedFilterRev;
-      sub.initialSnapshotSent = true;
-      safeSendWs(sub.ws, {
-        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
-        ...snapshot,
-        filterConfirmed: capturedHasReceivedFilter,
-        appliedFilter: {
-          mutedServerIds: capturedMutedServers,
-          mutedProjectKeys: capturedMutedProjects,
-        },
-      });
     } finally {
       if (sub.snapshotSeq === mySnapshotSeq && sub.inFlightSnapshot?.aclSeq === myQueryAclSeq) {
         sub.inFlightSnapshot = null;
       }
     }
-    if (rescheduleWithNewerAcl && this.clients.has(sub.ws) && sub.ws.readyState === WebSocket.OPEN) {
+    if (shouldReschedule && this.clients.has(sub.ws) && sub.ws.readyState === WebSocket.OPEN && sub.filterRevision === capturedFilterRev) {
       await this.sendSnapshotToClient(sub);
     }
   }
@@ -1272,8 +1303,8 @@ export class GlobalTaskHub {
         continue;
       }
 
-      // Never overwrite a fresher ACL installed concurrently while this query was awaiting.
-      if (resolved.aclSeq < sub.latestAclSeq) {
+      let commit = this.commitSubAccessMap(sub, resolved.accessMap, resolved.aclSeq, resolved.earliestExpiresAt);
+      if (!commit.accepted) {
         resolved = await this.resolveFreshUserAclForBatch(sub.db, sub.userId, authoritativeInvalidation);
         if (
           !this.clients.has(sub.ws)
@@ -1284,16 +1315,11 @@ export class GlobalTaskHub {
         ) {
           continue;
         }
+        commit = this.commitSubAccessMap(sub, resolved.accessMap, resolved.aclSeq, resolved.earliestExpiresAt);
+        if (!commit.accepted) continue;
       }
 
-      const diffFromPublished = diffClientAccessMaps(sub.publishedAccessByServer, resolved.accessMap);
-      const diffFromCurrent = diffClientAccessMaps(sub.accessByServer, resolved.accessMap);
-      if (diffFromCurrent.lost || diffFromCurrent.gained) {
-        sub.effectiveAclGeneration += 1;
-      }
-      sub.accessByServer = cloneClientAccessMap(resolved.accessMap);
-      sub.latestAclSeq = Math.max(sub.latestAclSeq, resolved.aclSeq);
-      this.scheduleClientExpiryTimer(sub, resolved.earliestExpiresAt);
+      const { diffFromPublished, diffFromCurrent } = commit;
 
       const targetAclGen = sub.effectiveAclGeneration;
       const targetInvalidationEpoch = sub.invalidationEpoch;
@@ -2151,9 +2177,11 @@ export class GlobalTaskHub {
       return false;
     }
     if (rec.earliestExpiresAt !== null && Date.now() >= rec.earliestExpiresAt) return false;
+    const liveEntry = sub.accessByServer.get(serverId);
+    if (!liveEntry || !isClientAccessEntryEqual(liveEntry, entry)) return false;
     if (respectMuted && sub.mutedServerIds.has(serverId)) return false;
     if (respectMuted && brainSession && sub.mutedProjectKeys.has(`${serverId}\u0000${brainSession}`)) return false;
-    if (brainSession !== undefined && !isBrainSessionAllowed(entry, brainSession)) return false;
+    if (brainSession !== undefined && !isBrainSessionAllowed(liveEntry, brainSession)) return false;
     return true;
   }
 

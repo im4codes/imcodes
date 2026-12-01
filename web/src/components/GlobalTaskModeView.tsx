@@ -921,6 +921,11 @@ export function GlobalTaskModeView({
     if (brainMeta) {
       return canSendWithShareRole(resolveEffectiveShareRole(brainMeta.shareRole, serverMeta.shareRole));
     }
+    if (!brainMeta && Array.isArray(serverMeta.allowedBrainSessions)) {
+      if (!serverMeta.allowedBrainSessions.includes(sessionName)) return false;
+      const explicitRole = resolveEffectiveShareRole(serverMeta.sessionRoles?.[sessionName], serverMeta.shareRole);
+      return canSendWithShareRole(explicitRole);
+    }
     if (serverMeta.shareRole === 'viewer' || isGlobalTaskServerSessionScoped(serverMeta)) {
       return false;
     }
@@ -933,6 +938,14 @@ export function GlobalTaskModeView({
     const serverMeta = serversById.get(task.serverId);
     if (!serverMeta) return false;
     const brainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
+    if (!brainMeta && Array.isArray(serverMeta.allowedBrainSessions)) {
+      if (!serverMeta.allowedBrainSessions.includes(task.brainSession)) return false;
+      const explicitRole = resolveEffectiveShareRole(
+        serverMeta.sessionRoles?.[task.brainSession] ?? task.shareRole,
+        serverMeta.shareRole,
+      );
+      return canCloseWithShareRole(explicitRole);
+    }
     if (!brainMeta && isGlobalTaskServerSessionScoped(serverMeta)) {
       return false;
     }

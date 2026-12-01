@@ -2079,6 +2079,115 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
       .map((f) => f.event.eventId);
     expect(finalTexts2).toEqual(['evt-alpha-allowed']);
 
+    // 4) Narrowing FIRST discovered by sendSnapshotToClient invalidates concurrent broadcastTaskUpsert projection,
+    //    AND a rejected active SET_FILTER snapshot releases inFlightSnapshot and cleanly reschedules!
+    memDb.sessionShares = [
+      {
+        id: 'shr-r5-a',
+        server_id: 'srv-full',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-shared',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 10_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'shr-r5-b',
+        server_id: 'srv-full',
+        session_name: 'deck_projB_brain',
+        target_user_id: 'member-shared',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 10_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    ];
+    const frames4: GlobalTaskServerFrame[] = [];
+    let onMsg4: ((raw: string) => void) | null = null;
+    const ws4 = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { frames4.push(JSON.parse(data) as GlobalTaskServerFrame); }),
+      on: vi.fn((ev: string, cb: (raw: string) => void) => {
+        if (ev === 'message') onMsg4 = cb;
+      }),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await hub.handleConnection(ws4, 'member-shared', stagedDb);
+    frames4.length = 0;
+
+    // 4a) Start broadcastTaskUpsert(tsk_wait_a) -> stall dep projection -> revoke shr-r5-b -> REFRESH snapshot discovers narrowing FIRST!
+    const waitTaskR5 = (await getGlobalTaskSummaryForServerTask(stagedDb, 'srv-full', 'tsk_wait_a'))!;
+    holdDepProjection = true;
+    const pendingUpsertR5 = hub.broadcastTaskUpsert(waitTaskR5);
+    await vi.waitFor(() => expect(typeof releaseDepProjection).toBe('function'));
+
+    memDb.sessionShares = memDb.sessionShares.filter((s) => s.id !== 'shr-r5-b');
+    onMsg4!(JSON.stringify({ type: GLOBAL_TASK_MODE_MSG.REFRESH }));
+    await vi.waitFor(() => expect(frames4.some((f) => f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT)).toBe(true));
+
+    releaseDepProjection!();
+    await pendingUpsertR5;
+
+    const leakedAfterSnap = frames4.some(
+      (f) => f.type === GLOBAL_TASK_MODE_MSG.UPSERT
+        && f.task.taskId === 'tsk_wait_a'
+        && ((f.task.scheduling?.dependsOn?.includes('tsk_dep_b') ?? false)
+          || Boolean(f.task.scheduling?.dependencyTitles?.tsk_dep_b)),
+    );
+    expect(leakedAfterSnap).toBe(false);
+
+    // 4b) Rejected active SET_FILTER snapshot reschedules reachably under updated ACL!
+    memDb.sessionShares.push({
+      id: 'shr-r5-b-2',
+      server_id: 'srv-full',
+      session_name: 'deck_projB_brain',
+      target_user_id: 'member-shared',
+      role: 'participant',
+      created_by: 'owner-1',
+      created_at: now - 10_000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    await hub.notifyAccessChanged(stagedDb, { userId: 'member-shared', serverId: 'srv-full' });
+    frames4.length = 0;
+
+    holdSlowSnapshotSessions = true;
+    onMsg4!(JSON.stringify({
+      type: GLOBAL_TASK_MODE_MSG.SET_FILTER,
+      mutedServerIds: [],
+      mutedProjectKeys: ['srv-full\u0000deck_projA_brain'],
+    }));
+    await vi.waitFor(() => expect(typeof releaseSlowSnapshotSessions).toBe('function'));
+
+    // Revoke Beta share & bump epoch WITHOUT calling pushSnapshot (pushSnapshotIfChanged=false):
+    // stalled SET_FILTER snapshot sees invalidated epoch & reschedules itself!
+    memDb.sessionShares = memDb.sessionShares.filter((s) => s.id !== 'shr-r5-b-2');
+    await hub.refreshUserAuthorization('member-shared', false);
+    releaseSlowSnapshotSessions!();
+
+    await vi.waitFor(() => {
+      const snaps = frames4.filter(
+        (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT }> =>
+          f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT && f.filterConfirmed === true,
+      );
+      return expect(snaps.length).toBeGreaterThanOrEqual(1);
+    });
+    const finalFilterSnaps = frames4.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.SNAPSHOT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+    );
+    expect(finalFilterSnaps).toHaveLength(1);
+    expect(finalFilterSnaps[0]!.appliedFilter).toEqual({
+      mutedServerIds: [],
+      mutedProjectKeys: ['srv-full\u0000deck_projA_brain'],
+    });
+    expect(finalFilterSnaps[0]!.servers[0]?.allowedBrainSessions).toEqual(['deck_projA_brain']);
+    expect(finalFilterSnaps[0]!.tasks).toEqual([]);
+
     await hub.stop();
   });
 });

@@ -152,6 +152,8 @@ export interface GlobalTaskServerSummary {
   name: string;
   online: boolean;
   scope?: GlobalTaskServerVisibilityScope;
+  allowedBrainSessions?: string[];
+  sessionRoles?: Record<string, GlobalTaskShareRole>;
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
   groupId?: string;

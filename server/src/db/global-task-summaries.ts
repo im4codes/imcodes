@@ -1122,11 +1122,19 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
   const { accesses, earliestExpiresAt } = await resolveGlobalTaskAccessDetailsForUser(db, userId, ts);
   const servers: GlobalTaskServerSummary[] = accesses.map((access) => {
     const meta = buildMetaAccessFields(access);
+    const allowedSessions = access.scope === 'sessions' && access.allowedBrainSessions
+      ? [...access.allowedBrainSessions].sort()
+      : undefined;
+    const sessionRoles = access.sessionRoles && access.sessionRoles.size > 0
+      ? Object.fromEntries([...access.sessionRoles.entries()].sort(([a], [b]) => a.localeCompare(b)))
+      : undefined;
     return {
       id: access.server.id,
       name: access.server.name || access.server.id,
       online: access.server.status === 'online',
       ...(meta.accessScope || meta.shareRole || access.scope === 'sessions' ? { scope: access.scope } : {}),
+      ...(allowedSessions ? { allowedBrainSessions: allowedSessions } : {}),
+      ...(sessionRoles ? { sessionRoles } : {}),
       ...meta,
     };
   });

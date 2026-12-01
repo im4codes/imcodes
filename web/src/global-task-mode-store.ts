@@ -367,6 +367,56 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+function buildSnapshotAclSignature(
+  snapshot: GlobalTaskSnapshotResponse,
+  clientMutedServerIds?: ReadonlySet<string>,
+): string {
+  const snapshotMutedServers = new Set(snapshot.appliedFilter?.mutedServerIds ?? []);
+  const brainsByServer = new Map<string, Array<{ sessionName: string; shareRole: string }>>();
+  for (const b of snapshot.brains ?? []) {
+    let list = brainsByServer.get(b.serverId);
+    if (!list) {
+      list = [];
+      brainsByServer.set(b.serverId, list);
+    }
+    list.push({
+      sessionName: b.sessionName,
+      shareRole: b.shareRole ?? 'owner',
+    });
+  }
+
+  const servers = [...(snapshot.servers ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const parts: string[] = [];
+  for (const srv of servers) {
+    const scoped = isGlobalTaskServerSessionScoped(srv);
+    let sessionsDesc = '';
+    if (Array.isArray(srv.allowedBrainSessions)) {
+      const sortedSessions = [...srv.allowedBrainSessions].sort();
+      sessionsDesc = sortedSessions
+        .map((ses) => `${ses}:${srv.sessionRoles?.[ses] ?? srv.shareRole ?? 'viewer'}`)
+        .join(',');
+    } else if (scoped) {
+      const mutedOnWire = snapshot.appliedFilter
+        ? snapshotMutedServers.has(srv.id)
+        : Boolean(clientMutedServerIds?.has(srv.id));
+      const mutedOnClient = Boolean(clientMutedServerIds?.has(srv.id));
+      if (!mutedOnWire && !mutedOnClient) {
+        const sBrains = (brainsByServer.get(srv.id) ?? []).sort((a, b) => a.sessionName.localeCompare(b.sessionName));
+        sessionsDesc = sBrains.map((b) => `${b.sessionName}:${b.shareRole}`).join(',');
+      } else {
+        sessionsDesc = '*muted-legacy*';
+      }
+    } else if (srv.sessionRoles) {
+      const overrideKeys = Object.keys(srv.sessionRoles).sort();
+      sessionsDesc = overrideKeys.map((k) => `${k}:${srv.sessionRoles![k]}`).join(',');
+    }
+    parts.push(
+      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${sessionsDesc}`,
+    );
+  }
+  return parts.join('||');
+}
+
 export interface GlobalTaskJumpContext {
   taskId?: string;
   title: string;
@@ -671,6 +721,8 @@ export class GlobalTaskModeStore {
   private brainTextOrder: string[] = [];
   private authScopeKey: string | null = null;
   private filterRevision = 0;
+  private aclRevision = 0;
+  private lastAcceptedAclSignature: string | null = null;
   private wsFilterSentForRevision = false;
   private wsSnapshotGeneration = 0;
   private sessionResetEpoch = 0;
@@ -1156,6 +1208,8 @@ export class GlobalTaskModeStore {
     }
     const qs = search.toString();
     const capturedFilterRev = this.filterRevision;
+    const capturedAclRev = this.aclRevision;
+    const capturedHadPriorAcl = this.lastAcceptedAclSignature !== null;
     const capturedAuthScope = this.authScopeKey;
     const capturedWsSnapGen = this.wsSnapshotGeneration;
     const capturedResetEpoch = this.sessionResetEpoch;
@@ -1172,11 +1226,25 @@ export class GlobalTaskModeStore {
       if (
         controller.signal.aborted
         || this.filterRevision !== capturedFilterRev
+        || this.aclRevision !== capturedAclRev
         || this.authScopeKey !== capturedAuthScope
         || this.wsSnapshotGeneration !== capturedWsSnapGen
         || this.sessionResetEpoch !== capturedResetEpoch
       ) {
         return snapshot;
+      }
+      if (!capturedHadPriorAcl && this.lastAcceptedAclSignature !== null) {
+        const incomingAclSig = buildSnapshotAclSignature(snapshot, new Set(this.state.mutedServerIds));
+        if (incomingAclSig !== this.lastAcceptedAclSignature) {
+          this.setState({ stats: null });
+          if (this.httpSnapshotAbort === controller) {
+            this.httpSnapshotAbort = null;
+          }
+          if (!this.wsFilterSentForRevision && (this.running || this.activeConsumerCount > 0)) {
+            void this.fetchSnapshotHttp().catch(() => {});
+          }
+          return snapshot;
+        }
       }
       this.applySnapshot(snapshot);
       return snapshot;
@@ -1228,6 +1296,8 @@ export class GlobalTaskModeStore {
     if (nextScopeKey === this.authScopeKey) return;
     this.authScopeKey = nextScopeKey;
     this.filterRevision += 1;
+    this.aclRevision += 1;
+    this.lastAcceptedAclSignature = null;
     this.wsFilterSentForRevision = false;
     if (this.httpSnapshotAbort) {
       this.httpSnapshotAbort.abort();
@@ -1488,6 +1558,8 @@ export class GlobalTaskModeStore {
     this.nextCloudDocEditorGeneration = 0;
     this.brainTextOrder = [];
     this.filterRevision += 1;
+    this.aclRevision += 1;
+    this.lastAcceptedAclSignature = null;
     this.wsFilterSentForRevision = false;
     this.wsSnapshotGeneration += 1;
     this.hasExplicitMutedFilter = false;
@@ -1663,6 +1735,9 @@ export class GlobalTaskModeStore {
     if (this.state.snapshotSeq === 0) return true;
     const srv = this.state.servers.find((s) => s.id === serverId);
     if (!srv) return false;
+    if (Array.isArray(srv.allowedBrainSessions)) {
+      return srv.allowedBrainSessions.includes(sessionName);
+    }
     if (isGlobalTaskServerSessionScoped(srv)) {
       const bKey = brainKey(serverId, sessionName);
       return this.state.brains.some((b) => brainKey(b.serverId, b.sessionName) === bKey);
@@ -1710,6 +1785,9 @@ export class GlobalTaskModeStore {
       if (!srv) return false;
       const bKey = brainKey(serverId, sessionName);
       if (mutedSet.has(serverId) || mutedProjectSet.has(bKey)) return false;
+      if (Array.isArray(srv.allowedBrainSessions)) {
+        return srv.allowedBrainSessions.includes(sessionName);
+      }
       if (isGlobalTaskServerSessionScoped(srv)) {
         const snapshotExcluded = snapshotMutedServers.has(serverId) || snapshotMutedProjects.has(bKey);
         if (!snapshotExcluded && !snapshotBrainsByKey.has(bKey)) {
@@ -1724,11 +1802,12 @@ export class GlobalTaskModeStore {
       .map((b) => {
         const snapBrain = snapshotBrainsByKey.get(brainKey(b.serverId, b.sessionName));
         const srv = allowedServerById.get(b.serverId)!;
+        const effectiveRole = snapBrain?.shareRole ?? srv.sessionRoles?.[b.sessionName] ?? srv.shareRole;
         return {
           ...b,
           serverName: srv.name,
           serverOnline: srv.online,
-          ...(snapBrain?.shareRole ? { shareRole: snapBrain.shareRole } : srv.shareRole ? { shareRole: srv.shareRole } : {}),
+          ...(effectiveRole ? { shareRole: effectiveRole } : {}),
           ...(snapBrain?.accessScope ? { accessScope: snapBrain.accessScope } : srv.accessScope ? { accessScope: srv.accessScope } : {}),
           ...(srv.groupId ? { groupId: srv.groupId } : {}),
           ...(srv.groupName ? { groupName: srv.groupName } : {}),
@@ -1740,11 +1819,12 @@ export class GlobalTaskModeStore {
       .map((t) => {
         const snapBrain = snapshotBrainsByKey.get(brainKey(t.serverId, t.brainSession));
         const srv = allowedServerById.get(t.serverId)!;
+        const effectiveRole = snapBrain?.shareRole ?? srv.sessionRoles?.[t.brainSession] ?? srv.shareRole;
         return {
           ...t,
           serverName: srv.name,
           serverOnline: srv.online,
-          ...(snapBrain?.shareRole ? { shareRole: snapBrain.shareRole } : srv.shareRole ? { shareRole: srv.shareRole } : {}),
+          ...(effectiveRole ? { shareRole: effectiveRole } : {}),
           ...(snapBrain?.accessScope ? { accessScope: snapBrain.accessScope } : srv.accessScope ? { accessScope: srv.accessScope } : {}),
         };
       });
@@ -1756,7 +1836,8 @@ export class GlobalTaskModeStore {
       if (!ev || !isAllowedExistingSession(ev.serverId, ev.sessionName)) continue;
       const srv = allowedServerById.get(ev.serverId)!;
       if (
-        snapshotServersWithBrains.has(ev.serverId)
+        !Array.isArray(srv.allowedBrainSessions)
+        && snapshotServersWithBrains.has(ev.serverId)
         && !snapshotBrainsByKey.has(key)
         && !snapshotMutedServers.has(ev.serverId)
         && !snapshotMutedProjects.has(key)
@@ -1769,12 +1850,28 @@ export class GlobalTaskModeStore {
     }
     this.brainTextOrder = nextBrainTextOrder;
 
+    const incomingAclSig = buildSnapshotAclSignature(snapshot, mutedSet);
+    const aclChanged = this.lastAcceptedAclSignature !== null && incomingAclSig !== this.lastAcceptedAclSignature;
+    this.lastAcceptedAclSignature = incomingAclSig;
+    if (aclChanged) {
+      this.aclRevision += 1;
+      if (this.httpSnapshotAbort) {
+        this.httpSnapshotAbort.abort();
+        this.httpSnapshotAbort = null;
+      }
+    }
+
     this.setState({
       servers,
       brains: nextBrains,
       tasks: nextTasks,
       latestBrainTexts: nextLatestBrainTexts,
+      ...(aclChanged ? { stats: null, loading: true } : {}),
     });
+
+    if (aclChanged) {
+      this.syncFilterWithFallback();
+    }
   }
 
   private handleServerFrame(frame: GlobalTaskServerFrame): void {
@@ -1978,6 +2075,9 @@ export class GlobalTaskModeStore {
       if (!srv) return false;
       const bKey = brainKey(event.serverId, event.sessionName);
       if (mutedSet.has(event.serverId) || mutedProjectSet.has(bKey)) return false;
+      if (Array.isArray(srv.allowedBrainSessions)) {
+        return srv.allowedBrainSessions.includes(event.sessionName);
+      }
       if (allowedBrainKeys.has(bKey)) return true;
       if (serversWithBrains.has(event.serverId) || isGlobalTaskServerSessionScoped(srv)) return false;
       return allowedTaskBrainKeys.has(bKey);
@@ -1994,6 +2094,7 @@ export class GlobalTaskModeStore {
       nextBrainTextOrder.push(key);
     }
     this.brainTextOrder = nextBrainTextOrder;
+    this.lastAcceptedAclSignature = buildSnapshotAclSignature(snapshot, mutedSet);
     this.setState({
       loading: false,
       snapshotSeq: this.state.snapshotSeq + 1,
