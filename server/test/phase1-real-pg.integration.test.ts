@@ -1780,4 +1780,279 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       await realWsRebalancer.stop();
     }
   }, 30_000);
+
+  it('cross-daemon shared projection raw-source routing: allows authorized non-personal shared reads (OSS & plugin) without device access and fails closed on personal/denied/mid-flight revocation', async () => {
+    const now = Date.now();
+    const DEV_A = `p1-xd-devA-${tag}`;
+    const DEV_B = `p1-xd-devB-${tag}`;
+    const SRV_A = `srv-xd-a-${tag}`;
+    const SRV_B = `srv-xd-b-${tag}`;
+    const TOK_A = `tok-xd-a-${tag}`;
+    const TOK_B = `tok-xd-b-${tag}`;
+    const TEAM_OSS = `team-xd-oss-${tag}`;
+    const ENT_CROSS = `ent-xd-mgr-${tag}`;
+    const WS_CROSS = `ws-xd-mgr-${tag}`;
+    const REPO_CROSS = `github.com/acme/cross-daemon-${tag}`;
+    const PROJ_OSS = `p-xd-oss-${tag}`;
+    const PROJ_ENT = `p-xd-ent-${tag}`;
+    const PROJ_PERS = `p-xd-pers-${tag}`;
+
+    await createUser(db, DEV_A);
+    await createUser(db, DEV_B);
+
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at)
+       VALUES ($1, 'OSS Team', $3, 'team', $4),
+              ($2, 'Enterprise Cross Org', $3, 'enterprise', $4)
+       ON CONFLICT (id) DO NOTHING`,
+      [TEAM_OSS, ENT_CROSS, DEV_A, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at)
+       VALUES ($1, $3, 'owner', $5), ($1, $4, 'member', $5),
+              ($2, $3, 'owner', $5), ($2, $4, 'member', $5)
+       ON CONFLICT DO NOTHING`,
+      [TEAM_OSS, ENT_CROSS, DEV_A, DEV_B, now],
+    );
+    await db.execute(
+      `INSERT INTO shared_context_workspaces (id, enterprise_id, name, created_by, created_at, updated_at)
+       VALUES ($1, $2, 'Cross WS', $3, $4, $4)
+       ON CONFLICT (id) DO NOTHING`,
+      [WS_CROSS, ENT_CROSS, DEV_A, now],
+    );
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, team_id, node_role, created_at)
+       VALUES ($1, $3, 'Dev A Laptop', $5, NULL, 'full', $7),
+              ($2, $4, 'Dev B Laptop', $6, NULL, 'full', $7)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        SRV_A,
+        SRV_B,
+        DEV_A,
+        DEV_B,
+        createHash('sha256').update(TOK_A).digest('hex'),
+        createHash('sha256').update(TOK_B).digest('hex'),
+        now,
+      ],
+    );
+
+    await db.execute(
+      `INSERT INTO shared_context_projections
+        (id, server_id, scope, enterprise_id, workspace_id, user_id, project_id, projection_class, source_event_ids_json, summary, content_json, origin, status, created_at, updated_at, replicated_at)
+       VALUES
+        ($1, $4, 'project_shared', $6, NULL, $8, $9, 'durable_memory_candidate', '["ev-oss"]'::jsonb, 'OSS cross-daemon shared summary', '{}'::jsonb, 'user_note', 'active', $10, $10, $10),
+        ($2, $4, 'project_shared', $7, $5, $8, $9, 'durable_memory_candidate', '["ev-ent"]'::jsonb, 'Enterprise cross-daemon shared summary', '{}'::jsonb, 'user_note', 'active', $10, $10, $10),
+        ($3, $4, 'personal', NULL, NULL, $8, $9, 'recent_summary', '["ev-pers"]'::jsonb, 'Dev A personal secret', '{}'::jsonb, 'chat_compacted', 'active', $10, $10, $10)
+       ON CONFLICT (id) DO NOTHING`,
+      [PROJ_OSS, PROJ_ENT, PROJ_PERS, SRV_A, WS_CROSS, TEAM_OSS, ENT_CROSS, DEV_A, REPO_CROSS, now],
+    );
+
+    const { EventEmitter } = await import('node:events');
+    const { WsBridge } = await import('../src/ws/bridge.js');
+    const wsSentToA: Array<Record<string, unknown>> = [];
+    let allowEnterpriseRead = true;
+    let revokeBeforeReply = false;
+
+    class MockDaemonWs extends EventEmitter {
+      readyState = 1;
+      send(raw: string | Buffer, _opts?: unknown, cb?: (err?: Error) => void) {
+        const text = typeof raw === 'string' ? raw : raw.toString();
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed.type === 'memory.get_sources_request') {
+          wsSentToA.push(parsed);
+          if (revokeBeforeReply) {
+            allowEnterpriseRead = false;
+          }
+          queueMicrotask(() => {
+            this.emit('message', Buffer.from(JSON.stringify({
+              type: 'memory.get_sources_response',
+              requestId: parsed.requestId,
+              status: 'ok',
+              projectionId: parsed.projectionId,
+              sourceEventCount: 1,
+              sources: [
+                {
+                  eventId: `ev-from-${String(parsed.projectionId)}`,
+                  status: 'archived',
+                  content: `RAW_SOURCE:${String(parsed.projectionId)}`,
+                  eventType: 'chat.assistant',
+                  createdAt: now,
+                },
+              ],
+              partial: false,
+              originServerId: SRV_A,
+            })));
+          });
+        }
+        cb?.();
+      }
+      close() {
+        this.readyState = 3;
+        this.emit('close');
+      }
+    }
+
+    const bridgeA = WsBridge.get(SRV_A);
+    const daemonWsA = new MockDaemonWs();
+    try {
+      bridgeA.handleDaemonConnection(daemonWsA as never, db, {} as never);
+      daemonWsA.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: SRV_A, token: TOK_A })));
+      for (let i = 0; i < 20 && !bridgeA.isDaemonConnected(); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(bridgeA.isDaemonConnected()).toBe(true);
+
+      const devBHeaders = {
+        Authorization: `Bearer ${TOK_B}`,
+        'X-Server-Id': SRV_B,
+      };
+
+      // 1. OSS team_members shared projection: devB on SRV_B resolves owner & fetches raw sources from SRV_A without device access to SRV_A
+      const ossOwnerRes = await app.request(
+        `/api/memory/projection-owner?projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(ossOwnerRes.status).toBe(200);
+      expect(await ossOwnerRes.json()).toMatchObject({
+        originServerId: SRV_A,
+        scope: 'project_shared',
+        enterpriseId: TEAM_OSS,
+        userId: DEV_A,
+        projectId: REPO_CROSS,
+      });
+
+      const ossSrcRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(ossSrcRes.status).toBe(200);
+      expect(await ossSrcRes.json()).toMatchObject({
+        status: 'ok',
+        originServerId: SRV_A,
+        projectionId: PROJ_OSS,
+        sources: [expect.objectContaining({ content: `RAW_SOURCE:${PROJ_OSS}` })],
+      });
+
+      // 2. Managed enterprise projection: governed by plugin.authorizeSharedMemoryMutation('read_sources')
+      __setLoadedEnterpriseServerPluginForTests(makeStubPlugin({
+        resolveAuthorizedSharedMemoryScopes: async () => ({
+          enterpriseIds: [ENT_CROSS],
+          allowedTeamIds: [WS_CROSS],
+          allowedScopes: ['project_shared'],
+          rawSourcePolicyByScope: { project_shared: 'authorized_members' },
+          canAccessProjection: (row) => row.enterpriseId === ENT_CROSS,
+        }),
+        authorizeSharedMemoryMutation: async (_db, ctx) => ({
+          allowed: ctx.action === 'read_sources' ? allowEnterpriseRead : false,
+        }),
+      }));
+
+      // 2a. Authorized by plugin -> 200
+      const entAllowOwner = await app.request(
+        `/api/memory/projection-owner?projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(entAllowOwner.status).toBe(200);
+      const entAllowSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(entAllowSrc.status).toBe(200);
+      expect(await entAllowSrc.json()).toMatchObject({
+        status: 'ok',
+        originServerId: SRV_A,
+        sources: [expect.objectContaining({ content: `RAW_SOURCE:${PROJ_ENT}` })],
+      });
+
+      // 2b. Denied by plugin -> fail-closed with ZERO WS traffic to SRV_A
+      allowEnterpriseRead = false;
+      const wsBeforeDeny = wsSentToA.length;
+      const entDenyOwner = await app.request(
+        `/api/memory/projection-owner?projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(entDenyOwner.status).toBe(404);
+      const entDenySrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(entDenySrc.status).toBe(403);
+      expect(wsSentToA.length).toBe(wsBeforeDeny);
+
+      // 2c. Revoked mid-flight while awaiting SRV_A reply -> 404, leaks ZERO sources
+      allowEnterpriseRead = true;
+      revokeBeforeReply = true;
+      const midRevokeRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(midRevokeRes.status).toBe(404);
+      expect(await midRevokeRes.json()).toEqual({ error: 'not_found' });
+      revokeBeforeReply = false;
+      allowEnterpriseRead = true;
+
+      // 3. Personal projection on SRV_A strictly stays blocked for devB with ZERO WS traffic
+      const wsBeforePers = wsSentToA.length;
+      const persDenyOwner = await app.request(
+        `/api/memory/projection-owner?projectionId=${PROJ_PERS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(persDenyOwner.status).toBe(404);
+      const persDenySrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_PERS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(persDenySrc.status).toBe(403);
+      expect(wsSentToA.length).toBe(wsBeforePers);
+
+      // 4. Shared-host participant authority (MEMBER on SRV_SHARED): allows authorized non-personal shared on SRV_A, blocks personal on SRV_A, rejects forged authority
+      const partHeaders = daemonHeaders(SRV_SHARED, TOK_SHARED, MEMBER);
+      await db.execute(
+        `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'member', $3) ON CONFLICT DO NOTHING`,
+        [TEAM_OSS, MEMBER, now],
+      );
+      const partSharedSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: partHeaders },
+      );
+      expect(partSharedSrc.status).toBe(200);
+
+      const wsBeforePartPers = wsSentToA.length;
+      const partPersDeny = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_PERS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: partHeaders },
+      );
+      expect(partPersDeny.status).toBe(403);
+      expect(wsSentToA.length).toBe(wsBeforePartPers);
+
+      const forgedPartHeaders = {
+        ...daemonHeaders(SRV_SHARED, TOK_SHARED),
+        [SHARED_MACHINE_AUTHORITY_HEADER]: 'forged.invalid.jwt',
+      };
+      const forgedRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: forgedPartHeaders },
+      );
+      expect(forgedRes.status).toBe(403);
+      expect(await forgedRes.json()).toMatchObject({ reason: 'shared_machine_authority_invalid' });
+
+      // 5. Offline fallback when SRV_A daemon disconnects (unmanaged OSS mode) -> still returns sanitized cloud summary for authorized cross-daemon reader
+      __setLoadedEnterpriseServerPluginForTests(null);
+      daemonWsA.close();
+      expect(bridgeA.isDaemonConnected()).toBe(false);
+      const offlineSrcRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(offlineSrcRes.status).toBe(200);
+      expect(await offlineSrcRes.json()).toMatchObject({
+        status: 'ok',
+        originServerId: SRV_A,
+        sources: [expect.objectContaining({ content: 'OSS cross-daemon shared summary', status: 'projection' })],
+      });
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      WsBridge.getAll().delete(SRV_A);
+    }
+  });
 });

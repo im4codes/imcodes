@@ -239,12 +239,12 @@ describe('GET /api/memory/sources', () => {
     expect(res.status).toBe(403);
   });
 
-  it('403s with share-direct-surface-denied for share-only callers before daemon/projection lookup', async () => {
+  it('403s with share-direct-surface-denied for share-only callers without shared-projection authorization before daemon dispatch', async () => {
     mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({
       ok: false,
       reason: 'share-direct-surface-denied',
     });
-    const queryOne = vi.fn();
+    const queryOne = vi.fn().mockResolvedValue(null);
     const bridge = WsBridge.get(serverId);
     const daemon = new MockWs();
     await authDaemon(bridge, daemon, makeDb());
@@ -255,8 +255,179 @@ describe('GET /api/memory/sources', () => {
 
     expect(res.status).toBe(403);
     await expect(res.json()).resolves.toEqual({ error: 'forbidden', reason: 'share-direct-surface-denied' });
-    expect(queryOne).not.toHaveBeenCalled();
     expect(daemon.sent.some((message) => message.includes(MEMORY_WS.GET_SOURCES_REQUEST))).toBe(false);
+  });
+
+  it('rejects scope=user_private rows when caller lacks server access (never bypasses device gate)', async () => {
+    mockResolveServerRole.mockResolvedValue('none');
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+    const bridge = WsBridge.get(serverId);
+    const daemon = new MockWs();
+    await authDaemon(bridge, daemon, makeDb());
+    daemon.sent.length = 0;
+    const db = makeDb({
+      queryOne: async <T>(sql: string) => {
+        if (sql.toLowerCase().includes('from shared_context_projections')) {
+          return {
+            id: 'proj-user-priv',
+            server_id: serverId,
+            scope: 'user_private',
+            user_id: 'user-1',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-up-1'],
+            summary: 'Private summary',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 123,
+          } as T;
+        }
+        return null as T;
+      },
+    });
+    const app = await buildTestApp(db);
+
+    const res = await app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-user-priv&projectId=repo-1`);
+    expect(res.status).toBe(403);
+    expect(daemon.sent.some((m) => m.includes(MEMORY_WS.GET_SOURCES_REQUEST))).toBe(false);
+  });
+
+  it('routes authorized non-personal shared projections across servers without device ownership (online, share-only, offline fallback, and mid-flight revocation)', async () => {
+    mockResolveServerRole.mockResolvedValue('none');
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+
+    const bridge = WsBridge.get(serverId);
+    const daemon = new MockWs();
+    await authDaemon(bridge, daemon, makeDb());
+    expect(bridge.isDaemonConnected()).toBe(true);
+
+    let activePhase: 'authorized' | 'revoked' | 'downgraded_personal' = 'authorized';
+    const db = makeDb({
+      queryOne: async <T>(sql: string, params: unknown[] = []) => {
+        if (sql.toLowerCase().includes('from shared_context_projections')) {
+          if (activePhase === 'revoked') return null as T;
+          if (params[0] !== 'proj-shared-xdev' || params[1] !== 'repo-1' || params[2] !== serverId) return null as T;
+          return {
+            id: 'proj-shared-xdev',
+            server_id: serverId,
+            scope: activePhase === 'downgraded_personal' ? 'personal' : 'project_shared',
+            enterprise_id: 'team-xdev',
+            workspace_id: 'ws-xdev',
+            user_id: 'other-colleague',
+            project_id: 'repo-1',
+            status: 'active',
+            source_event_ids_json: ['evt-sx-1'],
+            summary: 'Shared architectural decision',
+            content_json: {},
+            origin: 'chat_compacted',
+            created_at: 456,
+          } as T;
+        }
+        if (sql.toLowerCase().includes('from team_members')) {
+          return { role: 'member' } as T;
+        }
+        return null as T;
+      },
+    });
+    const app = await buildTestApp(db);
+
+    // 1. Authorized non-personal shared projection routes to colleague originServerId and returns sources
+    const waitReq = () => new Promise<{ requestId: string; expectedScope?: string; expectedUserId?: string; expectedEnterpriseId?: string }>((resolve) => {
+      const idx = daemon.sent.length;
+      const tick = () => {
+        const sent = daemon.sent.slice(idx).find((s) => s.includes(MEMORY_WS.GET_SOURCES_REQUEST));
+        if (sent) resolve(JSON.parse(sent));
+        else setImmediate(tick);
+      };
+      tick();
+    });
+
+    let reqPromise = waitReq();
+    let resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    let sentFrame = await reqPromise;
+    expect(sentFrame.expectedScope).toBe('project_shared');
+    expect(sentFrame.expectedUserId).toBe('other-colleague');
+    expect(sentFrame.expectedEnterpriseId).toBe('team-xdev');
+
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'cross-daemon shared raw source', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const okRes = await resPromise;
+    expect(okRes.status).toBe(200);
+    await expect(okRes.json()).resolves.toMatchObject({
+      status: 'ok',
+      originServerId: serverId,
+      projectionId: 'proj-shared-xdev',
+      sources: [expect.objectContaining({ content: 'cross-daemon shared raw source' })],
+    });
+
+    // 2. Also permitted when caller happens to hold a collaborative tab share on origin server
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'share-direct-surface-denied' });
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    sentFrame = await reqPromise;
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'tab-share plus shared-team allowed', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    expect((await resPromise).status).toBe(200);
+
+    // 3. Mid-flight downgrade to personal scope without device access fails closed with 404 (leaks zero sources)
+    mockResolveServerMemberAccessOrShareDeny.mockResolvedValue({ ok: false, reason: 'not_authorized_for_server' });
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    sentFrame = await reqPromise;
+    activePhase = 'downgraded_personal';
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'MUST_NOT_LEAK', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const downgradedRes = await resPromise;
+    expect(downgradedRes.status).toBe(404);
+    expect(await downgradedRes.json()).toEqual({ error: 'not_found' });
+
+    // 4. Mid-flight revocation fails closed with 404 (leaks zero sources)
+    activePhase = 'authorized';
+    reqPromise = waitReq();
+    resPromise = app.request(`/api/memory/sources?serverId=${serverId}&projectionId=proj-shared-xdev&projectId=repo-1`);
+    sentFrame = await reqPromise;
+    activePhase = 'revoked';
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MEMORY_WS.GET_SOURCES_RESPONSE,
+      requestId: sentFrame.requestId,
+      status: 'ok',
+      projectionId: 'proj-shared-xdev',
+      sourceEventCount: 1,
+      sources: [{ eventId: 'evt-sx-1', status: 'archived', content: 'MUST_NOT_LEAK_REVOKED', eventType: 'chat.assistant', createdAt: 456 }],
+      partial: false,
+      originServerId: serverId,
+    })));
+    await flushAsync();
+    const revokedRes = await resPromise;
+    expect(revokedRes.status).toBe(404);
+    expect(await revokedRes.json()).toEqual({ error: 'not_found' });
   });
 
   it('409s when no daemon is connected for the target serverId', async () => {
