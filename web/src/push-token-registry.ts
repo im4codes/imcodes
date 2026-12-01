@@ -429,8 +429,6 @@ export async function getRegisteredPushTargets(
           generation: 0,
           confirmed: parsed.confirmed !== false,
           unregisterToken: typeof parsed.unregisterToken === 'string' ? parsed.unregisterToken : null,
-          pushUnregistered: false,
-          keyRevoked: true,
         };
         const dedup = `${entry.serverUrl}|${entry.userId ?? ''}|${entry.token}|`;
         if (!results.has(dedup)) {

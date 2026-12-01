@@ -611,6 +611,11 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
         const unregToken = target.unregisterToken?.trim() || null;
         if (!unregToken && !retryKey) continue;
         const effectiveKeyId = target.revokeKeyId ?? activeKeyId;
+        const sameKeyAlreadyConfirmedRevoked = Boolean(
+          effectiveKeyId
+          && target.revokeKeyId === effectiveKeyId
+          && target.keyRevoked === true,
+        );
         pendingItems.push({
           serverUrl: target.serverUrl,
           userId: target.userId ?? activeUserId,
@@ -620,7 +625,7 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
           apiKey: retryKey,
           revokeKeyId: effectiveKeyId,
           pushUnregistered: target.pushUnregistered === true || !target.token,
-          keyRevoked: typeof target.keyRevoked === 'boolean' ? target.keyRevoked : !effectiveKeyId,
+          keyRevoked: !effectiveKeyId || sameKeyAlreadyConfirmedRevoked,
         });
       }
     }
