@@ -40,7 +40,7 @@ import {
   isCronSilentResult,
 } from '../../../shared/cron-types.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
-import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
@@ -4013,6 +4013,12 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     } catch (error) {
       this.assertRouteOwner(state);
       if (!this.isCurrent(state, generation) || state.cancelled) return;
+      if (error instanceof SharedContextDispatchError) {
+        state.busy = false;
+        state.activeTurnParams = null;
+        this.emitStatus(state.routeId, { status: null, label: null });
+        throw error;
+      }
       if (isTransientRequestFailure(error)) {
         try {
           const acceptance = await this.waitForPromptAcceptance(state, generation, messageId);

@@ -5,7 +5,7 @@ import { selectRuntimeAuthoredContext } from './authored-context.js';
 import { evaluateContextAuthority } from './context-authority.js';
 import { buildContextDiagnostics } from './context-diagnostics.js';
 import { getSharedContextCutoverFlags, type SharedContextCutoverFlags } from '../context/shared-context-flags.js';
-import type { ProviderError } from './transport-provider.js';
+import { PROVIDER_ERROR_CODES, type ProviderError } from './transport-provider.js';
 import { incrementCounter } from '../util/metrics.js';
 import type { ActivityGeneration } from '../../shared/session-activity-types.js';
 import type { CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
@@ -190,6 +190,7 @@ export interface DispatchSharedContextSendOptions {
     valid: boolean;
     expectedBinding?: CloudSkillDocsBinding | null;
     participantRestricted?: boolean;
+    historyInvalidated?: boolean;
   };
 }
 
@@ -303,6 +304,13 @@ export function dispatchSharedContextSend(
         const latestCloudDocs = 'preResolvedCloudDocs' in rebuildOpts
           ? rebuildOpts.preResolvedCloudDocs
           : options?.resolveCloudSkillDocsBeforeSend?.();
+        if (latestCloudDocs && !latestCloudDocs.valid && latestCloudDocs.historyInvalidated) {
+          throw new SharedContextDispatchError({
+            code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+            message: 'Cloud Skill Docs persistent thread history invalidated before provider dispatch',
+            recoverable: true,
+          }, targetPayload);
+        }
         const hasCloudDocsInState = Boolean(
           state.bakedInput.startupMemory?.cloudSkillDocsIndex
           || state.bakedInput.startupMemory?.cloudSkillDocsBinding

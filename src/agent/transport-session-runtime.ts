@@ -812,6 +812,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _threadCloudSkillDocsScope: CloudSkillDocsThreadScope | null = null;
   private _pendingThreadRotation = false;
   private _pendingCloseOldSessionId: string | null = null;
+  private _skipIdleSilenceWaitOnRetry = false;
   private _lastInitConfig: SessionConfig | null = null;
   private _pendingHandoff: CrossVendorHandoffPack | null = null;
   private _pendingHandoffReady: Promise<CrossVendorHandoffPack | undefined> | undefined;
@@ -3427,6 +3428,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._skillSessionId = config.sessionName ?? this.sessionKey;
     this._pendingThreadRotation = false;
     this._pendingCloseOldSessionId = null;
+    this._skipIdleSilenceWaitOnRetry = false;
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredCloudSkillDocsLegacyFallback = null;
     this._hasNonOwnerTurnInThread = !config.fresh && config.cloudSkillDocsSharedHistory === true;
@@ -4768,6 +4770,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._unsubscribes = [];
 
     this._pendingThreadRotation = false;
+    this._skipIdleSilenceWaitOnRetry = false;
     const pendingCloseSid = this._pendingCloseOldSessionId;
     this._pendingCloseOldSessionId = null;
     if (this._providerSessionId || pendingCloseSid) {
@@ -5545,7 +5548,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     // just hit the same "busy" rejection. Keep waiting (rearm without counting a
     // failure) so the turn's completion drains the queue naturally; only force a
     // re-attempt once the provider has gone quiet (genuinely wedged).
-    if (!this._pendingThreadRotation && Date.now() - this._lastProviderOutputAt < RECOVERABLE_DISPATCH_RETRY_MAX_MS) {
+    const skipSilenceWait = this._pendingThreadRotation || this._skipIdleSilenceWaitOnRetry;
+    this._skipIdleSilenceWaitOnRetry = false;
+    if (!skipSilenceWait && Date.now() - this._lastProviderOutputAt < RECOVERABLE_DISPATCH_RETRY_MAX_MS) {
       this.armRecoverableRetryTimer(RECOVERABLE_DISPATCH_RETRY_MAX_MS);
       return;
     }
@@ -5761,6 +5766,71 @@ export class TransportSessionRuntime implements SessionRuntime {
       const capturedCloudDocsEpoch = pendingCloudSkillDocsCommit?.epoch
         ?? expectedCloudSkillDocsBinding?.epoch
         ?? startupMemory?.cloudSkillDocsBinding?.epoch;
+      const capturedCloudDocsVerifiedAt = pendingCloudSkillDocsCommit?.verifiedAt ?? null;
+      const checkCloudDocsBeforeSend = (): {
+        valid: boolean;
+        expectedBinding?: CloudSkillDocsBinding | null;
+        participantRestricted?: boolean;
+        historyInvalidated?: boolean;
+      } => {
+        const restricted = this.requiresSharedMachineAuthority();
+        if (suppressTurnContext || isPrivateControlDispatch || this.incognito) {
+          return {
+            valid: true,
+            ...(expectedCloudSkillDocsBinding !== undefined ? { expectedBinding: expectedCloudSkillDocsBinding } : {}),
+            participantRestricted: restricted,
+          };
+        }
+        const liveOrigin = this.getTurnOriginSummary();
+        const liveEpoch = cloudDocsServerId ? readCloudSkillDocsCacheEpoch(cloudDocsServerId) : undefined;
+        const threadHasHistory = !this.providerIsolatesCloudDocsHistory()
+          && (this._deliveredPrivateCloudSkillDocsInThread
+            || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
+            || (this._hasNonOwnerTurnInThread && this._deliveredCloudSkillDocsHadNonEmpty));
+        if (!startupMemory?.cloudSkillDocsIndex) {
+          const historyState = this.evaluateActiveThreadCloudDocsHistoryValidity();
+          if (!historyState.valid) {
+            cloudDocsInvalidatedBeforeSend = true;
+            this._skipIdleSilenceWaitOnRetry = true;
+            return {
+              valid: false,
+              expectedBinding: null,
+              participantRestricted: restricted,
+              historyInvalidated: true,
+            };
+          }
+          return { valid: true, participantRestricted: restricted };
+        }
+        const liveBinding = buildExpectedCloudSkillDocsBinding(liveOrigin);
+        const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, cloudDocsServerId);
+        const actorMatches = Boolean(
+          expectedCloudSkillDocsBinding
+          && liveBinding
+          && liveBinding.actorKind === expectedCloudSkillDocsBinding.actorKind
+          && liveBinding.authorityDigest === expectedCloudSkillDocsBinding.authorityDigest
+          && (!capturedCloudDocsActorKey || liveActorKey === capturedCloudDocsActorKey),
+        );
+        const epochMatches = capturedCloudDocsEpoch == null || liveEpoch === undefined || liveEpoch === capturedCloudDocsEpoch;
+        const ttlMatches = capturedCloudDocsVerifiedAt == null
+          || (Date.now() - capturedCloudDocsVerifiedAt) < CLOUD_SKILL_DOCS_CACHE_TTL_MS;
+        if (!actorMatches || !epochMatches || !ttlMatches) {
+          cloudDocsInvalidatedBeforeSend = true;
+          if (threadHasHistory) {
+            this._skipIdleSilenceWaitOnRetry = true;
+          }
+          return {
+            valid: false,
+            expectedBinding: null,
+            participantRestricted: restricted,
+            historyInvalidated: threadHasHistory,
+          };
+        }
+        return {
+          valid: true,
+          expectedBinding: expectedCloudSkillDocsBinding,
+          participantRestricted: restricted,
+        };
+      };
       const memoryRecallResult = this.incognito || isPrivateControlDispatch
         ? { artifact: null }
         : suppressTurnContext
@@ -5888,38 +5958,17 @@ export class TransportSessionRuntime implements SessionRuntime {
         },
         sendTimeoutMs: getTransportProviderSendTimeoutMs(this.provider.id, this.provider.getSessionRpcTimeoutMs?.()),
         resolveIdentityBeforeSend: () => this.resolveCurrentTurnIdentityPrompt(),
-        resolveCloudSkillDocsBeforeSend: () => {
-          const restricted = this.requiresSharedMachineAuthority();
-          if (!startupMemory?.cloudSkillDocsIndex) {
-            return { valid: true, participantRestricted: restricted };
-          }
-          const liveOrigin = this.getTurnOriginSummary();
-          const liveBinding = buildExpectedCloudSkillDocsBinding(liveOrigin);
-          const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, cloudDocsServerId);
-          const liveEpoch = cloudDocsServerId ? readCloudSkillDocsCacheEpoch(cloudDocsServerId) : undefined;
-          const actorMatches = Boolean(
-            expectedCloudSkillDocsBinding
-            && liveBinding
-            && liveBinding.actorKind === expectedCloudSkillDocsBinding.actorKind
-            && liveBinding.authorityDigest === expectedCloudSkillDocsBinding.authorityDigest
-            && (!capturedCloudDocsActorKey || liveActorKey === capturedCloudDocsActorKey),
-          );
-          const epochMatches = capturedCloudDocsEpoch == null || liveEpoch === undefined || liveEpoch === capturedCloudDocsEpoch;
-          if (!actorMatches || !epochMatches) {
-            cloudDocsInvalidatedBeforeSend = true;
-            return {
-              valid: false,
-              expectedBinding: null,
-              participantRestricted: restricted,
-            };
-          }
-          return {
-            valid: true,
-            expectedBinding: expectedCloudSkillDocsBinding,
-            participantRestricted: restricted,
-          };
-        },
+        resolveCloudSkillDocsBeforeSend: checkCloudDocsBeforeSend,
         onBeforeProviderSend: () => {
+          const cloudDocsGate = checkCloudDocsBeforeSend();
+          if (!cloudDocsGate.valid && cloudDocsGate.historyInvalidated) {
+            this._skipIdleSilenceWaitOnRetry = true;
+            throw {
+              code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+              message: 'Cloud Skill Docs persistent thread history invalidated before provider dispatch',
+              recoverable: true,
+            } satisfies ProviderError;
+          }
           // Context assembly/recall can await after FIFO admission. Invalidate
           // pre-pause automation at the actual provider boundary, preserving
           // ordinary entries of a mixed batch under their original ids.
@@ -7099,9 +7148,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     return `owner:${this._trustedOwnerId?.trim() || 'owner'}:${serverId}:${sessionScope}`;
   }
 
-  private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
-    if (this._pendingThreadRotation) return false;
-    if (this.providerIsolatesCloudDocsHistory()) return true;
+  private evaluateActiveThreadCloudDocsHistoryValidity(
+    entries?: readonly PendingTransportMessage[],
+  ): { valid: boolean; reason?: string } {
+    if (this._pendingThreadRotation) {
+      return { valid: false, reason: 'pending_thread_rotation' };
+    }
+    if (this.providerIsolatesCloudDocsHistory()) {
+      return { valid: true };
+    }
     const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
     const liveEpoch = serverId ? readCloudSkillDocsCacheEpoch(serverId) : undefined;
     const hasPrivateInThread = this._deliveredPrivateCloudSkillDocsInThread
@@ -7109,26 +7164,77 @@ export class TransportSessionRuntime implements SessionRuntime {
     const hasAnyDocsInThread = hasPrivateInThread
       || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
       || this._deliveredCloudSkillDocsHadNonEmpty;
-    const epochInvalidated = hasAnyDocsInThread
+    if (hasAnyDocsInThread && this._threadCloudSkillDocsScope?.audienceDigest === 'fail_closed') {
+      return { valid: false, reason: 'fail_closed_scope' };
+    }
+    if (
+      hasAnyDocsInThread
+      && this._deliveredCloudSkillDocsEpoch !== null
       && liveEpoch !== undefined
-      && liveEpoch !== this._deliveredCloudSkillDocsEpoch;
-    if (epochInvalidated) return false;
+      && liveEpoch !== this._deliveredCloudSkillDocsEpoch
+    ) {
+      return { valid: false, reason: 'epoch_invalidated' };
+    }
 
-    for (const entry of entries) {
-      if (entry.peerAudit || entry.delegationReply || entry.commandMode) continue;
-      if (entry.sharedActor?.effectiveActorRole === 'participant') {
-        if (hasPrivateInThread || !this._hasNonOwnerTurnInThread) {
-          return false;
+    const now = Date.now();
+    const isSharedThread = this._hasNonOwnerTurnInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'shared_common';
+    const checkActorState = (actorKey: string | null, isParticipant: boolean): { valid: boolean; reason?: string } => {
+      if (isParticipant && (hasPrivateInThread || !this._hasNonOwnerTurnInThread)) {
+        return { valid: false, reason: 'participant_requires_shared_rotation' };
+      }
+      if (!hasAnyDocsInThread) return { valid: true };
+      const actorState = (actorKey ? this._deliveredCloudSkillDocsByActor.get(actorKey) : undefined)
+        ?? (!isParticipant && this._deliveredCloudSkillDocsByActor.size === 0
+          ? (this._deliveredCloudSkillDocsLegacyFallback ?? undefined)
+          : undefined);
+      if (isSharedThread || isParticipant) {
+        if (!actorState) {
+          return { valid: false, reason: 'missing_actor_verification' };
         }
-        if (hasAnyDocsInThread) {
-          const actorKey = this.resolveEntryCloudSkillActorKey(entry, serverId);
-          if (!actorKey || !this._deliveredCloudSkillDocsByActor.has(actorKey)) {
-            return false;
-          }
+        if (liveEpoch !== undefined && actorState.epoch !== liveEpoch) {
+          return { valid: false, reason: 'actor_epoch_mismatch' };
+        }
+        if (
+          actorState.lastVerifiedAt === null
+          || (now - actorState.lastVerifiedAt) >= CLOUD_SKILL_DOCS_CACHE_TTL_MS
+        ) {
+          return { valid: false, reason: 'actor_ttl_expired' };
+        }
+      } else if (actorState) {
+        if (liveEpoch !== undefined && actorState.epoch !== liveEpoch) {
+          return { valid: false, reason: 'owner_epoch_mismatch' };
+        }
+        if (
+          actorState.lastVerifiedAt === null
+          || (now - actorState.lastVerifiedAt) >= CLOUD_SKILL_DOCS_CACHE_TTL_MS
+        ) {
+          return { valid: false, reason: 'owner_ttl_expired' };
         }
       }
+      return { valid: true };
+    };
+
+    if (entries) {
+      for (const entry of entries) {
+        if (entry.peerAudit || entry.delegationReply || entry.commandMode) continue;
+        const isParticipant = entry.sharedActor?.effectiveActorRole === 'participant';
+        const res = checkActorState(this.resolveEntryCloudSkillActorKey(entry, serverId), isParticipant);
+        if (!res.valid) return res;
+      }
+      return { valid: true };
     }
-    return true;
+
+    const liveOrigin = this.getTurnOriginSummary();
+    if (hasAnyDocsInThread && liveOrigin.state === 'mixed') {
+      return { valid: false, reason: 'mixed_turn_origin' };
+    }
+    const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, serverId);
+    return checkActorState(liveActorKey, liveOrigin.state === 'participant');
+  }
+
+  private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
+    return this.evaluateActiveThreadCloudDocsHistoryValidity(entries).valid;
   }
 
   private shouldRotateThreadForCloudSkillDocs(params: {
@@ -7248,6 +7354,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._pendingCloseOldSessionId = null;
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
+        this._skipIdleSilenceWaitOnRetry = true;
         logger.warn({ err, sessionKey: this.sessionKey, oldSid }, 'Transient endSession failure during thread isolation rotation; keeping old thread retired for retry');
         throw {
           code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
@@ -7264,6 +7371,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._lastInitConfig = { ...nextConfig, fresh: false };
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      this._skipIdleSilenceWaitOnRetry = true;
       logger.warn({ err, sessionKey: this.sessionKey }, 'Transient createSession failure during thread isolation rotation; scheduling recoverable retry');
       throw {
         code: PROVIDER_ERROR_CODES.CONNECTION_LOST,

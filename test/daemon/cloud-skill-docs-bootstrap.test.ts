@@ -23,7 +23,10 @@ import {
   buildTransportStartupMemory,
   resolveTransportContextBootstrap,
 } from '../../src/agent/runtime-context-bootstrap.js';
-import { buildProviderContextPayload } from '../../src/agent/transport-runtime-assembly.js';
+import {
+  buildProviderContextPayload,
+  rematerializeOutboundPayload,
+} from '../../src/agent/transport-runtime-assembly.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
 import type { ProviderError, ProviderStatusUpdate, ProviderUsageUpdate, ToolCallEvent, TransportProvider } from '../../src/agent/transport-provider.js';
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
@@ -2273,6 +2276,259 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       removeSession(scSess);
       removeSession(appSess);
       removeSession(endRetrySess);
+    }
+  });
+
+  it('Round 4 P0 #1/#2 counterexamples: shared folder-path revocation rotates same-doc threads, dedup pre-send/in-send invalidation aborts unaccepted submit into rotation, and expired-TTL active append stays deferred', async () => {
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-r4' });
+    setMemoryInjectionEnabled(false);
+    setMemoryDaemonEnabled(false);
+
+    let now = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const r4Sess = 'deck_sub_r4_p0';
+
+    try {
+      const histories = new Map<string, string[]>();
+      const delegates: string[] = [];
+      let seq = 0;
+      const completes: Array<(sid: string, msg: AgentMessage) => void> = [];
+      const provider: TransportProvider = {
+        id: 'codex-sdk',
+        connectionMode: 'persistent',
+        sessionOwnership: 'shared',
+        capabilities: {
+          streaming: false, toolCalling: false, approval: false, sessionRestore: true,
+          multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+          actorHistoryIsolation: false,
+          activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+        },
+        connect: vi.fn(async () => {}),
+        disconnect: vi.fn(async () => {}),
+        createSession: vi.fn(async () => {
+          const sid = `r4-t-${++seq}`;
+          histories.set(sid, []);
+          return sid;
+        }),
+        endSession: vi.fn(async () => {}),
+        notifyActiveDelegation: vi.fn(async (_sid, notif) => {
+          delegates.push(notif.text);
+          return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+        }),
+        send: vi.fn(async (sid, payload) => {
+          const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+          histories.set(sid, [...(histories.get(sid) ?? []), text]);
+          setTimeout(() => {
+            const msg: AgentMessage = { id: `r4-${Date.now()}-${Math.random()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of completes) cb(sid, msg);
+          }, 0);
+        }),
+        cancel: vi.fn(async () => {}),
+        onDelta: () => () => {},
+        onComplete: (cb) => { completes.push(cb); return () => {}; },
+        onError: () => () => {},
+        onToolCall: () => {},
+        onStatus: () => () => {},
+        onUsage: () => () => {},
+        onSessionInfo: () => () => {},
+        onApprovalRequest: () => () => {},
+      };
+
+      upsertSession({
+        name: r4Sess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+        state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+      });
+      const rt = new TransportSessionRuntime(provider, r4Sess);
+      rt.onCloudSkillDocsStartupDelivered = (meta) => {
+        const cur = getSession(r4Sess);
+        if (!cur) return;
+        upsertSession({
+          ...cur,
+          cloudSkillDocsStartupDelivered: true,
+          cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+          cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+          cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+          cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+          cloudSkillDocsActorStates: meta?.actorStates,
+          ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+          ...(meta?.privateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+          ...(meta?.threadScope ? { cloudSkillDocsThreadScope: meta.threadScope } : {}),
+          updatedAt: Date.now(),
+        });
+      };
+      rt.onCloudSkillDocsStartupCleared = (clearOpts) => {
+        const cur = getSession(r4Sess);
+        if (!cur) return;
+        upsertSession({
+          ...cur,
+          cloudSkillDocsStartupDelivered: undefined,
+          cloudSkillDocsDeliveredEpoch: undefined,
+          cloudSkillDocsDeliveredFingerprint: undefined,
+          cloudSkillDocsLastVerifiedAt: undefined,
+          cloudSkillDocsDeliveredActorKey: undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: undefined,
+          cloudSkillDocsActorStates: undefined,
+          cloudSkillDocsSharedHistory: clearOpts?.preserveSharedHistory
+            ? cur.cloudSkillDocsSharedHistory
+            : clearOpts?.sharedHistory
+              ? true
+              : undefined,
+          cloudSkillDocsPrivateInThread: clearOpts?.clearPrivateInThread ? undefined : cur.cloudSkillDocsPrivateInThread,
+          cloudSkillDocsThreadScope: clearOpts?.clearThreadScope ? undefined : cur.cloudSkillDocsThreadScope,
+          updatedAt: Date.now(),
+        });
+      };
+      await rt.initialize({ sessionKey: r4Sess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+
+      // ── 1) R4 P0 #1: shared doc keeps d:cdoc_r4_dir, loses folderPath ('Secret/Runbooks' -> null) -> MUST rotate!
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_r4_dir', name: 'runbook.md', folderId: 'f_secret_r4', folderPath: 'Secret/Runbooks', summary: 'R4_DIR_SKILL', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rt.send('Turn 1 with shared folder path', 'r4-m1');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      const savedScope = getSession(r4Sess)?.cloudSkillDocsThreadScope;
+      expect(savedScope?.itemIds).toContain('d:cdoc_r4_dir');
+      expect(savedScope?.itemIds.some((id) => id.startsWith('dp:cdoc_r4_dir:'))).toBe(true);
+      expect(JSON.stringify(savedScope)).not.toContain('Secret/Runbooks');
+
+      // Same folder path for Bob stays on r4-t-1
+      rt.send('Turn 2 Bob same folder path', 'r4-m2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-r4',
+      });
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(seq).toBe(1);
+
+      // Folder share revoked for Bob; direct doc share on cdoc_r4_dir remains -> folderId/folderPath become null!
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_r4_dir', name: 'runbook.md', folderId: null, folderPath: null, summary: 'R4_DIR_SKILL', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rt.send('Turn 3 Bob after folder path revoked', 'r4-m3', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-r4',
+      });
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      expect(seq).toBe(2);
+      expect(histories.get('r4-t-2')?.[0]).not.toContain('Secret/Runbooks');
+
+      // ── 2a) R4 P0 #2: Dedup turn (no startupMemory.cloudSkillDocsIndex on turn) invalidated during async recall prep -> aborts unaccepted submit & rotates!
+      // First owner delivers cdoc_r4_dir (without folder) cleanly on r4-t-2
+      rt.send('Turn 4 owner establishes owner cache on r4-t-2', 'r4-m4');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      expect(seq).toBe(2);
+
+      // Turn 5 is an owner DEDUP turn (`startupMemory` has NO cloudSkillDocsIndex). Suspend during recall prep!
+      let releaseDedupRecall!: () => void;
+      const dedupRecallGate = new Promise<void>((res) => { releaseDedupRecall = res; });
+      const origRecall = (rt as unknown as { buildTransportMessageRecallResultWithinBudget: (...args: unknown[]) => Promise<unknown> }).buildTransportMessageRecallResultWithinBudget.bind(rt);
+      let holdDedupOnce = true;
+      vi.spyOn(rt as unknown as { buildTransportMessageRecallResultWithinBudget: (...args: unknown[]) => Promise<unknown> }, 'buildTransportMessageRecallResultWithinBudget')
+        .mockImplementation(async (...args: unknown[]) => {
+          if (holdDedupOnce) {
+            holdDedupOnce = false;
+            await dedupRecallGate;
+          }
+          return origRecall(...args);
+        });
+
+      const sendCountBeforeDedup = (provider.send as ReturnType<typeof vi.fn>).mock.calls.length;
+      rt.send('Turn 5 dedup invalidated mid-prepare', 'r4-m5');
+      // Allow flush() to advance past reconcile (dedup) and enter buildTransportMessageRecallResultWithinBudget
+      await new Promise((r) => setTimeout(r, 30));
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      releaseDedupRecall();
+
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 1), { timeout: 5_000 });
+      expect(seq).toBe(3);
+      expect((provider.send as ReturnType<typeof vi.fn>).mock.calls[sendCountBeforeDedup]![0]).toBe('r4-t-3');
+      expect(histories.get('r4-t-3')?.[0]).toContain('Turn 5 dedup invalidated mid-prepare');
+      expect(histories.get('r4-t-3')?.[0]).not.toContain('R4_DIR_SKILL');
+
+      // ── 2b) R4 P0 #2: In-send lock invalidation via rematerializeOutboundPayload on dedup turn (after previous non-empty delivery) aborts unaccepted submit & rotates!
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_r4_lock', name: 'lock.md', folderId: null, folderPath: null, summary: 'R4_LOCK_SKILL_BODY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rt.send('Turn 6 delivers doc lock', 'r4-m6');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 2), { timeout: 5_000 });
+      expect(histories.get('r4-t-3')?.join('\n')).toContain('R4_LOCK_SKILL_BODY');
+
+      let lockEntered!: () => void;
+      const lockEnteredP = new Promise<void>((r) => { lockEntered = r; });
+      let releaseProviderLock!: () => void;
+      const providerLockGate = new Promise<void>((r) => { releaseProviderLock = r; });
+      (provider.send as ReturnType<typeof vi.fn>).mockImplementationOnce(async (sid, payload) => {
+        lockEntered();
+        await providerLockGate;
+        // Provider adapter rematerializes right before calling wire RPC while unaccepted!
+        const remat = typeof payload === 'string' ? payload : rematerializeOutboundPayload(payload);
+        const text = typeof remat === 'string' ? remat : remat.assembledMessage;
+        histories.set(sid, [...(histories.get(sid) ?? []), text]);
+        setTimeout(() => {
+          const msg: AgentMessage = { id: `r4-lk-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of completes) cb(sid, msg);
+        }, 0);
+      });
+      rt.send('Turn 7 dedup invalidated inside provider send lock', 'r4-m7');
+      await lockEnteredP;
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      releaseProviderLock();
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 4), { timeout: 5_000 });
+      expect(seq).toBe(4);
+      expect((provider.send as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0]).toBe('r4-t-4');
+      expect(histories.get('r4-t-4')?.[0]).toContain('Turn 7 dedup invalidated inside provider send lock');
+
+      // ── 2c) R4 P0 #2: Expired-TTL active append (no epoch bump!) MUST return deferred with 0 notifyActiveDelegation calls
+      // Deliver non-empty doc on r4-t-4 first so hasAnyDocsInThread is true, then hold active Turn 9 open!
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_r4_ttl', name: 'ttl.md', folderId: null, folderPath: null, summary: 'R4_TTL_SKILL_BODY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 300 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rt.send('Turn 8 delivers doc ttl', 'r4-m8');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 5), { timeout: 5_000 });
+      expect(histories.get('r4-t-4')?.join('\n')).toContain('R4_TTL_SKILL_BODY');
+
+      let releaseHoldTurn9!: () => void;
+      (provider.send as ReturnType<typeof vi.fn>).mockImplementationOnce(async (sid, payload) => {
+        const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+        histories.set(sid, [...(histories.get(sid) ?? []), text]);
+        void new Promise<void>((res) => { releaseHoldTurn9 = res; }).then(() => {
+          const msg: AgentMessage = { id: `r4-ttl-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of completes) cb(sid, msg);
+        });
+      });
+      rt.send('Turn 9 active shared turn', 'r4-m9');
+      await vi.waitFor(() => expect(releaseHoldTurn9).toBeTypeOf('function'), { timeout: 5_000 });
+
+      // Advance clock past 60s TTL WITHOUT changing epoch -> active append MUST stay deferred!
+      now += 61_000;
+      const appTtlStatus = rt.send('Append after actor TTL expired', 'r4-m10', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      });
+      expect(appTtlStatus).toBe('queued');
+      const ttlAppendRes = await rt.appendPendingMessagesToActiveTurn(['r4-m10'], 'manual-r4-m10');
+      expect(ttlAppendRes).toEqual({ status: 'deferred' });
+      expect(delegates).toEqual([]);
+
+      releaseHoldTurn9();
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 7), { timeout: 5_000 });
+      await rt.kill();
+    } finally {
+      nowSpy.mockRestore();
+      removeSession(r4Sess);
     }
   });
 });
