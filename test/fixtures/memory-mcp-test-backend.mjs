@@ -14,6 +14,7 @@ const callerEnvError = process.env.IMCODES_MEMORY_MCP_TEST_CALLER_ENV_ERROR;
 const replyLog = process.env.IMCODES_MEMORY_MCP_TEST_REPLY_LOG;
 const callLog = process.env.IMCODES_MEMORY_MCP_TEST_CALL_LOG;
 const dynamicCatalog = process.env.IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG === '1';
+const toolsListDelayMs = Number(process.env.IMCODES_MEMORY_MCP_TEST_TOOLS_LIST_DELAY_MS ?? 0);
 let readyCrashScheduled = false;
 let dynamicPublishedTool = null;
 let dynamicPublicationSeq = 0;
@@ -93,10 +94,18 @@ lines.on('line', (line) => {
                 ? [searchTool, remoteExtTool]
                 : [searchTool])
         : baseTools;
-    process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools } })}\n`);
-    if (!readyCrashScheduled && Number.isSafeInteger(crashAfterReadyMs) && crashAfterReadyMs > 0) {
-      readyCrashScheduled = true;
-      setTimeout(() => process.exit(19), crashAfterReadyMs);
+    const sendToolsList = () => {
+      process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools } })}\n`);
+      if (!readyCrashScheduled && Number.isSafeInteger(crashAfterReadyMs) && crashAfterReadyMs > 0) {
+        readyCrashScheduled = true;
+        setTimeout(() => process.exit(19), crashAfterReadyMs);
+      }
+    };
+    const isBootstrapRefresh = typeof message.id === 'string' && message.id.startsWith('__imcodes_bootstrap_') && message.id.endsWith('_tools');
+    if (isBootstrapRefresh && Number.isSafeInteger(toolsListDelayMs) && toolsListDelayMs > 0 && dynamicPublishedTool === 'fixture_echo') {
+      setTimeout(sendToolsList, toolsListDelayMs);
+    } else {
+      sendToolsList();
     }
     return;
   }

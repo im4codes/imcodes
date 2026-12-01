@@ -897,4 +897,51 @@ describe('memory MCP lightweight bootstrap', () => {
     const gen2Tools = (await client.listTools()).tools.map((t) => t.name);
     expect(gen2Tools).toEqual(['mcp_tool_search']);
   }, 20_000);
+
+  it('counterexample (R3-2): switching from remote tool to confirmed built-in with delayed tools/list refresh preserves built-in replay across idle reap', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-remote-to-local-delayed-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'dynamic',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_TOOLS_LIST_DELAY_MS: '180',
+      IMCODES_MEMORY_MCP_TEST_BACKEND_IDLE_MS: '200',
+    });
+    await client.connect(transport);
+
+    // 1. Activate remote tool first so cachedRemoteToolNames holds fixture_remote_ext
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'fixture_remote_ext' } });
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_remote_ext') ? true : undefined
+    ), 5_000);
+
+    // 2. Switch back to built-in fixture_echo: discovery reply returns BEFORE delayed bootstrap tools/list refresh!
+    const switchBuiltin = await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'fixture_echo' } });
+    expect(switchBuiltin).toMatchObject({ structuredContent: { published: ['fixture_echo'] } });
+    await waitFor(async () => {
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      return names.includes('fixture_echo') && !names.includes('fixture_remote_ext') ? true : undefined;
+    }, 5_000);
+
+    // 3. Idle reap happens; calling fixture_echo directly wakes gen 2 and MUST restore fixture_echo without fixture_remote_ext!
+    await waitFor(async () => ((await readFile(join(home, 'logs', 'mcp-lifecycle.log'), 'utf8').catch(() => '')).includes('"idle_timeout"') ? true : undefined), 8_000);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+
+    const echoed = await client.callTool({ name: 'fixture_echo', arguments: { value: 'restored-after-remote' } });
+    expect(echoed).toMatchObject({ structuredContent: { echoed: 'restored-after-remote' } });
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+    const gen2Tools = (await client.listTools()).tools.map((t) => t.name);
+    expect(gen2Tools).toContain('fixture_echo');
+    expect(gen2Tools).not.toContain('fixture_remote_ext');
+
+    const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
+    const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && !('fallbackCall' in c.arguments));
+    expect(replayCalls).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } }]);
+  }, 20_000);
 });

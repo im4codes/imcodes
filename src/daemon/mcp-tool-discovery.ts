@@ -37,6 +37,24 @@ import {
 import logger from '../util/logger.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
 
+const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
+
+interface RegisteredRemoteEntry {
+  readonly tool: RegisteredTool;
+  readonly name: string;
+  readonly fingerprint: string;
+  readonly binding?: RemoteMcpExtensionInvokeBinding;
+  readonly actorKey: string;
+}
+
+interface LockedRemoteInvocation {
+  readonly tool: RegisteredTool;
+  readonly entry: RegisteredRemoteEntry;
+  readonly selectionGeneration: number;
+  readonly selectionSeq: number;
+  readonly actorKey: string;
+}
+
 export type RegisteredMcpToolCatalog = Map<string, RegisteredTool>;
 
 const EMPTY_OBJECT_JSON_SCHEMA = { type: 'object', properties: {} } as const;
@@ -155,7 +173,7 @@ export function registerMcpToolDiscovery(
   const remoteTools = new Map<string, RegisteredTool>();
   const remoteToolFingerprints = new Map<string, string>();
   const remoteRawSchemas = new Map<string, Record<string, unknown>>();
-  const remoteToolBindings = new Map<string, RemoteMcpExtensionInvokeBinding>();
+  const remoteEntries = new Map<string, RegisteredRemoteEntry>();
   // Validator per (connection, descriptorFingerprint) using an isolated AJV instance
   // so identical `$id` values across callers or catalog revisions never shadow constraints.
   const remoteValidators = new Map<string, ReturnType<AjvJsonSchemaValidator['getValidator']>>();
@@ -171,6 +189,7 @@ export function registerMcpToolDiscovery(
 
   let catalogGeneration = 1;
   let publicationSeq = 0;
+  let remoteSelectionGeneration = 0;
   let latestSelectionSeq = 0;
   let latestCatalogSeq = 0;
   let aclGeneration = 0;
@@ -195,7 +214,7 @@ export function registerMcpToolDiscovery(
     remoteTools.delete(existingName);
     remoteToolFingerprints.delete(existingName);
     remoteRawSchemas.delete(existingName);
-    remoteToolBindings.delete(existingName);
+    remoteEntries.delete(existingName);
     remoteValidators.delete(existingName);
     return wasEnabled;
   };
@@ -205,6 +224,7 @@ export function registerMcpToolDiscovery(
       latestSelectionSeq += 1;
       latestCatalogSeq += 1;
     }
+    remoteSelectionGeneration += 1;
     aclGeneration += 1;
     latestRemoteDescriptors.clear();
     latestRemoteGroupsById.clear();
@@ -284,6 +304,35 @@ export function registerMcpToolDiscovery(
     };
   }
 
+  const isLockedInvocationCurrent = (lock: LockedRemoteInvocation): boolean => {
+    const currentEntry = remoteEntries.get(lock.entry.name);
+    const currentActorKey = resolveAclSelector()?.actorUserId ?? '';
+    return Boolean(
+      currentEntry
+      && currentEntry === lock.entry
+      && currentEntry.tool === lock.tool
+      && tools.get(lock.entry.name) === lock.tool
+      && remoteTools.get(lock.entry.name) === lock.tool
+      && lock.tool.enabled === true
+      && lock.selectionGeneration === remoteSelectionGeneration
+      && lock.selectionSeq === latestSelectionSeq
+      && currentActorKey === lock.actorKey
+    );
+  };
+
+  const attachLockedInvocationExtra = (extra: unknown, lock: LockedRemoteInvocation): unknown => {
+    const base = extra && typeof extra === 'object' && !Array.isArray(extra)
+      ? { ...(extra as Record<string, unknown>) }
+      : {};
+    Object.defineProperty(base, REMOTE_INVOCATION_LOCK_SYMBOL, {
+      value: lock,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return base;
+  };
+
   const invokeRegisteredToolUnified = async (
     name: string,
     tool: RegisteredTool,
@@ -298,8 +347,15 @@ export function registerMcpToolDiscovery(
       return discoveryError('fallback tool is not callable');
     }
 
+    const remoteEntry = remoteEntries.get(name);
     const remoteValidator = remoteValidators.get(name);
-    if (remoteValidator) {
+    if (remoteEntry || remoteValidator) {
+      if (!remoteEntry || remoteEntry.tool !== tool || remoteTools.get(name) !== tool || !remoteValidator) {
+        if (mode === 'direct') {
+          throw new McpError(ErrorCode.InvalidParams, `Tool ${name} is no longer current`);
+        }
+        return discoveryError(`remote extension tool ${name} is no longer active`);
+      }
       const candidateArgs = rawArgs === undefined ? {} : rawArgs;
       if (typeof candidateArgs !== 'object' || candidateArgs === null || Array.isArray(candidateArgs)) {
         const msg = `Input validation error: Invalid arguments for tool ${name}: expected object`;
@@ -314,7 +370,14 @@ export function registerMcpToolDiscovery(
         }
         return discoveryError(`fallback tool arguments failed validation: ${detail}`);
       }
-      return (tool.handler as CallableRegisteredTool)(checked.data, extra);
+      const lockedContext: LockedRemoteInvocation = Object.freeze({
+        tool,
+        entry: remoteEntry,
+        selectionGeneration: remoteSelectionGeneration,
+        selectionSeq: latestSelectionSeq,
+        actorKey: resolveAclSelector()?.actorUserId ?? '',
+      });
+      return (tool.handler as CallableRegisteredTool)(checked.data, attachLockedInvocationExtra(extra, lockedContext));
     }
 
     let result: CallToolResult;
@@ -624,33 +687,70 @@ export function registerMcpToolDiscovery(
       if (!options.remoteExtensions) return;
       const desc = remoteDescriptors.get(toolName);
       if (!desc) return;
-      if (activeRemoteBinding) {
-        remoteToolBindings.set(desc.name, activeRemoteBinding);
-      } else {
-        remoteToolBindings.delete(desc.name);
-      }
-      if (tools.has(toolName)) return;
       const rawSchema = desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
         ? desc.inputSchema
         : { type: 'object', properties: {} };
+      const nextFingerprint = JSON.stringify({ d: desc.description, s: rawSchema });
+      const nextActorKey = resolveAclSelector()?.actorUserId ?? '';
+      const boundBinding = activeRemoteBinding ? Object.freeze({ ...activeRemoteBinding }) : undefined;
+      const existingEntry = remoteEntries.get(toolName);
+      if (tools.has(toolName)) {
+        const bindingMatches = existingEntry
+          && existingEntry.fingerprint === nextFingerprint
+          && existingEntry.actorKey === nextActorKey
+          && existingEntry.binding?.catalogGeneration === boundBinding?.catalogGeneration
+          && existingEntry.binding?.partitionKey === boundBinding?.partitionKey;
+        if (bindingMatches) return;
+        const staleTool = existingEntry?.tool ?? tools.get(toolName)!;
+        if (remoteTools.has(toolName)) {
+          removeRemoteToolRegistration(toolName, staleTool);
+        } else {
+          staleTool.remove();
+          tools.delete(toolName);
+        }
+      }
       const validator = new AjvJsonSchemaValidator().getValidator(rawSchema);
       const registerDynamic = server.registerTool.bind(server) as unknown as (
         name: string,
         config: { description?: string; inputSchema?: z.ZodTypeAny },
-        cb: (args: Record<string, unknown>) => Promise<CallToolResult>,
+        cb: (args: Record<string, unknown>, extra: unknown) => Promise<CallToolResult>,
       ) => RegisteredTool;
-      const registeredRemote = registerDynamic(desc.name, {
+      let registeredRemote!: RegisteredTool;
+      const entry: RegisteredRemoteEntry = Object.freeze({
+        get tool() {
+          return registeredRemote;
+        },
+        name: desc.name,
+        fingerprint: nextFingerprint,
+        ...(boundBinding ? { binding: boundBinding } : {}),
+        actorKey: nextActorKey,
+      });
+      registeredRemote = registerDynamic(desc.name, {
         description: desc.description,
         inputSchema: z.record(z.string(), z.unknown()),
-      }, async (args): Promise<CallToolResult> => {
-        if (!remoteTools.has(desc.name)) {
-          return discoveryError(`remote extension tool ${desc.name} is no longer active`);
+      }, async (args, callbackExtra): Promise<CallToolResult> => {
+        const lock = (callbackExtra as { [REMOTE_INVOCATION_LOCK_SYMBOL]?: LockedRemoteInvocation } | undefined)
+          ?.[REMOTE_INVOCATION_LOCK_SYMBOL];
+        if (!lock || lock.tool !== registeredRemote || lock.entry !== entry || !isLockedInvocationCurrent(lock)) {
+          return discoveryError(`remote extension tool ${desc.name} invocation is no longer current`);
         }
         const argRecord = args && typeof args === 'object' && !Array.isArray(args)
           ? args
           : {};
-        const binding = remoteToolBindings.get(desc.name);
-        const resp = await options.remoteExtensions!.invoke({ toolName: desc.name, arguments: argRecord }, binding);
+        const immutableBinding: RemoteMcpExtensionInvokeBinding = {
+          ...(lock.entry.binding?.catalogGeneration !== undefined
+            ? { catalogGeneration: lock.entry.binding.catalogGeneration }
+            : {}),
+          ...(lock.entry.binding?.partitionKey !== undefined
+            ? { partitionKey: lock.entry.binding.partitionKey }
+            : {}),
+          selectionGeneration: lock.selectionGeneration,
+          isCurrent: () => isLockedInvocationCurrent(lock),
+        };
+        const resp = await options.remoteExtensions!.invoke(
+          { toolName: desc.name, arguments: argRecord },
+          immutableBinding,
+        );
         return {
           content: resp.content,
           ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
@@ -660,7 +760,8 @@ export function registerMcpToolDiscovery(
       registeredRemote.enabled = staticFullCatalog;
       tools.set(desc.name, registeredRemote);
       remoteTools.set(desc.name, registeredRemote);
-      remoteToolFingerprints.set(desc.name, JSON.stringify({ d: desc.description, s: rawSchema }));
+      remoteEntries.set(desc.name, entry);
+      remoteToolFingerprints.set(desc.name, nextFingerprint);
       remoteRawSchemas.set(desc.name, rawSchema);
       remoteValidators.set(desc.name, validator);
     };
@@ -668,6 +769,9 @@ export function registerMcpToolDiscovery(
     if (shouldPublish) {
       for (const name of publishedNames) {
         ensureRemoteProxyRegistered(name);
+      }
+      if (!staticFullCatalog || publishedNames.length > 0) {
+        remoteSelectionGeneration += 1;
       }
     }
 

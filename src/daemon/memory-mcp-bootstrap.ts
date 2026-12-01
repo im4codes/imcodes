@@ -164,7 +164,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   let shuttingDown = false;
   let clientInitialized = false;
   let lastPublishedDiscoveryQuery: string | null = null;
-  let lastPublishedSelectionHasRemote = false;
+  let confirmedDiscoveryHasRemote = false;
   let publishedRemoteToolNames = new Set<string>();
   let lastAppliedPublishedSeq = 0;
   let generationDiscoverySeq = 0;
@@ -289,17 +289,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     const changed = JSON.stringify(sanitizedTools) !== JSON.stringify(cachedTools);
     cachedTools = sanitizedTools;
     cachedRemoteToolNames = remoteToolNames;
-    if (cachedRemoteToolNames.size > 0) {
-      // Authoritative remote presence comes from the cached tools/list itself:
-      // works in static_full AND even while a fallbackCall discovery response is still in flight.
-      lastPublishedDiscoveryQuery = null;
-      lastPublishedSelectionHasRemote = true;
-      publishedRemoteToolNames = new Set(cachedRemoteToolNames);
-    } else if (lastPublishedSelectionHasRemote && publishedRemoteToolNames.size > 0) {
-      lastPublishedDiscoveryQuery = null;
-      lastPublishedSelectionHasRemote = false;
-      publishedRemoteToolNames.clear();
-    }
     return { sanitizedTools, changed };
   };
 
@@ -317,16 +306,19 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
         writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     }
+    const hasUnconfirmedInFlightWithRemoteCache = cachedRemoteToolNames.size > 0 && (
+      [...inFlight.values()].some((req) => req.discovery?.activatesSelection && (req.discovery.seq ?? 0) > lastAppliedPublishedSeq)
+      || queued.some((item) => item.discovery?.activatesSelection && (item.discovery.seq ?? 0) > lastAppliedPublishedSeq)
+    );
     if (
-      cachedRemoteToolNames.size > 0
-      || publishedRemoteToolNames.size > 0
-      || lastPublishedSelectionHasRemote
-      || filtered.length !== before
+      configuredMode === 'static_full'
+      || confirmedDiscoveryHasRemote
+      || hasUnconfirmedInFlightWithRemoteCache
     ) {
       lastPublishedDiscoveryQuery = null;
     }
     cachedRemoteToolNames.clear();
-    lastPublishedSelectionHasRemote = false;
+    confirmedDiscoveryHasRemote = false;
     publishedRemoteToolNames.clear();
   };
 
@@ -599,10 +591,10 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
               const nextRemoteNames = Array.isArray(rawRemoteNames)
                 ? rawRemoteNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
                 : [];
-              const mergedRemoteNames = new Set([...nextRemoteNames, ...cachedRemoteToolNames]);
-              lastPublishedSelectionHasRemote = mergedRemoteNames.size > 0;
-              publishedRemoteToolNames = mergedRemoteNames;
-              lastPublishedDiscoveryQuery = !lastPublishedSelectionHasRemote
+              confirmedDiscoveryHasRemote = nextRemoteNames.length > 0;
+              publishedRemoteToolNames = new Set(nextRemoteNames);
+              lastPublishedDiscoveryQuery = configuredMode !== 'static_full'
+                && !confirmedDiscoveryHasRemote
                 && typeof rawPublished === 'string'
                 && rawPublished.trim().length > 0
                 ? rawPublished.trim()
@@ -615,7 +607,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
             if (Object.keys(meta).length === 0) {
               delete resultObj._meta;
             }
-          } else if (discovery?.activatesSelection) {
+          } else if (discovery?.activatesSelection && configuredMode !== 'static_full') {
             const seq = discovery.seq;
             if (seq === undefined || seq > lastAppliedPublishedSeq) {
               const sc = resultObj.structuredContent as Record<string, unknown> | undefined;
@@ -629,7 +621,8 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
                 if (publishedGroups.length > 0) {
                   lastPublishedDiscoveryQuery = `group:${publishedGroups[0]!.trim()}`;
                 } else if (publishedTools.length > 0) {
-                  lastPublishedDiscoveryQuery = publishedTools[0]!.trim();
+                  const chosen = publishedTools[0]!.trim();
+                  lastPublishedDiscoveryQuery = cachedRemoteToolNames.has(chosen) ? null : chosen;
                 } else {
                   lastPublishedDiscoveryQuery = null;
                 }
@@ -637,7 +630,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
                 // Target tool ran after query publication (including business-error results).
                 lastPublishedDiscoveryQuery = discovery.query;
               }
-              lastPublishedSelectionHasRemote = false;
+              confirmedDiscoveryHasRemote = false;
               publishedRemoteToolNames.clear();
               if (seq !== undefined) lastAppliedPublishedSeq = seq;
             }

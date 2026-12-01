@@ -134,6 +134,8 @@ export function createCrossProcessAclTracker(
 export interface RemoteMcpExtensionInvokeBinding {
   catalogGeneration?: number;
   partitionKey?: string;
+  selectionGeneration?: number;
+  isCurrent?: () => boolean;
 }
 
 export type RemoteMcpExtensionListOutcome =
@@ -554,8 +556,8 @@ export function createRemoteMcpExtensionsClient(
       binding?: RemoteMcpExtensionInvokeBinding,
     ) => {
       // Capture generation, full invalidation sequence (including actor_changed), and ACL
-      // snapshot BEFORE awaiting credentials or turn authority, and fail closed if the active
-      // catalog generation or authority partition shifts before HTTP send.
+      // snapshot BEFORE awaiting credentials or turn authority, and fail closed if the locked
+      // tool selection, catalog generation, or authority partition changes before HTTP send.
       const startGeneration = clientGeneration;
       const startAllInvalidationSeq = allInvalidationSeq;
       const startAclSnap = aclTracker.snapshot();
@@ -564,8 +566,25 @@ export function createRemoteMcpExtensionsClient(
         structuredContent: { status: 'error', error },
         content: [{ type: 'text', text: JSON.stringify({ status: 'error', error }) }],
       });
-      if (binding?.catalogGeneration !== undefined && startGeneration !== binding.catalogGeneration) {
-        return invokeStaleError('catalog_generation_mismatch');
+      const bindingError = (currentPartitionKey?: string): string | null => {
+        if (binding?.isCurrent && !binding.isCurrent()) {
+          return 'selection_superseded_during_invoke';
+        }
+        if (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration) {
+          return 'catalog_generation_mismatch';
+        }
+        if (
+          currentPartitionKey !== undefined
+          && binding?.partitionKey !== undefined
+          && currentPartitionKey !== binding.partitionKey
+        ) {
+          return 'authority_partition_mismatch';
+        }
+        return null;
+      };
+      const initialBindingErr = bindingError();
+      if (initialBindingErr) {
+        return invokeStaleError(initialBindingErr);
       }
 
       const creds = await resolveCreds();
@@ -580,11 +599,9 @@ export function createRemoteMcpExtensionsClient(
         return invokeStaleError(auth.stale ? 'acl_invalidated_during_invoke' : 'remote_mcp_extensions_authority_unavailable');
       }
       const currentPartitionKey = buildPartitionKey(creds, auth);
-      if (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration) {
-        return invokeStaleError('catalog_generation_mismatch');
-      }
-      if (binding?.partitionKey !== undefined && currentPartitionKey !== binding.partitionKey) {
-        return invokeStaleError('authority_partition_mismatch');
+      const postAuthBindingErr = bindingError(currentPartitionKey);
+      if (postAuthBindingErr) {
+        return invokeStaleError(postAuthBindingErr);
       }
       if (
         allInvalidationSeq !== startAllInvalidationSeq
@@ -599,13 +616,13 @@ export function createRemoteMcpExtensionsClient(
       const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
       timer.unref?.();
       try {
+        const preSendBindingErr = bindingError(currentPartitionKey);
         if (
-          allInvalidationSeq !== startAllInvalidationSeq
+          preSendBindingErr
+          || allInvalidationSeq !== startAllInvalidationSeq
           || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
-          || (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration)
-          || (binding?.partitionKey !== undefined && currentPartitionKey !== binding.partitionKey)
         ) {
-          return invokeStaleError('acl_invalidated_during_invoke');
+          return invokeStaleError(preSendBindingErr ?? 'acl_invalidated_during_invoke');
         }
         const url = daemonApiUrl(creds.serverUrl, 'POST', MCP_EXTENSIONS_INVOKE_API_PATH);
         const res = await fetchImpl(url, {
@@ -615,12 +632,13 @@ export function createRemoteMcpExtensionsClient(
           signal: aclSignal.signal,
         });
         const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        const postSendBindingErr = bindingError(currentPartitionKey);
         if (
-          allInvalidationSeq !== startAllInvalidationSeq
+          postSendBindingErr
+          || allInvalidationSeq !== startAllInvalidationSeq
           || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
-          || (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration)
         ) {
-          return invokeStaleError('acl_invalidated_during_invoke');
+          return invokeStaleError(postSendBindingErr ?? 'acl_invalidated_during_invoke');
         }
         if (!res.ok) {
           const message = payload && typeof payload.error === 'string'

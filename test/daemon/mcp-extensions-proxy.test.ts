@@ -909,6 +909,116 @@ describe('Remote MCP extension proxy', () => {
     }
   });
 
+  it('counterexample (R3-1): full createMemoryMcpServer async gates lock validated RegisteredTool + selection generation across replacement and same-partition switches', async () => {
+    const { createMemoryMcpServer } = await import('../../src/daemon/memory-mcp-server.js');
+    const gatedToolV1: RemoteMcpToolDescriptor = {
+      name: 'ext_gated_tool',
+      groupId: 'ext_r3',
+      groupSummary: 'R3 gated',
+      description: 'Gated tool v1',
+      inputSchema: { type: 'object', properties: { q: { type: 'string', minLength: 2 } }, required: ['q'] },
+    };
+    const gatedToolV2: RemoteMcpToolDescriptor = {
+      ...gatedToolV1,
+      description: 'Gated tool v2',
+      inputSchema: { type: 'object', properties: { q: { type: 'string', minLength: 5 } }, required: ['q'] },
+    };
+
+    let currentDesc = gatedToolV1;
+    let holdGate = false;
+    let gateStartedResolve: (() => void) | null = null;
+    let releaseGateResolve: (() => void) | null = null;
+    const invokeHttpCalls: Array<{ toolName: string; args: unknown }> = [];
+
+    const remoteClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.invalid',
+      serverId: 'srv-r3',
+      token: 'tok-r3',
+      actorUserId: 'user-owner',
+      loadSharedMachineAuthority: async () => 'auth-same',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith(MCP_EXTENSIONS_API_PATH)) {
+          return new Response(JSON.stringify({
+            groups: [{ id: 'ext_r3', summary: 'R3 gated' }],
+            tools: [currentDesc],
+          }), { status: 200 });
+        }
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { toolName: string; arguments: unknown };
+        invokeHttpCalls.push({ toolName: parsed.toolName, args: parsed.arguments });
+        return new Response(JSON.stringify({
+          structuredContent: { ok: true, desc: currentDesc.description },
+          content: [{ type: 'text', text: 'ok' }],
+        }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const server = createMemoryMcpServer(
+      { transport: 'stdio', serverId: 'srv-r3', userId: 'user-owner', sessionName: 'deck_sub_r3' },
+      {
+        memorySearchOptions: { loadCredentials: async () => null },
+        aliasClientOptions: { loadCredential: async () => null },
+      },
+      {},
+      {},
+      {
+        remoteMcpExtensions: remoteClient,
+        verifyDispatchIdentity: async () => {
+          if (!holdGate) return;
+          holdGate = false;
+          gateStartedResolve?.();
+          await new Promise<void>((resolve) => {
+            releaseGateResolve = resolve;
+          });
+        },
+      },
+    );
+    const client = new Client({ name: 'r3-gated-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      // Case A: Same-name replacement during async verifyDispatchIdentity gate
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_gated_tool' } });
+      let gateEntered = new Promise<void>((resolve) => { gateStartedResolve = resolve; });
+      holdGate = true;
+      const callA = client.callTool({ name: 'ext_gated_tool', arguments: { q: 'hi' } });
+      await gateEntered;
+
+      // Replace same-named tool with v2 (new schema + new catalog generation) while Call A waits in gate
+      currentDesc = gatedToolV2;
+      remoteClient.invalidate?.('schema_updated');
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_gated_tool' } });
+
+      releaseGateResolve?.();
+      const resA = await callA;
+      expect(resA.isError).toBe(true);
+      expect(invokeHttpCalls).toHaveLength(0);
+
+      // Case B: Same actor & same authority partition selection switch during async gate (no ACL invalidation!)
+      gateEntered = new Promise<void>((resolve) => { gateStartedResolve = resolve; });
+      holdGate = true;
+      const callB = client.callTool({ name: 'ext_gated_tool', arguments: { q: 'abcdef' } });
+      await gateEntered;
+
+      // Switch active selection to a built-in tool under the EXACT same actor & authority partition
+      const switchLocal = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'list_memory_summaries', activate: true },
+      });
+      expect(switchLocal.isError).not.toBe(true);
+
+      releaseGateResolve?.();
+      const resB = await callB;
+      expect(resB.isError).toBe(true);
+      expect(invokeHttpCalls).toHaveLength(0);
+    } finally {
+      releaseGateResolve?.();
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('counterexample (F4): default createMemoryMcpServerFromEnv tracks live daemon hook actor & participant revocation across actor transitions', async () => {
     const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
     const { createServer } = await import('node:http');
