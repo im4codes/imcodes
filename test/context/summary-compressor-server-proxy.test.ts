@@ -3,8 +3,12 @@ import type { ContextModelConfig } from '../../shared/context-types.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 
 const queryMock = vi.hoisted(() => vi.fn());
+const ensureProviderConnectedMock = vi.hoisted(() => vi.fn());
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   query: (...args: unknown[]) => queryMock(...args),
+}));
+vi.mock('../../src/agent/provider-registry.js', () => ({
+  ensureProviderConnected: (...args: unknown[]) => ensureProviderConnectedMock(...args),
 }));
 
 vi.mock('../../src/bind/bind-flow.js', () => ({
@@ -173,5 +177,104 @@ describe('summary-compressor — server-proxy backend & summarizeTextWithCompres
     });
     expect(emptyOut).toBeNull();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes summarizeTextWithCompressionModel behind in-flight memory compression on shared transport providers with isolated sessions & idle drain', async () => {
+    const {
+      compressWithSdk,
+      summarizeTextWithCompressionModel,
+      awaitCompressionIdle,
+      getCompressionQueueState,
+      shutdownCompressionProvider,
+    } = await import('../../src/context/summary-compressor.js');
+
+    let seq = 0;
+    const createdSessions: Array<{ sessionId: string; systemPrompt?: string }> = [];
+    const endedSessions: string[] = [];
+    const completeCallbacks = new Set<(sid: string, msg: { content: string }) => void>();
+    let releaseMemorySend!: () => void;
+    let signalMemorySendStarted!: () => void;
+    const memorySendStarted = new Promise<void>((r) => { signalMemorySendStarted = r; });
+    const sendLog: Array<{ sid: string; prompt: string }> = [];
+
+    const fakeProvider = {
+      createSession: vi.fn(async (opts: { systemPrompt?: string }) => {
+        seq += 1;
+        const sid = `sid_${seq}`;
+        createdSessions.push({ sessionId: sid, systemPrompt: opts.systemPrompt });
+        return sid;
+      }),
+      endSession: vi.fn(async (sid: string) => {
+        endedSessions.push(sid);
+      }),
+      onComplete: vi.fn((cb: (sid: string, msg: { content: string }) => void) => {
+        completeCallbacks.add(cb);
+        return () => completeCallbacks.delete(cb);
+      }),
+      onError: vi.fn(() => () => {}),
+      send: vi.fn(async (sid: string, prompt: string) => {
+        sendLog.push({ sid, prompt });
+        if (seq === 1) {
+          signalMemorySendStarted();
+          await new Promise<void>((r) => { releaseMemorySend = r; });
+          for (const cb of [...completeCallbacks]) {
+            cb(sid, { content: '## Problem\nMemory done.\n## Done\n- Serialized.' });
+          }
+        } else {
+          for (const cb of [...completeCallbacks]) {
+            cb(sid, { content: 'Concise doc summary sentence. Dropped extra sentence.' });
+          }
+        }
+      }),
+    };
+    ensureProviderConnectedMock.mockResolvedValue(fakeProvider);
+
+    const openclawConfig = {
+      primaryContextBackend: 'openclaw',
+      primaryContextModel: 'default',
+    } as ContextModelConfig;
+
+    const memoryPromise = compressWithSdk({
+      events: [{
+        id: 'ev1',
+        sessionId: 's1',
+        namespace: { scope: 'personal', projectId: 'proj' },
+        eventType: 'user.message',
+        content: 'Run deployment check',
+        createdAt: Date.now(),
+      } as never],
+      modelConfig: openclawConfig,
+    });
+    await memorySendStarted;
+
+    // While memory compression send is held, queue a doc summary request.
+    const docPromise = summarizeTextWithCompressionModel({
+      title: 'Runbook',
+      content: 'Production deployment runbook steps and rollback criteria.',
+      modelConfig: openclawConfig,
+    });
+
+    // Doc session MUST NOT be created or sent concurrently while memory is in flight!
+    await new Promise((r) => setTimeout(r, 20));
+    expect(createdSessions).toHaveLength(1);
+    expect(sendLog).toHaveLength(1);
+    expect(getCompressionQueueState().idle).toBe(false);
+    expect(getCompressionQueueState().queued).toBe(1);
+    expect((await awaitCompressionIdle(15)).idle).toBe(false);
+
+    // Release memory send -> doc summary runs next with isolated fresh session & doc systemPrompt!
+    releaseMemorySend();
+    const [memoryResult, docResult] = await Promise.all([memoryPromise, docPromise]);
+
+    expect(memoryResult.summary).toContain('Memory done.');
+    expect(docResult).not.toBeNull();
+    expect(docResult!.summary).toBe('Concise doc summary sentence.');
+    expect(createdSessions).toHaveLength(2);
+    expect(createdSessions[0]!.systemPrompt).toContain('memory compression engine');
+    expect(createdSessions[1]!.systemPrompt).toContain('ONE concise sentence');
+    expect(endedSessions).toContain('sid_2');
+    expect((await awaitCompressionIdle(200)).idle).toBe(true);
+
+    await shutdownCompressionProvider();
   });
 });

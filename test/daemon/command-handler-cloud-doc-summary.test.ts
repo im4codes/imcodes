@@ -128,6 +128,43 @@ describe('command-handler cloud_doc.summary_request', () => {
     expect(await p1).toBe(true);
   });
 
+  it('bounds multibyte excerpts/auto-summaries and releases slot on hung writeback timeout', async () => {
+    const summarize = vi.fn().mockResolvedValue({
+      summary: 'Summary: 第一句总结。第二句不应保留。',
+      model: 'gpt-6-luna',
+      backend: 'codex-sdk',
+    });
+    const loadCreds = vi.fn().mockResolvedValue({
+      workerUrl: 'https://cloud.example.invalid',
+      serverId: 'srv-1',
+      token: 'daemon-tok',
+    });
+
+    // First writeback hangs until aborted; finite timeout releases slot so doc #2 succeeds.
+    const hungFetch = vi.fn()
+      .mockImplementationOnce((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, updated: true }), { status: 200 }));
+
+    const hugeMultibyte = `${'中文内容'.repeat(3000)}🚀`;
+    const firstOk = await handleCloudDocSummaryRequest(
+      { docId: 'cdoc_hung', name: 'big.md', contentSha256: 'sha_h', excerpt: hugeMultibyte },
+      { summarize: summarize as never, loadCreds, fetchImpl: hungFetch as unknown as typeof fetch, writebackTimeoutMs: 25 },
+    );
+    expect(firstOk).toBe(false);
+    const passedExcerpt = summarize.mock.calls[0]![0].content as string;
+    expect(Buffer.byteLength(passedExcerpt, 'utf8')).toBeLessThanOrEqual(8192);
+
+    const secondOk = await handleCloudDocSummaryRequest(
+      { docId: 'cdoc_next', name: 'next.md', contentSha256: 'sha_n', excerpt: 'Second doc excerpt' },
+      { summarize: summarize as never, loadCreds, fetchImpl: hungFetch as unknown as typeof fetch, writebackTimeoutMs: 25 },
+    );
+    expect(secondOk).toBe(true);
+    const body = JSON.parse(String((hungFetch.mock.calls[1]![1] as RequestInit).body));
+    expect(body.aiSummary).toBe('第一句总结。');
+  });
+
   it('dispatches CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST cleanly through handleWebCommand without throwing', () => {
     const serverLink = { send: vi.fn(), sendBinary: vi.fn(), sendTimelineEvent: vi.fn(), daemonVersion: '0.1.0' };
     expect(() =>

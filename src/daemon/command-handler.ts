@@ -447,7 +447,13 @@ import {
   searchLocalMemorySemanticFrontOfTurn,
 } from '../context/memory-recall-client.js';
 import { resumeAcceptingCompression, stopAcceptingCompression, summarizeTextWithCompressionModel } from '../context/summary-compressor.js';
-import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../shared/cloud-docs.js';
+import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  CLOUD_DOC_AUTO_SUMMARY_WS,
+  sanitizeCloudDocAutoAiSummary,
+  truncateUtf8ByBytes,
+} from '../../shared/cloud-docs.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { loadCredentials } from '../bind/bind-flow.js';
 import { closeLiveContextMaterializationAdmission, reopenLiveContextMaterializationAdmission } from '../context/live-context-ingestion.js';
@@ -17146,6 +17152,7 @@ async function prependLocalMemory(
 
 const inFlightCloudDocSummaries = new Set<string>();
 let cloudDocSummaryActive = false;
+const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 
 export async function handleCloudDocSummaryRequest(
   cmd: Record<string, unknown>,
@@ -17153,12 +17160,16 @@ export async function handleCloudDocSummaryRequest(
     summarize?: typeof summarizeTextWithCompressionModel;
     loadCreds?: () => Promise<{ workerUrl: string; serverId: string; token: string } | null>;
     fetchImpl?: typeof fetch;
+    writebackTimeoutMs?: number;
   },
 ): Promise<boolean> {
   const docId = typeof cmd.docId === 'string' ? cmd.docId.trim() : '';
   const name = typeof cmd.name === 'string' ? cmd.name.trim() : '';
   const contentSha256 = typeof cmd.contentSha256 === 'string' ? cmd.contentSha256.trim() : '';
-  const excerpt = typeof cmd.excerpt === 'string' ? cmd.excerpt.trim() : '';
+  const excerpt = truncateUtf8ByBytes(
+    typeof cmd.excerpt === 'string' ? cmd.excerpt.trim() : '',
+    CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  );
   if (!docId || !name || !contentSha256 || !excerpt) return false;
 
   const dedupeKey = `${docId}:${contentSha256}`;
@@ -17168,13 +17179,18 @@ export async function handleCloudDocSummaryRequest(
 
   cloudDocSummaryActive = true;
   inFlightCloudDocSummaries.add(dedupeKey);
+  let writebackTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const summarizeFn = deps?.summarize ?? summarizeTextWithCompressionModel;
     const summaryRes = await summarizeFn({
       title: name,
       content: excerpt,
     }).catch(() => null);
-    if (!summaryRes?.summary) return false;
+    const boundedSummary = sanitizeCloudDocAutoAiSummary(
+      summaryRes?.summary,
+      CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+    );
+    if (!boundedSummary) return false;
 
     const creds = await (deps?.loadCreds ?? loadCredentials)().catch(() => null);
     if (!creds?.workerUrl || !creds?.token) return false;
@@ -17184,7 +17200,15 @@ export async function handleCloudDocSummaryRequest(
     const summaryToken = typeof cmd.summaryToken === 'string' && cmd.summaryToken.trim()
       ? cmd.summaryToken.trim()
       : undefined;
-    const res = await fetchFn(
+    const timeoutMs = Math.max(10, deps?.writebackTimeoutMs ?? DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS);
+    const controller = new AbortController();
+    const timeoutPromise = new Promise<null>((resolve) => {
+      writebackTimer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, timeoutMs);
+    });
+    const fetchPromise = fetchFn(
       `${baseUrl}/api/cloud-docs/${encodeURIComponent(docId)}/auto-summary`,
       {
         method: 'POST',
@@ -17195,13 +17219,16 @@ export async function handleCloudDocSummaryRequest(
         },
         body: JSON.stringify({
           contentSha256,
-          aiSummary: summaryRes.summary,
+          aiSummary: boundedSummary,
           ...(summaryToken ? { summaryToken } : {}),
         }),
+        signal: controller.signal,
       },
     ).catch(() => null);
+    const res = await Promise.race([fetchPromise, timeoutPromise]);
     return Boolean(res?.ok);
   } finally {
+    if (writebackTimer !== undefined) clearTimeout(writebackTimer);
     cloudDocSummaryActive = false;
     inFlightCloudDocSummaries.delete(dedupeKey);
   }

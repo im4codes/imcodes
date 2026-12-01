@@ -114,7 +114,7 @@ import { discussionRoutes } from './routes/discussions.js';
 import { taskPairsRoutes } from './routes/task-pairs.js';
 import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
-import { createCloudDocsRoutes } from './routes/cloud-docs.js';
+import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
 import {
   LocalCloudDocStorage,
@@ -922,6 +922,10 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   );
   const activeHub = options.globalTaskHub ?? globalTaskHub;
   activeHub.configureCloudDocLiveOps({ db: env.DB, storage: cloudDocStorage, env });
+  registerCloudDocSummaryRuntimeDeps(env.DB, {
+    storage: cloudDocStorage,
+    jwtSigningKey: env.JWT_SIGNING_KEY,
+  });
   app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
   app.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { hub: activeHub }));
   app.route('/api', documentSharingRoutes);

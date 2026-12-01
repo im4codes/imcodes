@@ -13,14 +13,22 @@ import {
 } from '../src/db/cloud-docs.js';
 import {
   createCloudDocsRoutes,
+  registerCloudDocSummaryRuntimeDeps,
   scheduleCloudDocAutoSummary,
+  signCloudDocAutoSummaryToken,
 } from '../src/routes/cloud-docs.js';
 import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import {
+  CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
+  DaemonPodRebalancer,
+  type RebalanceBridgeTarget,
+} from '../src/ws/daemon-pod-rebalance.js';
 import { signJwt, sha256Hex } from '../src/security/crypto.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../shared/cloud-docs.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { USER_STATUS } from '../../shared/user-status.js';
 
@@ -31,8 +39,9 @@ const CTRL_TOKEN = 'ctrl-daemon-secret';
 function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
   const docs = new Map<string, CloudDocRow>();
   const servers = new Map<string, Record<string, unknown>>([
-    ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null }],
-    ['srv-ctrl', { id: 'srv-ctrl', name: 'Ctrl', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(CTRL_TOKEN), node_role: NODE_ROLE.CONTROLLED, revoked_at: null }],
+    ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
+    ['srv-2', { id: 'srv-2', name: 'Node 2', user_id: 'owner-1', team_id: null, token_hash: sha256Hex('owner-daemon-2-secret'), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
+    ['srv-ctrl', { id: 'srv-ctrl', name: 'Ctrl', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(CTRL_TOKEN), node_role: NODE_ROLE.CONTROLLED, revoked_at: null, status: 'online' }],
   ]);
 
   const db = {
@@ -200,7 +209,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     await expect(daemonRes.json()).resolves.toEqual({ ok: true, updated: true });
     expect(ctx.docs.get('cdoc_1')!.ai_summary).toBe('Owner daemon refined summary.');
 
-    // Shared-host daemon without authority requires matching signed summaryToken
+    // Shared-host daemon without authority requires matching signed summaryToken bound to selected serverId
     const sharedCtx = createFakeCloudDocsSummaryDb({ sharedHost: true });
     sharedCtx.docs.set('cdoc_1', makeDocRow());
     expect((await sharedCtx.app.request('/api/cloud-docs/cdoc_1/auto-summary', {
@@ -209,12 +218,32 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       body: JSON.stringify({ contentSha256: 'sha_v1', aiSummary: 'Forged' }),
     })).status).toBe(403);
 
-    const summaryToken = signJwt({
-      scope: 'cloud_doc_auto_summary',
+    const summaryToken = signCloudDocAutoSummaryToken({
       docId: 'cdoc_1',
-      sub: 'owner-1',
+      userId: 'owner-1',
+      serverId: 'srv-1',
       contentSha256: 'sha_v1',
-    }, SIGNING_KEY, 300);
+    }, SIGNING_KEY);
+
+    // Explicit invalid machine authority + valid summaryToken MUST fail closed 403!
+    expect((await sharedCtx.app.request('/api/cloud-docs/cdoc_1/auto-summary', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${DAEMON_TOKEN}`,
+        [SERVER_ID_HEADER]: 'srv-1',
+        [SHARED_MACHINE_AUTHORITY_HEADER]: 'forged-invalid-authority',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ contentSha256: 'sha_v1', aiSummary: 'Should reject invalid authority', summaryToken }),
+    })).status).toBe(403);
+
+    // Valid summaryToken minted for srv-1 submitted by srv-2 MUST fail closed 403!
+    expect((await sharedCtx.app.request('/api/cloud-docs/cdoc_1/auto-summary', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer owner-daemon-2-secret', [SERVER_ID_HEADER]: 'srv-2', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contentSha256: 'sha_v1', aiSummary: 'Wrong server', summaryToken }),
+    })).status).toBe(403);
+
     const sharedWithToken = await sharedCtx.app.request('/api/cloud-docs/cdoc_1/auto-summary', {
       method: 'POST',
       headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, [SERVER_ID_HEADER]: 'srv-1', 'Content-Type': 'application/json' },
@@ -225,6 +254,109 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     expect(sharedCtx.docs.get('cdoc_1')!.ai_summary).toBe('Shared daemon authorized summary.');
     fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     fs.rmSync(sharedCtx.storageDir, { recursive: true, force: true });
+  });
+
+  it('delivers exactly one summary cross-pod via compact PG NOTIFY (no excerpt) on Pod B holding the online FULL daemon', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const longMultibyteDoc = Buffer.from(`# 跨Pod文档\n\n${'多节点同步设计说明。'.repeat(1200)}🚀`, 'utf8');
+      const writeRes = await storage.write('owner-1/cdoc_mp_v1', longMultibyteDoc);
+      ctx.docs.set('cdoc_mp', makeDocRow({
+        id: 'cdoc_mp',
+        name: 'multipod.md',
+        storage_key: 'owner-1/cdoc_mp_v1',
+        content_sha256: writeRes.sha256,
+        size_bytes: writeRes.sizeBytes,
+        ai_summary: 'Initial rule summary',
+      }));
+      registerCloudDocSummaryRuntimeDeps(ctx.db, { storage, jwtSigningKey: SIGNING_KEY });
+
+      const notifies: Array<{ channel: string; payload: string }> = [];
+      const podBMessages: string[] = [];
+      const podBBridge: RebalanceBridgeTarget = {
+        rebalanceDaemonConnection: () => false,
+        isFullDaemonConnected: () => true,
+        sendToDaemon: (msg: string) => {
+          podBMessages.push(msg);
+          return true;
+        },
+      };
+      const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+      const podBRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-b',
+        findBridge: (id) => (id === 'srv-1' ? podBBridge : undefined),
+        pgClientFactory: () => {
+          const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+          const client = {
+            connect: async () => {},
+            query: async () => ({ rows: [] }),
+            end: async () => {},
+            on: (ev: string, fn: (...args: unknown[]) => void) => {
+              listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+            },
+            emitNotification: (channel: string, payload: string) => {
+              for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+            },
+          };
+          fakePgClients.push(client);
+          return client;
+        },
+      });
+      const clusterDb = {
+        queryOne: ctx.db.queryOne.bind(ctx.db),
+        query: async (sql: string, params: unknown[] = []) => {
+          if (sql.includes('SELECT pg_notify')) {
+            notifies.push({ channel: String(params[0]), payload: String(params[1]) });
+            for (const c of fakePgClients) c.emitNotification(String(params[0]), String(params[1]));
+            return [];
+          }
+          return ctx.db.query(sql, params);
+        },
+        execute: ctx.db.execute.bind(ctx.db),
+        exec: ctx.db.exec.bind(ctx.db),
+      } as unknown as Database;
+      registerCloudDocSummaryRuntimeDeps(clusterDb, { storage, jwtSigningKey: SIGNING_KEY });
+      await podBRebalancer.start('postgres://pod-b.local/imcodes', clusterDb);
+
+      const podARebalancer = {
+        isPgListening: () => true,
+        publishCloudDocAutoSummaryDispatch: async (
+          dbArg: Database,
+          input: { docId: string; userId: string; contentSha256: string; targetServerIds: string[] },
+        ) => new DaemonPodRebalancer({ podId: () => 'pod-a' }).publishCloudDocAutoSummaryDispatch(dbArg, input),
+      };
+
+      scheduleCloudDocAutoSummary({
+        db: clusterDb,
+        userId: 'owner-1',
+        docId: 'cdoc_mp',
+        name: 'multipod.md',
+        ext: '.md',
+        contentSha256: writeRes.sha256,
+        bytes: longMultibyteDoc,
+        aiSummarySource: 'auto',
+        jwtSigningKey: SIGNING_KEY,
+        findBridge: () => undefined, // Pod A has NO local socket
+        rebalancer: podARebalancer as unknown as DaemonPodRebalancer,
+      });
+
+      await vi.waitFor(() => expect(podBMessages).toHaveLength(1));
+      const summaryNotify = notifies.find((n) => n.channel === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL);
+      expect(summaryNotify).toBeDefined();
+      expect(summaryNotify!.payload).not.toContain('多节点同步设计说明');
+      expect(Buffer.byteLength(summaryNotify!.payload, 'utf8')).toBeLessThan(1024);
+
+      const dispatched = JSON.parse(podBMessages[0]!) as Record<string, unknown>;
+      expect(dispatched.type).toBe(CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST);
+      expect(dispatched.docId).toBe('cdoc_mp');
+      expect(Buffer.byteLength(String(dispatched.excerpt), 'utf8')).toBeLessThanOrEqual(8192);
+      expect(typeof dispatched.summaryToken).toBe('string');
+
+      await podBRebalancer.stop();
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
   });
 
   it('scheduleCloudDocAutoSummary uses server completion hook first and falls back to online daemon WS dispatch', async () => {
@@ -276,15 +408,16 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     await vi.waitFor(() => {
       expect(sendDaemonSpy).toHaveBeenCalledTimes(1);
     });
-    const [serverIds, event, payload] = sendDaemonSpy.mock.calls[0]!;
-    expect([...serverIds]).toEqual(['srv-1']);
+    const [serverIds, event, payloadOrBuilder] = sendDaemonSpy.mock.calls[0]!;
+    expect([...serverIds]).toEqual(['srv-1', 'srv-2']);
     expect(event).toBe(CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST);
-    expect(payload).toMatchObject({
+    const builtPayload = typeof payloadOrBuilder === 'function' ? payloadOrBuilder('srv-1') : payloadOrBuilder;
+    expect(builtPayload).toMatchObject({
       docId: 'cdoc_1',
       name: 'plan.md',
       contentSha256: 'sha_v1',
     });
-    expect(typeof payload.summaryToken).toBe('string');
+    expect(typeof builtPayload.summaryToken).toBe('string');
 
     // 3. Manual source skips scheduling completely
     sendDaemonSpy.mockClear();

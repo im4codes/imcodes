@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
@@ -10,6 +10,13 @@ import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js'
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { getFullServersByUserId } from '../db/queries.js';
 import { WsBridge } from '../ws/bridge.js';
+import {
+  DaemonPodRebalancer,
+  daemonPodRebalancer,
+  setDefaultCloudDocAutoSummaryHandler,
+  type CloudDocAutoSummaryPodNotification,
+  type RebalanceBridgeTarget,
+} from '../ws/daemon-pod-rebalance.js';
 import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
 import type { Database } from '../db/client.js';
@@ -148,6 +155,8 @@ import {
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_CHARS,
   CLOUD_DOC_AUTO_SUMMARY_WS,
   CLOUD_DOC_CONTENT_MAX_CHARS,
   CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS,
@@ -187,6 +196,8 @@ import {
   normalizeCloudDocName,
   normalizeRecentFilePath,
   sanitizeCloudDocAiSummary,
+  sanitizeCloudDocAutoAiSummary,
+  truncateUtf8ByBytes,
 } from '../../../shared/cloud-docs.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
@@ -534,17 +545,136 @@ async function parseBoundedMultipartForm(c: RouteContext): Promise<FormData | Re
   }
 }
 
-const CLOUD_DOC_AUTO_SUMMARY_EXCERPT_BYTES = 8_192;
+export interface CloudDocSummaryRuntimeDeps {
+  storage: CloudDocStorage;
+  jwtSigningKey?: string;
+}
 
-async function deriveAutoAiSummaryFromBytes(ext: string, bytes: Buffer): Promise<string> {
+const cloudDocSummaryRuntimeByDb = new WeakMap<object, CloudDocSummaryRuntimeDeps>();
+let latestCloudDocSummaryRuntime: CloudDocSummaryRuntimeDeps | null = null;
+
+export function registerCloudDocSummaryRuntimeDeps(
+  db: Database | null | undefined,
+  deps: CloudDocSummaryRuntimeDeps,
+): void {
+  latestCloudDocSummaryRuntime = deps;
+  if (db && typeof db === 'object') {
+    cloudDocSummaryRuntimeByDb.set(db, deps);
+  }
+}
+
+export async function deriveAutoAiSummaryFromBytes(ext: string, bytes: Buffer): Promise<string> {
   if (!bytes || bytes.length === 0) return '';
   try {
-    const extracted = await extractCloudDocContent(ext, bytes, CLOUD_DOC_AUTO_SUMMARY_EXCERPT_BYTES);
+    const extracted = await extractCloudDocContent(ext, bytes, CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_CHARS);
     return extractCloudDocAiSummary(extracted.content, ext);
   } catch {
     return '';
   }
 }
+
+async function extractBoundedSummaryExcerpt(ext: string, bytes: Buffer): Promise<string> {
+  if (!bytes || bytes.length === 0) return '';
+  const extracted = await extractCloudDocContent(
+    ext,
+    bytes,
+    CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_CHARS,
+  ).catch(() => null);
+  const trimmed = extracted?.content?.trim() ?? '';
+  if (!trimmed) return '';
+  return truncateUtf8ByBytes(trimmed, CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES);
+}
+
+export function signCloudDocAutoSummaryToken(
+  params: {
+    docId: string;
+    userId: string;
+    serverId: string;
+    contentSha256: string;
+  },
+  jwtSigningKey: string,
+): string {
+  return signJwt(
+    {
+      scope: 'cloud_doc_auto_summary',
+      docId: params.docId,
+      sub: params.userId,
+      serverId: params.serverId,
+      contentSha256: params.contentSha256,
+    },
+    jwtSigningKey,
+    300,
+  );
+}
+
+export async function deliverCloudDocAutoSummaryLocally(
+  db: Database,
+  storage: CloudDocStorage,
+  jwtSigningKey: string | undefined,
+  notification: Pick<CloudDocAutoSummaryPodNotification, 'docId' | 'userId' | 'contentSha256' | 'targetServerIds'>,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined = (id) => WsBridge.find(id),
+): Promise<string | null> {
+  const hasCandidateOnlineHere = notification.targetServerIds.some((serverId) =>
+    Boolean(findBridge(serverId)?.isFullDaemonConnected?.()),
+  );
+  if (!hasCandidateOnlineHere) return null;
+
+  const doc = await getCloudDocById(db, notification.docId);
+  if (
+    !doc
+    || doc.user_id !== notification.userId
+    || doc.ai_summary_source !== 'auto'
+    || doc.content_sha256 !== notification.contentSha256
+  ) {
+    return null;
+  }
+
+  let bytes: Buffer;
+  try {
+    bytes = await storage.read(doc.storage_key);
+  } catch {
+    return null;
+  }
+  const excerpt = await extractBoundedSummaryExcerpt(doc.ext, bytes);
+  if (!excerpt) return null;
+
+  return WsBridge.sendToOneOnlineUserDaemon(
+    notification.targetServerIds,
+    CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+    (serverId) => ({
+      docId: doc.id,
+      name: doc.name,
+      contentSha256: notification.contentSha256,
+      excerpt,
+      ...(jwtSigningKey
+        ? {
+            summaryToken: signCloudDocAutoSummaryToken(
+              {
+                docId: doc.id,
+                userId: doc.user_id,
+                serverId,
+                contentSha256: notification.contentSha256,
+              },
+              jwtSigningKey,
+            ),
+          }
+        : {}),
+    }),
+    { findBridge },
+  );
+}
+
+setDefaultCloudDocAutoSummaryHandler(async (db, notification, findBridge) => {
+  const runtime = cloudDocSummaryRuntimeByDb.get(db as object) ?? latestCloudDocSummaryRuntime;
+  if (!runtime?.storage) return;
+  await deliverCloudDocAutoSummaryLocally(
+    db,
+    runtime.storage,
+    runtime.jwtSigningKey,
+    notification,
+    findBridge,
+  );
+});
 
 export function scheduleCloudDocAutoSummary(params: {
   db: Database;
@@ -556,17 +686,14 @@ export function scheduleCloudDocAutoSummary(params: {
   bytes: Buffer;
   aiSummarySource?: string;
   jwtSigningKey?: string;
+  rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
+  findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
 }): void {
   if ((params.aiSummarySource ?? 'auto') !== 'auto') return;
   if (!params.bytes || params.bytes.length === 0) return;
   void (async () => {
     try {
-      const extracted = await extractCloudDocContent(
-        params.ext,
-        params.bytes,
-        CLOUD_DOC_AUTO_SUMMARY_EXCERPT_BYTES,
-      ).catch(() => null);
-      const excerpt = extracted?.content?.trim() ?? '';
+      const excerpt = await extractBoundedSummaryExcerpt(params.ext, params.bytes);
       if (!excerpt) return;
 
       const plugin = getLoadedEnterpriseServerPlugin();
@@ -585,7 +712,7 @@ export function scheduleCloudDocAutoSummary(params: {
           maxTokens: 120,
         }).catch(() => null);
         const summary = completion?.text
-          ? sanitizeCloudDocAiSummary(completion.text, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS)
+          ? sanitizeCloudDocAutoAiSummary(completion.text, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS)
           : '';
         if (summary) {
           await updateCloudDocAutoAiSummaryIfUnchanged(params.db, {
@@ -600,29 +727,45 @@ export function scheduleCloudDocAutoSummary(params: {
 
       const ownerServers = await getFullServersByUserId(params.db, params.userId);
       if (ownerServers.length === 0) return;
-      const summaryToken = params.jwtSigningKey
-        ? signJwt(
-            {
-              scope: 'cloud_doc_auto_summary',
-              docId: params.docId,
-              sub: params.userId,
-              contentSha256: params.contentSha256,
-            },
-            params.jwtSigningKey,
-            300,
-          )
-        : undefined;
-      WsBridge.sendToOneOnlineUserDaemon(
-        ownerServers.map((srv) => srv.id),
+      const orderedServerIds = [...ownerServers]
+        .sort((a, b) => Number((b.status === 'online')) - Number((a.status === 'online')))
+        .map((srv) => srv.id);
+
+      const deliveredServerId = WsBridge.sendToOneOnlineUserDaemon(
+        orderedServerIds,
         CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
-        {
+        (serverId) => ({
           docId: params.docId,
           name: params.name,
           contentSha256: params.contentSha256,
           excerpt,
-          ...(summaryToken ? { summaryToken } : {}),
-        },
+          ...(params.jwtSigningKey
+            ? {
+                summaryToken: signCloudDocAutoSummaryToken(
+                  {
+                    docId: params.docId,
+                    userId: params.userId,
+                    serverId,
+                    contentSha256: params.contentSha256,
+                  },
+                  params.jwtSigningKey,
+                ),
+              }
+            : {}),
+        }),
+        ...(params.findBridge ? [{ findBridge: params.findBridge }] : []),
       );
+      if (deliveredServerId) return;
+
+      const rebalancer = params.rebalancer ?? daemonPodRebalancer;
+      if (rebalancer.isPgListening()) {
+        await rebalancer.publishCloudDocAutoSummaryDispatch(params.db, {
+          docId: params.docId,
+          userId: params.userId,
+          contentSha256: params.contentSha256,
+          targetServerIds: orderedServerIds,
+        });
+      }
     } catch {
       // Async refinement must never throw or disturb document write responses.
     }
@@ -1084,17 +1227,21 @@ interface RegularUserAuthContext {
   issuedAt?: number;
 }
 
-async function resolveRegularUserAuth(c: RouteContext): Promise<RegularUserAuthContext | Response> {
+type RegularUserAuthResolution =
+  | { ok: true; auth: RegularUserAuthContext }
+  | { ok: false; response: Response; reason?: string };
+
+async function resolveRegularUserAuthWithReason(c: RouteContext): Promise<RegularUserAuthResolution> {
   const outcome = await resolveAuthOutcome(c);
   if (!outcome.auth) {
-    return authFailureResponse(c, outcome);
+    return { ok: false, response: authFailureResponse(c, outcome) };
   }
   if (outcome.auth.scope === 'doc_collaborator') {
-    return c.json({ error: 'forbidden' }, 403);
+    return { ok: false, response: c.json({ error: 'forbidden' }, 403), reason: 'doc_collaborator_forbidden' };
   }
   if (outcome.auth.nodeRole !== undefined || outcome.auth.serverId !== undefined) {
     if (outcome.auth.nodeRole !== NODE_ROLE.FULL || !outcome.auth.serverId) {
-      return c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403);
+      return { ok: false, response: c.json({ error: 'forbidden', reason: 'controlled_node_forbidden' }, 403), reason: 'controlled_node_forbidden' };
     }
     const operational = await resolveMachineOperationalUser(c.env.DB, {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
@@ -1104,22 +1251,33 @@ async function resolveRegularUserAuth(c: RouteContext): Promise<RegularUserAuthC
       now: Date.now(),
     });
     if (!operational) {
-      return c.json({ error: 'forbidden', reason: 'invalid_shared_machine_authority' }, 403);
+      return { ok: false, response: c.json({ error: 'forbidden', reason: 'invalid_shared_machine_authority' }, 403), reason: 'invalid_shared_machine_authority' };
     }
     if (operational.authorityKind === 'absent' && await isSharedOrContributedServer(c.env.DB, outcome.auth.serverId)) {
-      return c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403);
+      return { ok: false, response: c.json({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }, 403), reason: 'shared_host_daemon_authority_required' };
     }
     return {
-      userId: operational.delegatedActorUserId ?? operational.userId,
-      daemonOwnerUserId: outcome.auth.userId,
-      serverId: outcome.auth.serverId,
+      ok: true,
+      auth: {
+        userId: operational.delegatedActorUserId ?? operational.userId,
+        daemonOwnerUserId: outcome.auth.userId,
+        serverId: outcome.auth.serverId,
+      },
     };
   }
   return {
-    userId: outcome.auth.userId,
-    ...(typeof outcome.auth.sva === 'number' ? { sva: outcome.auth.sva } : {}),
-    ...(typeof outcome.auth.issuedAt === 'number' ? { issuedAt: outcome.auth.issuedAt } : {}),
+    ok: true,
+    auth: {
+      userId: outcome.auth.userId,
+      ...(typeof outcome.auth.sva === 'number' ? { sva: outcome.auth.sva } : {}),
+      ...(typeof outcome.auth.issuedAt === 'number' ? { issuedAt: outcome.auth.issuedAt } : {}),
+    },
   };
+}
+
+async function resolveRegularUserAuth(c: RouteContext): Promise<RegularUserAuthContext | Response> {
+  const res = await resolveRegularUserAuthWithReason(c);
+  return res.ok ? res.auth : res.response;
 }
 
 async function requireRegularUser(c: RouteContext): Promise<{ userId: string; sva?: number; issuedAt?: number } | Response> {
@@ -2553,7 +2711,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         tx1.current.id,
         isFinalSave ? tx1.currentVersion + 1 : tx1.currentVersion,
       );
-      const autoAiSummary = isFinalSave
+      const nextSha = createHash('sha256').update(bytes).digest('hex');
+      const contentChanged = nextSha !== tx1.current.content_sha256;
+      const shouldRefreshAutoSummary = isFinalSave || (status === 6 && contentChanged);
+      const autoAiSummary = shouldRefreshAutoSummary
         ? await deriveAutoAiSummaryFromBytes(tx1.current.ext, bytes)
         : undefined;
 
@@ -2684,7 +2845,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       if (tx1.current.storage_key !== newStorageKey) {
         await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, newStorageKey).catch(() => {});
       }
-      if (isFinalSave) {
+      if (shouldRefreshAutoSummary) {
         scheduleCloudDocAutoSummary({
           db: c.env.DB,
           userId: committedDoc.user_id,
@@ -4959,8 +5120,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
   // ── Cloud Docs: Async auto-summary writeback (daemon / owner) ───────────────
   routes.post(`/cloud-docs/:id${CLOUD_DOCS_AUTO_SUMMARY_SUBPATH}`, async (c): Promise<Response> => {
     const docId = c.req.param('id') ?? '';
-    const regularAuth = await requireRegularUser(c);
-    let userId: string | null = regularAuth instanceof Response ? null : regularAuth.userId;
+    const authRes = await resolveRegularUserAuthWithReason(c);
+    let userId: string | null = authRes.ok ? authRes.auth.userId : null;
     let body: {
       contentSha256?: unknown;
       aiSummary?: unknown;
@@ -4968,9 +5129,17 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     } | null = null;
 
     if (!userId) {
-      // On a shared/contributed FULL daemon host, allow a server-issued summaryToken
-      // scoped strictly to this (docId, owner userId, contentSha256) so owner background
-      // summarization can run without weakening general shared-host daemon boundaries.
+      // Explicit invalid machine authority, controlled nodes, or non-shared auth failures MUST fail closed.
+      // ONLY absent turn authority on a shared/contributed FULL host may exercise a scoped background summaryToken
+      // bound to (docId, owner userId, selected serverId, contentSha256).
+      const hasExplicitAuthorityHeader = Boolean(c.req.header(SHARED_MACHINE_AUTHORITY_HEADER)?.trim());
+      if (
+        authRes.ok
+        || authRes.reason !== 'shared_host_daemon_authority_required'
+        || hasExplicitAuthorityHeader
+      ) {
+        return (authRes as Extract<RegularUserAuthResolution, { ok: false }>).response;
+      }
       const outcome = await resolveAuthOutcome(c);
       const serverIdHdr = c.req.header(SERVER_ID_HEADER)?.trim();
       if (
@@ -4980,7 +5149,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         || serverIdHdr !== outcome.auth.serverId
         || !c.env.JWT_SIGNING_KEY
       ) {
-        return regularAuth as Response;
+        return authRes.response;
       }
       body = await c.req.json().catch(() => null) as {
         contentSha256?: unknown;
@@ -4996,13 +5165,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           && claims.scope === 'cloud_doc_auto_summary'
           && claims.docId === docId
           && claims.sub === outcome.auth.userId
+          && claims.serverId === outcome.auth.serverId
           && claims.contentSha256 === shaStr
         ) {
           userId = outcome.auth.userId;
         }
       }
       if (!userId) {
-        return regularAuth as Response;
+        return authRes.response;
       }
     }
 
@@ -5033,7 +5203,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (body.aiSummary.length > 2_000) {
       return c.json({ error: 'invalid_body' }, 400);
     }
-    const sanitized = sanitizeCloudDocAiSummary(body.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+    const sanitized = sanitizeCloudDocAutoAiSummary(body.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
     if (!sanitized) {
       return c.json({ error: 'invalid_body' }, 400);
     }

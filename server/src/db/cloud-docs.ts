@@ -30,6 +30,7 @@ import {
   normalizeCloudDocAiSummarySource,
   normalizeRecentFilePath,
   sanitizeCloudDocAiSummary,
+  sanitizeCloudDocAutoAiSummary,
 } from '../../../shared/cloud-docs.js';
 import { packCloudSkillDocsIndex } from '../../../shared/memory-recall-format.js';
 import {
@@ -601,8 +602,10 @@ export async function insertCloudDoc(
 ): Promise<CloudDocRow> {
   const now = Date.now();
   const aiIndexMode = normalizeCloudDocAiIndexMode(params.aiIndexMode);
-  const aiSummary = sanitizeCloudDocAiSummary(params.aiSummary);
   const aiSummarySource = normalizeCloudDocAiSummarySource(params.aiSummarySource);
+  const aiSummary = aiSummarySource === 'auto'
+    ? sanitizeCloudDocAutoAiSummary(params.aiSummary)
+    : sanitizeCloudDocAiSummary(params.aiSummary);
   const row = await db.queryOne<CloudDocRow>(
     `INSERT INTO cloud_docs (
        id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
@@ -757,7 +760,7 @@ export async function commitCloudDocContent(
     assignments.push(`folder_id = $${values.length}`);
   }
   if (params.autoAiSummary !== undefined) {
-    values.push(sanitizeCloudDocAiSummary(params.autoAiSummary));
+    values.push(sanitizeCloudDocAutoAiSummary(params.autoAiSummary));
     assignments.push(
       `ai_summary = CASE WHEN ai_summary_source = 'auto' THEN $${values.length} ELSE ai_summary END`,
     );
@@ -2214,7 +2217,7 @@ export async function commitCloudDocContentWithLeaseInTx(
     assignments.push(`folder_id = $${values.length}`);
   }
   if (params.autoAiSummary !== undefined) {
-    values.push(sanitizeCloudDocAiSummary(params.autoAiSummary));
+    values.push(sanitizeCloudDocAutoAiSummary(params.autoAiSummary));
     assignments.push(
       `ai_summary = CASE WHEN ai_summary_source = 'auto' THEN $${values.length} ELSE ai_summary END`,
     );
@@ -2247,7 +2250,7 @@ export async function updateCloudDocAutoAiSummaryIfUnchanged(
     aiSummary: string;
   },
 ): Promise<boolean> {
-  const normalized = sanitizeCloudDocAiSummary(params.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+  const normalized = sanitizeCloudDocAutoAiSummary(params.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
   if (!normalized) return false;
   const row = await db.queryOne<{ id: string }>(
     `UPDATE cloud_docs

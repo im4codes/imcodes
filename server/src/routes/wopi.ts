@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { Hono } from 'hono';
@@ -41,6 +41,10 @@ import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../../shared/cloud-docs.js';
 import { resolveOfficeEngine } from '../../../shared/office-engine.js';
+import {
+  deriveAutoAiSummaryFromBytes,
+  scheduleCloudDocAutoSummary,
+} from './cloud-docs.js';
 import {
   resolveCollaboraWopiSecret,
   verifyWopiToken,
@@ -689,6 +693,11 @@ export function createWopiRoutes(
             tx1.current.id,
             tx1.currentVersion + 1,
           );
+          const nextSha = createHash('sha256').update(nextBytes).digest('hex');
+          const contentChanged = nextSha !== tx1.current.content_sha256;
+          const autoAiSummary = contentChanged
+            ? await deriveAutoAiSummaryFromBytes(tx1.current.ext, nextBytes)
+            : undefined;
           let writeResult: { sizeBytes: number; sha256: string };
           try {
             writeResult = await storage.write(newStorageKey, nextBytes);
@@ -723,6 +732,7 @@ export function createWopiRoutes(
                 newStorageKey,
                 sizeBytes: writeResult.sizeBytes,
                 contentSha256: writeResult.sha256,
+                ...(autoAiSummary !== undefined ? { autoAiSummary } : {}),
               });
               if (committed.status === 'committed') {
                 const activeLockRow = requestLock ? await getWopiLockRow(tx, claims.fileId, now) : null;
@@ -818,6 +828,19 @@ export function createWopiRoutes(
             contentSha256: writeResult.sha256,
             ...(claims.sessionKey ? { originEditorSessionKey: claims.sessionKey } : {}),
           }).catch(() => {});
+          if (contentChanged) {
+            scheduleCloudDocAutoSummary({
+              db: c.env.DB,
+              userId: committedDoc.user_id,
+              docId: committedDoc.id,
+              name: committedDoc.name,
+              ext: committedDoc.ext,
+              contentSha256: writeResult.sha256,
+              bytes: nextBytes,
+              aiSummarySource: committedDoc.ai_summary_source,
+              jwtSigningKey: c.env.JWT_SIGNING_KEY,
+            });
+          }
 
           return new Response(
             JSON.stringify({

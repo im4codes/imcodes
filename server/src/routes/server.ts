@@ -34,6 +34,13 @@ import { logAudit } from '../security/audit.js';
 import { resolveSharedMachineAuthority } from '../share/shared-machine-authority.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
 import { WsBridge } from '../ws/bridge.js';
+import {
+  DaemonPodRebalancer,
+  daemonPodRebalancer,
+  setDefaultRuntimeConfigPushHandler,
+  type RebalanceBridgeTarget,
+  type RuntimeConfigPushPodNotification,
+} from '../ws/daemon-pod-rebalance.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { checkControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
@@ -331,20 +338,71 @@ async function resolveEffectiveSharedContextRuntimeConfig(
   };
 }
 
+export async function deliverSharedContextRuntimeConfigPushLocally(
+  db: Env['DB'],
+  notification: Pick<RuntimeConfigPushPodNotification, 'userId' | 'serverIds'>,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined = (id) => WsBridge.find(id),
+): Promise<number> {
+  let delivered = 0;
+  for (const serverId of notification.serverIds) {
+    const bridge = findBridge(serverId);
+    if (!bridge || !bridge.isFullDaemonConnected?.() || typeof bridge.sendToDaemon !== 'function') {
+      continue;
+    }
+    try {
+      const latest = await runSerializedRuntimeConfigPublish(serverId, async () => {
+        const { effective } = await resolveEffectiveSharedContextRuntimeConfig(db, serverId, notification.userId);
+        return effective;
+      });
+      if (bridge.sendToDaemon(JSON.stringify({
+        type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
+        config: latest,
+      }))) {
+        delivered += 1;
+      }
+    } catch (err) {
+      logger.warn({ err, serverId, userId: notification.userId }, 'Failed cross-pod runtime config push');
+    }
+  }
+  return delivered;
+}
+
+setDefaultRuntimeConfigPushHandler(async (db, notification, findBridge) => {
+  await deliverSharedContextRuntimeConfigPushLocally(db, notification, findBridge);
+});
+
 async function publishLatestSharedContextRuntimeConfig(
   db: Env['DB'],
   serverId: string,
   userId: string,
+  options?: {
+    findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+    rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishSharedContextRuntimeConfigPush'>;
+  },
 ): Promise<ContextModelConfig> {
   return runSerializedRuntimeConfigPublish(serverId, async () => {
     const { effective: latest } = await resolveEffectiveSharedContextRuntimeConfig(db, serverId, userId);
+    const payload = JSON.stringify({
+      type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
+      config: latest,
+    });
+    const lookup = options?.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
+    const localBridge = lookup ? lookup(serverId) : undefined;
+    if (localBridge?.isFullDaemonConnected?.() && typeof localBridge.sendToDaemon === 'function') {
+      localBridge.sendToDaemon(payload);
+      return latest;
+    }
+    const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
+    if (rebalancer.isPgListening()) {
+      const notified = await rebalancer.publishSharedContextRuntimeConfigPush(db, {
+        userId,
+        serverIds: [serverId],
+      });
+      if (notified) return latest;
+    }
     try {
-      // Pass canonical config into WsBridge so offline-queued frames are adapted
-      // against each reconnecting daemon generation's own authenticated capabilities.
-      WsBridge.get(serverId).sendToDaemon(JSON.stringify({
-        type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
-        config: latest,
-      }));
+      // Single-pod / offline fallback: queue frame or allow WsBridge test mock delivery.
+      WsBridge.get(serverId).sendToDaemon(payload);
     } catch {
       // daemon may be offline; it will pull the saved config on startup
     }
@@ -355,11 +413,42 @@ async function publishLatestSharedContextRuntimeConfig(
 export async function publishLatestSharedContextRuntimeConfigForUser(
   db: Env['DB'],
   userId: string,
+  options?: {
+    findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+    rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishSharedContextRuntimeConfigPush'>;
+  },
 ): Promise<void> {
   const servers = await getFullServersByUserId(db, userId);
+  if (servers.length === 0) return;
+  const lookup = options?.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
+  const localServers = lookup
+    ? servers.filter((srv) => Boolean(lookup(srv.id)?.isFullDaemonConnected?.()))
+    : [];
+  const remoteServers = lookup
+    ? servers.filter((srv) => !lookup(srv.id)?.isFullDaemonConnected?.())
+    : servers;
+
   await Promise.all(
-    servers.map(async (srv) => {
-      await publishLatestSharedContextRuntimeConfig(db, srv.id, userId).catch((err) => {
+    localServers.map(async (srv) => {
+      await publishLatestSharedContextRuntimeConfig(db, srv.id, userId, options).catch((err) => {
+        logger.warn({ err, serverId: srv.id, userId }, 'Failed to push shared-context runtime config to local server');
+      });
+    }),
+  );
+
+  if (remoteServers.length === 0) return;
+  const rebalancer = options?.rebalancer ?? daemonPodRebalancer;
+  if (rebalancer.isPgListening()) {
+    const notified = await rebalancer.publishSharedContextRuntimeConfigPush(db, {
+      userId,
+      serverIds: remoteServers.map((srv) => srv.id),
+    });
+    if (notified) return;
+  }
+
+  await Promise.all(
+    remoteServers.map(async (srv) => {
+      await publishLatestSharedContextRuntimeConfig(db, srv.id, userId, options).catch((err) => {
         logger.warn({ err, serverId: srv.id, userId }, 'Failed to push shared-context runtime config to server');
       });
     }),

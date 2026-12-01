@@ -18,6 +18,7 @@ import {
   LocalCloudDocStorage,
   type CloudDocStorage,
 } from '../src/storage/cloud-doc-storage.js';
+import { buildCloudDocBytesFromContent } from '../src/services/cloud-doc-content.js';
 import {
   __setLoadedEnterpriseServerPluginForTests,
   EnterpriseSchemaGuardError,
@@ -1278,9 +1279,17 @@ describe('cloud docs & recent documents', () => {
     const afterFailFiles = fs.readdirSync(path.join(tmpDir, 'owner-1'));
     expect(afterFailFiles).toHaveLength(1);
 
-    // 5. ForceSave (status 6) updates bytes keeping doc_version=1, then FinalSave (status 2) bumps doc_version -> 2
+    // 5. ForceSave (status 6) updates bytes keeping doc_version=1 & refreshes rule summary + schedules LLM summary,
+    //    then FinalSave (status 2) bumps doc_version -> 2
+    __setLoadedEnterpriseServerPluginForTests({
+      runServerTextCompletion: vi.fn().mockResolvedValue({
+        text: 'ONLYOFFICE forcesave LLM summary. Dropped extra sentence.',
+        model: 'org-model',
+      }),
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+    const forceBytes = await buildCloudDocBytesFromContent('.docx', 'ForceSave paragraph summary.');
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(Buffer.from('force-saved-bytes'), { status: 200 }),
+      new Response(forceBytes, { status: 200 }),
     );
     const forceJwt = signJwt({ status: 6, url: 'http://onlyoffice:80/cache/fs.docx', key: docKey }, ooSecret, 300);
     const forceRes = await app.request(callbackUrl, {
@@ -1289,6 +1298,10 @@ describe('cloud docs & recent documents', () => {
       body: JSON.stringify({ token: forceJwt }),
     });
     expect(forceRes.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(memDb.docs.get(doc.id)?.ai_summary).toBe('ONLYOFFICE forcesave LLM summary.');
+    });
+    __setLoadedEnterpriseServerPluginForTests(null);
 
     // Concurrent final saves: one succeeds (200), the stale second sees bumped doc_version (409)
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>

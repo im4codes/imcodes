@@ -8,6 +8,11 @@ import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import * as sharedMachineAuthority from '../src/share/shared-machine-authority.js';
 import { serverRoutes, publishLatestSharedContextRuntimeConfigForUser } from '../src/routes/server.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import {
+  DaemonPodRebalancer,
+  SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
+  type RebalanceBridgeTarget,
+} from '../src/ws/daemon-pod-rebalance.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -43,6 +48,7 @@ function createFakeServerEnv(opts: { sharedHost?: boolean } = {}) {
   vi.spyOn(WsBridge, 'get').mockImplementation((serverId: string) => ({
     sendToDaemon: (payload: string) => {
       sendCalls.push({ serverId, payload });
+      return true;
     },
     getSupportedSharedContextRuntimeBackends: () => [...SHARED_CONTEXT_RUNTIME_BACKENDS],
   }) as unknown as WsBridge);
@@ -353,5 +359,148 @@ describe('server shared-context server-proxy & enterprise plugin hooks', () => {
       userId: 'user-bob',
       serverId: 'srv-1',
     }));
+  });
+
+  it('drops undeclared backups for single-backend HTTP/WS daemons and pushes runtime config cross-pod', async () => {
+    const ctx = createFakeServerEnv();
+    __setLoadedEnterpriseServerPluginForTests({
+      resolveSharedContextRuntimeConfig: vi.fn().mockResolvedValue({
+        primaryContextBackend: 'server-proxy',
+        primaryContextModel: 'default',
+        backupContextBackend: 'codex-sdk',
+        backupContextModel: 'gpt-6-luna',
+      }),
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+    // 1. Single-backend HTTP pull header ['openclaw'] must NOT receive undeclared codex-sdk backup
+    const openclawPull = await ctx.app.request('/api/server/srv-1/shared-context/runtime-config/daemon', {
+      headers: {
+        Authorization: `Bearer ${DAEMON_TOKEN}`,
+        [SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.HTTP_BACKENDS_HEADER]: 'openclaw',
+      },
+    });
+    expect(openclawPull.status).toBe(200);
+    const openclawPullBody = await openclawPull.json() as { config: Record<string, unknown> };
+    expect(openclawPullBody.config).toMatchObject({
+      primaryContextBackend: 'openclaw',
+      primaryContextModel: 'default',
+    });
+    expect(openclawPullBody.config.backupContextBackend).toBeUndefined();
+    expect(openclawPullBody.config.backupContextModel).toBeUndefined();
+
+    // 2. Real WsBridge instances registered in WsBridge.instances: sendToDaemon returns false on offline/throw,
+    //    true on live socket, and WS adaptOutgoingDaemonMessage strips undeclared codex-sdk backup for ['openclaw'].
+    vi.mocked(WsBridge.get).mockRestore();
+    WsBridge.disposeAll();
+    const sentFrames: string[] = [];
+    const badWs = { send: vi.fn(() => { throw new Error('broken pipe'); }) };
+    const goodWs = { send: vi.fn((msg: string) => { sentFrames.push(msg); }) };
+    const b1 = WsBridge.get('srv-fail');
+    (b1 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+    (b1 as unknown as { daemonWs: unknown }).daemonWs = badWs;
+    (b1 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+    expect(b1.sendToDaemon(JSON.stringify({ type: 'ping' }))).toBe(false);
+
+    const b2 = WsBridge.get('srv-ok');
+    (b2 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string; supportedSharedContextRuntimeBackends: string[] })
+      .authenticated = true;
+    (b2 as unknown as { daemonWs: unknown }).daemonWs = goodWs;
+    (b2 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+    (b2 as unknown as { supportedSharedContextRuntimeBackends: string[] }).supportedSharedContextRuntimeBackends = ['openclaw'];
+
+    // sendToOneOnlineUserDaemon skips b1 (sendToDaemon threw -> returned false) and delivers to b2!
+    const picked = WsBridge.sendToOneOnlineUserDaemon(
+      ['srv-fail', 'srv-ok'],
+      SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
+      {
+        config: {
+          modelSelectionMode: 'manual',
+          primaryContextBackend: 'server-proxy',
+          primaryContextModel: 'default',
+          backupContextBackend: 'codex-sdk',
+          backupContextModel: 'gpt-6-luna',
+          memoryRecallMinScore: 0.4,
+          memoryScoringWeights: { similarity: 0.4, recency: 0.25, frequency: 0.15, project: 0.2 },
+          enablePersonalMemorySync: true,
+        },
+      },
+    );
+    expect(picked).toBe('srv-ok');
+    expect(sentFrames).toHaveLength(1);
+    const wsCfg = JSON.parse(sentFrames[0]!).config as Record<string, unknown>;
+    expect(wsCfg).toMatchObject({
+      primaryContextBackend: 'openclaw',
+      primaryContextModel: 'default',
+    });
+    expect(wsCfg.backupContextBackend).toBeUndefined();
+    expect(wsCfg.backupContextModel).toBeUndefined();
+    WsBridge.disposeAll();
+
+    // 3. Cross-pod 2-Pod single owner FULL daemon runtime config push:
+    //    Pod A has NO local sockets; Pod B holds srv-1 live socket via PG LISTEN/NOTIFY.
+    const notifies: Array<{ channel: string; payload: string }> = [];
+    const podBDaemonMsgs: string[] = [];
+    const podBBridge: RebalanceBridgeTarget = {
+      rebalanceDaemonConnection: () => false,
+      isFullDaemonConnected: () => true,
+      sendToDaemon: (msg: string) => { podBDaemonMsgs.push(msg); return true; },
+    };
+    const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+    const podBRebalancer = new DaemonPodRebalancer({
+      podId: () => 'pod-b',
+      findBridge: (id) => (id === 'srv-1' ? podBBridge : undefined),
+      pgClientFactory: () => {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        const client = {
+          connect: async () => {},
+          query: async () => ({ rows: [] }),
+          end: async () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          },
+          emitNotification: (channel: string, payload: string) => {
+            for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+          },
+        };
+        fakePgClients.push(client);
+        return client;
+      },
+    });
+    const podADb = {
+      queryOne: ctx.db.queryOne.bind(ctx.db),
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('SELECT pg_notify')) {
+          notifies.push({ channel: String(params[0]), payload: String(params[1]) });
+          for (const c of fakePgClients) c.emitNotification(String(params[0]), String(params[1]));
+          return [];
+        }
+        return ctx.db.query(sql, params);
+      },
+      execute: ctx.db.execute.bind(ctx.db),
+      exec: ctx.db.exec.bind(ctx.db),
+    } as unknown as Database;
+    await podBRebalancer.start('postgres://pod-b.local/imcodes', podADb);
+    const podARebalancer = {
+      isPgListening: () => true,
+      publishSharedContextRuntimeConfigPush: async (dbArg: Database, input: { userId: string; serverIds: string[] }) => {
+        const tmp = new DaemonPodRebalancer({ podId: () => 'pod-a' });
+        return tmp.publishSharedContextRuntimeConfigPush(dbArg, input);
+      },
+    };
+
+    await publishLatestSharedContextRuntimeConfigForUser(podADb, 'owner-1', {
+      findBridge: () => undefined, // Pod A holds no local socket!
+      rebalancer: podARebalancer as unknown as DaemonPodRebalancer,
+    });
+    await vi.waitFor(() => expect(podBDaemonMsgs).toHaveLength(1));
+    expect(notifies.some((n) => n.channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL)).toBe(true);
+    expect(JSON.parse(podBDaemonMsgs[0]!)).toMatchObject({
+      type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
+      config: {
+        primaryContextBackend: 'server-proxy',
+        primaryContextModel: 'default',
+      },
+    });
+    await podBRebalancer.stop();
   });
 });

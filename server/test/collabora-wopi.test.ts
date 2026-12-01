@@ -12,6 +12,9 @@ import type { Env } from '../src/env.js';
 import { signJwt, verifyJwt, sha256Hex } from '../src/security/crypto.js';
 import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { WsBridge } from '../src/ws/bridge.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import { buildCloudDocBytesFromContent } from '../src/services/cloud-doc-content.js';
 import type { CloudDocRow, RecentDocumentRow } from '../src/db/cloud-docs.js';
 import {
   clearCollaboraDiscoveryCache,
@@ -254,7 +257,7 @@ function createWopiTestDb() {
         const [sid, p] = params as [string, string];
         return (rooms.get(`${sid}:${p}`) ?? null) as unknown as T | null;
       }
-      if (s.startsWith('UPDATE cloud_docs SET storage_key = $1')) {
+      if (s.startsWith('UPDATE cloud_docs SET storage_key = $1') && !s.includes('CASE WHEN ai_summary_source')) {
         const [storage_key, size_bytes, content_sha256, doc_version, updated_at, id, userId, expectedVersion] =
           params as [string, number, string, number, number, string, string, number];
         const row = docs.get(id);
@@ -276,8 +279,15 @@ function createWopiTestDb() {
         const id = idMatch ? (params[Number(idMatch[1]) - 1] as string) : undefined;
         const row = id ? docs.get(id) : undefined;
         if (!row) return null;
+        const shaMatch = /\bcontent_sha256 = \$(\d+)/.exec(wherePart);
+        if (shaMatch && row.content_sha256 !== params[Number(shaMatch[1]) - 1]) return null;
+        if (wherePart.includes("ai_summary_source = 'auto'") && row.ai_summary_source !== 'auto') return null;
         for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
           (row as unknown as Record<string, unknown>)[m[1]!] = params[Number(m[2]) - 1];
+        }
+        const caseAutoMatch = /ai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
+        if (caseAutoMatch && row.ai_summary_source === 'auto') {
+          row.ai_summary = params[Number(caseAutoMatch[1]) - 1] as string;
         }
         if (setPart.includes('write_lease_token = NULL')) {
           row.write_lease_token = null;
@@ -2223,5 +2233,74 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     );
     expect(okRes.version).toBe(`1700000005000:${Buffer.from('PK\x03\x04same-gen-ok').length}`);
     expect(d4.sentFrames.some((f) => f.type === 'fs.rename' && f.requireExisting === true)).toBe(true);
+  });
+
+  it('refreshes rule summary and triggers async LLM auto-summary refinement on Collabora WOPI PutFile', async () => {
+    const { db, docs } = createWopiTestDb();
+    const storage = new LocalCloudDocStorage(tmpStorageDir);
+    const initialBytes = await buildCloudDocBytesFromContent('.docx', 'Initial WOPI document content.');
+    const initWrite = await storage.write('owner-1/cd_wopi_sum_v1', initialBytes);
+    docs.set('cd_wopi_sum', {
+      id: 'cd_wopi_sum',
+      user_id: 'owner-1',
+      folder_id: null,
+      name: 'WOPI-Spec.docx',
+      ext: '.docx',
+      mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size_bytes: initWrite.sizeBytes,
+      content_sha256: initWrite.sha256,
+      storage_key: 'owner-1/cd_wopi_sum_v1',
+      doc_version: 1,
+      ai_index_mode: 'auto',
+      ai_summary: 'Initial WOPI document content.',
+      ai_summary_source: 'auto',
+      created_at: 1000,
+      updated_at: 1000,
+      last_opened_at: null,
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(UPSTREAM_DISCOVERY_XML, { status: 200 })));
+    const app = buildApp(makeEnv(db, tmpStorageDir), { cloudDocStorage: storage });
+
+    const cfgRes = await app.request('/api/cloud-docs/cd_wopi_sum/onlyoffice/config?mode=edit', {
+      headers: { Authorization: bearer('owner-1') },
+    });
+    expect(cfgRes.status).toBe(200);
+    const cfg = await cfgRes.json() as { wopiAccessToken: string };
+
+    // Lock first, then update via WOPI PutFile with server text completion hook active
+    const lockRes = await app.request(
+      `/api/wopi/files/cd_cd_wopi_sum?access_token=${encodeURIComponent(cfg.wopiAccessToken)}`,
+      { method: 'POST', headers: { 'X-WOPI-Override': 'LOCK', 'X-WOPI-Lock': 'wopi-sum-lock' } },
+    );
+    expect(lockRes.status).toBe(200);
+
+    let releaseCompletion!: () => void;
+    const completionGate = new Promise<void>((r) => { releaseCompletion = r; });
+    const runServerTextCompletion = vi.fn(async () => {
+      await completionGate;
+      return { text: 'Collabora LLM refined summary sentence. Extra sentence ignored.', model: 'org-model' };
+    });
+    __setLoadedEnterpriseServerPluginForTests({
+      runServerTextCompletion,
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+    try {
+      const updatedBytes = await buildCloudDocBytesFromContent('.docx', 'Collabora immediate rule paragraph summary.');
+      const putRes = await app.request(
+        `/api/wopi/files/cd_cd_wopi_sum/contents?access_token=${encodeURIComponent(cfg.wopiAccessToken)}`,
+        { method: 'POST', headers: { 'X-WOPI-Override': 'PUT', 'X-WOPI-Lock': 'wopi-sum-lock' }, body: updatedBytes },
+      );
+      expect(putRes.status).toBe(200);
+      // Immediate rule summary refreshed right after PutFile commit
+      expect(docs.get('cd_wopi_sum')!.ai_summary).toBe('Collabora immediate rule paragraph summary.');
+
+      releaseCompletion();
+      await vi.waitFor(() => {
+        expect(docs.get('cd_wopi_sum')!.ai_summary).toBe('Collabora LLM refined summary sentence.');
+      });
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
   });
 });

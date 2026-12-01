@@ -33,7 +33,7 @@ import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-aut
 import {
   buildCloudDocAutoSummaryPrompts,
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
-  sanitizeCloudDocAiSummary,
+  sanitizeCloudDocAutoAiSummary,
 } from '../../shared/cloud-docs.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -610,9 +610,9 @@ export interface CompressionWatchRun extends ActiveCompressionRun {
 const activeCompressionRuns = new Map<string, ActiveCompressionRun>();
 const compressionWatchRuns = new Map<string, CompressionWatchRun>();
 
-function beginActiveCompressionRun(input: CompressionInput): ActiveCompressionRun | null {
-  const sessionName = input.watchdogSessionName?.trim();
-  if (!sessionName) return null;
+function beginActiveCompressionRun(input?: CompressionInput): ActiveCompressionRun | null {
+  const sessionName = input?.watchdogSessionName?.trim();
+  if (!sessionName || !input) return null;
   const run: ActiveCompressionRun = {
     runId: randomUUID(),
     sessionName,
@@ -706,7 +706,7 @@ export async function awaitCompressionIdle(timeoutMs: number): Promise<{ idle: b
   }
 }
 
-function enqueueExclusive<T>(job: () => Promise<T>, inputForActiveRun: CompressionInput): Promise<T> {
+function enqueueExclusive<T>(job: () => Promise<T>, inputForActiveRun?: CompressionInput): Promise<T> {
   const prev = compressionChain;
   let release!: () => void;
   queuedCompressionCount += 1;
@@ -928,7 +928,7 @@ async function executeWithPrimaryAndBackupBreaker(
     } catch (err) {
       lastErr = err;
       recordFailure(tier.backend, now);
-      if (tier.backend !== 'server-proxy') {
+      if (tier.backend !== 'server-proxy' && callOptions?.purpose !== 'cloud_doc_summary') {
         await shutdownCompressionProvider();
       }
       logger.warn(
@@ -950,29 +950,32 @@ export async function summarizeTextWithCompressionModel(
   const safeContent = redactSensitiveText(input.content.trim()).trim();
   if (!safeContent) return null;
 
-  const modelConfig = input.modelConfig ?? getContextModelConfig();
-  const probeNow = Date.now();
-  const anyTierCallable = breakerWouldAllow(modelConfig.primaryContextBackend, probeNow)
-    || Boolean(modelConfig.backupContextBackend && modelConfig.backupContextModel
-      && breakerWouldAllow(modelConfig.backupContextBackend, probeNow));
-  if (!anyTierCallable) return null;
+  return enqueueExclusive(async () => {
+    if (!acceptingCompression) return null;
+    const modelConfig = input.modelConfig ?? getContextModelConfig();
+    const probeNow = Date.now();
+    const anyTierCallable = breakerWouldAllow(modelConfig.primaryContextBackend, probeNow)
+      || Boolean(modelConfig.backupContextBackend && modelConfig.backupContextModel
+        && breakerWouldAllow(modelConfig.backupContextBackend, probeNow));
+    if (!anyTierCallable) return null;
 
-  const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(safeTitle || input.title, safeContent, maxChars);
-  const executed = await executeWithPrimaryAndBackupBreaker(modelConfig, userPrompt, {
-    purpose: 'cloud_doc_summary',
-    systemPrompt,
-    maxTokens: 120,
-    serverProxyCredentials: input.serverProxyCredentials,
-    fetchImpl: input.fetchImpl,
+    const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(safeTitle || input.title, safeContent, maxChars);
+    const executed = await executeWithPrimaryAndBackupBreaker(modelConfig, userPrompt, {
+      purpose: 'cloud_doc_summary',
+      systemPrompt,
+      maxTokens: 120,
+      serverProxyCredentials: input.serverProxyCredentials,
+      fetchImpl: input.fetchImpl,
+    });
+    if (!executed.ok) return null;
+    const summary = sanitizeCloudDocAutoAiSummary(executed.text, maxChars);
+    if (!summary) return null;
+    return {
+      summary,
+      model: executed.model,
+      backend: executed.backend,
+    };
   });
-  if (!executed.ok) return null;
-  const summary = sanitizeCloudDocAiSummary(executed.text, maxChars);
-  if (!summary) return null;
-  return {
-    summary,
-    model: executed.model,
-    backend: executed.backend,
-  };
 }
 
 // ── Provider send with completion wait ───────────────────────────────────────
@@ -1034,23 +1037,46 @@ async function sendToProvider(
   }
 
   // Other backends: use the transport provider's send/onComplete flow.
-  const effectivePrompt = callOptions?.systemPrompt && callOptions.systemPrompt !== COMPRESSOR_SYSTEM_PROMPT
+  const sessionConfig = await resolveCompressionProviderSessionConfig(selection);
+  const isIsolatedDocSummary = callOptions?.purpose === 'cloud_doc_summary';
+  let provider: TransportProvider;
+  let sessionId: string;
+  if (isIsolatedDocSummary) {
+    const { ensureProviderConnected } = await import('../agent/provider-registry.js');
+    provider = await ensureProviderConnected(selection.backend, {});
+    sessionId = await provider.createSession({
+      sessionKey: randomUUID(),
+      fresh: true,
+      description: 'Cloud document summarization — output one concise summary sentence only.',
+      systemPrompt: callOptions?.systemPrompt ?? COMPRESSOR_SYSTEM_PROMPT,
+      ...(sessionConfig.env ? { env: sessionConfig.env } : {}),
+      ...(sessionConfig.settings ? { settings: sessionConfig.settings } : {}),
+      ...(sessionConfig.agentId ? { agentId: sessionConfig.agentId } : {}),
+      ...(sessionConfig.sessionModel ? { model: sessionConfig.sessionModel } : {}),
+    });
+    markEphemeralProviderSid(sessionId);
+  } else {
+    const acquired = await getCompressionProvider(selection.backend, sessionConfig);
+    provider = acquired.provider;
+    sessionId = acquired.sessionId;
+  }
+  const effectivePrompt = !isIsolatedDocSummary && callOptions?.systemPrompt && callOptions.systemPrompt !== COMPRESSOR_SYSTEM_PROMPT
     ? `${callOptions.systemPrompt}\n\n${prompt}`
     : prompt;
-  const sessionConfig = await resolveCompressionProviderSessionConfig(selection);
-  const { provider, sessionId } = await getCompressionProvider(selection.backend, sessionConfig);
   const compressionTimeoutMs = getCompressionTimeoutMs();
+
+  const cleanupIsolatedDocSession = async () => {
+    if (!isIsolatedDocSummary) return;
+    unmarkEphemeralProviderSid(sessionId);
+    try {
+      await provider.endSession(sessionId);
+    } catch { /* best-effort isolated session cleanup */ }
+  };
 
   return new Promise<{ text: string }>((resolve, reject) => {
     const timer = setTimeout(() => {
       offComplete(); offError();
-      // Tear down the underlying provider session so a stuck CLI subprocess
-      // (e.g., a qwen child waiting on a misconfigured model endpoint) is
-      // killed via SIGTERM. Without this, hung subprocesses keep buffering
-      // stream-json output into the daemon's stdout pipes until the V8 heap
-      // exhausts and the daemon OOM-crashes, taking every active session
-      // with it. Best-effort: don't await — the rejection must fire promptly.
-      void shutdownCompressionProvider().catch(() => { /* best-effort */ });
+      void (isIsolatedDocSummary ? cleanupIsolatedDocSession() : shutdownCompressionProvider()).catch(() => { /* best-effort */ });
       reject(new Error(`Compression timed out after ${compressionTimeoutMs}ms`));
     }, compressionTimeoutMs);
 
@@ -1058,19 +1084,25 @@ async function sendToProvider(
       if (sid !== sessionId) return;
       clearTimeout(timer); offComplete(); offError();
       const text = typeof message.content === 'string' ? message.content.trim() : '';
-      if (!text) { reject(new Error('Provider returned empty response')); return; }
-      resolve({ text });
+      void cleanupIsolatedDocSession().finally(() => {
+        if (!text) { reject(new Error('Provider returned empty response')); return; }
+        resolve({ text });
+      });
     });
 
     const offError = provider.onError((sid: string, error: ProviderError) => {
       if (sid !== sessionId) return;
       clearTimeout(timer); offComplete(); offError();
-      reject(new Error(`Provider error: ${error.code} — ${error.message}`));
+      void cleanupIsolatedDocSession().finally(() => {
+        reject(new Error(`Provider error: ${error.code} — ${error.message}`));
+      });
     });
 
     provider.send(sessionId, effectivePrompt).catch((err) => {
       clearTimeout(timer); offComplete(); offError();
-      reject(err);
+      void cleanupIsolatedDocSession().finally(() => {
+        reject(err);
+      });
     });
   });
 }

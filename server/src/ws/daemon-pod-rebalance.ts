@@ -10,6 +10,12 @@ export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
 /** PostgreSQL NOTIFY/LISTEN channel carrying shared_context.acl_invalidated broadcasts across pods. */
 export const SHARED_CONTEXT_ACL_NOTIFY_CHANNEL = 'imcodes_shared_context_acl_invalidated';
 
+/** PostgreSQL NOTIFY/LISTEN channel triggering cross-pod shared_context.runtime_config.apply pushes. */
+export const SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL = 'imcodes_shared_context_runtime_config';
+
+/** PostgreSQL NOTIFY/LISTEN channel dispatching cross-pod cloud_doc.summary_request without excerpt bloat. */
+export const CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL = 'imcodes_cloud_doc_auto_summary';
+
 const DEFAULT_ACL_POLL_MS = 1_000;
 const DEFAULT_ACL_RECEIVER_LEASE_MS = 300_000;
 const DEFAULT_ACL_RETENTION_MS = 900_000;
@@ -90,6 +96,47 @@ export interface DaemonRebalanceNotification {
 
 export interface RebalanceBridgeTarget {
   rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
+  isFullDaemonConnected?: () => boolean;
+  sendToDaemon?: (message: string) => boolean;
+}
+
+export interface RuntimeConfigPushPodNotification {
+  originPodId: string;
+  ts: number;
+  userId: string;
+  serverIds: string[];
+}
+
+export interface CloudDocAutoSummaryPodNotification {
+  originPodId: string;
+  ts: number;
+  docId: string;
+  userId: string;
+  contentSha256: string;
+  targetServerIds: string[];
+}
+
+export type RuntimeConfigPushPodHandler = (
+  db: Database,
+  notification: RuntimeConfigPushPodNotification,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+) => Promise<void> | void;
+
+export type CloudDocAutoSummaryPodHandler = (
+  db: Database,
+  notification: CloudDocAutoSummaryPodNotification,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+) => Promise<void> | void;
+
+let defaultRuntimeConfigPushHandler: RuntimeConfigPushPodHandler | null = null;
+let defaultCloudDocAutoSummaryHandler: CloudDocAutoSummaryPodHandler | null = null;
+
+export function setDefaultRuntimeConfigPushHandler(handler: RuntimeConfigPushPodHandler | null): void {
+  defaultRuntimeConfigPushHandler = handler;
+}
+
+export function setDefaultCloudDocAutoSummaryHandler(handler: CloudDocAutoSummaryPodHandler | null): void {
+  defaultCloudDocAutoSummaryHandler = handler;
 }
 
 export interface PgListenerClient {
@@ -118,6 +165,8 @@ export interface DaemonPodRebalancerOptions {
     extraUserIds: string[],
     extraTeamIds: string[],
   ) => Promise<void> | void;
+  deliverRuntimeConfigPush?: RuntimeConfigPushPodHandler;
+  deliverCloudDocAutoSummary?: CloudDocAutoSummaryPodHandler;
 }
 
 type QueryableDb = Pick<Database, 'query'>;
@@ -195,6 +244,8 @@ export class DaemonPodRebalancer {
     extraUserIds: string[],
     extraTeamIds: string[],
   ) => Promise<void> | void;
+  private deliverRuntimeConfigPush?: RuntimeConfigPushPodHandler;
+  private deliverCloudDocAutoSummary?: CloudDocAutoSummaryPodHandler;
 
   private readonly publishCooldowns = new Map<string, number>();
   private readonly kickCooldowns = new Map<string, number>();
@@ -229,6 +280,16 @@ export class DaemonPodRebalancer {
     this.findBridge = options?.findBridge ?? ((serverId) => WsBridge.find(serverId));
     this.pgClientFactory = options?.pgClientFactory;
     this.deliverSharedContextAcl = options?.deliverSharedContextAcl;
+    this.deliverRuntimeConfigPush = options?.deliverRuntimeConfigPush;
+    this.deliverCloudDocAutoSummary = options?.deliverCloudDocAutoSummary;
+  }
+
+  setRuntimeConfigPushHandler(handler: RuntimeConfigPushPodHandler | null): void {
+    this.deliverRuntimeConfigPush = handler ?? undefined;
+  }
+
+  setCloudDocAutoSummaryHandler(handler: CloudDocAutoSummaryPodHandler | null): void {
+    this.deliverCloudDocAutoSummary = handler ?? undefined;
   }
 
   isPgListening(): boolean {
@@ -631,6 +692,145 @@ export class DaemonPodRebalancer {
     return true;
   }
 
+  /** Publish a compact cross-pod hint for `shared_context.runtime_config.apply` (zero large payloads in NOTIFY). */
+  async publishSharedContextRuntimeConfigPush(
+    db: QueryableDb | null | undefined,
+    input: { userId: string; serverIds: string[] },
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || input.serverIds.length === 0) return false;
+    const envelope: RuntimeConfigPushPodNotification = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      userId: input.userId,
+      serverIds: [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
+    };
+    if (envelope.serverIds.length === 0) return false;
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch (err) {
+      logger.debug({ userId: input.userId, err }, 'Failed to publish runtime config push pg_notify (non-fatal)');
+      return false;
+    }
+  }
+
+  /** Publish a compact cross-pod hint for `cloud_doc.summary_request` (excerpt stays out of NOTIFY). */
+  async publishCloudDocAutoSummaryDispatch(
+    db: QueryableDb | null | undefined,
+    input: { docId: string; userId: string; contentSha256: string; targetServerIds: string[] },
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
+    const envelope: CloudDocAutoSummaryPodNotification = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      docId: input.docId,
+      userId: input.userId,
+      contentSha256: input.contentSha256,
+      targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
+    };
+    if (envelope.targetServerIds.length === 0) return false;
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch (err) {
+      logger.debug({ docId: input.docId, err }, 'Failed to publish cloud doc auto-summary pg_notify (non-fatal)');
+      return false;
+    }
+  }
+
+  async handleSharedContextRuntimeConfigPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<RuntimeConfigPushPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.userId !== 'string'
+      || candidate.userId.length === 0
+      || !Array.isArray(candidate.serverIds)
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = this.deliverRuntimeConfigPush ?? defaultRuntimeConfigPushHandler;
+    if (!db || !handler) return false;
+    const serverIds = candidate.serverIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    if (serverIds.length === 0) return false;
+    await handler(
+      db,
+      { originPodId: candidate.originPodId, ts: candidate.ts, userId: candidate.userId, serverIds },
+      this.findBridge,
+    );
+    return true;
+  }
+
+  async handleCloudDocAutoSummaryPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CloudDocAutoSummaryPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.docId !== 'string'
+      || candidate.docId.length === 0
+      || typeof candidate.userId !== 'string'
+      || candidate.userId.length === 0
+      || typeof candidate.contentSha256 !== 'string'
+      || candidate.contentSha256.length === 0
+      || !Array.isArray(candidate.targetServerIds)
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = this.deliverCloudDocAutoSummary ?? defaultCloudDocAutoSummaryHandler;
+    if (!db || !handler) return false;
+    const targetServerIds = candidate.targetServerIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    if (targetServerIds.length === 0) return false;
+    await handler(
+      db,
+      {
+        originPodId: candidate.originPodId,
+        ts: candidate.ts,
+        docId: candidate.docId,
+        userId: candidate.userId,
+        contentSha256: candidate.contentSha256,
+        targetServerIds,
+      },
+      this.findBridge,
+    );
+    return true;
+  }
+
   private stopReconnectTimer(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -693,6 +893,14 @@ export class DaemonPodRebalancer {
           void this.handleSharedContextAclPayload(msg.payload).catch((err) => {
             logger.warn({ err }, 'Shared-context ACL invalidation PG NOTIFY dispatch failed');
           });
+        } else if (msg.channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL) {
+          void this.handleSharedContextRuntimeConfigPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Shared-context runtime config cross-pod PG NOTIFY dispatch failed');
+          });
+        } else if (msg.channel === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL) {
+          void this.handleCloudDocAutoSummaryPayload(msg.payload).catch((err) => {
+            logger.warn({ err }, 'Cloud doc auto-summary cross-pod PG NOTIFY dispatch failed');
+          });
         }
       });
 
@@ -737,6 +945,26 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${SHARED_CONTEXT_ACL_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'shared_context_acl_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'shared_context_runtime_config_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cloud_doc_auto_summary_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

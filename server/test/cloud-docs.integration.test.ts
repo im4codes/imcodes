@@ -28,6 +28,8 @@ import {
   listSharedCloudItemsForUser,
   resolveCloudDocAccess,
   revokeCloudDocShare,
+  touchCloudDocOpened,
+  updateCloudDocAutoAiSummaryIfUnchanged,
   updateCloudDocMetadata,
   upsertCloudDocShare,
 } from '../src/db/cloud-docs.js';
@@ -621,5 +623,71 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
       __setLoadedEnterpriseServerPluginForTests(null);
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('enforces ai_summary_source and content_sha256 CAS in real PostgreSQL updateCloudDocAutoAiSummaryIfUnchanged', async () => {
+    await createUser(db, 'cd-sum-owner', 'cd_sum_owner', 'Summary Owner');
+    const autoDoc = await insertCloudDoc(db, {
+      id: 'cd-pg-sum-auto',
+      userId: 'cd-sum-owner',
+      folderId: null,
+      name: 'Notes.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 64,
+      contentSha256: 'sha-auto-v1',
+      storageKey: 'cd-sum-owner/cd-pg-sum-auto/v1',
+      aiSummary: 'Initial rule summary.',
+      aiSummarySource: 'auto',
+    });
+    expect(autoDoc.ai_summary_source).toBe('auto');
+
+    // Matching auto + sha writes back sanitized single-sentence <=100 chars
+    expect(await updateCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: autoDoc.id,
+      userId: 'cd-sum-owner',
+      expectedContentSha256: 'sha-auto-v1',
+      aiSummary: 'Summary: PG integration summary first sentence. Second sentence trimmed.',
+    })).toBe(true);
+    expect((await getCloudDocById(db, autoDoc.id))?.ai_summary).toBe('PG integration summary first sentence.');
+
+    // Commit newer version -> old sha rejected by CAS
+    const committed = await commitCloudDocContent(db, {
+      docId: autoDoc.id,
+      userId: 'cd-sum-owner',
+      expectedVersion: 1,
+      bumpVersion: true,
+      newStorageKey: 'cd-sum-owner/cd-pg-sum-auto/v2',
+      sizeBytes: 90,
+      contentSha256: 'sha-auto-v2',
+      autoAiSummary: 'V2 rule summary.',
+    });
+    expect(committed.status).toBe('committed');
+    expect(await updateCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: autoDoc.id,
+      userId: 'cd-sum-owner',
+      expectedContentSha256: 'sha-auto-v1',
+      aiSummary: 'Stale v1 overwrite',
+    })).toBe(false);
+    expect((await getCloudDocById(db, autoDoc.id))?.ai_summary).toBe('V2 rule summary.');
+
+    // Manual update flips ai_summary_source='manual' -> subsequent auto CAS writeback is refused
+    await updateCloudDocMetadata(db, {
+      userId: 'cd-sum-owner',
+      docId: autoDoc.id,
+      expectedVersion: 2,
+      aiSummary: 'Pinned manual summary. Second line kept.',
+    });
+    const afterManual = await getCloudDocById(db, autoDoc.id);
+    expect(afterManual?.ai_summary_source).toBe('manual');
+    expect(afterManual?.ai_summary).toBe('Pinned manual summary. Second line kept.');
+
+    expect(await updateCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: autoDoc.id,
+      userId: 'cd-sum-owner',
+      expectedContentSha256: 'sha-auto-v2',
+      aiSummary: 'Auto attempt after manual',
+    })).toBe(false);
+    expect((await getCloudDocById(db, autoDoc.id))?.ai_summary).toBe('Pinned manual summary. Second line kept.');
   });
 });

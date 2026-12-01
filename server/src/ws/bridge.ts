@@ -14858,7 +14858,7 @@ export class WsBridge {
     }
   }
 
-  sendToDaemon(message: string): void {
+  sendToDaemon(message: string): boolean {
     const parsed = this.parseJsonObject(message);
     const parsedType = parsed?.type;
     if (parsedType === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
@@ -14866,7 +14866,7 @@ export class WsBridge {
         targetVersion: parsed?.targetVersion,
         source: 'manual',
       });
-      return;
+      return true;
     }
     // MACHINE_EXEC / COMPUTER_USE are dispatched ONLY via generation-bound,
     // non-queueing methods. They must NEVER traverse this generic path (which queues
@@ -14896,18 +14896,21 @@ export class WsBridge {
       || ((parsedType === 'fs.write' || parsedType === 'fs.rename') && parsed?.requireExisting === true)
     ) {
       logger.warn({ serverId: this.serverId, type: parsedType }, 'Dropped control command sent via generic sendToDaemon');
-      return;
+      return false;
     }
     if (this.daemonWs && this.authenticated) {
       try {
         this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+        return true;
       } catch (err) {
         logger.error({ serverId: this.serverId, err }, 'Failed to send to daemon');
+        return false;
       }
     } else {
       if (this.queue.length < MAX_QUEUE_SIZE) {
         this.queue.push({ message, queuedAt: Date.now() });
       }
+      return false;
     }
   }
 
@@ -16283,24 +16286,46 @@ export class WsBridge {
   static sendToOneOnlineUserDaemon(
     serverIds: Iterable<string>,
     event: string,
-    data: Record<string, unknown>,
-  ): boolean {
-    const serialized = JSON.stringify({ ...data, type: event });
+    dataOrBuilder: Record<string, unknown> | ((serverId: string) => Record<string, unknown>),
+    options?: {
+      findBridge?: (serverId: string) => {
+        isFullDaemonConnected?: () => boolean;
+        authenticated?: boolean;
+        daemonWs?: unknown;
+        daemonNodeRole?: string;
+        sendToDaemon?: (message: string) => boolean;
+      } | undefined;
+    },
+  ): string | null {
+    const lookup = options?.findBridge ?? ((id: string) => WsBridge.instances.get(id));
     const seen = new Set<string>();
     for (const serverId of serverIds) {
       if (!serverId || seen.has(serverId)) continue;
       seen.add(serverId);
-      const bridge = WsBridge.instances.get(serverId);
-      if (!bridge || !bridge.authenticated || !bridge.daemonWs) continue;
-      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      const bridge = lookup(serverId);
+      if (!bridge) continue;
+      const br = bridge as {
+        isFullDaemonConnected?: () => boolean;
+        authenticated?: boolean;
+        daemonWs?: unknown;
+        daemonNodeRole?: string;
+        sendToDaemon?: (message: string) => boolean;
+      };
+      const isOnlineFull = typeof br.isFullDaemonConnected === 'function'
+        ? br.isFullDaemonConnected()
+        : Boolean(br.authenticated && br.daemonWs && br.daemonNodeRole === NODE_ROLE.FULL);
+      if (!isOnlineFull || typeof br.sendToDaemon !== 'function') continue;
       try {
-        bridge.sendToDaemon(serialized);
-        return true;
+        const data = typeof dataOrBuilder === 'function' ? dataOrBuilder(serverId) : dataOrBuilder;
+        const serialized = JSON.stringify({ ...data, type: event });
+        if (br.sendToDaemon(serialized)) {
+          return serverId;
+        }
       } catch (error) {
         logger.warn({ err: error, serverId, event }, 'failed to send event to online user daemon');
       }
     }
-    return false;
+    return null;
   }
 
   private static async broadcastSessionIdentityUserPush(
@@ -17922,6 +17947,10 @@ export class WsBridge {
 
   get isAuthenticated(): boolean {
     return this.authenticated;
+  }
+
+  isFullDaemonConnected(): boolean {
+    return Boolean(this.daemonWs && this.authenticated && this.daemonNodeRole === NODE_ROLE.FULL);
   }
 
   getSupportedSharedContextRuntimeBackends(): readonly string[] | null {

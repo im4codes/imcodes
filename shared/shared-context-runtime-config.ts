@@ -423,11 +423,14 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
   config: ContextModelConfig,
   supportedBackends: readonly string[] | null | undefined,
 ): ContextModelConfig {
-  const supported = new Set(
-    supportedBackends && supportedBackends.length > 0
-      ? supportedBackends
-      : LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
-  );
+  const advertised = supportedBackends && supportedBackends.length > 0
+    ? supportedBackends
+    : LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS;
+  const supportedList = SHARED_CONTEXT_RUNTIME_BACKENDS.filter((backend) => advertised.includes(backend));
+  const effectiveList: SharedContextRuntimeBackend[] =
+    supportedList.length > 0 ? [...supportedList] : [DEFAULT_PRIMARY_CONTEXT_BACKEND];
+  const supported = new Set<SharedContextRuntimeBackend>(effectiveList);
+
   const primarySupported = supported.has(config.primaryContextBackend);
   const backupSupported = !config.backupContextBackend || supported.has(config.backupContextBackend);
   if (primarySupported && backupSupported) return config;
@@ -435,7 +438,7 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
   const fallbackDefaultBackend: SharedContextRuntimeBackend =
     supported.has(DEFAULT_PRIMARY_CONTEXT_BACKEND)
       ? DEFAULT_PRIMARY_CONTEXT_BACKEND
-      : (SHARED_CONTEXT_RUNTIME_BACKENDS.find((b) => supported.has(b)) ?? DEFAULT_PRIMARY_CONTEXT_BACKEND);
+      : effectiveList[0]!;
 
   const promotedBackup =
     !primarySupported && config.backupContextBackend && config.backupContextModel && supported.has(config.backupContextBackend)
@@ -443,31 +446,59 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
           primaryContextBackend: config.backupContextBackend,
           primaryContextModel: config.backupContextModel,
           primaryContextPreset: config.backupContextPreset,
+          primaryContextSdk: config.backupContextSdk,
         }
       : null;
 
+  const primaryPatch: Partial<ContextModelConfig> = primarySupported
+    ? {}
+    : promotedBackup ?? {
+        primaryContextBackend: fallbackDefaultBackend,
+        primaryContextModel: getDefaultSharedContextModelForBackend(fallbackDefaultBackend),
+        primaryContextPreset: undefined,
+        primaryContextSdk: undefined,
+      };
+  const resolvedPrimaryBackend =
+    primaryPatch.primaryContextBackend ?? config.primaryContextBackend;
+
+  let backupPatch: Partial<ContextModelConfig> = {};
+  if (promotedBackup) {
+    backupPatch = {
+      backupContextBackend: undefined,
+      backupContextModel: undefined,
+      backupContextPreset: undefined,
+      backupContextSdk: undefined,
+    };
+  } else if (!backupSupported) {
+    if (supported.has(DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND)) {
+      backupPatch = {
+        backupContextBackend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
+        backupContextModel: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
+        backupContextPreset: undefined,
+        backupContextSdk: undefined,
+      };
+    } else {
+      const altBackup = effectiveList.find((backend) => backend !== resolvedPrimaryBackend);
+      backupPatch = altBackup
+        ? {
+            backupContextBackend: altBackup,
+            backupContextModel: getDefaultSharedContextModelForBackend(altBackup),
+            backupContextPreset: undefined,
+            backupContextSdk: undefined,
+          }
+        : {
+            backupContextBackend: undefined,
+            backupContextModel: undefined,
+            backupContextPreset: undefined,
+            backupContextSdk: undefined,
+          };
+    }
+  }
+
   return {
     ...config,
-    ...(primarySupported
-      ? {}
-      : promotedBackup ?? {
-          primaryContextBackend: fallbackDefaultBackend,
-          primaryContextModel: getDefaultSharedContextModelForBackend(fallbackDefaultBackend),
-          primaryContextPreset: undefined,
-        }),
-    ...(promotedBackup
-      ? {
-          backupContextBackend: undefined,
-          backupContextModel: undefined,
-          backupContextPreset: undefined,
-        }
-      : backupSupported
-        ? {}
-        : {
-            backupContextBackend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
-            backupContextModel: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
-            backupContextPreset: undefined,
-          }),
+    ...primaryPatch,
+    ...backupPatch,
   };
 }
 

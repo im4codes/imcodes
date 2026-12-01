@@ -1,4 +1,18 @@
+import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  sanitizeCloudDocAiSummary,
+  sanitizeCloudDocAutoAiSummary,
+  truncateUtf8ByBytes,
+} from '../shared/cloud-docs.js';
 import { describe, expect, it } from 'vitest';
+import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  sanitizeCloudDocAiSummary,
+  sanitizeCloudDocAutoAiSummary,
+  truncateUtf8ByBytes,
+} from '../shared/cloud-docs.js';
 import {
   DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
   DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
@@ -713,5 +727,55 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
     expect(
       adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, SHARED_CONTEXT_RUNTIME_BACKENDS),
     ).toEqual(proxyWithBackup);
+
+    // Single-backend daemon ['openclaw'] must NOT receive undeclared codex-sdk backup.
+    const singleBackend = adaptSharedContextRuntimeConfigForSupportedBackends(
+      normalizeSharedContextRuntimeConfig({
+        modelSelectionMode: 'manual',
+        primaryContextBackend: 'server-proxy',
+        primaryContextModel: 'default',
+        primaryContextSdk: 'proxy-sdk',
+        backupContextBackend: 'codex-sdk',
+        backupContextModel: 'gpt-6-luna',
+        backupContextSdk: 'codex-sdk-x',
+        backupContextPreset: 'some-preset',
+      }),
+      ['openclaw'],
+    );
+    expect(singleBackend).toMatchObject({
+      primaryContextBackend: 'openclaw',
+      primaryContextModel: 'default',
+      primaryContextPreset: undefined,
+      primaryContextSdk: undefined,
+      backupContextBackend: undefined,
+      backupContextModel: undefined,
+      backupContextPreset: undefined,
+      backupContextSdk: undefined,
+    });
+
+    // Missing header (null/undefined) preserves LEGACY default fallback behavior.
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyOnly, null),
+    ).toMatchObject({
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+    });
+  });
+
+  it('bounds auto-summary excerpts by UTF-8 bytes and tightens auto summaries to 1 sentence without changing manual summaries', () => {
+    const multiByte = `${'架构文档'.repeat(1500)}🚀${'总结'.repeat(500)}`;
+    const bounded = truncateUtf8ByBytes(multiByte, CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES);
+    expect(Buffer.byteLength(bounded, 'utf8')).toBeLessThanOrEqual(CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES);
+    expect(bounded).not.toContain('\uFFFD');
+
+    expect(sanitizeCloudDocAutoAiSummary('Summary: First sentence v1.2. Second sentence must drop.', CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS))
+      .toBe('First sentence v1.2.');
+    expect(sanitizeCloudDocAutoAiSummary('摘要：这是一篇中文文档。这是第二句不应保留。', CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS))
+      .toBe('这是一篇中文文档。');
+    expect(sanitizeCloudDocAutoAiSummary('🚀'.repeat(120), CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS))
+      .not.toContain('\uFFFD');
+
+    // Manual summary keeps multi-sentence user edits intact.
+    expect(sanitizeCloudDocAiSummary('Sentence one. Sentence two.')).toBe('Sentence one. Sentence two.');
   });
 });
