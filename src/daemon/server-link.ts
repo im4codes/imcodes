@@ -229,6 +229,7 @@ type DataPlaneSendQueueItem = {
   msg: unknown;
   msgType?: string;
   requestId?: string;
+  connectionGeneration?: number;
   enqueuedAt: number;
   deadlineAt: number;
   estimatedBytes: number;
@@ -612,6 +613,7 @@ export class ServerLink {
   ];
   private lastRuntimeLinkStatusWriteAt = 0;
   private connectionGeneration = 0;
+  private lastOpenGeneration = 0;
 
   getConnectionGeneration(): number {
     return this.connectionGeneration;
@@ -640,6 +642,7 @@ export class ServerLink {
   connect(): void {
     this.incognitoServerReady = false;
     this.connectionGeneration += 1;
+    this.dropExpiredDataPlaneSendItems(performance.now(), 'connect_replacement');
     // A new authentication attempt replaces all authority learned over the
     // prior socket, even if that socket never delivers a close event.
     clearServerLinkSecurity('connect_replacement');
@@ -734,6 +737,11 @@ export class ServerLink {
 
     eventSocket.addEventListener('open', () => {
       if (this.ws !== ws) return; // replaced before open
+      if (this.connectionGeneration <= this.lastOpenGeneration) {
+        this.connectionGeneration = this.lastOpenGeneration + 1;
+        this.dropExpiredDataPlaneSendItems(performance.now(), 'open_generation_advance');
+      }
+      this.lastOpenGeneration = this.connectionGeneration;
       clearConnectTimeout();
       logger.info('ServerLink: connected');
       this.diagnostics.record(STARTUP_DIAGNOSTIC_EVENT.WS_CONNECT_ESTABLISHED, {});
@@ -865,6 +873,8 @@ export class ServerLink {
 
     eventSocket.addEventListener('error', (event) => {
       if (this.ws !== ws) return; // stale socket — a newer connection already took over
+      this.connectionGeneration += 1;
+      this.dropExpiredDataPlaneSendItems(performance.now(), 'socket_error_generation_advance');
       clearConnectTimeout();
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
       clearServerLinkSecurity('socket_error');
@@ -960,6 +970,8 @@ export class ServerLink {
       // otherwise the newer connection gets kicked and we loop forever.
       if (this.ws !== ws) return;
       this.incognitoServerReady = false;
+      this.connectionGeneration += 1;
+      this.dropExpiredDataPlaneSendItems(performance.now(), 'socket_close_generation_advance');
       clearConnectTimeout();
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
       clearServerLinkSecurity('socket_close');
@@ -987,6 +999,21 @@ export class ServerLink {
       return;
     }
     this.trySend(msg);
+  }
+
+  /**
+   * Send only while the connection stays on `expectedGeneration` and its socket
+   * is currently OPEN. Never buffers into CoreLaneSocket reconnect queues or
+   * across connection generations.
+   */
+  sendIfSameConnection(expectedGeneration: number, msg: unknown): boolean {
+    if (this.connectionGeneration !== expectedGeneration) return false;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this.shouldDeferDataPlaneSend(msg)) {
+      if (this.enqueueDataPlaneSend(msg, expectedGeneration)) this.scheduleDataPlaneFlush();
+      return true;
+    }
+    return this.trySend(msg);
   }
 
   trySend(msg: unknown): boolean {
@@ -1147,7 +1174,7 @@ export class ServerLink {
     return classifyServerSendPlane(msgType) === 'data';
   }
 
-  private enqueueDataPlaneSend(msg: unknown): boolean {
+  private enqueueDataPlaneSend(msg: unknown, connectionGeneration?: number): boolean {
     const now = performance.now();
     const msgType = messageTypeOf(msg);
     const requestId = requestIdOf(msg);
@@ -1231,6 +1258,7 @@ export class ServerLink {
       msg,
       msgType,
       requestId,
+      ...(connectionGeneration !== undefined ? { connectionGeneration } : {}),
       enqueuedAt: now,
       deadlineAt: now + dataPlaneSendStaleMs,
       estimatedBytes,
@@ -1295,7 +1323,10 @@ export class ServerLink {
     if (this.dataPlaneSendQueue.length === 0) return;
     const live: DataPlaneSendQueueItem[] = [];
     for (const item of this.dataPlaneSendQueue) {
-      if (item.deadlineAt <= now) {
+      if (
+        item.deadlineAt <= now
+        || (item.connectionGeneration !== undefined && item.connectionGeneration !== this.connectionGeneration)
+      ) {
         this.dataPlaneSendQueueBytes = Math.max(0, this.dataPlaneSendQueueBytes - item.estimatedBytes);
         this.recordDataPlaneSendItemDropped(item, now, reason);
       }

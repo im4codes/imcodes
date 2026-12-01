@@ -272,37 +272,103 @@ function buildWindowsCredReadEncodedCommand(): string {
   return Buffer.from(psScript, 'utf16le').toString('base64');
 }
 
+type BoundedResult<T> =
+  | { status: 'ok'; value: T }
+  | { status: 'error'; error: unknown }
+  | { status: 'timeout' }
+  | { status: 'aborted' };
+
+async function runBounded<T>(
+  op: () => Promise<T>,
+  deadlineAt: number | undefined,
+  startEpoch: number | undefined,
+): Promise<BoundedResult<T>> {
+  const epochOk = () => (startEpoch === undefined ? optedIn : isEpochActive(startEpoch));
+  if (!epochOk()) return { status: 'aborted' };
+
+  const rem = deadlineAt === undefined ? Infinity : deadlineAt - Date.now();
+  if (rem <= 0) return { status: 'timeout' };
+
+  let promise: Promise<T>;
+  try {
+    promise = op();
+  } catch (error) {
+    return epochOk() ? { status: 'error', error } : { status: 'aborted' };
+  }
+
+  if (rem === Infinity && startEpoch === undefined) {
+    try {
+      const value = await promise;
+      return epochOk() ? { status: 'ok', value } : { status: 'aborted' };
+    } catch (error) {
+      return epochOk() ? { status: 'error', error } : { status: 'aborted' };
+    }
+  }
+
+  const epochSignal = startEpoch !== undefined ? optInAbortController?.signal : undefined;
+  return new Promise<BoundedResult<T>>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (res: BoundedResult<T>) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (epochSignal) epochSignal.removeEventListener('abort', onAbort);
+      resolve(res);
+    };
+    const onAbort = () => finish({ status: 'aborted' });
+    if (epochSignal) {
+      if (epochSignal.aborted || !epochOk()) {
+        finish({ status: 'aborted' });
+        return;
+      }
+      epochSignal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (Number.isFinite(rem)) {
+      timer = setTimeout(() => finish({ status: 'timeout' }), Math.max(0, rem));
+      timer.unref?.();
+    }
+    promise.then(
+      (value) => finish(epochOk() ? { status: 'ok', value } : { status: 'aborted' }),
+      (error) => finish(epochOk() ? { status: 'error', error } : { status: 'aborted' }),
+    );
+  });
+}
+
 async function readOsKeyringBlob(
   platform: NodeJS.Platform,
   execFn: NonNullable<AgyBankedResetsDeps['execFile']>,
+  expectedEpoch?: number,
+  deadlineAt?: number,
+  budget?: ProbeBudget,
 ): Promise<string | undefined> {
-  try {
-    if (platform === 'darwin') {
-      const { stdout } = await execFn(
-        'security',
-        ['find-generic-password', '-s', KEYRING_SERVICE, '-a', KEYRING_ACCOUNT, '-w'],
-        { timeout: KEYRING_TIMEOUT_MS, maxBuffer: 256 * 1024 },
-      );
-      return stdout.trim() || undefined;
+  const execBounded = async (file: string, args: string[], baseTimeoutMs: number, extra?: { windowsHide?: boolean }) => {
+    const rem = deadlineAt === undefined ? baseTimeoutMs : Math.min(baseTimeoutMs, Math.max(0, deadlineAt - Date.now()));
+    if (rem <= 0) {
+      if (budget) budget.timedOut = true;
+      return undefined;
     }
-    if (platform === 'linux') {
-      const { stdout } = await execFn(
-        'secret-tool',
-        ['lookup', 'service', KEYRING_SERVICE, 'account', KEYRING_ACCOUNT],
-        { timeout: KEYRING_TIMEOUT_MS, maxBuffer: 256 * 1024 },
-      );
-      return stdout.trim() || undefined;
+    const res = await runBounded(
+      () => execFn(file, args, { timeout: rem, ...extra, maxBuffer: 256 * 1024 }),
+      deadlineAt,
+      expectedEpoch,
+    );
+    if (res.status === 'timeout') {
+      if (budget) budget.timedOut = true;
+      return undefined;
     }
-    if (platform === 'win32') {
-      const { stdout } = await execFn(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', buildWindowsCredReadEncodedCommand()],
-        { timeout: WIN_KEYRING_TIMEOUT_MS, windowsHide: true, maxBuffer: 256 * 1024 },
-      );
-      return stdout.trim() || undefined;
-    }
-  } catch {
-    // Locked keyring / tool absent / timed out — handled via AGY fallback file or error return.
+    if (res.status === 'ok') return res.value.stdout.trim() || undefined;
+    return undefined;
+  };
+
+  if (platform === 'darwin') {
+    return execBounded('security', ['find-generic-password', '-s', KEYRING_SERVICE, '-a', KEYRING_ACCOUNT, '-w'], KEYRING_TIMEOUT_MS);
+  }
+  if (platform === 'linux') {
+    return execBounded('secret-tool', ['lookup', 'service', KEYRING_SERVICE, 'account', KEYRING_ACCOUNT], KEYRING_TIMEOUT_MS);
+  }
+  if (platform === 'win32') {
+    return execBounded('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', buildWindowsCredReadEncodedCommand()], WIN_KEYRING_TIMEOUT_MS, { windowsHide: true });
   }
   return undefined;
 }
@@ -315,9 +381,15 @@ async function readOsKeyringBlob(
 export async function readAgyAccessToken(
   deps?: AgyBankedResetsDeps,
   expectedEpoch?: number,
+  deadlineAt?: number,
+  budget?: ProbeBudget,
 ): Promise<AgyParsedToken | undefined> {
   const epochOk = () => expectedEpoch === undefined ? optedIn : isEpochActive(expectedEpoch);
   if (!epochOk()) return undefined;
+  if (deadlineAt !== undefined && remainingBudgetMs(deadlineAt) <= 0) {
+    if (budget) budget.timedOut = true;
+    return undefined;
+  }
 
   const platform = deps?.platform ?? process.platform;
   const execFn = deps?.execFile ?? (async (file, args, opts) => {
@@ -326,8 +398,8 @@ export async function readAgyAccessToken(
   });
   const readTextFile = deps?.readTextFile ?? ((p: string) => readFile(p, 'utf8'));
 
-  const keyringBlob = await readOsKeyringBlob(platform, execFn);
-  if (!epochOk()) return undefined;
+  const keyringBlob = await readOsKeyringBlob(platform, execFn, expectedEpoch, deadlineAt, budget);
+  if (budget?.timedOut || !epochOk()) return undefined;
   if (keyringBlob) {
     const parsed = parseAgyCredentialBlob(keyringBlob);
     if (parsed) return parsed;
@@ -336,13 +408,15 @@ export async function readAgyAccessToken(
   const appDataDir = resolveAgyAppDataDir(deps);
   for (const filename of CREDENTIAL_FALLBACK_FILES) {
     if (!epochOk()) return undefined;
-    try {
-      const raw = await readTextFile(join(appDataDir, filename));
-      if (!epochOk()) return undefined;
-      const parsed = parseAgyCredentialBlob(raw);
+    const readRes = await runBounded(() => readTextFile(join(appDataDir, filename)), deadlineAt, expectedEpoch);
+    if (readRes.status === 'timeout') {
+      if (budget) budget.timedOut = true;
+      return undefined;
+    }
+    if (readRes.status === 'aborted' || !epochOk()) return undefined;
+    if (readRes.status === 'ok') {
+      const parsed = parseAgyCredentialBlob(readRes.value);
       if (parsed) return parsed;
-    } catch {
-      // Missing or unreadable fallback file — try next candidate.
     }
   }
 
@@ -352,8 +426,14 @@ export async function readAgyAccessToken(
 async function readAgyProjectId(
   deps: AgyBankedResetsDeps | undefined,
   startEpoch: number,
+  deadlineAt: number,
+  budget: ProbeBudget,
 ): Promise<string | undefined> {
   if (!isEpochActive(startEpoch)) return undefined;
+  if (remainingBudgetMs(deadlineAt) <= 0) {
+    budget.timedOut = true;
+    return undefined;
+  }
   const env = deps?.env ?? process.env;
   const fromEnv = env.ANTIGRAVITY_PROJECT_ID?.trim() || env.GEMINI_DEFAULT_PROJECT?.trim();
   if (fromEnv) {
@@ -364,15 +444,20 @@ async function readAgyProjectId(
 
   const readTextFile = deps?.readTextFile ?? ((p: string) => readFile(p, 'utf8'));
   const appDataDir = resolveAgyAppDataDir(deps);
-  try {
-    const raw = (await readTextFile(join(appDataDir, 'cache', 'default_project_id.txt'))).trim();
-    if (!isEpochActive(startEpoch)) return undefined;
-    if (raw) {
-      if (!deps) cachedProjectId = raw;
-      return raw;
-    }
-  } catch {
-    // Project ID file optional/not cached yet.
+  const readRes = await runBounded(
+    () => readTextFile(join(appDataDir, 'cache', 'default_project_id.txt')),
+    deadlineAt,
+    startEpoch,
+  );
+  if (readRes.status === 'timeout') {
+    budget.timedOut = true;
+    return undefined;
+  }
+  if (readRes.status !== 'ok' || !isEpochActive(startEpoch)) return undefined;
+  const raw = readRes.value.trim();
+  if (raw) {
+    if (!deps) cachedProjectId = raw;
+    return raw;
   }
   return undefined;
 }
@@ -400,24 +485,16 @@ async function runSingleProbe(
   budget.used = true;
   const probeTimeout = Math.min(AGY_USAGE_TIMEOUT_MS, rem);
   const probeUsage = deps?.probeUsage ?? defaultProbeUsage;
-  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-  try {
-    const quota = await Promise.race([
-      probeUsage(true, probeTimeout).catch(() => null),
-      new Promise<null>((resolve) => {
-        timeoutTimer = setTimeout(() => {
-          budget.timedOut = true;
-          resolve(null);
-        }, probeTimeout);
-        timeoutTimer.unref?.();
-      }),
-    ]);
-    if (!isEpochActive(startEpoch)) return null;
-    if (quota) budget.quota = quota;
-    return budget.quota;
-  } finally {
-    if (timeoutTimer) clearTimeout(timeoutTimer);
+  const res = await runBounded(() => probeUsage(true, probeTimeout), deadlineAt, startEpoch);
+  if (res.status === 'timeout') {
+    budget.timedOut = true;
+    return null;
   }
+  if (res.status === 'aborted' || !isEpochActive(startEpoch)) return null;
+  if (res.status === 'ok' && res.value) {
+    budget.quota = res.value;
+  }
+  return budget.quota;
 }
 
 async function acquireUsableToken(
@@ -427,15 +504,15 @@ async function acquireUsableToken(
   deadlineAt: number,
 ): Promise<string | undefined> {
   if (!isEpochActive(startEpoch)) return undefined;
-  const first = await readAgyAccessToken(deps, startEpoch);
-  if (!isEpochActive(startEpoch)) return undefined;
+  const first = await readAgyAccessToken(deps, startEpoch, deadlineAt, budget);
+  if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
   if (first && !first.expired) return first.accessToken;
 
   await runSingleProbe(deps, budget, startEpoch, deadlineAt);
   if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
 
-  const afterProbe = await readAgyAccessToken(deps, startEpoch);
-  if (!isEpochActive(startEpoch)) return undefined;
+  const afterProbe = await readAgyAccessToken(deps, startEpoch, deadlineAt, budget);
+  if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
   if (afterProbe && !afterProbe.expired) return afterProbe.accessToken;
   return afterProbe?.accessToken ?? first?.accessToken;
 }
@@ -447,14 +524,14 @@ async function acquireProjectId(
   deadlineAt: number,
 ): Promise<string | undefined> {
   if (!isEpochActive(startEpoch)) return undefined;
-  const first = await readAgyProjectId(deps, startEpoch);
-  if (!isEpochActive(startEpoch)) return undefined;
+  const first = await readAgyProjectId(deps, startEpoch, deadlineAt, budget);
+  if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
   if (first) return first;
 
   if (!budget.used) {
     await runSingleProbe(deps, budget, startEpoch, deadlineAt);
     if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
-    return readAgyProjectId(deps, startEpoch);
+    return readAgyProjectId(deps, startEpoch, deadlineAt, budget);
   }
   return undefined;
 }
@@ -519,23 +596,33 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 async function readResponseJson(
   res: Response,
   allowEmptyObject: boolean,
-): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  deadlineAt: number,
+  startEpoch: number,
+): Promise<{ status: 'ok'; body: Record<string, unknown> } | { status: 'invalid' | 'timeout' | 'aborted' }> {
+  const rawRes = typeof res.text === 'function'
+    ? await runBounded(() => res.text(), deadlineAt, startEpoch)
+    : await runBounded(() => res.json(), deadlineAt, startEpoch);
+  if (rawRes.status === 'timeout') return { status: 'timeout' };
+  if (rawRes.status === 'aborted') return { status: 'aborted' };
+  if (rawRes.status === 'error') {
+    return isTimeoutError(rawRes.error) ? { status: 'timeout' } : { status: 'invalid' };
+  }
   let raw: unknown;
   if (typeof res.text === 'function') {
-    const text = await res.text();
+    const text = String(rawRes.value ?? '');
     if (!text.trim()) {
-      return allowEmptyObject ? { ok: true, body: {} } : { ok: false };
+      return allowEmptyObject ? { status: 'ok', body: {} } : { status: 'invalid' };
     }
     try {
       raw = JSON.parse(text);
     } catch {
-      return { ok: false };
+      return { status: 'invalid' };
     }
   } else {
-    raw = await res.json();
+    raw = rawRes.value;
   }
-  if (!isPlainRecord(raw)) return { ok: false };
-  return { ok: true, body: raw };
+  if (!isPlainRecord(raw)) return { status: 'invalid' };
+  return { status: 'ok', body: raw };
 }
 
 function resolveUsageFallbackResets(
@@ -661,9 +748,12 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
       if (budget.timedOut) {
         return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
       }
-      const refreshed = await readAgyAccessToken(deps, startEpoch);
+      const refreshed = await readAgyAccessToken(deps, startEpoch, deadlineAt, budget);
       if (!isEpochActive(startEpoch)) {
         return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+      }
+      if (budget.timedOut) {
+        return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
       }
       if (refreshed?.accessToken && isSafeHeaderToken(refreshed.accessToken)) {
         res = await doFetch(refreshed.accessToken);
@@ -695,11 +785,14 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
       };
     }
 
-    const parsed = await readResponseJson(res, false);
-    if (!isEpochActive(startEpoch)) {
+    const parsed = await readResponseJson(res, false, deadlineAt, startEpoch);
+    if (parsed.status === 'aborted' || !isEpochActive(startEpoch)) {
       return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
     }
-    if (!parsed.ok) {
+    if (parsed.status === 'timeout') {
+      return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
+    }
+    if (parsed.status !== 'ok') {
       logger.warn({ category: 'invalid_json' }, 'agy banked-resets: retrieveUserQuotaSummary invalid body');
       return { ok: false, error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED };
     }
@@ -872,9 +965,12 @@ export async function claimAgyBankedReset(
         if (budget.timedOut) {
           return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
         }
-        const refreshed = await readAgyAccessToken(deps, startEpoch);
+        const refreshed = await readAgyAccessToken(deps, startEpoch, deadlineAt, budget);
         if (!isEpochActive(startEpoch)) {
           return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+        }
+        if (budget.timedOut) {
+          return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
         }
         if (refreshed?.accessToken && isSafeHeaderToken(refreshed.accessToken)) {
           res = await doClaim(refreshed.accessToken);
@@ -892,13 +988,17 @@ export async function claimAgyBankedReset(
           error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
         };
       }
-      const errBody = await res.text().catch(() => '');
-      if (!isEpochActive(startEpoch)) {
+      const errTextRes = await runBounded(() => res.text(), deadlineAt, startEpoch);
+      if (errTextRes.status === 'aborted' || !isEpochActive(startEpoch)) {
         return {
           ok: false,
           error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
         };
       }
+      if (errTextRes.status === 'timeout') {
+        return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
+      }
+      const errBody = errTextRes.status === 'ok' ? String(errTextRes.value ?? '') : '';
       const mappedOutcome = mapClaimErrorStatus(res.status, errBody);
       if (mappedOutcome) {
         return { ok: true, outcome: mappedOutcome };
@@ -914,8 +1014,17 @@ export async function claimAgyBankedReset(
 
     // Read claim response strictly: body read/parse failures or embedded error objects
     // must never be misclassified as a successful reset or trigger quota refresh.
-    const parsed = await readResponseJson(res, true);
-    if (!parsed.ok || parsed.body.error !== undefined) {
+    const parsed = await readResponseJson(res, true, deadlineAt, startEpoch);
+    if (parsed.status === 'aborted' || (!isEpochActive(startEpoch) && parsed.status !== 'ok')) {
+      return {
+        ok: false,
+        error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
+      };
+    }
+    if (parsed.status === 'timeout') {
+      return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
+    }
+    if (parsed.status !== 'ok' || parsed.body.error !== undefined) {
       if (!isEpochActive(startEpoch)) {
         return {
           ok: false,

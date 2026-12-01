@@ -750,4 +750,74 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     );
     expect(authRejectedThenRevoked).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
   });
+
+  it('bounds hung credential and project file reads to daemon deadlineMs and revocation without triggering late HTTP', async () => {
+    setAgyBankedResetsOptIn(true);
+    const fetchList = vi.fn();
+    const probeList = vi.fn(async () => null);
+    let releaseCredRead!: (v: string) => void;
+    const hungCredStarted = Date.now();
+    const hungCredRes = await listAgyBankedResets({
+      platform: 'linux',
+      execFile: vi.fn(async () => ({ stdout: '', stderr: '' })),
+      readTextFile: vi.fn(() => new Promise<string>((resolve) => {
+        releaseCredRead = resolve;
+      })),
+      probeUsage: probeList,
+      fetchFn: fetchList as unknown as typeof fetch,
+      deadlineMs: 10,
+    });
+    expect(hungCredRes).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
+    expect(Date.now() - hungCredStarted).toBeLessThan(150);
+    expect(probeList).not.toHaveBeenCalled();
+    expect(fetchList).not.toHaveBeenCalled();
+    releaseCredRead(FAKE_ACCESS_CRED);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchList).not.toHaveBeenCalled();
+
+    // Hung project file read during claimAgyBankedReset also settles at deadlineMs without calling fetchFn.
+    const fetchClaim = vi.fn();
+    const probeClaim = vi.fn(async () => null);
+    let releaseProjRead!: (v: string) => void;
+    const hungProjStarted = Date.now();
+    const hungProjRes = await claimAgyBankedReset(
+      { creditId: 'rst_proj_hang', idempotencyKey: 'idem-proj-hang' },
+      {
+        platform: 'darwin',
+        env: {},
+        appDataDir: '/home/dev/.gemini/antigravity-cli',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(() => new Promise<string>((resolve) => {
+          releaseProjRead = resolve;
+        })),
+        probeUsage: probeClaim,
+        fetchFn: fetchClaim as unknown as typeof fetch,
+        deadlineMs: 10,
+      },
+    );
+    expect(hungProjRes).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
+    expect(Date.now() - hungProjStarted).toBeLessThan(150);
+    expect(probeClaim).not.toHaveBeenCalled();
+    expect(fetchClaim).not.toHaveBeenCalled();
+    releaseProjRead('proj-late');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchClaim).not.toHaveBeenCalled();
+
+    // Revocation while readTextFile is hung settles immediately with AUTH_REQUIRED.
+    let credReadStarted!: () => void;
+    const credReadReady = new Promise<void>((r) => { credReadStarted = r; });
+    const revokePromise = listAgyBankedResets({
+      platform: 'linux',
+      execFile: vi.fn(async () => ({ stdout: '', stderr: '' })),
+      readTextFile: vi.fn(() => new Promise<string>(() => {
+        credReadStarted();
+      })),
+      probeUsage: vi.fn(async () => null),
+      fetchFn: vi.fn() as unknown as typeof fetch,
+      deadlineMs: 5_000,
+    });
+    await credReadReady;
+    setAgyBankedResetsOptIn(false);
+    expect(await revokePromise).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
+  });
 });

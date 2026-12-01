@@ -1105,4 +1105,40 @@ describe('ServerLink', () => {
       await fsPromises.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('sendIfSameConnection delivers on matching OPEN generation and drops stale-generation responses across close/reconnect', () => {
+    mockWsInstance.readyState = 1;
+    link.connect();
+    const openHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'open')?.[1] as (() => void) | undefined;
+    const closeHandler = mockWsInstance.addEventListener.mock.calls.find(([type]) => type === 'close')?.[1] as
+      | ((e: { code: number; reason: string }) => void)
+      | undefined;
+    openHandler?.();
+    const gen1 = link.getConnectionGeneration();
+    mockWsInstance.send.mockClear();
+
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.list_response', requestId: 'r-ok', ok: true })).toBe(true);
+    expect(mockWsInstance.send).toHaveBeenCalledTimes(1);
+
+    // Socket closes (e.g. reconnecting to another/older server): gen advances immediately and send is refused.
+    mockWsInstance.send.mockClear();
+    closeHandler?.({ code: 1006, reason: 'reconnect' });
+    const genAfterClose = link.getConnectionGeneration();
+    expect(genAfterClose).toBeGreaterThan(gen1);
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.list_response', requestId: 'r-stale-close', ok: true })).toBe(false);
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+
+    // New socket opens on gen2: old gen1 reply is STILL rejected instead of sent over the new connection.
+    link.connect();
+    const openHandler2 = mockWsInstance.addEventListener.mock.calls
+      .filter(([type]) => type === 'open')
+      .pop()?.[1] as (() => void) | undefined;
+    mockWsInstance.readyState = 1;
+    openHandler2?.();
+    const gen2 = link.getConnectionGeneration();
+    expect(gen2).toBeGreaterThan(gen1);
+    mockWsInstance.send.mockClear();
+    expect(link.sendIfSameConnection(gen1, { type: 'agy.banked_resets.consume_response', requestId: 'r-stale-reopen', ok: true })).toBe(false);
+    expect(mockWsInstance.send).not.toHaveBeenCalled();
+  });
 });

@@ -704,4 +704,45 @@ process.stdout.write(${JSON.stringify(SAMPLE_JSON)});
       debugSpy.mockRestore();
     }
   });
+
+  it('never leaks neutral personal binary directory paths into WARN or DEBUG logs when ExecHelper watchdog trips during /usage probe', async () => {
+    const { ExecHelperClient } = await import('../../src/util/exec-helper.js');
+    const fakeWorker = {
+      pid: 9001,
+      listeners: new Map<string, Array<(val: any) => void>>(),
+      unref() {},
+      on(event: string, fn: (val: any) => void) {
+        this.listeners.set(event, [...(this.listeners.get(event) ?? []), fn]);
+        return this;
+      },
+      postMessage() {},
+      forceKill() {},
+      async terminate() { return 0; },
+      ready() {
+        for (const fn of this.listeners.get('message') ?? []) fn({ type: 'ready', pid: 9001 });
+      },
+    };
+    const client = new ExecHelperClient(() => fakeWorker as never);
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => undefined as never);
+    try {
+      client.start();
+      fakeWorker.ready();
+      const result = await fetchAgyUsageQuota({
+        forceRefresh: true,
+        binaryPath: '/home/dev/private-user/bin/agy',
+        timeoutMs: 20,
+        execFn: (file, args, opts) => client.execFile(file, args, opts as never) as Promise<{ stdout: string; stderr: string }>,
+      });
+      expect(result).toBeNull();
+      const allLogs = JSON.stringify([...warnSpy.mock.calls, ...debugSpy.mock.calls]);
+      expect(allLogs).toContain('exec helper unresponsive; restarting it');
+      expect(allLogs).not.toContain('/home/dev');
+      expect(allLogs).not.toContain('private-user');
+    } finally {
+      await client.shutdown(0);
+      warnSpy.mockRestore();
+      debugSpy.mockRestore();
+    }
+  });
 });

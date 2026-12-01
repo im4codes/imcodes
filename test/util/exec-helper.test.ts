@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import logger from '../../src/util/logger.js';
 import {
   EXEC_HELPER_ENV_SWITCH,
   EXEC_HELPER_ERROR_CODE,
@@ -170,17 +171,30 @@ describe('ExecHelperClient (fake helper process)', () => {
     expect(workers).toHaveLength(EXEC_HELPER_CRASH_LIMIT + 1);
   });
 
-  it('a call whose helper never answers rejects UNRESPONSIVE after its timeout plus grace, and the helper is replaced', async () => {
-    const { client, workers } = fakeClient();
-    client.start();
-    workers[0]!.ready();
-    const started = Date.now();
-    const call = client.execFile('tmux', ['list-sessions'], { timeout: 50 });
-    await expect(call).rejects.toMatchObject({ code: EXEC_HELPER_ERROR_CODE.UNRESPONSIVE });
-    expect(Date.now() - started).toBeGreaterThanOrEqual(50 + EXEC_HELPER_RESPONSE_GRACE_MS - 100);
-    expect(workers[0]!.killed).toBe(true);
-    workers[0]!.emit('exit', null);
-    expect(workers).toHaveLength(2);
+  it('a call whose helper never answers rejects UNRESPONSIVE after its timeout plus grace, and the helper is replaced without logging directory paths', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+    try {
+      const { client, workers } = fakeClient();
+      client.start();
+      workers[0]!.ready();
+      const started = Date.now();
+      const call = client.execFile('/home/dev/private-user/bin/agy', ['--print', '/usage'], { timeout: 50 });
+      const err = await call.catch((e) => e);
+      expect(err).toMatchObject({ code: EXEC_HELPER_ERROR_CODE.UNRESPONSIVE });
+      expect(String(err.message)).not.toContain('/home/dev');
+      expect(String(err.message)).not.toContain('private-user');
+      expect(String(err.cmd)).toBe('agy');
+      expect(Date.now() - started).toBeGreaterThanOrEqual(50 + EXEC_HELPER_RESPONSE_GRACE_MS - 100);
+      expect(workers[0]!.killed).toBe(true);
+      const warns = JSON.stringify(warnSpy.mock.calls);
+      expect(warns).toContain('"op":"agy"');
+      expect(warns).not.toContain('/home/dev');
+      expect(warns).not.toContain('private-user');
+      workers[0]!.emit('exit', null);
+      expect(workers).toHaveLength(2);
+    } finally {
+      warnSpy.mockRestore();
+    }
   }, 10_000);
 
   it('a post that throws never reached the helper, so the call spawns directly instead of failing', async () => {

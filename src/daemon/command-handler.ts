@@ -2638,12 +2638,16 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
         setAgyBankedResetsOptIn(cmd.enabled);
       }
       break;
-    case AGY_BANKED_RESETS_DAEMON_MSG.LIST:
-      void handleAgyBankedResetsList(cmd, serverLink);
+    case AGY_BANKED_RESETS_DAEMON_MSG.LIST: {
+      const requestGeneration = serverLink?.getConnectionGeneration?.();
+      void handleAgyBankedResetsList(cmd, serverLink, requestGeneration);
       break;
-    case AGY_BANKED_RESETS_DAEMON_MSG.CONSUME:
-      void handleAgyBankedResetsConsume(cmd, serverLink);
+    }
+    case AGY_BANKED_RESETS_DAEMON_MSG.CONSUME: {
+      const requestGeneration = serverLink?.getConnectionGeneration?.();
+      void handleAgyBankedResetsConsume(cmd, serverLink, requestGeneration);
       break;
+    }
     case CODEX_RESET_CREDITS_MSG.LIST:
       void handleCodexResetCreditsList(cmd, serverLink);
       break;
@@ -3287,32 +3291,66 @@ async function handleCodexResetCreditsConsume(cmd: Record<string, unknown>, serv
     : { type: CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error });
 }
 
-async function handleAgyBankedResetsList(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+function sendAgyBankedResetsResponse(
+  serverLink: ServerLink,
+  requestGeneration: number | undefined,
+  payload: unknown,
+): void {
+  if (!serverLink) return;
+  if (requestGeneration !== undefined) {
+    if (typeof (serverLink as { sendIfSameConnection?: unknown }).sendIfSameConnection === 'function') {
+      serverLink.sendIfSameConnection(requestGeneration, payload);
+      return;
+    }
+    if (typeof serverLink.getConnectionGeneration === 'function' && serverLink.getConnectionGeneration() !== requestGeneration) {
+      return;
+    }
+  }
+  serverLink.send(payload);
+}
+
+async function handleAgyBankedResetsList(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  requestGeneration: number | undefined,
+): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const result = await listAgyBankedResets();
   if (!requestId) return;
-  serverLink?.send(result.ok
-    ? {
-        type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
-        requestId,
-        ok: true,
-        resets: result.list.resets,
-        availableCount: result.list.availableCount,
-        optedIn: result.list.optedIn,
-        ...(result.list.authRequired !== undefined ? { authRequired: result.list.authRequired } : {}),
-      }
-    : { type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE, requestId, ok: false, error: result.error });
+  sendAgyBankedResetsResponse(
+    serverLink,
+    requestGeneration,
+    result.ok
+      ? {
+          type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+          requestId,
+          ok: true,
+          resets: result.list.resets,
+          availableCount: result.list.availableCount,
+          optedIn: result.list.optedIn,
+          ...(result.list.authRequired !== undefined ? { authRequired: result.list.authRequired } : {}),
+        }
+      : { type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE, requestId, ok: false, error: result.error },
+  );
 }
 
-async function handleAgyBankedResetsConsume(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+async function handleAgyBankedResetsConsume(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  requestGeneration: number | undefined,
+): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const creditId = typeof cmd.creditId === 'string' ? cmd.creditId : '';
   const idempotencyKey = typeof cmd.idempotencyKey === 'string' ? cmd.idempotencyKey : '';
   const result = await claimAgyBankedReset({ creditId, idempotencyKey });
   if (!requestId) return;
-  serverLink?.send(result.ok
-    ? { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: true, outcome: result.outcome }
-    : { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error });
+  sendAgyBankedResetsResponse(
+    serverLink,
+    requestGeneration,
+    result.ok
+      ? { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: true, outcome: result.outcome }
+      : { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error },
+  );
 }
 
 /**
