@@ -496,21 +496,21 @@ describe('computer use runner open-computer-use CLI', () => {
     expect(browserExecutableCandidatesForTest({ channel: 'chromium' }, 'linux')).not.toContain('google-chrome');
   });
 
-  it('falls back to highest valid Playwright Chromium revision on Linux when system browsers are absent', async () => {
+  it('falls back to trusted same-UID Playwright Chromium on Linux and rejects untrusted caches and Snap wrappers', async () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'imcodes-pw-browser-'));
     try {
       const pwHome = join(sandbox, 'dev-home', '.cache', 'ms-playwright');
       const customPw = join(sandbox, 'custom-pw');
-      const usersRoot = join(sandbox, 'home');
-      const otherUserCache = join(usersRoot, 'worker', '.cache', 'ms-playwright');
+      const otherAccountPw = join(sandbox, 'other-account', '.cache', 'ms-playwright');
 
       const rev999 = join(pwHome, 'chromium-999', 'chrome-linux64', 'chrome');
       const rev1243Legacy = join(pwHome, 'chromium-1243', 'chrome-linux', 'chrome');
-      const rev1255 = join(otherUserCache, 'chromium-1255', 'chrome-linux64', 'chrome');
+      const rev1255 = join(pwHome, 'chromium-1255', 'chrome-linux64', 'chrome');
       const rev1300NonExec = join(customPw, 'chromium-1300', 'chrome-linux64', 'chrome');
       const rev1350EmptyDir = join(customPw, 'chromium-1350', 'chrome-linux64');
+      const rev1999OtherAccount = join(otherAccountPw, 'chromium-1999', 'chrome-linux64', 'chrome');
 
-      for (const file of [rev999, rev1243Legacy, rev1255, rev1300NonExec]) {
+      for (const file of [rev999, rev1243Legacy, rev1255, rev1300NonExec, rev1999OtherAccount]) {
         mkdirSync(join(file, '..'), { recursive: true });
         writeFileSync(file, '#!/bin/sh\nexit 0\n');
       }
@@ -519,30 +519,114 @@ describe('computer use runner open-computer-use CLI', () => {
       chmodSync(rev1243Legacy, 0o755);
       chmodSync(rev1255, 0o755);
       chmodSync(rev1300NonExec, 0o644); // Incomplete/non-executable must be skipped.
+      chmodSync(rev1999OtherAccount, 0o755);
+
+      const sysBinDir = join(sandbox, 'sys-bin');
+      mkdirSync(sysBinDir, { recursive: true });
+      const validNativeChrome = join(sysBinDir, 'google-chrome');
+      writeFileSync(validNativeChrome, '#!/bin/sh\nexit 0\n');
+      chmodSync(validNativeChrome, 0o755);
+      const nonExecChrome = join(sysBinDir, 'non-exec-chrome');
+      writeFileSync(nonExecChrome, '#!/bin/sh\nexit 0\n');
+      chmodSync(nonExecChrome, 0o644);
+      const dirAsBrowser = join(sysBinDir, 'dir-chrome');
+      mkdirSync(dirAsBrowser, { recursive: true });
+      const snapWrapper = join(sysBinDir, 'chromium-browser');
+      writeFileSync(snapWrapper, '#!/bin/sh\necho "Requires the chromium snap" >&2\nexec /snap/bin/chromium "$@"\n');
+      chmodSync(snapWrapper, 0o755);
+      const snapSymlink = join(sysBinDir, 'chromium-snap-link');
+      symlinkSync('/usr/bin/snap', snapSymlink);
 
       const noSystem = {
         platform: 'linux' as const,
         homeDir: join(sandbox, 'dev-home'),
-        homeParentDirs: [usersRoot],
-        extraCacheRoots: [join(sandbox, 'missing-root')],
         env: { PLAYWRIGHT_BROWSERS_PATH: customPw },
         pathExists: async () => false,
         whichCommand: async () => null,
       };
 
-      // Numeric revision comparison picks 1255 over 1243, 999, and non-executable 1300 / empty 1350.
+      // 1. Numeric revision comparison picks same-UID 1255 over 1243, 999, non-exec 1300, and empty 1350.
+      //    Unconfigured other-account /home/* dirs are never scanned or preferred even at higher revision 1999.
       await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1255);
       await expect(firstExistingBrowserForTest({ channel: 'chromium' }, noSystem)).resolves.toBe(rev1255);
 
       // Older chrome-linux/chrome layout is supported when chrome-linux64 is absent.
-      rmSync(join(otherUserCache, 'chromium-1255'), { recursive: true, force: true });
+      rmSync(join(pwHome, 'chromium-1255'), { recursive: true, force: true });
       await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1243Legacy);
 
-      // System browser and explicit executablePath / IMCODES_BROWSER_EXE take precedence over Playwright fallback.
+      // 2. Trust boundary checks: other-UID process (e.g. root UID 0) must reject files owned by current non-root UID.
+      if (process.getuid && process.getuid() !== 0) {
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          uid: 0,
+        })).rejects.toThrow('browser_executable_not_found');
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          uid: process.getuid() + 1,
+        })).rejects.toThrow('browser_executable_not_found');
+      }
+
+      // Writable ancestor / writable dir / escaping symlink in higher revision must be rejected in favor of valid lower revision.
+      const writableParent = join(sandbox, 'writable-parent');
+      const writableRoot = join(writableParent, 'ms-playwright');
+      const writableRev1500 = join(writableRoot, 'chromium-1500', 'chrome-linux64', 'chrome');
+      mkdirSync(join(writableRev1500, '..'), { recursive: true });
+      writeFileSync(writableRev1500, '#!/bin/sh\nexit 0\n');
+      chmodSync(writableRev1500, 0o755);
+      chmodSync(writableParent, 0o777);
+      try {
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
+        })).resolves.toBe(rev1243Legacy);
+
+        chmodSync(writableParent, 0o755);
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
+        })).resolves.toBe(writableRev1500);
+
+        chmodSync(writableRev1500, 0o777);
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
+        })).resolves.toBe(rev1243Legacy);
+      } finally {
+        chmodSync(writableParent, 0o755);
+      }
+
+      // Escaping symlink inside Playwright cache must be rejected.
+      const outsideExe = join(sandbox, 'outside-chrome');
+      writeFileSync(outsideExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(outsideExe, 0o755);
+      const escapeDir = join(customPw, 'chromium-1600', 'chrome-linux64');
+      mkdirSync(escapeDir, { recursive: true });
+      symlinkSync(outsideExe, join(escapeDir, 'chrome'));
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1243Legacy);
+
+      // 3. Invalid system browser candidates (Snap wrapper, snap symlink, non-executable, directory) must NOT block Playwright fallback.
       await expect(firstExistingBrowserForTest({}, {
         ...noSystem,
-        whichCommand: async (cmd) => (cmd === 'google-chrome' ? '/usr/bin/google-chrome' : null),
-      })).resolves.toBe('/usr/bin/google-chrome');
+        whichCommand: async (cmd) => {
+          if (cmd === 'google-chrome') return nonExecChrome;
+          if (cmd === 'google-chrome-stable') return dirAsBrowser;
+          if (cmd === 'chromium-browser') return snapWrapper;
+          if (cmd === 'chromium') return snapSymlink;
+          return null;
+        },
+      })).resolves.toBe(rev1243Legacy);
+
+      // 4. Real non-Snap native system browser wins over Playwright fallback.
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => {
+          if (cmd === 'chromium-browser') return snapWrapper;
+          if (cmd === 'google-chrome') return validNativeChrome;
+          return null;
+        },
+      })).resolves.toBe(validNativeChrome);
+
+      // 5. Explicit executablePath / IMCODES_BROWSER_EXE and channel filtering stay preserved.
       await expect(firstExistingBrowserForTest({ executablePath: '/opt/custom/chrome' }, {
         ...noSystem,
         pathExists: async (p) => p === '/opt/custom/chrome',
@@ -553,10 +637,10 @@ describe('computer use runner open-computer-use CLI', () => {
         ...noSystem,
         env: { ...noSystem.env, IMCODES_BROWSER_EXE: '/opt/missing/env-chrome' },
       })).rejects.toThrow('browser_executable_not_found');
-
-      // Explicit non-Chromium channels and non-Linux platforms do NOT fall back to Linux Playwright cache.
-      await expect(firstExistingBrowserForTest({ channel: 'chrome' }, noSystem))
-        .rejects.toThrow('browser_executable_not_found');
+      await expect(firstExistingBrowserForTest({ channel: 'chrome' }, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium-browser' ? snapWrapper : null),
+      })).rejects.toThrow('browser_executable_not_found');
       await expect(firstExistingBrowserForTest({ channel: 'msedge' }, noSystem))
         .rejects.toThrow('browser_executable_not_found');
       await expect(firstExistingBrowserForTest({}, { ...noSystem, platform: 'darwin' }))
@@ -564,7 +648,7 @@ describe('computer use runner open-computer-use CLI', () => {
       await expect(firstExistingBrowserForTest({}, { ...noSystem, platform: 'win32' }))
         .rejects.toThrow('browser_executable_not_found');
 
-      // PLAYWRIGHT_BROWSERS_PATH='0' is ignored; valid custom PLAYWRIGHT_BROWSERS_PATH works when home cache absent.
+      // PLAYWRIGHT_BROWSERS_PATH='0' is ignored; valid custom PLAYWRIGHT_BROWSERS_PATH works when safe.
       const rev1400 = join(customPw, 'chromium-1400', 'chrome-linux64', 'chrome');
       mkdirSync(join(rev1400, '..'), { recursive: true });
       writeFileSync(rev1400, '#!/bin/sh\nexit 0\n');

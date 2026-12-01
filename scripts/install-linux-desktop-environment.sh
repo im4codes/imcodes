@@ -461,13 +461,13 @@ command_is_snap_wrapper() {
   local bin_path=""
   bin_path="$(command -v "$cmd" 2>/dev/null || true)"
   [[ -n "$bin_path" ]] || return 1
-  if [[ "$bin_path" == /snap/* ]]; then
+  if [[ "$bin_path" == /snap/* || "$bin_path" == /var/lib/snapd/snap/* ]]; then
     return 0
   fi
   if command -v readlink >/dev/null 2>&1; then
     local real_path=""
     real_path="$(readlink -f "$bin_path" 2>/dev/null || true)"
-    if [[ "$real_path" == /snap/* ]]; then
+    if [[ "$real_path" == /snap/* || "$real_path" == /var/lib/snapd/snap/* || "$real_path" == "/usr/bin/snap" ]]; then
       return 0
     fi
   fi
@@ -479,7 +479,7 @@ command_is_snap_wrapper() {
       while [[ "$n" -lt 30 ]] && IFS= read -r line; do
         n=$((n + 1))
         case "$line" in
-          */snap/bin/*|*"snap run"*|*/usr/bin/snap*) return 0 ;;
+          */snap/bin/*|*"snap run"*|*/usr/bin/snap*|*"snap install"*|*"chromium snap"*|*"firefox snap"*) return 0 ;;
         esac
       done < "$bin_path"
     fi
@@ -793,13 +793,13 @@ bin_is_snap_wrapper() {
   local bin_path=""
   bin_path="$(command -v "$cmd" 2>/dev/null || true)"
   [[ -n "$bin_path" ]] || return 1
-  if [[ "$bin_path" == /snap/* ]]; then
+  if [[ "$bin_path" == /snap/* || "$bin_path" == /var/lib/snapd/snap/* ]]; then
     return 0
   fi
   if command -v readlink >/dev/null 2>&1; then
     local real_path=""
     real_path="$(readlink -f "$bin_path" 2>/dev/null || true)"
-    if [[ "$real_path" == /snap/* ]]; then
+    if [[ "$real_path" == /snap/* || "$real_path" == /var/lib/snapd/snap/* || "$real_path" == "/usr/bin/snap" ]]; then
       return 0
     fi
   fi
@@ -811,10 +811,17 @@ bin_is_snap_wrapper() {
       while [[ "$n" -lt 30 ]] && IFS= read -r line; do
         n=$((n + 1))
         case "$line" in
-          */snap/bin/*|*"snap run"*|*/usr/bin/snap*) return 0 ;;
+          */snap/bin/*|*"snap run"*|*/usr/bin/snap*|*"snap install"*|*"chromium snap"*|*"firefox snap"*) return 0 ;;
         esac
       done < "$bin_path"
     fi
+  fi
+  if command -v dpkg-query >/dev/null 2>&1; then
+    local pkg_ver=""
+    pkg_ver="$(dpkg-query -W -f='${Version}\n' "$cmd" 2>/dev/null || true)"
+    case "$pkg_ver" in
+      *snap*|*SNAP*) return 0 ;;
+    esac
   fi
   return 1
 }
@@ -889,9 +896,8 @@ find_helper_desktop() {
   return 1
 }
 
-helper_valid_for_web() {
+helper_first_bin() {
   local desktop_file="$1"
-  local allow_snap="${2:-0}"
   [[ -f "$desktop_file" ]] || return 1
   local line="" is_helper=0 is_web=0 binaries=""
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -907,13 +913,23 @@ helper_valid_for_web() {
   IFS=';'
   for bin in $binaries; do
     if [[ -n "$bin" ]] && command -v "$bin" >/dev/null 2>&1; then
-      if [[ "$allow_snap" -eq 1 ]] || ! bin_is_snap_wrapper "$bin"; then
-        IFS="$old_ifs"
-        return 0
-      fi
+      IFS="$old_ifs"
+      printf '%s\n' "$bin"
+      return 0
     fi
   done
   IFS="$old_ifs"
+  return 1
+}
+
+helper_valid_for_web() {
+  local desktop_file="$1"
+  local allow_snap="${2:-0}"
+  local first_bin=""
+  first_bin="$(helper_first_bin "$desktop_file")" || return 1
+  if [[ "$allow_snap" -eq 1 ]] || ! bin_is_snap_wrapper "$first_bin"; then
+    return 0
+  fi
   return 1
 }
 
@@ -928,16 +944,44 @@ if [[ -e "$HELPERS_FILE" && ! -f "$HELPERS_FILE" ]]; then
   exit 0
 fi
 
-HAS_WEB_BROWSER=0
+EXISTING_WEBBROWSER=""
 if [[ -f "$HELPERS_FILE" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
-    if [[ "$line" =~ ^[[:space:]]*WebBrowser[[:space:]]*= ]]; then
-      HAS_WEB_BROWSER=1
-      break
+    line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*WebBrowser[[:space:]]*=(.*)$ ]]; then
+      EXISTING_WEBBROWSER="${BASH_REMATCH[1]}"
+      EXISTING_WEBBROWSER="${EXISTING_WEBBROWSER#"${EXISTING_WEBBROWSER%%[![:space:]]*}"}"
+      EXISTING_WEBBROWSER="${EXISTING_WEBBROWSER%"${EXISTING_WEBBROWSER##*[![:space:]]}"}"
     fi
   done < "$HELPERS_FILE"
 fi
-[[ "$HAS_WEB_BROWSER" -eq 0 ]] || exit 0
+
+ALLOW_SNAP_FALLBACK=1
+if [[ -n "$EXISTING_WEBBROWSER" ]]; then
+  EXISTING_HELPER=""
+  EXISTING_BIN=""
+  if EXISTING_HELPER="$(find_helper_desktop "$EXISTING_WEBBROWSER" 2>/dev/null || true)" && [[ -n "$EXISTING_HELPER" ]]; then
+    EXISTING_BIN="$(helper_first_bin "$EXISTING_HELPER" 2>/dev/null || true)"
+  elif command -v "$EXISTING_WEBBROWSER" >/dev/null 2>&1; then
+    EXISTING_BIN="$EXISTING_WEBBROWSER"
+  fi
+  # Keep healthy, non-Snap, or custom/unrecognized WebBrowser preferences untouched.
+  if [[ -z "$EXISTING_BIN" ]] || ! bin_is_snap_wrapper "$EXISTING_BIN"; then
+    exit 0
+  fi
+  # Existing preference resolves to a Snap wrapper; replace only if a non-Snap alternative is available.
+  ALLOW_SNAP_FALLBACK=0
+fi
+
+filter_non_snap_binaries() {
+  local out="" candidate=""
+  for candidate in "$@"; do
+    if has_non_snap_bin "$candidate"; then
+      out+="${candidate};"
+    fi
+  done
+  printf '%s\n' "$out"
+}
 
 ensure_user_helper_desktop() {
   local id="$1"
@@ -945,6 +989,7 @@ ensure_user_helper_desktop() {
   local name="$3"
   local binaries="$4"
   local allow_snap="${5:-0}"
+  [[ -n "$binaries" ]] || return 1
   local user_helpers_dir="$TARGET_HOME/.local/share/xfce4/helpers"
   safe_ensure_dir_under "$TARGET_HOME" .local share xfce4 helpers || return 1
   local content=""
@@ -958,29 +1003,29 @@ ensure_user_helper_desktop() {
 SELECTED_ID=""
 if FOUND_HELPER="$(find_helper_desktop google-chrome)" && helper_valid_for_web "$FOUND_HELPER"; then
   SELECTED_ID="google-chrome"
-elif has_non_snap_bin google-chrome-stable || has_non_snap_bin google-chrome; then
-  if ensure_user_helper_desktop "google-chrome" "google-chrome" "Google Chrome" "google-chrome-stable;google-chrome;"; then
+elif CHROME_BINS="$(filter_non_snap_binaries google-chrome-stable google-chrome)" && [[ -n "$CHROME_BINS" ]]; then
+  if ensure_user_helper_desktop "google-chrome" "google-chrome" "Google Chrome" "$CHROME_BINS"; then
     SELECTED_ID="google-chrome"
   fi
 elif FOUND_HELPER="$(find_helper_desktop chromium)" && helper_valid_for_web "$FOUND_HELPER"; then
   SELECTED_ID="chromium"
-elif has_non_snap_bin chromium || has_non_snap_bin chromium-browser; then
-  if ensure_user_helper_desktop "chromium" "chromium" "Chromium" "chromium;chromium-browser;"; then
+elif CHROMIUM_BINS="$(filter_non_snap_binaries chromium chromium-browser)" && [[ -n "$CHROMIUM_BINS" ]]; then
+  if ensure_user_helper_desktop "chromium" "chromium" "Chromium" "$CHROMIUM_BINS"; then
     SELECTED_ID="chromium"
   fi
 elif FOUND_HELPER="$(find_helper_desktop firefox)" && helper_valid_for_web "$FOUND_HELPER"; then
   SELECTED_ID="firefox"
-elif has_non_snap_bin firefox; then
-  if ensure_user_helper_desktop "firefox" "firefox" "Mozilla Firefox" "firefox;"; then
+elif FIREFOX_BINS="$(filter_non_snap_binaries firefox)" && [[ -n "$FIREFOX_BINS" ]]; then
+  if ensure_user_helper_desktop "firefox" "firefox" "Mozilla Firefox" "$FIREFOX_BINS"; then
     SELECTED_ID="firefox"
   fi
 elif FOUND_HELPER="$(find_helper_desktop firefox-esr)" && helper_valid_for_web "$FOUND_HELPER"; then
   SELECTED_ID="firefox-esr"
-elif has_non_snap_bin firefox-esr; then
-  if ensure_user_helper_desktop "firefox-esr" "firefox-esr" "Mozilla Firefox ESR" "firefox-esr;"; then
+elif FIREFOX_ESR_BINS="$(filter_non_snap_binaries firefox-esr)" && [[ -n "$FIREFOX_ESR_BINS" ]]; then
+  if ensure_user_helper_desktop "firefox-esr" "firefox-esr" "Mozilla Firefox ESR" "$FIREFOX_ESR_BINS"; then
     SELECTED_ID="firefox-esr"
   fi
-elif FOUND_HELPER="$(find_helper_desktop firefox)" && helper_valid_for_web "$FOUND_HELPER" 1; then
+elif [[ "$ALLOW_SNAP_FALLBACK" -eq 1 ]] && FOUND_HELPER="$(find_helper_desktop firefox)" && helper_valid_for_web "$FOUND_HELPER" 1; then
   SELECTED_ID="firefox"
 fi
 
@@ -989,11 +1034,26 @@ safe_ensure_dir_under "$TARGET_HOME" .config xfce4 || exit 0
 
 NEW_HELPERS=""
 if [[ -f "$HELPERS_FILE" && -s "$HELPERS_FILE" ]]; then
-  EXISTING_HELPERS="$(< "$HELPERS_FILE")"
-  if [[ -n "$EXISTING_HELPERS" ]]; then
-    NEW_HELPERS="${EXISTING_HELPERS}"$'\n'"WebBrowser=${SELECTED_ID}"$'\n'
+  if [[ -n "$EXISTING_WEBBROWSER" ]]; then
+    replaced_wb=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*WebBrowser[[:space:]]*= ]]; then
+        if [[ "$replaced_wb" -eq 0 ]]; then
+          NEW_HELPERS+="WebBrowser=${SELECTED_ID}"$'\n'
+          replaced_wb=1
+        fi
+      else
+        NEW_HELPERS+="${line}"$'\n'
+      fi
+    done < "$HELPERS_FILE"
   else
-    NEW_HELPERS="WebBrowser=${SELECTED_ID}"$'\n'
+    EXISTING_HELPERS="$(< "$HELPERS_FILE")"
+    if [[ -n "$EXISTING_HELPERS" ]]; then
+      NEW_HELPERS="${EXISTING_HELPERS}"$'\n'"WebBrowser=${SELECTED_ID}"$'\n'
+    else
+      NEW_HELPERS="WebBrowser=${SELECTED_ID}"$'\n'
+    fi
   fi
 else
   NEW_HELPERS="WebBrowser=${SELECTED_ID}"$'\n'

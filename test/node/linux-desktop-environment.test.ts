@@ -529,6 +529,58 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect(await dnfRpmFallback.calls()).toContain('google-chrome-stable_current_x86_64.rpm');
     expect(await readFile(join(dnfRpmFallback.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
   });
+
+  it('migrates existing Snap-only WebBrowser=firefox preference to installed non-Snap Chrome while preserving healthy/custom prefs', async () => {
+    // 1. Existing WebBrowser=firefox where firefox is a Snap wrapper -> migrate to google-chrome while keeping other settings.
+    const snapExisting = await desktopShellFixture(dirs, { snapFirefox: true, chromeDownloadOk: true, curlOk: false });
+    await mkdir(join(snapExisting.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(
+      join(snapExisting.root, 'home/.config/xfce4/helpers.rc'),
+      'TerminalEmulator=xfce4-terminal\nWebBrowser=firefox\nFileManager=thunar\n',
+    );
+    const snapMigRes = await snapExisting.run(script, ['--user', 'ai']);
+    expect(snapMigRes.code).toBe(0);
+    expect(await readFile(join(snapExisting.root, 'home/.config/xfce4/helpers.rc'), 'utf8'))
+      .toBe('TerminalEmulator=xfce4-terminal\nWebBrowser=google-chrome\nFileManager=thunar\n');
+    const resolvedMig = await resolveAndLaunchXfceHelper(snapExisting.root, 'https://migrated.example');
+    expect(resolvedMig.id).toBe('google-chrome');
+    expect(await readFile(join(snapExisting.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://migrated.example');
+
+    // 2. Existing healthy non-Snap firefox or unrecognized custom WebBrowser preference must be kept untouched.
+    const healthyExisting = await desktopShellFixture(dirs, { firefox: true, chromeDownloadOk: true, curlOk: false });
+    await mkdir(join(healthyExisting.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(join(healthyExisting.root, 'home/.config/xfce4/helpers.rc'), 'WebBrowser=firefox\n');
+    expect((await healthyExisting.run(script, ['--user', 'ai'])).code).toBe(0);
+    expect(await readFile(join(healthyExisting.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
+
+    const customExisting = await desktopShellFixture(dirs, { snapFirefox: true, chromeDownloadOk: true, curlOk: false });
+    await mkdir(join(customExisting.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(join(customExisting.root, 'home/.config/xfce4/helpers.rc'), 'WebBrowser=custom-browser\n');
+    expect((await customExisting.run(script, ['--user', 'ai'])).code).toBe(0);
+    expect(await readFile(join(customExisting.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=custom-browser\n');
+  });
+
+  it('rejects mixed X-XFCE-Binaries helpers whose first launchable binary is Snap and writes non-Snap binary only', async () => {
+    const mixed = await desktopShellFixture(dirs, { snapChromium: true });
+    await writeFile(
+      join(mixed.root, 'bin/chromium-browser'),
+      '#!/bin/sh\necho "launched chromium-browser $*" >> "$FIXTURE_ROOT/launched-browsers"\nexit 0\n',
+      { mode: 0o755 },
+    );
+    await writeFile(
+      join(mixed.root, 'usr/share/xfce4/helpers/chromium.desktop'),
+      '[Desktop Entry]\nType=X-XFCE-Helper\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries=chromium;chromium-browser;\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n',
+    );
+    const res = await mixed.run(script, ['--user', 'ai', '--no-firefox', '--no-chrome']);
+    expect(res.code).toBe(0);
+    expect(await readFile(join(mixed.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=chromium\n');
+    const userDesktop = await readFile(join(mixed.root, 'home/.local/share/xfce4/helpers/chromium.desktop'), 'utf8');
+    expect(userDesktop).toContain('X-XFCE-Binaries=chromium-browser;\n');
+    const resolved = await resolveAndLaunchXfceHelper(mixed.root, 'https://mixed-binaries.example');
+    expect(resolved.id).toBe('chromium');
+    expect(resolved.binary).toBe('chromium-browser');
+    expect(await readFile(join(mixed.root, 'launched-browsers'), 'utf8')).toContain('launched chromium-browser https://mixed-binaries.example');
+  });
 });
 
 const PASSWD = [

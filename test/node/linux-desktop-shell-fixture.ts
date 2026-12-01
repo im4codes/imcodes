@@ -122,7 +122,7 @@ dpkg-query() {
     printf '1:1snap1-0ubuntu5\\n'
     return 0
   fi
-  if [[ ( "$pkg" == "chromium" || "$pkg" == "chromium-browser" ) && "${options.snapChromium ? '1' : '0'}" -eq 1 ]]; then
+  if [[ "$pkg" == "chromium" && "${options.snapChromium ? '1' : '0'}" -eq 1 ]]; then
     printf '1:85.0.4183.83-0ubuntu2~snap1\\n'
     return 0
   fi

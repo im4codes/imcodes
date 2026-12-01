@@ -1,9 +1,9 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants as fsConstants, realpathSync } from 'node:fs';
-import { access, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join, resolve, win32 as pathWin32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
 import WebSocket from 'ws';
 import {
   COMPUTER_USE_DEFAULT_TIMEOUT_MS,
@@ -1556,7 +1556,7 @@ export interface BrowserDiscoveryDeps {
   platform?: BrowserPlatform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
-  homeParentDirs?: string[];
+  uid?: number;
   extraCacheRoots?: string[];
   pathExists?: (path: string) => Promise<boolean>;
   whichCommand?: (command: string) => Promise<string | null>;
@@ -1612,42 +1612,179 @@ async function isExecutableRegularFile(candidate: string): Promise<boolean> {
   }
 }
 
+const SNAP_WRAPPER_MARKERS = [
+  '/snap/bin/',
+  '/usr/bin/snap',
+  'snap run',
+  'snap install',
+  'chromium snap',
+  'firefox snap',
+  'transitional package',
+] as const;
+
+async function isLinuxSnapBrowserWrapper(candidate: string): Promise<boolean> {
+  const normalized = candidate.trim();
+  if (!normalized) return true;
+  if (
+    normalized.startsWith('/snap/')
+    || normalized.startsWith('/var/lib/snapd/snap/')
+    || normalized === '/usr/bin/snap'
+  ) {
+    return true;
+  }
+  const resolved = await realpath(normalized).catch(() => normalized);
+  if (
+    resolved.startsWith('/snap/')
+    || resolved.startsWith('/var/lib/snapd/snap/')
+    || resolved === '/usr/bin/snap'
+    || basename(resolved) === 'snap'
+  ) {
+    return true;
+  }
+  try {
+    const info = await stat(normalized);
+    if (!info.isFile() || info.size > 32 * 1024) return false;
+    const handle = await open(normalized, 'r');
+    try {
+      const buf = Buffer.alloc(Math.min(4096, info.size));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+      if (bytesRead < 2 || buf[0] !== 0x23 || buf[1] !== 0x21) return false;
+      const head = buf.subarray(0, bytesRead).toString('utf8').toLowerCase();
+      return SNAP_WRAPPER_MARKERS.some((marker) => head.includes(marker));
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function isUsableLinuxAutoBrowser(candidate: string): Promise<boolean> {
+  if (!await isExecutableRegularFile(candidate)) return false;
+  if (await isLinuxSnapBrowserWrapper(candidate)) return false;
+  return true;
+}
+
+function isTrustedOwner(uid: number, trustedUid: number | undefined): boolean {
+  if (typeof trustedUid !== 'number') return true;
+  return trustedUid === 0 ? uid === 0 : (uid === trustedUid || uid === 0);
+}
+
+async function ancestorsAreSafe(startPath: string, trustedUid: number | undefined, strictFrom: boolean): Promise<boolean> {
+  let current = startPath;
+  while (true) {
+    let st;
+    try {
+      st = await lstat(current);
+    } catch {
+      return false;
+    }
+    if (!isTrustedOwner(st.uid, trustedUid)) return false;
+    const hasGroupOrWorldWrite = (st.mode & 0o022) !== 0;
+    const isRootStickyTemp = !strictFrom && st.uid === 0 && (st.mode & 0o1000) !== 0;
+    if (hasGroupOrWorldWrite && !isRootStickyTemp) return false;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return true;
+}
+
+async function isTrustedPlaywrightExecutable(
+  root: string,
+  versionDirName: string,
+  relExe: string,
+  trustedUid: number | undefined,
+): Promise<boolean> {
+  const versionDir = join(root, versionDirName);
+  const subDir = join(versionDir, dirname(relExe));
+  const exePath = join(versionDir, relExe);
+
+  for (const dir of [versionDir, subDir]) {
+    let st;
+    try {
+      st = await lstat(dir);
+    } catch {
+      return false;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  }
+  let exeLstat;
+  try {
+    exeLstat = await lstat(exePath);
+  } catch {
+    return false;
+  }
+  if (exeLstat.isSymbolicLink() || !exeLstat.isFile()) return false;
+
+  let realRoot: string;
+  let realExe: string;
+  try {
+    realRoot = await realpath(root);
+    realExe = await realpath(exePath);
+  } catch {
+    return false;
+  }
+
+  const relFromRoot = relative(realRoot, realExe);
+  if (!relFromRoot || relFromRoot.startsWith('..') || isAbsolute(relFromRoot)) {
+    return false;
+  }
+
+  // Ensure both the configured cache root path (before resolving root symlinks) and the resolved binary path stay inside trusted ownership/mode boundaries.
+  if (!await ancestorsAreSafe(dirname(resolve(root)), trustedUid, false)) return false;
+
+  let cur = realExe;
+  while (true) {
+    let st;
+    try {
+      st = await lstat(cur);
+    } catch {
+      return false;
+    }
+    if (!isTrustedOwner(st.uid, trustedUid)) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+    if (cur === realRoot) {
+      const parentAboveRoot = dirname(cur);
+      if (parentAboveRoot !== cur && !await ancestorsAreSafe(parentAboveRoot, trustedUid, false)) {
+        return false;
+      }
+      break;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+
+  return isExecutableRegularFile(realExe);
+}
+
 async function collectPlaywrightCacheRoots(deps: BrowserDiscoveryDeps): Promise<string[]> {
   const env = deps.env ?? process.env;
   const homeDir = deps.homeDir ?? homedir();
-  const homeParentDirs = deps.homeParentDirs ?? ['/home'];
-  const extraCacheRoots = deps.extraCacheRoots ?? ['/root/.cache/ms-playwright'];
+  const extraCacheRoots = deps.extraCacheRoots ?? [];
   const roots: string[] = [];
   const seen = new Set<string>();
   const addRoot = (root: string | undefined) => {
     const trimmed = root?.trim();
-    if (!trimmed) return;
+    if (!trimmed || !isAbsolute(trimmed)) return;
     const normalized = resolve(trimmed);
     if (seen.has(normalized)) return;
     seen.add(normalized);
     roots.push(normalized);
   };
 
-  const envPath = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
-  if (envPath && envPath !== '0') {
-    addRoot(envPath);
+  // Prefer current identity's own cache and explicitly configured admin/runtime caches only.
+  const xdgCacheHome = env.XDG_CACHE_HOME?.trim();
+  if (xdgCacheHome && isAbsolute(xdgCacheHome)) {
+    addRoot(join(xdgCacheHome, 'ms-playwright'));
   }
   if (homeDir) {
     addRoot(join(homeDir, '.cache', 'ms-playwright'));
   }
-  for (const parentDir of homeParentDirs) {
-    try {
-      const entries = await readdir(parentDir, { withFileTypes: true });
-      const names = entries
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
-        .sort();
-      for (const name of names) {
-        addRoot(join(parentDir, name, '.cache', 'ms-playwright'));
-      }
-    } catch {
-      // Directory missing or unreadable.
-    }
+  const envPath = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  if (envPath && envPath !== '0') {
+    addRoot(envPath);
   }
   for (const root of extraCacheRoots) {
     addRoot(root);
@@ -1658,13 +1795,22 @@ async function collectPlaywrightCacheRoots(deps: BrowserDiscoveryDeps): Promise<
 const PLAYWRIGHT_CHROMIUM_DIR_RE = /^chromium-(\d+)(?:$|[-_])/u;
 const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES = ['chrome-linux64/chrome', 'chrome-linux/chrome'] as const;
 
-/** Find highest-revision executable Chromium binary inside Linux Playwright caches. */
+/** Find highest-revision trusted executable Chromium binary inside Linux Playwright caches. */
 async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Promise<string | null> {
+  const trustedUid = deps.uid !== undefined ? deps.uid : process.getuid?.();
   const roots = await collectPlaywrightCacheRoots(deps);
-  const candidates: Array<{ revision: number; rootOrder: number; relOrder: number; exePath: string }> = [];
+  const candidates: Array<{ revision: number; rootOrder: number; relOrder: number; root: string; versionDirName: string; relExe: string; exePath: string }> = [];
 
   for (let rootOrder = 0; rootOrder < roots.length; rootOrder += 1) {
     const root = roots[rootOrder];
+    let rootStat;
+    try {
+      rootStat = await stat(root);
+    } catch {
+      continue;
+    }
+    if (!rootStat.isDirectory()) continue;
+
     let entries;
     try {
       entries = await readdir(root, { withFileTypes: true });
@@ -1678,11 +1824,15 @@ async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Pro
       const revision = Number.parseInt(match[1], 10);
       if (!Number.isFinite(revision)) continue;
       for (let relOrder = 0; relOrder < PLAYWRIGHT_CHROMIUM_RELATIVE_EXES.length; relOrder += 1) {
+        const relExe = PLAYWRIGHT_CHROMIUM_RELATIVE_EXES[relOrder];
         candidates.push({
           revision,
           rootOrder,
           relOrder,
-          exePath: join(root, entry.name, PLAYWRIGHT_CHROMIUM_RELATIVE_EXES[relOrder]),
+          root,
+          versionDirName: entry.name,
+          relExe,
+          exePath: join(root, entry.name, relExe),
         });
       }
     }
@@ -1695,7 +1845,7 @@ async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Pro
   ));
 
   for (const candidate of candidates) {
-    if (await isExecutableRegularFile(candidate.exePath)) {
+    if (await isTrustedPlaywrightExecutable(candidate.root, candidate.versionDirName, candidate.relExe, trustedUid)) {
       return candidate.exePath;
     }
   }
@@ -1712,17 +1862,21 @@ async function firstExistingBrowser(args: Record<string, unknown>, deps: Browser
     return first ? first.trim() : null;
   });
 
+  const explicit = optionalStringArg(args, 'executablePath') ?? env.IMCODES_BROWSER_EXE?.trim();
   const candidates = browserExecutableCandidates(args, platform, env);
   for (const candidate of candidates) {
-    if (candidate.includes('/') || candidate.includes('\\')) {
-      if (await pathExists(candidate)) return candidate;
+    const hasPathSep = candidate.includes('/') || candidate.includes('\\');
+    const resolved = hasPathSep
+      ? (await pathExists(candidate) ? candidate : null)
+      : await whichCommand(candidate);
+    if (!resolved) continue;
+    if (!explicit && platform === 'linux') {
+      if (await isUsableLinuxAutoBrowser(resolved)) return resolved;
       continue;
     }
-    const resolved = await whichCommand(candidate);
-    if (resolved) return resolved;
+    return resolved;
   }
 
-  const explicit = optionalStringArg(args, 'executablePath') ?? env.IMCODES_BROWSER_EXE?.trim();
   const channel = optionalStringArg(args, 'channel')?.toLowerCase();
   if (!explicit && platform === 'linux' && (!channel || channel === 'chromium')) {
     const pwChromium = await findPlaywrightChromiumExecutable(deps);
