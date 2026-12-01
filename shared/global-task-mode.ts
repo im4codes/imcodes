@@ -157,6 +157,7 @@ export interface GlobalTaskServerSummary {
   sessionRoles?: Record<string, GlobalTaskShareRole>;
   accessScope?: GlobalTaskAccessScope;
   shareRole?: GlobalTaskShareRole;
+  hasDirectShare?: boolean;
   groupId?: string;
   groupName?: string;
 }

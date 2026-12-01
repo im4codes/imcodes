@@ -241,11 +241,15 @@ function migrateLegacyMutedFiltersToScope(scopeKey: string): void {
 }
 
 function isDirectSharedServer(server: GlobalTaskServerSummary): boolean {
-  return (
+  if (server.hasDirectShare) return true;
+  if (
     server.accessScope === 'server_share'
     || server.accessScope === 'session_share'
     || server.shareRole === 'participant'
-  );
+  ) {
+    return true;
+  }
+  return Object.values(server.sessionRoles ?? {}).some((role) => role === 'participant');
 }
 
 /**
@@ -425,7 +429,7 @@ function buildSnapshotAclSignature(
       sessionsDesc = overrideKeys.map((k) => `${k}:${srv.sessionRoles![k]}`).join(',');
     }
     parts.push(
-      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${sessionsDesc}`,
+      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${srv.hasDirectShare ? '1' : '0'}|${sessionsDesc}`,
     );
   }
   return parts.join('||');

@@ -244,7 +244,7 @@ describe('Global Task Mode shared participant access & live hub (Real PG18)', ()
     ]);
     const srvSnap = await listGlobalTaskSnapshotWithAccessForUser(db, srvParticipantId);
     expect(srvSnap.snapshot.servers).toMatchObject([
-      { id: srvFullId, name: 'Partner Device', accessScope: 'server_share', shareRole: 'participant' },
+      { id: srvFullId, name: 'Partner Device', accessScope: 'server_share', shareRole: 'participant', hasDirectShare: true },
     ]);
     expect(srvSnap.snapshot.brains.map((b) => b.sessionName)).toEqual([brainFull]);
     expect(srvSnap.snapshot.tasks.map((t) => ({ taskId: t.taskId, accessScope: t.accessScope, shareRole: t.shareRole }))).toEqual([
@@ -260,6 +260,7 @@ describe('Global Task Mode shared participant access & live hub (Real PG18)', ()
         scope: 'sessions',
         accessScope: 'session_share',
         shareRole: 'participant',
+        hasDirectShare: true,
         allowedBrainSessions: [brainShared],
         sessionRoles: { [brainShared]: 'participant' },
       },

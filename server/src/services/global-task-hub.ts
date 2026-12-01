@@ -76,6 +76,7 @@ interface ClientServerAccessEntry {
   scope: 'full' | 'sessions';
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
+  hasDirectShare?: boolean;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
   groupId?: string;
@@ -139,6 +140,7 @@ function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]):
       scope: a.scope,
       accessScope: a.accessScope,
       shareRole: a.shareRole,
+      ...(a.hasDirectShare ? { hasDirectShare: true } : {}),
       ...(a.allowedBrainSessions ? { allowedBrainSessions: new Set(a.allowedBrainSessions) } : {}),
       ...(a.sessionRoles ? { sessionRoles: new Map(a.sessionRoles) } : {}),
       ...(a.groupId ? { groupId: a.groupId } : {}),
@@ -155,6 +157,7 @@ function cloneClientAccessMap(src: ReadonlyMap<string, ClientServerAccessEntry>)
       scope: entry.scope,
       accessScope: entry.accessScope,
       shareRole: entry.shareRole,
+      ...(entry.hasDirectShare ? { hasDirectShare: true } : {}),
       ...(entry.allowedBrainSessions ? { allowedBrainSessions: new Set(entry.allowedBrainSessions) } : {}),
       ...(entry.sessionRoles ? { sessionRoles: new Map(entry.sessionRoles) } : {}),
       ...(entry.groupId ? { groupId: entry.groupId } : {}),
@@ -180,6 +183,9 @@ function diffClientAccessMaps(
     }
     if (roleRank[nextEntry.shareRole] < roleRank[prevEntry.shareRole]) lost = true;
     else if (roleRank[nextEntry.shareRole] > roleRank[prevEntry.shareRole]) gained = true;
+
+    if (prevEntry.hasDirectShare && !nextEntry.hasDirectShare) lost = true;
+    else if (!prevEntry.hasDirectShare && nextEntry.hasDirectShare) gained = true;
 
     if (prevEntry.accessScope !== nextEntry.accessScope || prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName) {
       gained = true;

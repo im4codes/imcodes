@@ -590,19 +590,23 @@ describe('global-task-mode-store', () => {
     ]);
   });
 
-  it('computes default muted servers from pinnedServerIds, never auto-mutes direct shares/participants, and falls back cleanly when none match', () => {
+  it('computes default muted servers from pinnedServerIds, never auto-mutes direct shares (including org_oversight + direct share), and falls back cleanly when none match', () => {
     const servers: GlobalTaskServerSummary[] = [
       { id: 'srv-pin', name: 'Pinned', online: true },
       { id: 'srv-a', name: 'A', online: true },
       { id: 'srv-b', name: 'B', online: false },
-      { id: 'srv-org', name: 'Org Oversight', online: true, accessScope: 'org_oversight', shareRole: 'viewer' },
-      { id: 'srv-part', name: 'Shared Device', online: true, accessScope: 'server_share', shareRole: 'participant' },
-      { id: 'srv-sess', name: 'Shared Project', online: true, scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', allowedBrainSessions: ['brain_1'] },
-      { id: 'srv-view', name: 'Shared Viewer', online: true, accessScope: 'server_share', shareRole: 'viewer' },
+      { id: 'srv-org', name: 'Org Oversight', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+      { id: 'srv-org-scoped', name: 'Org Scoped', online: true, scope: 'sessions', accessScope: 'org_oversight', shareRole: 'viewer', allowedBrainSessions: ['brain_org'] },
+      { id: 'srv-org-mixed-part', name: 'Org Mixed Part', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer', hasDirectShare: true, sessionRoles: { brain_part: 'participant' } },
+      { id: 'srv-org-mixed-legacy', name: 'Org Mixed Legacy', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer', sessionRoles: { brain_part: 'participant' } },
+      { id: 'srv-org-mixed-view', name: 'Org Mixed View', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer', hasDirectShare: true },
+      { id: 'srv-part', name: 'Shared Device', online: true, accessScope: 'server_share', shareRole: 'participant', hasDirectShare: true },
+      { id: 'srv-sess', name: 'Shared Project', online: true, scope: 'sessions', accessScope: 'session_share', shareRole: 'participant', hasDirectShare: true, allowedBrainSessions: ['brain_1'] },
+      { id: 'srv-view', name: 'Shared Viewer', online: true, accessScope: 'server_share', shareRole: 'viewer', hasDirectShare: true },
     ];
 
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b', 'srv-org']);
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b', 'srv-org']))).toEqual([]);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']))).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set())).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, undefined)).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set(['srv-missing']))).toEqual([]);

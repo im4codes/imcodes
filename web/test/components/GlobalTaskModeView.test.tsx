@@ -1718,6 +1718,214 @@ describe('GlobalTaskModeView', () => {
     ]);
   });
 
+  it('shows full org_oversight overlaid with participant or viewer session shares by default while muting pure org_oversight and keeping sibling projects read-only (P0-1)', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(
+      <GlobalTaskModeView
+        onExit={vi.fn()}
+        onJumpToSession={vi.fn()}
+        pinnedServerIds={new Set(['srv-own-pin'])}
+      />,
+    );
+
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    const nowLive = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: nowLive,
+        servers: [
+          { id: 'srv-own-pin', name: 'Own Pinned', online: true },
+          { id: 'srv-org-pure', name: 'Pure Org Oversight', online: true, scope: 'full', accessScope: 'org_oversight', shareRole: 'viewer' },
+          {
+            id: 'srv-org-mixed-part',
+            name: 'Mixed Org + Part',
+            online: true,
+            scope: 'full',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasDirectShare: true,
+            sessionRoles: { deck_shared_part: 'participant' },
+          },
+          {
+            id: 'srv-org-mixed-view',
+            name: 'Mixed Org + Viewer',
+            online: true,
+            scope: 'full',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+            hasDirectShare: true,
+          },
+        ],
+        brains: [
+          {
+            serverId: 'srv-own-pin',
+            serverName: 'Own Pinned',
+            serverOnline: true,
+            sessionName: 'deck_own',
+            projectName: 'own',
+            label: 'OwnBrain',
+            state: 'idle',
+            agentType: 'claude-code',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            sessionName: 'deck_shared_part',
+            projectName: 'shared-part',
+            label: 'SharedPartBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'org_oversight',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            sessionName: 'deck_sibling_view',
+            projectName: 'sibling-view',
+            label: 'SiblingViewerBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-mixed-view',
+            serverName: 'Mixed Org + Viewer',
+            serverOnline: true,
+            sessionName: 'deck_shared_view',
+            projectName: 'shared-view',
+            label: 'SharedViewerBrain',
+            state: 'idle',
+            agentType: 'codex',
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+        tasks: [
+          {
+            serverId: 'srv-org-pure',
+            serverName: 'Pure Org Oversight',
+            serverOnline: true,
+            projectName: 'org-pure',
+            brainSession: 'deck_org_pure',
+            brainLabel: 'PureOrgBrain',
+            taskId: 'tsk_org_pure',
+            title: 'Pure org hidden task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            projectName: 'shared-part',
+            brainSession: 'deck_shared_part',
+            brainLabel: 'SharedPartBrain',
+            taskId: 'tsk_mixed_part',
+            title: 'Mixed org participant task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'participant',
+          },
+          {
+            serverId: 'srv-org-mixed-part',
+            serverName: 'Mixed Org + Part',
+            serverOnline: true,
+            projectName: 'sibling-view',
+            brainSession: 'deck_sibling_view',
+            brainLabel: 'SiblingViewerBrain',
+            taskId: 'tsk_mixed_sibling',
+            title: 'Mixed org sibling viewer task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+          {
+            serverId: 'srv-org-mixed-view',
+            serverName: 'Mixed Org + Viewer',
+            serverOnline: true,
+            projectName: 'shared-view',
+            brainSession: 'deck_shared_view',
+            brainLabel: 'SharedViewerBrain',
+            taskId: 'tsk_mixed_view',
+            title: 'Mixed org equal viewer task',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 0, audited: 0 },
+            createdAt: nowLive - 1000,
+            updatedAt: nowLive,
+            isTerminal: false,
+            needsAttention: false,
+            accessScope: 'org_oversight',
+            shareRole: 'viewer',
+          },
+        ],
+      });
+    });
+
+    // Pure org_oversight stays muted; mixed org+session_share (participant AND equal-level viewer) are shown and NOT in SET_FILTER
+    expect(screen.queryByTestId('task-mode-card-tsk_org_pure')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_part')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_sibling')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_view')).not.toBeNull();
+    expect(ws.sent.map((s) => JSON.parse(s))).toEqual([
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: [] },
+      { type: GLOBAL_TASK_MODE_MSG.SET_FILTER, mutedServerIds: ['srv-org-pure'] },
+    ]);
+
+    // Sibling project on the mixed server MUST remain read-only viewer (no Reply action), while shared project allows Reply
+    expect(screen.queryByTestId('task-mode-reply-tsk_mixed_part')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-reply-tsk_mixed_sibling')).toBeNull();
+    expect(screen.queryByTestId('task-mode-viewer-tsk_mixed_sibling')).not.toBeNull();
+    expect(screen.queryByTestId('task-mode-reply-tsk_mixed_view')).toBeNull();
+    expect(screen.queryByTestId('task-mode-viewer-tsk_mixed_view')).not.toBeNull();
+
+    // Explicit mute toggle still hides the mixed server and persists to localStorage
+    fireEvent.click(screen.getByTestId('task-mode-server-filter-btn'));
+    expect((screen.getByTestId('task-mode-server-toggle-srv-org-mixed-part') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-org-mixed-view') as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByTestId('task-mode-server-toggle-srv-org-pure') as HTMLInputElement).checked).toBe(false);
+
+    fireEvent.click(screen.getByTestId('task-mode-server-toggle-srv-org-mixed-part'));
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_part')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_sibling')).toBeNull();
+    expect(screen.queryByTestId('task-mode-card-tsk_mixed_view')).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY)!)).toEqual([
+      'srv-org-pure',
+      'srv-org-mixed-part',
+    ]);
+  });
+
   it('clamps verbose card text with full hover titles when collapsed and expands cleanly on click', async () => {
     const longTitle = 'A very long task title that should clamp to one line when collapsed and expand on click';
     const longSummary = 'Very verbose live summary detailing multiple steps that must stay one line until expanded';

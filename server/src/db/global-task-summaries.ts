@@ -139,6 +139,7 @@ export interface ResolvedGlobalTaskServerAccess {
   scope: 'full' | 'sessions';
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
+  hasDirectShare?: boolean;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
   groupId?: string;
@@ -427,10 +428,13 @@ export async function resolveGlobalTaskAccessDetailsForUser(
   }
 
   const isUndefinedTableError = (err: unknown): boolean => {
-    const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
-    if (code === '42P01') return true;
+    const code = typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '').trim()
+      : '';
+    if (code) return code === '42P01';
     const msg = err instanceof Error ? err.message : String(err ?? '');
-    return /does not exist|no such table/i.test(msg);
+    return /\bno such table:\s*[\w."]+/i.test(msg)
+      || /\brelation\s+["']?[\w.]+["']?\s+does not exist\b/i.test(msg);
   };
 
   const activeShares = await listActiveSharesForUser(db, userId, now).catch((err) => {
@@ -548,6 +552,7 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     if (acc.serverShareRole || acc.pluginFullRole) {
       const baseRole: GlobalTaskShareRole = acc.serverShareRole ?? acc.pluginFullRole ?? 'viewer';
       const accessScope: GlobalTaskAccessScope = acc.serverShareRole ? 'server_share' : 'org_oversight';
+      const hasDirectShare = Boolean(acc.serverShareRole) || acc.sessionShareRoles.size > 0;
       const sessionRoles = new Map<string, GlobalTaskShareRole>();
       for (const [ses, role] of acc.sessionShareRoles) {
         if (roleRank[role] > roleRank[baseRole]) {
@@ -559,6 +564,7 @@ export async function resolveGlobalTaskAccessDetailsForUser(
         scope: 'full',
         accessScope,
         shareRole: baseRole,
+        ...(hasDirectShare ? { hasDirectShare: true } : {}),
         ...(sessionRoles.size > 0 ? { sessionRoles } : {}),
         ...groupFields,
       });
@@ -578,12 +584,14 @@ export async function resolveGlobalTaskAccessDetailsForUser(
       sessionRoles.set(ses, role);
       summaryRole = higherShareRole(summaryRole, role);
     }
-    const accessScope: GlobalTaskAccessScope = acc.sessionShareRoles.size > 0 ? 'session_share' : 'org_oversight';
+    const hasDirectShare = acc.sessionShareRoles.size > 0;
+    const accessScope: GlobalTaskAccessScope = hasDirectShare ? 'session_share' : 'org_oversight';
     accesses.push({
       server: acc.server,
       scope: 'sessions',
       accessScope,
       shareRole: summaryRole,
+      ...(hasDirectShare ? { hasDirectShare: true } : {}),
       allowedBrainSessions,
       sessionRoles,
       ...groupFields,
@@ -1151,6 +1159,7 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
       name: access.server.name || access.server.id,
       online: access.server.status === 'online',
       ...(meta.accessScope || meta.shareRole || access.scope === 'sessions' ? { scope: access.scope } : {}),
+      ...(access.hasDirectShare ? { hasDirectShare: true } : {}),
       ...(allowedSessions ? { allowedBrainSessions: allowedSessions } : {}),
       ...(sessionRoles ? { sessionRoles } : {}),
       ...meta,

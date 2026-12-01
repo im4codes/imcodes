@@ -18,6 +18,7 @@ import { buildApp } from '../src/index.js';
 import type { Env } from '../src/env.js';
 import { signJwt } from '../src/security/crypto.js';
 import { globalTaskHub, GlobalTaskHub } from '../src/services/global-task-hub.js';
+import logger from '../src/util/logger.js';
 import { handleAccountNotifyPayload, revokeAccountEverywhere } from '../src/ws/account-watch.js';
 
 interface MemUserRow {
@@ -2189,5 +2190,286 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     expect(finalFilterSnaps[0]!.tasks).toEqual([]);
 
     await hub.stop();
+  });
+
+  it('preserves hasDirectShare on full org_oversight combined with participant or equal viewer session shares without elevating sibling projects (P0-1)', async () => {
+    const now = Date.now();
+    const memDb = new InMemorySharedGlobalTaskDb();
+    memDb.servers.set('srv-mixed-part', {
+      id: 'srv-mixed-part',
+      user_id: 'owner-1',
+      team_id: null,
+      name: 'Mixed Part Server',
+      token_hash: 'h1',
+      last_heartbeat_at: now,
+      status: 'online',
+      daemon_version: '0.1.2',
+      bound_with_key_id: null,
+      created_at: now - 10_000,
+    });
+    memDb.servers.set('srv-mixed-view', {
+      id: 'srv-mixed-view',
+      user_id: 'owner-1',
+      team_id: null,
+      name: 'Mixed View Server',
+      token_hash: 'h2',
+      last_heartbeat_at: now,
+      status: 'online',
+      daemon_version: '0.1.2',
+      bound_with_key_id: null,
+      created_at: now - 10_000,
+    });
+    memDb.servers.set('srv-org-only', {
+      id: 'srv-org-only',
+      user_id: 'owner-1',
+      team_id: null,
+      name: 'Pure Org Server',
+      token_hash: 'h3',
+      last_heartbeat_at: now,
+      status: 'online',
+      daemon_version: '0.1.2',
+      bound_with_key_id: null,
+      created_at: now - 10_000,
+    });
+    memDb.sessions.push(
+      {
+        id: 'ses-mp-a',
+        server_id: 'srv-mixed-part',
+        name: 'deck_projA_brain',
+        project_name: 'projA',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/tmp/a',
+        state: 'idle',
+        label: 'Proj A',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: now - 10_000,
+      },
+      {
+        id: 'ses-mp-b',
+        server_id: 'srv-mixed-part',
+        name: 'deck_projB_brain',
+        project_name: 'projB',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/tmp/b',
+        state: 'idle',
+        label: 'Proj B',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: now - 10_000,
+      },
+      {
+        id: 'ses-mv-a',
+        server_id: 'srv-mixed-view',
+        name: 'deck_viewA_brain',
+        project_name: 'viewA',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/tmp/va',
+        state: 'idle',
+        label: 'View A',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: now - 10_000,
+      },
+    );
+    const db = memDb.asDatabase();
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-mixed-part',
+      taskId: 'tsk_mp_shared',
+      projectName: 'projA',
+      brainSession: 'deck_projA_brain',
+      title: 'Shared participant task',
+      status: 'working',
+      round: 1,
+      updatedAt: now,
+    });
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-mixed-part',
+      taskId: 'tsk_mp_sibling',
+      projectName: 'projB',
+      brainSession: 'deck_projB_brain',
+      title: 'Sibling oversight task',
+      status: 'working',
+      round: 1,
+      updatedAt: now,
+    });
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-mixed-view',
+      taskId: 'tsk_mv_shared',
+      projectName: 'viewA',
+      brainSession: 'deck_viewA_brain',
+      title: 'Shared viewer task',
+      status: 'working',
+      round: 1,
+      updatedAt: now,
+    });
+
+    memDb.sessionShares.push(
+      {
+        id: 'sh-mp-part',
+        server_id: 'srv-mixed-part',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'member-proj-part',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'sh-mv-view',
+        server_id: 'srv-mixed-view',
+        session_name: 'deck_viewA_brain',
+        target_user_id: 'member-proj-part',
+        role: 'viewer',
+        created_by: 'owner-1',
+        created_at: now - 5_000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    );
+
+    const mockPlugin = {
+      resolveGlobalTaskExtraAccess: vi.fn(async (_db: Database, userId: string) => {
+        if (userId !== 'member-proj-part') return [];
+        return [
+          { serverId: 'srv-mixed-part', scope: 'full', groupId: 'grp-1', groupName: 'Dept A' },
+          { serverId: 'srv-mixed-view', scope: 'full', groupId: 'grp-1', groupName: 'Dept A' },
+          { serverId: 'srv-org-only', scope: 'full', groupId: 'grp-1', groupName: 'Dept A' },
+        ];
+      }),
+    } as unknown as EnterpriseServerPlugin;
+    __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+
+    const snap = await listGlobalTaskSnapshotForUser(db, 'member-proj-part');
+    const byId = new Map(snap.servers.map((s) => [s.id, s]));
+
+    // 1. Full org_oversight + participant session_share: keeps scope=full, accessScope=org_oversight, shareRole=viewer, per-session role, and sets hasDirectShare=true
+    expect(byId.get('srv-mixed-part')).toMatchObject({
+      id: 'srv-mixed-part',
+      scope: 'full',
+      accessScope: 'org_oversight',
+      shareRole: 'viewer',
+      hasDirectShare: true,
+      sessionRoles: { deck_projA_brain: 'participant' },
+    });
+    expect(byId.get('srv-mixed-part')?.allowedBrainSessions).toBeUndefined();
+
+    // 2. Full org_oversight + equal-level viewer session_share: still preserves hasDirectShare=true without changing scope/shareRole
+    expect(byId.get('srv-mixed-view')).toMatchObject({
+      id: 'srv-mixed-view',
+      scope: 'full',
+      accessScope: 'org_oversight',
+      shareRole: 'viewer',
+      hasDirectShare: true,
+    });
+    expect(byId.get('srv-mixed-view')?.sessionRoles).toBeUndefined();
+
+    // 3. Pure org_oversight: hasDirectShare remains absent
+    expect(byId.get('srv-org-only')).toMatchObject({
+      id: 'srv-org-only',
+      scope: 'full',
+      accessScope: 'org_oversight',
+      shareRole: 'viewer',
+    });
+    expect(byId.get('srv-org-only')?.hasDirectShare).toBeUndefined();
+
+    // Sibling project on srv-mixed-part MUST NOT be elevated to participant
+    const tasksById = new Map(snap.tasks.map((t) => [t.taskId, t]));
+    expect(tasksById.get('tsk_mp_shared')).toMatchObject({ accessScope: 'org_oversight', shareRole: 'participant' });
+    expect(tasksById.get('tsk_mp_sibling')).toMatchObject({ accessScope: 'org_oversight', shareRole: 'viewer' });
+    const brainsBySession = new Map(snap.brains.map((b) => [b.sessionName, b]));
+    expect(brainsBySession.get('deck_projA_brain')).toMatchObject({ accessScope: 'org_oversight', shareRole: 'participant' });
+    expect(brainsBySession.get('deck_projB_brain')).toMatchObject({ accessScope: 'org_oversight', shareRole: 'viewer' });
+  });
+
+  it('logs SQL column/function errors carrying "does not exist" (42703/42883) while keeping fail-closed zero grant in both catch blocks (P0-2)', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
+    const makeSqlErr = (code: string | undefined, message: string) => {
+      const err = new Error(message) as Error & { code?: string };
+      if (code !== undefined) err.code = code;
+      return err;
+    };
+
+    try {
+      // Case A: listActiveSharesForUser fails with PG 42703 undefined_column ("does not exist")
+      const memDb = new InMemorySharedGlobalTaskDb();
+      const baseDb = memDb.asDatabase();
+      const failingSharesDb: Database = {
+        ...baseDb,
+        query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+          if (sql.includes('server_shares') && sql.includes('session_shares')) {
+            throw makeSqlErr('42703', 'column "updated_at" does not exist');
+          }
+          return baseDb.query<T>(sql, params);
+        },
+      };
+
+      const accessA = await resolveGlobalTaskAccessForUser(failingSharesDb, 'member-server-part');
+      expect(accessA).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.[1]).toContain('Failed to list active shares');
+
+      // Case B: listActiveSharesForUser fails with PG 42883 undefined_function ("does not exist")
+      warnSpy.mockClear();
+      const failingFuncDb: Database = {
+        ...baseDb,
+        query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+          if (sql.includes('server_shares') && sql.includes('session_shares')) {
+            throw makeSqlErr('42883', 'function bad_helper(text) does not exist');
+          }
+          return baseDb.query<T>(sql, params);
+        },
+      };
+      expect(await resolveGlobalTaskAccessForUser(failingFuncDb, 'member-server-part')).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      // Case C: plugin.resolveGlobalTaskExtraAccess fails with PG 42703 ("does not exist")
+      warnSpy.mockClear();
+      const mockPlugin = {
+        resolveGlobalTaskExtraAccess: vi.fn(async () => {
+          throw makeSqlErr('42703', 'column "dept_scope" does not exist');
+        }),
+      } as unknown as EnterpriseServerPlugin;
+      __setLoadedEnterpriseServerPluginForTests(mockPlugin);
+      const snapC = await listGlobalTaskSnapshotForUser(baseDb, 'outsider-1');
+      expect(snapC.servers).toEqual([]);
+      expect(snapC.tasks).toEqual([]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.[1]).toContain('Failed to resolve plugin extra access');
+
+      // Case D: explicit PG 42P01 undefined_table degrades silently without spurious warning
+      warnSpy.mockClear();
+      const missingTableDb: Database = {
+        ...baseDb,
+        query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
+          if (sql.includes('server_shares') && sql.includes('session_shares')) {
+            throw makeSqlErr('42P01', 'relation "server_shares" does not exist');
+          }
+          return baseDb.query<T>(sql, params);
+        },
+      };
+      __setLoadedEnterpriseServerPluginForTests({
+        resolveGlobalTaskExtraAccess: vi.fn(async () => {
+          throw makeSqlErr('42P01', 'relation "department_members" does not exist');
+        }),
+      } as unknown as EnterpriseServerPlugin);
+      expect(await resolveGlobalTaskAccessForUser(missingTableDb, 'member-server-part')).toEqual([]);
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
