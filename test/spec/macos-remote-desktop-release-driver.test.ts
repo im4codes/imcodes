@@ -310,4 +310,37 @@ describe('macOS remote-desktop release driver', () => {
       '/release/imcodes-remote-desktop-disclosure',
     ]);
   });
+
+  it('forwards --host-toolchain-root through compileComponents when provided', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-macos-rd-host-tc-'));
+    roots.push(root);
+    const work = join(root, 'work');
+    const release = join(root, 'release');
+    await mkdir(work, { recursive: true });
+    await mkdir(release, { recursive: true });
+    await writeFile(join(work, 'imcodes-remote-desktop-worker'), 'worker', { mode: 0o755 });
+
+    const seenCalls: Array<{ file: string; args: string[] }> = [];
+    compileComponents(
+      {
+        sdkRoot: root,
+        artifactRoot: release,
+        arch: 'arm64',
+        hostToolchainRoot: '/opt/chromium-llvm-host',
+        jobs: 3,
+        fileNames: ['imcodes-remote-desktop-worker'],
+      },
+      {
+        run: (file: string, args: string[]) => {
+          seenCalls.push({ file, args });
+          return '';
+        },
+        workDirectory: work,
+      },
+    );
+
+    expect(seenCalls).toHaveLength(1);
+    expect(seenCalls[0].args).toContain('--host-toolchain-root');
+    expect(seenCalls[0].args).toContain('/opt/chromium-llvm-host');
+  });
 });

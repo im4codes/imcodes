@@ -20,6 +20,7 @@ COMMON_DIR="$REPOSITORY_ROOT/native/remote-desktop-common"
 SDK_ROOT=""
 ARTIFACT_ROOT=""
 TARGET_CPU=""
+HOST_TOOLCHAIN_ROOT=""
 FLTK_ROOT=""
 JSONCPP_ROOT=""
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -28,12 +29,14 @@ usage() {
   cat >&2 <<'USAGE'
 usage: build-worker-from-sdk.sh --sdk-root DIR --artifact-root DIR
                                [--target-cpu arm64|x64] [--jobs N]
+                               [--host-toolchain-root DIR]
                                [--fltk-root DIR --jsoncpp-root DIR]
 
-  --sdk-root       An installed immutable libwebrtc SDK.
-  --artifact-root  Output directory for the components. Replaced wholesale.
-  --target-cpu     Architecture to build. Default: the SDK's own.
-  --jobs           Compile parallelism. Default: all cores.
+  --sdk-root            An installed immutable libwebrtc SDK.
+  --artifact-root       Output directory for the components. Replaced wholesale.
+  --target-cpu          Architecture to build. Default: the SDK's own.
+  --host-toolchain-root Optional host LLVM root (bin/clang, ld64.lld, llvm-ar) matching sdk-build toolchain.clang.
+  --jobs                Compile parallelism. Default: all cores.
 USAGE
   exit 2
 }
@@ -43,6 +46,7 @@ while [[ $# -gt 0 ]]; do
     --sdk-root) SDK_ROOT="${2:-}"; shift 2 ;;
     --artifact-root) ARTIFACT_ROOT="${2:-}"; shift 2 ;;
     --target-cpu) TARGET_CPU="${2:-}"; shift 2 ;;
+    --host-toolchain-root) HOST_TOOLCHAIN_ROOT="${2:-}"; shift 2 ;;
     --jobs) JOBS="${2:-}"; shift 2 ;;
     --fltk-root) FLTK_ROOT="${2:-}"; shift 2 ;;
     --jsoncpp-root) JSONCPP_ROOT="${2:-}"; shift 2 ;;
@@ -83,12 +87,41 @@ SDK_MACOS_SDK="$(read_metadata toolchain.macosSdk)"
 # The SDK carries the compiler it was built with, which is a binary for the
 # architecture of the machine that produced it -- not of the target. Both SDKs
 # are cross-compiled on Apple silicon, so an Intel builder gets an arm64 clang
-# that cannot execute, and the only symptom is "bad CPU type in executable".
+# that cannot execute unless --host-toolchain-root supplies matching Chromium
+# host binaries of the exact same toolchain.clang revision.
 HOST_ARCH="$(uname -m)"
-[[ "$HOST_ARCH" == "$SDK_HOST_ARCH" ]] || {
-  echo "this SDK ships a $SDK_HOST_ARCH toolchain and cannot run on a $HOST_ARCH host" >&2
-  exit 1
-}
+SDK_CLANG_REVISION="$(read_metadata toolchain.clang)"
+if [[ -n "$HOST_TOOLCHAIN_ROOT" ]]; then
+  [[ "$HOST_TOOLCHAIN_ROOT" != "/" && "$HOST_TOOLCHAIN_ROOT" == /* ]] \
+    || { echo "host toolchain path must be absolute and not the filesystem root: $HOST_TOOLCHAIN_ROOT" >&2; exit 2; }
+  for required_host_file in \
+    "$HOST_TOOLCHAIN_ROOT/cr_build_revision" \
+    "$HOST_TOOLCHAIN_ROOT/bin/clang" \
+    "$HOST_TOOLCHAIN_ROOT/bin/ld64.lld" \
+    "$HOST_TOOLCHAIN_ROOT/bin/llvm-ar"; do
+    [[ -e "$required_host_file" ]] \
+      || { echo "host toolchain is incomplete, missing: $required_host_file" >&2; exit 1; }
+  done
+  HOST_CLANG_REVISION="$(python3 -c 'import re, sys; print(re.split(r"[\s,]+", open(sys.argv[1]).read().strip())[0])' "$HOST_TOOLCHAIN_ROOT/cr_build_revision")"
+  [[ "$HOST_CLANG_REVISION" == "$SDK_CLANG_REVISION" ]] || {
+    echo "host toolchain revision $HOST_CLANG_REVISION does not match SDK toolchain.clang $SDK_CLANG_REVISION" >&2
+    exit 1
+  }
+  for host_tool in clang lld llvm-ar; do
+    HOST_TOOL_INFO="$(lipo -info "$HOST_TOOLCHAIN_ROOT/bin/$host_tool" 2>&1 || true)"
+    [[ "$HOST_TOOL_INFO" == *"$HOST_ARCH"* ]] || {
+      echo "host toolchain $host_tool does not support $HOST_ARCH: $HOST_TOOL_INFO" >&2
+      exit 1
+    }
+  done
+  TOOLCHAIN_BIN_DIR="$HOST_TOOLCHAIN_ROOT/bin"
+else
+  [[ "$HOST_ARCH" == "$SDK_HOST_ARCH" ]] || {
+    echo "this SDK ships a $SDK_HOST_ARCH toolchain and cannot run on a $HOST_ARCH host" >&2
+    exit 1
+  }
+  TOOLCHAIN_BIN_DIR="$SDK_ROOT/toolchain/bin"
+fi
 
 command -v xcrun >/dev/null || { echo 'xcrun is required to locate the macOS SDK' >&2; exit 1; }
 SYSROOT="$(xcrun --show-sdk-path)"
@@ -109,8 +142,8 @@ case "$TARGET_CPU" in
   *) echo '--target-cpu must be arm64 or x64' >&2; exit 2 ;;
 esac
 
-CLANG="$SDK_ROOT/toolchain/bin/clang"
-LLVM_AR="$SDK_ROOT/toolchain/bin/llvm-ar"
+CLANG="$TOOLCHAIN_BIN_DIR/clang"
+LLVM_AR="$TOOLCHAIN_BIN_DIR/llvm-ar"
 
 # --- flags, verbatim from the SDK ---------------------------------------------
 #
@@ -312,7 +345,7 @@ link_component() {
   "$CLANG" --driver-mode=g++ "@$main_rsp" -c "$SCRIPT_DIR/$main_source" -o "$main_object"
   "$CLANG" --driver-mode=g++ \
     "--target=$TARGET_TRIPLE" -isysroot "$SYSROOT" "$DEPLOYMENT_TARGET_FLAG" \
-    -fuse-ld=lld -B "$SDK_ROOT/toolchain/bin" -nostdlib++ \
+    -fuse-ld=lld -B "$TOOLCHAIN_BIN_DIR" -nostdlib++ \
     "$main_object" "$SHARED_ARCHIVE" \
     "$SDK_ROOT/lib/libwebrtc.a" \
     "$SDK_ROOT/lib/libjsoncpp.a" \

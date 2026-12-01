@@ -37,7 +37,12 @@ import {
   writeDaemonRuntimeJson,
 } from '../../scripts/daemon-runtime-artifacts.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
-import { sh as buildDaemonRuntimeSh } from '../../scripts/build-daemon-runtime.mjs';
+import {
+  buildCrossDarwinNpmCiInvocation,
+  buildCrossDarwinPrebuildInvocation,
+  sh as buildDaemonRuntimeSh,
+  verifyStagedDarwinNativeBinaries,
+} from '../../scripts/build-daemon-runtime.mjs';
 // @ts-expect-error Plain ESM helper under scripts/
 import { runSmokeCommand } from '../../scripts/run-preview-dist-smoke.mjs';
 
@@ -964,5 +969,101 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
     expect(spawnCalls[0].args).toEqual(['/d', '/s', '/c', '"npx.cmd vitest run"']);
     expect(spawnCalls[0].opts.windowsVerbatimArguments).toBe(true);
     expect(spawnCalls[0].opts.shell).toBe(false);
+  });
+
+  it('cross-stages darwin-arm64 npm ci via host Node with --cpu=arm64 and verifies Mach-O slices statically', () => {
+    const work = tempDir('imcodes-dr-cross-darwin-');
+    const hostBinDir = join(work, 'host-node', 'bin');
+    const foreignBinDir = join(work, 'foreign-node', 'bin');
+    const hostNpmCli = join(work, 'host-node', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    const foreignNode = join(foreignBinDir, 'node');
+    const hostNode = join(hostBinDir, 'node');
+    mkdirSync(hostBinDir, { recursive: true });
+    mkdirSync(foreignBinDir, { recursive: true });
+    mkdirSync(join(work, 'host-node', 'lib', 'node_modules', 'npm', 'bin'), { recursive: true });
+    writeFileSync(hostNode, '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(foreignNode, '#!/bin/sh\n', { mode: 0o755 });
+    writeFileSync(hostNpmCli, '// fake npm-cli\n');
+
+    const inv = buildCrossDarwinNpmCiInvocation({
+      hostExecPath: hostNode,
+      nodeInfoNodeBin: foreignNode,
+      targetArch: 'arm64',
+      repoRoot: work,
+      baseEnv: { PATH: '/usr/bin:/bin' },
+    });
+
+    expect(inv.command).toBe(hostNode);
+    expect(inv.command).not.toBe(foreignNode);
+    expect(inv.args).toEqual([hostNpmCli, 'ci', '--omit=dev', '--ignore-scripts', '--cpu=arm64', '--os=darwin', '--no-audit', '--no-fund']);
+    expect(inv.env.npm_config_arch).toBe('arm64');
+    expect(inv.env.npm_config_cpu).toBe('arm64');
+    expect(inv.env.npm_config_os).toBe('darwin');
+    expect(inv.env.PATH.startsWith(`${hostBinDir}:`)).toBe(true);
+
+    const crossModulesDir = join(work, 'cross', 'node_modules');
+    const prebuildScript = join(crossModulesDir, 'prebuild-install', 'bin.js');
+    mkdirSync(join(crossModulesDir, 'prebuild-install'), { recursive: true });
+    mkdirSync(join(crossModulesDir, 'node-datachannel'), { recursive: true });
+    writeFileSync(prebuildScript, '// fake prebuild-install\n');
+    const prebuildInv = buildCrossDarwinPrebuildInvocation({
+      hostExecPath: hostNode,
+      targetArch: 'arm64',
+      crossNodeModulesDir: crossModulesDir,
+      baseEnv: inv.env,
+    });
+    expect(prebuildInv.command).toBe(hostNode);
+    expect(prebuildInv.cwd).toBe(join(crossModulesDir, 'node-datachannel'));
+    expect(prebuildInv.args).toEqual([prebuildScript, '-r', 'napi', '--arch', 'arm64', '--platform', 'darwin']);
+    expect(prebuildInv.env.npm_config_arch).toBe('arm64');
+    expect(prebuildInv.env.npm_config_platform).toBe('darwin');
+
+    const makeMachO = (cpuType: number): Buffer => {
+      const buf = Buffer.alloc(32);
+      buf.writeUInt32LE(0xfeedfacf, 0);
+      buf.writeUInt32LE(cpuType, 4);
+      return buf;
+    };
+    const ARM64_CPU = 0x0100000c;
+    const X64_CPU = 0x01000007;
+
+    const stageDir = join(work, 'stage');
+    const pkgDir = join(stageDir, 'package');
+    const stagedNode = join(stageDir, 'bin', 'node');
+    mkdirSync(join(stageDir, 'bin'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', '@img', 'sharp-darwin-arm64'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', 'sharp'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64'), { recursive: true });
+    mkdirSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release'), { recursive: true });
+    writeFileSync(stagedNode, makeMachO(ARM64_CPU));
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'pty.node'), makeMachO(ARM64_CPU));
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'), makeMachO(ARM64_CPU));
+    writeFileSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release', 'node_datachannel.node'), makeMachO(ARM64_CPU));
+
+    const targetInfo = parseDaemonRuntimeTarget('darwin-arm64');
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).not.toThrow();
+
+    // Wrong-arch node-datachannel must be rejected.
+    writeFileSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release', 'node_datachannel.node'), makeMachO(X64_CPU));
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).toThrow(/node_datachannel\.node/u);
+    writeFileSync(join(pkgDir, 'node_modules', 'node-datachannel', 'build', 'Release', 'node_datachannel.node'), makeMachO(ARM64_CPU));
+
+    // Wrong-arch spawn-helper must be rejected.
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'), makeMachO(X64_CPU));
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).toThrow(/spawn-helper/u);
+
+    // Fix spawn-helper, break node binary arch -> must be rejected.
+    writeFileSync(join(pkgDir, 'node_modules', 'node-pty', 'prebuilds', 'darwin-arm64', 'spawn-helper'), makeMachO(ARM64_CPU));
+    writeFileSync(stagedNode, makeMachO(X64_CPU));
+    expect(() => verifyStagedDarwinNativeBinaries(pkgDir, targetInfo, { nodeBinPath: stagedNode })).toThrow(/staged node binary/u);
+
+    // Workflow smoke keeps host execution + foreign-slice static checks in both ci.yml and build-node-exe.yml.
+    for (const wfPath of ['.github/workflows/ci.yml', '.github/workflows/build-node-exe.yml']) {
+      const wfText = readFileSync(wfPath, 'utf8');
+      expect(wfText).toContain('if [ "$TARGET" = "${HOST_OS}-${HOST_ARCH}" ]; then');
+      expect(wfText).toContain('lipo "$SMOKE_ROOT/bin/node" -verify_arch "$EXPECTED_MACHO"');
+      expect(wfText).toContain('lipo "$bin" -verify_arch "$EXPECTED_MACHO"');
+      expect(wfText).toContain('codesign --verify --strict --verbose=2 "$SMOKE_ROOT/bin/node"');
+    }
   });
 });

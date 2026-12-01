@@ -194,9 +194,9 @@ jobs:
 
   macos-unit-tests:
     name: Unit Tests (macOS, shard ${{ matrix.shard }}/3)
-    # macos-15 and macos-latest/macos-26 target GitHub's macOS arm64 pool; keep macos-unit-tests on macos-15-intel (x86_64) while Controlled Node Executable covers macos-15 arm64.
+    # Keep macOS runners on macos-15-intel (x86_64) to avoid GitHub macOS arm64 pool contention/starvation; cross-builds still target both arm64 and x64.
     runs-on: macos-15-intel
-    # Keep at 3 disjoint shards (max-parallel: 3): even when mobile-speech.yml also runs on macos-26 for speech-path changes, 3 + 1 (Controlled Node Executable / PR Remote Desktop on macos-15) + 1 (mobile-speech on macos-26) = 5 <= 5 repo-wide macOS runner cap.
+    # Keep at 3 disjoint shards (max-parallel: 3): even when mobile-speech.yml also runs on macos-26 for speech-path changes, 3 + 1 (Controlled Node Executable / PR Remote Desktop on macos-15-intel) + 1 (mobile-speech on macos-26) = 5 <= 5 repo-wide macOS runner cap.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -223,15 +223,15 @@ jobs:
   # a runner with no WebRTC checkout, no gn and no ninja. Before this existed
   # nothing in CI built the macOS components at all.
   #
-  # arm64 only here. Both architectures are built in build-node-exe.yml for a
-  # release; doing both on every push would double a four-minute job to catch
-  # regressions that are almost never architecture-specific.
+  # Runs on macos-15-intel (x86_64) using the pinned Chromium LLVM Intel host
+  # toolchain to cross-build both x64 and arm64 components, statically check
+  # Mach-O arch + minos on both slices, and execute the host x64 probe.
   macos-remote-desktop-components:
     name: macOS Remote Desktop (from SDK)
     # controlled-node-executables already builds, signs, notarizes, and verifies both arm64 and x64
     # macOS remote-desktop components on master/main/dev; keep this check for PRs and repro/**.
     if: github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     # Bounds a hung execution well below GitHub's 6 h default (normal ~2-4 min).
     timeout-minutes: 60
     steps:
@@ -241,58 +241,82 @@ jobs:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
           cache: 'npm'
       - run: ./scripts/ci-npm-ci.sh .
+      - name: Restore the pinned Chromium LLVM Intel host toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/chromium-llvm-host-cache
+          key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
+      - name: Install the pinned Chromium LLVM Intel host toolchain
+        run: >-
+          node scripts/install-chromium-llvm-host-toolchain.mjs
+          --dest "$RUNNER_TEMP/chromium-llvm-host"
+          --cache-dir "$RUNNER_TEMP/chromium-llvm-host-cache"
       # Deliberately not cached. The extracted SDK is ~850MB per architecture,
       # which would spend most of the repository's 10GB Actions cache budget to
       # save a download of well under a minute.
-      - name: Install the pinned libwebrtc SDK
+      - name: Install and build from the pinned libwebrtc SDKs (x64 & arm64)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          IMCODES_MACOS_REMOTE_DESKTOP_JOBS: 3
         run: |
           set -euo pipefail
-          lock="native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json"
-          tag="$(node -p "require('./$lock').releaseTag")"
-          asset="$(node -p "require('./$lock').assetName")"
-          repository="$(node -p "require('./$lock').repository")"
-          download="$RUNNER_TEMP/libwebrtc-sdk-download"
-          mkdir -p "$download"
-          gh release download "$tag" --repo "$repository" --pattern "$asset" \
-            --dir "$download" --clobber
-          # Verifies the lock against the archive before extracting anything,
-          # and against every extracted file's digest afterwards.
-          node scripts/install-libwebrtc-sdk.mjs --target macos-arm64 \
-            "$download/$asset" "$RUNNER_TEMP/libwebrtc-sdk"
-          rm -rf "$download"
-      - name: Verify the installed SDK against the committed lock
-        run: >-
-          node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock
-          --target macos-arm64
-          native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json
-          "$RUNNER_TEMP/libwebrtc-sdk"
-      - name: Build the remote-desktop components
-        run: |
-          bash native/macos-remote-desktop/build-worker-from-sdk.sh \
-            --sdk-root "$RUNNER_TEMP/libwebrtc-sdk" \
-            --artifact-root "$RUNNER_TEMP/remote-desktop-components" \
-            --target-cpu arm64 --jobs 3
+          for arch in x64 arm64; do
+            lock="native/macos-remote-desktop/libwebrtc-sdk-${arch}.lock.json"
+            tag="$(node -p "require('./$lock').releaseTag")"
+            asset="$(node -p "require('./$lock').assetName")"
+            repository="$(node -p "require('./$lock').repository")"
+            download="$RUNNER_TEMP/libwebrtc-sdk-download-$arch"
+            sdk="$RUNNER_TEMP/libwebrtc-sdk-$arch"
+            mkdir -p "$download"
+            gh release download "$tag" --repo "$repository" --pattern "$asset" \
+              --dir "$download" --clobber
+            # Verifies the lock against the archive before extracting anything,
+            # and against every extracted file's digest afterwards.
+            node scripts/install-libwebrtc-sdk.mjs --target "macos-$arch" \
+              "$download/$asset" "$sdk"
+            rm -rf "$download"
+            node scripts/libwebrtc-sdk-artifacts.mjs verify-sdk-lock \
+              --target "macos-$arch" "$lock" "$sdk"
+            bash native/macos-remote-desktop/build-worker-from-sdk.sh \
+              --sdk-root "$sdk" \
+              --artifact-root "$RUNNER_TEMP/remote-desktop-components-$arch" \
+              --target-cpu "$arch" \
+              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
+              --jobs "$IMCODES_MACOS_REMOTE_DESKTOP_JOBS"
+            rm -rf "$sdk"
+          done
       # Linking is not the same as working: a complete flag set is what
       # separates a binary that runs from one that segfaults in a constructor,
-      # and only running it tells them apart.
-      - name: Run each component
+      # and only running it tells them apart. Execute host x64 binaries and
+      # statically verify thin Mach-O slices for both x64 and arm64.
+      - name: Run each host component and verify Mach-O slices
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/remote-desktop-components"
+          for arch in x64 arm64; do
+            expected_macho="arm64"
+            [ "$arch" = "x64" ] && expected_macho="x86_64"
+            for component in imcodes-remote-desktop-worker \
+              imcodes-remote-desktop-launch-agent \
+              imcodes-remote-desktop-disclosure \
+              imcodes-virtual-display-helper; do
+              bin="$RUNNER_TEMP/remote-desktop-components-$arch/$component"
+              test -x "$bin"
+              described="$(lipo -info "$bin")"
+              case "$described" in
+                *"is architecture: $expected_macho") ;;
+                *) echo "$component ($arch) unexpected lipo output: $described" >&2; exit 1 ;;
+              esac
+              minos="$(otool -l "$bin" | awk '/^ *minos /{print $2; exit}')"
+              test -n "$minos"
+              echo "verified $arch/$component ($described, minos $minos)"
+            done
+          done
+          cd "$RUNNER_TEMP/remote-desktop-components-x64"
           for component in imcodes-remote-desktop-worker \
             imcodes-remote-desktop-launch-agent \
             imcodes-remote-desktop-disclosure \
             imcodes-virtual-display-helper; do
-            test -x "$component"
-            # A usage error is the CORRECT answer to a nonsense argument: these
-            # exit 64 (EX_USAGE) and name the invocation they did not
-            # understand. What is being distinguished here is a process that
-            # ran from one that could not -- 126 and 127 are the shell's codes
-            # for "cannot execute", which is what a wrong-architecture binary
-            # or a missing dynamic library produces.
             set +e
             output="$(./"$component" --imcodes-ci-probe 2>&1)"
             status=$?
@@ -303,7 +327,7 @@ jobs:
             fi
             first="$(printf '%s\n' "$output" | head -1)"
             test -n "$first"
-            echo "$component -> $first (exit $status)"
+            echo "x64/$component -> $first (exit $status)"
           done
 
   # ── Windows unit tests (WezTerm backend) ──────────────────────────────────
@@ -1036,7 +1060,7 @@ jobs:
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
-          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
+          CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15-intel","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
           echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "controlled_node_matrix=${CONTROLLED_NODE_MATRIX}" >> "$GITHUB_OUTPUT"
           echo "android_changed=${ANDROID_CHANGED}" >> "$GITHUB_OUTPUT"
@@ -1208,6 +1232,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/libwebrtc-sdk-archives
           key: imcodes-libwebrtc-macos-${{ hashFiles('native/macos-remote-desktop/libwebrtc-sdk-arm64.lock.json', 'native/macos-remote-desktop/libwebrtc-sdk-x64.lock.json') }}-v1
+      - name: Restore the pinned Chromium LLVM Intel host toolchain
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/chromium-llvm-host-cache
+          key: imcodes-chromium-llvm-host-${{ hashFiles('native/macos-remote-desktop/llvm-host-toolchain-x64.lock.json') }}-v1
+      - name: Install the pinned Chromium LLVM Intel host toolchain
+        if: runner.os == 'macOS'
+        run: >-
+          node scripts/install-chromium-llvm-host-toolchain.mjs
+          --dest "$RUNNER_TEMP/chromium-llvm-host"
+          --cache-dir "$RUNNER_TEMP/chromium-llvm-host-cache"
       - name: Build, sign and notarize the macOS remote-desktop components
         if: runner.os == 'macOS'
         env:
@@ -1244,6 +1280,7 @@ jobs:
               --sdk-root "$sdk" \
               --artifact-root "dist-node-exe/remote-desktop-worker/darwin-$arch" \
               --worker-version "$IMCODES_BUILD_VERSION" \
+              --host-toolchain-root "$RUNNER_TEMP/chromium-llvm-host" \
               --jobs 3
             # The EXTRACTED tree only: ~850MB each, and the runner still has
             # packaging and upload to do. The archive stays for the cache.
@@ -1452,8 +1489,38 @@ jobs:
               HOME_ROOT="$(mktemp -d "${RUNNER_TEMP}/daemon-runtime-home.XXXXXX")"
               tar -xzf "dist-node-exe/daemon-runtime/daemon-runtime-${TARGET}.tar.gz" -C "$SMOKE_ROOT"
               chmod -R a-w "$SMOKE_ROOT"
-              env -i HOME="$HOME_ROOT" IMCODES_HOME="$HOME_ROOT/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
-                "$SMOKE_ROOT/bin/node" "$SMOKE_ROOT/package/dist/src/index.js" --version
+              HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+              HOST_ARCH="$(uname -m)"
+              case "$HOST_ARCH" in
+                x86_64) HOST_ARCH="x64" ;;
+                aarch64|arm64) HOST_ARCH="arm64" ;;
+              esac
+              if [ "$TARGET" = "${HOST_OS}-${HOST_ARCH}" ]; then
+                env -i HOME="$HOME_ROOT" IMCODES_HOME="$HOME_ROOT/.imcodes" IMCODES_MUX="tmux" PATH="/nonexistent" \
+                  "$SMOKE_ROOT/bin/node" "$SMOKE_ROOT/package/dist/src/index.js" --version
+              else
+                TARGET_ARCH="${TARGET#darwin-}"
+                EXPECTED_MACHO="$TARGET_ARCH"
+                [ "$EXPECTED_MACHO" = "x64" ] && EXPECTED_MACHO="x86_64"
+                test -f "$SMOKE_ROOT/package/dist/src/index.js"
+                lipo "$SMOKE_ROOT/bin/node" -verify_arch "$EXPECTED_MACHO"
+                lipo -info "$SMOKE_ROOT/bin/node"
+                codesign --verify --strict --verbose=2 "$SMOKE_ROOT/bin/node"
+                if [ -d "$SMOKE_ROOT/package/node_modules/sharp" ]; then
+                  test -d "$SMOKE_ROOT/package/node_modules/@img/sharp-${TARGET}"
+                fi
+                if [ -d "$SMOKE_ROOT/package/node_modules/node-pty" ]; then
+                  test -f "$SMOKE_ROOT/package/node_modules/node-pty/prebuilds/${TARGET}/pty.node"
+                fi
+                while IFS= read -r -d '' bin; do
+                  if lipo -info "$bin" >/dev/null 2>&1; then
+                    lipo "$bin" -verify_arch "$EXPECTED_MACHO"
+                  fi
+                  if [ -n "${IMCODES_MACOS_SIGNING_IDENTITY:-}" ]; then
+                    codesign --verify --strict "$bin"
+                  fi
+                done < <(find "$SMOKE_ROOT/package/node_modules" -type f \( -name '*.node' -o -name '*.dylib' -o -name 'spawn-helper' \) -print0)
+              fi
             ) &
             pids+=("$!")
           done
