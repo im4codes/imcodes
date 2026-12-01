@@ -32,9 +32,34 @@ export interface PendingTaskPanelCollapseTarget {
 
 let pendingCollapseTarget: PendingTaskPanelCollapseTarget | null = null;
 
+let collapseNonceCounter = 0;
+const confirmedCollapseNonces = new Set<number>();
+
+/** Generates a monotonically increasing collapse intent nonce. */
+export function nextTaskPanelCollapseNonce(): number {
+  return ++collapseNonceCounter;
+}
+
+/** Check if a collapse intent nonce has already been fulfilled by its target panel. */
+export function isPendingTaskPanelCollapseConfirmed(nonce?: number): boolean {
+  if (nonce === undefined) return false;
+  return confirmedCollapseNonces.has(nonce);
+}
+
+/** Mark a collapse intent nonce as permanently fulfilled and clear pending target if matched. */
+export function markPendingTaskPanelCollapseConfirmed(nonce?: number): void {
+  if (nonce !== undefined) {
+    confirmedCollapseNonces.add(nonce);
+  }
+  if (nonce === undefined || (pendingCollapseTarget && pendingCollapseTarget.nonce === nonce)) {
+    pendingCollapseTarget = null;
+  }
+}
+
 /**
  * Record a pending task panel collapse intent for a target server and session.
  * Preserved across server switches, delayed snapshots, and delayed mounting until consumed by the target panel.
+ * Already-confirmed nonces are ignored and will not be re-registered.
  */
 export function recordPendingTaskPanelCollapse(target: {
   serverId?: string | null;
@@ -47,10 +72,16 @@ export function recordPendingTaskPanelCollapse(target: {
     pendingCollapseTarget = null;
     return;
   }
+  const nonce = typeof target.nonce === 'number' && Number.isFinite(target.nonce)
+    ? target.nonce
+    : nextTaskPanelCollapseNonce();
+  if (confirmedCollapseNonces.has(nonce)) {
+    return;
+  }
   pendingCollapseTarget = {
     serverId: cleanServerId,
     sessionName: cleanSession,
-    nonce: typeof target.nonce === 'number' && Number.isFinite(target.nonce) ? target.nonce : Date.now(),
+    nonce,
   };
 }
 
@@ -134,7 +165,9 @@ export function consumePendingTaskPanelCollapse(input: {
   if (input.nonce !== undefined && pendingCollapseTarget.nonce !== input.nonce) {
     return false;
   }
+  const nonce = pendingCollapseTarget.nonce;
   pendingCollapseTarget = null;
+  confirmedCollapseNonces.add(nonce);
   if (input.isCovering) {
     input.onCollapse();
   }
@@ -274,4 +307,6 @@ export function resetTaskPairPanelMemoryForTests(): void {
   memoryFlags.clear();
   legacyCleaned = false;
   pendingCollapseTarget = null;
+  confirmedCollapseNonces.clear();
+  collapseNonceCounter = 0;
 }

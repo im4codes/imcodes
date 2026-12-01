@@ -171,7 +171,10 @@ import {
 import {
   TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
   clearPendingTaskPanelCollapse,
+  isPendingTaskPanelCollapseConfirmed,
+  markPendingTaskPanelCollapseConfirmed,
   matchesPendingTaskPanelCollapse,
+  nextTaskPanelCollapseNonce,
   recordPendingTaskPanelCollapse,
   type PendingTaskPanelCollapseTarget,
 } from './task-pair-panel-state.js';
@@ -4919,6 +4922,8 @@ function InternalMainApp() {
   // never blocks restoring the tab of the server being entered.
   const explicitSelectionServerRef = useRef<string | null>(null);
 
+  const [pendingTaskPanelCollapse, setPendingTaskPanelCollapse] = useState<PendingTaskPanelCollapseTarget | null>(null);
+
   /**
    * `remember: false` marks an AUTOMATIC selection (restoring the saved tab,
    * replacing a tab that no longer exists, auto-entering a server). Those are
@@ -4927,8 +4932,17 @@ function InternalMainApp() {
    */
   const setActiveSession = useCallback((
     name: string | null,
-    opts?: { keepSubWindows?: boolean; scrollToBottom?: boolean; remember?: boolean },
+    opts?: {
+      keepSubWindows?: boolean;
+      scrollToBottom?: boolean;
+      remember?: boolean;
+      preserveCollapseTarget?: boolean;
+    },
   ) => {
+    if (!opts?.preserveCollapseTarget) {
+      clearPendingTaskPanelCollapse();
+      setPendingTaskPanelCollapse(null);
+    }
     const deliberate = Boolean(name) && opts?.remember !== false;
     const currentServerId = selectedServerIdRef.current ?? selectedServerId;
     rememberIntentRef.current = deliberate ? name : null;
@@ -9264,9 +9278,8 @@ function InternalMainApp() {
     setPendingTaskQuote((prev) => (prev?.nonce === nonce ? null : prev));
   }, []);
 
-  const [pendingTaskPanelCollapse, setPendingTaskPanelCollapse] = useState<PendingTaskPanelCollapseTarget | null>(null);
-  const taskPanelCollapseNonceRef = useRef(0);
   const consumePendingTaskPanelCollapse = useCallback((nonce?: number) => {
+    markPendingTaskPanelCollapseConfirmed(nonce);
     clearPendingTaskPanelCollapse(nonce);
     setPendingTaskPanelCollapse((prev) => (nonce === undefined || prev?.nonce === nonce ? null : prev));
   }, []);
@@ -9327,7 +9340,7 @@ function InternalMainApp() {
         ? {
             serverId: selectedServerIdRef.current ?? null,
             sessionName: session,
-            nonce: ++taskPanelCollapseNonceRef.current,
+            nonce: nextTaskPanelCollapseNonce(),
           }
         : null);
     if (target.isSubSession) {
@@ -9342,11 +9355,11 @@ function InternalMainApp() {
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
         setPendingTaskQuote(null);
-        if (resolvedCollapseTarget) {
+        if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
           recordPendingTaskPanelCollapse(resolvedCollapseTarget);
           setPendingTaskPanelCollapse(resolvedCollapseTarget);
         } else {
-          clearPendingTaskPanelCollapse();
+          clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
           setPendingTaskPanelCollapse(null);
         }
         return;
@@ -9357,6 +9370,7 @@ function InternalMainApp() {
         setActiveSession(sub.parentSession, {
           keepSubWindows: true,
           scrollToBottom: options?.scrollToBottom,
+          preserveCollapseTarget: Boolean(resolvedCollapseTarget),
         });
       }
       // Use the same authoritative open path as the mobile sub-session bar.
@@ -9368,7 +9382,10 @@ function InternalMainApp() {
       openSubSessionWindow(sub.id, { scrollToBottom: options?.scrollToBottom });
     } else {
       safeLocalStorageSetItem('rcc_session', session);
-      setActiveSession(session, { scrollToBottom: options?.scrollToBottom });
+      setActiveSession(session, {
+        scrollToBottom: options?.scrollToBottom,
+        preserveCollapseTarget: Boolean(resolvedCollapseTarget),
+      });
       // A mobile sub-session is a full-screen overlay. Merely selecting its
       // already-active parent session restores the persisted overlay, leaving
       // the notification's main-session target hidden underneath it.
@@ -9388,12 +9405,12 @@ function InternalMainApp() {
     } else {
       setPendingTaskQuote(null);
     }
-    if (resolvedCollapseTarget) {
+    if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
       recordPendingTaskPanelCollapse(resolvedCollapseTarget);
       setPendingTaskPanelCollapse(resolvedCollapseTarget);
     } else {
-      clearPendingTaskPanelCollapse();
-      setPendingTaskPanelCollapse(null);
+      clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
+      setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
     }
   }, [closeAllSubSessionWindows, openSubSessionWindow, resolveNavigationSubSession, setActiveSession, updatePendingNav]);
 
@@ -9516,7 +9533,7 @@ function InternalMainApp() {
           ? {
               serverId: scopedServerId ?? null,
               sessionName: session,
-              nonce: ++taskPanelCollapseNonceRef.current,
+              nonce: nextTaskPanelCollapseNonce(),
             }
           : null)
     );
@@ -9531,12 +9548,12 @@ function InternalMainApp() {
           ...(taskQuote ? { taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
         });
-        if (resolvedCollapseTarget) {
+        if (resolvedCollapseTarget && !isPendingTaskPanelCollapseConfirmed(resolvedCollapseTarget.nonce)) {
           recordPendingTaskPanelCollapse(resolvedCollapseTarget);
           setPendingTaskPanelCollapse(resolvedCollapseTarget);
         } else {
-          clearPendingTaskPanelCollapse();
-          setPendingTaskPanelCollapse(null);
+          clearPendingTaskPanelCollapse(resolvedCollapseTarget?.nonce);
+          setPendingTaskPanelCollapse((prev) => (resolvedCollapseTarget && prev?.nonce === resolvedCollapseTarget.nonce ? null : (resolvedCollapseTarget ? prev : null)));
         }
       } else {
         updatePendingNav(null);
@@ -9583,7 +9600,7 @@ function InternalMainApp() {
         if (typeof session === 'string' && session.trim()) {
           const collapseNonce = (typeof taskPanelCollapseNonce === 'number')
             ? taskPanelCollapseNonce
-            : ++taskPanelCollapseNonceRef.current;
+            : nextTaskPanelCollapseNonce();
           collapseTarget = {
             serverId: typeof sid === 'string' && sid.trim() ? sid.trim() : (selectedServerIdRef.current ?? null),
             sessionName: session.trim(),
@@ -9591,7 +9608,7 @@ function InternalMainApp() {
           };
           recordPendingTaskPanelCollapse(collapseTarget);
           setPendingTaskPanelCollapse(collapseTarget);
-          window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
+          window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
         } else {
           window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
         }
@@ -9652,7 +9669,7 @@ function InternalMainApp() {
     } else {
       setPendingTaskQuote(null);
     }
-    const collapseNonce = ++taskPanelCollapseNonceRef.current;
+    const collapseNonce = nextTaskPanelCollapseNonce();
     const collapseTarget: PendingTaskPanelCollapseTarget = {
       serverId: targetServerId,
       sessionName: targetSessionName,
@@ -9660,7 +9677,7 @@ function InternalMainApp() {
     };
     recordPendingTaskPanelCollapse(collapseTarget);
     setPendingTaskPanelCollapse(collapseTarget);
-    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT, { detail: { nonce: collapseNonce } }));
+    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
     navigateToTargetServerAndSession(targetServerId, targetSessionName, undefined, nextTaskQuote, collapseTarget);
   }, [dismissNotificationBlockingViews, i18n?.language, i18n?.resolvedLanguage, navigateToTargetServerAndSession]);
 

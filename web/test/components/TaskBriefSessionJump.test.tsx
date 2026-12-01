@@ -6,10 +6,16 @@ import { clearGlobalTaskBriefCache } from '../../src/components/GlobalTaskBriefM
 import { globalTaskModeStore, formatTaskJumpQuote } from '../../src/global-task-mode-store.js';
 import {
   TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT,
+  clearPendingTaskPanelCollapse,
+  getPendingTaskPanelCollapse,
+  isPendingTaskPanelCollapseConfirmed,
+  markPendingTaskPanelCollapseConfirmed,
+  nextTaskPanelCollapseNonce,
   readServerWideChoice,
   recordPendingTaskPanelCollapse,
   resetTaskPairPanelMemoryForTests,
   writeServerWideChoice,
+  type PendingTaskPanelCollapseTarget,
 } from '../../src/task-pair-panel-state.js';
 
 vi.mock('react-i18next', () => ({
@@ -563,6 +569,211 @@ describe('Task Brief Modal Open Session jump and panel collapse', () => {
 
       // Crucial assertion: localStorage remains expanded (false), NOT overwritten to true!
       expect(readServerWideChoice({ serverId: 'srv-tablet', mobile: true })).toBe(false);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('multi-panel sequential mounting where non-target mounts first does not consume intent, target consumes and collapses', async () => {
+    setDevice('phone');
+    // Ensure both servers start with expanded preference
+    writeServerWideChoice({ serverId: 'srv-other', mobile: true, collapsed: false });
+    writeServerWideChoice({ serverId: 'srv-target', mobile: true, collapsed: false });
+
+    // Non-target host and anchor
+    const hostOther = document.createElement('div');
+    hostOther.className = 'chat-main';
+    const titlebarOther = document.createElement('div');
+    titlebarOther.className = 'chat-titlebar';
+    hostOther.appendChild(titlebarOther);
+    document.body.appendChild(hostOther);
+    const anchorRefOther = { current: titlebarOther };
+    const mountTargetOther = document.createElement('div');
+    hostOther.appendChild(mountTargetOther);
+
+    // Target host and anchor
+    const hostTarget = document.createElement('div');
+    hostTarget.className = 'chat-main';
+    const titlebarTarget = document.createElement('div');
+    titlebarTarget.className = 'chat-titlebar';
+    hostTarget.appendChild(titlebarTarget);
+    document.body.appendChild(hostTarget);
+    const anchorRefTarget = { current: titlebarTarget };
+    const mountTargetTarget = document.createElement('div');
+    hostTarget.appendChild(mountTargetTarget);
+
+    const otherEvents = [
+      {
+        eventId: 'e-other',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-other', title: 'Other task', toStatus: 'working', executor: 'deck_sub_other' },
+      },
+    ] as never[];
+    const targetEvents = [
+      {
+        eventId: 'e-target',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-target', title: 'Target task', toStatus: 'working', executor: 'deck_sub_target' },
+      },
+    ] as never[];
+
+    const collapseNonce = nextTaskPanelCollapseNonce();
+    recordPendingTaskPanelCollapse({ serverId: 'srv-target', sessionName: 'deck_target', nonce: collapseNonce });
+
+    let nonTargetConsumedNonce: number | undefined;
+    let targetConsumedNonce: number | undefined;
+
+    try {
+      // 1. Mount non-target panel first
+      render(
+        <TaskPairStatusPanelHost
+          events={otherEvents}
+          serverId="srv-other"
+          sessionName="deck_other"
+          mobileAnchorRef={anchorRefOther}
+          onPendingCollapseConsumed={(n) => { nonTargetConsumedNonce = n; }}
+        />,
+        { container: mountTargetOther },
+      );
+
+      // Trigger collapse overlay broadcast (as happens during navigation)
+      act(() => {
+        window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+      });
+
+      // Crucial assertion: non-target listener MUST NOT consume the target collapse intent
+      expect(nonTargetConsumedNonce).toBeUndefined();
+      expect(isPendingTaskPanelCollapseConfirmed(collapseNonce)).toBe(false);
+      expect(getPendingTaskPanelCollapse()?.nonce).toBe(collapseNonce);
+
+      // 2. Mount target panel second
+      render(
+        <TaskPairStatusPanelHost
+          events={targetEvents}
+          serverId="srv-target"
+          sessionName="deck_target"
+          mobileAnchorRef={anchorRefTarget}
+          onPendingCollapseConsumed={(n) => { targetConsumedNonce = n; }}
+        />,
+        { container: mountTargetTarget },
+      );
+
+      const targetPanel = titlebarTarget.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(targetPanel).toBeTruthy();
+
+      // Crucial assertion: target panel consumes intent and is collapsed
+      expect(targetPanel.classList.contains('is-collapsed')).toBe(true);
+      expect(targetPanel.classList.contains('is-fullscreen')).toBe(false);
+      expect(targetConsumedNonce).toBe(collapseNonce);
+      expect(isPendingTaskPanelCollapseConfirmed(collapseNonce)).toBe(true);
+      expect(getPendingTaskPanelCollapse()).toBeNull();
+    } finally {
+      hostOther.remove();
+      hostTarget.remove();
+    }
+  });
+
+  it('target consumes intent, user expands, switch away and return: panel remains expanded and does not re-collapse', async () => {
+    setDevice('phone');
+    const host = document.createElement('div');
+    host.className = 'chat-main';
+    const titlebar = document.createElement('div');
+    titlebar.className = 'chat-titlebar';
+    host.appendChild(titlebar);
+    document.body.appendChild(host);
+    const anchorRef = { current: titlebar };
+    const mountTarget = document.createElement('div');
+    host.appendChild(mountTarget);
+
+    const liveEvents = [
+      {
+        eventId: 'e-1',
+        type: 'task_pair.event',
+        ts: Date.now(),
+        payload: { taskId: 't-remount', title: 'Remount task', toStatus: 'working', executor: 'deck_sub_exec' },
+      },
+    ] as never[];
+
+    // 1. Record pending collapse intent for target session
+    const collapseNonce = nextTaskPanelCollapseNonce();
+    recordPendingTaskPanelCollapse({ serverId: 'srv-remount', sessionName: 'deck_target', nonce: collapseNonce });
+
+    let activeSession = 'deck_target';
+    let pendingCollapseOverlayState: PendingTaskPanelCollapseTarget | null = {
+      serverId: 'srv-remount',
+      sessionName: 'deck_target',
+      nonce: collapseNonce,
+    };
+
+    const onConsumed = (nonce?: number) => {
+      markPendingTaskPanelCollapseConfirmed(nonce);
+      clearPendingTaskPanelCollapse(nonce);
+      if (nonce === undefined || pendingCollapseOverlayState?.nonce === nonce) {
+        pendingCollapseOverlayState = null;
+      }
+    };
+
+    try {
+      // 2. Mount target panel with collapse intent
+      const { rerender } = render(
+        <TaskPairStatusPanelHost
+          events={liveEvents}
+          serverId="srv-remount"
+          sessionName={activeSession}
+          mobileAnchorRef={anchorRef}
+          pendingCollapseOverlay={pendingCollapseOverlayState}
+          onPendingCollapseConsumed={onConsumed}
+        />,
+        { container: mountTarget },
+      );
+
+      const panel = titlebar.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panel).toBeTruthy();
+
+      // 3. Target panel consumed intent and collapsed
+      expect(panel.classList.contains('is-collapsed')).toBe(true);
+      expect(panel.classList.contains('is-fullscreen')).toBe(false);
+      expect(isPendingTaskPanelCollapseConfirmed(collapseNonce)).toBe(true);
+      expect(pendingCollapseOverlayState).toBeNull();
+
+      // 4. User clicks toggle to expand panel to fullscreen
+      fireEvent.click(titlebar.querySelector('.task-pair-status-compact') as HTMLElement);
+      expect(panel.classList.contains('is-fullscreen')).toBe(true);
+      expect(panel.classList.contains('is-collapsed')).toBe(false);
+
+      // 5. User switches away to another session ('deck_other')
+      activeSession = 'deck_other';
+      clearPendingTaskPanelCollapse();
+      rerender(
+        <TaskPairStatusPanelHost
+          events={[]}
+          serverId="srv-remount"
+          sessionName={activeSession}
+          mobileAnchorRef={anchorRef}
+          pendingCollapseOverlay={pendingCollapseOverlayState}
+          onPendingCollapseConsumed={onConsumed}
+        />,
+      );
+
+      // 6. User switches back to target session ('deck_target')
+      activeSession = 'deck_target';
+      rerender(
+        <TaskPairStatusPanelHost
+          events={liveEvents}
+          serverId="srv-remount"
+          sessionName={activeSession}
+          mobileAnchorRef={anchorRef}
+          pendingCollapseOverlay={pendingCollapseOverlayState}
+          onPendingCollapseConsumed={onConsumed}
+        />,
+      );
+
+      // 7. Crucial assertion: Target panel remains expanded as user left it, NOT re-collapsed by the old nonce!
+      const panelAfterReturn = titlebar.querySelector('[data-testid="task-pair-status-panel"]') as HTMLElement;
+      expect(panelAfterReturn.classList.contains('is-fullscreen')).toBe(true);
+      expect(panelAfterReturn.classList.contains('is-collapsed')).toBe(false);
     } finally {
       host.remove();
     }
