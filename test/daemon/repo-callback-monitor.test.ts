@@ -9,6 +9,8 @@ import {
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import {
+  REPO_CALLBACK_DEFAULT_PROMPTS,
+  REPO_CALLBACK_MAX_PROMPT_CHARS,
   computeRepoCallbackSinceAtMs,
   createDefaultRepoCallbackConfig,
   renderRepoCallbackPrompt,
@@ -2362,6 +2364,34 @@ describe('RepoCallbackMonitor background polling & delivery', () => {
       expect(callbacks[0]!.status).toBe('pending');
 
       store.close();
+    });
+
+    it('renders default ci_failed workflow prompt cleanly without unresolved tokens or length truncation', () => {
+      expect(REPO_CALLBACK_DEFAULT_PROMPTS.ci_failed.length).toBeLessThanOrEqual(REPO_CALLBACK_MAX_PROMPT_CHARS);
+
+      const rendered = renderRepoCallbackPrompt(REPO_CALLBACK_DEFAULT_PROMPTS.ci_failed, {
+        repo: 'acme/widget',
+        projectDir: '/tmp/repo-a',
+        event: 'ci_failed',
+        title: 'CI Suite',
+        number: '42',
+        url: 'https://github.com/acme/widget/actions/runs/987654321',
+        author: 'alice',
+        branch: 'dev',
+        status: 'completed',
+        conclusion: 'failure',
+        details: 'Commit: deadbeef\nFailed jobs: unit-tests (step: npm test)',
+        callbackId: 'cb_ci_default_test',
+      });
+
+      expect(rendered).not.toContain('{{');
+      expect(rendered).toContain('Repository CI failure detected in acme/widget (/tmp/repo-a).');
+      expect(rendered).toContain('Run: #42 — CI Suite');
+      expect(rendered).toContain('[Callback ID: cb_ci_default_test | source: repo]');
+      expect(rendered).toContain('callback_update');
+      expect(rendered).toContain('EVERY failed job');
+      expect(rendered).toContain('full unit suites');
+      expect(rendered).toContain('`gh run view <run-id> --log-failed`');
     });
   });
 });
