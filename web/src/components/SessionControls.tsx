@@ -2796,6 +2796,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const directAppendMode = deliveryMode === SESSION_SEND_DELIVERY_MODES.APPEND;
   const swipeBackRef = useSwipeBack(onMobileFileBrowserClose);
   const [hasText, setHasText] = useState(false);
+  const hasTextRef = useRef(false);
+  hasTextRef.current = hasText;
+  const lastComposerSelectionRef = useRef<{ start: number; end: number; textSnapshot: string } | null>(null);
   const [composerFocused, setComposerFocused] = useState(false);
   const composerFocusListenersRef = useRef<Set<(focused: boolean) => void>>(new Set());
   const subscribeComposerFocus = useCallback((listener: (focused: boolean) => void) => {
@@ -3889,15 +3892,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       closeQuickSuggestions();
       closeCloudDocPicker();
     };
+    const handleSelectionChange = () => {
+      if (typeof document === 'undefined' || document.activeElement !== el) return;
+      if (programmaticVoiceWriteRef.current || inlineVoiceActiveRef.current) return;
+      const sel = getComposerSelectionOffsets(el);
+      if (!sel) return;
+      lastComposerSelectionRef.current = {
+        start: sel.start,
+        end: sel.end,
+        textSnapshot: readComposerElementText(el, { preserveEditingLines: true }),
+      };
+    };
     el.addEventListener('compositionstart', handleCompositionStart);
     el.addEventListener('compositionupdate', markImeActivity);
     el.addEventListener('compositionend', handleCompositionEnd);
     el.addEventListener('blur', handleNativeBlur);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('selectionchange', handleSelectionChange);
+    }
     return () => {
       el.removeEventListener('compositionstart', handleCompositionStart);
       el.removeEventListener('compositionupdate', markImeActivity);
       el.removeEventListener('compositionend', handleCompositionEnd);
       el.removeEventListener('blur', handleNativeBlur);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('selectionchange', handleSelectionChange);
+      }
     };
   }, [closeQuickSuggestions, closeCloudDocPicker]);
 
@@ -5248,10 +5268,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setMobileComposerMultiline(false);
       return;
     }
-    const currentHasText = !!readComposerElementText(root).trim();
+    const hasEmbeddedVoice = VoiceInput.isAvailable();
     const singleLineTrailingCount = serverId
-      ? (VoiceInput.isAvailable() && (inlineDesktopVoiceRef.current || !currentHasText) ? 2 : 1)
-      : 0;
+      ? (hasEmbeddedVoice ? 2 : 1)
+      : (hasEmbeddedVoice ? 1 : 0);
     // Require real second-line clearance beyond single-line font/ascender/subpixel
     // variance (mobile 16px * 1.45 = 23.2px + 14px padding = 37.2px for 1 line vs
     // 60.4px for 2 lines; ~52.3px avoids both false positives and late flips).
@@ -6619,6 +6639,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       pendingConfigOverrideRef.current = null;
       setPendingDelegateTarget(null);
       if (divRef.current) setComposerElementText(divRef.current, '');
+      lastComposerSelectionRef.current = null;
+      hasTextRef.current = false;
       setHasText(false);
       publishComposerText('');
       setMobileComposerExpanded(false);
@@ -6755,6 +6777,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!isEditableQueuedEntry(entry)) return;
     if (editingQueuedMessageId === entry.clientMessageId || (!editingQueuedMessageId && getText() === entry.text)) {
       if (divRef.current) setComposerElementText(divRef.current, '');
+      lastComposerSelectionRef.current = null;
+      hasTextRef.current = false;
       setHasText(false);
       publishComposerText('');
       setMobileComposerExpanded(false);
@@ -7021,6 +7045,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     },
     [],
   );
+  const setVoiceInputAudioLevelHandler = useCallback(
+    (cb: ((level: number) => void) | null) => {
+      if (Object.prototype.hasOwnProperty.call(VoiceInput, 'onAudioLevel')) {
+        VoiceInput.onAudioLevel?.(cb);
+      }
+    },
+    [],
+  );
 
   const stopInlineVoice = useCallback((options?: {
     abort?: boolean;
@@ -7049,18 +7081,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setVoiceModelLoading(false);
     }
     if (wasActive) {
-      VoiceInput.onAudioLevel(null);
+      setVoiceInputAudioLevelHandler(null);
       setVoiceInputModelLoadingHandler(null);
     }
     const caretTarget = inlineVoiceSegmentRef.current.caretAfterSegment;
     detachInlineVoiceRobotHost(inlineVoiceRobotHostRef.current);
-    if (
-      options?.restoreCaret
-      && divRef.current
-      && typeof document !== 'undefined'
-      && document.activeElement === divRef.current
-    ) {
-      setComposerCaretOffset(divRef.current, caretTarget);
+    if (divRef.current) {
+      const stoppedText = readComposerElementText(divRef.current, { preserveEditingLines: true });
+      const clampedCaret = Math.min(caretTarget, stoppedText.length);
+      lastComposerSelectionRef.current = {
+        start: clampedCaret,
+        end: clampedCaret,
+        textSnapshot: stoppedText,
+      };
+      if (
+        options?.restoreCaret
+        && typeof document !== 'undefined'
+        && document.activeElement === divRef.current
+      ) {
+        setComposerCaretOffset(divRef.current, clampedCaret);
+      }
     }
     if (wasActive) {
       void Promise.resolve(VoiceInput.stopListening({ abort }))
@@ -7275,7 +7315,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
-    VoiceInput.onAudioLevel(null);
+    setVoiceInputAudioLevelHandler(null);
     setVoiceInputModelLoadingHandler(null);
     // Detach the robot badge without rewriting root text so browser-inserted edits stay intact.
     detachInlineVoiceRobotHost(inlineVoiceRobotHostRef.current);
@@ -7289,7 +7329,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputDisabledRef.current || !VoiceInput.isAvailable()) return false;
     const el = divRef.current;
     if (!el || !el.isConnected) return false;
-    const existingSel = getComposerSelectionOffsets(el);
+    const liveSel = getComposerSelectionOffsets(el);
+    const initialText = readComposerElementText(el, { preserveEditingLines: true });
+    const savedSel = !liveSel && lastComposerSelectionRef.current?.textSnapshot === initialText
+      ? { start: lastComposerSelectionRef.current.start, end: lastComposerSelectionRef.current.end }
+      : null;
+    const existingSel = liveSel ?? savedSel;
     if (typeof document === 'undefined' || document.activeElement !== el) {
       focusComposerForTyping(existingSel ? undefined : { moveCursorToEnd: true });
       if (existingSel) {
@@ -7335,7 +7380,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setVoiceModelLoading(loading);
     });
 
-    VoiceInput.onAudioLevel((rawLevel) => {
+    setVoiceInputAudioLevelHandler((rawLevel) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
       setInlineVoiceLevel(clampVoiceRobotLevel(rawLevel));
     });
@@ -7375,7 +7420,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
         const currentPlain = readComposerElementText(target);
         const currentEditing = readComposerElementText(target, { preserveEditingLines: true });
-        setHasText(!!currentPlain.trim());
+        if (!inlineVoiceActiveRef.current) {
+          const clampedCaret = Math.min(seg.caretAfterSegment, currentEditing.length);
+          lastComposerSelectionRef.current = {
+            start: clampedCaret,
+            end: clampedCaret,
+            textSnapshot: currentEditing,
+          };
+        }
+        const nextHasText = !!currentPlain.trim();
+        hasTextRef.current = nextHasText;
+        setHasText(nextHasText);
         publishComposerText(currentPlain);
         syncHistoryEditOrDraft(
           currentEditing,
@@ -7464,7 +7519,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const handleVoiceButtonActivate = useCallback(() => {
     if (inputDisabledRef.current) return;
-    if (inlineDesktopVoiceRef.current || isNativeMacDesktop() || isPcAppInlineVoiceSupported()) {
+    const composerHasText = hasTextRef.current
+      || !!(divRef.current && readComposerElementText(divRef.current).trim());
+    if (
+      composerHasText
+      || inlineVoiceActiveRef.current
+      || inlineDesktopVoiceRef.current
+      || isNativeMacDesktop()
+      || isPcAppInlineVoiceSupported()
+    ) {
       if (inlineVoiceActiveRef.current) {
         stopInlineVoice({ abort: false, restoreCaret: true });
       } else {
@@ -10087,7 +10150,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     window.addEventListener('focus', onWindowFocus);
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
-  const showEmbeddedVoiceButton = isMobileLayout && VoiceInput.isAvailable() && (inlineDesktopVoice || !hasText);
+  const voiceAvailable = VoiceInput.isAvailable();
+  const useCompactInlineVoiceButton = voiceAvailable
+    && (hasText || inlineVoiceActive)
+    && (!inlineDesktopVoice || isMobileLayout);
+  const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
+  const showDesktopVoiceButton = !isMobileLayout && voiceAvailable && !useCompactInlineVoiceButton;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
@@ -12710,7 +12778,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 editingText,
                 getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
               );
-              setHasText(!!currentText.trim());
+              const nextHasText = !!currentText.trim();
+              hasTextRef.current = nextHasText;
+              setHasText(nextHasText);
+              if (divRef.current && !programmaticVoiceWriteRef.current) {
+                const liveSel = getComposerSelectionOffsets(divRef.current);
+                if (liveSel) {
+                  lastComposerSelectionRef.current = {
+                    start: liveSel.start,
+                    end: liveSel.end,
+                    textSnapshot: editingText,
+                  };
+                }
+              }
               publishComposerText(currentText);
               syncMobileComposerMetrics();
               if (sendWarning) clearSendWarning();
@@ -12912,7 +12992,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             <div class="controls-composer-trailing-actions">
               {showEmbeddedVoiceButton && (
                 <button
-                  class={`btn btn-voice btn-voice-embedded${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
+                  class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
                   // Open on pointerdown (fires synchronously at touch-start) so the
                   // tap is never lost to the ~300ms click delay or to a re-render
                   // unmounting this conditionally-rendered button mid-gesture, and
@@ -12942,12 +13022,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     handleVoiceButtonActivate();
                   }}
                   disabled={inputDisabled}
-                  aria-pressed={inlineDesktopVoice ? inlineVoiceActive : undefined}
+                  aria-pressed={inlineDesktopVoice || useCompactInlineVoiceButton ? inlineVoiceActive : undefined}
                   data-voice-trigger="embedded"
+                  data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
                   data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
                   data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-                  title={hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input')}
-                  aria-label={t('voice.voice_input')}
+                  title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
+                  aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
                 >
                   🎙
                 </button>
@@ -13025,7 +13106,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
           </>
         )}
-        {!isMobileLayout && VoiceInput.isAvailable() && (
+        {showDesktopVoiceButton && (
           <button
             class={`btn btn-voice${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
             onPointerDown={(e) => e.preventDefault()}
@@ -13035,7 +13116,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             data-voice-trigger="desktop"
             data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
             data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-            title={hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input')}
+            title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
+            aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
           >
             🎙
           </button>

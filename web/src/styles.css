@@ -1512,6 +1512,19 @@ html.native-ios-mac .chat-dl-btn {
   position: static;
   transform: none;
 }
+.btn-voice.btn-voice-embedded-compact {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  font-size: 13px;
+  line-height: 1;
+  align-self: flex-end;
+}
 
 .composer-delivery-mode {
   min-height: 30px;
@@ -2339,6 +2352,17 @@ html.native-ios-mac .chat-dl-btn {
      Nothing else needs `.controls-composer` positioned on desktop: its only
      other absolute child is the embedded voice button, which is mobile-only. */
   .controls-composer { position: static; }
+  .controls-composer-trailing-actions {
+    position: static;
+    transform: none;
+    align-self: flex-end;
+    align-items: center;
+    padding: 0 2px 2px 4px;
+    flex-shrink: 0;
+  }
+  .controls-input.controls-input-with-trailing-1 {
+    padding-right: 4px;
+  }
 
   /* The top border is the resize target.
 
@@ -3605,6 +3629,14 @@ html.native-ios-mac .chat-dl-btn {
     border: 1px solid rgba(125,211,252,0.18);
     color: #cbd5e1;
   }
+  .btn-voice.btn-voice-embedded-compact {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    border-radius: 999px;
+    font-size: 14px;
+    align-self: flex-end;
+  }
   .controls .btn-attachment-mobile-stacked {
     width: 38px;
     height: 38px;
@@ -3644,6 +3676,12 @@ html.native-ios-mac .chat-dl-btn {
   }
   .controls-composer-mobile-expanded .btn-voice-embedded,
   .controls-composer-mobile-expanded .btn-attachment-embedded { height: 34px; }
+  .controls-composer-mobile-expanded .btn-voice.btn-voice-embedded-compact {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    align-self: center;
+  }
   .controls-wrapper-mobile-expanded .btn-input-expand-floating {
     position: fixed;
     left: 18px;
@@ -3929,6 +3967,9 @@ html.native-ios-mac .chat-dl-btn {
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
   animation: voice-editor-orbit 2.4s linear infinite;
+}
+.btn-voice.btn-voice-embedded-compact.btn-voice-inline-active::before {
+  border-radius: 999px;
 }
 .controls-inline-voice-robot-host {
   display: inline-flex;

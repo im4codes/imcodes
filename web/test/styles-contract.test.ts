@@ -2422,4 +2422,23 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.composer-upload-menu\s*\{[^}]*left:\s*auto[^}]*right:\s*0/);
     expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.composer-upload-menu\s*\{[^}]*bottom:\s*auto[^}]*top:\s*calc\(100%\s*\+\s*6px\)[^}]*left:\s*auto[^}]*right:\s*0/);
   });
+
+  it('styles compact embedded inline mic cleanly across desktop, mobile, expanded mobile, and circular active ring without disturbing desktop resize-edge positioning', () => {
+    const compactRule = cssWithoutComments.match(/\.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(compactRule).toMatch(/width:\s*26px/);
+    expect(compactRule).toMatch(/height:\s*26px/);
+    expect(compactRule).toMatch(/border-radius:\s*999px/);
+    expect(compactRule).toMatch(/align-self:\s*flex-end/);
+
+    expect(cssWithoutComments).toMatch(/\.btn-voice\.btn-voice-embedded-compact\.btn-voice-inline-active::before\s*\{[^}]*border-radius:\s*999px/);
+
+    const desktopBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(min-width:\s*641px\)/).join('\n');
+    expect(desktopBlocks).toMatch(/\.controls-composer\s*\{\s*position:\s*static;\s*\}/);
+    expect(desktopBlocks).toMatch(/\.controls-composer-trailing-actions\s*\{[^}]*position:\s*static[^}]*align-self:\s*flex-end/);
+    expect(desktopBlocks).toMatch(/\.controls-input\.controls-input-with-trailing-1\s*\{[^}]*padding-right:\s*4px/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
+  });
 });

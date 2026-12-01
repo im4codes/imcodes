@@ -1156,4 +1156,91 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     }
   });
+
+  it('toggles real Web Speech inline dictation via compact embedded mic after typing, preserves middle/start cursor across stop and restart, and never opens VoiceOverlay', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLDivElement;
+    input.focus();
+    input.textContent = 'hello world';
+    const sel = window.getSelection()!;
+    const midRange = document.createRange();
+    midRange.setStart(input.firstChild as Text, 5);
+    midRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(midRange);
+    fireEvent.input(input);
+
+    const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+    expect(compactMic).not.toBeNull();
+    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 10, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.querySelector('.voice-overlay')).toBeNull();
+    expect(instances).toHaveLength(1);
+    expect(instances[0].start).toHaveBeenCalledTimes(1);
+    expect(instances[0].startCallDepthInsideGesture).toBe(true);
+
+    const rec1 = instances[0];
+    rec1.onstart?.();
+    rec1.onresult?.({
+      results: {
+        length: 1,
+        0: { 0: { transcript: 'there' }, isFinal: false },
+      },
+    });
+    expect(input.textContent).toBe('hello there world');
+
+    // Stop via second tap, preserving spoken text and caret after segment
+    fireEvent.pointerDown(compactMic, { pointerId: 11, button: 0, pointerType: 'touch', isPrimary: true });
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec1.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(false);
+    expect(input.textContent).toBe('hello there world');
+    expect(window.getSelection()?.getRangeAt(0).startOffset).toBe(11);
+
+    // Move caret to start (offset 0) and tap compact mic again to insert a second segment at index 0
+    const startRange = document.createRange();
+    startRange.setStart(input.firstChild as Text, 0);
+    startRange.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(startRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    inUserGesture = true;
+    fireEvent.pointerDown(compactMic, { pointerId: 12, button: 0, pointerType: 'touch', isPrimary: true });
+    inUserGesture = false;
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(instances).toHaveLength(2);
+    expect(instances[1].startCallDepthInsideGesture).toBe(true);
+    const rec2 = instances[1];
+    rec2.onstart?.();
+    rec2.onresult?.({
+      results: {
+        length: 1,
+        0: { 0: { transcript: 'Hi,' }, isFinal: true },
+      },
+    });
+    expect(input.textContent).toBe('Hi,hello there world');
+  });
 });
