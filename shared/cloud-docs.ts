@@ -1258,8 +1258,15 @@ export function extractEligiblePhase2SingleCellOp(
   };
 }
 
+export const CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS = 500;
+export const CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS = 500;
+
 export interface CloudDocIdentityAuthorizationTarget {
   sessionName: string;
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  actorKind: 'owner' | 'participant';
+  actorUserId?: string | null;
   projectId?: string | null;
   projectName?: string | null;
 }
@@ -1271,6 +1278,10 @@ export interface CloudDocIdentityAuthorizationRequest {
 
 export interface CloudDocIdentityTargetAuthorizationResult {
   sessionName: string;
+  sessionInstanceId?: string;
+  runtimeEpoch?: string;
+  actorKind?: 'owner' | 'participant';
+  actorUserId?: string | null;
   authorized: boolean;
   allowedDocIds?: string[];
 }

@@ -14,13 +14,18 @@ import {
 } from '../../src/daemon/session-identity-local-store.js';
 import {
   captureIdentityAuthorizationSnapshot,
+  clearIdentityLaunchBinding,
   enforceCurrentAuthorizationOnPrompt,
   extractProtectedCloudDocEntries,
   filterIdentityPromptForSessionAsync,
   filterProtectedOverlayByAuthorizedDocs,
+  getLiveProtectedUserIdentityOverlay,
   persistExplicitSessionIdentity,
+  recordAppliedSessionIdentityProof,
+  registerIdentityLaunchBinding,
   resetSessionIdentityResolverCacheForTests,
   resolveEffectiveIdentities,
+  resolveEffectiveIdentitiesWithSnapshot,
   resolveEffectiveIdentityPrompt,
   resolveEffectiveIdentityPromptWithSnapshot,
   setLiveProtectedUserIdentityOverlay,
@@ -109,13 +114,24 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
           truncated: false,
         }), { status: 200 });
       }
-      const reqTargets = Array.isArray(rawBody?.targets)
-        ? (rawBody.targets as Array<{ sessionName: string }>).map((t) => t.sessionName)
+      const reqTargetObjs = Array.isArray(rawBody?.targets)
+        ? (rawBody.targets as Array<{
+            sessionName: string;
+            sessionInstanceId?: string;
+            runtimeEpoch?: string;
+            actorKind?: 'owner' | 'participant';
+            actorUserId?: string | null;
+          }>)
         : [];
+      const reqTargets = reqTargetObjs.map((t) => t.sessionName);
       const authorizedSessionNames = state.authorizedSessionNames ?? reqTargets;
-      const targets = state.targets ?? reqTargets.map((sessionName) => ({
-        sessionName,
-        authorized: authorizedSessionNames.includes(sessionName),
+      const targets = state.targets ?? reqTargetObjs.map((t) => ({
+        sessionName: t.sessionName,
+        ...(t.sessionInstanceId !== undefined ? { sessionInstanceId: t.sessionInstanceId } : {}),
+        ...(t.runtimeEpoch !== undefined ? { runtimeEpoch: t.runtimeEpoch } : {}),
+        ...(t.actorKind !== undefined ? { actorKind: t.actorKind } : {}),
+        ...(t.actorUserId !== undefined ? { actorUserId: t.actorUserId } : {}),
+        authorized: authorizedSessionNames.includes(t.sessionName),
         allowedDocIds: state.allowedDocIds,
       }));
       return new Response(JSON.stringify({
@@ -516,9 +532,10 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       updatedAt: 400,
       authorizedSessionNames: ['sess-ent1', 'sess-ent2'],
     });
-    const afterStale = await resolveEffectiveIdentities([ent1Ref], { boundServerId: async () => 'srv-1' });
+    const afterStale = await resolveEffectiveIdentities([ent1Ref, ent2Ref], { boundServerId: async () => 'srv-1' });
     expect(afterStale.get('sess-ent1')?.prompt).not.toContain('Stale Replay Body');
     expect(afterStale.get('sess-ent1')?.prompt).not.toContain('Stale NoEpoch Body');
+    expect(afterStale.get('sess-ent2')?.prompt).toContain('Scoped Secret');
 
     // Fresh recovery push AFTER scoped invalidation (rev=4, updatedAt=401, global aclEpoch STILL 0!) recovers cleanly!
     await handleSessionIdentityPush({
@@ -826,9 +843,9 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     vi.stubEnv('IMCODES_HOME', home);
     resetIdentityStoreCacheForTests();
 
-    seedStoreSession('sess-a');
-    seedStoreSession('sess-b');
-    seedStoreSession('sess-c');
+    const sessA = seedStoreSession('sess-a');
+    const sessB = seedStoreSession('sess-b');
+    const singleSess = seedStoreSession('sess-c');
 
     await handleSessionIdentityPush({
       scope: 'user',
@@ -840,10 +857,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       authorizedSessionNames: ['sess-a', 'sess-b'],
     });
 
-    const sessions = [
-      makeSessionRecord('sess-a'),
-      makeSessionRecord('sess-b'),
-    ];
+    const sessions = [sessA, sessB];
     const appliedPrompts: Array<{ name: string; prompt: string | undefined }> = [];
 
     await syncSessionIdentities({
@@ -871,7 +885,6 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
       aclEpoch: getSharedMemoryAclEpoch(),
       authorizedSessionNames: new Set(['sess-c']),
     });
-    const singleSess = makeSessionRecord('sess-c');
     const singleApplied: Array<string | undefined> = [];
     await syncSessionIdentity('sess-c', {
       listLocalSessions: () => [singleSess],
@@ -1163,5 +1176,381 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     );
     expect(runtimeIdentityPrompt).toBe('Transport Static');
     expect(store.get('deck_tx_brain')?.appliedIdentityHash).toBe(identityPromptHash('Transport Static'));
+  });
+
+  it('Round 2 P0 1: SQLite startup cleanup runs atomically inside BEGIN IMMEDIATE so concurrent writer revisions are preserved', async () => {
+    const home = makeHome('imcodes-unitb-sqlite-atomic-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+
+    const dbPath = localSessionIdentityDbPath();
+    // Seed an older pre-sanitization SQLite database on connection #1
+    const seedDb = new DatabaseSync(dbPath);
+    seedDb.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS session_identity_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_identity_profiles (
+        scope TEXT NOT NULL, scope_key TEXT NOT NULL, content TEXT NOT NULL, content_hash TEXT NOT NULL,
+        revision INTEGER NOT NULL, updated_at INTEGER NOT NULL, source TEXT NOT NULL, source_file TEXT,
+        PRIMARY KEY (scope, scope_key)
+      );
+    `);
+    seedDb.prepare(`
+      INSERT INTO session_identity_profiles (scope, scope_key, content, content_hash, revision, updated_at, source)
+      VALUES ('session', 'srv-1:s1', '[CloudDoc: Old | id=cdoc_1] Stale Secret', 'h1', 1, 100, 'web')
+    `).run();
+
+    // Simulate a second concurrent writer updating 'session' row to a clean new revision (rev=2) BEFORE cleanup reads inside BEGIN IMMEDIATE
+    const concurrentDb = new DatabaseSync(dbPath);
+    concurrentDb.exec('PRAGMA busy_timeout = 5000;');
+    concurrentDb.prepare(`
+      INSERT OR REPLACE INTO session_identity_profiles (scope, scope_key, content, content_hash, revision, updated_at, source)
+      VALUES ('session', 'srv-1:s1', 'Clean Concurrent Session Rule', 'h2', 2, 200, 'web')
+    `).run();
+    concurrentDb.prepare(`
+      INSERT INTO session_identity_profiles (scope, scope_key, content, content_hash, revision, updated_at, source)
+      VALUES ('project', 'proj-1', 'Project Base\n[CloudDoc: P | id=cdoc_2] Dirty Project Secret', 'h3', 1, 201, 'web')
+    `).run();
+    concurrentDb.close();
+    seedDb.close();
+
+    // Opening the local store runs sanitizeStoredProtectedCloudDocs inside BEGIN IMMEDIATE (reads + updates under one write lock)
+    const loadedSession = await getLocalSessionIdentityProfile('session', 'srv-1:s1');
+    const loadedProject = await getLocalSessionIdentityProfile('project', 'proj-1');
+    expect(loadedSession?.content).toBe('Clean Concurrent Session Rule');
+    expect(loadedSession?.revision).toBe(2);
+    expect(loadedProject?.content).toBe('Project Base');
+  });
+
+  it('Round 2 P0 2: enforces server-confirmed instance/actor binding, rejects mismatched/unconfirmed responses, and supports valid transport restart', async () => {
+    const home = makeHome('imcodes-unitb-p02-binding-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const rec = seedStoreSession('sess-restart', { runtimeType: 'transport' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-tok-1' }),
+    };
+
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Static\n[CloudDoc: D1 | id=cdoc_1] Restart Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-restart']),
+    });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Static', source: 'web' });
+
+    // 1. Server omitting instance/epoch confirmation in targets -> fail closed
+    mockBatchAuthFetch(() => ({
+      allowedDocIds: ['cdoc_1'],
+      authorizedSessionNames: ['sess-restart'],
+      targets: [{ sessionName: 'sess-restart', authorized: true, allowedDocIds: ['cdoc_1'] }],
+    }));
+    const unconfirmedServer = await resolveEffectiveIdentityPromptWithSnapshot(
+      { name: 'sess-restart', sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(unconfirmedServer.prompt).not.toContain('Restart Secret');
+
+    // 2. Legitimate transport restart (new runtimeEpoch before upsertSession) with formal launchToken SUCCEEDS
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'] }));
+    const nextEpoch = 'epoch-restarted-2';
+    const launchToken = registerIdentityLaunchBinding({
+      sessionName: 'sess-restart',
+      sessionInstanceId: rec.sessionInstanceId!,
+      runtimeEpoch: nextEpoch,
+      priorRuntimeEpoch: rec.runtimeEpoch,
+      runtimeType: 'transport',
+      runtime: mockRuntime,
+    });
+    const restarted = await resolveEffectiveIdentityPromptWithSnapshot(
+      {
+        name: 'sess-restart',
+        sessionInstanceId: rec.sessionInstanceId,
+        runtimeEpoch: nextEpoch,
+        runtime: mockRuntime,
+        launchToken,
+      },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(restarted.prompt).toContain('Restart Secret');
+    expect(restarted.snapshot.targetBinding).toMatchObject({
+      sessionName: 'sess-restart',
+      sessionInstanceId: rec.sessionInstanceId,
+      runtimeEpoch: nextEpoch,
+      actorKind: 'owner',
+    });
+
+    // 3. Actor switch (owner -> participant) between resolve and final materialization fails closed to plainPrompt!
+    const partRuntime = {
+      getTurnOriginSummary: () => ({ state: 'participant' as const, actorUserId: 'user-p2', authority: 'sma-tok-2' }),
+    };
+    const afterActorSwitch = enforceCurrentAuthorizationOnPrompt(
+      restarted,
+      restarted.snapshot,
+      {
+        sessionName: 'sess-restart',
+        sessionInstanceId: rec.sessionInstanceId,
+        runtimeEpoch: nextEpoch,
+        runtime: partRuntime,
+        launchToken,
+      },
+    );
+    expect(afterActorSwitch).toContain('Static');
+    expect(afterActorSwitch).not.toContain('Restart Secret');
+    clearIdentityLaunchBinding('sess-restart', launchToken);
+
+    // 4. Without launchToken, mismatched runtimeEpoch fails closed
+    const badEpoch = await resolveEffectiveIdentityPromptWithSnapshot(
+      { name: 'sess-restart', sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: nextEpoch, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(badEpoch.prompt).not.toContain('Restart Secret');
+  });
+
+  it('Round 2 P0 3: real HermesAcpProvider re-materializes outbound prompt after deferred model confirmation wait so mid-wait revocation drops protected content', async () => {
+    const home = makeHome('imcodes-unitb-hermes-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    const { HermesAcpProvider } = await import('../../src/agent/providers/hermes-acp.js');
+    const { KimiSdkProvider } = await import('../../src/agent/providers/kimi-sdk.js');
+    const { dispatchSharedContextSend: freshDispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
+
+    let currentIdentityPrompt = 'Hermes Plain Rule\n[CloudDoc: D1 | id=cdoc_1] Hermes Secret';
+    let releaseModelConfirm!: () => void;
+    const modelConfirmGate = new Promise<void>((resolve) => {
+      releaseModelConfirm = resolve;
+    });
+
+    const capturedPromptTexts: string[] = [];
+    const provider = new HermesAcpProvider();
+    const rawConn = {
+      newSession: vi.fn().mockResolvedValue({ sessionId: 'acp-hermes-1', models: { currentModelId: 'custom:glm:m1' } }),
+      unstable_setSessionModel: vi.fn().mockResolvedValue(undefined),
+      prompt: vi.fn().mockImplementation(async (params: { prompt: Array<{ type: string; text?: string }> }) => {
+        capturedPromptTexts.push(params.prompt[0]?.text ?? '');
+        return { stopReason: 'end_turn' };
+      }),
+    };
+    (provider as any).connection = rawConn;
+    const wrapped = (provider as any).connection;
+    (provider as any).sessionContextWindows.set('hermes-route-1', 128_000);
+    (provider as any).sessionPresetSlugs.set('hermes-route-1', 'glm');
+    (provider as any).sessions.set('hermes-route-1', {
+      routeId: 'hermes-route-1',
+      cwd: home,
+      acpSessionId: 'acp-hermes-1',
+      loaded: true,
+      modeApplied: true,
+      promptInFlight: false,
+      promptSubmittedGeneration: 0,
+      activePromptAdmissions: new Map(),
+      turnGeneration: 1,
+      settledGeneration: 0,
+      replaying: false,
+      cancelled: false,
+      currentMessageId: null,
+      currentText: '',
+      toolCalls: new Map(),
+      emittedToolSignatures: new Map(),
+      lastStatusSignature: null,
+      model: 'custom:glm:m1',
+    });
+    (provider as any).registerAcpRoute('acp-hermes-1', 'hermes-route-1');
+    provider.setRouteModelConfirmAwaiter('hermes-route-1', async () => {
+      await modelConfirmGate;
+      return 'Authoritative runtime model: m2.';
+    });
+
+    // Spy KimiSdkProvider.prototype.send to forward the exact payload blocks into wrapped.prompt
+    const kimiSpy = vi.spyOn(KimiSdkProvider.prototype, 'send').mockImplementation(async (_sid, payload) => {
+      const text = typeof payload === 'string'
+        ? payload
+        : `${payload.sessionSystemText ?? ''}\n\n${payload.assembledMessage}`;
+      await wrapped.prompt({
+        sessionId: 'acp-hermes-1',
+        prompt: [{ type: 'text', text }],
+      });
+    });
+
+    try {
+      const sendPromise = freshDispatchSharedContextSend(provider, 'hermes-route-1', {
+        userMessage: 'Please verify outbound model gate',
+        systemPrompt: 'Authoritative runtime model: m1.',
+        identityPrompt: currentIdentityPrompt,
+      }, {
+        resolveIdentityBeforeSend: () => currentIdentityPrompt,
+      });
+
+      // Wait until dispatchSharedContextSend enters wrapped.prompt -> modelConfirmGate
+      await vi.waitFor(() => {
+        expect(kimiSpy).toHaveBeenCalledTimes(1);
+      });
+
+      // Revoke identity while awaiting Hermes model confirmation!
+      currentIdentityPrompt = 'Hermes Plain Rule';
+      releaseModelConfirm();
+      await sendPromise;
+
+      expect(capturedPromptTexts).toHaveLength(1);
+      expect(capturedPromptTexts[0]).toContain('Hermes Plain Rule');
+      expect(capturedPromptTexts[0]).toContain('Authoritative runtime model: m2.');
+      expect(capturedPromptTexts[0]).not.toContain('Hermes Secret');
+    } finally {
+      kimiSpy.mockRestore();
+      await provider.disconnect().catch(() => {});
+    }
+  });
+
+  it('Round 2 P0 4: recovers on identical-text re-auth, ignores delayed old frame after recovery, and isolates single-target revocation in a batch', async () => {
+    const home = makeHome('imcodes-unitb-p04-recovery-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const recA = seedStoreSession('sess-rec-a', {
+      runtimeType: 'transport',
+      contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-1', projectId: 'p1' },
+    });
+    const recB = seedStoreSession('sess-rec-b', {
+      runtimeType: 'transport',
+      contextNamespace: { scope: 'org_shared', enterpriseId: 'ent-2', projectId: 'p2' },
+    });
+    const rtA = {
+      getTurnOriginSummary: () => ({ state: 'participant' as const, actorUserId: 'user-a', authority: 'tok-a' }),
+    };
+    const rtB = {
+      getTurnOriginSummary: () => ({ state: 'participant' as const, actorUserId: 'user-b', authority: 'tok-b' }),
+    };
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'] }));
+
+    const runtimeA = new TransportSessionRuntime({
+      id: 'hermes',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn(),
+      cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('provider-rec-a'),
+      endSession: vi.fn(),
+      onDelta: () => () => undefined,
+      onComplete: () => () => undefined,
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as never, recA.name);
+    let currentPromptA: string | undefined;
+    (runtimeA as any)._sessionIdentity = { sessionName: recA.name, label: recA.name };
+    (runtimeA as any)._identityInstanceId = recA.sessionInstanceId;
+    (runtimeA as any)._identityRuntimeEpoch = recA.runtimeEpoch;
+    (runtimeA as any).getTurnOriginSummary = rtA.getTurnOriginSummary;
+
+    const sameBody = 'Static Base\n[CloudDoc: D1 | id=cdoc_1] Identical Body Secret';
+
+    // 1. Initial push (rev=5) -> resolve & apply to runtimeA
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: sameBody,
+      contentHash: 'h-same',
+      revision: 5,
+      updatedAt: 500,
+      aclEpoch: 1,
+      authorizedSessionNames: ['sess-rec-a', 'sess-rec-b'],
+    });
+    const initial = await resolveEffectiveIdentitiesWithSnapshot(
+      [
+        { ...recA, runtime: runtimeA as never },
+        { ...recB, runtime: rtB },
+      ],
+      { boundServerId: async () => 'srv-1' },
+    );
+    const proofA1 = initial.proofs.get('sess-rec-a')!;
+    const detailA1 = initial.details.get('sess-rec-a')!;
+    expect(detailA1.prompt).toContain('Identical Body Secret');
+    expect(initial.details.get('sess-rec-b')?.prompt).toContain('Identical Body Secret');
+    runtimeA.setIdentityPrompt({ prompt: detailA1.prompt, plainPrompt: detailA1.plainPrompt, snapshot: proofA1 });
+    recordAppliedSessionIdentityProof(recA.name, proofA1);
+    upsertSession({ ...recA, appliedIdentityHash: detailA1.hash });
+
+    // 2. Scoped invalidation ONLY on participant user-a / ent-1 while runtimeA keeps its stale store hash!
+    invalidateSharedMemoryAcl(undefined, { actorUserId: 'user-a', enterpriseId: 'ent-1' });
+    currentPromptA = (runtimeA as any).resolveCurrentTurnIdentityPrompt();
+    expect(currentPromptA).toContain('Static Base');
+    expect(currentPromptA).not.toContain('Identical Body Secret');
+    // Batch resolution still preserves sess-rec-b even though sess-rec-a is revoked!
+    const batchDuringRevoke = await resolveEffectiveIdentitiesWithSnapshot(
+      [
+        { ...recA, runtime: runtimeA as never },
+        { ...recB, runtime: rtB },
+      ],
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(batchDuringRevoke.details.get('sess-rec-a')?.prompt).toContain('Static Base');
+    expect(batchDuringRevoke.details.get('sess-rec-a')?.prompt).not.toContain('Identical Body Secret');
+    expect(batchDuringRevoke.details.get('sess-rec-b')?.prompt).toContain('Identical Body Secret');
+
+    // 3. Server re-authorizes with the EXACT SAME BODY (rev=6, same contentHash & prompt hash!)
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: sameBody,
+      contentHash: 'h-same',
+      revision: 6,
+      updatedAt: 600,
+      aclEpoch: 2,
+      authorizedSessionNames: ['sess-rec-a', 'sess-rec-b'],
+    });
+    // Late out-of-order delayed push (rev=5, aclEpoch=1) arrives AFTER rev=6 recovery -> ignored WITHOUT clearing rev=6 overlay!
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: sameBody,
+      contentHash: 'h-same',
+      revision: 5,
+      updatedAt: 500,
+      aclEpoch: 1,
+      authorizedSessionNames: ['sess-rec-a', 'sess-rec-b'],
+    });
+    expect(getLiveProtectedUserIdentityOverlay()?.serverRevision).toBe(6);
+
+    // syncSessionIdentities detects proof change even when store appliedIdentityHash matched H(sameBody), and restores runtimeA!
+    upsertSession({ ...getSession('sess-rec-a')!, appliedIdentityHash: detailA1.hash });
+    const sessionsList = [{ ...getSession('sess-rec-a')!, runtime: runtimeA as never }];
+    const reapplied: string[] = [];
+    const syncRes = await syncSessionIdentities({
+      listLocalSessions: () => sessionsList,
+      boundServerId: async () => 'srv-1',
+      applyIdentity: (_name, prompt, opts) => {
+        reapplied.push(prompt ?? '');
+        runtimeA.setIdentityPrompt({
+          prompt,
+          plainPrompt: opts?.plainPrompt,
+          snapshot: opts?.authorizationSnapshot ?? null,
+        });
+        return { applied: true };
+      },
+    });
+    expect(syncRes.changed).toBe(1);
+    expect(reapplied[0]).toContain('Identical Body Secret');
+    expect((runtimeA as any).resolveCurrentTurnIdentityPrompt()).toContain('Identical Body Secret');
   });
 });

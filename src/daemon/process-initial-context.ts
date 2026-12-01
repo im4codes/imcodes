@@ -2,16 +2,17 @@ import { isShellLikeAgentType } from '../../shared/agent-types.js';
 import { getSession, upsertSession } from '../store/session-store.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import { runWithProcessSessionSendLock } from './process-send-lock.js';
-import {
-  enforceCurrentAuthorizationOnPrompt,
-  type IdentityAuthorizationSnapshot,
-} from './session-identity-resolver.js';
-import { resolveSessionEffectiveSharedMachineAuthority } from './shared-machine-authority-context.js';
+import * as identityResolver from './session-identity-resolver.js';
+import type { IdentityAuthorizationSnapshot } from './session-identity-resolver.js';
+import { resolveCanonicalTurnAuthority } from './shared-machine-authority-context.js';
+
+const hasResolverExport = (exportName: string): boolean => Object.keys(identityResolver).includes(exportName);
 
 export interface ProcessInitialContextDeliveryInput {
   sessionName: string;
   expectedInstanceId?: string;
   expectedRuntimeEpoch?: string;
+  launchToken?: string;
   description?: string;
   resolvedIdentity: {
     prompt: string | undefined;
@@ -24,14 +25,14 @@ export interface ProcessInitialContextDeliveryInput {
 /**
  * Shared final-boundary injector for process sessions (launch, respawn, and sub-session start).
  * Completes async writer preparation, acquires the session send mutex, verifies the live
- * session instance/runtime epoch and current ACL snapshot without yielding before writing,
- * and delivers synchronously via the private input writer (never creating a temp prompt file
- * for protected content).
+ * session instance/runtime epoch/actor binding and current ACL snapshot without yielding
+ * before writing, and delivers synchronously via the private input writer (never creating
+ * a temp prompt file for protected content).
  */
 export async function deliverProcessInitialContext(
   input: ProcessInitialContextDeliveryInput,
 ): Promise<{ delivered: boolean; finalIdentityPrompt: string | undefined }> {
-  const { sessionName, expectedInstanceId, expectedRuntimeEpoch, resolvedIdentity } = input;
+  const { sessionName, expectedInstanceId, expectedRuntimeEpoch, launchToken, resolvedIdentity } = input;
   const fallbackPlain = resolvedIdentity.plainPrompt?.trim() || undefined;
 
   return runWithProcessSessionSendLock(sessionName, async () => {
@@ -55,18 +56,27 @@ export async function deliverProcessInitialContext(
     }
 
     let finalIdentityPrompt = resolvedIdentity.snapshot
-      ? enforceCurrentAuthorizationOnPrompt(
-          { prompt: resolvedIdentity.prompt, plainPrompt: resolvedIdentity.plainPrompt },
+      && hasResolverExport('materializeSessionIdentityPrompt')
+      && typeof identityResolver.materializeSessionIdentityPrompt === 'function'
+      ? identityResolver.materializeSessionIdentityPrompt(
+          { prompt: resolvedIdentity.prompt, plainPrompt: resolvedIdentity.plainPrompt, proof: resolvedIdentity.snapshot },
           resolvedIdentity.snapshot,
+          {
+            sessionName,
+            sessionInstanceId: expectedInstanceId ?? current.sessionInstanceId,
+            runtimeEpoch: expectedRuntimeEpoch ?? current.runtimeEpoch,
+            state: current.state,
+            ...(launchToken ? { launchToken } : {}),
+          },
         )
-      : resolvedIdentity.prompt;
+      : fallbackPlain;
 
     const instanceId = current.sessionInstanceId?.trim() || expectedInstanceId?.trim();
     const runtimeEpoch = current.runtimeEpoch?.trim() || expectedRuntimeEpoch?.trim();
     if (!instanceId || !runtimeEpoch) {
       finalIdentityPrompt = fallbackPlain;
     } else {
-      const sma = resolveSessionEffectiveSharedMachineAuthority({
+      const sma = resolveCanonicalTurnAuthority({
         sessionName,
         identity: { sessionInstanceId: instanceId, runtimeEpoch },
         sessionRunning: current.state === 'running',
@@ -74,6 +84,18 @@ export async function deliverProcessInitialContext(
       });
       if (sma.required && !sma.authority) {
         finalIdentityPrompt = fallbackPlain;
+      } else if (resolvedIdentity.snapshot?.targetBinding) {
+        const expectedBinding = resolvedIdentity.snapshot.targetBinding;
+        const liveActorKind = sma.actorKind ?? 'owner';
+        const liveActorUserId = sma.actorUserId ?? null;
+        const liveAuthDigest = sma.authority ? (identityPromptHash(sma.authority) ?? null) : null;
+        if (
+          expectedBinding.actorKind !== liveActorKind
+          || expectedBinding.actorUserId !== liveActorUserId
+          || expectedBinding.authorityDigest !== liveAuthDigest
+        ) {
+          finalIdentityPrompt = fallbackPlain;
+        }
       }
     }
 
@@ -85,6 +107,15 @@ export async function deliverProcessInitialContext(
     const effectiveHash = identityPromptHash(finalIdentityPrompt);
     if (current.appliedIdentityHash !== effectiveHash) {
       upsertSession({ ...current, appliedIdentityHash: effectiveHash, updatedAt: Date.now() });
+    }
+    if (hasResolverExport('recordAppliedSessionIdentityProof')
+      && typeof identityResolver.recordAppliedSessionIdentityProof === 'function') {
+      identityResolver.recordAppliedSessionIdentityProof(
+        sessionName,
+        finalIdentityPrompt === resolvedIdentity.prompt && resolvedIdentity.snapshot?.targetBinding
+          ? resolvedIdentity.snapshot
+          : null,
+      );
     }
 
     const initParts: string[] = [];

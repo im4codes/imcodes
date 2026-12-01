@@ -11,6 +11,8 @@ import {
   CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_INSPECT_SUBPATH,
   CLOUD_DOCS_OPS_SUBPATH,
+  CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS,
+  CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS,
   CLOUD_DOC_CONVERT_DEFAULT_TIMEOUT_MS,
   CLOUD_DOC_DOCBUILDER_DEFAULT_TIMEOUT_MS,
   RECENT_DOCUMENTS_API_PATH,
@@ -274,9 +276,35 @@ export async function fetchCloudSkillDocsIndex(
   return lookup;
 }
 
+function identityTargetBindingKey(target: {
+  sessionName: string;
+  sessionInstanceId?: string;
+  runtimeEpoch?: string;
+  actorKind?: 'owner' | 'participant';
+  actorUserId?: string | null;
+}): string {
+  return [
+    target.sessionName.trim(),
+    target.sessionInstanceId?.trim() ?? '',
+    target.runtimeEpoch?.trim() ?? '',
+    target.actorKind ?? '',
+    target.actorUserId?.trim() ?? '',
+  ].join('\0');
+}
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  if (items.length === 0) return [];
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
 /**
  * Live (uncached) server check for candidate CloudDoc read access and target session eligibility.
- * Uses the exact canonical per-document ACL on the server, never display-index truncation.
+ * Uses the exact canonical per-document ACL on the server, chunked across the shared batch
+ * bounds so >500 docs or >500 targets are evaluated without silent truncation.
  */
 export async function fetchCloudDocIdentityAuthorizations(
   creds: CloudDocsHttpCredentials,
@@ -286,21 +314,132 @@ export async function fetchCloudDocIdentityAuthorizations(
   const cleanServerId = creds.serverId.trim();
   const cleanToken = creds.token.trim();
   if (!cleanServerUrl || !cleanServerId || !cleanToken || request.targets.length === 0) return null;
+
+  const uniqueDocIds = [...new Set(request.docIds.map((id) => id.trim()).filter(Boolean))];
+  const uniqueTargets = [...new Map(request.targets.map((t) => [identityTargetBindingKey(t), t])).values()];
+  const docChunks = uniqueDocIds.length > 0
+    ? chunkArray(uniqueDocIds, CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS)
+    : [[] as string[]];
+  const targetChunks = chunkArray(uniqueTargets, CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS);
+
+  const aggregatedDocSet = new Set<string>();
+  const targetStates = new Map<string, {
+    target: (typeof uniqueTargets)[number];
+    authorizedAllChunks: boolean;
+    allowedDocs: Set<string>;
+    confirmedBinding?: {
+      sessionInstanceId: string;
+      runtimeEpoch: string;
+      actorKind: 'owner' | 'participant';
+      actorUserId: string | null;
+    };
+  }>();
+  for (const t of uniqueTargets) {
+    targetStates.set(identityTargetBindingKey(t), {
+      target: t,
+      authorizedAllChunks: true,
+      allowedDocs: new Set(),
+    });
+  }
+
+  let confirmedAclEpoch: number | undefined;
+
   try {
-    const res = await cloudDocsRequest<CloudDocIdentityAuthorizationResponse>(
-      creds,
-      'POST',
-      `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`,
-      request,
-    );
-    if (res.status !== 'ok' || !Array.isArray(res.allowedDocIds) || !Array.isArray(res.authorizedSessionNames)) {
-      return null;
+    for (const targetChunk of targetChunks) {
+      for (const docChunk of docChunks) {
+        if (creds.signal?.aborted) return null;
+        const res = await cloudDocsRequest<CloudDocIdentityAuthorizationResponse>(
+          creds,
+          'POST',
+          `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`,
+          { docIds: docChunk, targets: targetChunk },
+        );
+        if (res.status !== 'ok' || !Array.isArray(res.allowedDocIds) || !Array.isArray(res.authorizedSessionNames)) {
+          return null;
+        }
+        if (typeof res.aclEpoch === 'number') {
+          if (confirmedAclEpoch !== undefined && res.aclEpoch !== confirmedAclEpoch) {
+            // Epoch moved mid-batch; fail closed instead of mixing pre- and post-revocation chunks.
+            return null;
+          }
+          confirmedAclEpoch = res.aclEpoch;
+        }
+        const chunkAllowedDocs = new Set(res.allowedDocIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map((id) => id.trim()));
+        for (const id of chunkAllowedDocs) {
+          aggregatedDocSet.add(id);
+        }
+        const responseTargets = Array.isArray(res.targets) ? res.targets : [];
+
+        for (const target of targetChunk) {
+          const state = targetStates.get(identityTargetBindingKey(target))!;
+          const matchedEntry = responseTargets.find((entry) => {
+            if (!entry || entry.sessionName !== target.sessionName) return false;
+            if (typeof entry.sessionInstanceId !== 'string' || !entry.sessionInstanceId || entry.sessionInstanceId !== target.sessionInstanceId) {
+              return false;
+            }
+            if (typeof entry.runtimeEpoch !== 'string' || !entry.runtimeEpoch || entry.runtimeEpoch !== target.runtimeEpoch) {
+              return false;
+            }
+            if (entry.actorKind !== undefined && entry.actorKind !== target.actorKind) return false;
+            if (target.actorKind === 'participant') {
+              if (!target.actorUserId || entry.actorUserId !== target.actorUserId) return false;
+            } else if (target.actorUserId != null && entry.actorUserId !== undefined && entry.actorUserId !== target.actorUserId) {
+              return false;
+            }
+            return true;
+          });
+          // Require exact server-confirmed instance/epoch binding on `res.targets`; never accept
+          // omitted bindings when `res.targets` is present, nor synthesize unconfirmed bindings.
+          const isAuthorizedInChunk = matchedEntry
+            ? matchedEntry.authorized === true
+              && (matchedEntry.actorKind === undefined || matchedEntry.actorKind === target.actorKind)
+            : false;
+          if (!isAuthorizedInChunk || !matchedEntry) {
+            state.authorizedAllChunks = false;
+            state.allowedDocs.clear();
+            state.confirmedBinding = undefined;
+            continue;
+          }
+          if (!state.authorizedAllChunks) continue;
+          state.confirmedBinding = {
+            sessionInstanceId: matchedEntry.sessionInstanceId!,
+            runtimeEpoch: matchedEntry.runtimeEpoch!,
+            actorKind: matchedEntry.actorKind ?? target.actorKind,
+            actorUserId: matchedEntry.actorUserId !== undefined ? (matchedEntry.actorUserId ?? null) : (target.actorUserId ?? null),
+          };
+          const entryDocs = Array.isArray(matchedEntry.allowedDocIds)
+            ? matchedEntry.allowedDocIds.filter((id): id is string => typeof id === 'string' && chunkAllowedDocs.has(id.trim())).map((id) => id.trim())
+            : [...chunkAllowedDocs];
+          for (const docId of entryDocs) {
+            state.allowedDocs.add(docId);
+          }
+        }
+      }
     }
+
+    const targetsOut: NonNullable<CloudDocIdentityAuthorizationResponse['targets']> = [];
+    const authorizedSessionNames: string[] = [];
+    for (const { target, authorizedAllChunks, allowedDocs, confirmedBinding } of targetStates.values()) {
+      const authorized = authorizedAllChunks && Boolean(confirmedBinding);
+      if (authorized) authorizedSessionNames.push(target.sessionName);
+      targetsOut.push({
+        sessionName: target.sessionName,
+        ...(confirmedBinding ? {
+          sessionInstanceId: confirmedBinding.sessionInstanceId,
+          runtimeEpoch: confirmedBinding.runtimeEpoch,
+          actorKind: confirmedBinding.actorKind,
+          actorUserId: confirmedBinding.actorUserId,
+        } : {}),
+        authorized,
+        allowedDocIds: authorized ? [...allowedDocs] : [],
+      });
+    }
+
     return {
-      allowedDocIds: res.allowedDocIds,
-      authorizedSessionNames: res.authorizedSessionNames,
-      ...(Array.isArray(res.targets) ? { targets: res.targets } : {}),
-      ...(typeof res.aclEpoch === 'number' ? { aclEpoch: res.aclEpoch } : {}),
+      allowedDocIds: [...aggregatedDocSet],
+      authorizedSessionNames: [...new Set(authorizedSessionNames)],
+      targets: targetsOut,
+      ...(confirmedAclEpoch !== undefined ? { aclEpoch: confirmedAclEpoch } : {}),
     };
   } catch {
     return null;

@@ -14,6 +14,7 @@ import {
 } from '../agy-incognito-isolation.js';
 import { inIncognitoContext, setSessionIncognito } from '../../../shared/session-incognito-context.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
+import { getTurnPayloadSystemPromptRebuilder } from '../transport-runtime-assembly.js';
 
 const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
 /**
@@ -3209,6 +3210,17 @@ export class KimiSdkProvider implements TransportProvider {
       this.assertCurrentSession(sessionId, state, undefined, generation);
       await this.checkSessionCompaction(sessionId);
       this.assertCurrentSession(sessionId, state, undefined, generation);
+      // Re-materialize outbound payload synchronously right before prompt construction so any
+      // revocation/actor shift during async session readiness/compaction drops protected identity.
+      const outboundRebuilder = getTurnPayloadSystemPromptRebuilder(payload);
+      if (outboundRebuilder) {
+        const rematerialized = outboundRebuilder.rematerializeOutbound();
+        if (rematerialized !== payload) {
+          payload = rematerialized;
+        }
+      }
+      const effectiveSessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
+      const effectiveContractKey = sessionSystemContractKey(effectiveSessionSystemText);
       // Start the turn's delta buffer clean. (During loadSession the replay
       // flag already suppresses accumulation; this belt-and-suspenders reset
       // also catches any stray state left by a prior turn that errored out
@@ -3220,15 +3232,15 @@ export class KimiSdkProvider implements TransportProvider {
       const deliveredViaMeta = Boolean(
         metaAppendSupported
         && (
-          sessionContractKey === undefined
+          effectiveContractKey === undefined
             ? !state.sessionSystemTextMetaDelivered
-            : state.sessionSystemTextMetaDelivered && state.sessionSystemTextInjected === sessionContractKey
+            : state.sessionSystemTextMetaDelivered && state.sessionSystemTextInjected === effectiveContractKey
         ),
       );
       const isSlashControl = payload.userMessage?.trim().startsWith('/') === true;
       const includeSessionSystemText = isSlashControl || deliveredViaMeta
         ? false
-        : shouldInjectSessionSystemContract(state.sessionSystemTextInjected, sessionSystemText);
+        : shouldInjectSessionSystemContract(state.sessionSystemTextInjected, effectiveSessionSystemText);
       const compactControl = isSessionControlCommandText(payload.userMessage, 'compact');
       if (this.id === AGY_SDK_PROVIDER_ID) {
         state.agyCompactControl = compactControl;
@@ -3243,8 +3255,8 @@ export class KimiSdkProvider implements TransportProvider {
             ? (payload.assembledMessage || payload.userMessage)
             : composeMessageSideProviderPrompt(payload, { includeSessionSystemText }),
         );
-        if (deliveredViaMeta && sessionSystemText && !state.agyContextUsageMetaSeeded) {
-          meter.addText(sessionSystemText);
+        if (deliveredViaMeta && effectiveSessionSystemText && !state.agyContextUsageMetaSeeded) {
+          meter.addText(effectiveSessionSystemText);
           state.agyContextUsageMetaSeeded = true;
         }
       }
@@ -3280,7 +3292,7 @@ export class KimiSdkProvider implements TransportProvider {
         (result: PromptResponse) => {
           if (this.profile.steeringPrompts && !state.activePromptGenerations?.has(generation)) return;
           return this.settleOwnedAcpPrompt(sessionId, state, generation, result,
-            includeSessionSystemText ? sessionContractKey : undefined, compactControl);
+            includeSessionSystemText ? effectiveContractKey : undefined, compactControl);
         },
         (err: unknown) => {
           this.failTurn(sessionId, state, generation, err);

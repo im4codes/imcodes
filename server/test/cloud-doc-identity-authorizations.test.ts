@@ -8,7 +8,12 @@ import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 import type { CloudDocFolderRow, CloudDocRow, CloudDocShareRow } from '../src/db/cloud-docs.js';
-import { CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS } from '../../shared/cloud-docs.js';
+import {
+  CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS,
+  CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS,
+  CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
+} from '../../shared/cloud-docs.js';
+import { fetchCloudDocIdentityAuthorizations } from '../../src/daemon/cloud-docs-mcp-client.js';
 
 const JWT_KEY = 'cloud-doc-identity-auth-test-key-32ch!';
 
@@ -217,7 +222,52 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
     expect(indexBody.docs.length).toBeLessThanOrEqual(CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS);
     expect(indexBody.docs.some((d) => d.id === 'cdoc_ord_44')).toBe(false);
 
-    // Exact batch identity-authorizations checks all 47 candidate docs accurately
+    // When enterprise target hook is absent, route fails closed on target eligibility even when docs are readable!
+    const missingHookRes = await app.request('/api/cloud-docs/identity-authorizations', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        docIds,
+        targets: [{
+          sessionName: 'deck_proj_brain',
+          sessionInstanceId: 'inst-1',
+          runtimeEpoch: 'epoch-1',
+          actorKind: 'owner',
+          projectName: 'proj',
+        }],
+      }),
+    }, env);
+    expect(missingHookRes.status).toBe(200);
+    const missingHookBody = await missingHookRes.json() as {
+      allowedDocIds: string[];
+      authorizedSessionNames: string[];
+      targets: Array<{ authorized: boolean }>;
+    };
+    expect(missingHookBody.authorizedSessionNames).toEqual([]);
+    expect(missingHookBody.targets[0]?.authorized).toBe(false);
+
+    // With enterprise target hook active, exact batch identity-authorizations checks all 47 candidate docs accurately
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'test-enterprise-identity-auth',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
+      registerRoutes: () => {},
+      authorizeSessionIdentityTargets: async (_db, ctx) => ({
+        authorizedSessionNames: ctx.targets.map((t) => t.sessionName),
+        authorizedTargets: ctx.targets.map((t) => ({
+          sessionName: t.sessionName,
+          sessionInstanceId: t.sessionInstanceId,
+          runtimeEpoch: t.runtimeEpoch,
+          actorKind: t.actorKind,
+          actorUserId: t.actorUserId,
+          allowedDocIds: [...ctx.docIds],
+        })),
+      }),
+    });
+
     const authRes1 = await app.request('/api/cloud-docs/identity-authorizations', {
       method: 'POST',
       headers: {
@@ -227,7 +277,13 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
       },
       body: JSON.stringify({
         docIds,
-        targets: [{ sessionName: 'deck_proj_brain', projectName: 'proj' }],
+        targets: [{
+          sessionName: 'deck_proj_brain',
+          sessionInstanceId: 'inst-1',
+          runtimeEpoch: 'epoch-1',
+          actorKind: 'owner',
+          projectName: 'proj',
+        }],
       }),
     }, env);
     expect(authRes1.status).toBe(200);
@@ -253,7 +309,13 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
       },
       body: JSON.stringify({
         docIds,
-        targets: [{ sessionName: 'deck_proj_brain', projectName: 'proj' }],
+        targets: [{
+          sessionName: 'deck_proj_brain',
+          sessionInstanceId: 'inst-1',
+          runtimeEpoch: 'epoch-1',
+          actorKind: 'owner',
+          projectName: 'proj',
+        }],
       }),
     }, env);
     expect(authRes2.status).toBe(200);
@@ -263,7 +325,7 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
     expect(authBody2.allowedDocIds).toHaveLength(45);
   });
 
-  it('enforces enterprise target-session eligibility independently of doc readability and blocks controlled nodes', async () => {
+  it('enforces enterprise target/instance/actor bindings and blocks controlled nodes', async () => {
     const { db, docs } = createIdentityAuthTestDb();
     const env = makeEnv(db);
     const app = buildApp(env);
@@ -279,9 +341,16 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
         authorizedSessionNames: ctx.targets
           .filter((t) => t.sessionName === 'sess-allowed')
           .map((t) => t.sessionName),
-        allowedDocIdsBySession: {
-          'sess-allowed': ['cdoc_1', 'cdoc_unowned_override'], // server intersects with base doc access!
-        },
+        authorizedTargets: ctx.targets
+          .filter((t) => t.sessionName === 'sess-allowed')
+          .map((t) => ({
+            sessionName: t.sessionName,
+            sessionInstanceId: t.sessionInstanceId,
+            runtimeEpoch: t.runtimeEpoch,
+            actorKind: t.actorKind,
+            actorUserId: t.actorUserId,
+            allowedDocIds: ['cdoc_1', 'cdoc_unowned_override'],
+          })),
         aclEpoch: 7,
       }),
     };
@@ -296,21 +365,84 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
       },
       body: JSON.stringify({
         docIds: ['cdoc_1', 'cdoc_2', 'cdoc_unowned_override'],
-        targets: [{ sessionName: 'sess-allowed' }, { sessionName: 'sess-denied' }],
+        targets: [
+          {
+            sessionName: 'sess-allowed',
+            sessionInstanceId: 'inst-allowed',
+            runtimeEpoch: 'epoch-allowed',
+            actorKind: 'owner',
+          },
+          {
+            sessionName: 'sess-denied',
+            sessionInstanceId: 'inst-denied',
+            runtimeEpoch: 'epoch-denied',
+            actorKind: 'owner',
+          },
+          {
+            // Missing sessionInstanceId / runtimeEpoch / actorKind -> rejected by server route
+            sessionName: 'sess-allowed',
+          },
+          {
+            // Spoofed participant actorUserId !== auth.userId -> rejected by server route
+            sessionName: 'sess-allowed',
+            sessionInstanceId: 'inst-spoof',
+            runtimeEpoch: 'epoch-spoof',
+            actorKind: 'participant',
+            actorUserId: 'other-user',
+          },
+        ],
       }),
     }, env);
     expect(res.status).toBe(200);
     const body = await res.json() as {
       allowedDocIds: string[];
       authorizedSessionNames: string[];
-      targets: Array<{ sessionName: string; authorized: boolean; allowedDocIds: string[] }>;
+      targets: Array<{
+        sessionName: string;
+        sessionInstanceId?: string;
+        runtimeEpoch?: string;
+        actorKind?: string;
+        actorUserId?: string | null;
+        authorized: boolean;
+        allowedDocIds: string[];
+      }>;
       aclEpoch?: number;
     };
     expect(body.aclEpoch).toBe(7);
     expect(body.authorizedSessionNames).toEqual(['sess-allowed']);
     expect(body.targets).toEqual([
-      { sessionName: 'sess-allowed', authorized: true, allowedDocIds: ['cdoc_1'] },
-      { sessionName: 'sess-denied', authorized: false, allowedDocIds: [] },
+      {
+        sessionName: 'sess-allowed',
+        sessionInstanceId: 'inst-allowed',
+        runtimeEpoch: 'epoch-allowed',
+        actorKind: 'owner',
+        actorUserId: 'owner-1',
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      },
+      {
+        sessionName: 'sess-denied',
+        sessionInstanceId: 'inst-denied',
+        runtimeEpoch: 'epoch-denied',
+        actorKind: 'owner',
+        actorUserId: 'owner-1',
+        authorized: false,
+        allowedDocIds: [],
+      },
+      {
+        sessionName: 'sess-allowed',
+        authorized: false,
+        allowedDocIds: [],
+      },
+      {
+        sessionName: 'sess-allowed',
+        sessionInstanceId: 'inst-spoof',
+        runtimeEpoch: 'epoch-spoof',
+        actorKind: 'participant',
+        actorUserId: 'other-user',
+        authorized: false,
+        allowedDocIds: [],
+      },
     ]);
 
     // Controlled node is strictly forbidden
@@ -323,9 +455,116 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
       },
       body: JSON.stringify({
         docIds: ['cdoc_1'],
-        targets: [{ sessionName: 'sess-allowed' }],
+        targets: [{
+          sessionName: 'sess-allowed',
+          sessionInstanceId: 'inst-allowed',
+          runtimeEpoch: 'epoch-allowed',
+          actorKind: 'owner',
+        }],
       }),
     }, env);
     expect(ctrlRes.status).toBe(403);
+  });
+
+  it('rejects oversized single calls explicitly instead of truncating at 500 and batches 1100 docs x 600 targets via client cleanly (P0 5)', async () => {
+    const { db, docs } = createIdentityAuthTestDb();
+    const env = makeEnv(db);
+    const app = buildApp(env);
+
+    const docIds: string[] = [];
+    for (let i = 0; i < 1100; i += 1) {
+      const id = `cdoc_scale_${i}`;
+      addDoc(docs, id, 'owner-1', { aiIndexMode: 'auto' });
+      docIds.push(id);
+    }
+    const targets = Array.from({ length: 600 }, (_, i) => ({
+      sessionName: `sess_${i}`,
+      sessionInstanceId: `inst_${i}`,
+      runtimeEpoch: `epoch_${i}`,
+      actorKind: 'owner' as const,
+      actorUserId: 'owner-1',
+    }));
+
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'test-enterprise-identity-auth',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
+      registerRoutes: () => {},
+      authorizeSessionIdentityTargets: async (_db, ctx) => ({
+        authorizedSessionNames: ctx.targets.map((t) => t.sessionName),
+        authorizedTargets: ctx.targets.map((t) => ({
+          sessionName: t.sessionName,
+          sessionInstanceId: t.sessionInstanceId,
+          runtimeEpoch: t.runtimeEpoch,
+          actorKind: t.actorKind,
+          actorUserId: t.actorUserId,
+          allowedDocIds: [...ctx.docIds],
+        })),
+        aclEpoch: 11,
+      }),
+    });
+
+    // Direct unchunked request exceeding shared batch limit -> explicit 400 (never silently drops item 501)
+    const oversizedDocsRes = await app.request('/api/cloud-docs/identity-authorizations', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        docIds: docIds.slice(0, CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS + 1),
+        targets: targets.slice(0, 1),
+      }),
+    }, env);
+    expect(oversizedDocsRes.status).toBe(400);
+
+    const oversizedTargetsRes = await app.request('/api/cloud-docs/identity-authorizations', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        docIds: docIds.slice(0, 1),
+        targets: targets.slice(0, CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS + 1),
+      }),
+    }, env);
+    expect(oversizedTargetsRes.status).toBe(400);
+
+    // Chunked client aggregation evaluates ALL 1100 docs x 600 targets via real Hono route
+    let requestCount = 0;
+    const t0 = performance.now();
+    const aggregated = await fetchCloudDocIdentityAuthorizations(
+      {
+        serverUrl: 'https://cloud.example.test',
+        serverId: 'srv-full',
+        token: 'full-tok',
+        fetchImpl: (async (url, init) => {
+          requestCount += 1;
+          const reqPath = new URL(typeof url === 'string' ? url : url.toString()).pathname;
+          return app.request(reqPath, init, env);
+        }) as typeof fetch,
+      },
+      { docIds, targets },
+    );
+    const elapsedMs = performance.now() - t0;
+
+    expect(aggregated).not.toBeNull();
+    // 2 target chunks (500 + 100) x 3 doc chunks (500 + 500 + 100) = 6 calls
+    expect(requestCount).toBe(6);
+    expect(aggregated!.allowedDocIds).toHaveLength(1100);
+    expect(aggregated!.allowedDocIds).toContain('cdoc_scale_500');
+    expect(aggregated!.allowedDocIds).toContain('cdoc_scale_1099');
+    expect(aggregated!.authorizedSessionNames).toHaveLength(600);
+    expect(aggregated!.targets).toHaveLength(600);
+    expect(aggregated!.targets?.[599]).toMatchObject({
+      sessionName: 'sess_599',
+      sessionInstanceId: 'inst_599',
+      runtimeEpoch: 'epoch_599',
+      authorized: true,
+    });
+    expect(aggregated!.targets?.[599]?.allowedDocIds).toContain('cdoc_scale_1099');
+    expect(elapsedMs).toBeLessThan(5_000);
   });
 });

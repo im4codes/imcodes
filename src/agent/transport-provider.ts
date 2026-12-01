@@ -359,6 +359,8 @@ export interface SessionConfig extends SessionIncognitoConfig {
   identityPlainPrompt?: string;
   /** Opaque authorization snapshot bound to `identityPrompt`. */
   identityAuthSnapshot?: import('../daemon/session-identity-resolver.js').IdentityAuthorizationSnapshot | null;
+  /** Ephemeral launch credential bridging pre-upsert identity resolution during launch/restart. */
+  identityLaunchToken?: string;
   /** Resolved shared-context namespace for the live send path. */
   contextNamespace?: ProviderContextPayload['authority']['namespace'];
   /** Diagnostics describing how the runtime namespace was derived. */

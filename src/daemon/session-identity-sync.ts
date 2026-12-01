@@ -10,8 +10,10 @@ import {
 } from './session-identity-local-store.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import {
-  enforceCurrentAuthorizationOnPrompt,
+  hasSessionIdentityProofChanged,
   isIdentityAuthorizationSnapshotCurrent,
+  materializeSessionIdentityPrompt,
+  recordAppliedSessionIdentityProof,
   resetLiveOverlayCacheForTests,
   resolveDriftedSessionIdentitiesWithSnapshot,
   type IdentityAuthorizationSnapshot,
@@ -64,20 +66,39 @@ function resolverDeps(deps: SessionIdentitySyncDeps): IdentityResolverDeps {
   };
 }
 
+function liveBindingTargetForSession(session: IdentityDriftSessionRef) {
+  return {
+    sessionName: session.name,
+    sessionInstanceId: session.sessionInstanceId,
+    runtimeEpoch: session.runtimeEpoch,
+    state: session.state,
+    ...(session.runtime !== undefined ? { runtime: session.runtime } : {}),
+    ...(session.launchToken !== undefined ? { launchToken: session.launchToken } : {}),
+  };
+}
+
 async function resolveDriftedFresh(
   sessions: readonly IdentityDriftSessionRef[],
   deps: SessionIdentitySyncDeps,
-): Promise<{ details: Map<string, ResolvedIdentityDetails>; snapshot: IdentityAuthorizationSnapshot }> {
+): Promise<{
+  details: Map<string, ResolvedIdentityDetails>;
+  proofs: Map<string, IdentityAuthorizationSnapshot>;
+  snapshot: IdentityAuthorizationSnapshot;
+}> {
   const rDeps = resolverDeps(deps);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const resolved = await resolveDriftedSessionIdentitiesWithSnapshot(sessions, rDeps);
-    if (isIdentityAuthorizationSnapshotCurrent(resolved.snapshot)) {
-      return { details: resolved.details, snapshot: resolved.snapshot };
+    const allCurrent = [...resolved.proofs.entries()].every(([name, proof]) => {
+      const s = sessions.find((cand) => cand.name === name);
+      return isIdentityAuthorizationSnapshotCurrent(proof, s ? liveBindingTargetForSession(s) : undefined);
+    });
+    if (allCurrent) {
+      return { details: resolved.details, proofs: resolved.proofs, snapshot: resolved.snapshot };
     }
     resetLiveOverlayCacheForTests();
   }
   const finalResolved = await resolveDriftedSessionIdentitiesWithSnapshot(sessions, rDeps);
-  return { details: finalResolved.details, snapshot: finalResolved.snapshot };
+  return { details: finalResolved.details, proofs: finalResolved.proofs, snapshot: finalResolved.snapshot };
 }
 
 export interface SessionIdentityRefreshAck {
@@ -90,6 +111,46 @@ export interface SessionIdentityRefreshAck {
 let syncInFlight: Promise<SessionIdentitySyncResult> | null = null;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 
+function applyTargetSyncIdentity(
+  session: IdentityDriftSessionRef,
+  identity: ResolvedIdentityDetails,
+  targetProof: IdentityAuthorizationSnapshot | undefined,
+  deps: SessionIdentitySyncDeps,
+): boolean {
+  const effectivePrompt = materializeSessionIdentityPrompt(
+    identity,
+    targetProof ?? null,
+    liveBindingTargetForSession(session),
+  );
+  const effectiveHash = identityPromptHash(effectivePrompt);
+  const effectiveWithProtected = Boolean(targetProof && effectivePrompt === identity.prompt && identity.protectedParts.length > 0);
+  const proofChanged = hasSessionIdentityProofChanged(
+    session.name,
+    effectiveWithProtected ? targetProof : undefined,
+    effectiveWithProtected,
+    effectiveHash,
+  );
+  if (session.appliedIdentityHash === effectiveHash && !proofChanged) {
+    return false;
+  }
+  const applyMeta = effectiveWithProtected || identity.plainPrompt !== effectivePrompt
+    ? {
+        refresh: true,
+        plainPrompt: identity.plainPrompt,
+        authorizationSnapshot: effectiveWithProtected ? targetProof : null,
+      }
+    : { refresh: true };
+  if (deps.applyIdentity) {
+    const res = deps.applyIdentity(session.name, effectivePrompt, applyMeta);
+    if (res && res.applied !== false) {
+      recordAppliedSessionIdentityProof(session.name, effectiveWithProtected ? targetProof : null);
+    }
+  } else {
+    applyEffectiveSessionIdentity(session.name, effectivePrompt, applyMeta);
+  }
+  return true;
+}
+
 /** Recompute every live session's identity prompt from the local cache and apply on drift. */
 export async function syncSessionIdentities(
   deps: SessionIdentitySyncDeps = {},
@@ -100,25 +161,15 @@ export async function syncSessionIdentities(
   syncInFlight = (async () => {
     const sessions = (deps.listLocalSessions ?? listSessions)().filter((session) => session.state !== 'stopped');
     // Throws when the identity store is unreadable: nothing is applied on a failed read (never "no identity").
-    const { details, snapshot } = await resolveDriftedFresh(sessions, deps);
+    const { details, proofs } = await resolveDriftedFresh(sessions, deps);
     let changed = 0;
     for (const session of sessions) {
       const identity = details.get(session.name);
       if (!identity) continue;
-      // Re-check immediately before apply: revocation between resolve and apply falls back directly to plainPrompt.
-      const effectivePrompt = enforceCurrentAuthorizationOnPrompt(identity, snapshot);
-      const effectiveHash = identityPromptHash(effectivePrompt);
-      if (session.appliedIdentityHash === effectiveHash) continue;
-      if (deps.applyIdentity) {
-        deps.applyIdentity(session.name, effectivePrompt, { refresh: true });
-      } else {
-        applyEffectiveSessionIdentity(session.name, effectivePrompt, {
-          refresh: true,
-          plainPrompt: identity.plainPrompt,
-          authorizationSnapshot: snapshot,
-        });
+      const targetProof = identity.proof ?? proofs.get(session.name);
+      if (applyTargetSyncIdentity(session, identity, targetProof, deps)) {
+        changed += 1;
       }
-      changed += 1;
     }
     return { status: 'ok', checked: sessions.length, changed };
   })();
@@ -137,25 +188,14 @@ export async function syncSessionIdentity(
   const session = (deps.listLocalSessions ?? listSessions)()
     .find((candidate) => candidate.name === sessionName && candidate.state !== 'stopped');
   if (!session) return { status: 'error', checked: 0, changed: 0, message: 'session identity target is unavailable' };
-  const { details, snapshot } = await resolveDriftedFresh([session], deps);
+  const { details, proofs } = await resolveDriftedFresh([session], deps);
   const identity = details.get(session.name);
   if (!identity) {
     return { status: 'ok', checked: 1, changed: 0 };
   }
-  const effectivePrompt = enforceCurrentAuthorizationOnPrompt(identity, snapshot);
-  if (session.appliedIdentityHash === identityPromptHash(effectivePrompt)) {
-    return { status: 'ok', checked: 1, changed: 0 };
-  }
-  if (deps.applyIdentity) {
-    deps.applyIdentity(session.name, effectivePrompt, { refresh: true });
-  } else {
-    applyEffectiveSessionIdentity(session.name, effectivePrompt, {
-      refresh: true,
-      plainPrompt: identity.plainPrompt,
-      authorizationSnapshot: snapshot,
-    });
-  }
-  return { status: 'ok', checked: 1, changed: 1 };
+  const targetProof = identity.proof ?? proofs.get(session.name);
+  const changed = applyTargetSyncIdentity(session, identity, targetProof, deps) ? 1 : 0;
+  return { status: 'ok', checked: 1, changed };
 }
 
 /** Translate an explicit browser refresh into an acknowledgement only after

@@ -28,7 +28,9 @@ import {
 import {
   extractProtectedCloudDocEntries,
   getAclInvalidationSeq,
+  getGlobalAclInvalidationSeq,
   getInvalidatedPushWatermark,
+  getLastAcceptedPushWatermark,
   getLastKnownEffectiveAclEpoch,
   setLiveProtectedUserIdentityOverlay,
   type ProtectedCloudDocEntry,
@@ -100,6 +102,13 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
   if (cmd.scope !== 'user') return;
   try {
     if (cmd.deleted === true) {
+      const currentGlobalEpoch = Math.max(getSharedMemoryAclEpoch(), getLastKnownEffectiveAclEpoch());
+      const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
+        ? Math.trunc(cmd.aclEpoch)
+        : undefined;
+      if (pushEpoch !== undefined && pushEpoch < currentGlobalEpoch) {
+        return;
+      }
       setLiveProtectedUserIdentityOverlay(null);
       await removeLocalSessionIdentityProfileQuiet(SESSION_IDENTITY_SCOPES.USER, '');
     } else if (typeof cmd.content === 'string' && typeof cmd.contentHash === 'string'
@@ -131,10 +140,12 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
       // Compare ONLY against global server epoch (never mixed with local scoped invalidation counters).
       const currentGlobalEpoch = Math.max(getSharedMemoryAclEpoch(), getLastKnownEffectiveAclEpoch());
       const seqBefore = getAclInvalidationSeq();
+      const globalSeqBefore = getGlobalAclInvalidationSeq();
       const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
         ? Math.trunc(cmd.aclEpoch)
         : undefined;
       const watermark = getInvalidatedPushWatermark();
+      const acceptedWatermark = getLastAcceptedPushWatermark();
       let isStalePush = false;
       if (pushEpoch === undefined) {
         isStalePush = currentGlobalEpoch > 0 || seqBefore > 0;
@@ -147,8 +158,18 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
           isStalePush = true;
         }
       }
+      if (!isStalePush && acceptedWatermark && pushEpoch !== undefined && pushEpoch === acceptedWatermark.globalEpoch) {
+        // Reject out-of-order delayed older frames arriving after an already-recovered push.
+        if (cmd.revision < acceptedWatermark.revision || (cmd.revision === acceptedWatermark.revision && cmd.updatedAt < acceptedWatermark.updatedAt)) {
+          isStalePush = true;
+        }
+      }
+      if (isStalePush) {
+        // Ignore stale/delayed frame cleanly WITHOUT wiping an already-recovered or unaffected overlay.
+        return;
+      }
       setLiveProtectedUserIdentityOverlay(
-        parsedEntries.length > 0 && hasExplicitTargets && !isStalePush
+        parsedEntries.length > 0 && hasExplicitTargets
           ? {
               content: '',
               entries: parsedEntries,
@@ -163,7 +184,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
         scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', content: stripped, contentHash: cmd.contentHash,
         revision: cmd.revision, updatedAt: cmd.updatedAt, source: 'web',
       });
-      if (getAclInvalidationSeq() !== seqBefore) {
+      if (getGlobalAclInvalidationSeq() !== globalSeqBefore) {
         setLiveProtectedUserIdentityOverlay(null);
       }
     } else {

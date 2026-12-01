@@ -130,6 +130,10 @@ export interface EffectiveUserIdentityPayload {
 
 export interface EnterpriseIdentityAuthorizationTarget {
   sessionName: string;
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  actorKind: 'owner' | 'participant';
+  actorUserId?: string | null;
   projectId?: string | null;
   projectName?: string | null;
 }
@@ -142,8 +146,18 @@ export interface EnterpriseIdentityTargetAuthorizationContext {
   targets: readonly EnterpriseIdentityAuthorizationTarget[];
 }
 
+export interface EnterpriseIdentityAuthorizedTargetEntry {
+  sessionName: string;
+  sessionInstanceId?: string;
+  runtimeEpoch?: string;
+  actorKind?: 'owner' | 'participant';
+  actorUserId?: string | null;
+  allowedDocIds?: string[];
+}
+
 export interface EnterpriseIdentityTargetAuthorizationResult {
   authorizedSessionNames: string[];
+  authorizedTargets?: EnterpriseIdentityAuthorizedTargetEntry[];
   allowedDocIdsBySession?: Record<string, string[]>;
   aclEpoch?: number;
 }

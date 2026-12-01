@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   SESSION_IDENTITY_SCOPES,
   SESSION_IDENTITY_SCOPE_LIST,
@@ -10,6 +11,11 @@ import type { CloudDocIdentityAuthorizationTarget } from '../../shared/cloud-doc
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import { incrementCounter } from '../util/metrics.js';
 import logger from '../util/logger.js';
+import { getSession } from '../store/session-store.js';
+import {
+  resolveCanonicalTurnAuthority,
+  type CanonicalRuntimeAuthorityAdapter,
+} from './shared-machine-authority-context.js';
 import {
   CLOUD_DOC_ID_ATTR_RE,
   extractCloudDocIdsFromText,
@@ -31,7 +37,6 @@ import {
   onSharedMemoryAclInvalidated,
   type AclEpochSelector,
 } from './shared-context-acl-state.js';
-import type { CanonicalRuntimeAuthorityAdapter } from './shared-machine-authority-context.js';
 
 export interface ProtectedCloudDocEntry {
   docId: string;
@@ -54,6 +59,15 @@ export interface ProtectedUserIdentityOverlay {
   filter?: (session: IdentitySessionRef) => boolean;
 }
 
+export interface SessionTargetAuthorityBinding {
+  sessionName: string;
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  actorKind: 'owner' | 'participant';
+  actorUserId: string | null;
+  authorityDigest: string | null;
+}
+
 export interface IdentityAuthorizationSnapshot {
   aclEpoch: number;
   scopedAclEpoch: number;
@@ -62,6 +76,89 @@ export interface IdentityAuthorizationSnapshot {
   scopedInvalidationSeq: number;
   overlayGeneration: number;
   crossProcessToken: string;
+  /** Exact session/instance/epoch/actor binding when confirmed for a specific target. */
+  targetBinding?: SessionTargetAuthorityBinding;
+  /** Unique per-target grant identifier so same-text re-authorization still re-applies cleanly. */
+  proofId?: string;
+}
+
+interface ActiveIdentityLaunchBinding {
+  launchToken: string;
+  sessionName: string;
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  priorRuntimeEpoch?: string;
+  runtimeType: 'process' | 'transport';
+  runtime?: CanonicalRuntimeAuthorityAdapter | null;
+}
+
+const activeLaunchBindings = new Map<string, ActiveIdentityLaunchBinding>();
+const appliedTargetProofs = new Map<string, IdentityAuthorizationSnapshot>();
+let nextTargetProofSeq = 0;
+let liveTransportRuntimeLookup: ((sessionName: string) => CanonicalRuntimeAuthorityAdapter | null | undefined) | null = null;
+let liveTransportIdentityStateLookup: ((sessionName: string) => { effectiveHash?: string; authorized?: boolean } | undefined) | null = null;
+
+export function registerLiveTransportRuntimeLookup(
+  lookup: (sessionName: string) => CanonicalRuntimeAuthorityAdapter | null | undefined,
+  identityStateLookup?: (sessionName: string) => { effectiveHash?: string; authorized?: boolean } | undefined,
+): void {
+  liveTransportRuntimeLookup = lookup;
+  if (identityStateLookup) {
+    liveTransportIdentityStateLookup = identityStateLookup;
+  }
+}
+
+/**
+ * Registers an in-flight launch or restart transition so identity resolution during
+ * launch/relaunch can authorize a brand-new `runtimeEpoch` before `upsertSession` persists it.
+ */
+export function registerIdentityLaunchBinding(input: {
+  sessionName: string;
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  priorRuntimeEpoch?: string;
+  runtimeType: 'process' | 'transport';
+  runtime?: CanonicalRuntimeAuthorityAdapter | null;
+}): string {
+  const launchToken = randomUUID();
+  activeLaunchBindings.set(input.sessionName, {
+    launchToken,
+    sessionName: input.sessionName,
+    sessionInstanceId: input.sessionInstanceId,
+    runtimeEpoch: input.runtimeEpoch,
+    ...(input.priorRuntimeEpoch ? { priorRuntimeEpoch: input.priorRuntimeEpoch } : {}),
+    runtimeType: input.runtimeType,
+    ...(input.runtime !== undefined ? { runtime: input.runtime } : {}),
+  });
+  return launchToken;
+}
+
+export function clearIdentityLaunchBinding(sessionName: string, launchToken: string): void {
+  const cur = activeLaunchBindings.get(sessionName);
+  if (cur && cur.launchToken === launchToken) {
+    activeLaunchBindings.delete(sessionName);
+  }
+}
+
+export function recordAppliedSessionIdentityProof(
+  sessionName: string,
+  proof: IdentityAuthorizationSnapshot | null | undefined,
+): void {
+  const clean = sessionName.trim();
+  if (!clean) return;
+  if (!proof || !proof.targetBinding || !proof.proofId) {
+    appliedTargetProofs.delete(clean);
+    return;
+  }
+  appliedTargetProofs.set(clean, proof);
+}
+
+export function getAppliedSessionIdentityProof(sessionName: string): IdentityAuthorizationSnapshot | undefined {
+  return appliedTargetProofs.get(sessionName.trim());
+}
+
+export function clearAppliedSessionIdentityProof(sessionName: string): void {
+  appliedTargetProofs.delete(sessionName.trim());
 }
 
 interface ActiveProtectedOverlay {
@@ -146,6 +243,10 @@ export function getScopedAclInvalidationSeq(): number {
 
 export function getLastKnownEffectiveAclEpoch(): number {
   return lastKnownGlobalServerAclEpoch;
+}
+
+export function getLastAcceptedPushWatermark(): { revision: number; updatedAt: number; globalEpoch: number } | null {
+  return lastAcceptedPushWatermark ? { ...lastAcceptedPushWatermark } : null;
 }
 
 export function getInvalidatedPushWatermark(): { revision: number; updatedAt: number; globalEpoch: number } | null {
@@ -427,7 +528,19 @@ function isOverlayValidForSelector(overlay: ActiveProtectedOverlay, selector?: A
   return true;
 }
 
-export function captureIdentityAuthorizationSnapshot(selector?: AclEpochSelector): IdentityAuthorizationSnapshot {
+export interface LiveSessionBindingTarget {
+  sessionName?: string;
+  sessionInstanceId?: string;
+  runtimeEpoch?: string;
+  state?: string;
+  runtime?: CanonicalRuntimeAuthorityAdapter | null;
+  launchToken?: string;
+}
+
+export function captureIdentityAuthorizationSnapshot(
+  selector?: AclEpochSelector,
+  targetBinding?: SessionTargetAuthorityBinding,
+): IdentityAuthorizationSnapshot {
   ensureAclInvalidationSubscription();
   const normSel = normalizeSelector(selector);
   return {
@@ -438,10 +551,25 @@ export function captureIdentityAuthorizationSnapshot(selector?: AclEpochSelector
     scopedInvalidationSeq,
     overlayGeneration: liveProtectedOverlayGeneration,
     crossProcessToken: getCrossProcessAclEpochToken(normSel),
+    ...(targetBinding ? { targetBinding, proofId: `proof_${++nextTargetProofSeq}_${liveProtectedOverlayGeneration}_${getSharedMemoryAclEpoch()}` } : {}),
   };
 }
 
-export function isIdentityAuthorizationSnapshotCurrent(snapshot: IdentityAuthorizationSnapshot): boolean {
+function targetBindingsMatch(a: SessionTargetAuthorityBinding, b: SessionTargetAuthorityBinding): boolean {
+  return (
+    a.sessionName === b.sessionName
+    && a.sessionInstanceId === b.sessionInstanceId
+    && a.runtimeEpoch === b.runtimeEpoch
+    && a.actorKind === b.actorKind
+    && a.actorUserId === b.actorUserId
+    && a.authorityDigest === b.authorityDigest
+  );
+}
+
+export function isIdentityAuthorizationSnapshotCurrent(
+  snapshot: IdentityAuthorizationSnapshot,
+  liveTarget?: LiveSessionBindingTarget,
+): boolean {
   const globalEpochNow = getSharedMemoryAclEpoch();
   if (
     globalEpochNow !== snapshot.aclEpoch
@@ -451,35 +579,74 @@ export function isIdentityAuthorizationSnapshotCurrent(snapshot: IdentityAuthori
   ) {
     return false;
   }
+  let epochCurrent = false;
   if (snapshot.selector) {
     if (getSharedMemoryAclEpoch(snapshot.selector) !== snapshot.scopedAclEpoch) {
       return false;
     }
+    epochCurrent = true;
     for (let i = scopedInvalidations.length - 1; i >= 0; i -= 1) {
       const rec = scopedInvalidations[i]!;
       if (rec.seq <= snapshot.scopedInvalidationSeq) break;
       if (selectorsOverlap(snapshot.selector, rec.selector)) {
-        return false;
+        epochCurrent = false;
+        break;
       }
     }
-    return true;
+  } else {
+    epochCurrent = scopedInvalidationSeq === snapshot.scopedInvalidationSeq;
   }
-  return scopedInvalidationSeq === snapshot.scopedInvalidationSeq;
+  if (!epochCurrent) return false;
+
+  if (snapshot.targetBinding) {
+    const live = readVerifiedTargetBindingSync({
+      name: liveTarget?.sessionName ?? snapshot.targetBinding.sessionName,
+      sessionInstanceId: liveTarget?.sessionInstanceId,
+      runtimeEpoch: liveTarget?.runtimeEpoch,
+      state: liveTarget?.state,
+      runtime: liveTarget?.runtime,
+      launchToken: liveTarget?.launchToken,
+    });
+    if (!live.ok || !targetBindingsMatch(snapshot.targetBinding, live.binding)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
- * Final-boundary enforcement helper: when snapshot is stale/revoked, falls back directly to
- * `plainPrompt` without re-parsing combined identity text.
+ * Single unified materialization gate used before sync apply, process private write,
+ * transport initialize, turn assembly, and outbound RPC prompt submission.
+ * Falls back directly to `plainPrompt` without string heuristics whenever the proof or
+ * live session/instance/epoch/actor binding is absent or no longer current.
  */
-export function enforceCurrentAuthorizationOnPrompt(
-  promptOrResolved: string | { prompt?: string; plainPrompt?: string } | undefined,
-  snapshot: IdentityAuthorizationSnapshot,
-  plainFallback?: string,
+export function materializeSessionIdentityPrompt(
+  promptOrResolved: string | { prompt?: string; plainPrompt?: string; proof?: IdentityAuthorizationSnapshot | null } | undefined,
+  snapshotOrLiveTarget?: IdentityAuthorizationSnapshot | null | LiveSessionBindingTarget,
+  plainFallbackOrLiveTarget?: string | LiveSessionBindingTarget,
 ): string | undefined {
   if (!promptOrResolved) return undefined;
   const prompt = typeof promptOrResolved === 'string' ? promptOrResolved : promptOrResolved.prompt;
   if (!prompt) return undefined;
-  if (isIdentityAuthorizationSnapshotCurrent(snapshot)) return prompt;
+
+  const isSnapshotObj = (val: unknown): val is IdentityAuthorizationSnapshot => (
+    Boolean(val && typeof val === 'object' && 'aclEpoch' in (val as Record<string, unknown>) && 'globalInvalidationSeq' in (val as Record<string, unknown>))
+  );
+  const explicitSnapshot = isSnapshotObj(snapshotOrLiveTarget)
+    ? snapshotOrLiveTarget
+    : (typeof promptOrResolved !== 'string' ? (promptOrResolved.proof ?? null) : null);
+  const liveTarget: LiveSessionBindingTarget | undefined = (
+    plainFallbackOrLiveTarget && typeof plainFallbackOrLiveTarget === 'object'
+      ? plainFallbackOrLiveTarget
+      : (!isSnapshotObj(snapshotOrLiveTarget) && snapshotOrLiveTarget && typeof snapshotOrLiveTarget === 'object'
+          ? snapshotOrLiveTarget
+          : undefined)
+  );
+  const plainFallback = typeof plainFallbackOrLiveTarget === 'string' ? plainFallbackOrLiveTarget : undefined;
+
+  if (explicitSnapshot && isIdentityAuthorizationSnapshotCurrent(explicitSnapshot, liveTarget)) {
+    return prompt;
+  }
   if (typeof promptOrResolved !== 'string') {
     const clean = promptOrResolved.plainPrompt?.trim();
     return clean && clean.length > 0 ? clean : undefined;
@@ -490,6 +657,57 @@ export function enforceCurrentAuthorizationOnPrompt(
   }
   const clean = stripProtectedCloudDocsFromUserIdentity(prompt).stripped.trim();
   return clean.length > 0 ? clean : undefined;
+}
+
+/**
+ * Final-boundary enforcement helper: delegates to `materializeSessionIdentityPrompt`.
+ */
+export function enforceCurrentAuthorizationOnPrompt(
+  promptOrResolved: string | { prompt?: string; plainPrompt?: string; proof?: IdentityAuthorizationSnapshot | null } | undefined,
+  snapshot: IdentityAuthorizationSnapshot | null | undefined,
+  plainFallbackOrLiveTarget?: string | LiveSessionBindingTarget,
+): string | undefined {
+  if (!snapshot) {
+    return materializeSessionIdentityPrompt(promptOrResolved, null, plainFallbackOrLiveTarget);
+  }
+  return materializeSessionIdentityPrompt(promptOrResolved, snapshot, plainFallbackOrLiveTarget);
+}
+
+/**
+ * Checks whether a session's applied authorization proof differs from the target's
+ * current proof, distinguishing proof transitions from identical rendered text.
+ */
+export function hasSessionIdentityProofChanged(
+  sessionName: string,
+  nextProof: IdentityAuthorizationSnapshot | undefined,
+  hasProtectedParts: boolean,
+  expectedHash?: string | null,
+): boolean {
+  const cleanName = sessionName.trim();
+  const prev = appliedTargetProofs.get(cleanName);
+  const liveRuntimeState = liveTransportIdentityStateLookup?.(cleanName);
+  if (expectedHash !== null && liveRuntimeState && liveRuntimeState.effectiveHash !== expectedHash) {
+    return true;
+  }
+  if (!hasProtectedParts) {
+    return Boolean(prev);
+  }
+  if (!nextProof || !nextProof.proofId || !nextProof.targetBinding) {
+    return Boolean(prev);
+  }
+  if (!prev || !prev.proofId || prev.proofId !== nextProof.proofId) {
+    return true;
+  }
+  if (!isIdentityAuthorizationSnapshotCurrent(prev)) {
+    return true;
+  }
+  if (!prev.targetBinding || !targetBindingsMatch(prev.targetBinding, nextProof.targetBinding)) {
+    return true;
+  }
+  if (liveRuntimeState && liveRuntimeState.authorized === false) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -504,6 +722,7 @@ export interface IdentitySessionRef {
   runtimeEpoch?: string;
   state?: string;
   runtime?: CanonicalRuntimeAuthorityAdapter | null;
+  launchToken?: string;
 }
 
 export interface IdentityDriftSessionRef extends IdentitySessionRef {
@@ -521,6 +740,7 @@ export interface ResolvedIdentityDetails extends ResolvedIdentity {
   plainPrompt: string | undefined;
   plainHash: string | undefined;
   protectedParts: ReadonlyArray<ProtectedCloudDocEntry>;
+  proof?: IdentityAuthorizationSnapshot;
 }
 
 export interface IdentityPersistDeps {
@@ -577,6 +797,9 @@ function setCachedShareHash(shareKey: string, hash: string | undefined): void {
 export function resetSessionIdentityResolverCacheForTests(): void {
   ensureAclInvalidationSubscription();
   shareKeyHashCache.clear();
+  activeLaunchBindings.clear();
+  appliedTargetProofs.clear();
+  nextTargetProofSeq = 0;
   liveProtectedUserIdentityOverlay = null;
   liveProtectedOverlayGeneration = 0;
   globalInvalidationSeq = 0;
@@ -692,53 +915,55 @@ function shareKeyForProfiles(applicable: readonly SessionIdentityProfileMeta[], 
   return `${baseKey}\n__overlay__\0${identityPromptHash(overlayContent) ?? ''}`;
 }
 
-interface VerifiedSessionTargetContext {
+export function readVerifiedTargetBindingSync(
+  session: Pick<IdentitySessionRef, 'name' | 'sessionInstanceId' | 'runtimeEpoch' | 'state' | 'runtime' | 'launchToken'>,
+): {
   ok: true;
-  sessionName: string;
-  projectId: string | null;
-  projectName: string | null;
+  binding: SessionTargetAuthorityBinding;
   sharedMachineAuthority?: string;
-  selector?: AclEpochSelector;
-}
-
-async function resolveVerifiedSessionTargetContext(
-  session: IdentitySessionRef,
-): Promise<VerifiedSessionTargetContext | { ok: false }> {
+  effectiveState: string | undefined;
+} | { ok: false } {
   const targetName = typeof session.name === 'string' ? session.name.trim() : '';
   if (!targetName) return { ok: false };
-
-  let stored: ReturnType<typeof import('../store/session-store.js').getSession> = undefined;
-  let transportRuntime: CanonicalRuntimeAuthorityAdapter | null = session.runtime ?? null;
   try {
-    const [{ getSession }, { resolveCanonicalTurnAuthority }] = await Promise.all([
-      import('../store/session-store.js'),
-      import('./shared-machine-authority-context.js'),
-    ]);
-    stored = getSession(targetName);
-    if (stored?.state === 'stopped' || session.state === 'stopped') {
+    const stored = getSession(targetName);
+    const activeLaunch = session.launchToken ? activeLaunchBindings.get(targetName) : undefined;
+    const hasValidLaunchToken = Boolean(
+      activeLaunch
+      && activeLaunch.launchToken === session.launchToken
+      && (!session.sessionInstanceId || activeLaunch.sessionInstanceId === session.sessionInstanceId.trim())
+      && (!session.runtimeEpoch || activeLaunch.runtimeEpoch === session.runtimeEpoch.trim())
+      && (!stored || !stored.sessionInstanceId || stored.sessionInstanceId === activeLaunch.sessionInstanceId)
+      && (!stored || !stored.runtimeEpoch || stored.runtimeEpoch === activeLaunch.runtimeEpoch || (activeLaunch.priorRuntimeEpoch && stored.runtimeEpoch === activeLaunch.priorRuntimeEpoch)),
+    );
+    if (!hasValidLaunchToken) {
+      if (!stored || stored.state === 'stopped' || session.state === 'stopped') {
+        return { ok: false };
+      }
+    } else if (session.state === 'stopped') {
       return { ok: false };
     }
-    const instanceId = session.sessionInstanceId?.trim() || stored?.sessionInstanceId?.trim();
-    const runtimeEpoch = session.runtimeEpoch?.trim() || stored?.runtimeEpoch?.trim();
-    // Fail closed if runtime instance identity cannot be confirmed.
+    const instanceId = hasValidLaunchToken
+      ? activeLaunch!.sessionInstanceId
+      : stored!.sessionInstanceId?.trim();
+    const runtimeEpoch = hasValidLaunchToken
+      ? activeLaunch!.runtimeEpoch
+      : stored!.runtimeEpoch?.trim();
     if (!instanceId || !runtimeEpoch) {
       return { ok: false };
     }
-    if (stored?.sessionInstanceId && stored.sessionInstanceId !== instanceId) {
+    if (session.sessionInstanceId?.trim() && session.sessionInstanceId.trim() !== instanceId) {
       return { ok: false };
     }
-    if (stored?.runtimeEpoch && stored.runtimeEpoch !== runtimeEpoch) {
+    if (session.runtimeEpoch?.trim() && session.runtimeEpoch.trim() !== runtimeEpoch) {
       return { ok: false };
     }
-    if (session.runtime === undefined) {
-      try {
-        const { getTransportRuntime } = await import('../agent/session-manager.js');
-        transportRuntime = getTransportRuntime(targetName) ?? null;
-      } catch {
-        transportRuntime = null;
-      }
+    let transportRuntime: CanonicalRuntimeAuthorityAdapter | null = session.runtime ?? activeLaunch?.runtime ?? null;
+    if (transportRuntime === null && session.runtime === undefined) {
+      transportRuntime = liveTransportRuntimeLookup?.(targetName) ?? null;
     }
-    if (stored?.runtimeType === 'transport' && !transportRuntime) {
+    const runtimeType = activeLaunch?.runtimeType ?? stored?.runtimeType;
+    if (runtimeType === 'transport' && !transportRuntime) {
       return { ok: false };
     }
     const effectiveState = session.state ?? stored?.state;
@@ -751,30 +976,77 @@ async function resolveVerifiedSessionTargetContext(
     if (sma.required && !sma.authority) {
       return { ok: false };
     }
-    const enterpriseId = typeof session.contextNamespace?.enterpriseId === 'string' && session.contextNamespace.enterpriseId.trim()
-      ? session.contextNamespace.enterpriseId.trim()
-      : undefined;
-    const selector = normalizeSelector({
-      ...(sma.actorKind === 'participant' && sma.actorUserId ? { actorUserId: sma.actorUserId } : {}),
-      ...(enterpriseId ? { enterpriseId } : {}),
-    });
-    const projectId = typeof session.contextNamespace?.projectId === 'string' && session.contextNamespace.projectId.trim()
-      ? session.contextNamespace.projectId.trim()
-      : null;
-    const projectName = typeof session.projectName === 'string' && session.projectName.trim()
-      ? session.projectName.trim()
-      : null;
+    const actorKind = sma.actorKind ?? 'owner';
+    const actorUserId = sma.actorUserId ?? null;
+    const authorityDigest = sma.authority ? (identityPromptHash(sma.authority) ?? null) : null;
     return {
       ok: true,
-      sessionName: targetName,
-      projectId,
-      projectName,
+      binding: {
+        sessionName: targetName,
+        sessionInstanceId: instanceId,
+        runtimeEpoch,
+        actorKind,
+        actorUserId,
+        authorityDigest,
+      },
       ...(sma.authority ? { sharedMachineAuthority: sma.authority } : {}),
-      ...(selector ? { selector } : {}),
+      effectiveState,
     };
   } catch {
     return { ok: false };
   }
+}
+
+interface VerifiedSessionTargetContext {
+  ok: true;
+  sessionName: string;
+  projectId: string | null;
+  projectName: string | null;
+  binding: SessionTargetAuthorityBinding;
+  sharedMachineAuthority?: string;
+  selector?: AclEpochSelector;
+}
+
+async function resolveVerifiedSessionTargetContext(
+  session: IdentitySessionRef,
+): Promise<VerifiedSessionTargetContext | { ok: false }> {
+  const targetName = typeof session.name === 'string' ? session.name.trim() : '';
+  if (!targetName) return { ok: false };
+  if (session.runtime === undefined && !liveTransportRuntimeLookup) {
+    try {
+      const { getTransportRuntime } = await import('../agent/session-manager.js');
+      registerLiveTransportRuntimeLookup(getTransportRuntime);
+    } catch {
+      // session-manager unavailable in isolated store tests
+    }
+  }
+  const verified = readVerifiedTargetBindingSync(session);
+  if (!verified.ok) return { ok: false };
+
+  const enterpriseId = typeof session.contextNamespace?.enterpriseId === 'string' && session.contextNamespace.enterpriseId.trim()
+    ? session.contextNamespace.enterpriseId.trim()
+    : undefined;
+  const selector = normalizeSelector({
+    ...(verified.binding.actorKind === 'participant' && verified.binding.actorUserId
+      ? { actorUserId: verified.binding.actorUserId }
+      : {}),
+    ...(enterpriseId ? { enterpriseId } : {}),
+  });
+  const projectId = typeof session.contextNamespace?.projectId === 'string' && session.contextNamespace.projectId.trim()
+    ? session.contextNamespace.projectId.trim()
+    : null;
+  const projectName = typeof session.projectName === 'string' && session.projectName.trim()
+    ? session.projectName.trim()
+    : null;
+  return {
+    ok: true,
+    sessionName: targetName,
+    projectId,
+    projectName,
+    binding: verified.binding,
+    ...(verified.sharedMachineAuthority ? { sharedMachineAuthority: verified.sharedMachineAuthority } : {}),
+    ...(selector ? { selector } : {}),
+  };
 }
 
 async function resolveAuthorizedEntriesForSessionsAsync(
@@ -783,6 +1055,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
 ): Promise<{
   entriesBySession: Map<string, ProtectedCloudDocEntry[]>;
   overlayBySession: Map<string, string>;
+  proofsBySession: Map<string, IdentityAuthorizationSnapshot>;
   snapshot: IdentityAuthorizationSnapshot;
 }> {
   const active = getLiveProtectedUserIdentityOverlay();
@@ -793,12 +1066,16 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     return {
       entriesBySession: new Map(),
       overlayBySession: new Map(),
+      proofsBySession: new Map(),
       snapshot: captureIdentityAuthorizationSnapshot(baseSelector),
     };
   }
 
-  const verifiedBySession = new Map<string, VerifiedSessionTargetContext>();
-  const eligibleSessions: Array<{ session: IdentitySessionRef; ctx: VerifiedSessionTargetContext }> = [];
+  const eligibleSessions: Array<{
+    session: IdentitySessionRef;
+    ctx: VerifiedSessionTargetContext;
+    proof: IdentityAuthorizationSnapshot;
+  }> = [];
   for (const session of sessions) {
     const ctx = await resolveVerifiedSessionTargetContext(session);
     if (!ctx.ok) continue;
@@ -806,24 +1083,25 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     if (active.authorizedSessionNames && !active.authorizedSessionNames.has(ctx.sessionName)) continue;
     if (active.filter && !active.filter(session)) continue;
     if (!isOverlayValidForSelector(active, ctx.selector)) continue;
-    verifiedBySession.set(ctx.sessionName, ctx);
-    eligibleSessions.push({ session, ctx });
+    const perTargetSelector = ctx.selector ?? active.aclSelector ?? baseSelector;
+    const proof = captureIdentityAuthorizationSnapshot(perTargetSelector, ctx.binding);
+    eligibleSessions.push({ session, ctx, proof });
   }
 
-  const singleSelector = eligibleSessions.length === 1
-    ? (eligibleSessions[0]!.ctx.selector ?? active.aclSelector ?? baseSelector)
-    : active.aclSelector;
-  const snapshot = captureIdentityAuthorizationSnapshot(singleSelector);
+  const summarySnapshot = eligibleSessions.length === 1
+    ? eligibleSessions[0]!.proof
+    : captureIdentityAuthorizationSnapshot(active.aclSelector);
 
-  const isStillCurrent = (): boolean => (
-    isIdentityAuthorizationSnapshotCurrent(snapshot)
-    && getLiveProtectedUserIdentityOverlay() === active
+  const isTargetProofStillCurrent = (session: IdentitySessionRef, proof: IdentityAuthorizationSnapshot): boolean => (
+    getLiveProtectedUserIdentityOverlay() === active
+    && isIdentityAuthorizationSnapshotCurrent(proof, session)
   );
 
   const entriesBySession = new Map<string, ProtectedCloudDocEntry[]>();
   const overlayBySession = new Map<string, string>();
+  const proofsBySession = new Map<string, IdentityAuthorizationSnapshot>();
   if (eligibleSessions.length === 0) {
-    return { entriesBySession, overlayBySession, snapshot };
+    return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
   }
 
   if (deps.authorizeProtectedIdentityForSessions) {
@@ -831,10 +1109,11 @@ async function resolveAuthorizedEntriesForSessionsAsync(
       sessions: eligibleSessions.map((item) => item.session),
       candidateDocIds: active.candidateDocIds,
     }).catch(() => null);
-    if (!batchDecision || !isStillCurrent()) {
-      return { entriesBySession: new Map(), overlayBySession: new Map(), snapshot: captureIdentityAuthorizationSnapshot(singleSelector) };
+    if (!batchDecision) {
+      return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
     }
-    for (const { ctx } of eligibleSessions) {
+    for (const { session, ctx, proof } of eligibleSessions) {
+      if (!isTargetProofStillCurrent(session, proof)) continue;
       const targetAuth = batchDecision.get(ctx.sessionName);
       if (!targetAuth || !targetAuth.authorized || targetAuth.allowedDocIds.size === 0) continue;
       const kept = filterProtectedEntriesByAuthorizedDocs(active.entries, targetAuth.allowedDocIds);
@@ -842,26 +1121,25 @@ async function resolveAuthorizedEntriesForSessionsAsync(
       if (kept.length > 0 && rendered) {
         entriesBySession.set(ctx.sessionName, kept);
         overlayBySession.set(ctx.sessionName, rendered);
+        proofsBySession.set(ctx.sessionName, proof);
       }
     }
-    return { entriesBySession, overlayBySession, snapshot };
+    return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
   }
 
   if (deps.fetchAuthorizedCloudDocIds) {
-    await Promise.all(eligibleSessions.map(async ({ session, ctx }) => {
+    await Promise.all(eligibleSessions.map(async ({ session, ctx, proof }) => {
       const allowedDocs = await deps.fetchAuthorizedCloudDocIds!(session).catch(() => null);
-      if (!allowedDocs || !isStillCurrent()) return;
+      if (!allowedDocs || !isTargetProofStillCurrent(session, proof)) return;
       const kept = filterProtectedEntriesByAuthorizedDocs(active.entries, allowedDocs);
       const rendered = renderProtectedCloudDocEntries(kept);
       if (kept.length > 0 && rendered) {
         entriesBySession.set(ctx.sessionName, kept);
         overlayBySession.set(ctx.sessionName, rendered);
+        proofsBySession.set(ctx.sessionName, proof);
       }
     }));
-    if (!isStillCurrent()) {
-      return { entriesBySession: new Map(), overlayBySession: new Map(), snapshot: captureIdentityAuthorizationSnapshot(singleSelector) };
-    }
-    return { entriesBySession, overlayBySession, snapshot };
+    return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
   }
 
   let creds: Awaited<ReturnType<typeof import('./cloud-docs-mcp-deps.js').loadCloudDocsDaemonCredential>>;
@@ -872,12 +1150,16 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     creds = null;
   }
   if (!creds?.serverUrl || !creds.serverId || !creds.token) {
-    return { entriesBySession, overlayBySession, snapshot };
+    return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
   }
 
   // Group eligible sessions by operational authority token so every distinct actor gets
-  // an isolated batch authorization call and matching sessions coalesce into 1 HTTP call.
-  const buckets = new Map<string, Array<{ session: IdentitySessionRef; ctx: VerifiedSessionTargetContext }>>();
+  // an isolated batch authorization call and matching sessions coalesce cleanly.
+  const buckets = new Map<string, Array<{
+    session: IdentitySessionRef;
+    ctx: VerifiedSessionTargetContext;
+    proof: IdentityAuthorizationSnapshot;
+  }>>();
   for (const item of eligibleSessions) {
     const authKey = item.ctx.sharedMachineAuthority ?? '';
     let bucket = buckets.get(authKey);
@@ -889,12 +1171,19 @@ async function resolveAuthorizedEntriesForSessionsAsync(
   }
 
   await Promise.all([...buckets.entries()].map(async ([sharedMachineAuthority, bucketItems]) => {
-    const bucketSelector = bucketItems.length === 1 ? (bucketItems[0]!.ctx.selector ?? singleSelector) : singleSelector;
+    const distinctSelectors = new Set(bucketItems.map((b) => JSON.stringify(b.proof.selector ?? null)));
+    const bucketSelector = distinctSelectors.size === 1
+      ? bucketItems[0]!.proof.selector
+      : active.aclSelector;
     const acl = createSharedMemoryAclSignal(bucketSelector);
     try {
       const { fetchCloudDocIdentityAuthorizations } = await import('./cloud-docs-mcp-client.js');
       const targetsPayload: CloudDocIdentityAuthorizationTarget[] = bucketItems.map(({ ctx }) => ({
         sessionName: ctx.sessionName,
+        sessionInstanceId: ctx.binding.sessionInstanceId,
+        runtimeEpoch: ctx.binding.runtimeEpoch,
+        actorKind: ctx.binding.actorKind,
+        actorUserId: ctx.binding.actorUserId,
         ...(ctx.projectId ? { projectId: ctx.projectId } : {}),
         ...(ctx.projectName ? { projectName: ctx.projectName } : {}),
       }));
@@ -912,25 +1201,37 @@ async function resolveAuthorizedEntriesForSessionsAsync(
           targets: targetsPayload,
         },
       );
-      if (!res || acl.signal.aborted || !isStillCurrent()) return;
+      if (!res || acl.signal.aborted) return;
       if (typeof res.aclEpoch === 'number' && res.aclEpoch < active.aclEpoch) return;
 
       const globalAllowedDocs = new Set(res.allowedDocIds.filter(Boolean));
-      const authorizedSet = new Set(res.authorizedSessionNames.filter(Boolean));
-      const perTargetMap = new Map((res.targets ?? []).map((t) => [t.sessionName, t]));
+      const responseTargets = Array.isArray(res.targets) ? res.targets : [];
 
-      for (const { ctx } of bucketItems) {
-        const targetEntry = perTargetMap.get(ctx.sessionName);
-        const targetAuthorized = targetEntry ? targetEntry.authorized === true : authorizedSet.has(ctx.sessionName);
-        if (!targetAuthorized) continue;
-        const allowedForTarget = targetEntry?.allowedDocIds
-          ? new Set(targetEntry.allowedDocIds.filter((id) => globalAllowedDocs.has(id)))
+      for (const { session, ctx, proof } of bucketItems) {
+        if (!isTargetProofStillCurrent(session, proof)) continue;
+        // Require explicit confirmed target binding echoed by server (never approve by name alone).
+        const matchedTarget = responseTargets.find((entry) => (
+          entry
+          && entry.sessionName === ctx.binding.sessionName
+          && entry.sessionInstanceId === ctx.binding.sessionInstanceId
+          && entry.runtimeEpoch === ctx.binding.runtimeEpoch
+          && (!entry.actorKind || entry.actorKind === ctx.binding.actorKind)
+          && (
+            ctx.binding.actorKind === 'participant'
+              ? (Boolean(ctx.binding.actorUserId) && entry.actorUserId === ctx.binding.actorUserId)
+              : (ctx.binding.actorUserId === null || entry.actorUserId === undefined || entry.actorUserId === ctx.binding.actorUserId)
+          )
+        ));
+        if (!matchedTarget || matchedTarget.authorized !== true) continue;
+        const allowedForTarget = Array.isArray(matchedTarget.allowedDocIds)
+          ? new Set(matchedTarget.allowedDocIds.filter((id) => globalAllowedDocs.has(id)))
           : globalAllowedDocs;
         const kept = filterProtectedEntriesByAuthorizedDocs(active.entries, allowedForTarget);
         const rendered = renderProtectedCloudDocEntries(kept);
         if (kept.length > 0 && rendered) {
           entriesBySession.set(ctx.sessionName, kept);
           overlayBySession.set(ctx.sessionName, rendered);
+          proofsBySession.set(ctx.sessionName, proof);
         }
       }
     } catch {
@@ -940,14 +1241,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     }
   }));
 
-  if (!isStillCurrent()) {
-    return {
-      entriesBySession: new Map(),
-      overlayBySession: new Map(),
-      snapshot: captureIdentityAuthorizationSnapshot(singleSelector),
-    };
-  }
-  return { entriesBySession, overlayBySession, snapshot };
+  return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
 }
 
 /**
@@ -974,6 +1268,7 @@ export async function filterIdentityPromptForSessionWithSnapshotAsync(
   plainHash: string | undefined;
   protectedParts: ProtectedCloudDocEntry[];
   snapshot: IdentityAuthorizationSnapshot;
+  proof?: IdentityAuthorizationSnapshot;
 }> {
   if (!prompt) {
     return {
@@ -988,10 +1283,12 @@ export async function filterIdentityPromptForSessionWithSnapshotAsync(
   const { stripped } = stripProtectedCloudDocsFromUserIdentity(prompt);
   const plainPrompt = stripped.trim().length > 0 ? stripped.trim() : undefined;
   const plainHash = identityPromptHash(plainPrompt);
-  const { entriesBySession, overlayBySession, snapshot } = await resolveAuthorizedEntriesForSessionsAsync([session], deps);
-  const currentSnapshot = captureIdentityAuthorizationSnapshot(snapshot.selector);
-  const authorizedOverlay = overlayBySession.get(session.name.trim()) ?? '';
-  const keptEntries = entriesBySession.get(session.name.trim()) ?? [];
+  const { entriesBySession, overlayBySession, proofsBySession, snapshot } = await resolveAuthorizedEntriesForSessionsAsync([session], deps);
+  const sessionKey = session.name.trim();
+  const targetProof = proofsBySession.get(sessionKey);
+  const proofCurrent = Boolean(targetProof && isIdentityAuthorizationSnapshotCurrent(targetProof, session));
+  const authorizedOverlay = proofCurrent ? (overlayBySession.get(sessionKey) ?? '') : '';
+  const keptEntries = proofCurrent ? (entriesBySession.get(sessionKey) ?? []) : [];
   const combined = [plainPrompt ?? '', authorizedOverlay].filter((part) => part.trim().length > 0).join('\n\n').trim();
   const effectivePrompt = combined.length > 0 ? combined : undefined;
   return {
@@ -1000,7 +1297,8 @@ export async function filterIdentityPromptForSessionWithSnapshotAsync(
     hash: identityPromptHash(effectivePrompt),
     plainHash,
     protectedParts: keptEntries,
-    snapshot: currentSnapshot,
+    snapshot: proofCurrent && targetProof ? targetProof : snapshot,
+    ...(proofCurrent && targetProof ? { proof: targetProof } : {}),
   };
 }
 
@@ -1114,11 +1412,46 @@ function assembleConsistentGroups(
   return { rendered, plainRendered, inconsistentShareKeys };
 }
 
+function filterCurrentOverlaysBySession(
+  entries: readonly SessionWithResolvedKeys<IdentitySessionRef>[],
+  overlayBySession: ReadonlyMap<string, string>,
+  entriesBySession: ReadonlyMap<string, ProtectedCloudDocEntry[]>,
+  proofsBySession: ReadonlyMap<string, IdentityAuthorizationSnapshot>,
+): {
+  overlays: Map<string, string>;
+  entriesBySession: Map<string, ProtectedCloudDocEntry[]>;
+  proofsBySession: Map<string, IdentityAuthorizationSnapshot>;
+  hadStaleProof: boolean;
+} {
+  const overlays = new Map<string, string>();
+  const keptEntries = new Map<string, ProtectedCloudDocEntry[]>();
+  const keptProofs = new Map<string, IdentityAuthorizationSnapshot>();
+  let hadStaleProof = false;
+  for (const { session } of entries) {
+    const proof = proofsBySession.get(session.name);
+    if (!proof) continue;
+    if (!isIdentityAuthorizationSnapshotCurrent(proof, session)) {
+      hadStaleProof = true;
+      continue;
+    }
+    const overlay = overlayBySession.get(session.name);
+    const docs = entriesBySession.get(session.name);
+    if (overlay && docs && docs.length > 0) {
+      overlays.set(session.name, overlay);
+      keptEntries.set(session.name, docs);
+      keptProofs.set(session.name, proof);
+    }
+  }
+  return { overlays, entriesBySession: keptEntries, proofsBySession: keptProofs, hadStaleProof };
+}
+
 function evaluateDriftPlan(
   entries: readonly SessionWithResolvedKeys<IdentityDriftSessionRef>[],
   metadata: readonly SessionIdentityProfileMeta[],
   serverId: string,
   overlayBySession: ReadonlyMap<string, string>,
+  proofsBySession: ReadonlyMap<string, IdentityAuthorizationSnapshot>,
+  entriesBySession: ReadonlyMap<string, ProtectedCloudDocEntry[]>,
 ): {
   candidates: Array<{ session: IdentityDriftSessionRef; shareKey: string }>;
   groupsToLoad: Map<string, SessionIdentityProfileMeta[]>;
@@ -1135,12 +1468,19 @@ function evaluateDriftPlan(
     const overlayContent = overlayBySession.get(session.name) ?? '';
     const shareKey = shareKeyForProfiles(applicable, overlayContent);
     const cached = getCachedShareHash(shareKey);
-    if (cached.hit && session.appliedIdentityHash === cached.hash) {
+    const hasProtected = (entriesBySession.get(session.name)?.length ?? 0) > 0;
+    const proofChanged = hasSessionIdentityProofChanged(
+      session.name,
+      proofsBySession.get(session.name),
+      hasProtected,
+      cached.hit ? cached.hash : (applicable.length === 0 && !overlayContent ? undefined : null),
+    );
+    if (cached.hit && !overlayContent && session.appliedIdentityHash === cached.hash && !proofChanged) {
       continue;
     }
     if (applicable.length === 0 && !overlayContent) {
       setCachedShareHash(shareKey, undefined);
-      if (session.appliedIdentityHash !== undefined) {
+      if (session.appliedIdentityHash !== undefined || proofChanged) {
         const empty = { prompt: undefined, hash: undefined };
         emptyDrifted.push({ name: session.name, resolved: empty, plainResolved: empty });
       }
@@ -1161,6 +1501,7 @@ function finalizeDriftedMap(
   rendered: ReadonlyMap<string, ResolvedIdentity>,
   plainRendered: ReadonlyMap<string, ResolvedIdentity>,
   entriesBySession: ReadonlyMap<string, ProtectedCloudDocEntry[]>,
+  proofsBySession: ReadonlyMap<string, IdentityAuthorizationSnapshot>,
 ): { drifted: Map<string, ResolvedIdentity>; details: Map<string, ResolvedIdentityDetails> } {
   const drifted = new Map<string, ResolvedIdentity>();
   const details = new Map<string, ResolvedIdentityDetails>();
@@ -1176,13 +1517,18 @@ function finalizeDriftedMap(
   for (const { session, shareKey } of candidates) {
     const resolved = rendered.get(shareKey);
     const plainResolved = plainRendered.get(shareKey);
-    if (resolved && session.appliedIdentityHash !== resolved.hash) {
+    if (!resolved) continue;
+    const parts = entriesBySession.get(session.name) ?? [];
+    const proof = proofsBySession.get(session.name);
+    const proofChanged = hasSessionIdentityProofChanged(session.name, proof, parts.length > 0, resolved.hash);
+    if (session.appliedIdentityHash !== resolved.hash || proofChanged) {
       drifted.set(session.name, resolved);
       details.set(session.name, {
         ...resolved,
         plainPrompt: plainResolved?.prompt,
         plainHash: plainResolved?.hash,
-        protectedParts: entriesBySession.get(session.name) ?? [],
+        protectedParts: parts,
+        ...(proof ? { proof } : {}),
       });
     }
   }
@@ -1196,22 +1542,24 @@ async function resolveOverlaysForEntries(
 ): Promise<{
   overlays: Map<string, string>;
   entriesBySession: Map<string, ProtectedCloudDocEntry[]>;
+  proofsBySession: Map<string, IdentityAuthorizationSnapshot>;
   snapshot: IdentityAuthorizationSnapshot;
 }> {
   const sessions = entries.map((e) => e.session);
-  const { entriesBySession, overlayBySession, snapshot } = await resolveAuthorizedEntriesForSessionsAsync(sessions, deps);
-  if (!isIdentityAuthorizationSnapshotCurrent(snapshot)) {
+  const { entriesBySession, overlayBySession, proofsBySession, snapshot } = await resolveAuthorizedEntriesForSessionsAsync(sessions, deps);
+  const filtered = filterCurrentOverlaysBySession(entries, overlayBySession, entriesBySession, proofsBySession);
+  if (filtered.hadStaleProof) {
     shareKeyHashCache.clear();
     if (retryOnDrift && getLiveProtectedUserIdentityOverlay()) {
       return resolveOverlaysForEntries(entries, deps, false);
     }
-    return {
-      overlays: new Map(),
-      entriesBySession: new Map(),
-      snapshot: captureIdentityAuthorizationSnapshot(snapshot.selector),
-    };
   }
-  return { overlays: overlayBySession, entriesBySession, snapshot };
+  return {
+    overlays: filtered.overlays,
+    entriesBySession: filtered.entriesBySession,
+    proofsBySession: filtered.proofsBySession,
+    snapshot,
+  };
 }
 
 export async function resolveEffectiveIdentitiesWithSnapshot(
@@ -1220,6 +1568,7 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
 ): Promise<{
   identities: Map<string, ResolvedIdentity>;
   details: Map<string, ResolvedIdentityDetails>;
+  proofs: Map<string, IdentityAuthorizationSnapshot>;
   snapshot: IdentityAuthorizationSnapshot;
 }> {
   if (deps.listProfiles) {
@@ -1227,8 +1576,13 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
       deps.listProfiles(),
       resolveAllSessionKeys(sessions, deps),
     ]);
-    const { overlays: overlayBySession, entriesBySession, snapshot } = await resolveOverlaysForEntries(entries, deps);
-    const stillCurrent = isIdentityAuthorizationSnapshotCurrent(snapshot);
+    const overlayState = await resolveOverlaysForEntries(entries, deps);
+    const currentOverlays = filterCurrentOverlaysBySession(
+      entries,
+      overlayState.overlays,
+      overlayState.entriesBySession,
+      overlayState.proofsBySession,
+    );
     const rendered = new Map<string, ResolvedIdentity>();
     const plainRendered = new Map<string, ResolvedIdentity>();
     const out = new Map<string, ResolvedIdentity>();
@@ -1244,7 +1598,7 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
         plainRendered.set(baseKey, plainResolved);
       }
 
-      const overlayContent = stillCurrent ? (overlayBySession.get(session.name) ?? '') : '';
+      const overlayContent = currentOverlays.overlays.get(session.name) ?? '';
       const shareKey = shareKeyForProfiles(applicable, overlayContent);
       let resolved = rendered.get(shareKey);
       if (!resolved) {
@@ -1254,33 +1608,39 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
         resolved = { prompt, hash: identityPromptHash(prompt) };
         rendered.set(shareKey, resolved);
       }
+      const proof = currentOverlays.proofsBySession.get(session.name);
       out.set(session.name, resolved);
       details.set(session.name, {
         ...resolved,
         plainPrompt: plainResolved.prompt,
         plainHash: plainResolved.hash,
-        protectedParts: stillCurrent ? (entriesBySession.get(session.name) ?? []) : [],
+        protectedParts: currentOverlays.entriesBySession.get(session.name) ?? [],
+        ...(proof ? { proof } : {}),
       });
     }
     return {
       identities: out,
       details,
-      snapshot: stillCurrent ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+      proofs: currentOverlays.proofsBySession,
+      snapshot: overlayState.snapshot,
     };
   }
 
   const { serverId, entries } = await resolveAllSessionKeys(sessions, deps);
-  const { overlays: overlayBySession, entriesBySession, snapshot } = await resolveOverlaysForEntries(entries, deps);
+  const overlayState = await resolveOverlaysForEntries(entries, deps);
 
-  const buildGroups = (metadata: readonly SessionIdentityProfileMeta[], allowOverlays: boolean) => {
+  const buildGroups = (
+    metadata: readonly SessionIdentityProfileMeta[],
+    overlays: ReadonlyMap<string, string>,
+  ) => {
     const groups = new Map<string, SessionIdentityProfileMeta[]>();
     const groupOverlays = new Map<string, string>();
-    const sessionShareKeys: Array<{ name: string; shareKey: string }> = [];
+    const sessionShareKeys: Array<{ session: IdentitySessionRef; shareKey: string }> = [];
     for (const { session, pairTaskId } of entries) {
       const applicable = profilesForSession(metadata, session, serverId, pairTaskId);
-      const overlayContent = allowOverlays ? (overlayBySession.get(session.name) ?? '') : '';
+      const overlayContent = overlays.get(session.name) ?? '';
       const shareKey = shareKeyForProfiles(applicable, overlayContent);
-      sessionShareKeys.push({ name: session.name, shareKey });
+      sessionShareKeys.push({ session, shareKey });
       if (!groups.has(shareKey)) {
         groups.set(shareKey, applicable);
         groupOverlays.set(shareKey, overlayContent);
@@ -1289,48 +1649,79 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
     return { groups, groupOverlays, sessionShareKeys };
   };
 
-  if (!deps.listMetadata && !deps.getProfilesByKeys) {
-    return withLocalSessionIdentityReadSnapshot((reader) => {
-      const metadata = reader.listMetadata();
-      let useOverlays = isIdentityAuthorizationSnapshotCurrent(snapshot);
-      let { groups, groupOverlays, sessionShareKeys } = buildGroups(metadata, useOverlays);
-      const keys = collectGroupKeys(groups);
-      const fetched = keys.length > 0 ? reader.getProfilesByKeys(keys) : [];
-      if (useOverlays && !isIdentityAuthorizationSnapshotCurrent(snapshot)) {
+  const materializeStoreResult = (
+    metadata: readonly SessionIdentityProfileMeta[],
+    getFetched: (keys: SessionIdentityProfileKey[]) => Promise<readonly SessionIdentityProfile[]> | readonly SessionIdentityProfile[],
+  ) => {
+    const finish = (
+      fetched: readonly SessionIdentityProfile[],
+      initialOverlays: ReturnType<typeof filterCurrentOverlaysBySession>,
+      initialGroups: ReturnType<typeof buildGroups>,
+    ) => {
+      const postOverlays = filterCurrentOverlaysBySession(
+        entries,
+        initialOverlays.overlays,
+        initialOverlays.entriesBySession,
+        initialOverlays.proofsBySession,
+      );
+      let activeGroups = initialGroups;
+      if (postOverlays.hadStaleProof) {
         shareKeyHashCache.clear();
-        useOverlays = false;
-        ({ groups, groupOverlays, sessionShareKeys } = buildGroups(metadata, false));
+        activeGroups = buildGroups(metadata, postOverlays.overlays);
       }
-      const snapshotStillCurrent = isIdentityAuthorizationSnapshotCurrent(snapshot);
       const { rendered, plainRendered, inconsistentShareKeys } = assembleConsistentGroups(
-        groups,
+        activeGroups.groups,
         fetched,
-        groupOverlays,
-        snapshotStillCurrent,
+        activeGroups.groupOverlays,
+        !postOverlays.hadStaleProof,
       );
       if (inconsistentShareKeys.size > 0) {
-        throw new Error('identity_store_snapshot_inconsistent');
+        return null;
       }
       const out = new Map<string, ResolvedIdentity>();
       const details = new Map<string, ResolvedIdentityDetails>();
-      for (const { name, shareKey } of sessionShareKeys) {
+      for (const { session, shareKey } of activeGroups.sessionShareKeys) {
         const resolved = rendered.get(shareKey);
         const plainResolved = plainRendered.get(shareKey);
         if (resolved) {
-          out.set(name, resolved);
-          details.set(name, {
+          const proof = postOverlays.proofsBySession.get(session.name);
+          out.set(session.name, resolved);
+          details.set(session.name, {
             ...resolved,
             plainPrompt: plainResolved?.prompt,
             plainHash: plainResolved?.hash,
-            protectedParts: snapshotStillCurrent && useOverlays ? (entriesBySession.get(name) ?? []) : [],
+            protectedParts: postOverlays.entriesBySession.get(session.name) ?? [],
+            ...(proof ? { proof } : {}),
           });
         }
       }
       return {
         identities: out,
         details,
-        snapshot: snapshotStillCurrent ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+        proofs: postOverlays.proofsBySession,
+        snapshot: postOverlays.proofsBySession.size === 1
+          ? [...postOverlays.proofsBySession.values()][0]!
+          : overlayState.snapshot,
       };
+    };
+    return { finish, getFetched };
+  };
+
+  if (!deps.listMetadata && !deps.getProfilesByKeys) {
+    return withLocalSessionIdentityReadSnapshot((reader) => {
+      const metadata = reader.listMetadata();
+      const initialOverlays = filterCurrentOverlaysBySession(
+        entries,
+        overlayState.overlays,
+        overlayState.entriesBySession,
+        overlayState.proofsBySession,
+      );
+      const initialGroups = buildGroups(metadata, initialOverlays.overlays);
+      const keys = collectGroupKeys(initialGroups.groups);
+      const fetched = keys.length > 0 ? reader.getProfilesByKeys(keys) : [];
+      const result = materializeStoreResult(metadata, () => fetched).finish(fetched, initialOverlays, initialGroups);
+      if (!result) throw new Error('identity_store_snapshot_inconsistent');
+      return result;
     });
   }
 
@@ -1338,44 +1729,17 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
   const getByKeysFn = deps.getProfilesByKeys ?? getLocalSessionIdentityProfilesByKeys;
   for (let attempt = 1; attempt <= MAX_SPLIT_CONSISTENCY_ATTEMPTS; attempt += 1) {
     const metadata = await listMetadataFn();
-    let useOverlays = isIdentityAuthorizationSnapshotCurrent(snapshot);
-    let { groups, groupOverlays, sessionShareKeys } = buildGroups(metadata, useOverlays);
-    const keys = collectGroupKeys(groups);
-    const fetched = keys.length > 0 ? await getByKeysFn(keys) : [];
-    const stillCurrent = isIdentityAuthorizationSnapshotCurrent(snapshot);
-    if (useOverlays && !stillCurrent) {
-      shareKeyHashCache.clear();
-      useOverlays = false;
-      ({ groups, groupOverlays, sessionShareKeys } = buildGroups(metadata, false));
-    }
-    const { rendered, plainRendered, inconsistentShareKeys } = assembleConsistentGroups(
-      groups,
-      fetched,
-      groupOverlays,
-      stillCurrent,
+    const initialOverlays = filterCurrentOverlaysBySession(
+      entries,
+      overlayState.overlays,
+      overlayState.entriesBySession,
+      overlayState.proofsBySession,
     );
-    if (inconsistentShareKeys.size === 0) {
-      const out = new Map<string, ResolvedIdentity>();
-      const details = new Map<string, ResolvedIdentityDetails>();
-      for (const { name, shareKey } of sessionShareKeys) {
-        const resolved = rendered.get(shareKey);
-        const plainResolved = plainRendered.get(shareKey);
-        if (resolved) {
-          out.set(name, resolved);
-          details.set(name, {
-            ...resolved,
-            plainPrompt: plainResolved?.prompt,
-            plainHash: plainResolved?.hash,
-            protectedParts: stillCurrent && useOverlays ? (entriesBySession.get(name) ?? []) : [],
-          });
-        }
-      }
-      return {
-        identities: out,
-        details,
-        snapshot: stillCurrent ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
-      };
-    }
+    const initialGroups = buildGroups(metadata, initialOverlays.overlays);
+    const keys = collectGroupKeys(initialGroups.groups);
+    const fetched = keys.length > 0 ? await getByKeysFn(keys) : [];
+    const result = materializeStoreResult(metadata, () => fetched).finish(fetched, initialOverlays, initialGroups);
+    if (result) return result;
   }
   throw new Error('identity_store_snapshot_inconsistent');
 }
@@ -1393,6 +1757,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
 ): Promise<{
   drifted: Map<string, ResolvedIdentity>;
   details: Map<string, ResolvedIdentityDetails>;
+  proofs: Map<string, IdentityAuthorizationSnapshot>;
   snapshot: IdentityAuthorizationSnapshot;
 }> {
   if (deps.listProfiles) {
@@ -1400,8 +1765,13 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
       deps.listProfiles(),
       resolveAllSessionKeys(sessions, deps),
     ]);
-    const { overlays: overlayBySession, entriesBySession, snapshot } = await resolveOverlaysForEntries(entries, deps);
-    const stillCurrent = isIdentityAuthorizationSnapshotCurrent(snapshot);
+    const overlayState = await resolveOverlaysForEntries(entries, deps);
+    const currentOverlays = filterCurrentOverlaysBySession(
+      entries,
+      overlayState.overlays,
+      overlayState.entriesBySession,
+      overlayState.proofsBySession,
+    );
     const rendered = new Map<string, ResolvedIdentity>();
     const plainRendered = new Map<string, ResolvedIdentity>();
     const out = new Map<string, ResolvedIdentity>();
@@ -1417,7 +1787,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
         plainRendered.set(baseKey, plainResolved);
       }
 
-      const overlayContent = stillCurrent ? (overlayBySession.get(session.name) ?? '') : '';
+      const overlayContent = currentOverlays.overlays.get(session.name) ?? '';
       const shareKey = shareKeyForProfiles(applicable, overlayContent);
       let resolved = rendered.get(shareKey);
       if (!resolved) {
@@ -1427,69 +1797,120 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
         resolved = { prompt, hash: identityPromptHash(prompt) };
         rendered.set(shareKey, resolved);
       }
-      if (session.appliedIdentityHash !== resolved.hash) {
+      const parts = currentOverlays.entriesBySession.get(session.name) ?? [];
+      const proof = currentOverlays.proofsBySession.get(session.name);
+      const proofChanged = hasSessionIdentityProofChanged(session.name, proof, parts.length > 0, resolved.hash);
+      if (session.appliedIdentityHash !== resolved.hash || proofChanged) {
         out.set(session.name, resolved);
         details.set(session.name, {
           ...resolved,
           plainPrompt: plainResolved.prompt,
           plainHash: plainResolved.hash,
-          protectedParts: stillCurrent ? (entriesBySession.get(session.name) ?? []) : [],
+          protectedParts: parts,
+          ...(proof ? { proof } : {}),
         });
       }
     }
     return {
       drifted: out,
       details,
-      snapshot: stillCurrent ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+      proofs: currentOverlays.proofsBySession,
+      snapshot: overlayState.snapshot,
     };
   }
 
   const { serverId, entries } = await resolveAllSessionKeys(sessions, deps);
-  const { overlays: overlayBySession, entriesBySession, snapshot } = await resolveOverlaysForEntries(entries, deps);
+  const overlayState = await resolveOverlaysForEntries(entries, deps);
+
+  const buildDriftRunner = (metadata: readonly SessionIdentityProfileMeta[]) => {
+    const initialOverlays = filterCurrentOverlaysBySession(
+      entries,
+      overlayState.overlays,
+      overlayState.entriesBySession,
+      overlayState.proofsBySession,
+    );
+    const plan = evaluateDriftPlan(
+      entries,
+      metadata,
+      serverId,
+      initialOverlays.overlays,
+      initialOverlays.proofsBySession,
+      initialOverlays.entriesBySession,
+    );
+    const keys = collectGroupKeys(plan.groupsToLoad);
+    const runWithFetched = (fetched: readonly SessionIdentityProfile[]) => {
+      const postOverlays = filterCurrentOverlaysBySession(
+        entries,
+        initialOverlays.overlays,
+        initialOverlays.entriesBySession,
+        initialOverlays.proofsBySession,
+      );
+      let activePlan = plan;
+      if (postOverlays.hadStaleProof) {
+        shareKeyHashCache.clear();
+        activePlan = evaluateDriftPlan(
+          entries,
+          metadata,
+          serverId,
+          postOverlays.overlays,
+          postOverlays.proofsBySession,
+          postOverlays.entriesBySession,
+        );
+      }
+      const { rendered, plainRendered, inconsistentShareKeys } = assembleConsistentGroups(
+        activePlan.groupsToLoad,
+        fetched,
+        activePlan.groupOverlays,
+        !postOverlays.hadStaleProof,
+      );
+      if (inconsistentShareKeys.size > 0) {
+        return {
+          drifted: new Map<string, ResolvedIdentity>(),
+          details: new Map<string, ResolvedIdentityDetails>(),
+          proofs: new Map<string, IdentityAuthorizationSnapshot>(),
+          snapshot: overlayState.snapshot,
+          inconsistent: true,
+        };
+      }
+      const finalized = finalizeDriftedMap(
+        activePlan.emptyDrifted,
+        activePlan.candidates,
+        rendered,
+        plainRendered,
+        postOverlays.entriesBySession,
+        postOverlays.proofsBySession,
+      );
+      return {
+        ...finalized,
+        proofs: postOverlays.proofsBySession,
+        snapshot: postOverlays.proofsBySession.size === 1
+          ? [...postOverlays.proofsBySession.values()][0]!
+          : overlayState.snapshot,
+        inconsistent: false,
+      };
+    };
+    return { plan, initialOverlays, keys, runWithFetched };
+  };
 
   if (!deps.listMetadata && !deps.getProfilesByKeys) {
     return withLocalSessionIdentityReadSnapshot((reader) => {
       const metadata = reader.listMetadata();
-      let useOverlays = isIdentityAuthorizationSnapshotCurrent(snapshot);
-      let plan = evaluateDriftPlan(
-        entries,
-        metadata,
-        serverId,
-        useOverlays ? overlayBySession : new Map<string, string>(),
-      );
+      const { plan, initialOverlays, keys, runWithFetched } = buildDriftRunner(metadata);
       if (plan.candidates.length === 0) {
-        const finalized = finalizeDriftedMap(plan.emptyDrifted, plan.candidates, new Map(), new Map(), new Map());
+        const finalized = finalizeDriftedMap(plan.emptyDrifted, plan.candidates, new Map(), new Map(), new Map(), new Map());
         return {
           ...finalized,
-          snapshot: useOverlays ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+          proofs: initialOverlays.proofsBySession,
+          snapshot: overlayState.snapshot,
         };
       }
-      const keys = collectGroupKeys(plan.groupsToLoad);
-      let fetched = keys.length > 0 ? reader.getProfilesByKeys(keys) : [];
-      const stillCurrent = isIdentityAuthorizationSnapshotCurrent(snapshot);
-      if (useOverlays && !stillCurrent) {
-        shareKeyHashCache.clear();
-        useOverlays = false;
-        plan = evaluateDriftPlan(entries, metadata, serverId, new Map<string, string>());
-        const fallbackKeys = collectGroupKeys(plan.groupsToLoad);
-        fetched = fallbackKeys.length > 0 ? reader.getProfilesByKeys(fallbackKeys) : [];
-      }
-      const { rendered, plainRendered } = assembleConsistentGroups(
-        plan.groupsToLoad,
-        fetched,
-        plan.groupOverlays,
-        stillCurrent,
-      );
-      const finalized = finalizeDriftedMap(
-        plan.emptyDrifted,
-        plan.candidates,
-        rendered,
-        plainRendered,
-        stillCurrent && useOverlays ? entriesBySession : new Map(),
-      );
+      const fetched = keys.length > 0 ? reader.getProfilesByKeys(keys) : [];
+      const res = runWithFetched(fetched);
       return {
-        ...finalized,
-        snapshot: stillCurrent ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+        drifted: res.drifted,
+        details: res.details,
+        proofs: res.proofs,
+        snapshot: res.snapshot,
       };
     });
   }
@@ -1498,51 +1919,32 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
   const getByKeysFn = deps.getProfilesByKeys ?? getLocalSessionIdentityProfilesByKeys;
   for (let attempt = 1; attempt <= MAX_SPLIT_CONSISTENCY_ATTEMPTS; attempt += 1) {
     const metadata = await listMetadataFn();
-    let useOverlays = isIdentityAuthorizationSnapshotCurrent(snapshot);
-    let plan = evaluateDriftPlan(
-      entries,
-      metadata,
-      serverId,
-      useOverlays ? overlayBySession : new Map<string, string>(),
-    );
+    const { plan, initialOverlays, keys, runWithFetched } = buildDriftRunner(metadata);
     if (plan.candidates.length === 0) {
-      const finalized = finalizeDriftedMap(plan.emptyDrifted, plan.candidates, new Map(), new Map(), new Map());
+      const finalized = finalizeDriftedMap(plan.emptyDrifted, plan.candidates, new Map(), new Map(), new Map(), new Map());
       return {
         ...finalized,
-        snapshot: useOverlays ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+        proofs: initialOverlays.proofsBySession,
+        snapshot: overlayState.snapshot,
       };
     }
-    const keys = collectGroupKeys(plan.groupsToLoad);
-    let fetched = keys.length > 0 ? await getByKeysFn(keys) : [];
-    const stillCurrent = isIdentityAuthorizationSnapshotCurrent(snapshot);
-    if (useOverlays && !stillCurrent) {
-      shareKeyHashCache.clear();
-      useOverlays = false;
-      plan = evaluateDriftPlan(entries, metadata, serverId, new Map<string, string>());
-      const fallbackKeys = collectGroupKeys(plan.groupsToLoad);
-      fetched = fallbackKeys.length > 0 ? await getByKeysFn(fallbackKeys) : [];
-    }
-    const { rendered, plainRendered, inconsistentShareKeys } = assembleConsistentGroups(
-      plan.groupsToLoad,
-      fetched,
-      plan.groupOverlays,
-      stillCurrent,
-    );
-    if (inconsistentShareKeys.size === 0 || attempt === MAX_SPLIT_CONSISTENCY_ATTEMPTS) {
-      const finalized = finalizeDriftedMap(
-        plan.emptyDrifted,
-        plan.candidates,
-        rendered,
-        plainRendered,
-        stillCurrent && useOverlays ? entriesBySession : new Map(),
-      );
+    const fetched = keys.length > 0 ? await getByKeysFn(keys) : [];
+    const res = runWithFetched(fetched);
+    if (!res.inconsistent || attempt === MAX_SPLIT_CONSISTENCY_ATTEMPTS) {
       return {
-        ...finalized,
-        snapshot: stillCurrent ? snapshot : captureIdentityAuthorizationSnapshot(snapshot.selector),
+        drifted: res.drifted,
+        details: res.details,
+        proofs: res.proofs,
+        snapshot: res.snapshot,
       };
     }
   }
-  return { drifted: new Map(), details: new Map(), snapshot: captureIdentityAuthorizationSnapshot(snapshot.selector) };
+  return {
+    drifted: new Map(),
+    details: new Map(),
+    proofs: new Map(),
+    snapshot: overlayState.snapshot,
+  };
 }
 
 export async function resolveDriftedSessionIdentities(
@@ -1562,17 +1964,20 @@ export async function resolveEffectiveIdentityPromptWithSnapshot(
   plainHash: string | undefined;
   protectedParts: ReadonlyArray<ProtectedCloudDocEntry>;
   snapshot: IdentityAuthorizationSnapshot;
+  proof?: IdentityAuthorizationSnapshot;
 }> {
   try {
-    const { details, snapshot } = await resolveEffectiveIdentitiesWithSnapshot([session], deps);
+    const { details, proofs, snapshot } = await resolveEffectiveIdentitiesWithSnapshot([session], deps);
     const entry = details.get(session.name);
+    const proof = entry?.proof ?? proofs.get(session.name);
     return {
       prompt: entry?.prompt,
       plainPrompt: entry?.plainPrompt,
       hash: entry?.hash,
       plainHash: entry?.plainHash,
       protectedParts: entry?.protectedParts ?? [],
-      snapshot,
+      snapshot: proof ?? snapshot,
+      ...(proof ? { proof } : {}),
     };
   } catch (error) {
     incrementCounter('identity.resolve_failed');

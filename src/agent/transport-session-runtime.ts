@@ -5,6 +5,7 @@ import { resolveAcpSessionRpcTimeoutMs } from './providers/kimi-sdk.js';
 import { queuedPairWakeAllowed } from '../daemon/task-pairs/wake-authority.js';
 import * as identityResolver from '../daemon/session-identity-resolver.js';
 import type { IdentityAuthorizationSnapshot } from '../daemon/session-identity-resolver.js';
+import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import {
   allocateTurnAuthorityIssueSeq,
   captureTurnAuthorityFence,
@@ -720,6 +721,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _identityPrompt: string | undefined;
   private _identityPlainPrompt: string | undefined;
   private _identityAuthSnapshot: IdentityAuthorizationSnapshot | null = null;
+  private _identitySessionName: string | undefined;
+  private _identityInstanceId: string | undefined;
+  private _identityRuntimeEpoch: string | undefined;
+  private _identityLaunchToken: string | undefined;
   private _modelIntentRevision = 0;
   private _pendingModelConfirmPromise: Promise<void> | null = null;
   /**
@@ -1538,11 +1543,27 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
   setDescription(desc: string): void { this._description = clampUserSessionText(desc); }
   setSystemPrompt(prompt: string): void { this._systemPrompt = clampUserSessionText(prompt); }
+  private currentIdentityLiveTarget() {
+    const sessionName = this._sessionIdentity?.sessionName ?? this._identitySessionName ?? this.sessionKey;
+    return {
+      sessionName,
+      ...(this._identityInstanceId ? { sessionInstanceId: this._identityInstanceId } : {}),
+      ...(this._identityRuntimeEpoch ? { runtimeEpoch: this._identityRuntimeEpoch } : {}),
+      runtime: this,
+      ...(this._identityLaunchToken ? { launchToken: this._identityLaunchToken } : {}),
+    };
+  }
+  getIdentityAuthState(): { effectiveHash: string | undefined; authorized: boolean } {
+    return {
+      effectiveHash: identityPromptHash(this._identityPrompt),
+      authorized: Boolean(this._identityAuthSnapshot && this.isSnapshotCurrent(this._identityAuthSnapshot)),
+    };
+  }
   private isSnapshotCurrent(snapshot: IdentityAuthorizationSnapshot | null): boolean {
-    if (!snapshot) return true;
+    if (!snapshot) return false;
     if (Object.keys(identityResolver).includes('isIdentityAuthorizationSnapshotCurrent')
       && typeof identityResolver.isIdentityAuthorizationSnapshotCurrent === 'function') {
-      return identityResolver.isIdentityAuthorizationSnapshotCurrent(snapshot);
+      return identityResolver.isIdentityAuthorizationSnapshotCurrent(snapshot, this.currentIdentityLiveTarget());
     }
     return true;
   }
@@ -1552,6 +1573,10 @@ export class TransportSessionRuntime implements SessionRuntime {
       const prev = this._identityPrompt;
       this._identityPrompt = this._identityPlainPrompt;
       this._identityAuthSnapshot = null;
+      if (Object.keys(identityResolver).includes('clearAppliedSessionIdentityProof')
+        && typeof identityResolver.clearAppliedSessionIdentityProof === 'function') {
+        identityResolver.clearAppliedSessionIdentityProof(this._sessionIdentity?.sessionName ?? this._identitySessionName ?? this.sessionKey);
+      }
       if (this._identityPrompt !== prev) {
         this.reinjectAfterCompaction();
       }
@@ -3250,11 +3275,15 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   async initialize(config: SessionConfig): Promise<void> {
     this.incognito = config.incognito === true;
+    this._identitySessionName = config.sessionName ?? this.sessionKey;
+    this._identityInstanceId = config.sessionInstanceId;
+    this._identityRuntimeEpoch = config.runtimeEpoch;
+    this._identityLaunchToken = config.identityLaunchToken;
     const initPlainIdentity = config.identityPlainPrompt?.trim() || undefined;
     const initSnapshot = config.identityAuthSnapshot ?? null;
     const preCreateIdentity = initSnapshot && !this.isSnapshotCurrent(initSnapshot)
       ? initPlainIdentity
-      : config.identityPrompt?.trim() || undefined;
+      : (initSnapshot ? (config.identityPrompt?.trim() || undefined) : (initPlainIdentity ?? (config.identityPrompt?.trim() || undefined)));
     config = this.incognito
       ? { ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id }
       : withMemoryMcpSessionEnv({ ...config, identityPrompt: preCreateIdentity, providerId: this.provider.id });

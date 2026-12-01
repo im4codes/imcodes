@@ -1118,7 +1118,10 @@ export class HermesAcpProvider extends KimiSdkProvider {
           return async (params: Parameters<AcpClientConnection['prompt']>[0]) => {
             const acpSid = params?.sessionId;
             let effectiveParams = params;
-            if (acpSid && this.isPresetAcpSession(acpSid)) {
+            const routeId = acpSid ? this.findRouteIdForAcpSession(acpSid) : undefined;
+            const isPreset = Boolean(acpSid && this.isPresetAcpSession(acpSid));
+            let committedSystemPrompt: string | undefined;
+            if (acpSid && isPreset) {
               const inFlight = this.pendingModelSwitches.get(acpSid);
               if (inFlight) {
                 await inFlight.catch(() => {});
@@ -1128,29 +1131,25 @@ export class HermesAcpProvider extends KimiSdkProvider {
               if (failure && (!targetModel || targetModel === failure.modelId)) {
                 throw failure.error;
               }
-              const routeId = this.findRouteIdForAcpSession(acpSid);
               const awaiter = routeId ? this.routeConfirmAwaiters.get(routeId) : undefined;
-              const turnPayload = routeId ? this.activeTurnPayloads.get(routeId) : undefined;
               if (awaiter) {
-                const committedSystemPrompt = await awaiter();
-                const rebuilder = turnPayload ? getTurnPayloadSystemPromptRebuilder(turnPayload) : undefined;
-                const isSlashControl = turnPayload?.userMessage?.trim().startsWith('/') === true;
-                if (
-                  rebuilder
-                  && !isSlashControl
-                  && committedSystemPrompt !== rebuilder.initialSystemPrompt
-                  && Array.isArray(params?.prompt)
-                  && params.prompt[0]?.type === 'text'
-                ) {
-                  const rebuiltPayload = rebuilder.rebuild(committedSystemPrompt);
-                  const rebuiltText = composeMessageSideProviderPrompt(rebuiltPayload, {
-                    includeSessionSystemText: true,
-                  });
-                  effectiveParams = {
-                    ...params,
-                    prompt: [{ type: 'text', text: rebuiltText }, ...params.prompt.slice(1)],
-                  };
-                }
+                committedSystemPrompt = await awaiter();
+              }
+            }
+            const turnPayload = routeId ? this.activeTurnPayloads.get(routeId) : undefined;
+            const rebuilder = turnPayload ? getTurnPayloadSystemPromptRebuilder(turnPayload) : undefined;
+            const isSlashControl = turnPayload?.userMessage?.trim().startsWith('/') === true;
+            if (rebuilder && turnPayload && !isSlashControl && Array.isArray(params?.prompt) && params.prompt[0]?.type === 'text') {
+              const rebuiltPayload = rebuilder.rematerializeOutbound(committedSystemPrompt);
+              if (rebuiltPayload !== turnPayload) {
+                this.activeTurnPayloads.set(routeId!, rebuiltPayload);
+                const rebuiltText = composeMessageSideProviderPrompt(rebuiltPayload, {
+                  includeSessionSystemText: true,
+                });
+                effectiveParams = {
+                  ...params,
+                  prompt: [{ type: 'text', text: rebuiltText }, ...params.prompt.slice(1)],
+                };
               }
             }
             const result = await Promise.resolve((value as AcpClientConnection['prompt']).call(target, effectiveParams));
@@ -1442,10 +1441,13 @@ export class HermesAcpProvider extends KimiSdkProvider {
       }
     }
 
-    const normalized = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
-    if (isPresetRoute && typeof payloadOrMessage === 'object' && payloadOrMessage !== null) {
-      this.activeTurnPayloads.set(sessionId, payloadOrMessage);
+    if (typeof payloadOrMessage === 'object' && payloadOrMessage !== null) {
+      const rebuilder = getTurnPayloadSystemPromptRebuilder(payloadOrMessage);
+      const rematerialized = rebuilder ? rebuilder.rematerializeOutbound() : payloadOrMessage;
+      payloadOrMessage = rematerialized;
+      this.activeTurnPayloads.set(sessionId, rematerialized);
     }
+    const normalized = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
     try {
       if (isSessionCompactCommandText(normalized.userMessage)) {
         await super.send(sessionId, {

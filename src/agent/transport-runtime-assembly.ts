@@ -212,6 +212,7 @@ export class SharedContextDispatchError extends Error {
 export interface TurnPayloadSystemPromptRebuilder {
   initialSystemPrompt: string | undefined;
   rebuild: (nextSystemPrompt: string | undefined) => ProviderContextPayload;
+  rematerializeOutbound: (nextSystemPrompt?: string | undefined) => ProviderContextPayload;
 }
 
 const turnPayloadSystemPromptRebuilders = new WeakMap<
@@ -233,16 +234,50 @@ export function dispatchSharedContextSend(
 ): Promise<DispatchSharedContextSendResult> {
   const flags = options?.flags ?? getSharedContextCutoverFlags();
   return resolveTransportRuntimeAssemblyInput(input, options).then(async (resolvedInput) => {
-    let payload = buildProviderContextPayload(provider, resolvedInput);
-    if (flags.runtimeSend) {
-      turnPayloadSystemPromptRebuilders.set(payload, {
-        initialSystemPrompt: resolvedInput.systemPrompt,
-        rebuild: (nextSystemPrompt) => buildProviderContextPayload(provider, {
-          ...resolvedInput,
-          systemPrompt: nextSystemPrompt,
-        }),
+    const registerRebuilder = (
+      targetPayload: ProviderContextPayload,
+      payloadInput: typeof resolvedInput,
+    ): ProviderContextPayload => {
+      if (!flags.runtimeSend) return targetPayload;
+      turnPayloadSystemPromptRebuilders.set(targetPayload, {
+        initialSystemPrompt: payloadInput.systemPrompt,
+        rebuild: (nextSystemPrompt) => {
+          const latestIdentity = options?.resolveIdentityBeforeSend
+            ? options.resolveIdentityBeforeSend()
+            : payloadInput.identityPrompt;
+          const nextInput = {
+            ...payloadInput,
+            systemPrompt: nextSystemPrompt,
+            identityPrompt: latestIdentity,
+          };
+          const rebuilt = buildProviderContextPayload(provider, nextInput);
+          enforceDispatchAuthority(rebuilt);
+          return registerRebuilder(rebuilt, nextInput);
+        },
+        rematerializeOutbound: (nextSystemPrompt) => {
+          const latestIdentity = options?.resolveIdentityBeforeSend
+            ? options.resolveIdentityBeforeSend()
+            : payloadInput.identityPrompt;
+          const effectiveSystemPrompt = nextSystemPrompt !== undefined
+            ? nextSystemPrompt
+            : payloadInput.systemPrompt;
+          if (effectiveSystemPrompt === payloadInput.systemPrompt && latestIdentity === payloadInput.identityPrompt) {
+            return targetPayload;
+          }
+          const nextInput = {
+            ...payloadInput,
+            systemPrompt: effectiveSystemPrompt,
+            identityPrompt: latestIdentity,
+          };
+          const rebuilt = buildProviderContextPayload(provider, nextInput);
+          enforceDispatchAuthority(rebuilt);
+          return registerRebuilder(rebuilt, nextInput);
+        },
       });
-    }
+      return targetPayload;
+    };
+
+    let payload = registerRebuilder(buildProviderContextPayload(provider, resolvedInput), resolvedInput);
     if (flags.shadowDiagnostics) {
       options?.onShadowDiagnostics?.(payload.diagnostics);
     }
@@ -256,16 +291,9 @@ export function dispatchSharedContextSend(
         sendTimeoutMs: options.sendTimeoutMs,
         onBeforeProviderSend: () => {
           options.onBeforeProviderSend?.();
-          if (options.resolveIdentityBeforeSend) {
-            const finalIdentity = options.resolveIdentityBeforeSend();
-            if (finalIdentity !== resolvedInput.identityPrompt) {
-              const rebuilt = buildProviderContextPayload(provider, {
-                ...resolvedInput,
-                identityPrompt: finalIdentity,
-              });
-              enforceDispatchAuthority(rebuilt);
-              payload = rebuilt;
-            }
+          const rebuilder = turnPayloadSystemPromptRebuilders.get(payload);
+          if (rebuilder) {
+            payload = rebuilder.rematerializeOutbound();
           }
         },
       };

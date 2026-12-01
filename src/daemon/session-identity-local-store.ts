@@ -548,16 +548,19 @@ function checkpointWal(db: DatabaseSyncInstance, dbPath: string, reason: 'startu
 }
 
 function sanitizeStoredProtectedCloudDocs(db: DatabaseSyncInstance): void {
-  const already = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v2'`).get() as { value: string } | undefined;
-  if (already?.value === '1') return;
-
-  const rows = db.prepare(`
-    SELECT scope, scope_key, content, content_hash
-    FROM session_identity_profiles
-  `).all() as Array<{ scope: SessionIdentityScope; scope_key: string; content: string; content_hash: string }>;
-
   db.exec('BEGIN IMMEDIATE');
   try {
+    const already = db.prepare(`SELECT value FROM session_identity_meta WHERE key = 'protected_clouddocs_sanitized_v2'`).get() as { value: string } | undefined;
+    if (already?.value === '1') {
+      db.exec('COMMIT');
+      return;
+    }
+
+    const rows = db.prepare(`
+      SELECT scope, scope_key, content, content_hash
+      FROM session_identity_profiles
+    `).all() as Array<{ scope: SessionIdentityScope; scope_key: string; content: string; content_hash: string }>;
+
     const update = db.prepare(`
       UPDATE session_identity_profiles
       SET content = ?, content_hash = ?
