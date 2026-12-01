@@ -852,7 +852,7 @@ describe('memory MCP lightweight bootstrap', () => {
     expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('fixture_remote_ext');
   }, 20_000);
 
-  it('counterexample (R2-2b): strips published remote tool and skips replay when backend crashes while fallbackCall response is still in flight', async () => {
+  it('counterexample (R2-2b): strips published remote tool and skips remote replay when backend crashes before fallbackCall receipt, restoring last confirmed built-in', async () => {
     const home = isolatedImcodesHome();
     const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-inflight-crash-'));
     const startLog = join(dir, 'starts.log');
@@ -890,12 +890,14 @@ describe('memory MCP lightweight bootstrap', () => {
     await expect(client.callTool({ name: 'fixture_remote_ext', arguments: { value: 'crash-now' } })).rejects.toThrow();
     expect(await inFlightSearchErr).toBeInstanceOf(Error);
 
-    // 4. Immediately after crash & across reconnect, fixture_remote_ext is stripped and neither remote nor superseded local is replayed
+    // 4. Immediately after crash & across reconnect, fixture_remote_ext is stripped and never replayed;
+    // since the remote fallbackCall crashed before delivering a publication receipt, the last confirmed built-in selection is restored.
     expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('fixture_remote_ext');
     expect(await waitForStarts(startLog, 2)).toHaveLength(2);
     await new Promise((resolveWait) => setTimeout(resolveWait, 100));
     const gen2Tools = (await client.listTools()).tools.map((t) => t.name);
-    expect(gen2Tools).toEqual(['mcp_tool_search']);
+    expect(gen2Tools).toEqual(['mcp_tool_search', 'fixture_echo']);
+    expect(gen2Tools).not.toContain('fixture_remote_ext');
   }, 20_000);
 
   it('counterexample (R3-2): switching from remote tool to confirmed built-in with delayed tools/list refresh preserves built-in replay across idle reap', async () => {
@@ -1038,6 +1040,72 @@ describe('memory MCP lightweight bootstrap', () => {
 
     const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
     const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && c.arguments.query !== 'superseded_late_search');
+    expect(replayCalls).toEqual([
+      { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
+      { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
+    ]);
+  }, 20_000);
+
+  it('counterexample (R6): disconnect keeps newer confirmed built-in replay despite stale remote tools/list cache and earlier in-flight searches, while stripping remote tools', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-stale-cache-inflight-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'dynamic',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_TOOLS_LIST_DELAY_MS: '500',
+      IMCODES_MEMORY_MCP_TEST_EXIT_CALL_VALUE: 'crash-now',
+    });
+    await client.connect(transport);
+
+    // 1. Publish remote extension first (client seq=1, backend imcodesPublishedSeq=1) and confirm it enters cachedRemoteToolNames.
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'fixture_remote_ext', activate: true } });
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_remote_ext') ? true : undefined
+    ), 5_000);
+
+    // 2. Start two earlier searches that stay in-flight (client seq=2,3; one exceeds backend seq=2!).
+    const inFlightSearch1 = client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'superseded_late_search', activate: true },
+    });
+    const inFlightSearch2 = client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'superseded_late_search', activate: true },
+    });
+
+    // 3. Confirm newer built-in selection (backend imcodesPublishedSeq=2, _meta.imcodesPublishedQuery='fixture_echo')
+    // while bootstrap's tools/list refresh is delayed 500ms so cachedRemoteToolNames still retains fixture_remote_ext.
+    const builtinConfirmed = await client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'fixture_echo', activate: true },
+    });
+    expect(builtinConfirmed).toMatchObject({ structuredContent: { published: ['fixture_echo'] } });
+
+    // 4. Crash gen 1 immediately while inFlightSearch1/2 are still in flight and remote tools/list cache is stale.
+    const crashCall = client.callTool({ name: 'fixture_echo', arguments: { value: 'crash-now' } });
+    await Promise.allSettled([inFlightSearch1, inFlightSearch2, crashCall]);
+
+    // Immediately after disconnect (during restart backoff), cached tools must strip fixture_remote_ext.
+    const disconnectedTools = (await client.listTools()).tools.map((t) => t.name);
+    expect(disconnectedTools).not.toContain('fixture_remote_ext');
+
+    // 5. Gen 2 restarts, replays lastPublishedDiscoveryQuery='fixture_echo', restores fixture_echo, and omits fixture_remote_ext.
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+    const echoed = await client.callTool({ name: 'fixture_echo', arguments: { value: 'survived-stale-cache-and-inflight' } });
+    expect(echoed).toMatchObject({ structuredContent: { echoed: 'survived-stale-cache-and-inflight' } });
+
+    const gen2Tools = (await client.listTools()).tools.map((t) => t.name);
+    expect(gen2Tools).toContain('fixture_echo');
+    expect(gen2Tools).not.toContain('fixture_remote_ext');
+
+    const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
+    const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && c.arguments.query === 'fixture_echo');
     expect(replayCalls).toEqual([
       { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
       { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },

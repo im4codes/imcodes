@@ -55,24 +55,15 @@ const BACKEND_FATAL_ERROR_CODE = -32004;
 const MAX_QUEUED_REQUESTS = 64;
 const RESTART_DELAYS_MS = [250, 1_000, 3_000, 5_000] as const;
 
-interface DiscoveryCallMeta {
-  query: string;
-  hadFallback: boolean;
-  activatesSelection: boolean;
-  seq?: number;
-}
-
 interface QueuedMessage {
   message: JsonRpcMessage;
   timer: ReturnType<typeof setTimeout> | null;
-  discovery?: DiscoveryCallMeta;
 }
 
 interface InFlightRequest {
   id: JsonRpcId;
   generation: number;
   timer: ReturnType<typeof setTimeout>;
-  discovery?: DiscoveryCallMeta;
 }
 
 function testOnlyDuration(name: string, fallback: number): number {
@@ -167,7 +158,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   let confirmedDiscoveryHasRemote = false;
   let publishedRemoteToolNames = new Set<string>();
   let lastAppliedPublishedSeq = 0;
-  let generationDiscoverySeq = 0;
   const queued: QueuedMessage[] = [];
   const inFlight = new Map<string, InFlightRequest>();
   const idleTerminatingChildren = new WeakSet<ChildProcessWithoutNullStreams>();
@@ -306,15 +296,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
         writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     }
-    const hasUnconfirmedInFlightWithRemoteCache = cachedRemoteToolNames.size > 0 && (
-      [...inFlight.values()].some((req) => req.discovery?.activatesSelection && (req.discovery.seq ?? 0) > lastAppliedPublishedSeq)
-      || queued.some((item) => item.discovery?.activatesSelection && (item.discovery.seq ?? 0) > lastAppliedPublishedSeq)
-    );
-    if (
-      configuredMode === 'static_full'
-      || confirmedDiscoveryHasRemote
-      || hasUnconfirmedInFlightWithRemoteCache
-    ) {
+    if (configuredMode === 'static_full' || confirmedDiscoveryHasRemote) {
       lastPublishedDiscoveryQuery = null;
     }
     cachedRemoteToolNames.clear();
@@ -355,31 +337,11 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     return request;
   };
 
-  const extractDiscoveryCallMeta = (message: JsonRpcMessage): DiscoveryCallMeta | undefined => {
-    if (message.method !== 'tools/call') return undefined;
-    const params = message.params;
-    const name = params && typeof params === 'object' && typeof (params as { name?: unknown }).name === 'string'
-      ? (params as { name: string }).name.trim().toLowerCase()
-      : '';
-    if (name !== 'mcp_tool_search' || !params || typeof params !== 'object') return undefined;
-    const rawArgs = (params as { arguments?: unknown }).arguments;
-    if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return undefined;
-    const typedArgs = rawArgs as { query?: unknown; activate?: unknown; fallbackCall?: unknown };
-    const query = typeof typedArgs.query === 'string' ? typedArgs.query.trim() : '';
-    if (!query || typedArgs.activate === false) return undefined;
-    return {
-      query,
-      hadFallback: Boolean(typedArgs.fallbackCall && typeof typedArgs.fallbackCall === 'object'),
-      activatesSelection: true,
-    };
-  };
-
   const trackInFlight = (
     id: JsonRpcId,
     message: JsonRpcMessage,
     child: ChildProcessWithoutNullStreams,
     currentGeneration: number,
-    discovery?: DiscoveryCallMeta,
   ) => {
     clearIdleTimer();
     const key = idKey(id);
@@ -400,14 +362,10 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       armIdleTimerIfIdle();
     }, timeoutMs);
     timer.unref?.();
-    const trackedDiscovery = discovery
-      ? { ...discovery, seq: ++generationDiscoverySeq }
-      : undefined;
     inFlight.set(key, {
       id,
       generation: currentGeneration,
       timer,
-      ...(trackedDiscovery ? { discovery: trackedDiscovery } : {}),
     });
   };
 
@@ -419,13 +377,13 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       if (item.timer) clearTimeout(item.timer);
       const id = requestId(item.message);
       const child = backend;
-      if (id !== undefined && child) trackInFlight(id, item.message, child, generation, item.discovery);
+      if (id !== undefined && child) trackInFlight(id, item.message, child, generation);
       sendBackend(item.message);
     }
     armIdleTimerIfIdle();
   };
 
-  const enqueue = (message: JsonRpcMessage, discovery?: DiscoveryCallMeta) => {
+  const enqueue = (message: JsonRpcMessage) => {
     const id = requestId(message);
     if (backendFatalError) {
       if (id !== undefined) writeMessage(errorResponse(id, BACKEND_FATAL_ERROR_CODE, backendFatalError));
@@ -436,7 +394,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       return;
     }
     clearIdleTimer();
-    const item: QueuedMessage = { message, timer: null, ...(discovery ? { discovery } : {}) };
+    const item: QueuedMessage = { message, timer: null };
     if (id !== undefined) {
       item.timer = setTimeout(() => {
         const index = queued.indexOf(item);
@@ -468,7 +426,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   const startBackend = () => {
     if (shuttingDown || backend) return;
     generation += 1;
-    generationDiscoverySeq = 0;
     lastAppliedPublishedSeq = 0;
     const currentGeneration = generation;
     const command = backendCommand();
@@ -816,15 +773,14 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       writeMessage(errorResponse(id, -32601, 'Method not found'));
       return;
     }
-    const discoveryMeta = extractDiscoveryCallMeta(message);
     clearIdleTimer();
     const child = backend;
     if (backendReady && child && sendBackend(message)) {
-      if (id !== undefined) trackInFlight(id, message, child, generation, discoveryMeta);
+      if (id !== undefined) trackInFlight(id, message, child, generation);
       else armIdleTimerIfIdle();
       return;
     }
-    enqueue(message, discoveryMeta);
+    enqueue(message);
     ensureBackendStarted();
   });
   input.on('close', () => {
