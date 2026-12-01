@@ -3245,4 +3245,202 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(tabAfterDeleteC.getQuick().data.history).toEqual(['s1']);
   });
+
+  it('applies legacy pending local-only add/delete deltas idempotently by entryId even when cloud PUT fails and slot remains', async () => {
+    const scopeKey = 'https://im.test|user-1';
+    const pendingPrefix = `imcodes.quick_data.pending:${encodeURIComponent(scopeKey)}:`;
+    const localOnlyKey = `imcodes.quick_data.local_only:${encodeURIComponent(scopeKey)}`;
+    const longAdded = 'M'.repeat(505);
+    const longKeep = 'K'.repeat(505);
+    const longDeleted = 'D'.repeat(505);
+
+    // Part A: legacy slot has baseline without longAdded, target adds longAdded + sync items,
+    // first GET migrates longAdded while replay PUT fails (503) so legacy-add:1 remains in storage.
+    localStorage.setItem(`${pendingPrefix}legacy-add`, JSON.stringify({
+      v: 3,
+      entryId: 'legacy-add:1',
+      clientId: 'legacy-add',
+      scopeKey,
+      updatedAt: 1000,
+      baseline: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+      target: {
+        history: [longAdded, 'sync-item'],
+        sessionHistory: { 'sess-1': [longAdded, 'sync-item'] },
+        historyTimestamps: { [longAdded]: 2000, 'sync-item': 1900 },
+        sessionHistoryTimestamps: { 'sess-1': { [longAdded]: 2000, 'sync-item': 1900 } },
+        commands: [],
+        phrases: ['sync-phrase'],
+      },
+    }));
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockRejectedValueOnce(new Error('503 Service Unavailable'));
+
+    const firstMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(firstMount.getQuick().data.history).toEqual([longAdded, 'sync-item']);
+    expect(firstMount.getQuick().data.sessionHistory['sess-1']).toEqual([longAdded, 'sync-item']);
+    // Pending slot is STILL on disk because PUT failed.
+    expect(localStorage.getItem(`${pendingPrefix}legacy-add`)).not.toBeNull();
+
+    // User deletes longAdded before cloud PUT ever succeeded, then reloads.
+    act(() => { firstMount.getQuick().removeHistory(longAdded); });
+    expect(firstMount.getQuick().data.history).not.toContain(longAdded);
+
+    firstMount.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-after-del' });
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:1' });
+
+    const secondMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    // longAdded MUST NOT resurrect in global or session history, while sync-item & sync-phrase replay cleanly!
+    expect(secondMount.getQuick().data.history).toEqual(['sync-item']);
+    expect(secondMount.getQuick().data.sessionHistory['sess-1']).toEqual(['sync-item']);
+    const replayPutA = JSON.parse((apiFetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as { data: QuickData };
+    expect(replayPutA.data.history).toEqual(['sync-item']);
+    expect(replayPutA.data.phrases).toEqual(['sync-phrase']);
+    expect(localStorage.getItem(`${pendingPrefix}legacy-add`)).toBeNull();
+
+    // Part B: legacy slot explicitly deletes longDeleted while PUT fails (503), user re-records longDeleted,
+    // then reloads -> slot still replays synced phrase without re-deleting longDeleted.
+    secondMount.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-del-1' });
+    localStorage.setItem(localOnlyKey, JSON.stringify({
+      v: 1,
+      scopeKey,
+      data: {
+        history: [longDeleted, longKeep],
+        sessionHistory: { 'sess-1': [longDeleted, longKeep] },
+        historyTimestamps: { [longDeleted]: 3000, [longKeep]: 2000 },
+        sessionHistoryTimestamps: { 'sess-1': { [longDeleted]: 3000, [longKeep]: 2000 } },
+        commands: [],
+        phrases: [],
+      },
+    }));
+    localStorage.setItem(`${pendingPrefix}legacy-del`, JSON.stringify({
+      v: 3,
+      entryId: 'legacy-del:1',
+      clientId: 'legacy-del',
+      scopeKey,
+      updatedAt: 4000,
+      baseline: {
+        history: [longDeleted],
+        sessionHistory: { 'sess-1': [longDeleted] },
+        commands: [],
+        phrases: [],
+      },
+      target: {
+        history: ['sync-item'],
+        sessionHistory: { 'sess-1': ['sync-item'] },
+        commands: [],
+        phrases: ['sync-phrase', 'from-legacy-del-slot'],
+      },
+    }));
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: ['sync-item'], sessionHistory: { 'sess-1': ['sync-item'] }, commands: [], phrases: ['sync-phrase'] }, version: 'v1:1' })
+      .mockRejectedValueOnce(new Error('503 Service Unavailable'));
+
+    const delFirst = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(delFirst.getQuick().data.history).not.toContain(longDeleted);
+    expect(delFirst.getQuick().data.history).toContain(longKeep);
+
+    // User re-records longDeleted while legacy-del:1 is still un-acked in localStorage.
+    vi.advanceTimersByTime(1000);
+    act(() => { delFirst.getQuick().recordHistory(longDeleted, 'sess-1'); });
+    expect(delFirst.getQuick().data.history).toContain(longDeleted);
+
+    delFirst.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-del-2' });
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: ['sync-item'], sessionHistory: { 'sess-1': ['sync-item'] }, commands: [], phrases: ['sync-phrase'] }, version: 'v1:1' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:2' });
+
+    const delSecond = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(delSecond.getQuick().data.history).toContain(longDeleted);
+    expect(delSecond.getQuick().data.history).toContain(longKeep);
+    expect(delSecond.getQuick().data.sessionHistory['sess-1']).toContain(longDeleted);
+    expect(delSecond.getQuick().data.phrases).toEqual(['sync-phrase', 'from-legacy-del-slot']);
+  });
+
+  it('retains scoped local-only entries and delete intent in memory across GET/409 when localStorage.setItem throws QuotaExceededError', async () => {
+    const longQuota = 'Q'.repeat(505);
+    const longQuota2 = 'R'.repeat(505);
+    const conflictBody = JSON.stringify({
+      error: 'version_conflict',
+      data: { history: ['srv-msg'], sessionHistory: {}, commands: [], phrases: ['srv-p'] },
+      version: 'v1:remote',
+    });
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: ['srv-msg'], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockRejectedValueOnce(Object.assign(new Error('conflict'), { status: 409, body: conflictBody }))
+      .mockResolvedValueOnce({ ok: true, version: 'v1:after-409' })
+      .mockResolvedValueOnce({ data: { history: ['srv-msg'], sessionHistory: {}, commands: [], phrases: ['srv-p', 'quota-p'] }, version: 'v1:after-409' })
+      .mockResolvedValueOnce({ data: { history: ['srv-msg'], sessionHistory: {}, commands: [], phrases: ['srv-p', 'quota-p'] }, version: 'v1:after-409' })
+      .mockResolvedValueOnce({ data: { history: ['srv-msg'], sessionHistory: {}, commands: [], phrases: ['srv-p', 'quota-p'] }, version: 'v1:after-409' });
+
+    const { getQuick, view } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    });
+
+    try {
+      // 1. Record long entry under QuotaExceededError -> still retained through 409 rebase, PUT (omitted), and visibility GET!
+      act(() => { getQuick().recordHistory(longQuota, 'sess-1'); });
+      expect(getQuick().data.history).toContain(longQuota);
+      expect(getQuick().data.sessionHistory['sess-1']).toContain(longQuota);
+
+      act(() => { getQuick().addPhrase('quota-p'); });
+      await act(async () => {
+        vi.advanceTimersByTime(2100);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const putCalls = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+      expect(putCalls).toHaveLength(2);
+      for (const call of putCalls) {
+        const body = JSON.parse((call[1] as RequestInit).body as string) as { data: QuickData };
+        expect(body.data.history).not.toContain(longQuota);
+        expect(body.data.sessionHistory['sess-1'] ?? []).not.toContain(longQuota);
+      }
+      expect(getQuick().data.history).toContain(longQuota);
+
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(getQuick().data.history).toContain(longQuota);
+
+      // 2. Delete intent under QuotaExceededError -> stays deleted across GET refetch.
+      act(() => { getQuick().removeHistory(longQuota); });
+      expect(getQuick().data.history).not.toContain(longQuota);
+      document.dispatchEvent(new Event('visibilitychange'));
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(getQuick().data.history).not.toContain(longQuota);
+
+      // 3. Record longQuota2 under QuotaExceededError -> isolated away on auth switch to user-2.
+      act(() => { getQuick().recordHistory(longQuota2, 'sess-1'); });
+      expect(getQuick().data.history).toContain(longQuota2);
+
+      view.unmount();
+      setMockAuthIdentity('user-2');
+      apiFetchMock.mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:u2' });
+      const user2 = renderQuickDataHarness();
+      await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+      expect(user2.getQuick().data.history).toEqual([]);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
 });

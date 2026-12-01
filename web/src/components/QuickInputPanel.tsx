@@ -315,6 +315,9 @@ let _inFlightSaves = 0;
 let _baseline: QuickData | null = null;
 let _syncedData: QuickData = EMPTY_QUICK_DATA;
 let _inMemoryLocalOnly: QuickData = EMPTY_QUICK_DATA;
+let _unpersistedLocalOnlyScopeKey: string | null = null;
+let _unpersistedLocalOnlyOps: PreHydrationOp[] = [];
+const _unpersistedAppliedEntryIds = new Set<string>();
 let _serverVersion: string | null = null;
 let _boundBinding: AuthBinding | null = null;
 const _inFlightControllers = new Set<AbortController>();
@@ -609,38 +612,152 @@ function extractLocalOnlyQuickData(data: QuickData): QuickData | null {
   );
 }
 
-function readLocalOnlyStoreRecord(scope: AuthoritativeAuthScope | null): { exists: boolean; data: QuickData } {
-  if (!scope) return { exists: false, data: _inMemoryLocalOnly };
+interface LocalOnlyStoreRecord {
+  exists: boolean;
+  data: QuickData;
+  appliedPendingEntryIds: string[];
+}
+
+function readDiskLocalOnlyStoreRecord(scope: AuthoritativeAuthScope | null): LocalOnlyStoreRecord {
+  if (!scope) return { exists: false, data: _inMemoryLocalOnly, appliedPendingEntryIds: [] };
   const key = getQuickDataLocalOnlyStorageKey(scope);
-  if (!key) return { exists: false, data: _inMemoryLocalOnly };
+  if (!key) return { exists: false, data: _inMemoryLocalOnly, appliedPendingEntryIds: [] };
   try {
     const raw = localStorage.getItem(key);
-    if (!raw) return { exists: false, data: EMPTY_QUICK_DATA };
-    const parsed = JSON.parse(raw) as { v?: unknown; scopeKey?: unknown; data?: unknown } | null;
+    if (!raw) return { exists: false, data: EMPTY_QUICK_DATA, appliedPendingEntryIds: [] };
+    const parsed = JSON.parse(raw) as {
+      v?: unknown;
+      scopeKey?: unknown;
+      data?: unknown;
+      appliedPendingEntryIds?: unknown;
+    } | null;
     if (!parsed || typeof parsed !== 'object' || parsed.v !== 1 || parsed.scopeKey !== scope.scopeKey) {
-      return { exists: false, data: EMPTY_QUICK_DATA };
+      return { exists: false, data: EMPTY_QUICK_DATA, appliedPendingEntryIds: [] };
     }
+    const appliedPendingEntryIds = Array.isArray(parsed.appliedPendingEntryIds)
+      ? Array.from(new Set(parsed.appliedPendingEntryIds.filter((id): id is string => typeof id === 'string' && id.length > 0)))
+      : [];
     return {
       exists: true,
       data: extractLocalOnlyQuickData(normalizeQuickData(parsed.data)) ?? EMPTY_QUICK_DATA,
+      appliedPendingEntryIds,
     };
   } catch {
-    return { exists: false, data: EMPTY_QUICK_DATA };
+    return { exists: false, data: EMPTY_QUICK_DATA, appliedPendingEntryIds: [] };
   }
+}
+
+function readLocalOnlyStoreRecord(scope: AuthoritativeAuthScope | null): LocalOnlyStoreRecord {
+  const disk = readDiskLocalOnlyStoreRecord(scope);
+  if (!scope || _unpersistedLocalOnlyScopeKey !== scope.scopeKey) {
+    return disk;
+  }
+  const mergedData = _unpersistedLocalOnlyOps.length > 0
+    ? applyLocalOnlyOpsList(disk.data, _unpersistedLocalOnlyOps)
+    : disk.data;
+  const appliedSet = new Set<string>(disk.appliedPendingEntryIds);
+  for (const id of _unpersistedAppliedEntryIds) appliedSet.add(id);
+  return {
+    exists: disk.exists || _unpersistedLocalOnlyOps.length > 0,
+    data: mergedData,
+    appliedPendingEntryIds: Array.from(appliedSet),
+  };
 }
 
 function readLocalOnlySnapshot(scope: AuthoritativeAuthScope | null): QuickData {
   return readLocalOnlyStoreRecord(scope).data;
 }
 
-function writeLocalOnlyStoreRecord(scope: AuthoritativeAuthScope, data: QuickData): QuickData {
+function clearUnpersistedLocalOnlyFallback(scopeKey?: string): void {
+  if (!scopeKey || _unpersistedLocalOnlyScopeKey === scopeKey) {
+    _unpersistedLocalOnlyScopeKey = null;
+    _unpersistedLocalOnlyOps = [];
+    _unpersistedAppliedEntryIds.clear();
+  }
+}
+
+function stashUnpersistedLocalOnlyFallback(
+  scopeKey: string,
+  ops: readonly PreHydrationOp[],
+  appliedIds?: readonly string[],
+): void {
+  if (_unpersistedLocalOnlyScopeKey !== scopeKey) {
+    _unpersistedLocalOnlyScopeKey = scopeKey;
+    _unpersistedLocalOnlyOps = [];
+    _unpersistedAppliedEntryIds.clear();
+  }
+  if (ops.length > 0) _unpersistedLocalOnlyOps.push(...ops);
+  if (appliedIds) {
+    for (const id of appliedIds) _unpersistedAppliedEntryIds.add(id);
+  }
+}
+
+function writeLocalOnlyStoreRecord(
+  scope: AuthoritativeAuthScope,
+  data: QuickData,
+  appliedPendingEntryIds: readonly string[] = [],
+): { persisted: boolean; data: QuickData } {
   const key = getQuickDataLocalOnlyStorageKey(scope);
   const cleaned = extractLocalOnlyQuickData(data) ?? EMPTY_QUICK_DATA;
-  if (!key) return cleaned;
+  if (!key) return { persisted: false, data: cleaned };
+  const dedupedIds = Array.from(new Set(appliedPendingEntryIds)).slice(-200);
   try {
-    localStorage.setItem(key, JSON.stringify({ v: 1, scopeKey: scope.scopeKey, data: cleaned }));
-  } catch { /* ignore quota/private mode errors */ }
-  return cleaned;
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        v: 1,
+        scopeKey: scope.scopeKey,
+        data: cleaned,
+        ...(dedupedIds.length > 0 ? { appliedPendingEntryIds: dedupedIds } : {}),
+      }),
+    );
+    clearUnpersistedLocalOnlyFallback(scope.scopeKey);
+    return { persisted: true, data: cleaned };
+  } catch {
+    return { persisted: false, data: cleaned };
+  }
+}
+
+function deriveLocalOnlyDeltaOps(prev: QuickData, next: QuickData): PreHydrationOp[] {
+  const ops: PreHydrationOp[] = [];
+  const nextHistorySet = new Set(next.history);
+  for (const text of prev.history) {
+    if (!nextHistorySet.has(text)) ops.push({ type: 'remove_history', text });
+  }
+  for (let i = next.history.length - 1; i >= 0; i--) {
+    const text = next.history[i]!;
+    const prevTs = readOwnRecordValue(prev.historyTimestamps, text);
+    const nextTs = readOwnRecordValue(next.historyTimestamps, text);
+    if (!prev.history.includes(text) || (nextTs !== undefined && nextTs !== prevTs)) {
+      ops.push({ type: 'record_history', text, ts: nextTs ?? Math.trunc(Date.now()) });
+    }
+  }
+  const sessions = new Set([...Object.keys(prev.sessionHistory), ...Object.keys(next.sessionHistory)]);
+  for (const sessionName of sessions) {
+    const prevList = readOwnRecordValue(prev.sessionHistory, sessionName) ?? [];
+    const nextList = readOwnRecordValue(next.sessionHistory, sessionName) ?? [];
+    const nextSet = new Set(nextList);
+    for (const text of prevList) {
+      if (!nextSet.has(text)) ops.push({ type: 'remove_session_history', sessionName, text });
+    }
+    const prevSessionTsMap = readOwnRecordValue(prev.sessionHistoryTimestamps, sessionName);
+    const nextSessionTsMap = readOwnRecordValue(next.sessionHistoryTimestamps, sessionName);
+    for (let i = nextList.length - 1; i >= 0; i--) {
+      const text = nextList[i]!;
+      const prevTs = readOwnRecordValue(prevSessionTsMap, text);
+      const nextTs = readOwnRecordValue(nextSessionTsMap, text);
+      if (!prevList.includes(text) || (nextTs !== undefined && nextTs !== prevTs)) {
+        ops.push({ type: 'record_history', text, sessionName, ts: nextTs ?? Math.trunc(Date.now()) });
+      }
+    }
+  }
+  const nextCmdSet = new Set(next.commands);
+  for (const cmd of prev.commands) if (!nextCmdSet.has(cmd)) ops.push({ type: 'remove_command', cmd });
+  for (const cmd of next.commands) if (!prev.commands.includes(cmd)) ops.push({ type: 'add_command', cmd });
+  const nextPhraseSet = new Set(next.phrases);
+  for (const phrase of prev.phrases) if (!nextPhraseSet.has(phrase)) ops.push({ type: 'remove_phrase', phrase });
+  for (const phrase of next.phrases) if (!prev.phrases.includes(phrase)) ops.push({ type: 'add_phrase', phrase });
+  return ops;
 }
 
 function isLocalOnlyOp(op: PreHydrationOp): boolean {
@@ -710,7 +827,11 @@ function commitLocalOnlyOps(scope: AuthoritativeAuthScope | null, ops: readonly 
   const next = applyLocalOnlyOpsList(current.data, ops);
   if (next === current.data) return current.data;
   if (scope) {
-    return writeLocalOnlyStoreRecord(scope, next);
+    const res = writeLocalOnlyStoreRecord(scope, next, current.appliedPendingEntryIds);
+    if (!res.persisted) {
+      stashUnpersistedLocalOnlyFallback(scope.scopeKey, ops);
+    }
+    return res.data;
   }
   _inMemoryLocalOnly = next;
   return next;
@@ -728,16 +849,28 @@ function replayPendingLocalOnlySlots(
   localPreOps: readonly PreHydrationOp[],
 ): QuickData {
   const store = readLocalOnlyStoreRecord(scope);
+  const activeSlotIds = new Set(slots.map((s) => s.entryId));
+  const appliedIds = new Set(store.appliedPendingEntryIds.filter((id) => activeSlotIds.has(id)));
   let next = store.data;
   let dirty = false;
+  let metaDirty = appliedIds.size !== store.appliedPendingEntryIds.length;
+  const fallbackOps: PreHydrationOp[] = [];
+  const newlyAppliedIds: string[] = [];
 
   for (const slot of slots) {
+    if (appliedIds.has(slot.entryId)) {
+      continue;
+    }
     if (slot.snapshot.localOnlyOps?.length) {
       const updated = applyLocalOnlyOpsList(next, slot.snapshot.localOnlyOps);
       if (updated !== next) {
         next = updated;
         dirty = true;
+        fallbackOps.push(...slot.snapshot.localOnlyOps);
       }
+      appliedIds.add(slot.entryId);
+      newlyAppliedIds.push(slot.entryId);
+      metaDirty = true;
       continue;
     }
     if (slot.legacyLocal) {
@@ -748,9 +881,13 @@ function replayPendingLocalOnlySlots(
         : mergeQuickDataThreeWay(bLocal, tLocal, next, slot.snapshot.removedAllTexts);
       const cleaned = extractLocalOnlyQuickData(merged) ?? EMPTY_QUICK_DATA;
       if (JSON.stringify(cleaned) !== JSON.stringify(next)) {
+        fallbackOps.push(...deriveLocalOnlyDeltaOps(next, cleaned));
         next = cleaned;
         dirty = true;
       }
+      appliedIds.add(slot.entryId);
+      newlyAppliedIds.push(slot.entryId);
+      metaDirty = true;
       continue;
     }
     if (slot.snapshot.removedAllTexts?.length) {
@@ -762,7 +899,11 @@ function replayPendingLocalOnlySlots(
         if (updated !== next) {
           next = updated;
           dirty = true;
+          fallbackOps.push(...removeOps);
         }
+        appliedIds.add(slot.entryId);
+        newlyAppliedIds.push(slot.entryId);
+        metaDirty = true;
       }
     }
   }
@@ -772,12 +913,17 @@ function replayPendingLocalOnlySlots(
     if (updated !== next) {
       next = updated;
       dirty = true;
+      fallbackOps.push(...localPreOps);
     }
   }
 
-  if (dirty) {
+  if (dirty || (store.exists && metaDirty)) {
     if (scope) {
-      return writeLocalOnlyStoreRecord(scope, next);
+      const res = writeLocalOnlyStoreRecord(scope, next, Array.from(appliedIds));
+      if (!res.persisted && (fallbackOps.length > 0 || newlyAppliedIds.length > 0)) {
+        stashUnpersistedLocalOnlyFallback(scope.scopeKey, fallbackOps, newlyAppliedIds);
+      }
+      return res.data;
     }
     _inMemoryLocalOnly = next;
   }
@@ -798,6 +944,7 @@ function resetInMemoryQuickDataForAuthChange(revalidateSubscribers: boolean): vo
   _baseline = null;
   _syncedData = EMPTY_QUICK_DATA;
   _inMemoryLocalOnly = EMPTY_QUICK_DATA;
+  clearUnpersistedLocalOnlyFallback();
   _serverVersion = null;
   _boundBinding = captureCurrentBinding();
   _pendingRemovedAllTexts.clear();
@@ -1910,6 +2057,7 @@ export function __simulateReloadForTests(opts?: { clientId?: string }): void {
   _baseline = null;
   _syncedData = EMPTY_QUICK_DATA;
   _inMemoryLocalOnly = EMPTY_QUICK_DATA;
+  clearUnpersistedLocalOnlyFallback();
   _serverVersion = null;
   _boundBinding = null;
   _pendingRemovedAllTexts.clear();
