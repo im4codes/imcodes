@@ -85,6 +85,8 @@ export const EXECUTION_CLONE_IDENTITY_DENYLIST: string[] = [
   'restartTimestamps',
   'startupMemoryInjected',
   'cloudSkillDocsStartupDelivered',
+  'cloudSkillDocsDeliveredFingerprint',
+  'cloudSkillDocsDeliveredEpoch',
   'recentInjectionHistory',
   'summarySyncFingerprints',
   'qwenFreshOnResume',

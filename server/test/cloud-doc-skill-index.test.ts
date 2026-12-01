@@ -24,10 +24,12 @@ import {
   CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS,
   CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
   CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
+  CLOUD_SKILL_DOCS_WS,
   extractCloudDocAiSummary,
   isDefaultSkillDocName,
   isDefaultSkillFolderName,
 } from '../../shared/cloud-docs.js';
+import { WsBridge } from '../src/ws/bridge.js';
 import { buildStartupCloudSkillDocsText } from '../../shared/memory-recall-format.js';
 
 const JWT_KEY = 'cloud-doc-skill-index-test-signing-key-32ch!';
@@ -74,6 +76,15 @@ function createSkillIndexTestDb() {
       const s = sql.replace(/\s+/g, ' ').trim();
       queryLog.push(s);
 
+      if (s === 'SELECT DISTINCT user_id FROM team_members WHERE team_id = ANY($1::text[])') {
+        const tids = new Set((params[0] as string[]) ?? []);
+        const out = new Set<string>();
+        for (const key of teamMembers.keys()) {
+          const [tid, uid] = key.split(':');
+          if (tid && uid && tids.has(tid)) out.add(uid);
+        }
+        return [...out].map((user_id) => ({ user_id })) as unknown as T[];
+      }
       if (s.includes('FROM teams t JOIN team_members tm ON tm.team_id = t.id WHERE tm.user_id = $1')) {
         const userId = params[0] as string;
         const out: Array<{ id: string; name: string; role: string }> = [];
@@ -1127,5 +1138,59 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(sharedDirect.sharedDocs.map((d) => d.id)).toContain('d_acl_leaf');
     expect(indexDirect.docs.map((d) => d.id)).toContain('d_acl_leaf');
     expect(docAccessDirect.allowed).toBe(true);
+  });
+
+  it('broadcasts cloud_docs.skill_index_invalidated to owner and shared recipients when pinning/unpinning, editing aiSummary, or sharing', async () => {
+    const broadcastSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemons').mockResolvedValue();
+
+    // Create folder & doc owned by owner-1
+    const folderRes = await app.request('/api/cloud-docs/folders', {
+      method: 'POST',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Team Skills' }),
+    });
+    expect(folderRes.status).toBe(201);
+    const folderId = ((await folderRes.json()) as { folder: { id: string } }).folder.id;
+
+    const createRes = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'md', name: 'playbook.md', folderId, content: 'Initial' }),
+    });
+    expect(createRes.status).toBe(201);
+    const docId = ((await createRes.json()) as { doc: { id: string } }).doc.id;
+    expect(broadcastSpy).toHaveBeenCalledWith('owner-1', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.objectContaining({ ts: expect.any(Number) }));
+
+    // Share folder with team-1 (owner-1 + user-bob) -> share + subsequent folder/doc PATCH notify BOTH owner-1 and user-bob
+    broadcastSpy.mockClear();
+    const shareRes = await app.request('/api/cloud-docs/shares', {
+      method: 'POST',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetKind: 'folder', targetId: folderId, shareMode: 'team', targetTeamId: 'team-1', role: 'viewer' }),
+    });
+    expect(shareRes.status).toBe(201);
+    expect(broadcastSpy).toHaveBeenCalledWith('owner-1', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+    expect(broadcastSpy).toHaveBeenCalledWith('user-bob', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+
+    broadcastSpy.mockClear();
+    const patchFolderRes = await app.request(`/api/cloud-docs/folders/${folderId}`, {
+      method: 'PATCH',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiIndexMode: 'pin' }),
+    });
+    expect(patchFolderRes.status).toBe(200);
+    expect(broadcastSpy).toHaveBeenCalledWith('owner-1', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+    expect(broadcastSpy).toHaveBeenCalledWith('user-bob', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+
+    broadcastSpy.mockClear();
+    const patchDocRes = await app.request(`/api/cloud-docs/${docId}`, {
+      method: 'PATCH',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiIndexMode: 'pin', aiSummary: 'Updated live summary' }),
+    });
+    expect(patchDocRes.status).toBe(200);
+    expect(broadcastSpy).toHaveBeenCalledWith('owner-1', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+    expect(broadcastSpy).toHaveBeenCalledWith('user-bob', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+    expect(broadcastSpy).not.toHaveBeenCalledWith('user-carol', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
   });
 });

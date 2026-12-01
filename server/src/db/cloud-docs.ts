@@ -1556,6 +1556,111 @@ export async function listCloudDocIdsForShareTarget(
   return docRows.map((d) => d.id);
 }
 
+/**
+ * Collect the owner, optional actor, and any active direct/ancestor/team share
+ * recipients whose `/api/cloud-docs/skill-index` output may be affected by a
+ * Cloud Doc or folder mutation.
+ */
+export async function listCloudDocSkillIndexRecipientUserIds(
+  db: Database,
+  params: {
+    ownerUserId: string;
+    actorUserId?: string | null;
+    docIds?: readonly string[];
+    folderIds?: readonly string[];
+    extraUserIds?: readonly string[];
+    extraTeamIds?: readonly string[];
+  },
+): Promise<string[]> {
+  const userIds = new Set<string>();
+  const addUser = (uid: string | null | undefined) => {
+    const clean = uid?.trim();
+    if (clean) userIds.add(clean);
+  };
+  addUser(params.ownerUserId);
+  addUser(params.actorUserId);
+  for (const uid of params.extraUserIds ?? []) addUser(uid);
+
+  const teamIds = new Set<string>();
+  for (const tid of params.extraTeamIds ?? []) {
+    const clean = tid?.trim();
+    if (clean) teamIds.add(clean);
+  }
+
+  const cleanDocIds = [...new Set((params.docIds ?? []).map((id) => id.trim()).filter(Boolean))];
+  const seedFolderIds = [...new Set((params.folderIds ?? []).map((id) => id.trim()).filter(Boolean))];
+  const expandedFolderIds = new Set<string>(seedFolderIds);
+
+  if (seedFolderIds.length > 0 && params.ownerUserId.trim()) {
+    const allFolders = await listCloudDocFolders(db, params.ownerUserId.trim()).catch(() => []);
+    const parentById = new Map<string, string | null>();
+    const childrenByParent = new Map<string, string[]>();
+    for (const f of allFolders) {
+      parentById.set(f.id, f.parentId);
+      if (f.parentId) {
+        const list = childrenByParent.get(f.parentId) ?? [];
+        list.push(f.id);
+        childrenByParent.set(f.parentId, list);
+      }
+    }
+    // Walk ancestors (inherited shares) and descendants (folder subtree skill inheritance).
+    for (const startId of seedFolderIds) {
+      let cur: string | null | undefined = startId;
+      let hops = 0;
+      while (cur && hops < 64) {
+        expandedFolderIds.add(cur);
+        cur = parentById.get(cur) ?? null;
+        hops += 1;
+      }
+      const queue = [startId];
+      while (queue.length > 0 && expandedFolderIds.size < 2000) {
+        const next = queue.shift()!;
+        for (const childId of childrenByParent.get(next) ?? []) {
+          if (!expandedFolderIds.has(childId)) {
+            expandedFolderIds.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+    }
+  }
+
+  const folderIdList = [...expandedFolderIds];
+  const shareRows: CloudDocShareRecord[] = [];
+  await Promise.all([
+    ...cleanDocIds.map((docId) =>
+      listCloudDocSharesForTarget(db, 'doc', docId)
+        .then((rows) => { shareRows.push(...rows); })
+        .catch(() => {}),
+    ),
+    ...folderIdList.map((folderId) =>
+      listCloudDocSharesForTarget(db, 'folder', folderId)
+        .then((rows) => { shareRows.push(...rows); })
+        .catch(() => {}),
+    ),
+  ]);
+
+  for (const share of shareRows) {
+    if (share.shareMode === 'user' && share.targetUserId) {
+      addUser(share.targetUserId);
+    } else if (share.shareMode === 'team' && share.targetTeamId) {
+      teamIds.add(share.targetTeamId);
+    }
+  }
+
+  if (teamIds.size > 0) {
+    const teamMemberRows = await db.query<{ user_id: string }>(
+      `SELECT DISTINCT user_id FROM team_members WHERE team_id = ANY($1::text[])`,
+      [[...teamIds]],
+    ).catch(() => []);
+    for (const row of teamMemberRows) {
+      addUser(row.user_id);
+    }
+  }
+
+  return [...userIds];
+}
+
 export function formatCloudDocOwnerName(
   user: Pick<UserStatusRow, 'id' | 'username' | 'display_name'>,
 ): string {

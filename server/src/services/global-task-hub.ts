@@ -46,8 +46,10 @@ import {
 import {
   CLOUD_DOC_LIVE_OP_ACK_TIMEOUT_MS,
   CLOUD_DOC_LIVE_OP_SWEEP_INTERVAL_MS,
+  CLOUD_SKILL_DOCS_WS,
   type CloudDocShareRole,
 } from '../../../shared/cloud-docs.js';
+import { WsBridge } from '../ws/bridge.js';
 import {
   buildExpiredOpResultJson,
   buildRejectedOpResultJson,
@@ -349,6 +351,7 @@ type GlobalTaskNotifyEnvelope =
     ts: number;
   }
   | { kind: 'cloud_doc_access_changed'; docIds: string[]; ts: number }
+  | { kind: 'cloud_skill_docs_invalidated'; userIds: string[]; ts: number }
   | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
 export const CLOUD_DOC_ACCESS_REVALIDATE_MAX_INTERVAL_MS = 60_000;
@@ -2154,6 +2157,11 @@ export class GlobalTaskHub {
       return;
     }
 
+    if (parsed.kind === 'cloud_skill_docs_invalidated' && Array.isArray(parsed.userIds)) {
+      await this.broadcastCloudSkillDocsInvalidated(parsed.userIds, parsed.ts, dbOverride);
+      return;
+    }
+
     if (parsed.kind === 'cloud_doc_live_op_dispatch' && parsed.opId) {
       await this.handleLiveOpDispatchEnvelope(parsed, dbOverride);
       return;
@@ -2198,6 +2206,79 @@ export class GlobalTaskHub {
     await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
     if (!this.pgListening) {
       await this.broadcastCloudDocUpdated(envelope, activeDb ?? undefined);
+    }
+  }
+
+  /**
+   * Notify all connected FULL daemons owned by (or shared with) `userIds` that
+   * Cloud Skill Docs metadata changed so open sessions bump their skill-index cache epoch.
+   */
+  async notifyCloudSkillDocsInvalidated(
+    db: Database | null,
+    userIds: readonly string[],
+  ): Promise<void> {
+    const uniqueUserIds = [...new Set(userIds.map((u) => u.trim()).filter(Boolean))];
+    if (uniqueUserIds.length === 0) return;
+    const activeDb = db ?? this.db ?? null;
+    const ts = Date.now();
+    // Chunk userIds so cross-pod PG NOTIFY payloads stay well under the 8 KiB channel limit.
+    for (let i = 0; i < uniqueUserIds.length; i += 100) {
+      const chunk = uniqueUserIds.slice(i, i + 100);
+      const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'cloud_skill_docs_invalidated' }> = {
+        kind: 'cloud_skill_docs_invalidated',
+        userIds: chunk,
+        ts,
+      };
+      await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+      if (!this.pgListening) {
+        await this.broadcastCloudSkillDocsInvalidated(chunk, ts, activeDb ?? undefined);
+      }
+    }
+  }
+
+  private async broadcastCloudSkillDocsInvalidated(
+    userIds: readonly string[],
+    ts: number,
+    dbOverride?: Database,
+  ): Promise<void> {
+    const cleanUsers = [...new Set(userIds.map((u) => u.trim()).filter(Boolean))];
+    if (cleanUsers.length === 0) return;
+    const userSet = new Set(cleanUsers);
+    const payload = { ts };
+    await Promise.all(
+      cleanUsers.map((uid) =>
+        WsBridge.broadcastToUserDaemons(uid, CLOUD_SKILL_DOCS_WS.INVALIDATED, payload).catch(() => {}),
+      ),
+    );
+
+    const activeDb = dbOverride ?? this.db;
+    if (!activeDb || typeof WsBridge.getAll !== 'function') return;
+    const extraServerIds: string[] = [];
+    for (const [serverId, bridge] of WsBridge.getAll()) {
+      if (typeof bridge.isDaemonConnected === 'function' && !bridge.isDaemonConnected()) continue;
+      const ownerId = (bridge as unknown as { daemonOwnerUserId?: string | null }).daemonOwnerUserId;
+      if (ownerId && userSet.has(ownerId)) continue;
+      extraServerIds.push(serverId);
+    }
+    if (extraServerIds.length === 0) return;
+
+    const now = Date.now();
+    const [srvShareRows, sessShareRows] = await Promise.all([
+      activeDb.query<{ server_id: string }>(
+        'SELECT DISTINCT server_id FROM server_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+        [cleanUsers, extraServerIds, now],
+      ).catch(() => []),
+      activeDb.query<{ server_id: string }>(
+        'SELECT DISTINCT server_id FROM session_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+        [cleanUsers, extraServerIds, now],
+      ).catch(() => []),
+    ]);
+    const targetServers = new Set<string>();
+    for (const row of [...srvShareRows, ...sessShareRows]) {
+      if (row.server_id) targetServers.add(row.server_id);
+    }
+    if (targetServers.size > 0) {
+      WsBridge.broadcastToServerDaemons(targetServers, CLOUD_SKILL_DOCS_WS.INVALIDATED, payload);
     }
   }
 

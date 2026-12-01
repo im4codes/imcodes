@@ -2748,12 +2748,45 @@ function wireTransportCallbacks(
     upsertSession({ ...existing, startupMemoryInjected: true, updatedAt: Date.now() });
     logger.info({ sessionName }, 'Persisted startupMemoryInjected flag');
   };
-  runtime.onCloudSkillDocsStartupDelivered = () => {
+  runtime.onCloudSkillDocsStartupDelivered = (meta) => {
     const existing = getSession(sessionName);
     if (!existing) return;
-    if (existing.cloudSkillDocsStartupDelivered === true) return;
-    upsertSession({ ...existing, cloudSkillDocsStartupDelivered: true, updatedAt: Date.now() });
-    logger.info({ sessionName }, 'Persisted cloudSkillDocsStartupDelivered flag');
+    const nextEpoch = meta?.epoch ?? undefined;
+    const nextFingerprint = meta?.fingerprint ?? undefined;
+    if (
+      existing.cloudSkillDocsStartupDelivered === true
+      && existing.cloudSkillDocsDeliveredEpoch === nextEpoch
+      && existing.cloudSkillDocsDeliveredFingerprint === nextFingerprint
+    ) {
+      return;
+    }
+    upsertSession({
+      ...existing,
+      cloudSkillDocsStartupDelivered: true,
+      cloudSkillDocsDeliveredEpoch: nextEpoch,
+      cloudSkillDocsDeliveredFingerprint: nextFingerprint,
+      updatedAt: Date.now(),
+    });
+    logger.info({ sessionName }, 'Persisted cloudSkillDocsStartupDelivered state');
+  };
+  runtime.onCloudSkillDocsStartupCleared = () => {
+    const existing = getSession(sessionName);
+    if (!existing) return;
+    if (
+      existing.cloudSkillDocsStartupDelivered === undefined
+      && existing.cloudSkillDocsDeliveredEpoch === undefined
+      && existing.cloudSkillDocsDeliveredFingerprint === undefined
+    ) {
+      return;
+    }
+    upsertSession({
+      ...existing,
+      cloudSkillDocsStartupDelivered: undefined,
+      cloudSkillDocsDeliveredEpoch: undefined,
+      cloudSkillDocsDeliveredFingerprint: undefined,
+      updatedAt: Date.now(),
+    });
+    logger.info({ sessionName }, 'Cleared cloudSkillDocsStartupDelivered state after compaction');
   };
 }
 
@@ -3959,6 +3992,8 @@ export async function restoreTransportSessions(
             : undefined;
       const preserveStartupMemoryOnRestore = s.startupMemoryInjected === true;
       const preserveCloudDocsOnRestore = !freshOnRestore && s.cloudSkillDocsStartupDelivered === true;
+      const preserveCloudDocsEpochOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredEpoch : undefined;
+      const preserveCloudDocsFingerprintOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredFingerprint : undefined;
       if (freshQoderRestore) {
         logger.info({
           session: s.name,
@@ -4223,6 +4258,8 @@ export async function restoreTransportSessions(
         // conversation already has its history preamble and we must not repeat it.
         startupMemoryAlreadyInjected: preserveStartupMemoryOnRestore,
         cloudSkillDocsAlreadyDelivered: preserveCloudDocsOnRestore,
+        ...(preserveCloudDocsEpochOnRestore ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpochOnRestore } : {}),
+        ...(preserveCloudDocsFingerprintOnRestore ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprintOnRestore } : {}),
       });
       if (rejectStaleRestoreInstance('after_runtime_initialize')) {
         await runtime.kill({ detachProviderSession: true }).catch((err) => {
@@ -4285,7 +4322,12 @@ export async function restoreTransportSessions(
         ...(s.providerId === AGY_SDK_PROVIDER_ID ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
         state: 'idle',
         updatedAt: Date.now(),
-        ...(freshOnRestore ? { summarySyncFingerprints: undefined, cloudSkillDocsStartupDelivered: undefined } : {}),
+        ...(freshOnRestore ? {
+          summarySyncFingerprints: undefined,
+          cloudSkillDocsStartupDelivered: undefined,
+          cloudSkillDocsDeliveredEpoch: undefined,
+          cloudSkillDocsDeliveredFingerprint: undefined,
+        } : {}),
         ...(freshQoderRestore
           ? { providerResumeId: undefined }
           : {}),
@@ -4790,6 +4832,8 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   // see commit f13c511 which moved the read site without moving the decl.
   const preserveStartupMemoryInject = !opts.fresh && existing?.startupMemoryInjected === true;
   const preserveCloudDocsDelivered = !opts.fresh && existing?.cloudSkillDocsStartupDelivered === true;
+  const preserveCloudDocsEpoch = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredEpoch : undefined;
+  const preserveCloudDocsFingerprint = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredFingerprint : undefined;
   const boundServerId = await loadBoundServerIdForManagedMcp();
   const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
   const resolveRuntimeContextBootstrap = (
@@ -5180,6 +5224,8 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       : {}),
     startupMemoryAlreadyInjected: preserveStartupMemoryInject,
     cloudSkillDocsAlreadyDelivered: preserveCloudDocsDelivered,
+    ...(preserveCloudDocsEpoch ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpoch } : {}),
+    ...(preserveCloudDocsFingerprint ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprint } : {}),
   });
   if (agentType === AGY_SDK_PROVIDER_ID && !ownsAgyLaunch(getSession(name))) {
     await runtime.kill({ detachProviderSession: true });
@@ -5294,7 +5340,11 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
         // don't re-inject startup memory into a conversation that already
         // received it. /clear wipes it because `opts.fresh === true`.
         ...(preserveStartupMemoryInject ? { startupMemoryInjected: true } : {}),
-        ...(preserveCloudDocsDelivered ? { cloudSkillDocsStartupDelivered: true } : {}),
+        ...(preserveCloudDocsDelivered ? {
+          cloudSkillDocsStartupDelivered: true,
+          ...(preserveCloudDocsEpoch ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpoch } : {}),
+          ...(preserveCloudDocsFingerprint ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprint } : {}),
+        } : {}),
         // Carry the dedup ring buffer over so previously-injected memories
         // are not re-injected into the same conversation after a rebuild.
         // recent-injection-history.ts owns writes; we just avoid clobbering.

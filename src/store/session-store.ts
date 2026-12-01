@@ -301,8 +301,12 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   /** True once the transport runtime has delivered Cloud Skill Docs startup index
    *  for this provider conversation. Tracked independently from `startupMemoryInjected`
    *  so older/404 sessions still deliver cloud docs once and memory-off sessions do
-   *  not repeat cloud docs on cold restore. Reset on `/clear` or fresh creation. */
+   *  not repeat cloud docs on cold restore. Reset on `/clear`, `/compact`, or fresh creation. */
   cloudSkillDocsStartupDelivered?: boolean;
+  /** SHA-256 fingerprint of the last delivered Cloud Skill Docs catalog + actor binding. */
+  cloudSkillDocsDeliveredFingerprint?: string;
+  /** Daemon/server cache epoch when `cloudSkillDocsDeliveredFingerprint` was delivered/verified. */
+  cloudSkillDocsDeliveredEpoch?: string;
   /** Ring buffer of per-turn memory-ID sets that have been injected into
    *  this session's recall prompts (most recent first, bounded by
    *  RECENT_INJECTION_HISTORY_SIZE). Persisted so daemon restart does not

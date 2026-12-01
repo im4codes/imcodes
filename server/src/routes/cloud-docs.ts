@@ -126,6 +126,7 @@ import {
   listActiveWopiLocksForDoc,
   listCloudDocFolders,
   listCloudDocIdsForShareTarget,
+  listCloudDocSkillIndexRecipientUserIds,
   listCloudDocSharesForTarget,
   listCloudDocSummaryBatchPlan,
   listCloudDocs,
@@ -1545,6 +1546,28 @@ async function runWithBoundedConcurrency<T, R>(
   return results;
 }
 
+async function invalidateSkillDocsForMutation(
+  db: Database,
+  hub: GlobalTaskHub,
+  params: {
+    ownerUserId: string;
+    actorUserId?: string | null;
+    docIds?: readonly string[];
+    folderIds?: readonly string[];
+    extraUserIds?: readonly string[];
+    extraTeamIds?: readonly string[];
+  },
+): Promise<void> {
+  try {
+    const recipients = await listCloudDocSkillIndexRecipientUserIds(db, params);
+    if (recipients.length > 0 && typeof hub.notifyCloudSkillDocsInvalidated === 'function') {
+      await hub.notifyCloudSkillDocsInvalidated(db, recipients);
+    }
+  } catch {
+    // Best-effort WS cache invalidation; never fail a committed Cloud Docs HTTP route.
+  }
+}
+
 async function persistNewCloudDoc(
   c: RouteContext,
   storage: CloudDocStorage,
@@ -1555,6 +1578,7 @@ async function persistNewCloudDoc(
     ext: string;
     mimeType: string;
     bytes: Buffer;
+    hub?: GlobalTaskHub;
   },
 ): Promise<{ row: CloudDocRow; bytesWritten: number } | Response> {
   const docId = `cdoc_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
@@ -1595,6 +1619,11 @@ async function persistNewCloudDoc(
       aiSummary: row.ai_summary,
       aiSummaryContentSha256: row.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
+    });
+    await invalidateSkillDocsForMutation(c.env.DB, params.hub ?? globalTaskHub, {
+      ownerUserId: row.user_id,
+      docIds: [row.id],
+      folderIds: row.folder_id ? [row.folder_id] : [],
     });
     return { row, bytesWritten: writeResult.sizeBytes };
   } catch (err) {
@@ -1886,6 +1915,12 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       aiSummaryContentSha256: committedDoc.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
+    await invalidateSkillDocsForMutation(c.env.DB, params.hub ?? globalTaskHub, {
+      ownerUserId: committedDoc.user_id,
+      actorUserId: params.actorUserId,
+      docIds: [committedDoc.id],
+      folderIds: [tx1.current.folder_id, committedDoc.folder_id].filter((id): id is string => Boolean(id)),
+    });
 
     return {
       ok: true,
@@ -1952,6 +1987,11 @@ export async function commitUpdatedCloudDocBytes(
       saveSeq: finalSaveSeq,
       contentSha256: writeResult.sha256,
     }).catch(() => {});
+    void invalidateSkillDocsForMutation(c.env.DB, globalTaskHub, {
+      ownerUserId: committed.doc.user_id,
+      docIds: [committed.doc.id],
+      folderIds: [params.current.folder_id, committed.doc.folder_id].filter((id): id is string => Boolean(id)),
+    });
     scheduleCloudDocAutoSummary({
       db: c.env.DB,
       userId: committed.doc.user_id,
@@ -2504,6 +2544,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       if (affectedDocIds.length > 0) {
         await hub.notifyCloudDocAccessChanged(c.env.DB, affectedDocIds).catch(() => {});
       }
+      await invalidateSkillDocsForMutation(c.env.DB, hub, {
+        ownerUserId: auth.userId,
+        actorUserId: auth.userId,
+        docIds: targetKind === 'doc' ? [targetId] : affectedDocIds,
+        folderIds: targetKind === 'folder' ? [targetId] : [],
+        extraUserIds: share.targetUserId ? [share.targetUserId] : [],
+        extraTeamIds: share.targetTeamId ? [share.targetTeamId] : [],
+      });
       return c.json({ share }, 201);
     } catch (err) {
       const handled = toShareTxErrorResponse(c, err);
@@ -2569,6 +2617,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         return {
           targetKind: existingShare.target_kind,
           targetId: existingShare.target_id,
+          targetUserId: existingShare.target_user_id,
+          targetTeamId: existingShare.target_team_id,
         };
       });
 
@@ -2580,6 +2630,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       if (affectedDocIds.length > 0) {
         await hub.notifyCloudDocAccessChanged(c.env.DB, affectedDocIds).catch(() => {});
       }
+      await invalidateSkillDocsForMutation(c.env.DB, hub, {
+        ownerUserId: auth.userId,
+        actorUserId: auth.userId,
+        docIds: revokedTarget.targetKind === 'doc' ? [revokedTarget.targetId] : affectedDocIds,
+        folderIds: revokedTarget.targetKind === 'folder' ? [revokedTarget.targetId] : [],
+        extraUserIds: revokedTarget.targetUserId ? [revokedTarget.targetUserId] : [],
+        extraTeamIds: revokedTarget.targetTeamId ? [revokedTarget.targetTeamId] : [],
+      });
       return c.json({ ok: true });
     } catch (err) {
       const handled = toShareTxErrorResponse(c, err);
@@ -2693,6 +2751,11 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       ...(nextAiIndexMode !== undefined ? { aiIndexMode: nextAiIndexMode } : {}),
     });
     if (!updated) return c.json({ error: 'folder_not_found' }, 404);
+    await invalidateSkillDocsForMutation(c.env.DB, hub, {
+      ownerUserId: folderAccess.folder.user_id,
+      actorUserId: auth.userId,
+      folderIds: [folderId, folderAccess.folder.parent_id, nextParentId].filter((id): id is string => Boolean(id)),
+    });
     return c.json({ folder: updated });
   });
 
@@ -2731,11 +2794,22 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             });
           }
         }
-        return res;
+        return {
+          ...res,
+          ownerUserId: folderAccess.folder.user_id,
+          parentId: folderAccess.folder.parent_id,
+        };
       });
 
       // Best-effort blob cleanup strictly after DB delete commits
       await Promise.all(deleted.storageKeys.map((key) => storage.delete(key).catch(() => {})));
+      await invalidateSkillDocsForMutation(c.env.DB, hub, {
+        ownerUserId: deleted.ownerUserId,
+        actorUserId: auth.userId,
+        folderIds: deleted.parentId ? [deleted.parentId] : [],
+        extraUserIds: deleted.activeShares.map((s) => s.target_user_id).filter((id): id is string => Boolean(id)),
+        extraTeamIds: deleted.activeShares.map((s) => s.target_team_id).filter((id): id is string => Boolean(id)),
+      });
       return c.json({ ok: true, deletedFolderIds: deleted.deletedFolderIds });
     } catch (err) {
       const handled = toShareTxErrorResponse(c, err);
@@ -2840,6 +2914,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       ext: meta.ext,
       mimeType: meta.mimeType,
       bytes,
+      hub,
     });
     if (persisted instanceof Response) return persisted;
     return c.json({ doc: rowToCloudDocItem(persisted.row) }, 201);
@@ -2966,6 +3041,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       ext: meta.ext,
       mimeType: meta.mimeType,
       bytes: result.bytes,
+      hub,
     });
     if (persisted instanceof Response) return persisted;
 
@@ -3036,6 +3112,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       ext: meta.ext,
       mimeType: meta.mimeType,
       bytes,
+      hub,
     });
     if (persisted instanceof Response) return persisted;
     return c.json({ doc: rowToCloudDocItem(persisted.row) }, 201);
@@ -5654,6 +5731,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         ext: meta.ext,
         mimeType: meta.mimeType,
         bytes: converted.bytes,
+        hub,
       });
       if (persisted instanceof Response) return persisted;
       return c.json({ doc: rowToCloudDocItem(persisted.row), bytesWritten: persisted.bytesWritten }, 201);
@@ -5896,6 +5974,12 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       });
       if (!updated) return c.json({ error: 'version_conflict', currentVersion }, 409);
 
+      await invalidateSkillDocsForMutation(c.env.DB, hub, {
+        ownerUserId: existing.user_id,
+        actorUserId: auth.userId,
+        docIds: [docId],
+        folderIds: [existing.folder_id, nextFolderId].filter((id): id is string => Boolean(id)),
+      });
       return c.json({ doc: rowToCloudDocItem(updated) });
     });
   });
@@ -6274,6 +6358,12 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         saveSeq: Number(updatedDoc.save_seq ?? 0) || 0,
         contentSha256: updatedDoc.content_sha256,
       }).catch(() => {});
+      await invalidateSkillDocsForMutation(c.env.DB, hub, {
+        ownerUserId: updatedDoc.user_id,
+        actorUserId: userId,
+        docIds: [updatedDoc.id],
+        folderIds: updatedDoc.folder_id ? [updatedDoc.folder_id] : [],
+      });
     }
     c.header(CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER, String(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL));
     return c.json({ ok: true, updated: Boolean(updatedDoc) });
@@ -6390,10 +6480,17 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             });
           }
         }
-        return res.doc;
+        return { doc: res.doc, activeShares: res.activeShares };
       });
 
-      await storage.delete(deleted.storage_key).catch(() => {});
+      await storage.delete(deleted.doc.storage_key).catch(() => {});
+      await invalidateSkillDocsForMutation(c.env.DB, hub, {
+        ownerUserId: deleted.doc.user_id,
+        actorUserId: auth.userId,
+        folderIds: deleted.doc.folder_id ? [deleted.doc.folder_id] : [],
+        extraUserIds: deleted.activeShares.map((s) => s.target_user_id).filter((id): id is string => Boolean(id)),
+        extraTeamIds: deleted.activeShares.map((s) => s.target_team_id).filter((id): id is string => Boolean(id)),
+      });
       return c.json({ ok: true });
     } catch (err) {
       const handled = toShareTxErrorResponse(c, err);

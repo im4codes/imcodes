@@ -935,7 +935,11 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         ...(sub.description ?? stored?.description ? { description: sub.description ?? stored?.description ?? undefined } : {}),
         ...(stored?.userCreated ? { userCreated: stored.userCreated } : {}),
         ...(stored?.startupMemoryInjected ? { startupMemoryInjected: true } : {}),
-        ...(stored?.cloudSkillDocsStartupDelivered ? { cloudSkillDocsStartupDelivered: true } : {}),
+        ...(stored?.cloudSkillDocsStartupDelivered ? {
+          cloudSkillDocsStartupDelivered: true,
+          ...(stored.cloudSkillDocsDeliveredEpoch ? { cloudSkillDocsDeliveredEpoch: stored.cloudSkillDocsDeliveredEpoch } : {}),
+          ...(stored.cloudSkillDocsDeliveredFingerprint ? { cloudSkillDocsDeliveredFingerprint: stored.cloudSkillDocsDeliveredFingerprint } : {}),
+        } : {}),
         ...(stored?.recentInjectionHistory && stored.recentInjectionHistory.length > 0
           ? { recentInjectionHistory: stored.recentInjectionHistory }
           : {}),

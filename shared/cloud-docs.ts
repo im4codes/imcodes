@@ -20,6 +20,9 @@ export const CLOUD_DOC_AUTO_SUMMARY_WS = {
   REQUEST: 'cloud_doc.summary_request',
   ACK: 'cloud_doc.summary_request_ack',
 } as const;
+export const CLOUD_SKILL_DOCS_WS = {
+  INVALIDATED: 'cloud_docs.skill_index_invalidated',
+} as const;
 export const CLOUD_DOCS_ONLYOFFICE_FILE_PATH = `${CLOUD_DOCS_API_PATH}/onlyoffice/file`;
 export const CLOUD_DOCS_ONLYOFFICE_SCRIPT_PATH = `${CLOUD_DOCS_API_PATH}/onlyoffice/script`;
 export const ONLYOFFICE_DOC_STATE_PATH = '/api/onlyoffice/doc-state';

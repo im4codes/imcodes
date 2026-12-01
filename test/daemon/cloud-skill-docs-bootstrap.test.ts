@@ -5,7 +5,11 @@ import {
   cloudDocCreateClient,
   fetchCloudSkillDocsIndex,
   invalidateCloudSkillDocsIndexCache,
+  readCloudSkillDocsCacheEpoch,
 } from '../../src/daemon/cloud-docs-mcp-client.js';
+import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import { CLOUD_SKILL_DOCS_WS } from '../../shared/cloud-docs.js';
+import { SESSION_COMPACT_COMMAND } from '../../shared/session-control-commands.js';
 import type { TransportContextBootstrap } from '../../src/agent/runtime-context-bootstrap.js';
 import {
   BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
@@ -740,5 +744,324 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     expect(cliRes.exitCode).toBe(0);
     expect(cliRes.stdout).toContain('Shared Folders (1):');
     expect(cliRes.stdout).toContain('[CloudDoc: SharedSkill.md | id=cdoc_shared_1]');
+  });
+
+  it('hot-refreshes open transport sessions on epoch bump, deduplicates identical digests, handles empty transitions, resets on /compact, and preserves participant/mixed isolation', async () => {
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-hot-refresh.json'));
+    vi.stubEnv('IMCODES_SHARED_CONTEXT_RUNTIME_SEND', '1');
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-hot' });
+    setMemoryDaemonEnabled(false);
+
+    let onCompleteCb: ((s: string, m: AgentMessage) => void) | undefined;
+    let holdComplete = false;
+    let releaseComplete: (() => void) | null = null;
+    const prov = {
+      id: 'test-transport',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+        compact: {
+          execution: 'slash-command',
+          providerCommand: '/compact',
+          verified: true,
+          reassertsSessionSystemText: true,
+        },
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn().mockImplementation(async () => {
+        const fire = () => {
+          onCompleteCb?.('prov-hot', {
+            id: `msg-${Math.random()}`,
+            role: 'assistant',
+            content: 'ok',
+            timestamp: Date.now(),
+          } as unknown as AgentMessage);
+        };
+        if (holdComplete) {
+          releaseComplete = fire;
+        } else {
+          queueMicrotask(fire);
+        }
+      }),
+      cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('prov-hot'),
+      endSession: vi.fn(),
+      onDelta: (_cb: (s: string, d: MessageDelta) => void) => () => undefined,
+      onComplete: (cb: (s: string, m: AgentMessage) => void) => {
+        onCompleteCb = cb;
+        return () => undefined;
+      },
+      onError: (_cb: (s: string, e: ProviderError) => void) => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: (_cb: (s: string, s2: ProviderStatusUpdate) => void) => () => undefined,
+      onUsage: (_cb: (s: string, u: ProviderUsageUpdate) => void) => () => undefined,
+      onToolCall: (_cb: (s: string, t: ToolCallEvent) => void) => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as unknown as TransportProvider;
+
+    const ns = { scope: 'personal' as const, projectId: 'github.com/acme/demo', userId: 'owner-1' };
+    const sessionName = 'deck_cloud_docs_hot_refresh';
+    removeSession(sessionName);
+    try {
+      expect(EXECUTION_CLONE_IDENTITY_DENYLIST).toContain('cloudSkillDocsStartupDelivered');
+      expect(EXECUTION_CLONE_IDENTITY_DENYLIST).toContain('cloudSkillDocsDeliveredFingerprint');
+      expect(EXECUTION_CLONE_IDENTITY_DENYLIST).toContain('cloudSkillDocsDeliveredEpoch');
+
+      upsertSession({
+        name: sessionName,
+        projectName: 'demo',
+        role: 'brain',
+        agentType: 'codex-sdk',
+        projectDir: tempDir,
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const wireHotCallbacks = (rt: TransportSessionRuntime, fresh = false) => {
+        rt.onCloudSkillDocsStartupDelivered = (meta) => {
+          const cur = getSession(sessionName);
+          if (!cur) return;
+          upsertSession({
+            ...cur,
+            cloudSkillDocsStartupDelivered: true,
+            cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+            cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+            updatedAt: Date.now(),
+          });
+        };
+        rt.onCloudSkillDocsStartupCleared = () => {
+          const cur = getSession(sessionName);
+          if (!cur) return;
+          upsertSession({
+            ...cur,
+            cloudSkillDocsStartupDelivered: undefined,
+            cloudSkillDocsDeliveredEpoch: undefined,
+            cloudSkillDocsDeliveredFingerprint: undefined,
+            updatedAt: Date.now(),
+          });
+        };
+        rt.setContextBootstrapResolver((refreshOpts) => {
+          const live = getSession(sessionName);
+          return resolveTransportContextBootstrap({
+            projectDir: tempDir,
+            sessionId: sessionName,
+            providerId: 'test-transport',
+            serverId: 'srv-1',
+            transportConfig: { sharedContextNamespace: ns },
+            startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true
+              || (!fresh && live?.startupMemoryInjected === true),
+            cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
+              || (!fresh && live?.cloudSkillDocsStartupDelivered === true),
+          });
+        });
+      };
+
+      const rt = new TransportSessionRuntime(prov, sessionName);
+      wireHotCallbacks(rt);
+      await rt.initialize({ sessionKey: sessionName, serverId: 'srv-1', cloudSkillDocsAlreadyDelivered: false });
+
+      // Turn 1: initial delivery
+      rt.send('Turn 1 initial', 'm-hot-1');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      const call1 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { messagePreamble?: string };
+      expect(call1.messagePreamble ?? '').toContain('Zero-downtime deploy steps');
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
+      expect(getSession(sessionName)?.cloudSkillDocsDeliveredFingerprint).toBeTruthy();
+
+      // Turn 2: non-compaction session text refresh (setAgentId) MUST NOT reset delivered state or re-fetch
+      requestLog = [];
+      rt.setAgentId('gpt-5.4-mini');
+      rt.send('Turn 2 unchanged', 'm-hot-2');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      const call2 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[1]![1] as { messagePreamble?: string; startupMemory?: unknown };
+      expect(call2.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+      expect(call2.startupMemory).toBeUndefined();
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // Turn 3: WS invalidation bumps epoch, but rendered catalog is IDENTICAL -> 1 verify GET, ZERO re-injection
+      const epochBeforeWs = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeWs), { timeout: 5_000 });
+
+      requestLog = [];
+      rt.send('Turn 3 after same-digest invalidation', 'm-hot-3');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      const call3 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { messagePreamble?: string; startupMemory?: unknown };
+      expect(call3.messagePreamble ?? '').not.toContain('Zero-downtime deploy steps');
+      expect(call3.startupMemory).toBeUndefined();
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+
+      // Turn 4: WS auth_ok on reconnect bumps epoch; user pinned a new doc & updated aiSummary -> hot-injects updated index!
+      const epochBeforeAuthOk = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: 'auth_ok' }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeAuthOk), { timeout: 5_000 });
+      skillIndexPayload = {
+        docs: [
+          {
+            id: 'cdoc_skill_1',
+            name: 'deploy.md',
+            folderId: 'cdf_skills',
+            folderPath: 'Skills',
+            summary: 'Updated blue-green deploy checklist',
+            aiIndexMode: 'pin',
+            shared: true,
+            ownerName: 'Alice',
+            updatedAt: 2000,
+          },
+          {
+            id: 'cdoc_skill_2',
+            name: 'runbook.md',
+            folderId: null,
+            folderPath: null,
+            summary: 'Incident triage steps',
+            aiIndexMode: 'pin',
+            shared: false,
+            ownerName: null,
+            updatedAt: 1900,
+          },
+        ],
+        foldedFolders: [],
+        totalMatched: 2,
+        truncated: false,
+      };
+      requestLog = [];
+      rt.send('Turn 4 after summary & pin update', 'm-hot-4');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      const call4 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[3]![1] as { messagePreamble?: string };
+      expect(call4.messagePreamble ?? '').toContain('Updated blue-green deploy checklist');
+      expect(call4.messagePreamble ?? '').toContain('Incident triage steps');
+
+      // Turn 5: all skill docs unpinned (empty index) + epoch bump -> zero stale docs & zero injection
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
+      rt.send('Turn 5 after unpin all', 'm-hot-5');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+      const call5 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[4]![1] as { messagePreamble?: string; startupMemory?: unknown };
+      expect(call5.messagePreamble ?? '').not.toContain('Updated blue-green deploy checklist');
+      expect(call5.startupMemory).toBeUndefined();
+
+      // Turn 6: follow-up while empty stays 0 GETs
+      requestLog = [];
+      rt.send('Turn 6 follow-up while empty', 'm-hot-6');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // Turn 7: user re-pins doc while previously empty + epoch bump -> injects newly pinned doc!
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{
+          id: 'cdoc_skill_3',
+          name: 're-pinned.md',
+          folderId: null,
+          folderPath: null,
+          summary: 'Newly re-pinned skill summary',
+          aiIndexMode: 'pin',
+          shared: false,
+          ownerName: null,
+          updatedAt: 3000,
+        }],
+        foldedFolders: [],
+        totalMatched: 1,
+        truncated: false,
+      };
+      rt.send('Turn 7 after re-pin', 'm-hot-7');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(7), { timeout: 5_000 });
+      const call7 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[6]![1] as { messagePreamble?: string };
+      expect(call7.messagePreamble ?? '').toContain('Newly re-pinned skill summary');
+
+      // Turn 8: /compact stays byte-clean on slash command AND resets persisted + runtime delivered state
+      rt.send(SESSION_COMPACT_COMMAND, 'm-hot-compact');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(8), { timeout: 5_000 });
+      const compactCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[7]![1] as {
+        userMessage?: string;
+        assembledMessage?: string;
+        messagePreamble?: string;
+        startupMemory?: unknown;
+      };
+      expect(compactCall.userMessage).toBe(SESSION_COMPACT_COMMAND);
+      expect(compactCall.assembledMessage).toBe(SESSION_COMPACT_COMMAND);
+      expect(compactCall.messagePreamble).toBeUndefined();
+      expect(compactCall.startupMemory).toBeUndefined();
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBeUndefined();
+      expect(getSession(sessionName)?.cloudSkillDocsDeliveredEpoch).toBeUndefined();
+      expect(getSession(sessionName)?.cloudSkillDocsDeliveredFingerprint).toBeUndefined();
+
+      // Turn 9: next ordinary turn after /compact re-injects <cloud-skill-docs> cleanly!
+      rt.send('Turn 9 after /compact', 'm-hot-9');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(9), { timeout: 5_000 });
+      const call9 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[8]![1] as { messagePreamble?: string };
+      expect(call9.messagePreamble ?? '').toContain('<cloud-skill-docs advisory="true">');
+      expect(call9.messagePreamble ?? '').toContain('Newly re-pinned skill summary');
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
+
+      // Turn 10: /compact followed by cold restore STILL re-injects on next ordinary turn
+      rt.send(SESSION_COMPACT_COMMAND, 'm-hot-compact-2');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(10), { timeout: 5_000 });
+      expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBeUndefined();
+      await rt.kill();
+
+      const rtRestoredAfterCompact = new TransportSessionRuntime(prov, sessionName);
+      wireHotCallbacks(rtRestoredAfterCompact);
+      await rtRestoredAfterCompact.initialize({
+        sessionKey: sessionName,
+        serverId: 'srv-1',
+        startupMemoryAlreadyInjected: true,
+        cloudSkillDocsAlreadyDelivered: getSession(sessionName)?.cloudSkillDocsStartupDelivered === true,
+      });
+
+      // Hold an active turn so Participant Bob + Owner messages drain together as a genuine `mixed` batch (must fail closed)
+      holdComplete = true;
+      rtRestoredAfterCompact.send('Hold turn before mixed', 'm-hold');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(11), { timeout: 5_000 });
+      await vi.waitFor(() => expect(releaseComplete).toBeTruthy(), { timeout: 5_000 });
+      holdComplete = false;
+      rtRestoredAfterCompact.send('Mixed owner+part', 'm-mixed', undefined, undefined, {
+        sharedActor: {
+          origin: 'shared-server',
+          effectiveActorRole: 'participant',
+          actorUserId: 'user-bob',
+          snapshot: { target: { kind: 'server', serverId: 'srv-1' } },
+        },
+        sharedMachineAuthority: 'sma-bob-turn',
+      });
+      rtRestoredAfterCompact.send('Mixed second owner', 'm-mixed-2');
+      const rel = releaseComplete!;
+      releaseComplete = null;
+      rel();
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(12), { timeout: 5_000 });
+      const mixedCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[11]![1] as { messagePreamble?: string };
+      expect(mixedCall.messagePreamble ?? '').not.toContain('Newly re-pinned skill summary');
+      expect(mixedCall.messagePreamble ?? '').not.toContain('BOB_PARTICIPANT_ONLY');
+
+      // Participant turn on post-compact/epoch-bumped session sees ONLY participant's own skill docs, never owner's
+      rtRestoredAfterCompact.send('Participant Bob post-compact', 'm-part-post', undefined, undefined, {
+        sharedActor: {
+          origin: 'shared-server',
+          effectiveActorRole: 'participant',
+          actorUserId: 'user-bob',
+          snapshot: { target: { kind: 'server', serverId: 'srv-1' } },
+        },
+        sharedMachineAuthority: 'sma-bob-turn',
+      });
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(13), { timeout: 5_000 });
+      const partCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[12]![1] as { messagePreamble?: string };
+      expect(partCall.messagePreamble ?? '').toContain('BOB_PARTICIPANT_ONLY');
+      expect(partCall.messagePreamble ?? '').not.toContain('Newly re-pinned skill summary');
+
+      await rtRestoredAfterCompact.kill();
+    } finally {
+      removeSession(sessionName);
+    }
   });
 });

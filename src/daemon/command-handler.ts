@@ -459,6 +459,7 @@ import {
   CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH,
   CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH,
   CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH,
+  CLOUD_SKILL_DOCS_WS,
   sanitizeCloudDocAutoAiSummary,
   truncateUtf8ByBytes,
 } from '../../shared/cloud-docs.js';
@@ -2928,6 +2929,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
     case CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST:
       void handleCloudDocSummaryRequest(cmd, { serverLink });
       break;
+    case CLOUD_SKILL_DOCS_WS.INVALIDATED:
+      invalidateCloudSkillDocsForServerLink(serverLink);
+      break;
     case MEMORY_FEATURE_CONFIG_MSG.APPLY:
       handleMemoryFeatureConfigApply(cmd);
       break;
@@ -3107,6 +3111,8 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       if (handlePreviewCommand(cmd, serverLink)) break;
       break;
     case 'auth_ok':
+      invalidateCloudSkillDocsForServerLink(serverLink);
+      break;
     case 'heartbeat':
     case 'heartbeat_ack':
     case 'ping':
@@ -16804,6 +16810,15 @@ async function handleMemoryPin(cmd: Record<string, unknown>, serverLink: ServerL
  */
 function normalizeNullableProjectionMetaId(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function invalidateCloudSkillDocsForServerLink(serverLink: ServerLink): void {
+  const sid = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  void import('./cloud-docs-mcp-client.js')
+    .then(({ invalidateCloudSkillDocsIndexCache }) => {
+      invalidateCloudSkillDocsIndexCache(sid);
+    })
+    .catch(() => {});
 }
 
 /** Handle cloud `shared_context.acl_invalidated` events across ACL, SQLite, owner, CloudDocs, and runtime caches. */

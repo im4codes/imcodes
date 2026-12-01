@@ -413,8 +413,12 @@ export interface SessionConfig extends SessionIncognitoConfig {
   startupMemoryAlreadyInjected?: boolean;
   /** Independent of `startupMemoryAlreadyInjected`: when true, Cloud Skill Docs
    *  index has already been delivered in a prior run of this provider conversation
-   *  and must not be re-fetched or re-injected on restore/restart. */
+   *  and skips re-injection unless invalidated by an epoch change or compaction. */
   cloudSkillDocsAlreadyDelivered?: boolean;
+  /** Last delivered Cloud Skill Docs rendered fingerprint (paired with `cloudSkillDocsAlreadyDelivered`). */
+  cloudSkillDocsDeliveredFingerprint?: string;
+  /** Last delivered/verified Cloud Skill Docs cache epoch (paired with `cloudSkillDocsAlreadyDelivered`). */
+  cloudSkillDocsDeliveredEpoch?: string;
   /** One-shot cross-vendor context, delivered as message-side preamble. */
   pendingHandoff?: CrossVendorHandoffPack;
 }

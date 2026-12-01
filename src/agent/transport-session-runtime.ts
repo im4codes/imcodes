@@ -20,7 +20,7 @@ import { TRANSPORT_STOP_QUEUE_OUTCOMES, TRANSPORT_STOP_QUEUE_TIMEOUT_MS } from '
 import { TRANSPORT_APPEND_FALLBACK_REASONS, readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import { isChatMessageOrigin, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRecord } from '../store/session-store.js';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
 import type { SessionRuntime } from './session-runtime.js';
@@ -679,6 +679,16 @@ function hasCloudSkillDocsInStartupArtifact(artifact: TransportMemoryRecallArtif
   return Boolean(buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex));
 }
 
+function computeCloudSkillDocsFingerprint(
+  binding: Pick<CloudSkillDocsBinding, 'actorKind' | 'authorityDigest'>,
+  renderedText: string,
+): string {
+  return createHash('sha256')
+    .update(`${binding.actorKind}\0${binding.authorityDigest}\0${renderedText}`, 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+}
+
 function isSkillsOnlyStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
   if (!artifact) return false;
   if (artifact.managedSkillsOnly === true) return true;
@@ -776,6 +786,9 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _startupMemoryInjected = false;
   private _managedSkillsStartupDelivered = false;
   private _cloudSkillDocsStartupDelivered = false;
+  private _deliveredCloudSkillDocsFingerprint: string | null = null;
+  private _deliveredCloudSkillDocsEpoch: string | null = null;
+  private _deliveredCloudSkillDocsByActor = new Map<string, { fingerprint: string | null; epoch: string | null }>();
   private _pendingHandoff: CrossVendorHandoffPack | null = null;
   private _pendingHandoffReady: Promise<CrossVendorHandoffPack | undefined> | undefined;
   private _pendingHandoffWaitMs: number = CROSS_VENDOR_HANDOFF_DEFAULTS.providerWaitMs;
@@ -961,7 +974,8 @@ export class TransportSessionRuntime implements SessionRuntime {
    *  by the provider on the first dispatch. Session-manager persists the flag
    *  to SessionRecord so future restores skip injection. */
   private _onStartupMemoryInjected?: () => void;
-  private _onCloudSkillDocsStartupDelivered?: () => void;
+  private _onCloudSkillDocsStartupDelivered?: (meta?: { epoch?: string | null; fingerprint?: string | null }) => void;
+  private _onCloudSkillDocsStartupCleared?: () => void;
 
   constructor(
     private readonly provider: TransportProvider,
@@ -1510,8 +1524,14 @@ export class TransportSessionRuntime implements SessionRuntime {
   set onActiveAppend(cb: (messages: PendingTransportMessage[], snapshot: QueueSnapshot) => void) { this._onActiveAppend = cb; }
   /** Register a callback fired exactly once when startup memory reaches the provider. */
   set onStartupMemoryInjected(cb: () => void) { this._onStartupMemoryInjected = cb; }
-  /** Register a callback fired once when Cloud Skill Docs startup index is actually delivered. */
-  set onCloudSkillDocsStartupDelivered(cb: () => void) { this._onCloudSkillDocsStartupDelivered = cb; }
+  /** Register a callback fired when Cloud Skill Docs startup/refreshed index is actually delivered. */
+  set onCloudSkillDocsStartupDelivered(cb: (meta?: { epoch?: string | null; fingerprint?: string | null }) => void) {
+    this._onCloudSkillDocsStartupDelivered = cb;
+  }
+  /** Register a callback fired when compaction clears delivered Cloud Skill Docs state. */
+  set onCloudSkillDocsStartupCleared(cb: () => void) {
+    this._onCloudSkillDocsStartupCleared = cb;
+  }
   /** Register a callback for provider session metadata updates. */
   set onSessionInfoChange(cb: (info: SessionInfoUpdate) => void) { this._onSessionInfoChange = cb; }
   /** Register a callback fired when the provider session binds (becomes ready
@@ -1579,7 +1599,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         identityResolver.clearAppliedSessionIdentityProof(this._sessionIdentity?.sessionName ?? this._identitySessionName ?? this.sessionKey);
       }
       if (this._identityPrompt !== prev) {
-        this.reinjectAfterCompaction();
+        this.reinjectAfterCompaction('session_text');
       }
       return this._identityPlainPrompt;
     }
@@ -1611,7 +1631,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._identityAuthSnapshot = null;
   }
   refreshIdentityPrompt(): void {
-    this.reinjectAfterCompaction();
+    this.reinjectAfterCompaction('session_text');
   }
   /**
    * Update the session-stable IM.codes identity injected into every
@@ -1715,7 +1735,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._modelIntentRevision += 1;
     const changed = this._agentId !== agentId;
     this._agentId = agentId;
-    if (changed) this.reinjectAfterCompaction();
+    if (changed) this.reinjectAfterCompaction('session_text');
     if (this._providerSessionId) {
       this.provider.setSessionAgentId?.(this._providerSessionId, agentId);
     }
@@ -1734,7 +1754,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._providerSessionId !== sid) throw new Error('Model selection owner changed');
     const changed = this._agentId !== agentId;
     this._agentId = agentId;
-    if (changed) this.reinjectAfterCompaction();
+    if (changed) this.reinjectAfterCompaction('session_text');
     return applied;
   }
 
@@ -3348,6 +3368,16 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._serverId = config.serverId;
     this._trustedOwnerId = config.trustedOwnerId;
     this._skillSessionId = config.sessionName ?? this.sessionKey;
+    this._deliveredCloudSkillDocsByActor.clear();
+    if (this._cloudSkillDocsStartupDelivered) {
+      const initServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+      this._deliveredCloudSkillDocsFingerprint = config.cloudSkillDocsDeliveredFingerprint ?? null;
+      this._deliveredCloudSkillDocsEpoch = config.cloudSkillDocsDeliveredEpoch
+        ?? (initServerId ? readCloudSkillDocsCacheEpoch(initServerId) : null);
+    } else {
+      this._deliveredCloudSkillDocsFingerprint = null;
+      this._deliveredCloudSkillDocsEpoch = null;
+    }
     this._agentId = config.agentId;
     this._effort = config.effort;
     this.applyContextBootstrap({
@@ -5812,7 +5842,32 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         if (hasCloudSkillDocsInStartupArtifact(acceptedStartup)) {
           this._cloudSkillDocsStartupDelivered = true;
-          try { this._onCloudSkillDocsStartupDelivered?.(); } catch (err) {
+          const acceptedText = buildStartupCloudSkillDocsText(acceptedStartup.cloudSkillDocsIndex!);
+          const acceptedServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+          const acceptedEpoch = acceptedStartup.cloudSkillDocsBinding?.epoch
+            ?? (acceptedServerId ? readCloudSkillDocsCacheEpoch(acceptedServerId) : null);
+          const acceptedFingerprint = acceptedStartup.cloudSkillDocsBinding
+            ? computeCloudSkillDocsFingerprint(acceptedStartup.cloudSkillDocsBinding, acceptedText)
+            : null;
+          this._deliveredCloudSkillDocsEpoch = acceptedEpoch;
+          this._deliveredCloudSkillDocsFingerprint = acceptedFingerprint;
+          if (acceptedStartup.cloudSkillDocsBinding) {
+            const actorKey = `${acceptedStartup.cloudSkillDocsBinding.actorKind}:${acceptedStartup.cloudSkillDocsBinding.authorityDigest}`;
+            if (this._deliveredCloudSkillDocsByActor.size >= 16) {
+              const oldest = this._deliveredCloudSkillDocsByActor.keys().next().value;
+              if (oldest !== undefined) this._deliveredCloudSkillDocsByActor.delete(oldest);
+            }
+            this._deliveredCloudSkillDocsByActor.set(actorKey, {
+              fingerprint: acceptedFingerprint,
+              epoch: acceptedEpoch,
+            });
+          }
+          try {
+            this._onCloudSkillDocsStartupDelivered?.({
+              epoch: this._deliveredCloudSkillDocsEpoch,
+              fingerprint: this._deliveredCloudSkillDocsFingerprint,
+            });
+          } catch (err) {
             logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupDelivered callback failed');
           }
         }
@@ -6257,11 +6312,27 @@ export class TransportSessionRuntime implements SessionRuntime {
    * session identity, runtime instructions), preference context, and the
    * bodies of registered system contracts that later messages reference by id.
    */
-  private reinjectAfterCompaction(): void {
+  private clearCloudSkillDocsDeliveryState(): void {
+    this._cloudSkillDocsStartupDelivered = false;
+    this._deliveredCloudSkillDocsFingerprint = null;
+    this._deliveredCloudSkillDocsEpoch = null;
+    this._deliveredCloudSkillDocsByActor.clear();
+    if (this._startupMemory && (this._startupMemory.cloudSkillDocsIndex || this._startupMemory.cloudSkillDocsBinding)) {
+      this._startupMemory = stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null;
+    }
+    try { this._onCloudSkillDocsStartupCleared?.(); } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupCleared callback failed');
+    }
+  }
+
+  private reinjectAfterCompaction(reason: 'compaction' | 'session_text' = 'compaction'): void {
     this._lastInjectedPreferenceContextSignature = null;
     this._lastInjectedSupervisionContractSignature = null;
     this._preferenceContextInjectionAttempt = null;
     this._supervisionContractInjectionAttempt = null;
+    if (reason === 'compaction') {
+      this.clearCloudSkillDocsDeliveryState();
+    }
     // Codex resumes the SAME thread with fresh baseInstructions; message-side
     // adapters clear their "already injected" marker.
     if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
@@ -6785,8 +6856,22 @@ export class TransportSessionRuntime implements SessionRuntime {
 
     const currentServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
     const currentEpoch = currentServerId ? readCloudSkillDocsCacheEpoch(currentServerId) : undefined;
+    const expectedActorKey = expectedBinding
+      ? `${expectedBinding.actorKind}:${expectedBinding.authorityDigest}`
+      : null;
+    const useActorLedger = this._deliveredCloudSkillDocsByActor.size > 0 && expectedActorKey !== null;
+    const actorEntry = expectedActorKey ? this._deliveredCloudSkillDocsByActor.get(expectedActorKey) : undefined;
+    const actorDelivered = useActorLedger ? Boolean(actorEntry) : this._cloudSkillDocsStartupDelivered;
+    const deliveredEpochForActor = useActorLedger ? (actorEntry?.epoch ?? null) : this._deliveredCloudSkillDocsEpoch;
+    const deliveredFpForActor = useActorLedger ? (actorEntry?.fingerprint ?? null) : this._deliveredCloudSkillDocsFingerprint;
+    const epochChanged = Boolean(
+      actorDelivered
+      && currentEpoch !== undefined
+      && currentEpoch !== deliveredEpochForActor,
+    );
+    const needsCloudSkillDocs = !actorDelivered || epochChanged;
     const existingBinding = startupMemory?.cloudSkillDocsBinding;
-    const bindingMatches = !this._cloudSkillDocsStartupDelivered && Boolean(
+    const bindingMatches = !actorDelivered && Boolean(
       startupMemory?.cloudSkillDocsIndex
       && expectedBinding
       && existingBinding
@@ -6808,10 +6893,10 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
     }
 
-    if (expectedBinding === null || this._cloudSkillDocsStartupDelivered) {
+    if (expectedBinding === null || !needsCloudSkillDocs) {
       return {
         startupMemory: baseArtifact,
-        expectedCloudSkillDocsBinding: this._cloudSkillDocsStartupDelivered ? null : expectedBinding,
+        expectedCloudSkillDocsBinding: !needsCloudSkillDocs ? null : expectedBinding,
       };
     }
 
@@ -6820,9 +6905,66 @@ export class TransportSessionRuntime implements SessionRuntime {
       turnOrigin,
       timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
     });
-    const freshText = fresh.index ? buildStartupCloudSkillDocsText(fresh.index) : '';
-    if (!fresh.index || !freshText) {
-      return { startupMemory: baseArtifact, expectedCloudSkillDocsBinding: expectedBinding };
+    if (!fresh.index) {
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: actorDelivered ? null : expectedBinding,
+      };
+    }
+
+    const freshText = buildStartupCloudSkillDocsText(fresh.index);
+    const effectiveBinding = fresh.binding ?? expectedBinding;
+    const freshFingerprint = effectiveBinding
+      ? computeCloudSkillDocsFingerprint(effectiveBinding, freshText)
+      : null;
+    const nextEpoch = fresh.binding?.epoch ?? currentEpoch ?? null;
+
+    if (!freshText) {
+      if (actorDelivered) {
+        this._deliveredCloudSkillDocsEpoch = nextEpoch;
+        this._deliveredCloudSkillDocsFingerprint = freshFingerprint;
+        if (expectedActorKey) {
+          this._deliveredCloudSkillDocsByActor.set(expectedActorKey, {
+            fingerprint: freshFingerprint,
+            epoch: nextEpoch,
+          });
+        }
+        try {
+          this._onCloudSkillDocsStartupDelivered?.({
+            epoch: this._deliveredCloudSkillDocsEpoch,
+            fingerprint: this._deliveredCloudSkillDocsFingerprint,
+          });
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupDelivered callback failed');
+        }
+      }
+      return {
+        startupMemory: baseArtifact,
+        expectedCloudSkillDocsBinding: actorDelivered ? null : expectedBinding,
+      };
+    }
+
+    if (
+      actorDelivered
+      && freshFingerprint !== null
+      && freshFingerprint === deliveredFpForActor
+    ) {
+      this._deliveredCloudSkillDocsEpoch = nextEpoch;
+      if (expectedActorKey) {
+        this._deliveredCloudSkillDocsByActor.set(expectedActorKey, {
+          fingerprint: freshFingerprint,
+          epoch: nextEpoch,
+        });
+      }
+      try {
+        this._onCloudSkillDocsStartupDelivered?.({
+          epoch: this._deliveredCloudSkillDocsEpoch,
+          fingerprint: this._deliveredCloudSkillDocsFingerprint,
+        });
+      } catch (err) {
+        logger.warn({ err, sessionKey: this.sessionKey }, 'onCloudSkillDocsStartupDelivered callback failed');
+      }
+      return { startupMemory: baseArtifact, expectedCloudSkillDocsBinding: null };
     }
 
     if (!baseArtifact) {
