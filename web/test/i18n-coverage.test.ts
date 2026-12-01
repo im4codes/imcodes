@@ -1354,6 +1354,12 @@ describe('generic i18n coverage guard', () => {
     const keys = [
       'upload.upload_file',
       'upload.upload_menu',
+      'upload.choice_title',
+      'upload.choice_hint',
+      'upload.choice_single',
+      'upload.choice_multi',
+      'upload.choice_more',
+      'upload.choice_direct_btn',
       'r2_relay.route',
       'r2_relay.enable',
       'r2_relay.hint',
@@ -1371,6 +1377,14 @@ describe('generic i18n coverage guard', () => {
         expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
       }
       expect(String(readPath(messages, 'upload.upload_menu')), `${locale}:upload.upload_menu`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_title')), `${locale}:upload.choice_title`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_hint')), `${locale}:upload.choice_hint`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_direct_btn')), `${locale}:upload.choice_direct_btn`).not.toMatch(/\bR2\b/i);
+      expect(String(readPath(messages, 'upload.choice_single'))).toContain('{{name}}');
+      expect(String(readPath(messages, 'upload.choice_single'))).toContain('{{size}}');
+      expect(String(readPath(messages, 'upload.choice_multi'))).toContain('{{count}}');
+      expect(String(readPath(messages, 'upload.choice_multi'))).toContain('{{size}}');
+      expect(String(readPath(messages, 'upload.choice_more'))).toContain('{{count}}');
       expect(String(readPath(messages, 'r2_relay.upload_btn')), `${locale}:r2_relay.upload_btn`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'r2_relay.download_btn')), `${locale}:r2_relay.download_btn`).not.toMatch(/\bR2\b/i);
       expect(String(readPath(messages, 'r2_relay.eta'))).toContain('{{seconds}}');

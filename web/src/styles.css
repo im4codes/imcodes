@@ -12140,6 +12140,16 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .ask-btn-submit { background: #818cf8; border: none; border-radius: 8px; padding: 8px 16px; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; }
 .ask-btn-submit:hover { background: #6366f1; }
 
+.upload-choice-dialog { max-width: 420px; gap: 12px; }
+.upload-choice-title { margin: 0; font-size: 15px; font-weight: 600; color: #f1f5f9; }
+.upload-choice-summary { font-size: 13px; font-weight: 600; color: #e2e8f0; overflow-wrap: anywhere; word-break: break-word; }
+.upload-choice-file-list { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border-radius: 8px; background: rgba(15, 23, 42, 0.55); border: 1px solid #334155; font-size: 12px; color: #cbd5e1; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.upload-choice-file-item { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.upload-choice-hint { font-size: 12px; color: #94a3b8; line-height: 1.45; }
+.upload-choice-actions { flex-wrap: wrap; }
+.upload-choice-relay-btn { background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.38); border-radius: 8px; padding: 8px 14px; color: #7dd3fc; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.upload-choice-relay-btn:hover { background: rgba(56, 189, 248, 0.24); color: #e0f2fe; }
+
 /* Inline ask.question timeline card + in-flow pending tail inside .chat-view */
 .chat-pending-ask-dock {
   flex: 0 0 auto;

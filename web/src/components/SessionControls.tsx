@@ -51,6 +51,7 @@ import {
 } from './VoiceStreamingRobot.js';
 import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions } from '../util/composer-focus.js';
 import { triggerHaptic } from '../util/haptics.js';
+import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
 import {
   buildNotepadInlineMessage,
@@ -3575,6 +3576,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const relayFileInputRef = useRef<HTMLInputElement>(null);
   const uploadMenuRef = useRef<HTMLDivElement>(null);
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
+  const [pendingUploadChoice, setPendingUploadChoice] = useState<{ files: File[]; source: 'paste' | 'drop' } | null>(null);
+  const pendingUploadChoiceRef = useRef<{ files: File[]; source: 'paste' | 'drop' } | null>(null);
+  pendingUploadChoiceRef.current = pendingUploadChoice;
+  const uploadChoiceDirectBtnRef = useRef<HTMLButtonElement>(null);
+  const wasUploadChoiceOpenRef = useRef(false);
   const [r2RelayAvailable, setR2RelayAvailable] = useState(isServerR2RelayEnabled);
   useEffect(() => {
     setR2RelayAvailable(isServerR2RelayEnabled());
@@ -9487,6 +9493,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
 
+  const requestOrUploadFiles = useCallback((files: FileList | null, source: 'paste' | 'drop') => {
+    if (!files || files.length === 0 || inputDisabled) return;
+    // Snapshot FileList synchronously before clipboard/DataTransfer clears after event dispatch.
+    const snapshot = Array.from(files);
+    closeQuickSuggestions();
+    if (r2RelayAvailable && serverId) {
+      setPendingUploadChoice((prev) => {
+        const next = {
+          files: prev ? [...prev.files, ...snapshot] : snapshot,
+          source,
+        };
+        pendingUploadChoiceRef.current = next;
+        return next;
+      });
+      return;
+    }
+    void uploadAttachmentFiles(snapshot);
+  }, [closeQuickSuggestions, inputDisabled, r2RelayAvailable, serverId, uploadAttachmentFiles]);
+
   const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!pendingSharedUpload || !divRef.current) return;
@@ -9565,8 +9590,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     e.stopPropagation();
     setFileDragActive(false);
     if (inputDisabled) return;
-    void handleFileUpload(e.dataTransfer?.files ?? null);
-  }, [handleFileUpload, inputDisabled]);
+    requestOrUploadFiles(e.dataTransfer?.files ?? null, 'drop');
+  }, [inputDisabled, requestOrUploadFiles]);
 
   useEffect(() => {
     const target = fileDropTargetRef?.current;
@@ -9593,7 +9618,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const files = ce.clipboardData?.files;
     if (files && files.length > 0) {
       e.preventDefault();
-      void handleFileUpload(files);
+      requestOrUploadFiles(files, 'paste');
       return;
     }
     e.preventDefault();
@@ -9867,14 +9892,55 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
     + Number(showEmbeddedAttachmentButton);
   const uploadDisabled = inputDisabled || uploading;
+  const clearPendingUploadChoice = useCallback(() => {
+    pendingUploadChoiceRef.current = null;
+    setPendingUploadChoice(null);
+  }, []);
+  const handleCancelUploadChoice = useCallback(() => {
+    if (!pendingUploadChoiceRef.current) return;
+    clearPendingUploadChoice();
+    focusComposerForTyping();
+  }, [clearPendingUploadChoice, focusComposerForTyping]);
+  const handleConfirmUploadChoice = useCallback((preferRelay: boolean) => {
+    const choice = pendingUploadChoiceRef.current;
+    if (!choice) return;
+    clearPendingUploadChoice();
+    void uploadAttachmentFiles(choice.files, preferRelay ? { preferRelay: true } : undefined);
+    focusComposerForTyping();
+  }, [clearPendingUploadChoice, focusComposerForTyping, uploadAttachmentFiles]);
   useLayoutEffect(() => {
     setUploadMenuOpen(false);
-  }, [serverId, activeSession?.name]);
+    clearPendingUploadChoice();
+  }, [serverId, activeSession?.name, clearPendingUploadChoice]);
   useEffect(() => {
     if (!r2RelayAvailable || uploadDisabled || !serverId) {
       setUploadMenuOpen(false);
     }
   }, [r2RelayAvailable, uploadDisabled, serverId]);
+  useEffect(() => {
+    if (!r2RelayAvailable || inputDisabled || !serverId) {
+      clearPendingUploadChoice();
+    }
+  }, [r2RelayAvailable, inputDisabled, serverId, clearPendingUploadChoice]);
+  useLayoutEffect(() => {
+    const isOpen = !!pendingUploadChoice;
+    if (isOpen && !wasUploadChoiceOpenRef.current) {
+      uploadChoiceDirectBtnRef.current?.focus();
+    }
+    wasUploadChoiceOpenRef.current = isOpen;
+    if (!isOpen) return;
+    const handleUploadChoiceEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCancelUploadChoice();
+      }
+    };
+    document.addEventListener('keydown', handleUploadChoiceEscape, true);
+    return () => {
+      document.removeEventListener('keydown', handleUploadChoiceEscape, true);
+    };
+  }, [pendingUploadChoice, handleCancelUploadChoice]);
   useLayoutEffect(() => {
     if (!uploadMenuOpen) return;
     const handlePointerOutside = (e: Event) => {
@@ -13017,6 +13083,91 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>
       </div>
     )}
+    {pendingUploadChoice && (() => {
+      const files = pendingUploadChoice.files;
+      const totalBytes = files.reduce((sum, file) => sum + (Number.isFinite(file.size) ? file.size : 0), 0);
+      const summaryText = files.length === 1
+        ? t('upload.choice_single', {
+            name: files[0]?.name || 'file',
+            size: formatByteSize(totalBytes),
+          })
+        : t('upload.choice_multi', {
+            count: files.length,
+            size: formatByteSize(totalBytes),
+          });
+      const previewFiles = files.length > 1 ? files.slice(0, 3) : [];
+      const extraFileCount = Math.max(0, files.length - previewFiles.length);
+      return (
+        <div
+          class="ask-dialog-overlay"
+          data-testid="upload-transport-choice-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              handleCancelUploadChoice();
+            }
+          }}
+        >
+          <div
+            class="ask-dialog upload-choice-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="upload-choice-dialog-title"
+            data-testid="upload-transport-choice-dialog"
+          >
+            <h2 id="upload-choice-dialog-title" class="upload-choice-title">
+              {t('upload.choice_title')}
+            </h2>
+            <div class="upload-choice-summary" data-testid="upload-choice-summary">
+              {summaryText}
+            </div>
+            {previewFiles.length > 0 && (
+              <div class="upload-choice-file-list" data-testid="upload-choice-file-list">
+                {previewFiles.map((file, idx) => (
+                  <div class="upload-choice-file-item" key={`${file.name}-${file.size}-${idx}`} title={file.name}>
+                    {file.name || `file-${idx + 1}`}
+                  </div>
+                ))}
+                {extraFileCount > 0 && (
+                  <div class="upload-choice-file-item">
+                    {t('upload.choice_more', { count: extraFileCount })}
+                  </div>
+                )}
+              </div>
+            )}
+            <div class="upload-choice-hint">{t('upload.choice_hint')}</div>
+            <div class="ask-actions upload-choice-actions">
+              <button
+                type="button"
+                class="ask-btn-cancel"
+                data-testid="upload-choice-cancel-btn"
+                onClick={handleCancelUploadChoice}
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                class="upload-choice-relay-btn"
+                data-testid="upload-choice-relay-btn"
+                onClick={() => handleConfirmUploadChoice(true)}
+              >
+                <ComposerRelayUploadIcon />
+                <span>{t('r2_relay.upload_btn')}</span>
+              </button>
+              <button
+                ref={uploadChoiceDirectBtnRef}
+                type="button"
+                class="ask-btn-submit"
+                data-testid="upload-choice-direct-btn"
+                onClick={() => handleConfirmUploadChoice(false)}
+              >
+                {t('upload.choice_direct_btn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    })()}
     {inlineVoiceActive && inlineVoiceRobotHostRef.current && createPortal(
       <VoiceStreamingRobot active={inlineVoiceActive || inlineVoiceRecognizing} level={inlineVoiceLevel} />,
       inlineVoiceRobotHostRef.current,
