@@ -896,50 +896,67 @@ describe('Phase 1 daemon offline fail-closed shared scopes, retirement purge & C
       expect(listProcessedProjections(otherMemberEntANs).map((p) => p.id)).toEqual([keptOtherMember.id]);
       expect(listProcessedProjections(subReaderEntZNs).map((p) => p.id)).toEqual([keptSubReaderEntZ.id]);
 
-      // C) Authoritative 403 recheck after cacheOnly partial invalidation purges ONLY the denied namespace (`ws-revoked-2`) while `ws-kept` replicates cleanly
-      const subRevoked2Ns = { scope: 'project_shared' as const, projectId: 'repo-revoked-2', enterpriseId: 'ent-a', workspaceId: 'ws-revoked-2', userId: 'sub-reader' };
-      const subRevoked2NsRow = ensureContextNamespace(subRevoked2Ns);
-      const subRevoked2Proj = writeProcessedProjection({
-        namespace: subRevoked2Ns,
+      // C) Production shared-host background 403 (`shared_host_daemon_authority_required`) preserves local observations & pending queue; subsequent authorized turn retries cleanly
+      const subSharedHostNs = { scope: 'project_shared' as const, projectId: 'repo-shared-host-retry', enterpriseId: 'ent-a', workspaceId: 'ws-shared-retry', userId: 'sub-reader' };
+      const subSharedHostNsRow = ensureContextNamespace(subSharedHostNs);
+      const subSharedHostProj = writeProcessedProjection({
+        namespace: subSharedHostNs,
         class: 'durable_memory_candidate',
-        sourceEventIds: ['e-sub-revoked-2'],
-        summary: 'Sub-reader ws-revoked-2 row',
-        content: { text: 'Revoked dept 2' },
+        sourceEventIds: ['e-sub-shared-retry'],
+        summary: 'Sub-reader shared-host pending row',
+        content: { text: 'Retained across shared_host_daemon_authority_required 403' },
         updatedAt: Date.now(),
       });
       writeContextObservation({
-        namespaceId: subRevoked2NsRow.id,
+        namespaceId: subSharedHostNsRow.id,
         scope: 'project_shared',
         class: 'note',
         origin: 'user_note',
-        fingerprint: 'obs-sub-revoked-2',
-        content: { text: 'Revoked dept 2 obs' },
-        sourceEventIds: ['e-sub-revoked-2-obs'],
+        fingerprint: 'obs-sub-shared-retry',
+        content: { text: 'Retained shared-host observation' },
+        sourceEventIds: ['e-sub-shared-retry-obs'],
         createdAt: Date.now(),
       });
-      setRepl(subRevoked2Ns, { pendingProjectionIds: [subRevoked2Proj.id] });
-      await handleSharedContextAclInvalidated({
-        reason: 'enterprise_membership_changed',
-        enterpriseId: 'ent-a',
-        actorUserId: 'sub-reader',
-      });
-      // Still preserved before authoritative check
-      expect(listProcessedProjections(subRevoked2Ns).map((p) => p.id)).toEqual([subRevoked2Proj.id]);
+      const sharedHostObsBefore = listContextObservations({ namespaceId: subSharedHostNsRow.id }).map((o) => o.id);
+      expect(sharedHostObsBefore.length).toBeGreaterThanOrEqual(1);
+      setRepl(subSharedHostNs, { pendingProjectionIds: [subSharedHostProj.id] });
+
+      let allowAuthorizedTurn = false;
       vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as { namespace?: { workspaceId?: string } };
-        if (body.namespace?.workspaceId === 'ws-revoked-2') {
-          return new Response(JSON.stringify({ error: 'enrollment_not_active' }), { status: 403 });
+        if (body.namespace?.workspaceId === 'ws-shared-retry' && !allowAuthorizedTurn) {
+          return new Response(
+            JSON.stringify({ error: 'forbidden', reason: 'shared_host_daemon_authority_required' }),
+            { status: 403 },
+          );
         }
-        return new Response(JSON.stringify({ ok: true, projectionCount: 1, acceptedIds: [subKeptProj.id] }), { status: 200 });
+        const sentId = body.namespace?.workspaceId === 'ws-shared-retry' ? subSharedHostProj.id : subKeptProj.id;
+        return new Response(JSON.stringify({ ok: true, projectionCount: 1, acceptedIds: [sentId] }), { status: 200 });
       }) as unknown as typeof fetch);
-      await replicatePendingProcessedContext(
+
+      // Background lifecycle tick without turn authority gets 403 shared_host_daemon_authority_required -> MUST keep observations, projections & pending queue!
+      const bgFailed = await replicatePendingProcessedContext(
         { workerUrl: 'https://cloud.example.test', serverId: 'srv-1', token: 'tok-1' },
-        [subRevoked2Ns, subReaderKeptNs],
+        [subSharedHostNs],
       );
-      expect(listProcessedProjections(subRevoked2Ns)).toHaveLength(0);
-      expect(listContextObservations({ namespaceId: subRevoked2NsRow.id })).toHaveLength(0);
-      expect(getRepl(subRevoked2Ns)?.pendingProjectionIds ?? []).toEqual([]);
+      expect(bgFailed.replicatedNamespaces).toBe(0);
+      expect(bgFailed.failures).toHaveLength(1);
+      expect(listProcessedProjections(subSharedHostNs).map((p) => p.id)).toEqual([subSharedHostProj.id]);
+      expect(listContextObservations({ namespaceId: subSharedHostNsRow.id }).map((o) => o.id)).toEqual(sharedHostObsBefore);
+      expect(getRepl(subSharedHostNs)?.pendingProjectionIds).toEqual([subSharedHostProj.id]);
+
+      // Subsequent authorized turn succeeds & drains queue cleanly
+      allowAuthorizedTurn = true;
+      const retryOk = await replicatePendingProcessedContext(
+        { workerUrl: 'https://cloud.example.test', serverId: 'srv-1', token: 'tok-1' },
+        [subSharedHostNs, subReaderKeptNs],
+      );
+      expect(retryOk.replicatedNamespaces).toBe(2);
+      expect(retryOk.failures).toEqual([]);
+      expect(getRepl(subSharedHostNs)?.pendingProjectionIds ?? []).toEqual([]);
       expect(getRepl(subReaderKeptNs)?.pendingProjectionIds ?? []).toEqual([]);
+      expect(listProcessedProjections(subSharedHostNs).map((p) => p.id)).toEqual([subSharedHostProj.id]);
+      expect(listContextObservations({ namespaceId: subSharedHostNsRow.id }).map((o) => o.id)).toEqual(sharedHostObsBefore);
       expect(listProcessedProjections(subReaderKeptNs).map((p) => p.id)).toEqual([subKeptProj.id]);
       expect(listContextObservations({ namespaceId: subKeptNsRow.id }).map((o) => o.id)).toEqual(keptObsIdsBefore);
   });

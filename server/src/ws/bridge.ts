@@ -14804,6 +14804,35 @@ export class WsBridge {
   }
 
   /**
+   * Strict non-queueing WS send for durable outbox dispatchers (such as ACL invalidations).
+   * Throws immediately when no authenticated open socket is present or `socket.send()` fails,
+   * so outbox rows remain unacknowledged for retry instead of silently succeeding.
+   */
+  sendToDaemonStrict(message: string): void {
+    const parsed = this.parseJsonObject(message);
+    const parsedType = parsed?.type;
+    if (
+      parsedType === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE
+      || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC
+      || parsedType === DAEMON_COMMAND_TYPES.COMPUTER_USE
+      || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
+      || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
+      || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL
+      || (typeof parsedType === 'string' && parsedType.startsWith('remote_desktop.'))
+    ) {
+      throw new Error(`disallowed_strict_control_command:${String(parsedType)}`);
+    }
+    if (this.sendToDaemon !== WsBridge.prototype.sendToDaemon) {
+      this.sendToDaemon(message);
+      return;
+    }
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      throw new Error(`daemon_ws_not_open:${this.serverId}`);
+    }
+    this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+  }
+
+  /**
    * Immediate non-queueing cron dispatch helper.
    * Unlike generic `sendToDaemon`, refuses disconnected sockets, generation
    * mismatches, and underlying socket write failures without enqueueing into
@@ -15864,6 +15893,72 @@ export class WsBridge {
       }
       send(bridge);
     }, excludeServerId);
+  }
+
+  static async broadcastToUserDaemonsStrict(
+    userId: string,
+    event: string,
+    data: unknown,
+  ): Promise<number> {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    let sent = 0;
+    let firstError: unknown = null;
+    for (const bridge of WsBridge.getAll().values()) {
+      if (!bridge.authenticated || !bridge.daemonWs || !bridge.db) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      if (bridge.daemonOwnerUserId !== userId) continue;
+      try {
+        if (typeof bridge.sendToDaemonStrict === 'function') {
+          bridge.sendToDaemonStrict(serialized);
+        } else {
+          bridge.sendToDaemon(serialized);
+        }
+        sent += 1;
+      } catch (error) {
+        logger.warn({ err: error, serverId: bridge.serverId }, 'Strict ACL broadcast to user daemon failed');
+        if (firstError === null) firstError = error;
+      }
+    }
+    if (firstError !== null) throw firstError;
+    return sent;
+  }
+
+  static broadcastToServerDaemonsStrict(
+    serverIds: Iterable<string>,
+    event: string,
+    data: unknown,
+  ): number {
+    const body = data && typeof data === 'object' && !Array.isArray(data)
+      ? { ...(data as Record<string, unknown>), type: event }
+      : { type: event, data };
+    const serialized = JSON.stringify(body);
+    let sent = 0;
+    let firstError: unknown = null;
+    const seen = new Set<string>();
+    const allBridges = WsBridge.getAll();
+    for (const serverId of serverIds) {
+      if (!serverId || seen.has(serverId)) continue;
+      seen.add(serverId);
+      const bridge = allBridges.get(serverId);
+      if (!bridge || !bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      try {
+        if (typeof bridge.sendToDaemonStrict === 'function') {
+          bridge.sendToDaemonStrict(serialized);
+        } else {
+          bridge.sendToDaemon(serialized);
+        }
+        sent += 1;
+      } catch (error) {
+        logger.warn({ err: error, serverId }, 'Strict ACL broadcast to server daemon failed');
+        if (firstError === null) firstError = error;
+      }
+    }
+    if (firstError !== null) throw firstError;
+    return sent;
   }
 
   static async broadcastToUserDaemons(

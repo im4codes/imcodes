@@ -487,9 +487,12 @@ export async function deliverSharedContextAclInvalidatedLocally(
     }
   }
 
+  const broadcastUser = typeof WsBridge.broadcastToUserDaemonsStrict === 'function'
+    ? WsBridge.broadcastToUserDaemonsStrict
+    : WsBridge.broadcastToUserDaemons;
   await Promise.all(
     Array.from(recipients).map((userId) =>
-      WsBridge.broadcastToUserDaemons(userId, 'shared_context.acl_invalidated', payload),
+      broadcastUser(userId, 'shared_context.acl_invalidated', payload),
     ),
   );
 
@@ -545,8 +548,12 @@ export async function deliverSharedContextAclInvalidatedLocally(
     }
   }
 
-  if (extraServerIds.size > 0 && typeof WsBridge.broadcastToServerDaemons === 'function') {
-    WsBridge.broadcastToServerDaemons(extraServerIds, 'shared_context.acl_invalidated', payload);
+  if (extraServerIds.size > 0) {
+    if (typeof WsBridge.broadcastToServerDaemonsStrict === 'function') {
+      WsBridge.broadcastToServerDaemonsStrict(extraServerIds, 'shared_context.acl_invalidated', payload);
+    } else if (typeof WsBridge.broadcastToServerDaemons === 'function') {
+      WsBridge.broadcastToServerDaemons(extraServerIds, 'shared_context.acl_invalidated', payload);
+    }
   }
 }
 

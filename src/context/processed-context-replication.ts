@@ -6,7 +6,6 @@ import type {
   ReplicableProcessedContextClass,
 } from '../../shared/context-types.js';
 import { parseNamespaceKey } from '../../shared/memory-namespace.js';
-import { isSharedProjectionScope } from '../../shared/memory-scope.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
 import { getContextModelConfig } from './context-model-config.js';
 import logger from '../util/logger.js';
@@ -128,21 +127,11 @@ export async function replicatePendingProcessedContext(
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (isSharedProjectionScope(state.namespace.scope) && message.startsWith('processed_remote_replication_failed:403:')) {
-        await client.run('purgeSharedMemoryByScope', [{
-          scope: state.namespace.scope,
-          ...(state.namespace.enterpriseId ? { enterpriseId: state.namespace.enterpriseId } : {}),
-          workspaceId: state.namespace.workspaceId ?? null,
-          projectId: state.namespace.projectId,
-          ...(state.namespace.userId ? { actorUserId: state.namespace.userId } : {}),
-        }]).catch(() => {});
-      } else {
-        await updateReplState(state.namespace, {
-          pendingProjectionIds: state.pendingProjectionIds,
-          lastReplicatedAt: state.lastReplicatedAt,
-          lastError: message,
-        });
-      }
+      await updateReplState(state.namespace, {
+        pendingProjectionIds: state.pendingProjectionIds,
+        lastReplicatedAt: state.lastReplicatedAt,
+        lastError: message,
+      });
       failures.push({ namespace: state.namespace, error: message });
     }
   }

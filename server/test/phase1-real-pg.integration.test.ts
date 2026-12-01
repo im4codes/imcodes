@@ -838,7 +838,7 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     // /retire broadcasts { reason, memoryId, projectId, scope, enterpriseId } without initiator actorUserId so all readers invalidate
     __setLoadedEnterpriseServerPluginForTests(null);
     const broadcastPayloads: Array<{ userId: string; type: string; payload: Record<string, unknown> }> = [];
-    const bridgeSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemons').mockImplementation(
+    const bridgeSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemonsStrict').mockImplementation(
       async (userId: string, type: string, payload: unknown) => {
         broadcastPayloads.push({ userId, type, payload: (payload ?? {}) as Record<string, unknown> });
         return 1;
@@ -965,20 +965,25 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
           },
         });
         const origGetAll = WsBridge.getAll;
-        const origBroadcastUser = WsBridge.broadcastToUserDaemons;
-        const origBroadcastServer = WsBridge.broadcastToServerDaemons;
+        const origBroadcastUser = WsBridge.broadcastToUserDaemonsStrict;
+        const origBroadcastServer = WsBridge.broadcastToServerDaemonsStrict;
         const podBridges = new Map([
           [SRV_REMOTE_POD_MEMBER, makeMockBridge(SRV_REMOTE_POD_MEMBER, MEMBER)],
           [SRV_REMOTE_POD_3P_SHARED, makeMockBridge(SRV_REMOTE_POD_3P_SHARED, THIRD_PARTY)],
         ]);
         (WsBridge as unknown as { getAll: () => unknown }).getAll = () => podBridges;
-        (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = async (uid, ev, data) => {
+        (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = async (uid, ev, data) => {
           const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
+          let count = 0;
           for (const br of podBridges.values()) {
-            if (br.daemonOwnerUserId === uid) br.sendToDaemon(msg);
+            if (br.daemonOwnerUserId === uid) {
+              br.sendToDaemon(msg);
+              count += 1;
+            }
           }
+          return count;
         };
-        (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = (sids, ev, data) => {
+        (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = (sids, ev, data) => {
           const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
           let count = 0;
           for (const sid of sids) {
@@ -994,8 +999,8 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
           await deliverSharedContextAclInvalidatedLocally(targetDb, payload as never, extraUserIds, extraTeamIds);
         } finally {
           (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
-          (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = origBroadcastUser;
-          (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = origBroadcastServer;
+          (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = origBroadcastUser;
+          (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = origBroadcastServer;
         }
         podBNotifications.push({ payload, serverDelivered: sentToServers });
       },
@@ -1004,7 +1009,7 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     expect(podBRebalancer.isPgListening()).toBe(true);
 
     const entBroadcasts: Array<{ userId: string; type: string; payload: Record<string, unknown> }> = [];
-    const bridgeSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemons').mockImplementation(
+    const bridgeSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemonsStrict').mockImplementation(
       async (userId: string, type: string, payload: unknown) => {
         entBroadcasts.push({ userId, type, payload: (payload ?? {}) as Record<string, unknown> });
         return 1;
@@ -1112,17 +1117,22 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         },
       });
       const origGetAll = WsBridge.getAll;
-      const origBroadcastUser = WsBridge.broadcastToUserDaemons;
-      const origBroadcastServer = WsBridge.broadcastToServerDaemons;
+      const origBroadcastUser = WsBridge.broadcastToUserDaemonsStrict;
+      const origBroadcastServer = WsBridge.broadcastToServerDaemonsStrict;
       const podBridges = new Map([[srvPodB, makeMockBridge(srvPodB, MEMBER)]]);
       (WsBridge as unknown as { getAll: () => unknown }).getAll = () => podBridges;
-      (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = async (uid, ev, data) => {
+      (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = async (uid, ev, data) => {
         const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
+        let count = 0;
         for (const br of podBridges.values()) {
-          if (br.daemonOwnerUserId === uid) br.sendToDaemon(msg);
+          if (br.daemonOwnerUserId === uid) {
+            br.sendToDaemon(msg);
+            count += 1;
+          }
         }
+        return count;
       };
-      (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = (sids, ev, data) => {
+      (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = (sids, ev, data) => {
         const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
         let count = 0;
         for (const sid of sids) {
@@ -1138,8 +1148,8 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         await deliverSharedContextAclInvalidatedLocally(targetDb, payload as never, extraUserIds, extraTeamIds);
       } finally {
         (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
-        (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = origBroadcastUser;
-        (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = origBroadcastServer;
+        (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = origBroadcastUser;
+        (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = origBroadcastServer;
       }
     };
 
@@ -1212,7 +1222,6 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         deliveredBoot.push(`${srvPodB}:${msg}`);
       },
     }]]);
-    (WsBridge as unknown as { getAll: () => unknown }).getAll = () => preBootBridges;
     const podBBoot = new DaemonPodRebalancer({
       podId: () => `pod-b-boot-${tag}`,
       aclPollMs: 40,
@@ -1229,6 +1238,7 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       expect(resBoot.status).toBe(200);
       expect(deliveredBoot.some((m) => m.includes(memBootRace))).toBe(false);
 
+      (WsBridge as unknown as { getAll: () => unknown }).getAll = () => preBootBridges;
       await podBBoot.start(process.env.TEST_DATABASE_URL!, db);
       for (let i = 0; i < 60 && !deliveredBoot.some((m) => m.includes(memBootRace)); i++) {
         await new Promise((r) => setTimeout(r, 30));
@@ -1288,8 +1298,8 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     const serverDeliveries: Array<{ serverIds: string[]; type: string; payload: Record<string, unknown> }> = [];
 
     const origGetAll = WsBridge.getAll;
-    const origBroadcastUser = WsBridge.broadcastToUserDaemons;
-    const origBroadcastServer = WsBridge.broadcastToServerDaemons;
+    const origBroadcastUser = WsBridge.broadcastToUserDaemonsStrict;
+    const origBroadcastServer = WsBridge.broadcastToServerDaemonsStrict;
     const bridges = new Map([
       [SRV_SUB_HOST, {
         serverId: SRV_SUB_HOST,
@@ -1305,11 +1315,11 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       }],
     ]);
     (WsBridge as unknown as { getAll: () => unknown }).getAll = () => bridges;
-    (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = async (uid, ev, data) => {
+    (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = async (uid, ev, data) => {
       userDeliveries.push({ userId: uid, type: ev, payload: (data ?? {}) as Record<string, unknown> });
       return 1;
     };
-    (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = (sids, ev, data) => {
+    (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = (sids, ev, data) => {
       const list = Array.from(sids);
       serverDeliveries.push({ serverIds: list, type: ev, payload: (data ?? {}) as Record<string, unknown> });
       return list.length;
@@ -1427,8 +1437,8 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
       (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
-      (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = origBroadcastUser;
-      (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = origBroadcastServer;
+      (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = origBroadcastUser;
+      (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = origBroadcastServer;
     }
   }, 30_000);
 
@@ -1508,8 +1518,8 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     const deliveredRetry: string[] = [];
 
     const origGetAll = WsBridge.getAll;
-    const origBroadcastUser = WsBridge.broadcastToUserDaemons;
-    const origBroadcastServer = WsBridge.broadcastToServerDaemons;
+    const origBroadcastUser = WsBridge.broadcastToUserDaemonsStrict;
+    const origBroadcastServer = WsBridge.broadcastToServerDaemonsStrict;
     const retryBridges = new Map([
       [srvSameOrigin, {
         serverId: srvSameOrigin,
@@ -1525,14 +1535,18 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       }],
     ]);
     (WsBridge as unknown as { getAll: () => unknown }).getAll = () => retryBridges;
-    (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = async (uid, ev, data) => {
+    (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = async (uid, ev, data) => {
       const msg = JSON.stringify({ ...(data as Record<string, unknown>), type: ev });
+      let count = 0;
       for (const br of retryBridges.values()) {
-        if (br.daemonOwnerUserId === uid) br.sendToDaemon(msg);
+        if (br.daemonOwnerUserId === uid) {
+          br.sendToDaemon(msg);
+          count += 1;
+        }
       }
-      return 1;
+      return count;
     };
-    (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = () => 0;
+    (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = () => 0;
 
     const retryPodRebalancer = new DaemonPodRebalancer({
       podId: () => localOriginPodId,
@@ -1603,9 +1617,167 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       expect(ackedRow?.acknowledgements).toContain(retryPodRebalancer.getAclReceiverId());
     } finally {
       (WsBridge as unknown as { getAll: typeof WsBridge.getAll }).getAll = origGetAll;
-      (WsBridge as unknown as { broadcastToUserDaemons: typeof WsBridge.broadcastToUserDaemons }).broadcastToUserDaemons = origBroadcastUser;
-      (WsBridge as unknown as { broadcastToServerDaemons: typeof WsBridge.broadcastToServerDaemons }).broadcastToServerDaemons = origBroadcastServer;
+      (WsBridge as unknown as { broadcastToUserDaemonsStrict: typeof WsBridge.broadcastToUserDaemonsStrict }).broadcastToUserDaemonsStrict = origBroadcastUser;
+      (WsBridge as unknown as { broadcastToServerDaemonsStrict: typeof WsBridge.broadcastToServerDaemonsStrict }).broadcastToServerDaemonsStrict = origBroadcastServer;
       await retryPodRebalancer.stop();
+    }
+  }, 30_000);
+
+  it('counterexample (Round 8 P0 #1): real WsBridge socket.send failure keeps outbox unacknowledged until retry succeeds', async () => {
+    const now = Date.now();
+    const { WsBridge } = await import('../src/ws/bridge.js');
+    const { DaemonPodRebalancer } = await import('../src/ws/daemon-pod-rebalance.js');
+    const { getPodIdentity } = await import('../src/util/pod-identity.js');
+
+    const ENT_R8 = `p1-r8-ent-${tag}`;
+    const WS_R8 = `p1-r8-ws-${tag}`;
+    const THIRD_PARTY_R8 = `usr-r8-ws3p-${tag}`;
+    const SRV_WS_USER = `srv-r8-ws-user-${tag}`;
+    const SRV_WS_SHARED = `srv-r8-ws-shared-${tag}`;
+    const memWsFail = `p-r8-wsfail-${tag}`;
+
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, 'Ent R8', $2, 'enterprise', $3) ON CONFLICT (id) DO NOTHING`,
+      [ENT_R8, OWNER, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at)
+       VALUES ($1, $2, 'owner', $4), ($1, $3, 'member', $4)
+       ON CONFLICT DO NOTHING`,
+      [ENT_R8, OWNER, MEMBER, now],
+    );
+    await db.execute(
+      'INSERT INTO shared_context_workspaces (id, enterprise_id, name, created_by, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (id) DO NOTHING',
+      [WS_R8, ENT_R8, 'R8 WS', OWNER, now],
+    );
+    await db.execute(
+      `INSERT INTO users (id, username, email, status, created_at) VALUES ($1, $2, $3, 'active', $4) ON CONFLICT DO NOTHING`,
+      [THIRD_PARTY_R8, `r8_3p_${tag}`, `r8_3p_${tag}@example.com`, now],
+    );
+    await db.execute(
+      `INSERT INTO servers (id, user_id, name, token_hash, team_id, node_role, created_at)
+       VALUES ($1, $2, 'Real WsBridge User', 'h-r8-u', NULL, 'full', $5),
+              ($3, $4, 'Real WsBridge Shared', 'h-r8-s', $6, 'full', $5)
+       ON CONFLICT (id) DO NOTHING`,
+      [SRV_WS_USER, MEMBER, SRV_WS_SHARED, THIRD_PARTY_R8, now, ENT_R8],
+    );
+    await db.execute(
+      `INSERT INTO machine_groups (server_id, team_id, added_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+      [SRV_WS_SHARED, ENT_R8, now],
+    );
+    await db.execute(
+      `INSERT INTO shared_context_projections (id, server_id, scope, enterprise_id, workspace_id, user_id, project_id, projection_class, source_event_ids_json, summary, content_json, origin, status, created_at, updated_at, replicated_at)
+       VALUES ($1, $2, 'project_shared', $3, $4, $5, $6, 'durable_memory_candidate', '["ev-r8"]'::jsonb, 'Real WsBridge socket failure target', '{}'::jsonb, 'user_note', 'active', $7, $7, $7)`,
+      [memWsFail, SRV_SHARED, ENT_R8, WS_R8, OWNER, REPO_KEY, now],
+    );
+
+    let failUserSocket = true;
+    let failSharedSocket = true;
+    let userSendAttempts = 0;
+    let sharedSendAttempts = 0;
+    const userSentFrames: string[] = [];
+    const sharedSentFrames: string[] = [];
+
+    const userBridge = new WsBridge(SRV_WS_USER);
+    const sharedBridge = new WsBridge(SRV_WS_SHARED);
+    Object.assign(userBridge, {
+      authenticated: true,
+      daemonAuthenticatedAt: now,
+      db,
+      daemonNodeRole: 'full',
+      daemonOwnerUserId: MEMBER,
+      daemonWs: {
+        readyState: 1,
+        send: (msg: string) => {
+          userSendAttempts += 1;
+          if (failUserSocket) throw new Error('EPIPE user socket');
+          userSentFrames.push(msg);
+        },
+      },
+    });
+    Object.assign(sharedBridge, {
+      authenticated: true,
+      daemonAuthenticatedAt: now,
+      db,
+      daemonNodeRole: 'full',
+      daemonOwnerUserId: THIRD_PARTY_R8,
+      daemonWs: {
+        readyState: 1,
+        send: (msg: string) => {
+          if (msg.includes(memWsFail)) sharedSendAttempts += 1;
+          if (failSharedSocket) throw new Error('EPIPE shared socket');
+          sharedSentFrames.push(msg);
+        },
+      },
+    });
+    WsBridge.getAll().set(SRV_WS_USER, userBridge);
+    WsBridge.getAll().set(SRV_WS_SHARED, sharedBridge);
+
+    // Real DaemonPodRebalancer calling REAL deliverSharedContextAclInvalidatedLocally -> REAL WsBridge.broadcastToUserDaemonsStrict & broadcastToServerDaemonsStrict!
+    const realWsRebalancer = new DaemonPodRebalancer({
+      podId: () => getPodIdentity(),
+      aclPollMs: 40,
+    });
+    await realWsRebalancer.start(process.env.TEST_DATABASE_URL!, db);
+    try {
+      const delRes = await app.request(`/api/shared-context/enterprises/${ENT_R8}/memory/${memWsFail}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerJwt}` },
+      });
+      expect(delRes.status).toBe(200);
+
+      for (let i = 0; i < 30 && userSendAttempts < 1; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(userSendAttempts).toBeGreaterThanOrEqual(1);
+      expect(userSentFrames).toHaveLength(0);
+
+      // Must remain UNACKNOWLEDGED while user socket fails
+      const rowDuringUserFail = await db.queryOne<{ id: string; acknowledgements: string[] }>(
+        `SELECT id, acknowledgements FROM shared_context_acl_invalidations WHERE payload_json::text LIKE $1 ORDER BY created_at DESC LIMIT 1`,
+        [`%${memWsFail}%`],
+      );
+      expect(rowDuringUserFail).toBeTruthy();
+      expect(rowDuringUserFail!.acknowledgements).not.toContain(realWsRebalancer.getAclReceiverId());
+
+      // Heal user socket while shared-host socket STILL fails -> server broadcast throws -> still UNACKNOWLEDGED!
+      failUserSocket = false;
+      for (let i = 0; i < 40 && (!userSentFrames.some((m) => m.includes(memWsFail)) || sharedSendAttempts < 1); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(userSentFrames.some((m) => m.includes(memWsFail))).toBe(true);
+      expect(sharedSendAttempts).toBeGreaterThanOrEqual(1);
+      expect(sharedSentFrames.some((m) => m.includes(memWsFail))).toBe(false);
+      const rowDuringSharedFail = await db.queryOne<{ acknowledgements: string[] }>(
+        'SELECT acknowledgements FROM shared_context_acl_invalidations WHERE id = $1',
+        [rowDuringUserFail!.id],
+      );
+      expect(rowDuringSharedFail?.acknowledgements).not.toContain(realWsRebalancer.getAclReceiverId());
+
+      // Heal shared-host socket -> both succeed -> row is ACKNOWLEDGED!
+      failSharedSocket = false;
+      for (let i = 0; i < 60 && !sharedSentFrames.some((m) => m.includes(memWsFail)); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(sharedSentFrames.some((m) => m.includes(memWsFail) && m.includes('shared_context.acl_invalidated'))).toBe(true);
+
+      for (let i = 0; i < 30; i++) {
+        const afterAck = await db.queryOne<{ acknowledgements: string[] }>(
+          'SELECT acknowledgements FROM shared_context_acl_invalidations WHERE id = $1',
+          [rowDuringUserFail!.id],
+        );
+        if (afterAck?.acknowledgements.includes(realWsRebalancer.getAclReceiverId())) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const finalAckRow = await db.queryOne<{ acknowledgements: string[] }>(
+        'SELECT acknowledgements FROM shared_context_acl_invalidations WHERE id = $1',
+        [rowDuringUserFail!.id],
+      );
+      expect(finalAckRow?.acknowledgements).toContain(realWsRebalancer.getAclReceiverId());
+    } finally {
+      WsBridge.getAll().delete(SRV_WS_USER);
+      WsBridge.getAll().delete(SRV_WS_SHARED);
+      await realWsRebalancer.stop();
     }
   }, 30_000);
 });
