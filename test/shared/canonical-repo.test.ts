@@ -4,6 +4,7 @@ import {
   parseAndNormalizeCanonicalRepoId,
   parseCanonicalRepositoryKey,
 } from '../../shared/canonical-repo.js';
+import { buildNamespaceKey } from '../../shared/memory-namespace.js';
 
 describe('canonical repository ID parsing and normalization', () => {
   it('parses valid HTTPS, HTTP, SSH URLs, SCP remotes, non-default ports, subgroups, IP literals, and canonical keys with idempotent round-trip', () => {
@@ -16,6 +17,8 @@ describe('canonical repository ID parsing and normalization', () => {
       ['http://git.example.com/org/repo.git', 'git.example.com/org/repo'],
       ['http://git.example.com:80/org/repo.git', 'git.example.com/org/repo'],
       ['https://git.corp.com:8443/org/repo.git', 'git.corp.com:8443/org/repo'],
+      ['https://git.corp.com:08443/org/repo.git', 'git.corp.com:8443/org/repo'],
+      ['git.corp.com:08443/org/repo', 'git.corp.com:8443/org/repo'],
       ['git@github.com:acme/api.git', 'github.com/acme/api'],
       ['git@github.com:Acme/API.GIT', 'github.com/acme/api'],
       ['ssh://git@github.com:22/acme/api.git', 'github.com/acme/api'],
@@ -23,20 +26,19 @@ describe('canonical repository ID parsing and normalization', () => {
       ['https://gitlab.corp.com/org/team/sub/repo.git', 'gitlab.corp.com/org/team/sub/repo'],
       ['git@gitlab.corp.com:org/team/sub/repo.git', 'gitlab.corp.com/org/team/sub/repo'],
       ['https://[::1]/acme/repo.git', '[::1]/acme/repo'],
+      ['[::0001]/acme/repo', '[::1]/acme/repo'],
       ['ssh://git@[2001:0db8::1]:22/acme/repo.git', '[2001:db8::1]/acme/repo'],
       ['git@[2001:0db8::1]:acme/repo.git', '[2001:db8::1]/acme/repo'],
       ['[2001:0db8::1]:acme/repo.git', '[2001:db8::1]/acme/repo'],
       ['[2001:0db8::1]/acme/repo', '[2001:db8::1]/acme/repo'],
-      ['ssh://git@[2001:db8::1]:2224/acme/repo.git', '[2001:db8::1]:2224/acme/repo'],
+      ['ssh://git@[2001:db8::1]:02224/acme/repo.git', '[2001:db8::1]:2224/acme/repo'],
+      ['[2001:db8::1]:02224/acme/repo', '[2001:db8::1]:2224/acme/repo'],
       ['[2001:db8::1]:2224/acme/repo', '[2001:db8::1]:2224/acme/repo'],
       ['ssh://git@[::ffff:192.0.2.1]:22/acme/repo.git', '[::ffff:c000:201]/acme/repo'],
       ['git@[::ffff:192.0.2.1]:acme/repo.git', '[::ffff:c000:201]/acme/repo'],
       ['[::ffff:192.0.2.1]/acme/repo', '[::ffff:c000:201]/acme/repo'],
       ['ssh://git@[::ffff:192.0.2.1]:2224/acme/repo.git', '[::ffff:c000:201]:2224/acme/repo'],
       ['[::ffff:192.0.2.1]:2224/acme/repo', '[::ffff:c000:201]:2224/acme/repo'],
-      ['git@[2001:db8::1]:acme/repo.git', '[2001:db8::1]/acme/repo'],
-      ['[2001:db8::1]:org/repo.git', '[2001:db8::1]/org/repo'],
-      ['[2001:db8::1]:Org/Repo.GIT', '[2001:db8::1]/org/repo'],
       ['github.com/acme/api', 'github.com/acme/api'],
       ['github.com/Acme/Api.git', 'github.com/acme/api'],
       ['github.com/Acme/API.GIT', 'github.com/acme/api'],
@@ -49,6 +51,10 @@ describe('canonical repository ID parsing and normalization', () => {
       expect(parseCanonicalRepositoryKey(normalized!)).not.toBeNull();
       expect(parseAndNormalizeCanonicalRepoId(normalized!)).toBe(normalized);
     }
+
+    // Schemeless canonical key preserves explicit port `:22` while explicit `ssh://...:22` strips default port.
+    expect(parseAndNormalizeCanonicalRepoId('[2001:db8::1]:22/acme/repo')).toBe('[2001:db8::1]:22/acme/repo');
+    expect(parseAndNormalizeCanonicalRepoId('ssh://git@[2001:db8::1]:022/acme/repo.git')).toBe('[2001:db8::1]/acme/repo');
   });
 
   it('returns null for blank, whitespace, unsupported schemes, invalid IPv6 literals, extra colons, local paths, and unparseable inputs', () => {
@@ -69,6 +75,7 @@ describe('canonical repository ID parsing and normalization', () => {
       'git@github.com:acme/.git',
       'github.com/acme/.git',
       'https://git.corp.com:99999/org/repo.git',
+      'git.corp.com:0/org/repo',
       'git@[bad]:org/repo',
       'git@[2001:db8:::1]:org/repo',
       '[2001:db8:::1]:org/repo.git',
@@ -85,14 +92,23 @@ describe('canonical repository ID parsing and normalization', () => {
     expect(parseAndNormalizeCanonicalRepoId(undefined as unknown as string)).toBeNull();
   });
 
-  it('preserves normalizeCanonicalRepoId baseline remote formatting and fallback while sharing IPv6 canonicalization', () => {
-    expect(normalizeCanonicalRepoId('https://github.com/Acme/Api.git')).toBe('github.com/acme/api');
+  it('keeps legacy parseCanonicalRepositoryKey, normalizeCanonicalRepoId, and ctxns:v1 keys bit-for-bit stable for existing persisted project IDs', () => {
+    expect(parseCanonicalRepositoryKey('[::0001]/acme/repo')).toEqual({
+      host: '[::0001]',
+      owner: 'acme',
+      repo: 'repo',
+    });
+    expect(normalizeCanonicalRepoId('[::0001]/acme/repo')).toBe('[::0001]/acme/repo');
+    expect(normalizeCanonicalRepoId('github.com/acme/Repo.GIT')).toBe('github.com/acme/repo.git');
     expect(normalizeCanonicalRepoId('https://git.example.org/company/api.git.git')).toBe('git.example.org/company/api.git');
-    expect(normalizeCanonicalRepoId('[2001:db8::1]:org/repo.git')).toBe('[2001:db8::1]/org/repo');
-    expect(normalizeCanonicalRepoId('git@[2001:0db8::1]:acme/repo.git')).toBe('[2001:db8::1]/acme/repo');
-    expect(normalizeCanonicalRepoId('git@[::ffff:192.0.2.1]:acme/repo.git')).toBe('[::ffff:c000:201]/acme/repo');
-    expect(normalizeCanonicalRepoId('[::ffff:192.0.2.1]/acme/repo')).toBe('[::ffff:c000:201]/acme/repo');
+    expect(normalizeCanonicalRepoId('https://github.com/Acme/Api.git')).toBe('github.com/acme/api');
     expect(normalizeCanonicalRepoId('custom-local-project')).toBe('custom-local-project');
     expect(normalizeCanonicalRepoId('   ')).toBeUndefined();
+
+    // Persistent ctxns:v1 namespace keys must stay identical to pre-change keys across existing inputs.
+    expect(buildNamespaceKey({ scope: 'project', canonicalRepoId: '[::0001]/acme/repo' }))
+      .toBe('ctxns%3Av1:project::::%5B%3A%3A0001%5D%2Facme%2Frepo:::default');
+    expect(buildNamespaceKey({ scope: 'project', canonicalRepoId: 'github.com/acme/Repo.GIT' }))
+      .toBe('ctxns%3Av1:project::::github.com%2Facme%2Frepo.git:::default');
   });
 });
