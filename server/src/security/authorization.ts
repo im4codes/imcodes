@@ -185,6 +185,12 @@ export async function resolveAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 're
   return promise;
 }
 
+export async function resolveAuthOutcomeFresh(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+): Promise<AuthResolution> {
+  return computeAuthOutcome(c);
+}
+
 export async function resolveAuth(c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>): Promise<AuthContext | null> {
   return (await resolveAuthOutcome(c)).auth;
 }

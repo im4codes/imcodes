@@ -331,16 +331,20 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
 
     // 1. memory.ts /api/memory/projection-owner enforces default owner_only on managed domains AND configured authorized_members + canAccessProjection
     const dbMemory = {
-      queryOne: async <T>() => ({
-        id: 'shared-proj-1',
-        server_id: 'srv-origin',
-        scope: 'project_shared',
-        enterprise_id: 'ent-1',
-        workspace_id: 'ws-1',
-        user_id: 'user-owner',
-        project_id: 'repo-1',
-        status: 'active',
-      }) as T,
+      queryOne: async <T>(sql: string) => {
+        const statusAns = activeUserAnswer(sql);
+        if (statusAns !== undefined) return statusAns as T;
+        return {
+          id: 'shared-proj-1',
+          server_id: 'srv-origin',
+          scope: 'project_shared',
+          enterprise_id: 'ent-1',
+          workspace_id: 'ws-1',
+          user_id: 'user-owner',
+          project_id: 'repo-1',
+          status: 'active',
+        } as T;
+      },
     } as unknown as Database;
 
     const memApp = new Hono<{ Bindings: Env }>();

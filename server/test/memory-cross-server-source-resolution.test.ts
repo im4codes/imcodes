@@ -19,15 +19,20 @@ import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { MEMORY_WS } from '../../shared/memory-ws.js';
+import { activeUserAnswer } from './helpers/user-status.js';
 
 const mockResolveServerRole = vi.fn<() => Promise<string>>();
 
 vi.mock('../src/security/authorization.js', () => ({
+  authFailureResponse: (c: { json: (body: unknown, status: number) => Response }, res: { denied?: string }) => (
+    res.denied ? c.json({ error: res.denied }, 403) : c.json({ error: 'unauthorized' }, 401)
+  ),
   requireAuth: () => async (c: { set: (key: string, value: string) => void }, next: () => Promise<void>) => {
     c.set('userId', 'user-1');
     c.set('role', 'member');
     await next();
   },
+  resolveAuthOutcomeFresh: async () => ({ auth: { userId: 'user-1', role: 'member' } }),
   resolveServerRole: (...args: unknown[]) => mockResolveServerRole(...args as []),
 }));
 
@@ -135,6 +140,8 @@ function makeDb(projectionRow?: Record<string, unknown>): Database {
           ? projectionRow as T
           : null as T;
       }
+      const statusAns = activeUserAnswer(sql);
+      if (statusAns !== undefined) return statusAns as T;
       return { token_hash: 'valid-hash', owner_status: 'active' } as T;
     },
     query: async () => [],

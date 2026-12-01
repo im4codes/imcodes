@@ -17,7 +17,11 @@ import { createOrUpdateShare } from '../src/db/tab-sharing.js';
 import { memoryPruningCron } from '../src/cron/memory-pruning.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
-import { issueOwnerMachineAuthority, issueSharedMachineAuthority } from '../src/share/shared-machine-authority.js';
+import {
+  issueOwnerMachineAuthority,
+  issueSharedMachineAuthority,
+  revokeAllTurnAuthorityGrantsForServer,
+} from '../src/share/shared-machine-authority.js';
 import { randomHex, signJwt } from '../src/security/crypto.js';
 import {
   OWNER_MACHINE_AUTHORITY_TYPE,
@@ -1836,34 +1840,42 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       ],
     );
 
+    const PROJ_SAME_SHARED = `p-xd-same-sh-${tag}`;
+
     await db.execute(
       `INSERT INTO shared_context_projections
         (id, server_id, scope, enterprise_id, workspace_id, user_id, project_id, projection_class, source_event_ids_json, summary, content_json, origin, status, created_at, updated_at, replicated_at)
        VALUES
         ($1, $4, 'project_shared', $6, NULL, $8, $9, 'durable_memory_candidate', '["ev-oss"]'::jsonb, 'OSS cross-daemon shared summary', '{}'::jsonb, 'user_note', 'active', $10, $10, $10),
         ($2, $4, 'project_shared', $7, $5, $8, $9, 'durable_memory_candidate', '["ev-ent"]'::jsonb, 'Enterprise cross-daemon shared summary', '{}'::jsonb, 'user_note', 'active', $10, $10, $10),
-        ($3, $4, 'personal', NULL, NULL, $8, $9, 'recent_summary', '["ev-pers"]'::jsonb, 'Dev A personal secret', '{}'::jsonb, 'chat_compacted', 'active', $10, $10, $10)
+        ($3, $4, 'personal', NULL, NULL, $8, $9, 'recent_summary', '["ev-pers"]'::jsonb, 'Dev A personal secret', '{}'::jsonb, 'chat_compacted', 'active', $10, $10, $10),
+        ($11, $12, 'project_shared', $7, $5, $13, $9, 'durable_memory_candidate', '["ev-same"]'::jsonb, 'Same-server shared summary', '{}'::jsonb, 'user_note', 'active', $10, $10, $10)
        ON CONFLICT (id) DO NOTHING`,
-      [PROJ_OSS, PROJ_ENT, PROJ_PERS, SRV_A, WS_CROSS, TEAM_OSS, ENT_CROSS, DEV_A, REPO_CROSS, now],
+      [PROJ_OSS, PROJ_ENT, PROJ_PERS, SRV_A, WS_CROSS, TEAM_OSS, ENT_CROSS, DEV_A, REPO_CROSS, now, PROJ_SAME_SHARED, SRV_SHARED, OWNER],
     );
 
     const { EventEmitter } = await import('node:events');
     const { WsBridge } = await import('../src/ws/bridge.js');
     const wsSentToA: Array<Record<string, unknown>> = [];
+    const wsSentToShared: Array<Record<string, unknown>> = [];
     let allowEnterpriseRead = true;
-    let revokeBeforeReply = false;
+    let beforeReplyHook: (() => Promise<void> | void) | null = null;
 
     class MockDaemonWs extends EventEmitter {
       readyState = 1;
+      constructor(
+        private readonly targetServerId: string,
+        private readonly sentSink: Array<Record<string, unknown>>,
+      ) {
+        super();
+      }
       send(raw: string | Buffer, _opts?: unknown, cb?: (err?: Error) => void) {
         const text = typeof raw === 'string' ? raw : raw.toString();
         const parsed = JSON.parse(text) as Record<string, unknown>;
         if (parsed.type === 'memory.get_sources_request') {
-          wsSentToA.push(parsed);
-          if (revokeBeforeReply) {
-            allowEnterpriseRead = false;
-          }
-          queueMicrotask(() => {
+          this.sentSink.push(parsed);
+          const emitReply = async () => {
+            if (beforeReplyHook) await beforeReplyHook();
             this.emit('message', Buffer.from(JSON.stringify({
               type: 'memory.get_sources_response',
               requestId: parsed.requestId,
@@ -1880,9 +1892,10 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
                 },
               ],
               partial: false,
-              originServerId: SRV_A,
+              originServerId: this.targetServerId,
             })));
-          });
+          };
+          void emitReply();
         }
         cb?.();
       }
@@ -1893,7 +1906,9 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
     }
 
     const bridgeA = WsBridge.get(SRV_A);
-    const daemonWsA = new MockDaemonWs();
+    const daemonWsA = new MockDaemonWs(SRV_A, wsSentToA);
+    const bridgeShared = WsBridge.get(SRV_SHARED);
+    const daemonWsShared = new MockDaemonWs(SRV_SHARED, wsSentToShared);
     try {
       bridgeA.handleDaemonConnection(daemonWsA as never, db, {} as never);
       daemonWsA.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: SRV_A, token: TOK_A })));
@@ -1901,6 +1916,13 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         await new Promise((r) => setTimeout(r, 10));
       }
       expect(bridgeA.isDaemonConnected()).toBe(true);
+
+      bridgeShared.handleDaemonConnection(daemonWsShared as never, db, {} as never);
+      daemonWsShared.emit('message', Buffer.from(JSON.stringify({ type: 'auth', serverId: SRV_SHARED, token: TOK_SHARED })));
+      for (let i = 0; i < 20 && !bridgeShared.isDaemonConnected(); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(bridgeShared.isDaemonConnected()).toBe(true);
 
       const devBHeaders = {
         Authorization: `Bearer ${TOK_B}`,
@@ -1964,9 +1986,9 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         sources: [expect.objectContaining({ content: `RAW_SOURCE:${PROJ_ENT}` })],
       });
 
-      // 2b. Denied by plugin -> fail-closed with ZERO WS traffic to SRV_A
+      // 2b. P0-1 uniform 404 parity: plugin deny matches missing projection, projectId mismatch, originServerId mismatch, and other-user personal projection (ZERO WS traffic to SRV_A)
       allowEnterpriseRead = false;
-      const wsBeforeDeny = wsSentToA.length;
+      const wsBeforeParity = wsSentToA.length;
       const entDenyOwner = await app.request(
         `/api/memory/projection-owner?projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
         { headers: devBHeaders },
@@ -1976,23 +1998,18 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
         { headers: devBHeaders },
       );
-      expect(entDenySrc.status).toBe(403);
-      expect(wsSentToA.length).toBe(wsBeforeDeny);
-
-      // 2c. Revoked mid-flight while awaiting SRV_A reply -> 404, leaks ZERO sources
-      allowEnterpriseRead = true;
-      revokeBeforeReply = true;
-      const midRevokeRes = await app.request(
-        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+      const missingSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=missing-${tag}&projectId=${encodeURIComponent(REPO_CROSS)}`,
         { headers: devBHeaders },
       );
-      expect(midRevokeRes.status).toBe(404);
-      expect(await midRevokeRes.json()).toEqual({ error: 'not_found' });
-      revokeBeforeReply = false;
-      allowEnterpriseRead = true;
-
-      // 3. Personal projection on SRV_A strictly stays blocked for devB with ZERO WS traffic
-      const wsBeforePers = wsSentToA.length;
+      const wrongProjSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(`github.com/acme/wrong-${tag}`)}`,
+        { headers: devBHeaders },
+      );
+      const wrongSrvSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_B}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
       const persDenyOwner = await app.request(
         `/api/memory/projection-owner?projectionId=${PROJ_PERS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
         { headers: devBHeaders },
@@ -2002,28 +2019,71 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_PERS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
         { headers: devBHeaders },
       );
-      expect(persDenySrc.status).toBe(403);
-      expect(wsSentToA.length).toBe(wsBeforePers);
+      for (const r of [entDenySrc, missingSrc, wrongProjSrc, wrongSrvSrc, persDenySrc]) {
+        expect(r.status).toBe(404);
+        expect(await r.json()).toEqual({ error: 'not_found' });
+      }
+      expect(wsSentToA.length).toBe(wsBeforeParity);
 
-      // 4. Shared-host participant authority (MEMBER on SRV_SHARED): allows authorized non-personal shared on SRV_A, blocks personal on SRV_A, rejects forged authority
-      const partHeaders = daemonHeaders(SRV_SHARED, TOK_SHARED, MEMBER);
-      await db.execute(
-        `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'member', $3) ON CONFLICT DO NOTHING`,
-        [TEAM_OSS, MEMBER, now],
-      );
-      const partSharedSrc = await app.request(
+      // 2c. Revoked mid-flight while awaiting SRV_A reply -> 404, leaks ZERO sources
+      allowEnterpriseRead = true;
+      beforeReplyHook = () => {
+        allowEnterpriseRead = false;
+      };
+      const midRevokeRes = await app.request(
         `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
-        { headers: partHeaders },
+        { headers: devBHeaders },
       );
-      expect(partSharedSrc.status).toBe(200);
+      expect(midRevokeRes.status).toBe(404);
+      expect(await midRevokeRes.json()).toEqual({ error: 'not_found' });
+      beforeReplyHook = null;
+      allowEnterpriseRead = true;
 
-      const wsBeforePartPers = wsSentToA.length;
-      const partPersDeny = await app.request(
-        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_PERS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
-        { headers: partHeaders },
+      // 3. P0-2 participant_daemon same-server vs cross-server isolation on ONE shared projection:
+      //    independent owner_daemon (devB on SRV_B) succeeds 200 on PROJ_ENT, while cross-server participant_daemon
+      //    (MEMBER on SRV_SHARED -> SRV_A) fails closed with 403 daemon_cross_server_forbidden & ZERO WS traffic,
+      //    same-server participant_daemon (MEMBER on SRV_SHARED -> SRV_SHARED) succeeds 200, and mid-flight turn-grant
+      //    or forged turn-grant fails closed.
+      await db.execute(
+        `INSERT INTO team_members (team_id, user_id, role, joined_at)
+         VALUES ($1, $3, 'member', $4), ($2, $3, 'member', $4)
+         ON CONFLICT DO NOTHING`,
+        [TEAM_OSS, ENT_CROSS, MEMBER, now],
       );
-      expect(partPersDeny.status).toBe(403);
-      expect(wsSentToA.length).toBe(wsBeforePartPers);
+      const ownerCrossRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(ownerCrossRes.status).toBe(200);
+
+      const wsBeforeCrossPart = wsSentToA.length;
+      const crossPartHeaders = daemonHeaders(SRV_SHARED, TOK_SHARED, MEMBER);
+      const crossPartEntRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_ENT}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: crossPartHeaders },
+      );
+      expect(crossPartEntRes.status).toBe(403);
+      expect(await crossPartEntRes.json()).toMatchObject({ error: 'forbidden', reason: 'daemon_cross_server_forbidden' });
+
+      const crossPartOssRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: crossPartHeaders },
+      );
+      expect(crossPartOssRes.status).toBe(403);
+      expect(await crossPartOssRes.json()).toMatchObject({ error: 'forbidden', reason: 'daemon_cross_server_forbidden' });
+      expect(wsSentToA.length).toBe(wsBeforeCrossPart);
+
+      const samePartHeaders = daemonHeaders(SRV_SHARED, TOK_SHARED, MEMBER);
+      const samePartRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_SHARED}&projectionId=${PROJ_SAME_SHARED}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: samePartHeaders },
+      );
+      expect(samePartRes.status).toBe(200);
+      expect(await samePartRes.json()).toMatchObject({
+        status: 'ok',
+        originServerId: SRV_SHARED,
+        sources: [expect.objectContaining({ content: `RAW_SOURCE:${PROJ_SAME_SHARED}` })],
+      });
 
       const forgedPartHeaders = {
         ...daemonHeaders(SRV_SHARED, TOK_SHARED),
@@ -2036,10 +2096,65 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       expect(forgedRes.status).toBe(403);
       expect(await forgedRes.json()).toMatchObject({ reason: 'shared_machine_authority_invalid' });
 
-      // 5. Offline fallback when SRV_A daemon disconnects (unmanaged OSS mode) -> still returns sanitized cloud summary for authorized cross-daemon reader
+      beforeReplyHook = () => {
+        revokeAllTurnAuthorityGrantsForServer(SRV_SHARED);
+      };
+      const revokedGrantRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_SHARED}&projectionId=${PROJ_SAME_SHARED}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: daemonHeaders(SRV_SHARED, TOK_SHARED, MEMBER) },
+      );
+      expect(revokedGrantRes.status).toBe(403);
+      const revokedGrantBody = await revokedGrantRes.text();
+      expect(revokedGrantBody).toContain('shared_machine_authority_invalid');
+      expect(revokedGrantBody).not.toContain(`RAW_SOURCE:${PROJ_SAME_SHARED}`);
+      beforeReplyHook = null;
+
+      // 4. P0-3 user/owner liveness & mid-flight credential revocation (keeping team_members row intact):
+      // 4a. Mid-flight reader disable while awaiting SRV_A WS reply -> fails closed with ZERO raw sources leaked
       __setLoadedEnterpriseServerPluginForTests(null);
+      const wsBeforeMidDisable = wsSentToA.length;
+      const devBJwt = signJwt({ sub: DEV_B, type: 'web' }, JWT_KEY, 3600);
+      beforeReplyHook = async () => {
+        await db.execute("UPDATE users SET status = 'disabled' WHERE id = $1", [DEV_B]);
+      };
+      const midDisableReaderRes = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: { Authorization: `Bearer ${devBJwt}` } },
+      );
+      expect(wsSentToA.length).toBe(wsBeforeMidDisable + 1);
+      expect(midDisableReaderRes.status).toBe(403);
+      const midDisableReaderText = await midDisableReaderRes.text();
+      expect(midDisableReaderText).toContain('account_disabled');
+      expect(midDisableReaderText).not.toContain(`RAW_SOURCE:${PROJ_OSS}`);
+      beforeReplyHook = null;
+      await db.execute("UPDATE users SET status = 'active' WHERE id = $1", [DEV_B]);
+
+      // 4b. Disabled origin-server owner (DEV_A) blocks /projection-owner, online /sources (ZERO WS), and offline fallback summary
+      await db.execute("UPDATE users SET status = 'disabled' WHERE id = $1", [DEV_A]);
+      const wsBeforeOwnerDisabled = wsSentToA.length;
+      const disabledOwnerLookup = await app.request(
+        `/api/memory/projection-owner?projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(disabledOwnerLookup.status).toBe(404);
+      const disabledOwnerOnlineSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(disabledOwnerOnlineSrc.status).toBe(404);
+      expect(wsSentToA.length).toBe(wsBeforeOwnerDisabled);
+
       daemonWsA.close();
       expect(bridgeA.isDaemonConnected()).toBe(false);
+      const disabledOwnerOfflineSrc = await app.request(
+        `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
+        { headers: devBHeaders },
+      );
+      expect(disabledOwnerOfflineSrc.status).toBe(404);
+      expect(await disabledOwnerOfflineSrc.text()).not.toContain('OSS cross-daemon shared summary');
+
+      // 4c. Once DEV_A is active again, offline fallback still returns sanitized cloud summary for authorized cross-daemon reader
+      await db.execute("UPDATE users SET status = 'active' WHERE id = $1", [DEV_A]);
       const offlineSrcRes = await app.request(
         `/api/memory/sources?serverId=${SRV_A}&projectionId=${PROJ_OSS}&projectId=${encodeURIComponent(REPO_CROSS)}`,
         { headers: devBHeaders },
@@ -2051,8 +2166,10 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
         sources: [expect.objectContaining({ content: 'OSS cross-daemon shared summary', status: 'projection' })],
       });
     } finally {
+      await db.execute("UPDATE users SET status = 'active' WHERE id IN ($1, $2)", [DEV_A, DEV_B]);
       __setLoadedEnterpriseServerPluginForTests(null);
       WsBridge.getAll().delete(SRV_A);
+      WsBridge.getAll().delete(SRV_SHARED);
     }
   });
 });

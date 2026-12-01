@@ -19,10 +19,12 @@
 import { Hono } from 'hono';
 import { randomUUID } from 'node:crypto';
 import type { Env } from '../env.js';
-import { requireAuth } from '../security/authorization.js';
+import { authFailureResponse, requireAuth, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { isActorAndServerOwnerActive } from '../security/user-status.js';
 import { resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
 import { WsBridge } from '../ws/bridge.js';
+import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { buildMemoryProjectionFallbackSource } from '../../../shared/memory-projection-source-fallback.js';
 import { cleanMemoryProjectId } from '../../../shared/memory-project-scope.js';
@@ -216,6 +218,9 @@ memoryRoutes.get('/memory/projection-owner', requireAuth(), async (c) => {
   if (!allowed) {
     return c.json({ error: 'not_found' }, 404);
   }
+  if (!(await isActorAndServerOwnerActive(c.env.DB, userId, row.server_id))) {
+    return c.json({ error: 'not_found' }, 404);
+  }
   return c.json({
     originServerId: row.server_id,
     scope: row.scope ?? null,
@@ -244,13 +249,21 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
   if (!projectionId) return c.json({ error: 'projection_id_required' }, 400);
   if (!projectId) return c.json({ error: 'not_found' }, 404);
 
-  const authority = await resolveDaemonCallerAuthority(c);
+  // Preserve participant_daemon same-server restrictions before any projection
+  // lookup or shared-projection cross-server exception, while letting an
+  // owner_daemon or interactive user reach an authorized colleague originServerId.
+  const authority = await resolveDaemonCallerAuthority(c, {
+    targetServerId: serverId,
+    allowOwnerCrossServer: true,
+  });
   if (!authority.ok) return daemonScopeFailure(c, authority);
   const userId = authority.actorUserId;
-
-  const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
-  const hasDeviceAccess =
-    access.ok || (authority.kind === 'participant_daemon' && access.reason === 'share-direct-surface-denied');
+  const entryTokenUserId = c.get('userId' as never) as string;
+  const entryTokenServerId = c.get('authServerId' as never) as string | undefined;
+  const hasRequestCredential = Boolean(
+    c.req.header('Authorization')?.trim()
+    || c.req.header('Cookie')?.includes(COOKIE_SESSION),
+  );
 
   const loadAuthorizedRow = () => loadAuthorizedProjectionSourceRow(c.env.DB, {
     projectionId,
@@ -260,24 +273,63 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
     projectId,
   });
 
-  const isCallerAuthorizedForRow = (
-    row: SharedProjectionSourceRowMeta | undefined,
-  ): row is SharedProjectionSourceRowMeta => {
-    if (!row) return false;
-    if (isSharedNonPersonalScope(row.scope)) return true;
-    return hasDeviceAccess && !(authority.kind === 'participant_daemon' && authority.sourceServerId !== serverId);
+  const authorizeSourcesAccess = async (
+    checkFreshCredentials: boolean,
+  ): Promise<{ ok: true; row: SharedProjectionSourceRowMeta } | { ok: false; response: Response }> => {
+    let currentAuthority = authority;
+    if (checkFreshCredentials) {
+      if (hasRequestCredential) {
+        const freshAuth = await resolveAuthOutcomeFresh(c);
+        if (!freshAuth.auth) {
+          return { ok: false, response: authFailureResponse(c, freshAuth) };
+        }
+        if (
+          freshAuth.auth.userId !== entryTokenUserId
+          || freshAuth.auth.serverId !== entryTokenServerId
+        ) {
+          return { ok: false, response: c.json({ error: 'unauthorized' }, 401) };
+        }
+      }
+      const recheckedAuthority = await resolveDaemonCallerAuthority(c, {
+        targetServerId: serverId,
+        allowOwnerCrossServer: true,
+      });
+      if (!recheckedAuthority.ok) {
+        return { ok: false, response: daemonScopeFailure(c, recheckedAuthority) };
+      }
+      if (
+        recheckedAuthority.actorUserId !== userId
+        || recheckedAuthority.userId !== authority.userId
+      ) {
+        return { ok: false, response: c.json({ error: 'unauthorized' }, 401) };
+      }
+      currentAuthority = recheckedAuthority;
+    }
+
+    const row = await loadAuthorizedRow();
+    if (!row) {
+      return { ok: false, response: c.json({ error: 'not_found' }, 404) };
+    }
+
+    if (!(await isActorAndServerOwnerActive(c.env.DB, userId, row.server_id || serverId))) {
+      return { ok: false, response: c.json({ error: 'not_found' }, 404) };
+    }
+
+    if (!isSharedNonPersonalScope(row.scope)) {
+      const access = await resolveServerMemberAccessOrShareDeny(c.env.DB, { serverId, userId });
+      const hasDeviceAccess =
+        access.ok || (currentAuthority.kind === 'participant_daemon' && access.reason === 'share-direct-surface-denied');
+      if (!hasDeviceAccess) {
+        return { ok: false, response: c.json({ error: 'forbidden', reason: access.reason }, 403) };
+      }
+    }
+
+    return { ok: true, row };
   };
 
-  const projectionRow = await loadAuthorizedRow();
-  if (!isSharedNonPersonalScope(projectionRow?.scope)) {
-    if (authority.kind === 'participant_daemon' && authority.sourceServerId !== serverId) {
-      return c.json({ error: 'forbidden', reason: 'daemon_cross_server_forbidden' }, 403);
-    }
-    if (!hasDeviceAccess) {
-      return c.json({ error: 'forbidden', reason: access.reason }, 403);
-    }
-  }
-  if (!projectionRow) return c.json({ error: 'not_found' }, 404);
+  const initialAuth = await authorizeSourcesAccess(false);
+  if (!initialAuth.ok) return initialAuth.response;
+  const projectionRow = initialAuth.row;
 
   const bridge = WsBridge.get(serverId);
   if (!bridge.isDaemonConnected()) {
@@ -303,9 +355,9 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
         expectedWorkspaceId: projectionRow.workspace_id ?? null,
       },
     );
-    const reverifiedRow = await loadAuthorizedRow();
-    if (!isCallerAuthorizedForRow(reverifiedRow)) {
-      return c.json({ error: 'not_found' }, 404);
+    const recheck = await authorizeSourcesAccess(true);
+    if (!recheck.ok) {
+      return recheck.response;
     }
     // Strip our internal correlation field before returning. The reply
     // already carries `status` / `projectionId` / `sourceEventCount` /
@@ -316,7 +368,7 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
     // route's serverId IS the canonical origin (pod-sticky-routed here).
     payload.originServerId = serverId;
     payload.projectionId = projectionId;
-    const hydrated = await withProjectionFallback({ payload, projectionId, originServerId: serverId, row: reverifiedRow });
+    const hydrated = await withProjectionFallback({ payload, projectionId, originServerId: serverId, row: recheck.row });
     return c.json(hydrated);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -324,15 +376,15 @@ memoryRoutes.get('/memory/sources', requireAuth(), async (c) => {
       // Treat timeout the same as daemon offline so the MCP caller can
       // surface a recoverable error and try again later.
       logger.warn({ serverId, projectionId }, 'memory.get_sources timed out');
-      const reverifiedRow = await loadAuthorizedRow();
-      if (!isCallerAuthorizedForRow(reverifiedRow)) return c.json({ error: 'not_found' }, 404);
-      const fallback = buildProjectionFallbackPayload(projectionId, reverifiedRow, serverId);
+      const recheck = await authorizeSourcesAccess(true);
+      if (!recheck.ok) return recheck.response;
+      const fallback = buildProjectionFallbackPayload(projectionId, recheck.row, serverId);
       return fallback ? c.json(fallback) : c.json({ error: 'daemon_offline' }, 409);
     }
     if (message === 'daemon_offline' || message === 'daemon_disconnected' || message === 'daemon_error') {
-      const reverifiedRow = await loadAuthorizedRow();
-      if (!isCallerAuthorizedForRow(reverifiedRow)) return c.json({ error: 'not_found' }, 404);
-      const fallback = buildProjectionFallbackPayload(projectionId, reverifiedRow, serverId);
+      const recheck = await authorizeSourcesAccess(true);
+      if (!recheck.ok) return recheck.response;
+      const fallback = buildProjectionFallbackPayload(projectionId, recheck.row, serverId);
       return fallback ? c.json(fallback) : c.json({ error: 'daemon_offline' }, 409);
     }
     logger.warn({ serverId, projectionId, err: message }, 'memory.get_sources failed');
