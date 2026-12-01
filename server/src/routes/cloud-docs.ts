@@ -1120,7 +1120,9 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           maxTargets: CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS,
         }, 400);
       }
-      if (!sessionInstanceId || !runtimeEpoch || !actorKind || (actorKind === 'participant' && (!actorUserId || actorUserId !== auth.userId))) {
+      const isOwnerActorMismatch = actorKind === 'owner' && actorUserId !== null && actorUserId !== auth.userId;
+      const isParticipantActorMismatch = actorKind === 'participant' && (!actorUserId || actorUserId !== auth.userId);
+      if (!sessionInstanceId || !runtimeEpoch || !actorKind || isOwnerActorMismatch || isParticipantActorMismatch) {
         invalidTargets.push({
           sessionName,
           ...(sessionInstanceId ? { sessionInstanceId } : {}),
@@ -1135,7 +1137,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         sessionInstanceId,
         runtimeEpoch,
         actorKind,
-        actorUserId: actorKind === 'owner' ? (actorUserId ?? auth.userId) : actorUserId,
+        // Normalize authoritative acting user exclusively from authenticated server context.
+        actorUserId: auth.userId,
         ...(typeof item.projectId === 'string' && item.projectId.trim()
           ? { projectId: item.projectId.trim() }
           : {}),
@@ -1151,6 +1154,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
     const allowedDocSet = await resolveCloudDocsBatchAccess(c.env.DB, docIds, auth.userId);
     const allowedDocIds = [...allowedDocSet];
+    const authServerId = typeof auth.serverId === 'string' ? auth.serverId.trim() : '';
 
     const denyResultForTarget = (t: {
       sessionName: string;
@@ -1159,6 +1163,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       actorKind?: 'owner' | 'participant';
       actorUserId?: string | null;
     }) => ({
+      ...(authServerId ? { serverId: authServerId } : {}),
       sessionName: t.sessionName,
       ...(t.sessionInstanceId ? { sessionInstanceId: t.sessionInstanceId } : {}),
       ...(t.runtimeEpoch ? { runtimeEpoch: t.runtimeEpoch } : {}),
@@ -1169,7 +1174,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     });
 
     const plugin = getLoadedEnterpriseServerPlugin();
-    if (typeof plugin?.authorizeSessionIdentityTargets !== 'function' || targets.length === 0) {
+    if (typeof plugin?.authorizeSessionIdentityTargets !== 'function' || !authServerId || targets.length === 0) {
       // Fail closed when target authorization hook is absent or no valid bound target exists.
       return c.json({
         allowedDocIds,
@@ -1182,52 +1187,57 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       const decision = await plugin.authorizeSessionIdentityTargets(c.env.DB, {
         actorUserId: auth.userId,
         daemonOwnerUserId: auth.daemonOwnerUserId ?? auth.userId,
-        serverId: auth.serverId ?? '',
+        serverId: authServerId,
         docIds: allowedDocIds,
         targets,
       });
-      if (!decision) {
+      if (!decision || !Array.isArray(decision.authorizedTargets)) {
         return c.json({
           allowedDocIds,
           authorizedSessionNames: [],
           targets: [...targets.map(denyResultForTarget), ...invalidTargets.map(denyResultForTarget)],
         });
       }
-      const pluginAllowedSessions = new Set(
-        (Array.isArray(decision.authorizedSessionNames) ? decision.authorizedSessionNames : [])
-          .filter((name): name is string => typeof name === 'string')
-          .map((name) => name.trim())
-          .filter(Boolean),
-      );
-      const pluginStructuredTargets = Array.isArray(decision.authorizedTargets)
-        ? decision.authorizedTargets
-        : null;
+      const decisionAclEpoch = typeof decision.aclEpoch === 'number' && Number.isFinite(decision.aclEpoch)
+        ? decision.aclEpoch
+        : undefined;
       const authorizedSessionNames: string[] = [];
       const targetResults = targets.map((t) => {
-        const matchedStructured = pluginStructuredTargets?.find((entry) => (
-          entry.sessionName === t.sessionName
-          && (!entry.sessionInstanceId || entry.sessionInstanceId === t.sessionInstanceId)
-          && (!entry.runtimeEpoch || entry.runtimeEpoch === t.runtimeEpoch)
-          && (!entry.actorKind || entry.actorKind === t.actorKind)
-          && (entry.actorUserId === undefined || entry.actorUserId === t.actorUserId)
+        const matched = decision.authorizedTargets.find((entry) => (
+          entry
+          && typeof entry.serverId === 'string'
+          && entry.serverId.trim() === authServerId
+          && typeof entry.sessionName === 'string'
+          && entry.sessionName.trim() === t.sessionName
+          && typeof entry.sessionInstanceId === 'string'
+          && entry.sessionInstanceId.trim() === t.sessionInstanceId
+          && typeof entry.runtimeEpoch === 'string'
+          && entry.runtimeEpoch.trim() === t.runtimeEpoch
+          && entry.actorKind === t.actorKind
+          && typeof entry.actorUserId === 'string'
+          && entry.actorUserId.trim() === auth.userId
+          && typeof entry.aclEpoch === 'number'
+          && Number.isFinite(entry.aclEpoch)
+          && (decisionAclEpoch === undefined || entry.aclEpoch === decisionAclEpoch)
+          && Array.isArray(entry.allowedDocIds)
         ));
-        const authorized = pluginStructuredTargets
-          ? Boolean(matchedStructured)
-          : pluginAllowedSessions.has(t.sessionName);
-        if (!authorized) {
+        if (!matched) {
           return denyResultForTarget(t);
         }
-        authorizedSessionNames.push(t.sessionName);
-        const customDocs = matchedStructured?.allowedDocIds ?? decision.allowedDocIdsBySession?.[t.sessionName];
-        const perTargetAllowed = Array.isArray(customDocs)
-          ? [...new Set(customDocs.filter((id): id is string => typeof id === 'string' && allowedDocSet.has(id.trim())).map((id) => id.trim()))]
-          : allowedDocIds;
+        const perTargetAllowed = [...new Set(
+          matched.allowedDocIds
+            .filter((id): id is string => typeof id === 'string' && allowedDocSet.has(id.trim()))
+            .map((id) => id.trim()),
+        )];
+        authorizedSessionNames.push(matched.sessionName.trim());
         return {
-          sessionName: t.sessionName,
-          sessionInstanceId: t.sessionInstanceId,
-          runtimeEpoch: t.runtimeEpoch,
-          actorKind: t.actorKind,
-          actorUserId: t.actorUserId,
+          serverId: matched.serverId.trim(),
+          sessionName: matched.sessionName.trim(),
+          sessionInstanceId: matched.sessionInstanceId.trim(),
+          runtimeEpoch: matched.runtimeEpoch.trim(),
+          actorKind: matched.actorKind,
+          actorUserId: matched.actorUserId.trim(),
+          aclEpoch: matched.aclEpoch,
           authorized: true,
           allowedDocIds: perTargetAllowed,
         };
@@ -1236,7 +1246,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         allowedDocIds,
         authorizedSessionNames: [...new Set(authorizedSessionNames)],
         targets: [...targetResults, ...invalidTargets.map(denyResultForTarget)],
-        ...(typeof decision.aclEpoch === 'number' ? { aclEpoch: decision.aclEpoch } : {}),
+        ...(decisionAclEpoch !== undefined ? { aclEpoch: decisionAclEpoch } : {}),
       });
     } catch {
       // Fail closed when enterprise target authorization errors.

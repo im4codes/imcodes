@@ -328,10 +328,12 @@ export async function fetchCloudDocIdentityAuthorizations(
     authorizedAllChunks: boolean;
     allowedDocs: Set<string>;
     confirmedBinding?: {
+      serverId: string;
       sessionInstanceId: string;
       runtimeEpoch: string;
       actorKind: 'owner' | 'participant';
-      actorUserId: string | null;
+      actorUserId: string;
+      aclEpoch: number;
     };
   }>();
   for (const t of uniqueTargets) {
@@ -354,7 +356,12 @@ export async function fetchCloudDocIdentityAuthorizations(
           `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`,
           { docIds: docChunk, targets: targetChunk },
         );
-        if (res.status !== 'ok' || !Array.isArray(res.allowedDocIds) || !Array.isArray(res.authorizedSessionNames)) {
+        if (
+          res.status !== 'ok'
+          || !Array.isArray(res.allowedDocIds)
+          || !Array.isArray(res.authorizedSessionNames)
+          || !Array.isArray(res.targets)
+        ) {
           return null;
         }
         if (typeof res.aclEpoch === 'number') {
@@ -368,48 +375,64 @@ export async function fetchCloudDocIdentityAuthorizations(
         for (const id of chunkAllowedDocs) {
           aggregatedDocSet.add(id);
         }
-        const responseTargets = Array.isArray(res.targets) ? res.targets : [];
+        const responseTargets = res.targets;
 
         for (const target of targetChunk) {
           const state = targetStates.get(identityTargetBindingKey(target))!;
           const matchedEntry = responseTargets.find((entry) => {
-            if (!entry || entry.sessionName !== target.sessionName) return false;
-            if (typeof entry.sessionInstanceId !== 'string' || !entry.sessionInstanceId || entry.sessionInstanceId !== target.sessionInstanceId) {
+            if (!entry || entry.authorized !== true) return false;
+            if (typeof entry.serverId !== 'string' || entry.serverId.trim() !== cleanServerId) return false;
+            if (entry.sessionName !== target.sessionName) return false;
+            if (typeof entry.sessionInstanceId !== 'string' || entry.sessionInstanceId.trim() !== target.sessionInstanceId) {
               return false;
             }
-            if (typeof entry.runtimeEpoch !== 'string' || !entry.runtimeEpoch || entry.runtimeEpoch !== target.runtimeEpoch) {
+            if (typeof entry.runtimeEpoch !== 'string' || entry.runtimeEpoch.trim() !== target.runtimeEpoch) {
               return false;
             }
-            if (entry.actorKind !== undefined && entry.actorKind !== target.actorKind) return false;
+            if (entry.actorKind !== target.actorKind) return false;
+            if (typeof entry.actorUserId !== 'string' || entry.actorUserId.trim().length === 0) return false;
             if (target.actorKind === 'participant') {
-              if (!target.actorUserId || entry.actorUserId !== target.actorUserId) return false;
-            } else if (target.actorUserId != null && entry.actorUserId !== undefined && entry.actorUserId !== target.actorUserId) {
+              if (!target.actorUserId || entry.actorUserId.trim() !== target.actorUserId) return false;
+            } else if (target.actorUserId != null && entry.actorUserId.trim() !== target.actorUserId) {
               return false;
             }
+            if (typeof entry.aclEpoch !== 'number' || !Number.isFinite(entry.aclEpoch)) return false;
+            if (confirmedAclEpoch !== undefined && entry.aclEpoch !== confirmedAclEpoch) return false;
+            if (!Array.isArray(entry.allowedDocIds)) return false;
             return true;
           });
-          // Require exact server-confirmed instance/epoch binding on `res.targets`; never accept
-          // omitted bindings when `res.targets` is present, nor synthesize unconfirmed bindings.
-          const isAuthorizedInChunk = matchedEntry
-            ? matchedEntry.authorized === true
-              && (matchedEntry.actorKind === undefined || matchedEntry.actorKind === target.actorKind)
-            : false;
-          if (!isAuthorizedInChunk || !matchedEntry) {
+          if (!matchedEntry) {
             state.authorizedAllChunks = false;
             state.allowedDocs.clear();
             state.confirmedBinding = undefined;
             continue;
           }
           if (!state.authorizedAllChunks) continue;
-          state.confirmedBinding = {
-            sessionInstanceId: matchedEntry.sessionInstanceId!,
-            runtimeEpoch: matchedEntry.runtimeEpoch!,
-            actorKind: matchedEntry.actorKind ?? target.actorKind,
-            actorUserId: matchedEntry.actorUserId !== undefined ? (matchedEntry.actorUserId ?? null) : (target.actorUserId ?? null),
+          const nextBinding = {
+            serverId: matchedEntry.serverId!.trim(),
+            sessionInstanceId: matchedEntry.sessionInstanceId!.trim(),
+            runtimeEpoch: matchedEntry.runtimeEpoch!.trim(),
+            actorKind: matchedEntry.actorKind!,
+            actorUserId: matchedEntry.actorUserId!.trim(),
+            aclEpoch: matchedEntry.aclEpoch!,
           };
-          const entryDocs = Array.isArray(matchedEntry.allowedDocIds)
-            ? matchedEntry.allowedDocIds.filter((id): id is string => typeof id === 'string' && chunkAllowedDocs.has(id.trim())).map((id) => id.trim())
-            : [...chunkAllowedDocs];
+          if (state.confirmedBinding && (
+            state.confirmedBinding.serverId !== nextBinding.serverId
+            || state.confirmedBinding.sessionInstanceId !== nextBinding.sessionInstanceId
+            || state.confirmedBinding.runtimeEpoch !== nextBinding.runtimeEpoch
+            || state.confirmedBinding.actorKind !== nextBinding.actorKind
+            || state.confirmedBinding.actorUserId !== nextBinding.actorUserId
+            || state.confirmedBinding.aclEpoch !== nextBinding.aclEpoch
+          )) {
+            state.authorizedAllChunks = false;
+            state.allowedDocs.clear();
+            state.confirmedBinding = undefined;
+            continue;
+          }
+          state.confirmedBinding = nextBinding;
+          const entryDocs = matchedEntry.allowedDocIds
+            .filter((id): id is string => typeof id === 'string' && chunkAllowedDocs.has(id.trim()))
+            .map((id) => id.trim());
           for (const docId of entryDocs) {
             state.allowedDocs.add(docId);
           }
@@ -425,10 +448,12 @@ export async function fetchCloudDocIdentityAuthorizations(
       targetsOut.push({
         sessionName: target.sessionName,
         ...(confirmedBinding ? {
+          serverId: confirmedBinding.serverId,
           sessionInstanceId: confirmedBinding.sessionInstanceId,
           runtimeEpoch: confirmedBinding.runtimeEpoch,
           actorKind: confirmedBinding.actorKind,
           actorUserId: confirmedBinding.actorUserId,
+          aclEpoch: confirmedBinding.aclEpoch,
         } : {}),
         authorized,
         allowedDocIds: authorized ? [...allowedDocs] : [],

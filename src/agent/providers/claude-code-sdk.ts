@@ -50,6 +50,7 @@ import logger from '../../util/logger.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { normalizeTransportCwd, resolveClaudeCodePathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import { claudeRateLimitsToQuotaMeta, type ClaudeRateLimitInfo } from '../claude-rate-limit.js';
 import { formatProviderQuotaLabel } from '../../../shared/provider-quota.js';
@@ -1078,6 +1079,7 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     state.finalMetadata = undefined;
     state.pendingComplete = undefined;
     state.pendingError = undefined;
+    payload = rematerializeOutboundPayload(payload);
     state.currentPayload = payload;
     state.currentAllowResumeFallback = allowResumeFallback;
     this.clearResultCompletionFallback(state);

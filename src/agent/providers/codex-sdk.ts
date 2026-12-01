@@ -85,6 +85,7 @@ import { normalizeTransportCwd, resolveCodexPathForSdk, resolveExecutableForSpaw
 import { getCodexBaseInstructions } from '../codex-runtime-config.js';
 import { buildGeneratedImageReportingPrompt } from '../../../shared/transport-runtime-prompts.js';
 import { composeProviderSystemText, getProviderSystemTextParts, composeProviderSystemTextSpanned, getProviderSessionSystemTextSpanned } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import {
   collectCodexTomlMcpServerKeysForIncognito,
   findEnabledImcodesMcpKeysFromConfig,
@@ -4414,12 +4415,6 @@ export class CodexSdkProvider implements TransportProvider {
         // instead of dumping `sessionSystemText` into turn input.
         state.loaded = false;
       }
-      const shouldInjectStableUpdate = !!(
-        state.threadId
-        && state.loaded
-        && desiredSessionSystemText
-        && state.lastInjectedSessionSystemText !== desiredSessionSystemText
-      );
       if (!state.incognito) {
         const reconciledGeneration = await this.reconcileMcpTransportConfig(sessionId, state);
         if (reconciledGeneration !== undefined) channelGeneration = reconciledGeneration;
@@ -4446,20 +4441,31 @@ export class CodexSdkProvider implements TransportProvider {
       this.assertSessionStateActiveForSend(sessionId, state, channel, channelGeneration);
       await this.prepareGeneratedImageTracking(sessionId, state);
       this.assertSessionStateActiveForSend(sessionId, state, channel, channelGeneration);
-      const inputText = buildCodexTurnInput(payload, shouldInjectStableUpdate ? getProviderSessionSystemTextSpanned(payload) : undefined);
+      const outboundPayload = rematerializeOutboundPayload(payload);
+      const latestSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+      const shouldInjectStableUpdate = !!(
+        state.threadId
+        && state.loaded
+        && latestSessionSystemText
+        && state.lastInjectedSessionSystemText !== latestSessionSystemText
+      );
+      const inputText = buildCodexTurnInput(outboundPayload, shouldInjectStableUpdate ? getProviderSessionSystemTextSpanned(outboundPayload) : undefined);
       if (shouldInjectStableUpdate) {
-        state.pendingSessionSystemTextUpdate = desiredSessionSystemText;
+        state.pendingSessionSystemTextUpdate = latestSessionSystemText;
+        state.pendingSessionSystemTextUpdateTurnId = undefined;
+      } else {
+        state.pendingSessionSystemTextUpdate = undefined;
         state.pendingSessionSystemTextUpdateTurnId = undefined;
       }
       state.turnStartInFlight = true;
       // Every turn names its cwd, so a turn without a pair workspace starts in
       // the session's own directory again: nothing needs undoing when a pair ends.
-      state.turnCwd = payload.turnCwd;
+      state.turnCwd = outboundPayload.turnCwd;
       this.refreshActiveTurnLease(sessionId, state, { strong: true, turnStartInFlight: true });
       const result = await this.requestOnChannel(this.getChannelForSession(state), 'turn/start', {
         threadId: state.threadId,
         input: [{ type: 'text', text: inputText }],
-        cwd: payload.turnCwd ?? state.cwd,
+        cwd: outboundPayload.turnCwd ?? state.cwd,
         ...this.sessionEnvironmentParams(state),
         approvalPolicy: 'never',
         sandboxPolicy: { type: 'dangerFullAccess' },
@@ -4750,21 +4756,28 @@ export class CodexSdkProvider implements TransportProvider {
       // are required"}`.
       const resolvedBaseInstructions = await resolveBaseInstructionsOverride(state.model);
       this.assertSessionStateActiveForSend(sessionId, state, channel, expectedGeneration);
-      const baseInstructions = payload
-        ? appendImcodesBaseInstructions(resolvedBaseInstructions, payload)
-        : resolvedBaseInstructions;
-      const sessionSystemText = payload ? getProviderSystemTextParts(payload).sessionSystemText : undefined;
-      const finalizeLoaded = (): void => {
+      const resolveBaseInstructionsForRpc = () => {
+        const effectivePayload = payload ? rematerializeOutboundPayload(payload) : undefined;
+        return {
+          baseInstructions: effectivePayload
+            ? appendImcodesBaseInstructions(resolvedBaseInstructions, effectivePayload)
+            : resolvedBaseInstructions,
+          sessionSystemText: effectivePayload
+            ? getProviderSystemTextParts(effectivePayload).sessionSystemText
+            : undefined,
+        };
+      };
+      const finalizeLoaded = (emittedSessionSystemText?: string): void => {
         this.assertSessionStateActiveForSend(sessionId, state, channel, expectedGeneration);
-        state.lastInjectedSessionSystemText = sessionSystemText;
+        state.lastInjectedSessionSystemText = emittedSessionSystemText;
         this.touchSessionActivity(state);
         void this.evictIdleThreadsForChannel(channel, 'lru-cap', sessionId);
       };
 
       if (state.threadId) {
         try {
-          await this.resumeThread(sessionId, state, baseInstructions);
-          finalizeLoaded();
+          const emitted = await this.resumeThread(sessionId, state, resolveBaseInstructionsForRpc);
+          finalizeLoaded(emitted);
           return;
         } catch (err) {
           this.assertSessionStateActiveForSend(sessionId, state, channel, expectedGeneration);
@@ -4780,8 +4793,8 @@ export class CodexSdkProvider implements TransportProvider {
           this.assertSessionStateActiveForSend(sessionId, state, channel, expectedGeneration);
           if (repaired) {
             try {
-              await this.resumeThread(sessionId, state, baseInstructions);
-              finalizeLoaded();
+              const emitted = await this.resumeThread(sessionId, state, resolveBaseInstructionsForRpc);
+              finalizeLoaded(emitted);
               return;
             } catch (retryErr) {
               this.assertSessionStateActiveForSend(sessionId, state, channel, expectedGeneration);
@@ -4808,14 +4821,18 @@ export class CodexSdkProvider implements TransportProvider {
         }
       }
 
-      await this.startNewThread(sessionId, state, baseInstructions);
-      finalizeLoaded();
+      const emitted = await this.startNewThread(sessionId, state, resolveBaseInstructionsForRpc);
+      finalizeLoaded(emitted);
     } finally {
       state.threadLoadInFlightCount = Math.max(0, state.threadLoadInFlightCount - 1);
     }
   }
 
-  private async resumeThread(sessionId: string, state: CodexSdkSessionState, baseInstructions: string): Promise<void> {
+  private async resumeThread(
+    sessionId: string,
+    state: CodexSdkSessionState,
+    baseInstructionsOrResolver: string | (() => { baseInstructions: string; sessionSystemText?: string }),
+  ): Promise<string | undefined> {
     if (state.incognito) {
       throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
     }
@@ -4830,6 +4847,8 @@ export class CodexSdkProvider implements TransportProvider {
     const generation = channel.generation;
     let result: any;
     let threadConfigParams: Record<string, unknown> = {};
+    let sentBaseInstructions = '';
+    let sentSessionSystemText: string | undefined;
     for (let attempt = 0; ; attempt++) {
       this.assertSessionStateActiveForSend(sessionId, state, channel, generation);
       if (state.threadId !== targetThreadId) {
@@ -4844,19 +4863,24 @@ export class CodexSdkProvider implements TransportProvider {
         }
       }
       threadConfigParams = this.sessionThreadConfigParams(state, false);
+      const resolvedForRpc = typeof baseInstructionsOrResolver === 'function'
+        ? baseInstructionsOrResolver()
+        : { baseInstructions: baseInstructionsOrResolver, sessionSystemText: undefined };
+      sentBaseInstructions = resolvedForRpc.baseInstructions;
+      sentSessionSystemText = resolvedForRpc.sessionSystemText;
       try {
         result = await this.requestOnChannel(channel, 'thread/resume', {
           threadId: targetThreadId,
           ...this.sessionEnvironmentParams(state),
           ...threadConfigParams,
           ...(state.model ? { model: state.model } : {}),
-          baseInstructions,
+          baseInstructions: sentBaseInstructions,
         });
         break;
       } catch (err) {
         if (!this.isSessionStateActiveOnChannel(sessionId, state, channel, generation)) {
           this.assertSessionStateActiveForSend(sessionId, state, channel, generation);
-          return;
+          return sentSessionSystemText;
         }
         const retryDelayMs = CODEX_THREAD_CLOSING_RETRY_DELAYS_MS[attempt];
         if (!this.isCodexThreadClosingError(err) || retryDelayMs === undefined) {
@@ -4879,15 +4903,15 @@ export class CodexSdkProvider implements TransportProvider {
         }).catch(() => {});
       }
       this.assertSessionStateActiveForSend(sessionId, state, channel, generation);
-      return;
+      return sentSessionSystemText;
     }
     // One line per resume, so "was the identity re-sent after compaction?"
     // is answerable from the log on any machine.
     logger.info({
       sessionId,
       threadId: resumedId,
-      baseInstructionsChars: baseInstructions.length,
-      imcodesSystemTextIncluded: baseInstructions.includes(IMCODES_CODEX_BASE_INSTRUCTIONS_MARKER),
+      baseInstructionsChars: sentBaseInstructions.length,
+      imcodesSystemTextIncluded: sentBaseInstructions.includes(IMCODES_CODEX_BASE_INSTRUCTIONS_MARKER),
     }, 'codex-sdk: thread resumed with baseInstructions');
     state.threadId = resumedId;
     state.loaded = true;
@@ -4900,9 +4924,14 @@ export class CodexSdkProvider implements TransportProvider {
     }
     channel.threadToSession.set(resumedId, sessionId);
     this.emitSessionInfo(sessionId, { resumeId: resumedId, ...(state.model ? { model: state.model } : {}) });
+    return sentSessionSystemText;
   }
 
-  private async startNewThread(sessionId: string, state: CodexSdkSessionState, baseInstructions: string): Promise<void> {
+  private async startNewThread(
+    sessionId: string,
+    state: CodexSdkSessionState,
+    baseInstructionsOrResolver: string | (() => { baseInstructions: string; sessionSystemText?: string }),
+  ): Promise<string | undefined> {
     // The fence is decided HERE, on the send path, before any user or task
     // bytes reach the thread: a managed session's thread is created without
     // native multi-agent tools, and Codex keeps that for every later resume.
@@ -4930,6 +4959,10 @@ export class CodexSdkProvider implements TransportProvider {
         };
       }
     }
+    const resolvedForRpc = typeof baseInstructionsOrResolver === 'function'
+      ? baseInstructionsOrResolver()
+      : { baseInstructions: baseInstructionsOrResolver, sessionSystemText: undefined };
+    const sentBaseInstructions = resolvedForRpc.baseInstructions;
     try {
       const result = await this.requestOnChannel(channel, 'thread/start', {
         cwd: state.cwd,
@@ -4940,7 +4973,7 @@ export class CodexSdkProvider implements TransportProvider {
         sandbox: 'danger-full-access',
         personality: 'none',
         ...(state.model ? { model: state.model } : {}),
-        baseInstructions,
+        baseInstructions: sentBaseInstructions,
       });
       const threadId = result?.thread?.id;
       if (!threadId) {
@@ -4955,7 +4988,7 @@ export class CodexSdkProvider implements TransportProvider {
           }).catch(() => {});
         }
         this.assertSessionStateActiveForSend(sessionId, state, channel, generation);
-        return;
+        return resolvedForRpc.sessionSystemText;
       }
       state.threadId = threadId;
       state.nativeAgentFence = { threadId, fence };
@@ -4974,6 +5007,7 @@ export class CodexSdkProvider implements TransportProvider {
           ...(state.model ? { model: state.model } : {}),
         });
       }
+      return resolvedForRpc.sessionSystemText;
     } finally {
       state.pendingThreadFence = undefined;
     }

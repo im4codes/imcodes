@@ -226,6 +226,18 @@ export function getTurnPayloadSystemPromptRebuilder(
   return turnPayloadSystemPromptRebuilders.get(payload);
 }
 
+/**
+ * Re-materialize an outbound provider payload right before an adapter constructs/sends an RPC.
+ * Uses the payload's registered live identity resolver (and optional runtime systemPrompt update)
+ * so mid-wait revocations drop protected content before leaving the daemon.
+ */
+export function rematerializeOutboundPayload(
+  payload: ProviderContextPayload,
+  nextSystemPrompt?: string,
+): ProviderContextPayload {
+  return turnPayloadSystemPromptRebuilders.get(payload)?.rematerializeOutbound(nextSystemPrompt) ?? payload;
+}
+
 export function dispatchSharedContextSend(
   provider: TransportProvider,
   sessionId: string,

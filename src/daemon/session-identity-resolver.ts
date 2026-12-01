@@ -68,6 +68,17 @@ export interface SessionTargetAuthorityBinding {
   authorityDigest: string | null;
 }
 
+export interface ConfirmedTargetAuthorizationResult {
+  serverId: string;
+  sessionName: string;
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  actorKind: 'owner' | 'participant';
+  actorUserId: string;
+  aclEpoch: number;
+  allowedDocIds: string[];
+}
+
 export interface IdentityAuthorizationSnapshot {
   aclEpoch: number;
   scopedAclEpoch: number;
@@ -78,6 +89,8 @@ export interface IdentityAuthorizationSnapshot {
   crossProcessToken: string;
   /** Exact session/instance/epoch/actor binding when confirmed for a specific target. */
   targetBinding?: SessionTargetAuthorityBinding;
+  /** Server-confirmed per-target authorization proof & allowed document IDs carried to final materialization. */
+  confirmedTargetAuthorization?: ConfirmedTargetAuthorizationResult;
   /** Unique per-target grant identifier so same-text re-authorization still re-applies cleanly. */
   proofId?: string;
 }
@@ -569,6 +582,7 @@ function targetBindingsMatch(a: SessionTargetAuthorityBinding, b: SessionTargetA
 export function isIdentityAuthorizationSnapshotCurrent(
   snapshot: IdentityAuthorizationSnapshot,
   liveTarget?: LiveSessionBindingTarget,
+  options?: { requireConfirmedAuthorization?: boolean },
 ): boolean {
   const globalEpochNow = getSharedMemoryAclEpoch();
   if (
@@ -609,6 +623,24 @@ export function isIdentityAuthorizationSnapshotCurrent(
     });
     if (!live.ok || !targetBindingsMatch(snapshot.targetBinding, live.binding)) {
       return false;
+    }
+    if (options?.requireConfirmedAuthorization !== false) {
+      const confirmed = snapshot.confirmedTargetAuthorization;
+      if (
+        !confirmed
+        || !confirmed.serverId
+        || confirmed.sessionName !== live.binding.sessionName
+        || confirmed.sessionInstanceId !== live.binding.sessionInstanceId
+        || confirmed.runtimeEpoch !== live.binding.runtimeEpoch
+        || confirmed.actorKind !== live.binding.actorKind
+        || !confirmed.actorUserId
+        || (live.binding.actorUserId !== null && confirmed.actorUserId !== live.binding.actorUserId)
+        || !Number.isFinite(confirmed.aclEpoch)
+        || !Array.isArray(confirmed.allowedDocIds)
+        || confirmed.allowedDocIds.length === 0
+      ) {
+        return false;
+      }
     }
   }
   return true;
@@ -1094,7 +1126,7 @@ async function resolveAuthorizedEntriesForSessionsAsync(
 
   const isTargetProofStillCurrent = (session: IdentitySessionRef, proof: IdentityAuthorizationSnapshot): boolean => (
     getLiveProtectedUserIdentityOverlay() === active
-    && isIdentityAuthorizationSnapshotCurrent(proof, session)
+    && isIdentityAuthorizationSnapshotCurrent(proof, session, { requireConfirmedAuthorization: false })
   );
 
   const entriesBySession = new Map<string, ProtectedCloudDocEntry[]>();
@@ -1103,6 +1135,14 @@ async function resolveAuthorizedEntriesForSessionsAsync(
   if (eligibleSessions.length === 0) {
     return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
   }
+
+  const withConfirmedAuthorization = (
+    proof: IdentityAuthorizationSnapshot,
+    confirmed: ConfirmedTargetAuthorizationResult,
+  ): IdentityAuthorizationSnapshot => ({
+    ...proof,
+    confirmedTargetAuthorization: confirmed,
+  });
 
   if (deps.authorizeProtectedIdentityForSessions) {
     const batchDecision = await deps.authorizeProtectedIdentityForSessions({
@@ -1121,25 +1161,49 @@ async function resolveAuthorizedEntriesForSessionsAsync(
       if (kept.length > 0 && rendered) {
         entriesBySession.set(ctx.sessionName, kept);
         overlayBySession.set(ctx.sessionName, rendered);
-        proofsBySession.set(ctx.sessionName, proof);
+        proofsBySession.set(ctx.sessionName, withConfirmedAuthorization(proof, {
+          serverId: 'override',
+          sessionName: ctx.binding.sessionName,
+          sessionInstanceId: ctx.binding.sessionInstanceId,
+          runtimeEpoch: ctx.binding.runtimeEpoch,
+          actorKind: ctx.binding.actorKind,
+          actorUserId: ctx.binding.actorUserId ?? 'owner-local',
+          aclEpoch: proof.aclEpoch,
+          allowedDocIds: [...targetAuth.allowedDocIds],
+        }));
       }
     }
-    return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
+    const singleProof = eligibleSessions.length === 1
+      ? proofsBySession.get(eligibleSessions[0]!.ctx.sessionName)
+      : undefined;
+    return { entriesBySession, overlayBySession, proofsBySession, snapshot: singleProof ?? summarySnapshot };
   }
 
   if (deps.fetchAuthorizedCloudDocIds) {
     await Promise.all(eligibleSessions.map(async ({ session, ctx, proof }) => {
       const allowedDocs = await deps.fetchAuthorizedCloudDocIds!(session).catch(() => null);
-      if (!allowedDocs || !isTargetProofStillCurrent(session, proof)) return;
+      if (!allowedDocs || allowedDocs.size === 0 || !isTargetProofStillCurrent(session, proof)) return;
       const kept = filterProtectedEntriesByAuthorizedDocs(active.entries, allowedDocs);
       const rendered = renderProtectedCloudDocEntries(kept);
       if (kept.length > 0 && rendered) {
         entriesBySession.set(ctx.sessionName, kept);
         overlayBySession.set(ctx.sessionName, rendered);
-        proofsBySession.set(ctx.sessionName, proof);
+        proofsBySession.set(ctx.sessionName, withConfirmedAuthorization(proof, {
+          serverId: 'override',
+          sessionName: ctx.binding.sessionName,
+          sessionInstanceId: ctx.binding.sessionInstanceId,
+          runtimeEpoch: ctx.binding.runtimeEpoch,
+          actorKind: ctx.binding.actorKind,
+          actorUserId: ctx.binding.actorUserId ?? 'owner-local',
+          aclEpoch: proof.aclEpoch,
+          allowedDocIds: [...allowedDocs],
+        }));
       }
     }));
-    return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
+    const singleProof = eligibleSessions.length === 1
+      ? proofsBySession.get(eligibleSessions[0]!.ctx.sessionName)
+      : undefined;
+    return { entriesBySession, overlayBySession, proofsBySession, snapshot: singleProof ?? summarySnapshot };
   }
 
   let creds: Awaited<ReturnType<typeof import('./cloud-docs-mcp-deps.js').loadCloudDocsDaemonCredential>>;
@@ -1209,29 +1273,48 @@ async function resolveAuthorizedEntriesForSessionsAsync(
 
       for (const { session, ctx, proof } of bucketItems) {
         if (!isTargetProofStillCurrent(session, proof)) continue;
-        // Require explicit confirmed target binding echoed by server (never approve by name alone).
+        // Require complete strict server-confirmed per-target result (server, session, instance, epoch, actor, aclEpoch, allowedDocIds).
         const matchedTarget = responseTargets.find((entry) => (
           entry
+          && entry.authorized === true
+          && typeof entry.serverId === 'string'
+          && entry.serverId === creds.serverId
           && entry.sessionName === ctx.binding.sessionName
           && entry.sessionInstanceId === ctx.binding.sessionInstanceId
           && entry.runtimeEpoch === ctx.binding.runtimeEpoch
-          && (!entry.actorKind || entry.actorKind === ctx.binding.actorKind)
+          && entry.actorKind === ctx.binding.actorKind
+          && typeof entry.actorUserId === 'string'
+          && entry.actorUserId.trim().length > 0
           && (
             ctx.binding.actorKind === 'participant'
               ? (Boolean(ctx.binding.actorUserId) && entry.actorUserId === ctx.binding.actorUserId)
-              : (ctx.binding.actorUserId === null || entry.actorUserId === undefined || entry.actorUserId === ctx.binding.actorUserId)
+              : (ctx.binding.actorUserId === null || entry.actorUserId === ctx.binding.actorUserId)
           )
+          && typeof entry.aclEpoch === 'number'
+          && Number.isFinite(entry.aclEpoch)
+          && (typeof res.aclEpoch !== 'number' || entry.aclEpoch === res.aclEpoch)
+          && Array.isArray(entry.allowedDocIds)
         ));
-        if (!matchedTarget || matchedTarget.authorized !== true) continue;
-        const allowedForTarget = Array.isArray(matchedTarget.allowedDocIds)
-          ? new Set(matchedTarget.allowedDocIds.filter((id) => globalAllowedDocs.has(id)))
-          : globalAllowedDocs;
+        if (!matchedTarget) continue;
+        const allowedForTarget = new Set(
+          matchedTarget.allowedDocIds.filter((id) => globalAllowedDocs.has(id)),
+        );
+        if (allowedForTarget.size === 0) continue;
         const kept = filterProtectedEntriesByAuthorizedDocs(active.entries, allowedForTarget);
         const rendered = renderProtectedCloudDocEntries(kept);
         if (kept.length > 0 && rendered) {
           entriesBySession.set(ctx.sessionName, kept);
           overlayBySession.set(ctx.sessionName, rendered);
-          proofsBySession.set(ctx.sessionName, proof);
+          proofsBySession.set(ctx.sessionName, withConfirmedAuthorization(proof, {
+            serverId: matchedTarget.serverId!,
+            sessionName: matchedTarget.sessionName,
+            sessionInstanceId: matchedTarget.sessionInstanceId!,
+            runtimeEpoch: matchedTarget.runtimeEpoch!,
+            actorKind: matchedTarget.actorKind!,
+            actorUserId: matchedTarget.actorUserId!,
+            aclEpoch: matchedTarget.aclEpoch!,
+            allowedDocIds: [...allowedForTarget],
+          }));
         }
       }
     } catch {
@@ -1241,7 +1324,10 @@ async function resolveAuthorizedEntriesForSessionsAsync(
     }
   }));
 
-  return { entriesBySession, overlayBySession, proofsBySession, snapshot: summarySnapshot };
+  const singleProof = eligibleSessions.length === 1
+    ? proofsBySession.get(eligibleSessions[0]!.ctx.sessionName)
+    : undefined;
+  return { entriesBySession, overlayBySession, proofsBySession, snapshot: singleProof ?? summarySnapshot };
 }
 
 /**

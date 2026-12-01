@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -21,6 +22,7 @@ import {
   filterProtectedOverlayByAuthorizedDocs,
   getLiveProtectedUserIdentityOverlay,
   persistExplicitSessionIdentity,
+  materializeSessionIdentityPrompt,
   recordAppliedSessionIdentityProof,
   registerIdentityLaunchBinding,
   resetSessionIdentityResolverCacheForTests,
@@ -88,7 +90,17 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     config: () => {
       allowedDocIds: string[];
       authorizedSessionNames?: string[];
-      targets?: Array<{ sessionName: string; authorized: boolean; allowedDocIds?: string[] }>;
+      targets?: Array<{
+        serverId?: string;
+        sessionName: string;
+        sessionInstanceId?: string;
+        runtimeEpoch?: string;
+        actorKind?: 'owner' | 'participant';
+        actorUserId?: string | null;
+        aclEpoch?: number;
+        authorized: boolean;
+        allowedDocIds?: string[];
+      }>;
       aclEpoch?: number;
       throwError?: boolean;
     },
@@ -125,12 +137,18 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         : [];
       const reqTargets = reqTargetObjs.map((t) => t.sessionName);
       const authorizedSessionNames = state.authorizedSessionNames ?? reqTargets;
+      const effectiveAclEpoch = state.aclEpoch ?? Math.max(
+        getSharedMemoryAclEpoch(),
+        getLiveProtectedUserIdentityOverlay()?.aclEpoch ?? 0,
+      );
       const targets = state.targets ?? reqTargetObjs.map((t) => ({
+        serverId: 'srv-1',
         sessionName: t.sessionName,
         ...(t.sessionInstanceId !== undefined ? { sessionInstanceId: t.sessionInstanceId } : {}),
         ...(t.runtimeEpoch !== undefined ? { runtimeEpoch: t.runtimeEpoch } : {}),
         ...(t.actorKind !== undefined ? { actorKind: t.actorKind } : {}),
-        ...(t.actorUserId !== undefined ? { actorUserId: t.actorUserId } : {}),
+        actorUserId: t.actorUserId ?? 'owner-1',
+        aclEpoch: effectiveAclEpoch,
         authorized: authorizedSessionNames.includes(t.sessionName),
         allowedDocIds: state.allowedDocIds,
       }));
@@ -138,7 +156,7 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         allowedDocIds: state.allowedDocIds,
         authorizedSessionNames,
         targets,
-        ...(state.aclEpoch !== undefined ? { aclEpoch: state.aclEpoch } : {}),
+        aclEpoch: effectiveAclEpoch,
       }), { status: 200 });
     });
     vi.stubGlobal('fetch', fn as unknown as typeof fetch);
@@ -1552,5 +1570,533 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     expect(syncRes.changed).toBe(1);
     expect(reapplied[0]).toContain('Identical Body Secret');
     expect((runtimeA as any).resolveCurrentTurnIdentityPrompt()).toContain('Identical Body Secret');
+  });
+
+  it('Round 3 P0 1a: KimiV2Provider (default kimi-sdk registry adapter) sends protected identity when valid and drops to plain on mid-wait revocation before prompt RPC', async () => {
+    const home = makeHome('imcodes-unitb-kv2-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const { KimiV2Provider } = await import('../../src/agent/providers/kimi-v2.js');
+    const { dispatchSharedContextSend: freshDispatch } = await import('../../src/agent/transport-runtime-assembly.js');
+
+    const rec = seedStoreSession('sess-kv2', { runtimeType: 'transport', agentType: 'kimi-sdk', state: 'running' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-kv2' }),
+    };
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'KimiV2 Plain Rule', source: 'web' });
+    setLiveProtectedUserIdentityOverlay({
+      content: 'KimiV2 Plain Rule\n[CloudDoc: D1 | id=cdoc_1] KimiV2 Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-kv2']),
+    });
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'], aclEpoch: getSharedMemoryAclEpoch() }));
+    const resolved = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(resolved.prompt).toContain('KimiV2 Secret');
+    expect(resolved.snapshot.confirmedTargetAuthorization?.allowedDocIds).toEqual(['cdoc_1']);
+
+    const capturedPrompts: string[] = [];
+    let releaseNewSession: (() => void) | null = null;
+    const provider = new KimiV2Provider();
+    const fakeChild = new EventEmitter();
+    const fakeConnection = {
+      newSession: vi.fn().mockImplementation(async () => {
+        if (releaseNewSession) {
+          await new Promise<void>((resolve) => {
+            const done = resolve;
+            const prev = releaseNewSession!;
+            releaseNewSession = () => { prev(); done(); };
+          });
+        }
+        return { sessionId: `acp-kv2-${Date.now()}` };
+      }),
+      prompt: vi.fn().mockImplementation(async (params: { prompt: Array<{ type: string; text?: string }> }) => {
+        capturedPrompts.push(params.prompt[0]?.text ?? '');
+        return { stopReason: 'end_turn' };
+      }),
+    };
+    const fakeEntry = {
+      routeKey: 'kv2-route-key',
+      child: fakeChild,
+      connection: fakeConnection,
+      caps: { promptImageSupported: false, sessionResumeSupported: false, loadSessionSupported: false, sessionListSupported: false, forkSupported: false },
+      generation: 1,
+      inFlightUses: 0,
+      teardownWhenIdle: false,
+      activePresetShareDir: null,
+    };
+    (provider as any).connections.set('kv2-route-key', fakeEntry);
+    (provider as any).ensureConnected = vi.fn().mockResolvedValue({ entry: fakeEntry, connection: fakeConnection });
+
+    await provider.createSession({
+      sessionKey: 'kv2-route',
+      sessionName: 'sess-kv2',
+      cwd: home,
+      identityPrompt: resolved.prompt,
+      identityPlainPrompt: resolved.plainPrompt,
+      identityAuthSnapshot: resolved.snapshot,
+    });
+    expect(resolved.prompt).toContain('KimiV2 Secret');
+
+    // Reset providerSessionId so send() enters ensureSessionReady -> newSession await gate before prepareTurnPromptBlocks
+    const st = (provider as any).sessions.get('kv2-route');
+    st.providerSessionId = '';
+    st.systemTextInjected = false;
+
+    const liveResolve = () => materializeSessionIdentityPrompt(
+      { prompt: resolved.prompt, plainPrompt: resolved.plainPrompt, proof: resolved.snapshot },
+      resolved.snapshot,
+      { sessionName: 'sess-kv2', runtime: mockRuntime },
+    );
+
+    // Case 1 (Positive): valid auth across await delivers protected content
+    await freshDispatch(provider, 'kv2-route', {
+      userMessage: 'Positive KimiV2 turn',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    expect(capturedPrompts[0]).toContain('KimiV2 Secret');
+
+    // Case 2 (Mid-wait revocation before connection.prompt): reset session bind and block newSession
+    st.providerSessionId = '';
+    st.systemTextInjected = false;
+    let enteredNewSession!: () => void;
+    const newSessionEntered = new Promise<void>((resolve) => { enteredNewSession = resolve; });
+    let unblockNewSession!: () => void;
+    fakeConnection.newSession.mockImplementationOnce(async () => {
+      enteredNewSession();
+      await new Promise<void>((resolve) => { unblockNewSession = resolve; });
+      return { sessionId: 'acp-kv2-revoked' };
+    });
+
+    const revokedSend = freshDispatch(provider, 'kv2-route', {
+      userMessage: 'Revoked KimiV2 turn',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    await newSessionEntered;
+    invalidateSharedMemoryAcl();
+    unblockNewSession();
+    await revokedSend;
+
+    expect(capturedPrompts[1]).toContain('KimiV2 Plain Rule');
+    expect(capturedPrompts[1]).not.toContain('KimiV2 Secret');
+  });
+
+  it('Round 3 P0 1b: CodexSdkProvider re-materializes outbound payloads right before thread/start and turn/start RPCs', async () => {
+    const home = makeHome('imcodes-unitb-codex-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const { CodexSdkProvider } = await import('../../src/agent/providers/codex-sdk.js');
+    const { dispatchSharedContextSend: freshDispatch } = await import('../../src/agent/transport-runtime-assembly.js');
+
+    const rec = seedStoreSession('sess-codex', { runtimeType: 'transport', agentType: 'codex-sdk', state: 'running' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-codex' }),
+    };
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Codex Plain Rule', source: 'web' });
+    const authorizeCodex = async () => {
+      setLiveProtectedUserIdentityOverlay({
+        content: 'Codex Plain Rule\n[CloudDoc: D1 | id=cdoc_1] Codex Secret',
+        aclEpoch: getSharedMemoryAclEpoch(),
+        authorizedSessionNames: new Set(['sess-codex']),
+      });
+      mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'], aclEpoch: getSharedMemoryAclEpoch() }));
+      return resolveEffectiveIdentityPromptWithSnapshot(
+        { ...rec, runtime: mockRuntime },
+        { boundServerId: async () => 'srv-1' },
+      );
+    };
+    let resolved = await authorizeCodex();
+    expect(resolved.prompt).toContain('Codex Secret');
+
+    const liveResolve = () => materializeSessionIdentityPrompt(
+      { prompt: resolved.prompt, plainPrompt: resolved.plainPrompt, proof: resolved.snapshot },
+      resolved.snapshot,
+      { sessionName: 'sess-codex', runtime: mockRuntime },
+    );
+
+    const provider = new CodexSdkProvider();
+    (provider as any).config = {};
+    const fakeChild = { stdin: { writable: true }, exitCode: null };
+    (provider as any).normalChannel.child = fakeChild;
+    (provider as any).normalChannel.generation = 1;
+    (provider as any).refreshAppServerForLatestAuth = vi.fn().mockResolvedValue(undefined);
+    (provider as any).reconcileMcpTransportConfig = vi.fn().mockResolvedValue(undefined);
+    (provider as any).healImcodesMcpIfTransportDead = vi.fn().mockResolvedValue(undefined);
+    (provider as any).assertImcodesDelegationReady = vi.fn().mockResolvedValue(undefined);
+
+    const capturedThreadStarts: string[] = [];
+    const capturedTurnInputs: string[] = [];
+    let holdAfterThreadStart: Promise<void> | null = null;
+    (provider as any).requestOnChannel = vi.fn().mockImplementation(async (_ch: unknown, method: string, params: Record<string, any>) => {
+      if (method === 'thread/start') {
+        capturedThreadStarts.push(String(params.baseInstructions ?? ''));
+        return { thread: { id: `th-${capturedThreadStarts.length}` } };
+      }
+      if (method === 'turn/start') {
+        capturedTurnInputs.push(String(params.input?.[0]?.text ?? ''));
+        return { turn: { id: `turn-${capturedTurnInputs.length}` } };
+      }
+      return {};
+    });
+    (provider as any).prepareGeneratedImageTracking = vi.fn().mockImplementation(async () => {
+      if (holdAfterThreadStart) await holdAfterThreadStart;
+    });
+
+    await provider.createSession({
+      sessionKey: 'codex-route-1',
+      sessionName: 'sess-codex',
+      cwd: home,
+    });
+    const st = (provider as any).sessions.get('codex-route-1');
+
+    // Case 1 (Positive): authorized -> thread/start carries protected identity
+    await freshDispatch(provider, 'codex-route-1', {
+      userMessage: 'Codex positive turn',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    expect(capturedThreadStarts[0]).toContain('Codex Secret');
+    st.runningTurnId = undefined;
+
+    // Case 2 (Mid-wait revocation AFTER thread/start before turn/start): drops protected identity in turn/start
+    let enteredTracking!: () => void;
+    const trackingEntered = new Promise<void>((resolve) => { enteredTracking = resolve; });
+    let releaseTracking!: () => void;
+    holdAfterThreadStart = new Promise<void>((resolve) => { releaseTracking = resolve; });
+    (provider as any).prepareGeneratedImageTracking.mockImplementationOnce(async () => {
+      enteredTracking();
+      await holdAfterThreadStart;
+    });
+    const revokedTurnPromise = freshDispatch(provider, 'codex-route-1', {
+      userMessage: 'Codex turn revocation check',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    await trackingEntered;
+    invalidateSharedMemoryAcl();
+    releaseTracking();
+    await revokedTurnPromise;
+    expect(capturedTurnInputs[1]).toContain('Codex Plain Rule');
+    expect(capturedTurnInputs[1]).not.toContain('Codex Secret');
+    st.runningTurnId = undefined;
+
+    // Case 3 (Mid-wait revocation BEFORE thread/start): re-authorize first, pause before thread/start, revoke mid-wait
+    resolved = await authorizeCodex();
+    expect(resolved.prompt).toContain('Codex Secret');
+    st.threadId = undefined;
+    st.loaded = false;
+    holdAfterThreadStart = null;
+    let enteredReconcile!: () => void;
+    const reconcileEntered = new Promise<void>((resolve) => { enteredReconcile = resolve; });
+    let releaseReconcile!: () => void;
+    (provider as any).reconcileMcpTransportConfig.mockImplementationOnce(async () => {
+      enteredReconcile();
+      await new Promise<void>((resolve) => { releaseReconcile = resolve; });
+      return undefined;
+    });
+    const revokedThreadPromise = freshDispatch(provider, 'codex-route-1', {
+      userMessage: 'Codex new-thread revocation check',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    await reconcileEntered;
+    invalidateSharedMemoryAcl();
+    releaseReconcile();
+    await revokedThreadPromise;
+    expect(capturedThreadStarts[1]).toContain('Codex Plain Rule');
+    expect(capturedThreadStarts[1]).not.toContain('Codex Secret');
+  });
+
+  it('Round 3 P0 1c: KimiSdkProvider re-materializes _meta before newSession/loadSession RPC and prompt blocks when revoked during native session preparation', async () => {
+    const home = makeHome('imcodes-unitb-ksdk-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const { KimiSdkProvider } = await import('../../src/agent/providers/kimi-sdk.js');
+    const { dispatchSharedContextSend: freshDispatch } = await import('../../src/agent/transport-runtime-assembly.js');
+
+    const rec = seedStoreSession('sess-ksdk', { runtimeType: 'transport', agentType: 'kimi-sdk', state: 'running' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-ksdk' }),
+    };
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'KimiSdk Plain Rule', source: 'web' });
+    setLiveProtectedUserIdentityOverlay({
+      content: 'KimiSdk Plain Rule\n[CloudDoc: D1 | id=cdoc_1] KimiSdk Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-ksdk']),
+    });
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'], aclEpoch: getSharedMemoryAclEpoch() }));
+    const resolved = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(resolved.prompt).toContain('KimiSdk Secret');
+
+    const liveResolve = () => materializeSessionIdentityPrompt(
+      { prompt: resolved.prompt, plainPrompt: resolved.plainPrompt, proof: resolved.snapshot },
+      resolved.snapshot,
+      { sessionName: 'sess-ksdk', runtime: mockRuntime },
+    );
+
+    const provider = new KimiSdkProvider({
+      id: 'hermes',
+      displayName: 'TestAcpMeta',
+      supportsSystemPromptMeta: true,
+      loadFailure: 'fallback_new',
+    } as any);
+    (provider as any).config = {};
+    (provider as any).systemPromptMetaAppendSupported = true;
+    const capturedNewSessionMeta: string[] = [];
+    const capturedLoadSessionMeta: string[] = [];
+    const capturedPromptTexts: string[] = [];
+    const fakeConn = {
+      connection: {
+        writeQueue: Promise.resolve(),
+        abortController: { signal: new AbortController().signal },
+      },
+      newSession: vi.fn().mockImplementation(async (params: { _meta?: Record<string, any> }) => {
+        capturedNewSessionMeta.push(String(params._meta?.antigravity?.systemPrompt?.append ?? ''));
+        return { sessionId: `acp-ksdk-${capturedNewSessionMeta.length}` };
+      }),
+      loadSession: vi.fn().mockImplementation(async (params: { _meta?: Record<string, any> }) => {
+        capturedLoadSessionMeta.push(String(params._meta?.antigravity?.systemPrompt?.append ?? ''));
+        return {};
+      }),
+      prompt: vi.fn().mockImplementation(async (params: { prompt: Array<{ type: string; text?: string }> }) => {
+        capturedPromptTexts.push(params.prompt[0]?.text ?? '');
+        return { stopReason: 'end_turn' };
+      }),
+    };
+    (provider as any).connection = fakeConn;
+    (provider as any).initPromise = Promise.resolve();
+    (provider as any).startAgyBridge = vi.fn().mockResolvedValue(undefined);
+    (provider as any).checkSessionCompaction = vi.fn().mockResolvedValue(undefined);
+
+    const stateBase = {
+      routeId: 'ksdk-route',
+      cwd: home,
+      loaded: false,
+      modeApplied: true,
+      promptInFlight: false,
+      promptSubmittedGeneration: null,
+      activePromptAdmissions: new Map(),
+      activePromptGenerations: new Set<number>(),
+      turnGeneration: 0,
+      settledGeneration: 0,
+      replaying: false,
+      cancelled: false,
+      currentMessageId: null,
+      currentText: '',
+      toolCalls: new Map(),
+      emittedToolSignatures: new Map(),
+      lastStatusSignature: null,
+    };
+    (provider as any).sessions.set('ksdk-route', { ...stateBase });
+
+    // Case 1 (Positive): newSession._meta contains protected identity
+    await freshDispatch(provider, 'ksdk-route', {
+      userMessage: 'Positive ACP meta turn',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    expect(capturedNewSessionMeta[0]).toContain('KimiSdk Secret');
+
+    // Case 2 (Revocation during beforeNativeSessionStart before newSession RPC)
+    let enteredPrepare!: () => void;
+    const prepareEntered = new Promise<void>((resolve) => { enteredPrepare = resolve; });
+    let releasePrepare!: () => void;
+    (provider as any).sessions.set('ksdk-route', {
+      ...stateBase,
+      beforeNativeSessionStart: async () => {
+        enteredPrepare();
+        await new Promise<void>((resolve) => { releasePrepare = resolve; });
+      },
+    });
+    const revokedSend = freshDispatch(provider, 'ksdk-route', {
+      userMessage: 'Revoked ACP meta turn',
+      identityPrompt: liveResolve(),
+    }, { resolveIdentityBeforeSend: liveResolve });
+    await prepareEntered;
+    invalidateSharedMemoryAcl();
+    releasePrepare();
+    await revokedSend;
+
+    expect(capturedNewSessionMeta[1]).toContain('KimiSdk Plain Rule');
+    expect(capturedNewSessionMeta[1]).not.toContain('KimiSdk Secret');
+    expect(capturedPromptTexts[1]).not.toContain('KimiSdk Secret');
+
+    // Case 3 (loadSession meta path re-evaluates after mid-wait revocation)
+    setLiveProtectedUserIdentityOverlay({
+      content: 'KimiSdk Plain Rule\n[CloudDoc: KSDK | id=cdoc_ksdk] KimiSdk Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-ksdk']),
+    });
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_ksdk'], aclEpoch: getSharedMemoryAclEpoch() }));
+    const resolvedForLoad = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(resolvedForLoad.prompt).toContain('KimiSdk Secret');
+    const liveResolveForLoad = () => materializeSessionIdentityPrompt(
+      { prompt: resolvedForLoad.prompt, plainPrompt: resolvedForLoad.plainPrompt, proof: resolvedForLoad.snapshot },
+      resolvedForLoad.snapshot,
+      { sessionName: 'sess-ksdk', runtime: mockRuntime },
+    );
+    let enteredLoadPrepare!: () => void;
+    const loadPrepareEntered = new Promise<void>((resolve) => { enteredLoadPrepare = resolve; });
+    let releaseLoadPrepare!: () => void;
+    (provider as any).sessions.set('ksdk-route', {
+      ...stateBase,
+      acpSessionId: 'existing-acp-ksdk',
+      loaded: false,
+      beforeNativeSessionStart: async () => {
+        enteredLoadPrepare();
+        await new Promise<void>((resolve) => { releaseLoadPrepare = resolve; });
+      },
+    });
+    const revokedLoadSend = freshDispatch(provider, 'ksdk-route', {
+      userMessage: 'Revoked ACP load turn',
+      identityPrompt: liveResolveForLoad(),
+    }, { resolveIdentityBeforeSend: liveResolveForLoad });
+    await loadPrepareEntered;
+    invalidateSharedMemoryAcl();
+    releaseLoadPrepare();
+    await revokedLoadSend;
+
+    expect(capturedLoadSessionMeta[0]).toContain('KimiSdk Plain Rule');
+    expect(capturedLoadSessionMeta[0]).not.toContain('KimiSdk Secret');
+    expect(capturedPromptTexts[2]).not.toContain('KimiSdk Secret');
+  });
+
+  it('Round 3 P0 2: enforces complete per-target authorization proof without backfill and clears protected content when allowedDocIds empty or actor/instance shifts', async () => {
+    const home = makeHome('imcodes-unitb-r3p02-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const rec = seedStoreSession('sess-strict-proof', { runtimeType: 'transport' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-tok' }),
+    };
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Strict Plain\n[CloudDoc: D1 | id=cdoc_1] Strict Secret',
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: new Set(['sess-strict-proof']),
+    });
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Strict Plain', source: 'web' });
+
+    // 1. Complete strict confirmation -> succeeds and records confirmedTargetAuthorization
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_1'] }));
+    const ok = await resolveEffectiveIdentityPromptWithSnapshot(
+      { name: 'sess-strict-proof', sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(ok.prompt).toContain('Strict Secret');
+    expect(ok.snapshot.confirmedTargetAuthorization).toMatchObject({
+      serverId: 'srv-1',
+      sessionName: 'sess-strict-proof',
+      sessionInstanceId: rec.sessionInstanceId,
+      runtimeEpoch: rec.runtimeEpoch,
+      actorKind: 'owner',
+      actorUserId: 'owner-1',
+      allowedDocIds: ['cdoc_1'],
+    });
+
+    // 2. Omitting actorKind / actorUserId / target allowedDocIds / serverId / aclEpoch OR empty target allowedDocIds: [] -> plain only!
+    const incompleteVariants: Array<Parameters<typeof mockBatchAuthFetch>[0]> = [
+      () => ({
+        allowedDocIds: ['cdoc_1'],
+        targets: [{
+          serverId: 'srv-1',
+          sessionName: 'sess-strict-proof',
+          sessionInstanceId: rec.sessionInstanceId,
+          runtimeEpoch: rec.runtimeEpoch,
+          actorUserId: 'owner-1',
+          aclEpoch: getSharedMemoryAclEpoch(),
+          authorized: true,
+          allowedDocIds: ['cdoc_1'],
+        }],
+      }),
+      () => ({
+        allowedDocIds: ['cdoc_1'],
+        targets: [{
+          serverId: 'srv-1',
+          sessionName: 'sess-strict-proof',
+          sessionInstanceId: rec.sessionInstanceId,
+          runtimeEpoch: rec.runtimeEpoch,
+          actorKind: 'owner',
+          aclEpoch: getSharedMemoryAclEpoch(),
+          authorized: true,
+          allowedDocIds: ['cdoc_1'],
+        }],
+      }),
+      () => ({
+        allowedDocIds: ['cdoc_1'],
+        targets: [{
+          serverId: 'srv-1',
+          sessionName: 'sess-strict-proof',
+          sessionInstanceId: rec.sessionInstanceId,
+          runtimeEpoch: rec.runtimeEpoch,
+          actorKind: 'owner',
+          actorUserId: 'owner-1',
+          aclEpoch: getSharedMemoryAclEpoch(),
+          authorized: true,
+        }],
+      }),
+      () => ({
+        allowedDocIds: ['cdoc_1'],
+        targets: [{
+          serverId: 'srv-1',
+          sessionName: 'sess-strict-proof',
+          sessionInstanceId: rec.sessionInstanceId,
+          runtimeEpoch: rec.runtimeEpoch,
+          actorKind: 'owner',
+          actorUserId: 'owner-1',
+          aclEpoch: getSharedMemoryAclEpoch(),
+          authorized: true,
+          allowedDocIds: [],
+        }],
+      }),
+    ];
+    for (const variant of incompleteVariants) {
+      mockBatchAuthFetch(variant);
+      const res = await resolveEffectiveIdentityPromptWithSnapshot(
+        { name: 'sess-strict-proof', sessionInstanceId: rec.sessionInstanceId, runtimeEpoch: rec.runtimeEpoch, runtime: mockRuntime },
+        { boundServerId: async () => 'srv-1' },
+      );
+      expect(res.prompt).toContain('Strict Plain');
+      expect(res.prompt).not.toContain('Strict Secret');
+      expect(res.snapshot.confirmedTargetAuthorization).toBeUndefined();
+    }
+
+    // 3. Instance swap between resolve and final materialization fails closed even with complete proof!
+    upsertSession({ ...rec, sessionInstanceId: 'inst-replaced' });
+    const afterInstanceSwap = enforceCurrentAuthorizationOnPrompt(ok, ok.snapshot, {
+      sessionName: 'sess-strict-proof',
+      sessionInstanceId: 'inst-replaced',
+      runtimeEpoch: rec.runtimeEpoch,
+      runtime: mockRuntime,
+    });
+    expect(afterInstanceSwap).toContain('Strict Plain');
+    expect(afterInstanceSwap).not.toContain('Strict Secret');
   });
 });

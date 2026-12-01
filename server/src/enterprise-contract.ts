@@ -147,19 +147,21 @@ export interface EnterpriseIdentityTargetAuthorizationContext {
 }
 
 export interface EnterpriseIdentityAuthorizedTargetEntry {
+  serverId: string;
   sessionName: string;
-  sessionInstanceId?: string;
-  runtimeEpoch?: string;
-  actorKind?: 'owner' | 'participant';
-  actorUserId?: string | null;
-  allowedDocIds?: string[];
+  sessionInstanceId: string;
+  runtimeEpoch: string;
+  actorKind: 'owner' | 'participant';
+  actorUserId: string;
+  aclEpoch: number;
+  allowedDocIds: string[];
 }
 
 export interface EnterpriseIdentityTargetAuthorizationResult {
-  authorizedSessionNames: string[];
-  authorizedTargets?: EnterpriseIdentityAuthorizedTargetEntry[];
-  allowedDocIdsBySession?: Record<string, string[]>;
+  authorizedTargets: EnterpriseIdentityAuthorizedTargetEntry[];
   aclEpoch?: number;
+  /** Informational only; ignored for target authorization when explicit authorizedTargets is evaluated. */
+  authorizedSessionNames?: string[];
 }
 
 export interface EnterpriseSchemaCompat {

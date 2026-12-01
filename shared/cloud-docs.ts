@@ -1277,13 +1277,15 @@ export interface CloudDocIdentityAuthorizationRequest {
 }
 
 export interface CloudDocIdentityTargetAuthorizationResult {
+  serverId?: string;
   sessionName: string;
   sessionInstanceId?: string;
   runtimeEpoch?: string;
   actorKind?: 'owner' | 'participant';
   actorUserId?: string | null;
+  aclEpoch?: number;
   authorized: boolean;
-  allowedDocIds?: string[];
+  allowedDocIds: string[];
 }
 
 export interface CloudDocIdentityAuthorizationResponse {

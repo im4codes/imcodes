@@ -14,7 +14,7 @@ import {
 } from '../agy-incognito-isolation.js';
 import { inIncognitoContext, setSessionIncognito } from '../../../shared/session-incognito-context.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
-import { getTurnPayloadSystemPromptRebuilder } from '../transport-runtime-assembly.js';
+import { getTurnPayloadSystemPromptRebuilder, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 
 const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
 /**
@@ -3198,10 +3198,9 @@ export class KimiSdkProvider implements TransportProvider {
     state.promptSubmittedGeneration = null;
     (state.activePromptGenerations ??= new Set()).add(generation);
     try {
-      const sessionSystemText = getProviderSystemTextParts(payload).sessionSystemText;
-      const sessionContractKey = sessionSystemContractKey(sessionSystemText);
+      const resolveSessionSystemText = () => getProviderSystemTextParts(rematerializeOutboundPayload(payload)).sessionSystemText;
       await this.ensureSessionReady(sessionId, state, {
-        sessionSystemText,
+        resolveSessionSystemText,
         syncMetaOnLoaded: true,
         expectedGeneration: generation,
       });
@@ -3486,10 +3485,16 @@ export class KimiSdkProvider implements TransportProvider {
     state: KimiSdkSessionState,
     sessionSystemOptions?: {
       sessionSystemText?: string;
+      resolveSessionSystemText?: () => string | undefined;
       syncMetaOnLoaded?: boolean;
       expectedGeneration?: number;
     },
   ): Promise<void> {
+    const resolveFreshSystemText = (): string | undefined => (
+      sessionSystemOptions?.resolveSessionSystemText
+        ? sessionSystemOptions.resolveSessionSystemText()
+        : sessionSystemOptions?.sessionSystemText
+    )?.trim() || undefined;
     const expectedGeneration = sessionSystemOptions?.expectedGeneration;
     if (state.isolatedDisposeInFlight) {
       await state.isolatedDisposeInFlight;
@@ -3607,23 +3612,32 @@ export class KimiSdkProvider implements TransportProvider {
                 reconcilePersistedAgyWorkspace(effectiveHomeDir, state.acpSessionId, state.cwd);
               }
               const useMeta = this.supportsSystemPromptMetaForState(state);
-              const trimmedSystemText = sessionSystemOptions?.sessionSystemText?.trim() || undefined;
-              const plan = useMeta
-                ? resolveAgyResumeSystemPromptMeta({
-                    persistedPrompt: effectiveHomeDir
-                      ? readPersistedAgySystemPrompt(effectiveHomeDir, state.acpSessionId)
-                      : null,
-                    trimmedSystemText,
-                    hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
-                    activeSlotBOverride: state.agySlotBIdentityOverride,
-                  })
-                : undefined;
-              const metaToSend = plan?.metaToSend;
-              await this.resumeOrLoadAcpSession(sessionId, state, connection, metaToSend, expectedGeneration);
-              if (plan) {
-                state.sessionSystemTextInjected = plan.nextInjectedKey;
-                state.sessionSystemTextMetaDelivered = plan.nextMetaDelivered;
-                state.agySlotBIdentityOverride = plan.nextSlotBOverride;
+              const persistedPrompt = effectiveHomeDir
+                ? readPersistedAgySystemPrompt(effectiveHomeDir, state.acpSessionId)
+                : null;
+              let appliedPlan: ReturnType<typeof resolveAgyResumeSystemPromptMeta> | undefined;
+              await this.resumeOrLoadAcpSession(
+                sessionId,
+                state,
+                connection,
+                useMeta
+                  ? () => {
+                      const plan = resolveAgyResumeSystemPromptMeta({
+                        persistedPrompt,
+                        trimmedSystemText: resolveFreshSystemText(),
+                        hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
+                        activeSlotBOverride: state.agySlotBIdentityOverride,
+                      });
+                      appliedPlan = plan;
+                      return plan.metaToSend;
+                    }
+                  : undefined,
+                expectedGeneration,
+              );
+              if (appliedPlan) {
+                state.sessionSystemTextInjected = appliedPlan.nextInjectedKey;
+                state.sessionSystemTextMetaDelivered = appliedPlan.nextMetaDelivered;
+                state.agySlotBIdentityOverride = appliedPlan.nextSlotBOverride;
               }
             } catch (err) {
               if (isWorkerSpawnMissingExecutableError(err)) throw err;
@@ -3640,10 +3654,10 @@ export class KimiSdkProvider implements TransportProvider {
               );
               this.releaseAcpRoute(state.acpSessionId, state.routeId);
               state.acpSessionId = undefined;
-              await this.createFreshAcpSession(sessionId, state, sessionSystemOptions?.sessionSystemText, expectedGeneration);
+              await this.createFreshAcpSession(sessionId, state, resolveFreshSystemText, expectedGeneration);
             }
           } else {
-            await this.createFreshAcpSession(sessionId, state, sessionSystemOptions?.sessionSystemText, expectedGeneration);
+            await this.createFreshAcpSession(sessionId, state, resolveFreshSystemText, expectedGeneration);
           }
         } else if (
           sessionSystemOptions?.syncMetaOnLoaded
@@ -3655,25 +3669,41 @@ export class KimiSdkProvider implements TransportProvider {
           && state.promptSubmittedGeneration === null
           && (state.activePromptGenerations?.size ?? 0) <= 1
         ) {
-          const trimmedSystemText = sessionSystemOptions.sessionSystemText?.trim() || undefined;
-          const targetKey = sessionSystemContractKey(trimmedSystemText);
+          const initialTrimmedText = resolveFreshSystemText();
+          const targetKey = sessionSystemContractKey(initialTrimmedText);
           const needsSetOrRefresh = targetKey !== undefined && state.sessionSystemTextInjected !== targetKey;
           const needsClear = targetKey === undefined && Boolean(state.sessionSystemTextMetaDelivered);
           if (needsSetOrRefresh || needsClear) {
-            const plan = resolveAgyResumeSystemPromptMeta({
-              persistedPrompt: this.id === AGY_SDK_PROVIDER_ID && state.acpSessionId && !state.incognito
-                ? readPersistedAgySystemPrompt(this.resolveEffectiveHomeDir(state), state.acpSessionId)
-                : null,
-              trimmedSystemText,
+            const persistedPrompt = this.id === AGY_SDK_PROVIDER_ID && state.acpSessionId && !state.incognito
+              ? readPersistedAgySystemPrompt(this.resolveEffectiveHomeDir(state), state.acpSessionId)
+              : null;
+            const initialPlan = resolveAgyResumeSystemPromptMeta({
+              persistedPrompt,
+              trimmedSystemText: initialTrimmedText,
               hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
               activeSlotBOverride: state.agySlotBIdentityOverride,
             });
-            if (plan.shouldSendMeta) {
-              await this.resumeOrLoadAcpSession(sessionId, state, connection, plan.metaToSend, expectedGeneration);
+            let sentPlan = initialPlan;
+            if (initialPlan.shouldSendMeta) {
+              await this.resumeOrLoadAcpSession(
+                sessionId,
+                state,
+                connection,
+                () => {
+                  sentPlan = resolveAgyResumeSystemPromptMeta({
+                    persistedPrompt,
+                    trimmedSystemText: resolveFreshSystemText(),
+                    hasDeliveredMeta: Boolean(state.sessionSystemTextMetaDelivered),
+                    activeSlotBOverride: state.agySlotBIdentityOverride,
+                  });
+                  return sentPlan.metaToSend;
+                },
+                expectedGeneration,
+              );
             }
-            state.sessionSystemTextInjected = plan.nextInjectedKey;
-            state.sessionSystemTextMetaDelivered = plan.nextMetaDelivered;
-            state.agySlotBIdentityOverride = plan.nextSlotBOverride;
+            state.sessionSystemTextInjected = sentPlan.nextInjectedKey;
+            state.sessionSystemTextMetaDelivered = sentPlan.nextMetaDelivered;
+            state.agySlotBIdentityOverride = sentPlan.nextSlotBOverride;
           }
         }
 
@@ -3828,7 +3858,7 @@ export class KimiSdkProvider implements TransportProvider {
     sessionId: string,
     state: KimiSdkSessionState,
     connection: AcpClientConnection,
-    metaSystemText?: string,
+    metaSystemTextOrResolver?: string | (() => string | undefined),
     expectedGeneration?: number,
   ): Promise<void> {
     const loader = this.profile.resumeWithoutReplay
@@ -3847,12 +3877,17 @@ export class KimiSdkProvider implements TransportProvider {
     state.replaying = true;
     let loadResult: LoadSessionResponse | void;
     try {
-      loadResult = await this.runAcpRpcWithTimeout(rpcLabel, sessionTimeoutMs, rpcPhase, () => loader.call(connection, {
-        sessionId: state.acpSessionId!,
-        cwd: state.cwd,
-        mcpServers: this.mcpServersForState(state),
-        ...(metaSystemText !== undefined ? { _meta: buildSystemPromptAppendMeta(metaSystemText) } : {}),
-      }));
+      loadResult = await this.runAcpRpcWithTimeout(rpcLabel, sessionTimeoutMs, rpcPhase, () => {
+        const metaSystemText = typeof metaSystemTextOrResolver === 'function'
+          ? metaSystemTextOrResolver()
+          : metaSystemTextOrResolver;
+        return loader.call(connection, {
+          sessionId: state.acpSessionId!,
+          cwd: state.cwd,
+          mcpServers: this.mcpServersForState(state),
+          ...(metaSystemText !== undefined ? { _meta: buildSystemPromptAppendMeta(metaSystemText) } : {}),
+        });
+      });
       if (state.wireOrderTail) {
         const tailOutcome = await withTimeoutOutcome(state.wireOrderTail, sessionTimeoutMs);
         if (tailOutcome.timedOut) {
@@ -3872,14 +3907,14 @@ export class KimiSdkProvider implements TransportProvider {
   private async createFreshAcpSession(
     sessionId: string,
     state: KimiSdkSessionState,
-    sessionSystemText?: string,
+    sessionSystemTextOrResolver?: string | (() => string | undefined),
     expectedGeneration?: number,
   ): Promise<void> {
     this.assertCurrentSession(sessionId, state, undefined, expectedGeneration);
     state.hibernatedByImcodes = undefined;
     const connection = this.connectionForState(state)!;
     const useMeta = this.supportsSystemPromptMetaForState(state);
-    const trimmedSystemText = useMeta ? sessionSystemText?.trim() || undefined : undefined;
+    let sentTrimmedSystemText: string | undefined;
     const sessionTimeoutMs = this.resolveSessionRpcTimeoutMs();
     let result: NewSessionResponse;
     try {
@@ -3887,11 +3922,17 @@ export class KimiSdkProvider implements TransportProvider {
         `${this.profile.displayName} ACP newSession`,
         sessionTimeoutMs,
         ACP_ERROR_PHASE.NEW_SESSION,
-        () => connection.newSession({
-          cwd: state.cwd,
-          mcpServers: this.mcpServersForState(state),
-          ...(trimmedSystemText ? { _meta: buildSystemPromptAppendMeta(trimmedSystemText) } : {}),
-        }),
+        () => {
+          const rawSystemText = typeof sessionSystemTextOrResolver === 'function'
+            ? sessionSystemTextOrResolver()
+            : sessionSystemTextOrResolver;
+          sentTrimmedSystemText = useMeta ? rawSystemText?.trim() || undefined : undefined;
+          return connection.newSession({
+            cwd: state.cwd,
+            mcpServers: this.mcpServersForState(state),
+            ...(sentTrimmedSystemText ? { _meta: buildSystemPromptAppendMeta(sentTrimmedSystemText) } : {}),
+          });
+        },
       );
     } catch (error) {
       // Even a clean RPC rejection need not mean the upstream did not persist
@@ -3923,8 +3964,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.loaded = true;
     state.sessionLoadEpoch++;
     state.modeApplied = false;
-    state.sessionSystemTextInjected = trimmedSystemText ? sessionSystemContractKey(trimmedSystemText) : undefined;
-    state.sessionSystemTextMetaDelivered = Boolean(trimmedSystemText);
+    state.sessionSystemTextInjected = sentTrimmedSystemText ? sessionSystemContractKey(sentTrimmedSystemText) : undefined;
+    state.sessionSystemTextMetaDelivered = Boolean(sentTrimmedSystemText);
     state.agySlotBIdentityOverride = undefined;
     state.agyContextUsageMetaSeeded = false;
     this.registerAcpRoute(state.acpSessionId, sessionId);

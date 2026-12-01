@@ -85,6 +85,7 @@ import { filterAcpJsonLines } from './acp-json-filter.js';
 import { acpPlanEntriesToInput } from './acp-plan.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
+import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
 import { sessionSystemContractKey, shouldInjectSessionSystemContract } from '../session-system-contract.js';
 import {
@@ -1826,11 +1827,22 @@ export class KimiV2Provider implements TransportProvider {
       const cwd = normalizeTransportCwd(canonicalizeTransportCwd(config.cwd)) || process.cwd();
       const mcpServers = getDefaultAcpMcpServers(config);
       let effectiveIdentityPrompt = config.identityPrompt;
-      if (config.identityAuthSnapshot) {
-        const { isIdentityAuthorizationSnapshotCurrent } = await import('../../daemon/session-identity-resolver.js');
-        if (!isIdentityAuthorizationSnapshotCurrent(config.identityAuthSnapshot)) {
-          effectiveIdentityPrompt = config.identityPlainPrompt;
-        }
+      if (config.identityAuthSnapshot || config.identityPlainPrompt !== undefined) {
+        const { materializeSessionIdentityPrompt } = await import('../../daemon/session-identity-resolver.js');
+        effectiveIdentityPrompt = materializeSessionIdentityPrompt(
+          {
+            prompt: config.identityPrompt,
+            plainPrompt: config.identityPlainPrompt,
+            proof: config.identityAuthSnapshot ?? null,
+          },
+          config.identityAuthSnapshot ?? null,
+          {
+            sessionName: config.sessionName,
+            sessionInstanceId: config.sessionInstanceId,
+            runtimeEpoch: config.runtimeEpoch,
+            ...(config.identityLaunchToken ? { launchToken: config.identityLaunchToken } : {}),
+          },
+        );
       }
       const systemParts = getProviderSystemTextParts({
         userMessage: '',
@@ -2194,6 +2206,7 @@ export class KimiV2Provider implements TransportProvider {
       throw new Error(`Session ${sessionId} already has an in-flight turn`);
     }
 
+    const originalPayload = typeof payload === 'string' ? undefined : payload;
     const normalized = normalizeProviderPayload(payload, attachments, extraSystemPrompt);
     const isCompact = typeof normalized.userMessage === 'string'
       && isSessionControlCommandText(normalized.userMessage, 'compact');
@@ -2250,7 +2263,10 @@ export class KimiV2Provider implements TransportProvider {
       }
 
       turn.wireSlot = this.reserveWireSlot(entry);
-      const contentBlocks = this.prepareTurnPromptBlocks(state, entry, normalized, attachments, isCompact);
+      const outboundPayload = originalPayload
+        ? rematerializeOutboundPayload(originalPayload)
+        : normalized;
+      const contentBlocks = this.prepareTurnPromptBlocks(state, entry, outboundPayload, attachments, isCompact);
       const capturedChild = entry.child;
       if (!capturedChild) {
         throw new Error('kimi acp child process unavailable at prompt boundary');

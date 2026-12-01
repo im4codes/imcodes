@@ -256,13 +256,16 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
       schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
       registerRoutes: () => {},
       authorizeSessionIdentityTargets: async (_db, ctx) => ({
+        aclEpoch: 1,
         authorizedSessionNames: ctx.targets.map((t) => t.sessionName),
         authorizedTargets: ctx.targets.map((t) => ({
+          serverId: ctx.serverId,
           sessionName: t.sessionName,
           sessionInstanceId: t.sessionInstanceId,
           runtimeEpoch: t.runtimeEpoch,
           actorKind: t.actorKind,
-          actorUserId: t.actorUserId,
+          actorUserId: t.actorUserId ?? ctx.actorUserId,
+          aclEpoch: 1,
           allowedDocIds: [...ctx.docIds],
         })),
       }),
@@ -344,11 +347,13 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
         authorizedTargets: ctx.targets
           .filter((t) => t.sessionName === 'sess-allowed')
           .map((t) => ({
+            serverId: ctx.serverId,
             sessionName: t.sessionName,
             sessionInstanceId: t.sessionInstanceId,
             runtimeEpoch: t.runtimeEpoch,
             actorKind: t.actorKind,
-            actorUserId: t.actorUserId,
+            actorUserId: t.actorUserId ?? ctx.actorUserId,
+            aclEpoch: 7,
             allowedDocIds: ['cdoc_1', 'cdoc_unowned_override'],
           })),
         aclEpoch: 7,
@@ -412,15 +417,18 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
     expect(body.authorizedSessionNames).toEqual(['sess-allowed']);
     expect(body.targets).toEqual([
       {
+        serverId: 'srv-full',
         sessionName: 'sess-allowed',
         sessionInstanceId: 'inst-allowed',
         runtimeEpoch: 'epoch-allowed',
         actorKind: 'owner',
         actorUserId: 'owner-1',
+        aclEpoch: 7,
         authorized: true,
         allowedDocIds: ['cdoc_1'],
       },
       {
+        serverId: 'srv-full',
         sessionName: 'sess-denied',
         sessionInstanceId: 'inst-denied',
         runtimeEpoch: 'epoch-denied',
@@ -430,11 +438,13 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
         allowedDocIds: [],
       },
       {
+        serverId: 'srv-full',
         sessionName: 'sess-allowed',
         authorized: false,
         allowedDocIds: [],
       },
       {
+        serverId: 'srv-full',
         sessionName: 'sess-allowed',
         sessionInstanceId: 'inst-spoof',
         runtimeEpoch: 'epoch-spoof',
@@ -492,11 +502,13 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
       authorizeSessionIdentityTargets: async (_db, ctx) => ({
         authorizedSessionNames: ctx.targets.map((t) => t.sessionName),
         authorizedTargets: ctx.targets.map((t) => ({
+          serverId: ctx.serverId,
           sessionName: t.sessionName,
           sessionInstanceId: t.sessionInstanceId,
           runtimeEpoch: t.runtimeEpoch,
           actorKind: t.actorKind,
-          actorUserId: t.actorUserId,
+          actorUserId: t.actorUserId ?? ctx.actorUserId,
+          aclEpoch: 11,
           allowedDocIds: [...ctx.docIds],
         })),
         aclEpoch: 11,
@@ -559,12 +571,132 @@ describe('POST /api/cloud-docs/identity-authorizations (P0 3 & P0 6)', () => {
     expect(aggregated!.authorizedSessionNames).toHaveLength(600);
     expect(aggregated!.targets).toHaveLength(600);
     expect(aggregated!.targets?.[599]).toMatchObject({
+      serverId: 'srv-full',
       sessionName: 'sess_599',
       sessionInstanceId: 'inst_599',
       runtimeEpoch: 'epoch_599',
+      actorKind: 'owner',
+      actorUserId: 'owner-1',
+      aclEpoch: 11,
       authorized: true,
     });
     expect(aggregated!.targets?.[599]?.allowedDocIds).toContain('cdoc_scale_1099');
     expect(elapsedMs).toBeLessThan(5_000);
+  });
+
+  it('rejects partial/unconfirmed plugin or wire responses without request or global backfill (Round 3 P0 2)', async () => {
+    const { db, docs } = createIdentityAuthTestDb();
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    addDoc(docs, 'cdoc_1', 'owner-1');
+    const targetInput = {
+      sessionName: 'sess-strict',
+      sessionInstanceId: 'inst-strict',
+      runtimeEpoch: 'epoch-strict',
+      actorKind: 'owner' as const,
+      actorUserId: 'owner-1',
+    };
+
+    // 1. Plugin returning ONLY authorizedSessionNames without authorizedTargets -> fail closed
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'legacy-names-only-plugin',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
+      registerRoutes: () => {},
+      authorizeSessionIdentityTargets: async () => ({
+        authorizedSessionNames: ['sess-strict'],
+        aclEpoch: 3,
+      } as unknown as Awaited<ReturnType<NonNullable<EnterpriseServerPlugin['authorizeSessionIdentityTargets']>>>),
+    });
+    const namesOnlyRes = await app.request('/api/cloud-docs/identity-authorizations', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ docIds: ['cdoc_1'], targets: [targetInput] }),
+    }, env);
+    expect(namesOnlyRes.status).toBe(200);
+    const namesOnlyBody = await namesOnlyRes.json() as { authorizedSessionNames: string[]; targets: Array<{ authorized: boolean; allowedDocIds: string[] }> };
+    expect(namesOnlyBody.authorizedSessionNames).toEqual([]);
+    expect(namesOnlyBody.targets[0]?.authorized).toBe(false);
+    expect(namesOnlyBody.targets[0]?.allowedDocIds).toEqual([]);
+
+    // 2. Plugin omitting actorKind / actorUserId / allowedDocIds / serverId -> fail closed (no request backfill)
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'partial-target-plugin',
+      schemaCompat: { minRequiredEeMigration: 1, maxSupportedEeMigration: 1 },
+      registerRoutes: () => {},
+      authorizeSessionIdentityTargets: async () => ({
+        aclEpoch: 4,
+        authorizedSessionNames: ['sess-strict'],
+        authorizedTargets: [{
+          serverId: 'srv-full',
+          sessionName: 'sess-strict',
+          sessionInstanceId: 'inst-strict',
+          runtimeEpoch: 'epoch-strict',
+          // missing actorKind / actorUserId / aclEpoch / allowedDocIds
+        } as unknown as NonNullable<Awaited<ReturnType<NonNullable<EnterpriseServerPlugin['authorizeSessionIdentityTargets']>>>>['authorizedTargets'][number]],
+      }),
+    });
+    const partialPluginRes = await app.request('/api/cloud-docs/identity-authorizations', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ docIds: ['cdoc_1'], targets: [targetInput] }),
+    }, env);
+    const partialPluginBody = await partialPluginRes.json() as { authorizedSessionNames: string[]; targets: Array<{ authorized: boolean; allowedDocIds: string[] }> };
+    expect(partialPluginBody.authorizedSessionNames).toEqual([]);
+    expect(partialPluginBody.targets[0]?.authorized).toBe(false);
+
+    // 3. Client strictly rejects wire responses missing actorKind, actorUserId, serverId, aclEpoch, or target allowedDocIds
+    const badPayloads = [
+      {
+        // missing actorKind
+        allowedDocIds: ['cdoc_1'],
+        authorizedSessionNames: ['sess-strict'],
+        aclEpoch: 5,
+        targets: [{ serverId: 'srv-full', sessionName: 'sess-strict', sessionInstanceId: 'inst-strict', runtimeEpoch: 'epoch-strict', actorUserId: 'owner-1', aclEpoch: 5, authorized: true, allowedDocIds: ['cdoc_1'] }],
+      },
+      {
+        // missing actorUserId even on owner
+        allowedDocIds: ['cdoc_1'],
+        authorizedSessionNames: ['sess-strict'],
+        aclEpoch: 5,
+        targets: [{ serverId: 'srv-full', sessionName: 'sess-strict', sessionInstanceId: 'inst-strict', runtimeEpoch: 'epoch-strict', actorKind: 'owner', aclEpoch: 5, authorized: true, allowedDocIds: ['cdoc_1'] }],
+      },
+      {
+        // missing entry.allowedDocIds (must not backfill from global allowedDocIds)
+        allowedDocIds: ['cdoc_1'],
+        authorizedSessionNames: ['sess-strict'],
+        aclEpoch: 5,
+        targets: [{ serverId: 'srv-full', sessionName: 'sess-strict', sessionInstanceId: 'inst-strict', runtimeEpoch: 'epoch-strict', actorKind: 'owner', actorUserId: 'owner-1', aclEpoch: 5, authorized: true }],
+      },
+      {
+        // missing serverId
+        allowedDocIds: ['cdoc_1'],
+        authorizedSessionNames: ['sess-strict'],
+        aclEpoch: 5,
+        targets: [{ sessionName: 'sess-strict', sessionInstanceId: 'inst-strict', runtimeEpoch: 'epoch-strict', actorKind: 'owner', actorUserId: 'owner-1', aclEpoch: 5, authorized: true, allowedDocIds: ['cdoc_1'] }],
+      },
+    ];
+    for (const payload of badPayloads) {
+      const clientRes = await fetchCloudDocIdentityAuthorizations(
+        {
+          serverUrl: 'https://cloud.example.test',
+          serverId: 'srv-full',
+          token: 'full-tok',
+          fetchImpl: (async () => new Response(JSON.stringify(payload), { status: 200 })) as typeof fetch,
+        },
+        { docIds: ['cdoc_1'], targets: [targetInput] },
+      );
+      expect(clientRes).not.toBeNull();
+      expect(clientRes!.authorizedSessionNames).toEqual([]);
+      expect(clientRes!.targets?.[0]?.authorized).toBe(false);
+      expect(clientRes!.targets?.[0]?.allowedDocIds).toEqual([]);
+    }
   });
 });
