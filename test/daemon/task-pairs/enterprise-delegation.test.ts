@@ -24,6 +24,7 @@ import {
   buildEnterpriseDelegationPairCreateEventId,
 } from '../../../shared/enterprise-delegation.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../../shared/memory-mcp-contracts.js';
+import { TASK_PAIR_MCP_DELIVERY_EVENT } from '../../../shared/task-pair.js';
 
 const PROJECT = 'ee-delegation-proj';
 const BRAIN = 'deck_ee_deleg_brain';
@@ -389,6 +390,140 @@ describe('Enterprise delegation daemon handler & TaskPairStore.getEventById PK l
       expect(sentBriefTargets).toEqual([EXEC, AUD, AUD]);
       expect(sentFrames).toHaveLength(1);
       store3.close();
+    } finally {
+      if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+    }
+  });
+
+  it('serializes concurrent retries per requestEventId, blocks stale failed->sent regressions in SQLite, and preserves settled state across reopen', async () => {
+    const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    const base = mkdtempSync(join(tmpdir(), 'imcodes-ee-deleg-conc-'));
+    dirs.push(base);
+    const dbPath = join(base, 'task-pairs.sqlite');
+    const store1 = new TaskPairStore(dbPath);
+    setTaskPairStoreForTests(store1);
+
+    const brainSess = session(BRAIN, 'brain', 'idle', base);
+    const execSess = session(EXEC, 'w1', 'idle', base);
+    const audSess = session(AUD, 'w2', 'idle', base);
+    const sessions = [brainSess, execSess, audSess];
+    for (const s of sessions) upsertSession(s);
+
+    const sentBriefTargets: string[] = [];
+    let failAuditorAttempt = true;
+    let blockFirstRetry = false;
+    let auditorRetryEntered!: () => void;
+    const onAuditorRetryEntered = new Promise<void>((resolve) => {
+      auditorRetryEntered = resolve;
+    });
+    let releaseFirstRetry!: () => void;
+    const firstRetryGate = new Promise<void>((resolve) => {
+      releaseFirstRetry = resolve;
+    });
+
+    setPairDeps({
+      baseDir: base,
+      sessions,
+      send: async (target) => {
+        sentBriefTargets.push(target);
+        if (target === AUD && failAuditorAttempt) {
+          failAuditorAttempt = false;
+          throw new Error('initial auditor failure');
+        }
+        if (target === AUD && blockFirstRetry) {
+          blockFirstRetry = false;
+          auditorRetryEntered();
+          await firstRetryGate;
+        }
+      },
+    });
+
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const serverLink = { send: (msg: Record<string, unknown>) => sentFrames.push(msg) };
+    const dispatchId = 'disp-concurrent-retry-1';
+    const expectedEventId = buildEnterpriseDelegationPairCreateEventId(PROJECT, dispatchId);
+    const delegationCmd = {
+      type: ENTERPRISE_DELEGATION_MSG.DELEGATION,
+      sessionName: BRAIN,
+      delegation: {
+        dispatchId,
+        title: 'Concurrent brief retry serialization',
+        brief: '- [ ][ ] 1. Serialize concurrent retries',
+        executor: EXEC,
+        auditor: AUD,
+        workspace: 'dir',
+      },
+    };
+    const handlerDeps = {
+      listSessions: () => sessions,
+      hasRuntime: () => true,
+      projectBrainSession: () => BRAIN,
+      isTaskPairsAvailable: () => true,
+    };
+
+    try {
+      // 1. Initial dispatch leaves auditor in failed state
+      const initial = await handleEnterpriseDelegation(delegationCmd, serverLink, handlerDeps);
+      expect(initial.ok).toBe(true);
+      if (!initial.ok) throw new Error('expected ok');
+      expect(sentBriefTargets).toEqual([EXEC, AUD]);
+      expect(store1.getEventById(`${expectedEventId}:delivery:executor`)?.attrs.status).toBe('sent');
+      expect(store1.getEventById(`${expectedEventId}:delivery:auditor`)?.attrs.status).toBe('failed');
+
+      // 2. Interleaved concurrent replays for the same dispatch:
+      //    Replay 1 pauses on AUD send while Replay 2 starts concurrently.
+      //    Replay 2 MUST block behind runExclusive and skip AUD once Replay 1 marks it sent.
+      blockFirstRetry = true;
+      sentFrames.length = 0;
+      const replay1Promise = handleEnterpriseDelegation(delegationCmd, serverLink, handlerDeps);
+      await onAuditorRetryEntered;
+
+      const replay2Promise = handleEnterpriseDelegation(delegationCmd, serverLink, handlerDeps);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(sentBriefTargets).toEqual([EXEC, AUD, AUD]);
+
+      releaseFirstRetry();
+      const [replay1Res, replay2Res] = await Promise.all([replay1Promise, replay2Promise]);
+      expect(replay1Res.ok).toBe(true);
+      expect(replay2Res.ok).toBe(true);
+      expect(sentBriefTargets).toEqual([EXEC, AUD, AUD]);
+      expect(sentFrames).toHaveLength(2);
+      expect(store1.getEventById(`${expectedEventId}:delivery:auditor`)?.attrs.status).toBe('sent');
+
+      // 3. Stale failed update MUST be rejected by monotonic DB guard once settled
+      const regressed = store1.upsertEvent(
+        {
+          id: `${expectedEventId}:delivery:auditor`,
+          project: PROJECT,
+          taskId: initial.taskId,
+          writer: 'daemon',
+          role: 'auditor',
+          verb: TASK_PAIR_MCP_DELIVERY_EVENT,
+          attrs: { requestEventId: expectedEventId, role: 'auditor', target: AUD, status: 'failed' },
+          effect: 'failed',
+          unusual: true,
+          source: 'mcp',
+          at: Date.now() + 50,
+        },
+        { unlessExistingEffects: ['sent', 'queued', 'skipped_pending'] },
+      );
+      expect(regressed).toBe(false);
+      expect(store1.getEventById(`${expectedEventId}:delivery:auditor`)?.attrs.status).toBe('sent');
+
+      // 4. Reopen SQLite and replay again: receipt emitted cleanly, zero extra brief sends
+      store1.close();
+      const store2 = new TaskPairStore(dbPath);
+      setTaskPairStoreForTests(store2);
+      sentFrames.length = 0;
+
+      const afterReopen = await handleEnterpriseDelegation(delegationCmd, serverLink, handlerDeps);
+      expect(afterReopen.ok).toBe(true);
+      expect(sentBriefTargets).toEqual([EXEC, AUD, AUD]);
+      expect(sentFrames).toHaveLength(1);
+      expect(store2.getEventById(`${expectedEventId}:delivery:auditor`)?.attrs.status).toBe('sent');
+      store2.close();
     } finally {
       if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
       else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;

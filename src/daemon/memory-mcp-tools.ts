@@ -2018,36 +2018,42 @@ function createPairSupportHelpers(
   );
 
   const deliverStructuredPairBriefs = async (project: string, taskId: string, requestEventId: string) => {
-    const store = getTaskPairStore();
-    if (store.getPair(project, taskId)?.state.status === 'queued') return [];
-    const retryRoles = new Set<'executor' | 'auditor'>();
-    for (const role of ['executor', 'auditor'] as const) {
-      const deliveryEvent = store.getEventById(`${requestEventId}:delivery:${role}`);
-      const matchesDelivery = deliveryEvent !== null
-        && deliveryEvent.project === project
-        && deliveryEvent.taskId === taskId
-        && deliveryEvent.verb === TASK_PAIR_MCP_DELIVERY_EVENT
-        && deliveryEvent.attrs.requestEventId === requestEventId
-        && deliveryEvent.attrs.role === role;
-      const status = matchesDelivery ? deliveryEvent.attrs.status : undefined;
-      if (!status || (status !== 'sent' && status !== 'queued' && status !== 'skipped_pending')) {
-        retryRoles.add(role);
+    return runExclusive(`pair-brief-delivery:${project}:${taskId}:${requestEventId}`, async () => {
+      const store = getTaskPairStore();
+      if (store.getPair(project, taskId)?.state.status === 'queued') return [];
+      const finalDeliveryEffects = ['sent', 'queued', 'skipped_pending'] as const;
+      const retryRoles = new Set<'executor' | 'auditor'>();
+      for (const role of ['executor', 'auditor'] as const) {
+        const deliveryEvent = store.getEventById(`${requestEventId}:delivery:${role}`);
+        const matchesDelivery = deliveryEvent !== null
+          && deliveryEvent.project === project
+          && deliveryEvent.taskId === taskId
+          && deliveryEvent.verb === TASK_PAIR_MCP_DELIVERY_EVENT
+          && deliveryEvent.attrs.requestEventId === requestEventId
+          && deliveryEvent.attrs.role === role;
+        const status = matchesDelivery ? deliveryEvent.attrs.status : undefined;
+        if (!status || !(finalDeliveryEffects as readonly string[]).includes(status)) {
+          retryRoles.add(role);
+        }
       }
-    }
-    if (retryRoles.size === 0) return [];
-    const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
-    for (const receipt of receipts) {
-      store.upsertEvent({
-        id: `${requestEventId}:delivery:${receipt.role}`,
-        project, taskId, writer: 'daemon', role: receipt.role,
-        verb: TASK_PAIR_MCP_DELIVERY_EVENT,
-        attrs: { requestEventId, role: receipt.role, target: receipt.target, status: receipt.status },
-        effect: receipt.status, unusual: receipt.status === 'failed' || receipt.status === 'no_session',
-        source: 'mcp', at: Date.now(),
-      });
-    }
-    // Each receipt says whether the target is a live session right now, so "queued" can never be read as "a session is there".
-    return receipts.map((receipt) => ({ ...receipt, live: !pairSessionNotLiveReason(getSession(receipt.target), () => true) }));
+      if (retryRoles.size === 0) return [];
+      const receipts = await taskPairService.briefParticipantsWithReceipts(project, taskId, retryRoles);
+      for (const receipt of receipts) {
+        store.upsertEvent(
+          {
+            id: `${requestEventId}:delivery:${receipt.role}`,
+            project, taskId, writer: 'daemon', role: receipt.role,
+            verb: TASK_PAIR_MCP_DELIVERY_EVENT,
+            attrs: { requestEventId, role: receipt.role, target: receipt.target, status: receipt.status },
+            effect: receipt.status, unusual: receipt.status === 'failed' || receipt.status === 'no_session',
+            source: 'mcp', at: Date.now(),
+          },
+          { unlessExistingEffects: finalDeliveryEffects },
+        );
+      }
+      // Each receipt says whether the target is a live session right now, so "queued" can never be read as "a session is there".
+      return receipts.map((receipt) => ({ ...receipt, live: !pairSessionNotLiveReason(getSession(receipt.target), () => true) }));
+    });
   };
 
   const executePairCreate = async (

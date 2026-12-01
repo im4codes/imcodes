@@ -926,10 +926,15 @@ export class TaskPairStore {
 
   /**
    * Insert or update an idempotency-keyed outcome event when a prior failed
-   * delivery attempt later succeeds (scoped to same project/task_id/verb).
+   * delivery attempt later succeeds (scoped to same project/task_id/verb,
+   * and refusing to overwrite already-settled effects such as sent/queued).
    */
-  upsertEvent(event: TaskPairEventRecord): void {
-    this.#db.prepare(`
+  upsertEvent(event: TaskPairEventRecord, options?: { unlessExistingEffects?: readonly string[] }): boolean {
+    const guarded = (options?.unlessExistingEffects ?? []).filter((value) => typeof value === 'string' && value.length > 0);
+    const guardClause = guarded.length > 0
+      ? ` AND task_pair_events.effect NOT IN (${guarded.map(() => '?').join(', ')})`
+      : '';
+    const result = this.#db.prepare(`
       INSERT INTO task_pair_events (id, project, task_id, writer, role, verb, attrs_json, effect, unusual, source, from_status, to_status, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
@@ -944,11 +949,13 @@ export class TaskPairStore {
         at = excluded.at
       WHERE task_pair_events.project = excluded.project
         AND task_pair_events.task_id = excluded.task_id
-        AND task_pair_events.verb = excluded.verb
+        AND task_pair_events.verb = excluded.verb${guardClause}
     `).run(
       event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
       event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
+      ...guarded,
     );
+    return Number(result.changes) > 0;
   }
 
   hasEvent(id: string): boolean {
