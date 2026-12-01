@@ -8,7 +8,7 @@ import {
   resolveTargetElementKind,
   type CloudDocOpItem,
   type CloudDocOoxmlFormat,
-} from './cloud-docs.js';
+} from '../../../shared/cloud-docs.js';
 
 export const SafeTextSchema = z.string().max(65536).refine((s) => !s.includes('\0'), {
   message: 'Text must not contain NUL bytes',

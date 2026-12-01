@@ -2,7 +2,7 @@ import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildCloudDocOpsEnvelopeSchema,
-} from '../../shared/cloud-doc-ops-schema.js';
+} from '../src/services/cloud-doc-ops-schema.js';
 import {
   CLOUD_DOC_ERROR_CODES,
   ONLYOFFICE_LIVE_PLUGIN_GUID,

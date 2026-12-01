@@ -12,7 +12,7 @@ import {
   type CloudDocOpItem,
   type CloudDocOoxmlFormat,
 } from '../../../shared/cloud-docs.js';
-import { serializeOpsForOfficeCliBatch } from '../../../shared/cloud-doc-ops-schema.js';
+import { serializeOpsForOfficeCliBatch } from './cloud-doc-ops-schema.js';
 import { CloudDocContentError, extractZipEntries } from './cloud-doc-content.js';
 
 export const OFFICECLI_MAX_CONCURRENT_PROCS = 4;

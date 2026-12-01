@@ -47,7 +47,7 @@ import {
 import {
   buildCloudDocOpsEnvelopeSchema,
   buildInspectRequestSchema,
-} from '../../../shared/cloud-doc-ops-schema.js';
+} from '../services/cloud-doc-ops-schema.js';
 import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
 import { isAnyOfficeEngineEnabled, resolveOfficeEngine } from '../../../shared/office-engine.js';
 import {

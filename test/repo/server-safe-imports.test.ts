@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 
 // src/repo is compiled into the server image (server/Dockerfile COPYs only
 // src/repo). An import of daemon code from here (e.g. src/util/exec-helper,
@@ -64,12 +64,9 @@ export function verifyServerDockerfileBuildBoundary(dockerfileText: string): voi
   }
   const serverBuildInst = instructions[serverBuildIdx]!;
   const normalizedArgs = serverBuildInst.args.replace(/\s+/g, ' ').trim();
-  const commandChainRegex =
-    /^ln -s \/app\/server\/node_modules \/app\/node_modules && cd server && npm run build && rm (-f )?\/app\/node_modules$/;
-
-  if (!commandChainRegex.test(normalizedArgs)) {
+  if (dockerfileText.includes('/app/node_modules') || normalizedArgs !== 'cd server && npm run build') {
     throw new Error(
-      'Server build RUN instruction must execute ln -s /app/server/node_modules /app/node_modules && cd server && npm run build && rm /app/node_modules in a strict && success chain'
+      'Server build RUN instruction must execute `cd server && npm run build` cleanly without /app/node_modules symlinks'
     );
   }
 
@@ -80,95 +77,93 @@ export function verifyServerDockerfileBuildBoundary(dockerfileText: string): voi
     throw new Error('COPY web/ ./web/ must follow the server build instruction');
   }
   const webBuildIdx = instructions.findIndex(
-    (inst, idx) => idx > webCopyIdx && inst.instruction === 'RUN' && inst.args.includes('cd web && npm run build')
+    (inst) => inst.instruction === 'RUN' && inst.args.includes('cd web && npm run build')
   );
-  if (webBuildIdx === -1) {
+  if (webBuildIdx === -1 || webBuildIdx <= webCopyIdx) {
     throw new Error('RUN cd web && npm run build must follow COPY web/ ./web/');
   }
 }
 
-export function findMissingSharedExternalDependencies(
-  serverPkg: { dependencies?: Record<string, string> },
-  sharedDir: string
-): string[] {
-  // Runtime installation in Dockerfile stage 2 uses `npm ci --omit=dev`, so any
-  // non-builtin third-party dependency imported in shared/ must be in serverPkg.dependencies.
-  const deps = new Set(Object.keys(serverPkg.dependencies || {}));
-  const missing: string[] = [];
-  for (const file of readdirSync(sharedDir).filter((name) => name.endsWith('.ts'))) {
-    const source = readFileSync(join(sharedDir, file), 'utf8');
-    for (const match of source.matchAll(
-      /(?:import|export)\s+(?:type\s+)?(?:[\w*\s{},]*\s+from\s+)?['"]([^'"]+)['"]/g
-    )) {
-      const spec = match[1]!;
-      if (spec.startsWith('.') || isBuiltin(spec)) continue;
-      const pkg = spec.startsWith('@')
-        ? spec.split('/').slice(0, 2).join('/')
-        : spec.split('/')[0]!;
-      if (!deps.has(pkg)) {
-        missing.push(`${file}: ${spec} (package ${pkg} missing in server/package.json dependencies)`);
-      }
-    }
+export function findThirdPartyImportsInSource(source: string, fileLabel: string): string[] {
+  const offenders: string[] = [];
+  for (const match of source.matchAll(
+    /(?:import|export)\s+(?:type\s+)?(?:[\w*\s{},]*\s+from\s+)?['"]([^'"]+)['"]/g
+  )) {
+    const spec = match[1]!;
+    if (spec.startsWith('.') || isBuiltin(spec)) continue;
+    offenders.push(`${fileLabel}: ${spec}`);
   }
-  return missing;
+  for (const match of source.matchAll(/\bimport\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    const spec = match[1]!;
+    if (spec.startsWith('.') || isBuiltin(spec)) continue;
+    offenders.push(`${fileLabel}: ${spec}`);
+  }
+  return offenders;
+}
+
+export function findSharedThirdPartyImports(sharedDir: string): string[] {
+  // Root, server, and web tsconfigs include ../shared directly with separate node_modules
+  // and no root /app/node_modules in server/Dockerfile. Keep shared/ strictly on node:* builtins
+  // and relative imports so neither server nor web Docker builds fail with TS2307.
+  const offenders: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+        continue;
+      }
+      if (!entry.name.endsWith('.ts')) continue;
+      const source = readFileSync(fullPath, 'utf8');
+      offenders.push(...findThirdPartyImportsInSource(source, relative(sharedDir, fullPath)));
+    }
+  };
+  walk(sharedDir);
+  return offenders;
 }
 
 describe('server Dockerfile build boundary', () => {
-  it('symlinks server node_modules to root during server build and cleans up in the same RUN before web build', () => {
+  it('runs server build before COPY web and web build without /app/node_modules workarounds', () => {
     const dockerfile = readFileSync(join(process.cwd(), 'server', 'Dockerfile'), 'utf8');
     expect(() => verifyServerDockerfileBuildBoundary(dockerfile)).not.toThrow();
   });
 
-  it('rejects counterexamples where symlink cleanup is conditional on failure (|| rm), split into separate RUN, or omitted', () => {
+  it('rejects counterexamples that reintroduce /app/node_modules symlinks or misorder server/web builds', () => {
     const dockerfile = readFileSync(join(process.cwd(), 'server', 'Dockerfile'), 'utf8');
     const expectedError =
-      'Server build RUN instruction must execute ln -s /app/server/node_modules /app/node_modules && cd server && npm run build && rm /app/node_modules in a strict && success chain';
+      'Server build RUN instruction must execute `cd server && npm run build` cleanly without /app/node_modules symlinks';
 
-    // Counterexample 1: cleanup conditional on failure (|| rm)
-    const orRmDockerfile = dockerfile.replace('&& rm /app/node_modules', '|| rm /app/node_modules');
-    expect(() => verifyServerDockerfileBuildBoundary(orRmDockerfile)).toThrow(expectedError);
-
-    // Counterexample 2: cleanup split into separate RUN after web build
-    const splitLateCleanup = dockerfile.replace(
-      /RUN ln -s [^\n]+\n && cd server[^\n]+\n && rm [^\n]+/,
-      'RUN ln -s /app/server/node_modules /app/node_modules && cd server && npm run build\nRUN cd web && npm run build\nRUN rm /app/node_modules'
+    const symlinkWorkaround = dockerfile.replace(
+      'RUN cd server && npm run build',
+      'RUN ln -s /app/server/node_modules /app/node_modules && cd server && npm run build && rm /app/node_modules'
     );
-    expect(() => verifyServerDockerfileBuildBoundary(splitLateCleanup)).toThrow(expectedError);
+    expect(() => verifyServerDockerfileBuildBoundary(symlinkWorkaround)).toThrow(expectedError);
 
-    // Counterexample 3: cleanup omitted entirely
-    const omittedCleanup = dockerfile.replace(
-      /RUN ln -s [^\n]+\n && cd server[^\n]+\n && rm [^\n]+/,
-      'RUN ln -s /app/server/node_modules /app/node_modules && cd server && npm run build'
+    const webBeforeServer = dockerfile.replace(
+      'RUN cd server && npm run build',
+      'RUN cd web && npm run build\nRUN cd server && npm run build'
     );
-    expect(() => verifyServerDockerfileBuildBoundary(omittedCleanup)).toThrow(expectedError);
+    expect(() => verifyServerDockerfileBuildBoundary(webBeforeServer)).toThrow(
+      'RUN cd web && npm run build must follow COPY web/ ./web/'
+    );
   });
 
-  it('ensures third-party packages imported by shared/ are declared in server/package.json runtime dependencies', () => {
-    const serverPkg = JSON.parse(
-      readFileSync(join(process.cwd(), 'server', 'package.json'), 'utf8')
-    );
+  it('enforces zero third-party npm package imports under shared/', () => {
     const sharedDir = join(process.cwd(), 'shared');
-    const missing = findMissingSharedExternalDependencies(serverPkg, sharedDir);
-    expect(missing).toEqual([]);
+    expect(findSharedThirdPartyImports(sharedDir)).toEqual([]);
   });
 
-  it('rejects counterexample where shared dependency is only in devDependencies', () => {
-    const serverPkg = JSON.parse(
-      readFileSync(join(process.cwd(), 'server', 'package.json'), 'utf8')
-    );
-    const devDepsOnlyPkg = {
-      ...serverPkg,
-      dependencies: { ...serverPkg.dependencies },
-      devDependencies: { ...serverPkg.devDependencies, zod: serverPkg.dependencies?.zod },
-    };
-    delete devDepsOnlyPkg.dependencies.zod;
-
-    const sharedDir = join(process.cwd(), 'shared');
-    const missing = findMissingSharedExternalDependencies(devDepsOnlyPkg, sharedDir);
-    expect(missing).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining('cloud-doc-ops-schema.ts: zod (package zod missing in server/package.json dependencies)'),
-      ])
-    );
+  it('rejects counterexample source in shared/ that imports a third-party package like zod', () => {
+    const source = [
+      "import { z } from 'zod';",
+      "import { parseDomPath } from './cloud-docs.js';",
+      "import { createHash } from 'node:crypto';",
+      "import crypto from 'crypto';",
+      "export const schema = z.string();",
+      "export { parseDomPath, createHash, crypto };",
+    ].join('\n');
+    expect(findThirdPartyImportsInSource(source, 'cloud-doc-ops-schema.ts')).toEqual([
+      'cloud-doc-ops-schema.ts: zod',
+    ]);
   });
 });

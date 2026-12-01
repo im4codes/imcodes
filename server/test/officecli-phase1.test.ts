@@ -10,7 +10,7 @@ import {
   buildCloudDocOpSchema,
   buildCloudDocOpsEnvelopeSchema,
   buildInspectRequestSchema,
-} from '../../shared/cloud-doc-ops-schema.js';
+} from '../src/services/cloud-doc-ops-schema.js';
 import {
   CLOUD_DOC_ERROR_CODES,
   CLOUD_DOC_INSPECT_MAX_OUTPUT_BYTES,
