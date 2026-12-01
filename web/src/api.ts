@@ -662,7 +662,7 @@ async function waitForCrossTabRefresh(): Promise<boolean | null> {
 }
 
 async function verifyCurrentSession(signal?: AbortSignal, expectedEpoch?: number): Promise<boolean> {
-  const res = await rawFetch('/api/auth/user/me', { signal });
+  const res = await rawFetch('/api/auth/user/me', { signal }, _baseUrl, expectedEpoch);
   if (expectedEpoch !== undefined && _authCookieEpoch !== expectedEpoch) {
     throw new ApiError(503, 'auth_cookie_mutex_aborted');
   }
@@ -737,7 +737,7 @@ async function performSingleRefreshHttp(): Promise<boolean> {
     // Use rawFetch so the CSRF token is automatically attached.
     // Never bind this to any individual caller's AbortSignal: a canceled caller
     // must never abort a shared in-flight refresh for concurrent callers.
-    const res = await rawFetch('/api/auth/refresh', { method: 'POST', signal: controller?.signal });
+    const res = await rawFetch('/api/auth/refresh', { method: 'POST', signal: controller?.signal }, _baseUrl, startAuthEpoch);
     if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
     // 5xx means server is temporarily unavailable, not that the session expired.
     // Throw so callers can distinguish "no session" (false) from "server down" (throws).
@@ -1023,11 +1023,12 @@ type ApiRequestInit = RequestInit & {
   skipAuthExpired?: boolean;
 };
 
-async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl): Promise<Response> {
+async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl, cookieEpoch?: number): Promise<Response> {
   const { bearerToken, expectedUserId: explicitExpectedUserId, skipAuthExpired: _skipAuthExpired, ...fetchOpts } = opts;
   const effectiveBearer = bearerToken?.trim() || _apiKey;
   const signal = fetchOpts.signal;
   throwIfAborted(signal);
+  assertCookieEpoch(cookieEpoch);
   const headers = new Headers(fetchOpts.headers);
   if (!headers.has('Content-Type') && fetchOpts.body && !(fetchOpts.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
@@ -1053,6 +1054,7 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
       /* telemetry headers are best-effort — don't block auth requests */
     }
     throwIfAborted(signal);
+    assertCookieEpoch(cookieEpoch);
   }
   if (effectiveBearer) {
     // Native / explicit bearer token auth (CSRF middleware skips Bearer auth requests)
@@ -1066,6 +1068,7 @@ async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _base
     }
   }
   throwIfAborted(signal);
+  assertCookieEpoch(cookieEpoch);
   // Native / explicit Bearer auth: omit credentials — no cookies needed, and 'include' would
   // require Access-Control-Allow-Credentials from the server (cross-origin from capacitor://).
   // Web (cookie auth): include credentials so HttpOnly cookies are sent.
@@ -1479,7 +1482,7 @@ async function apiFetchInner<T = unknown>(
   throwIfAborted(opts.signal);
   assertCookieEpoch(cookieEpoch);
 
-  const res = await rawFetch(path, opts);
+  const res = await rawFetch(path, opts, _baseUrl, cookieEpoch);
 
   throwIfAborted(opts.signal);
   assertCookieEpoch(cookieEpoch);
@@ -1521,7 +1524,7 @@ async function apiFetchInner<T = unknown>(
       console.warn(`[auth] bearer 401 on ${path} — verifying account before changing login state`);
       let verifyRes: Response;
       try {
-        verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal });
+        verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal }, _baseUrl, cookieEpoch);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
         assertCookieEpoch(cookieEpoch);
@@ -1535,7 +1538,7 @@ async function apiFetchInner<T = unknown>(
           assertCookieEpoch(cookieEpoch);
           return json;
         }
-        const retryRes = await rawFetch(path, opts);
+        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
         throwIfAborted(opts.signal);
         assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
@@ -1586,7 +1589,7 @@ async function apiFetchInner<T = unknown>(
         throw new ApiError(409, _lastRefreshFailure.body || AUTH_IDENTITY_ERRORS.CHANGED);
       }
       if (ok) {
-        const retryRes = await rawFetch(path, opts);
+        const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
         throwIfAborted(opts.signal);
         assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
@@ -1625,7 +1628,7 @@ async function apiFetchInner<T = unknown>(
     assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
     let verifyRes: Response;
     try {
-      verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal });
+      verifyRes = await rawFetch('/api/auth/user/me', { signal: opts.signal }, _baseUrl, cookieEpoch);
     } catch (err) {
       if (opts.signal?.aborted) throw err;
       assertCookieEpoch(cookieEpoch);
@@ -1641,7 +1644,7 @@ async function apiFetchInner<T = unknown>(
         assertCookieEpoch(cookieEpoch);
         return json;
       }
-      const retryRes = await rawFetch(path, opts);
+      const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
       throwIfAborted(opts.signal);
       assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
@@ -1700,7 +1703,7 @@ async function apiFetchInner<T = unknown>(
             assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
           }
           if (ok) {
-            const retryRes = await rawFetch(path, opts);
+            const retryRes = await rawFetch(path, opts, _baseUrl, cookieEpoch);
             throwIfAborted(opts.signal);
             assertCookieEpoch(cookieEpoch);
             if (retryRes.status === 409) {

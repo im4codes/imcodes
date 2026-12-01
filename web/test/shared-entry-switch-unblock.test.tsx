@@ -678,6 +678,85 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
     }
   });
 
+  it('counterexample: delayed auth telemetry across epoch reset never invokes fetch for stale cookie write and allows new op to acquire lock', async () => {
+    let telemetryCall = 0;
+    let telemetryPaused = false;
+    let releaseTelemetry!: (val: { bundle: { id: string; version: string } }) => void;
+
+    vi.doMock('@capgo/capacitor-updater', () => ({
+      CapacitorUpdater: {
+        current: () => {
+          telemetryCall += 1;
+          if (telemetryCall === 1) {
+            telemetryPaused = true;
+            return new Promise((resolve) => {
+              releaseTelemetry = resolve;
+            });
+          }
+          return Promise.resolve({ bundle: { id: 'builtin', version: '0.0.0' } });
+        },
+      },
+    }));
+
+    let oldLogoutFetchCalls = 0;
+    let newSwitchFetchCalls = 0;
+
+    try {
+      const freshApi = await import('../src/api.js?delayed-telemetry=1');
+      freshApi.clearApiKey();
+      freshApi.configure('');
+
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/auth/logout')) {
+          oldLogoutFetchCalls += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.includes('/api/auth/switch-account')) {
+          newSwitchFetchCalls += 1;
+          return new Response(JSON.stringify({
+            ok: true,
+            user: { id: 'user-after-telemetry', username: 'fresh', displayName: 'Fresh' },
+          }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      // 1. Old logout acquires the Web Lock and pauses inside rawFetch awaiting auth telemetry.
+      const pOldLogout = freshApi.apiFetch('/api/auth/logout', {
+        method: 'POST',
+        body: JSON.stringify({ all: true }),
+      }).catch((e) => e);
+      await vi.waitFor(() => expect(telemetryPaused).toBe(true));
+      expect(oldLogoutFetchCalls).toBe(0);
+
+      // 2. Reset epoch while rawFetch is still awaiting telemetry; queue a new-epoch operation.
+      freshApi.resetRefreshStateForTesting();
+      const pNewSwitch = freshApi.apiFetch<{ ok: boolean; user: { id: string } }>('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-after-telemetry' }),
+      });
+
+      // 3. Release telemetry: rawFetch must throw 503 BEFORE calling fetch('/api/auth/logout'),
+      // then the new-epoch switch acquires the lock and completes.
+      releaseTelemetry({ bundle: { id: 'builtin', version: '0.0.0' } });
+      const oldErr = await pOldLogout;
+      expect(oldErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+      expect(oldLogoutFetchCalls).toBe(0);
+
+      const newRes = await pNewSwitch;
+      expect(newRes.user.id).toBe('user-after-telemetry');
+      expect(newSwitchFetchCalls).toBe(1);
+    } finally {
+      releaseTelemetry?.({ bundle: { id: 'builtin', version: '0.0.0' } });
+      vi.doUnmock('@capgo/capacitor-updater');
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('positive control: live request with 409 identity changed properly triggers onAuthExpired', async () => {
     const expired = vi.fn();
     onAuthExpired(expired);
