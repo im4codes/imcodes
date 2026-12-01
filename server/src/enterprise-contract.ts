@@ -336,6 +336,7 @@ export interface EnterpriseHostDeps {
       delegation: EnterpriseDelegationPayload;
     },
   ) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  normalizeCanonicalRepoId?: (raw: string) => string | null;
 }
 
 export interface EnterpriseServerPlugin {

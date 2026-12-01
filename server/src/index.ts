@@ -220,6 +220,7 @@ import {
   loadEnterpriseServerPlugin,
 } from './enterprise-host.js';
 import type { EnterpriseHostDeps } from './enterprise-contract.js';
+import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
 
 export function buildEnterpriseHostDeps(options: {
   env?: Partial<EnvConfig>;
@@ -262,6 +263,7 @@ export function buildEnterpriseHostDeps(options: {
       activeHub.notifyCloudDocAccessChanged(db, docIds),
     deliverEnterpriseDelegationToDaemon: (db, params) =>
       WsBridge.deliverEnterpriseDelegationToDaemon(db, params),
+    normalizeCanonicalRepoId: parseAndNormalizeCanonicalRepoId,
   };
 }
 

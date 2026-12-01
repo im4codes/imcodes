@@ -2171,3 +2171,25 @@ it('renders distinct Linux modern and glibc217 compat cards with separate sizes 
     .filter((target) => normalizeControlledNodeAbiProfile(target.abiProfile) === CONTROLLED_NODE_ABI_MODERN);
   expect(daemonTargets).toEqual([{ os: 'linux', arch: 'x64' }]);
 });
+
+it('respects initialTab on mount and switches tabs when initialTab or initialTabNonce updates', async () => {
+  const view = render(<ControlledNodesPanel initialTab="install" initialTabNonce={1} />);
+  expect(view.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+  expect(view.getByTestId('controlled-nodes-tab-machines').getAttribute('aria-selected')).toBe('false');
+
+  // User manually switches to teams tab while panel remains open
+  fireEvent.click(view.getByTestId('controlled-nodes-tab-teams'));
+  expect(view.getByTestId('controlled-nodes-tab-teams').getAttribute('aria-selected')).toBe('true');
+
+  // Re-opening with the same initialTab="install" and incremented initialTabNonce switches back to install
+  view.rerender(<ControlledNodesPanel initialTab="install" initialTabNonce={2} />);
+  await waitFor(() => {
+    expect(view.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+  });
+
+  // Changing initialTab directly also switches tabs immediately
+  view.rerender(<ControlledNodesPanel initialTab="verification" initialTabNonce={2} />);
+  await waitFor(() => {
+    expect(view.getByTestId('controlled-nodes-tab-verification').getAttribute('aria-selected')).toBe('true');
+  });
+});

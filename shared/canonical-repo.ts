@@ -133,8 +133,8 @@ export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
   }
 
   // SCP-style SSH remote: [user@]host:owner[/subgroup]/repo[.git]
-  const userSshMatch = value.match(/^([^@/\s]+)@([^:/\s]+):([^\s]+?)(?:\.git)?$/);
-  const hostOnlyMatch = !userSshMatch && !value.includes('\\') && !value.includes('@')
+  const userSshMatch = value.match(/^([^@/\s]+)@(\[[0-9a-fA-F:]+\]|[^:/\s]+):([^\s]+?)(?:\.git)?$/);
+  const hostOnlyMatch = !userSshMatch && !value.includes('\\') && !value.includes('@') && !value.startsWith('[')
     ? value.match(/^([^:/\s]{2,}):([^\s]+?)(?:\.git)?$/)
     : null;
   if (!userSshMatch && !hostOnlyMatch) return null;
@@ -196,16 +196,30 @@ export function formatCanonicalRepositoryKey(parts: CanonicalParts): string {
   return `${parts.host.trim().toLowerCase()}/${parts.owner.trim().toLowerCase()}/${parts.repo.trim().toLowerCase()}`;
 }
 
+function parseKnownCanonicalRepositoryParts(trimmed: string): CanonicalParts | null {
+  const remote = parseRemoteTarget(trimmed);
+  if (remote) return remote;
+  return parseCanonicalRepositoryKey(stripGitSuffix(trimmed));
+}
+
+/**
+ * Strictly parse a Git remote URL/SCP target or canonical repository key into a canonical repo ID,
+ * returning `null` for unparseable or invalid inputs.
+ */
+export function parseAndNormalizeCanonicalRepoId(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  const parts = parseKnownCanonicalRepositoryParts(trimmed);
+  return parts ? formatCanonicalRepositoryKey(parts) : null;
+}
+
 export function normalizeCanonicalRepoId(raw: string | undefined): string | undefined {
   const value = raw?.trim();
   if (!value) return undefined;
-  const remote = parseRemoteTarget(value);
-  if (remote) {
-    return formatCanonicalRepositoryKey(remote);
-  }
-  const canonical = parseCanonicalRepositoryKey(stripGitSuffix(value));
-  if (canonical) {
-    return formatCanonicalRepositoryKey(canonical);
+  const parts = parseKnownCanonicalRepositoryParts(value);
+  if (parts) {
+    return formatCanonicalRepositoryKey(parts);
   }
   return stripGitSuffix(value.toLowerCase()).replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
 }

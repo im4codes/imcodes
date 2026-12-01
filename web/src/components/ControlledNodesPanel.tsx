@@ -65,6 +65,7 @@ import {
 import { VerificationMachinesSection } from './VerificationMachinesSection.js';
 import { createRemoteDesktopAccessApi, type SavedRemoteDesktopDevice } from '../api/remote-desktop-access.js';
 import type { RemoteDesktopConnectionManager, RemoteDesktopConnectionSummary } from '../remote-desktop-connection-manager.js';
+import type { ControlledNodesInitialTab } from '../enterprise/contract.js';
 
 /**
  * Auto unlock exists only where the remote-desktop worker does: it is that
@@ -137,6 +138,8 @@ export interface ControlledNodesPanelProps {
   initialAction?: typeof REMOTE_DESKTOP_LOCAL_WEB_ACTION[
     keyof typeof REMOTE_DESKTOP_LOCAL_WEB_ACTION
   ];
+  initialTab?: ControlledNodesInitialTab;
+  initialTabNonce?: number;
   remoteDesktopManager?: RemoteDesktopConnectionManager;
 }
 
@@ -149,6 +152,8 @@ export function ControlledNodesPanel({
   projectKey,
   initialNodeId,
   initialAction = REMOTE_DESKTOP_LOCAL_WEB_ACTION.MANAGE,
+  initialTab,
+  initialTabNonce,
   remoteDesktopManager,
 }: ControlledNodesPanelProps) {
   const { t, i18n } = useTranslation();
@@ -166,7 +171,17 @@ export function ControlledNodesPanel({
   // Three things that were stacked on one scrolling page: the machines you can
   // reach, the groups you share them through, and how to add a new one. Three
   // separate tasks, so three tabs.
-  const [tab, setTab] = useState<'machines' | 'teams' | 'verification' | 'install'>('machines');
+  const [tab, setTab] = useState<ControlledNodesInitialTab>(() => initialTab ?? 'machines');
+  const initialTabSyncRef = useRef<{ tab: ControlledNodesInitialTab | undefined; nonce: number | undefined }>({
+    tab: initialTab,
+    nonce: initialTabNonce,
+  });
+  useEffect(() => {
+    const prev = initialTabSyncRef.current;
+    if (prev.tab === initialTab && prev.nonce === initialTabNonce) return;
+    initialTabSyncRef.current = { tab: initialTab, nonce: initialTabNonce };
+    setTab(initialTab ?? 'machines');
+  }, [initialTab, initialTabNonce]);
   // Which slice of the machine list is on screen. Machines shared with you
   // individually and machines reached through a team are different things, so
   // they are not poured into one list you then have to read apart.

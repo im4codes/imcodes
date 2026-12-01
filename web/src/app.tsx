@@ -262,7 +262,12 @@ import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
-import { resolveEnterprisePanelLabel, resolveEnterprisePanelTitle } from './enterprise/contract.js';
+import {
+  resolveEnterprisePanelLabel,
+  resolveEnterprisePanelTitle,
+  type ControlledNodesInitialTab,
+  type OpenControlledNodesOptions,
+} from './enterprise/contract.js';
 import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
@@ -4093,6 +4098,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
   const [showControlledNodes, setShowControlledNodes] = useState(Boolean(aideskManagementNodeId));
+  const [controlledNodesInitialTab, setControlledNodesInitialTab] = useState<ControlledNodesInitialTab | undefined>(undefined);
+  const [controlledNodesTabNonce, setControlledNodesTabNonce] = useState(0);
+  const controlledNodesOnCloseRef = useRef<(() => void) | undefined>(undefined);
   const [remoteDesktopWorkspace, setRemoteDesktopWorkspace] = useState(
     createRemoteDesktopWorkspaceState,
   );
@@ -4115,14 +4123,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [username, setUsername] = useState<string | null>(null);
   const [userHasPassword, setUserHasPassword] = useState(false);
 
-  const openControlledNodes = useCallback(() => {
+  const openControlledNodesWithOptions = useCallback((options?: OpenControlledNodesOptions) => {
     setShowMobileFileBrowser(false);
+    controlledNodesOnCloseRef.current = options?.onClose;
+    setControlledNodesInitialTab(options?.initialTab ?? 'machines');
+    setControlledNodesTabNonce((prev) => prev + 1);
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.controlledNodes, {
       kind: DESKTOP_WINDOW_KINDS.controlledNodes,
       serverId: selectedServerId ?? undefined,
     }, { bringToFront: true });
     setShowControlledNodes(true);
   }, [ensureDesktopWindow, selectedServerId]);
+
+  const openControlledNodes = useCallback(() => {
+    openControlledNodesWithOptions();
+  }, [openControlledNodesWithOptions]);
+
+  const closeControlledNodes = useCallback(() => {
+    setShowControlledNodes(false);
+    const onClose = controlledNodesOnCloseRef.current;
+    controlledNodesOnCloseRef.current = undefined;
+    onClose?.();
+  }, []);
+
+  useEffect(() => {
+    if (!showControlledNodes || !showEnterpriseConsole) {
+      controlledNodesOnCloseRef.current = undefined;
+    }
+  }, [showControlledNodes, showEnterpriseConsole]);
+
+  useEffect(() => () => {
+    controlledNodesOnCloseRef.current = undefined;
+  }, []);
 
   const openRemoteDesktop = useCallback((machine: MachineListItem) => {
     const hostKey = remoteDesktopHostKey(machine);
@@ -14311,14 +14343,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
         </FloatingPanel>
       )}
-      {showControlledNodes && !mobileRemoteSurfaceActive && (
+      {showControlledNodes && (!mobileRemoteSurfaceActive || (showEnterpriseConsole && canAccessEnterpriseConsole)) && (
         <FloatingPanel
           id="controlled-nodes"
           title={trans('controlled_nodes.title')}
-          onClose={() => setShowControlledNodes(false)}
+          onClose={closeControlledNodes}
           defaultW={860}
           defaultH={680}
-          zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)}
+          zIndex={
+            showEnterpriseConsole && canAccessEnterpriseConsole
+              ? Math.max(getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100), 10050)
+              : getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)
+          }
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.controlledNodes)}
           className="controlled-nodes-floating-panel"
         >
@@ -14329,6 +14365,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             projectKey={activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project}
             initialNodeId={aideskManagementNodeId ?? undefined}
             initialAction={aideskManagementAction}
+            initialTab={controlledNodesInitialTab}
+            initialTabNonce={controlledNodesTabNonce}
             remoteDesktopManager={remoteDesktopConnectionManager}
           />
         </FloatingPanel>
@@ -14507,7 +14545,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
-          <EnterpriseConsoleComponent onBack={() => setShowEnterpriseConsole(false)} me={currentUserMe} />
+          <EnterpriseConsoleComponent
+            onBack={() => setShowEnterpriseConsole(false)}
+            me={currentUserMe}
+            onOpenControlledNodes={openControlledNodesWithOptions}
+          />
         </div>
       )}
 

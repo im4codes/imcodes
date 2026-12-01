@@ -551,4 +551,15 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
       rmSync(tmpPluginDir, { recursive: true, force: true });
     }
   });
+
+  it('wires normalizeCanonicalRepoId on buildEnterpriseHostDeps using shared canonical-repo parsing', async () => {
+    const { buildEnterpriseHostDeps } = await import('../src/index.js');
+    const deps = buildEnterpriseHostDeps();
+    expect(typeof deps.normalizeCanonicalRepoId).toBe('function');
+    expect(deps.normalizeCanonicalRepoId?.('https://github.com/Acme/Api.git')).toBe('github.com/acme/api');
+    expect(deps.normalizeCanonicalRepoId?.('ssh://git@172.16.253.211:2224/root/imcodes-enterprise.git'))
+      .toBe('172.16.253.211:2224/root/imcodes-enterprise');
+    expect(deps.normalizeCanonicalRepoId?.('not a valid repo')).toBeNull();
+    expect(deps.normalizeCanonicalRepoId?.('ftp://example.com/org/repo.git')).toBeNull();
+  });
 });

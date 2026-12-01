@@ -11,9 +11,17 @@ export interface I18nRegistryLike {
   ): void;
 }
 
+export type ControlledNodesInitialTab = 'machines' | 'teams' | 'install' | 'verification';
+
+export interface OpenControlledNodesOptions {
+  initialTab?: ControlledNodesInitialTab;
+  onClose?: () => void;
+}
+
 export interface EnterpriseConsoleProps {
   onBack: () => void;
   me: ClientUserMeResponse;
+  onOpenControlledNodes?: (options?: OpenControlledNodesOptions) => void;
 }
 
 export interface EnterpriseWebPlugin {

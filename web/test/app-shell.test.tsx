@@ -1250,8 +1250,12 @@ vi.mock('../src/components/SharedContextManagementPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/ControlledNodesPanel.js', () => ({
-  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onConnectById }: any) => (
-    <div>
+  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onConnectById, initialTab, initialTabNonce }: any) => (
+    <div
+      data-testid="controlled-nodes-mock"
+      data-initial-tab={initialTab ?? 'machines'}
+      data-initial-tab-nonce={initialTabNonce ?? 0}
+    >
       <button onClick={() => onOpenRemoteDesktop?.({
         serverId: 'desktop-1',
         refName: 'desktop-ref',
@@ -18184,4 +18188,111 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.getByTestId('sub-session-window-sub-exp').getAttribute('data-shared-outgoing')).toBe('true');
     });
   });
+
+  it('lets EnterpriseConsole open ControlledNodesPanel above overlay with initialTab and one-shot onClose', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const closeInstallSpy = vi.fn();
+    const closeTeamsSpy = vi.fn();
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+    enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
+      <div data-testid="enterprise-console-root">
+        <button
+          data-testid="ee-open-install"
+          onClick={() => onOpenControlledNodes?.({ initialTab: 'install', onClose: closeInstallSpy })}
+        >
+          open-install
+        </button>
+        <button
+          data-testid="ee-open-teams"
+          onClick={() => onOpenControlledNodes?.({ initialTab: 'teams', onClose: closeTeamsSpy })}
+        >
+          open-teams
+        </button>
+        <button data-testid="ee-close" onClick={onBack}>
+          close-ee
+        </button>
+      </div>
+    )) as any;
+
+    const { App } = await importApp();
+    render(<App />);
+
+    fireEvent.click(await screen.findByTestId('desktop-enterprise-console-btn'));
+    const eeOverlay = await screen.findByTestId('enterprise-console-overlay');
+    const eeOverlayZ = Number(eeOverlay.style.zIndex);
+    expect(eeOverlayZ).toBe(9999);
+
+    // 1. Open ControlledNodesPanel on 'install' from Enterprise Console -> elevated zIndex > 9999, EE stays open.
+    fireEvent.click(await screen.findByTestId('ee-open-install'));
+    const cnFloating = await screen.findByTestId('floating-panel-controlled-nodes');
+    expect(Number(cnFloating.style.zIndex)).toBeGreaterThan(eeOverlayZ);
+    expect(screen.getByTestId('enterprise-console-overlay')).toBeTruthy();
+    expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('install');
+    const firstNonce = Number(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab-nonce'));
+    expect(firstNonce).toBeGreaterThan(0);
+
+    // 2. Re-open while open with a different tab and callback -> switches tab and replaces callback without firing old one prematurely.
+    fireEvent.click(screen.getByTestId('ee-open-teams'));
+    await waitFor(() => {
+      expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('teams');
+    });
+    expect(Number(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab-nonce'))).toBeGreaterThan(firstNonce);
+    expect(closeInstallSpy).not.toHaveBeenCalled();
+
+    // 3. Closing FloatingPanel invokes active onClose exactly once.
+    const closeBtn = cnFloating.querySelector('button')!; // floating-focus / pin / toggle-max / floating-close
+    const floatingCloseBtn = Array.from(cnFloating.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!;
+    expect(closeBtn).toBeTruthy();
+    fireEvent.click(floatingCloseBtn);
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(closeTeamsSpy).toHaveBeenCalledTimes(1);
+    expect(closeInstallSpy).not.toHaveBeenCalled();
+
+    // 4. Close Enterprise Console, then trigger normal zero-arg open -> default 'machines', normal zIndex < 9999, stale callback never fires.
+    fireEvent.click(screen.getByTestId('ee-close'));
+    await waitFor(() => expect(screen.queryByTestId('enterprise-console-overlay')).toBeNull());
+
+    fireEvent.click(screen.getByTestId('sidebar-panel').querySelector('.controlled-nodes-shortcut-main')! as Element);
+    const normalCnFloating = await screen.findByTestId('floating-panel-controlled-nodes');
+    expect(Number(normalCnFloating.style.zIndex)).toBeLessThan(9999);
+    expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('machines');
+    fireEvent.click(Array.from(normalCnFloating.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(closeTeamsSpy).toHaveBeenCalledTimes(1);
+
+    // 5. Also works on mobile viewports when opened from Enterprise Console (renders above 9999 overlay).
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      const mobileCloseSpy = vi.fn();
+      enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
+        <div data-testid="enterprise-console-root">
+          <button
+            data-testid="ee-mobile-open-install"
+            onClick={() => onOpenControlledNodes?.({ initialTab: 'install', onClose: mobileCloseSpy })}
+          >
+            open-install-mobile
+          </button>
+          <button data-testid="ee-mobile-close" onClick={onBack}>close-ee-mobile</button>
+        </div>
+      )) as any;
+      cleanup();
+      render(<App />);
+      fireEvent.click(await screen.findByTestId('mobile-enterprise-console-btn'));
+      expect(await screen.findByTestId('enterprise-console-overlay')).toBeTruthy();
+      fireEvent.click(await screen.findByTestId('ee-mobile-open-install'));
+      const mobileCn = await screen.findByTestId('floating-panel-controlled-nodes');
+      expect(Number(mobileCn.style.zIndex)).toBeGreaterThan(9999);
+      expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('install');
+      fireEvent.click(Array.from(mobileCn.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+      await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+      expect(mobileCloseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  }, 15000);
 });
