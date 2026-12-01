@@ -1094,10 +1094,11 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     });
     vi.doMock('../../src/agent/provider-registry.js', async (importOriginal) => {
       const actual = await importOriginal<typeof import('../../src/agent/provider-registry.js')>();
+      const codexProvider = { id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} };
       return {
         ...actual,
-        ensureProviderConnected: vi.fn(async () => ({ id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} })),
-        getProvider: vi.fn(() => ({ id: 'codex-sdk', connectionMode: 'local-sdk', capabilities: {} })),
+        ensureProviderConnected: vi.fn(async () => codexProvider),
+        getProvider: vi.fn(() => codexProvider),
         connectProvider: vi.fn(async () => {}),
         registerProviderRoute: vi.fn(),
         unregisterProviderRoute: vi.fn(),

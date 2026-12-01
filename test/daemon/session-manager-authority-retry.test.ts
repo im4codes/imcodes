@@ -15,11 +15,12 @@ vi.mock('../../src/store/session-store.js', () => ({
   updateSessionState: vi.fn(),
 }));
 
+const retryProvider = { id: 'retry-test-provider' };
 vi.mock('../../src/agent/provider-registry.js', () => ({
-  ensureProviderConnected: vi.fn(async () => ({ id: 'retry-test-provider' })),
+  ensureProviderConnected: vi.fn(async () => retryProvider),
   registerProviderRoute: vi.fn(),
   unregisterProviderRoute: vi.fn(),
-  getProvider: vi.fn(),
+  getProvider: vi.fn(() => retryProvider),
 }));
 
 vi.mock('../../src/agent/transport-session-runtime.js', () => ({

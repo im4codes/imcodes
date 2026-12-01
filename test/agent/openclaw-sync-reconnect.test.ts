@@ -14,6 +14,13 @@ const state = vi.hoisted(() => {
   const store = new Map<string, SessionRecord>();
   const broadcastEvents: Array<{ providerId: string; connected: boolean }> = [];
   const instances: MockOcInstance[] = [];
+  const identityResolverCalls: Array<{ sessionName: string; launchToken?: string; runtime: unknown }> = [];
+  const launchBindingEvents: Array<{
+    type: 'register' | 'clear';
+    sessionName: string;
+    token?: string;
+    runtime?: unknown;
+  }> = [];
   let listSessionsResult: Array<{ key: string; displayName?: string }> = [];
   let listSessionsHook: ((instance: MockOcInstance) => Promise<Array<{ key: string; displayName?: string }>> | Array<{ key: string; displayName?: string }>) | null = null;
   let onConnectHook: ((instance: MockOcInstance) => Promise<void>) | null = null;
@@ -26,6 +33,8 @@ const state = vi.hoisted(() => {
     store,
     broadcastEvents,
     instances,
+    identityResolverCalls,
+    launchBindingEvents,
     get listSessionsResult() { return listSessionsResult; },
     set listSessionsResult(v: Array<{ key: string; displayName?: string }>) { listSessionsResult = v; },
     get listSessionsHook() { return listSessionsHook; },
@@ -44,6 +53,8 @@ const state = vi.hoisted(() => {
       store.clear();
       broadcastEvents.length = 0;
       instances.length = 0;
+      identityResolverCalls.length = 0;
+      launchBindingEvents.length = 0;
       listSessionsResult = [];
       listSessionsHook = null;
       onConnectHook = null;
@@ -141,12 +152,35 @@ vi.mock('../../src/daemon/session-identity-resolver.js', async () => {
   );
   return {
     ...actual,
+    registerIdentityLaunchBinding: vi.fn((input: Parameters<typeof actual.registerIdentityLaunchBinding>[0]) => {
+      const token = actual.registerIdentityLaunchBinding(input);
+      state.launchBindingEvents.push({
+        type: 'register',
+        sessionName: input.sessionName,
+        token,
+        runtime: input.runtime,
+      });
+      return token;
+    }),
+    clearIdentityLaunchBinding: vi.fn((...args: Parameters<typeof actual.clearIdentityLaunchBinding>) => {
+      state.launchBindingEvents.push({
+        type: 'clear',
+        sessionName: args[0],
+        token: args[1],
+      });
+      return actual.clearIdentityLaunchBinding(...args);
+    }),
     resolveEffectiveIdentityPrompt: vi.fn(async (input: Parameters<typeof actual.resolveEffectiveIdentityPrompt>[0]) => {
       if (state.identityHook) return await state.identityHook(input.name);
       return await actual.resolveEffectiveIdentityPrompt(input);
     }),
     resolveEffectiveIdentityPromptWithSnapshot: vi.fn(
       async (input: Parameters<typeof actual.resolveEffectiveIdentityPromptWithSnapshot>[0]) => {
+        state.identityResolverCalls.push({
+          sessionName: input.name,
+          launchToken: input.launchToken,
+          runtime: input.runtime,
+        });
         if (state.identityHook) {
           const prompt = await state.identityHook(input.name);
           return { prompt, plainPrompt: prompt, snapshot: null };
@@ -635,17 +669,148 @@ describe('OpenClaw reconnect syncOcSessions + registry serialization', () => {
     const identityEntered = new Promise<void>((res) => { identityEnteredResolve = res; });
     let identityGateResolve!: () => void;
     const identityGate = new Promise<void>((res) => { identityGateResolve = res; });
-    let gatedOnce = false;
+    let identityCallCount = 0;
     state.identityHook = async () => {
-      if (!gatedOnce) {
-        gatedOnce = true;
+      identityCallCount += 1;
+      if (identityCallCount === 1) {
         identityEnteredResolve();
         await identityGate;
+        return 'synthetic-identity-prompt-run-1';
       }
-      return undefined;
+      return 'synthetic-identity-prompt-run-2';
     };
 
-    const outerLaunch = launchTransportSession({
+    const initCalls: Array<{
+      runtime: TransportSessionRuntime;
+      identityPrompt: string | undefined;
+      identityLaunchToken: string | undefined;
+    }> = [];
+    const setIdentityCalls: Array<{
+      runtime: TransportSessionRuntime;
+      prompt: string | undefined;
+    }> = [];
+    const origInitialize = TransportSessionRuntime.prototype.initialize;
+    const initSpy = vi.spyOn(TransportSessionRuntime.prototype, 'initialize').mockImplementation(
+      async function (this: TransportSessionRuntime, ...args) {
+        initCalls.push({
+          runtime: this,
+          identityPrompt: args[0]?.identityPrompt,
+          identityLaunchToken: args[0]?.identityLaunchToken,
+        });
+        return await origInitialize.apply(this, args);
+      },
+    );
+    const origSetIdentityPrompt = TransportSessionRuntime.prototype.setIdentityPrompt;
+    const setIdentitySpy = vi.spyOn(TransportSessionRuntime.prototype, 'setIdentityPrompt').mockImplementation(
+      function (this: TransportSessionRuntime, ...args) {
+        const arg = args[0];
+        setIdentityCalls.push({
+          runtime: this,
+          prompt: typeof arg === 'string' ? arg : arg?.prompt,
+        });
+        return origSetIdentityPrompt.apply(this, args);
+      },
+    );
+
+    try {
+      const outerLaunch = launchTransportSession({
+        name: 'deck_agent___main',
+        projectName: 'deck_agent___main',
+        role: 'w1',
+        agentType: 'openclaw',
+        projectDir: '/tmp/oc-main',
+        bindExistingKey: 'agent___main___main',
+        skipCreate: true,
+      });
+      await identityEntered;
+
+      // ensureProviderConnected's syncOcSessions hands P1 to outerLaunch, waits 80ms timeout, and finishes.
+      await vi.waitFor(() => {
+        expect(mocks.mockBroadcastProviderStatus).toHaveBeenCalledWith('openclaw', true);
+      });
+      expect(state.instances).toHaveLength(1);
+      const instance1 = state.instances[0]!;
+
+      // Disconnect removes P1 BEFORE identityGate releases.
+      await disconnectProvider('openclaw');
+      expect(instance1.disconnected).toBe(true);
+      expect(getProvider('openclaw')).toBeUndefined();
+
+      identityGateResolve();
+      await outerLaunch;
+
+      // outerLaunch MUST NOT touch disconnected P1; it must connect fresh P2 via ensureProviderConnected.
+      expect(instance1.createSessionCalls).toBe(0);
+      expect(state.instances.length).toBe(2);
+      const instance2 = state.instances[1]!;
+      expect(instance2.disconnected).toBe(false);
+      expect(instance2.createSessionCalls).toBe(1);
+
+      // Rebuilt runtime2 must resolve identity with a fresh binding token after token1 is cleared,
+      // and ONLY run-2's prompt/token/runtime may enter initialize and setIdentityPrompt.
+      expect(state.identityResolverCalls).toHaveLength(2);
+      const [resolverCall1, resolverCall2] = state.identityResolverCalls;
+      expect(resolverCall1!.runtime).toBeDefined();
+      expect(resolverCall2!.runtime).toBeDefined();
+      expect(resolverCall2!.runtime).not.toBe(resolverCall1!.runtime);
+      expect(resolverCall1!.launchToken).toBeTruthy();
+      expect(resolverCall2!.launchToken).toBeTruthy();
+      expect(resolverCall2!.launchToken).not.toBe(resolverCall1!.launchToken);
+
+      const register1Idx = state.launchBindingEvents.findIndex(
+        (ev) => ev.type === 'register' && ev.token === resolverCall1!.launchToken && ev.runtime === resolverCall1!.runtime,
+      );
+      const clear1Idx = state.launchBindingEvents.findIndex(
+        (ev) => ev.type === 'clear' && ev.token === resolverCall1!.launchToken,
+      );
+      const register2Idx = state.launchBindingEvents.findIndex(
+        (ev) => ev.type === 'register' && ev.token === resolverCall2!.launchToken && ev.runtime === resolverCall2!.runtime,
+      );
+      expect(register1Idx).toBeGreaterThanOrEqual(0);
+      expect(clear1Idx).toBeGreaterThan(register1Idx);
+      expect(register2Idx).toBeGreaterThan(clear1Idx);
+
+      expect(initCalls).toHaveLength(1);
+      expect(initCalls[0]!.runtime).toBe(resolverCall2!.runtime);
+      expect(initCalls[0]!.identityPrompt).toBe('synthetic-identity-prompt-run-2');
+      expect(initCalls[0]!.identityLaunchToken).toBe(resolverCall2!.launchToken);
+
+      expect(setIdentityCalls.length).toBeGreaterThanOrEqual(1);
+      expect(setIdentityCalls.every((call) => (
+        call.runtime === resolverCall2!.runtime
+        && call.prompt === 'synthetic-identity-prompt-run-2'
+      ))).toBe(true);
+
+      const runtime = getTransportRuntime('deck_agent___main');
+      expect(runtime).toBe(resolverCall2!.runtime);
+      expect(runtime!.send('hello on fresh P2')).toBe('sent');
+      await vi.waitFor(() => {
+        expect(instance2.sendCalls).toHaveLength(1);
+      });
+      expect(instance1.sendCalls).toHaveLength(0);
+    } finally {
+      initSpy.mockRestore();
+      setIdentitySpy.mockRestore();
+    }
+  });
+
+  it('reacquires a replacement provider without using retiring A when disconnectProvider races across acquireLaunchProvider', async () => {
+    await connectProvider('openclaw', { url: 'ws://127.0.0.1:18789', token: 'tok-a' });
+    expect(state.instances).toHaveLength(1);
+    const instanceA = state.instances[0]!;
+    const providerA = getProvider('openclaw')!;
+    expect(isCurrentProvider('openclaw', providerA)).toBe(true);
+
+    let disconnectEnteredResolve!: () => void;
+    const disconnectEntered = new Promise<void>((res) => { disconnectEnteredResolve = res; });
+    let disconnectGateResolve!: () => void;
+    const disconnectGate = new Promise<void>((res) => { disconnectGateResolve = res; });
+    state.onDisconnectHook = async () => {
+      disconnectEnteredResolve();
+      await disconnectGate;
+    };
+
+    const launchPromise = launchTransportSession({
       name: 'deck_agent___main',
       projectName: 'deck_agent___main',
       role: 'w1',
@@ -654,37 +819,30 @@ describe('OpenClaw reconnect syncOcSessions + registry serialization', () => {
       bindExistingKey: 'agent___main___main',
       skipCreate: true,
     });
-    await identityEntered;
+    const disconnectPromise = disconnectProvider('openclaw');
+    await disconnectEntered;
 
-    // ensureProviderConnected's syncOcSessions hands P1 to outerLaunch, waits 80ms timeout, and finishes.
-    await vi.waitFor(() => {
-      expect(mocks.mockBroadcastProviderStatus).toHaveBeenCalledWith('openclaw', true);
-    });
-    expect(state.instances).toHaveLength(1);
-    const instance1 = state.instances[0]!;
+    // A is still in providers while retiring, and isCurrentProvider(A) is synchronously false.
+    expect(getProvider('openclaw')).toBe(providerA);
+    expect(isCurrentProvider('openclaw', providerA)).toBe(false);
 
-    // Disconnect removes P1 BEFORE identityGate releases.
-    await disconnectProvider('openclaw');
-    expect(instance1.disconnected).toBe(true);
-    expect(getProvider('openclaw')).toBeUndefined();
+    disconnectGateResolve();
+    await Promise.all([disconnectPromise, launchPromise]);
 
-    identityGateResolve();
-    await outerLaunch;
-
-    // outerLaunch MUST NOT touch disconnected P1; it must connect fresh P2 via ensureProviderConnected.
-    expect(instance1.createSessionCalls).toBe(0);
-    expect(state.instances.length).toBe(2);
-    const instance2 = state.instances[1]!;
-    expect(instance2.disconnected).toBe(false);
-    expect(instance2.createSessionCalls).toBe(1);
+    expect(instanceA.disconnected).toBe(true);
+    expect(instanceA.createSessionCalls).toBe(0);
+    expect(state.instances).toHaveLength(2);
+    const instanceB = state.instances[1]!;
+    expect(instanceB.disconnected).toBe(false);
+    expect(instanceB.createSessionCalls).toBe(1);
 
     const runtime = getTransportRuntime('deck_agent___main');
     expect(runtime).toBeDefined();
-    expect(runtime!.send('hello on fresh P2')).toBe('sent');
+    expect(runtime!.send('hello on replacement B')).toBe('sent');
     await vi.waitFor(() => {
-      expect(instance2.sendCalls).toHaveLength(1);
+      expect(instanceB.sendCalls).toHaveLength(1);
     });
-    expect(instance1.sendCalls).toHaveLength(0);
+    expect(instanceA.sendCalls).toHaveLength(0);
   });
 
   it('refuses to publish runtime, store, or route when disconnectProvider starts retiring A after real runtime.initialize completes', async () => {

@@ -4607,13 +4607,17 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     }
   }
 
-  const acquireLaunchProvider = async (): Promise<TransportProvider> => {
+  type AcquiredLaunchProvider = {
+    provider: TransportProvider;
+    trackedInRegistry: boolean;
+  };
+  const acquireLaunchProvider = async (): Promise<AcquiredLaunchProvider> => {
     const cachedPreConnected = launchState?.preConnectedProvider;
     if (opts.connectTimeProvider) {
-      return opts.connectTimeProvider;
+      return { provider: opts.connectTimeProvider, trackedInRegistry: false };
     }
     if (cachedPreConnected && isRegistryProviderCurrent(agentType, cachedPreConnected)) {
-      return cachedPreConnected;
+      return { provider: cachedPreConnected, trackedInRegistry: true };
     }
     if (launchState && cachedPreConnected && !isRegistryProviderCurrent(agentType, cachedPreConnected)) {
       // Handoff only unblocks waiting; if reconnect/disconnect already replaced or retired it, never trust stale handle.
@@ -4623,10 +4627,17 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       throw new Error(`Provider ${agentType} superseded before session launch`);
     }
     const controller = new AbortController();
-    const handoffPromise = new Promise<TransportProvider>((resolve) => {
-      if (launchState) launchState.resolveProviderHandoff = resolve;
+    const handoffPromise = new Promise<AcquiredLaunchProvider>((resolve) => {
+      if (launchState) {
+        launchState.resolveProviderHandoff = (handedProvider) => {
+          resolve({ provider: handedProvider, trackedInRegistry: true });
+        };
+      }
     });
-    const ensurePromise = ensureProviderConnected(agentType, {}, { signal: controller.signal });
+    const ensurePromise = ensureProviderConnected(agentType, {}, { signal: controller.signal }).then((ensuredProvider) => ({
+      provider: ensuredProvider,
+      trackedInRegistry: true,
+    }));
     ensurePromise.catch(() => {});
     try {
       return await Promise.race([ensurePromise, handoffPromise]);
@@ -4635,8 +4646,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       controller.abort();
     }
   };
-  let provider = await acquireLaunchProvider();
-  let providerTrackedInRegistry = !opts.connectTimeProvider && isRegistryProviderCurrent(agentType, provider);
+  let { provider, trackedInRegistry: providerTrackedInRegistry } = await acquireLaunchProvider();
   const isLaunchProviderStale = (): boolean => {
     const staleSource = Boolean(
       opts.expectedProvider
@@ -4645,9 +4655,20 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     const staleRegistry = Boolean(providerTrackedInRegistry && !isRegistryProviderCurrent(agentType, provider));
     return staleSource || staleRegistry;
   };
-  if (isLaunchProviderStale()) {
-    throw new Error(`Provider ${agentType} changed before session prepare`);
-  }
+  let retriedPreInitProvider = false;
+  const ensureCurrentProviderOrRetryOnce = async (stageMessage: string): Promise<boolean> => {
+    if (!isLaunchProviderStale()) return false;
+    if (opts.expectedProvider || opts.connectTimeProvider || retriedPreInitProvider) {
+      throw new Error(stageMessage);
+    }
+    retriedPreInitProvider = true;
+    ({ provider, trackedInRegistry: providerTrackedInRegistry } = await acquireLaunchProvider());
+    if (isLaunchProviderStale()) {
+      throw new Error(stageMessage);
+    }
+    return true;
+  };
+  await ensureCurrentProviderOrRetryOnce(`Provider ${agentType} changed before session prepare`);
 
   const launchRecord = getSession(name);
   const launchRecipient = recipientFromSessionRecord(launchRecord) ?? {
@@ -5012,9 +5033,13 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     ? existing.hookCredential
     : mintHookCredential();
   // Create session on provider
-  const launchAuthContext = await resolveLaunchAuthContext(provider.id, transportEnv);
-  if (isLaunchProviderStale()) {
-    throw new Error(`Provider ${agentType} changed before session initialize`);
+  let launchAuthContext = await resolveLaunchAuthContext(provider.id, transportEnv);
+  if (await ensureCurrentProviderOrRetryOnce(`Provider ${agentType} changed before session initialize`)) {
+    ({ runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider));
+    launchAuthContext = await resolveLaunchAuthContext(provider.id, transportEnv);
+    if (isLaunchProviderStale()) {
+      throw new Error(`Provider ${agentType} changed before session initialize`);
+    }
   }
   let launchBindingToken: string | undefined;
   let providerSid: string | null = null;
@@ -5087,14 +5112,8 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   try {
   let { resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime);
   if (isLaunchProviderStale()) {
-    if (opts.expectedProvider || opts.connectTimeProvider) {
-      throw new Error(`Provider ${agentType} changed before session initialize`);
-    }
-    provider = await acquireLaunchProvider();
-    providerTrackedInRegistry = !opts.connectTimeProvider && isRegistryProviderCurrent(agentType, provider);
-    if (isLaunchProviderStale()) {
-      throw new Error(`Provider ${agentType} changed before session initialize`);
-    }
+    clearCurrentLaunchBinding();
+    await ensureCurrentProviderOrRetryOnce(`Provider ${agentType} changed before session initialize`);
     ({ runtime, getLatestSessionInfo, ownsAgyLaunch } = createWiredRuntime(provider));
     configurePostSetupHooks(runtime, provider);
     ({ resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime));
