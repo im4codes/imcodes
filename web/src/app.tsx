@@ -559,9 +559,6 @@ async function clearStoredAuthForServer(
   userId?: string | null,
   options?: { clearActiveSession?: boolean },
 ): Promise<void> {
-  if (options?.clearActiveSession) {
-    try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
-  }
   try { await clearAuthKey(serverUrl); } catch { /* local revocation is best-effort */ }
   try { await clearAuthKeyId(serverUrl); } catch { /* local revocation is best-effort */ }
   if (serverUrl) {
@@ -573,6 +570,8 @@ async function clearStoredAuthForServer(
       // Unconditionally clear active v3 pointer + v2 mirror so a late switch write never outlives logout.
       try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
     }
+  } else if (options?.clearActiveSession) {
+    try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
   }
 }
 
@@ -1387,9 +1386,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // let it settle first so this cleanup is guaranteed to be the last writer.
       await Promise.allSettled([...staleAuthAttempts, stopPushPromise]);
       if (!options?.preserveCredentials) {
-        await runWithServerAuthStorageLock(options?.credentialServerUrl, async () => {
+        if (isNative()) {
+          await runWithServerAuthStorageLock(options?.credentialServerUrl, async () => {
+            await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
+          });
+        } else {
           await clearStoredAuthForServer(options?.credentialServerUrl, activeAuthUserId, { clearActiveSession: true });
-        });
+        }
       }
     } finally {
       releaseCleanupGate();
