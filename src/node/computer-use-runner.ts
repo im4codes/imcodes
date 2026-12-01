@@ -1638,17 +1638,24 @@ function matchesSnapPath(candidatePath: string): boolean {
   );
 }
 
+function appendRelativePathPreservingSegments(baseDir: string, relPath: string): string {
+  return `${baseDir === '/' ? '' : baseDir}/${relPath}`;
+}
+
 async function isLinuxSnapBrowserWrapper(candidate: string): Promise<boolean> {
   const normalized = candidate.trim();
   if (!normalized) return true;
   if (matchesSnapPath(normalized)) return true;
 
-  let current = resolve(normalized);
+  // Keep `..` and alias directory segments intact until `realpath(dirname(current))`
+  // lets the OS resolve intermediate directory symlinks before parent traversal.
+  let current = isAbsolute(normalized)
+    ? normalized
+    : appendRelativePathPreservingSegments(await realpath('.').catch(() => resolve('.')), normalized);
   const visited = new Set<string>();
   for (let hop = 0; hop < MAX_SNAP_SYMLINK_HOPS; hop += 1) {
     if (matchesSnapPath(current)) return true;
     const parentDir = dirname(current);
-    // Relative symlink targets resolve against the symlink's real directory, not logical alias parents.
     const realParent = await realpath(parentDir).catch(() => parentDir);
     const canonicalEntry = join(realParent, basename(current));
     if (matchesSnapPath(canonicalEntry)) return true;
@@ -1668,7 +1675,9 @@ async function isLinuxSnapBrowserWrapper(candidate: string): Promise<boolean> {
     } catch {
       break;
     }
-    const next = resolve(realParent, rawTarget);
+    const next = isAbsolute(rawTarget)
+      ? rawTarget
+      : appendRelativePathPreservingSegments(realParent, rawTarget);
     if (matchesSnapPath(next)) return true;
     current = next;
   }
