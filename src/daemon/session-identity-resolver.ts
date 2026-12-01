@@ -37,6 +37,7 @@ import {
   getSharedMemoryAclEpoch,
   onSharedMemoryAclInvalidated,
   type AclEpochSelector,
+  type AclInvalidationMeta,
 } from './shared-context-acl-state.js';
 
 export interface ProtectedCloudDocEntry {
@@ -209,6 +210,32 @@ let lastAcceptedPushWatermark: { revision: number; updatedAt: number; globalEpoc
 let invalidatedPushWatermark: { revision: number; updatedAt: number; globalEpoch: number } | null = null;
 const MAX_SCOPED_INVALIDATION_RECORDS = 128;
 const scopedInvalidations: ScopedInvalidationRecord[] = [];
+const confirmedTargetServerAclWatermarks = new Map<string, number>();
+
+function buildTargetServerWatermarkKey(
+  serverId: string,
+  binding: Pick<SessionTargetAuthorityBinding, 'sessionName' | 'sessionInstanceId' | 'actorKind' | 'actorUserId'>,
+  selector?: AclEpochSelector,
+): string {
+  const ent = selector?.enterpriseId?.trim() || '*';
+  const actor = binding.actorUserId?.trim() || '*';
+  return `${serverId}|${binding.sessionName}|${binding.sessionInstanceId}|${binding.actorKind}|${actor}|${ent}`;
+}
+
+function recordConfirmedTargetServerAclWatermark(
+  serverId: string,
+  binding: Pick<SessionTargetAuthorityBinding, 'sessionName' | 'sessionInstanceId' | 'actorKind' | 'actorUserId'>,
+  epoch: number,
+  selector?: AclEpochSelector,
+): void {
+  if (!Number.isFinite(epoch)) return;
+  const normalized = Math.trunc(epoch);
+  const key = buildTargetServerWatermarkKey(serverId, binding, selector);
+  const prev = confirmedTargetServerAclWatermarks.get(key) ?? 0;
+  if (normalized > prev) {
+    confirmedTargetServerAclWatermarks.set(key, normalized);
+  }
+}
 
 function normalizeSelector(selector?: AclEpochSelector): AclEpochSelector | undefined {
   if (!selector) return undefined;
@@ -267,18 +294,23 @@ export function getInvalidatedPushWatermark(): { revision: number; updatedAt: nu
   return invalidatedPushWatermark ? { ...invalidatedPushWatermark } : null;
 }
 
-const handleAclInvalidated = (epoch: number, selector?: AclEpochSelector) => {
+const handleAclInvalidated = (_epoch: number, selector?: AclEpochSelector, meta?: AclInvalidationMeta) => {
   const normSelector = normalizeSelector(selector);
   shareKeyHashCache.clear();
-  if (!normSelector) {
-    // Global invalidation: advances global server epoch tracking and clears whole overlay.
+  if (meta?.reconnectOnly) {
+    // Reconnect clears local snapshots and overlays immediately, WITHOUT advancing server ACL epoch watermarks.
     globalInvalidationSeq += 1;
-    const globalEpochNow = getSharedMemoryAclEpoch();
-    const numericEpoch = typeof epoch === 'number' && Number.isFinite(epoch)
-      ? Math.max(globalEpochNow, Math.trunc(epoch))
-      : globalEpochNow;
-    if (numericEpoch > lastKnownGlobalServerAclEpoch) {
-      lastKnownGlobalServerAclEpoch = numericEpoch;
+    setLiveProtectedUserIdentityOverlay(null);
+    return;
+  }
+  if (!normSelector) {
+    // Global invalidation: clears whole overlay; server watermark advances ONLY from explicit server epoch evidence.
+    globalInvalidationSeq += 1;
+    if (typeof meta?.serverAclEpoch === 'number' && Number.isFinite(meta.serverAclEpoch)) {
+      const numericEpoch = Math.trunc(meta.serverAclEpoch);
+      if (numericEpoch > lastKnownGlobalServerAclEpoch) {
+        lastKnownGlobalServerAclEpoch = numericEpoch;
+      }
     }
     if (lastAcceptedPushWatermark) {
       invalidatedPushWatermark = { ...lastAcceptedPushWatermark };
@@ -516,9 +548,12 @@ export function setLiveProtectedUserIdentityOverlay(overlay: ProtectedUserIdenti
 export function getLiveProtectedUserIdentityOverlay(): ActiveProtectedOverlay | null {
   ensureAclInvalidationSubscription();
   if (!liveProtectedUserIdentityOverlay) return null;
-  const globalEpochNow = getSharedMemoryAclEpoch();
+  const knownServerFloor = Math.max(
+    lastKnownGlobalServerAclEpoch,
+    getKnownServerAclEpochWatermark(liveProtectedUserIdentityOverlay.aclSelector),
+  );
   if (
-    liveProtectedUserIdentityOverlay.aclEpoch < globalEpochNow
+    liveProtectedUserIdentityOverlay.aclEpoch < knownServerFloor
     || liveProtectedUserIdentityOverlay.globalInvalidationSeq !== globalInvalidationSeq
     || liveProtectedUserIdentityOverlay.crossProcessToken !== getCrossProcessAclEpochToken(liveProtectedUserIdentityOverlay.aclSelector)
   ) {
@@ -572,19 +607,31 @@ export function captureIdentityAuthorizationSnapshot(
 function getKnownTargetServerAclEpochWatermark(
   selector?: AclEpochSelector,
   overlay?: ActiveProtectedOverlay | null,
+  targetIdentity?: {
+    serverId: string;
+    binding: Pick<SessionTargetAuthorityBinding, 'sessionName' | 'sessionInstanceId' | 'actorKind' | 'actorUserId'>;
+  },
 ): number {
-  const base = Math.max(
-    getSharedMemoryAclEpoch(),
+  let maxEpoch = Math.max(
     lastKnownGlobalServerAclEpoch,
     getKnownServerAclEpochWatermark(selector),
   );
   if (
     overlay
     && (!selector || !overlay.aclSelector || selectorsOverlap(selector, overlay.aclSelector))
+    && overlay.aclEpoch > maxEpoch
   ) {
-    return Math.max(base, overlay.aclEpoch);
+    maxEpoch = overlay.aclEpoch;
   }
-  return base;
+  if (targetIdentity) {
+    const targetEpoch = confirmedTargetServerAclWatermarks.get(
+      buildTargetServerWatermarkKey(targetIdentity.serverId, targetIdentity.binding, selector),
+    ) ?? 0;
+    if (targetEpoch > maxEpoch) {
+      maxEpoch = targetEpoch;
+    }
+  }
+  return maxEpoch;
 }
 
 function targetBindingsMatch(a: SessionTargetAuthorityBinding, b: SessionTargetAuthorityBinding): boolean {
@@ -645,10 +692,12 @@ export function isIdentityAuthorizationSnapshotCurrent(
     }
     if (options?.requireConfirmedAuthorization !== false) {
       const confirmed = snapshot.confirmedTargetAuthorization;
-      const minConfirmedAclEpoch = Math.max(
-        snapshot.aclEpoch,
-        getKnownTargetServerAclEpochWatermark(snapshot.selector, liveProtectedUserIdentityOverlay),
-      );
+      const minConfirmedAclEpoch = confirmed
+        ? getKnownTargetServerAclEpochWatermark(snapshot.selector, liveProtectedUserIdentityOverlay, {
+            serverId: confirmed.serverId,
+            binding: live.binding,
+          })
+        : 0;
       if (
         !confirmed
         || !confirmed.serverId
@@ -865,6 +914,7 @@ export function resetSessionIdentityResolverCacheForTests(): void {
   lastAcceptedPushWatermark = null;
   invalidatedPushWatermark = null;
   scopedInvalidations.length = 0;
+  confirmedTargetServerAclWatermarks.clear();
 }
 
 export function resetLiveOverlayCacheForTests(): void {
@@ -1303,7 +1353,10 @@ async function resolveAuthorizedEntriesForSessionsAsync(
         if (!isTargetProofStillCurrent(session, proof)) continue;
         const requiredTargetAclEpoch = Math.max(
           minServerAclEpoch,
-          getKnownTargetServerAclEpochWatermark(proof.selector, active),
+          getKnownTargetServerAclEpochWatermark(proof.selector, active, {
+            serverId: creds.serverId,
+            binding: ctx.binding,
+          }),
         );
         // Require complete strict server-confirmed per-target result (server, session, instance, epoch, actor, aclEpoch, allowedDocIds).
         const matchedTarget = responseTargets.find((entry) => (
@@ -1329,6 +1382,12 @@ async function resolveAuthorizedEntriesForSessionsAsync(
           && Array.isArray(entry.allowedDocIds)
         ));
         if (!matchedTarget) continue;
+        recordConfirmedTargetServerAclWatermark(
+          matchedTarget.serverId!,
+          ctx.binding,
+          matchedTarget.aclEpoch!,
+          proof.selector,
+        );
         const allowedForTarget = new Set(
           matchedTarget.allowedDocIds.filter((id) => globalAllowedDocs.has(id)),
         );

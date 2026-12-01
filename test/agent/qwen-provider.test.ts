@@ -1643,6 +1643,8 @@ describe('qwen system prompt argv budget', () => {
     const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
 
     // 1. Positive authorized turn delivers protected identity in spawned --append-system-prompt
+    //    while the default serialized payload handed to provider.send() stays plain-only.
+    const sendSpy = vi.spyOn(provider, 'send');
     await dispatchSharedContextSend(provider, 'sess-acl-qwen', {
       userMessage: 'Positive Qwen turn',
       identityPrompt: protectedIdentity,
@@ -1650,6 +1652,9 @@ describe('qwen system prompt argv budget', () => {
     }, {
       resolveIdentityBeforeSend: liveResolve,
     });
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).toContain('Qwen Plain Rule');
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).not.toContain('Qwen Secret');
+    sendSpy.mockRestore();
     const firstRun = lastSpawn();
     const firstSys = String(firstRun.args[firstRun.args.indexOf('--append-system-prompt') + 1]);
     expect(firstSys).toContain('Qwen Secret');

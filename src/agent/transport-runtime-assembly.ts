@@ -70,8 +70,8 @@ export interface TransportRuntimeAssemblyInput {
   description?: string;
   /** Resolved deterministic user/project/session Agent identity contract. */
   identityPrompt?: string;
-  /** Non-protected baseline identity for fail-closed default dispatch payloads. */
-  plainIdentityPrompt?: string;
+  /** Non-protected baseline identity for fail-closed default dispatch payloads (`null` = explicitly empty). */
+  plainIdentityPrompt?: string | null;
   systemPrompt?: string;
   suppressMcpMemorySearchGuidance?: boolean;
   suppressAgentProgressGuidance?: boolean;
@@ -216,6 +216,7 @@ export interface TurnPayloadSystemPromptRebuilder {
   initialSystemPrompt: string | undefined;
   rebuild: (nextSystemPrompt: string | undefined) => ProviderContextPayload;
   rematerializeOutbound: (nextSystemPrompt?: string | undefined) => ProviderContextPayload;
+  getProtectedIdentityDelta?: () => string | undefined;
 }
 
 const turnPayloadSystemPromptRebuilders = new WeakMap<
@@ -241,6 +242,15 @@ export function rematerializeOutboundPayload(
   return turnPayloadSystemPromptRebuilders.get(payload)?.rematerializeOutbound(nextSystemPrompt) ?? payload;
 }
 
+/**
+ * Resolve ONLY the protected identity addition at outbound prompt time (returns undefined when plain or revoked).
+ */
+export function resolveOutboundProtectedIdentityDelta(
+  payload: ProviderContextPayload,
+): string | undefined {
+  return turnPayloadSystemPromptRebuilders.get(payload)?.getProtectedIdentityDelta?.();
+}
+
 export function dispatchSharedContextSend(
   provider: TransportProvider,
   sessionId: string,
@@ -249,8 +259,9 @@ export function dispatchSharedContextSend(
 ): Promise<DispatchSharedContextSendResult> {
   const flags = options?.flags ?? getSharedContextCutoverFlags();
   return resolveTransportRuntimeAssemblyInput(input, options).then(async (resolvedInput) => {
-    const plainIdentity = resolvedInput.plainIdentityPrompt !== undefined
-      ? (resolvedInput.plainIdentityPrompt.trim() || undefined)
+    const hasExplicitPlain = resolvedInput.plainIdentityPrompt !== undefined;
+    const plainIdentity = hasExplicitPlain
+      ? (resolvedInput.plainIdentityPrompt?.trim() || undefined)
       : (resolvedInput.identityPrompt
           ? (stripProtectedCloudDocsFromUserIdentity(resolvedInput.identityPrompt).stripped.trim() || undefined)
           : undefined);
@@ -263,10 +274,13 @@ export function dispatchSharedContextSend(
       state: { bakedInput: typeof resolvedInput; candidateInput: typeof resolvedInput },
     ): ProviderContextPayload => {
       if (!flags.runtimeSend) return targetPayload;
+      const resolveLatestLiveIdentity = (): string | undefined => (
+        options?.resolveIdentityBeforeSend
+          ? options.resolveIdentityBeforeSend()?.trim() || undefined
+          : plainIdentity
+      );
       const rebuildWith = (nextSystemPrompt?: string): ProviderContextPayload => {
-        const latestIdentity = options?.resolveIdentityBeforeSend
-          ? options.resolveIdentityBeforeSend()
-          : state.candidateInput.identityPrompt;
+        const latestIdentity = resolveLatestLiveIdentity();
         const effectiveSystemPrompt = nextSystemPrompt !== undefined
           ? nextSystemPrompt
           : state.bakedInput.systemPrompt;
@@ -295,6 +309,13 @@ export function dispatchSharedContextSend(
         initialSystemPrompt: state.bakedInput.systemPrompt,
         rebuild: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
         rematerializeOutbound: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
+        getProtectedIdentityDelta: () => {
+          const latestIdentity = resolveLatestLiveIdentity();
+          if (!latestIdentity || latestIdentity === plainIdentity) return undefined;
+          if (!plainIdentity) return latestIdentity;
+          const overlay = stripProtectedCloudDocsFromUserIdentity(latestIdentity).protectedOverlay;
+          return overlay && overlay.trim().length > 0 ? overlay.trim() : latestIdentity;
+        },
       });
       return targetPayload;
     };

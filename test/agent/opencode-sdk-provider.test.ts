@@ -6214,7 +6214,7 @@ describe('OpenCodeSdkProvider', () => {
     }
   }, 20_000);
 
-  it('re-materializes outbound system instruction after lock wait and during auth-heal retry', async () => {
+  it('keeps persistent instructions plain-only and re-materializes outbound sessions.prompt after lock/entry.put wait and during auth-heal retry', async () => {
     const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
     const harness = createHarness();
     harness.credentials.push({
@@ -6252,6 +6252,7 @@ describe('OpenCodeSdkProvider', () => {
     const provider = new OpenCodeSdkProvider();
     const completes: any[] = [];
     provider.onComplete((_sid, msg) => completes.push(msg));
+    const sendSpy = vi.spyOn(provider, 'send');
     await provider.connect({});
     const route = await provider.createSession({
       sessionKey: 'oc-acl-route',
@@ -6265,6 +6266,7 @@ describe('OpenCodeSdkProvider', () => {
     let currentlyAuthorized = true;
     const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
     const putMock = harness.client.experimental.session.instructions.entry.put;
+    const promptMock = harness.client.sessions.prompt;
 
     const emitCompleteTurn = (msgId: string, text: string) => {
       harness.queue.push({
@@ -6281,7 +6283,8 @@ describe('OpenCodeSdkProvider', () => {
       });
     };
 
-    // 1. Positive authorized turn sends protected identity in instructions entry.put
+    // 1. Positive authorized turn: default serialized payload & persistent instructions stay PLAIN ONLY;
+    //    atomic sessions.prompt carries the live-rematerialized secret.
     await dispatchSharedContextSend(provider, route, {
       userMessage: 'Positive OpenCode turn',
       identityPrompt: protectedIdentity,
@@ -6291,40 +6294,49 @@ describe('OpenCodeSdkProvider', () => {
     });
     emitCompleteTurn('oc-msg-1', 'ok1');
     await vi.waitFor(() => expect(completes).toHaveLength(1));
-    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Secret');
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).toContain('OpenCode Plain Rule');
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).not.toContain('OpenCode Secret');
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Plain Rule');
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).not.toContain('OpenCode Secret');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toContain('OpenCode Secret');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toContain('Positive OpenCode turn');
 
-    // 2. Revocation during syncSessionMcp wait drops secret before applySystemInstruction & sessions.prompt
+    // 2. Revocation IN-FLIGHT during instructions.entry.put RPC write itself ->
+    //    entry.put only wrote plain identity AND sessions.prompt receives ONLY plain turn text!
     putMock.mockClear();
-    let enteredSync!: () => void;
-    const syncEntered = new Promise<void>((resolve) => { enteredSync = resolve; });
-    let releaseSync!: () => void;
-    vi.spyOn(provider as any, 'syncSessionMcp').mockImplementationOnce(async () => {
-      enteredSync();
-      await new Promise<void>((resolve) => { releaseSync = resolve; });
+    promptMock.mockClear();
+    let enteredPut!: () => void;
+    const putEntered = new Promise<void>((resolve) => { enteredPut = resolve; });
+    let releasePut!: () => void;
+    putMock.mockImplementationOnce(async () => {
+      enteredPut();
+      await new Promise<void>((resolve) => { releasePut = resolve; });
     });
 
-    const revokedSend = dispatchSharedContextSend(provider, route, {
-      userMessage: 'Revoked OpenCode turn',
+    const revokedDuringPut = dispatchSharedContextSend(provider, route, {
+      userMessage: 'Revoked during put turn',
       identityPrompt: protectedIdentity,
       plainIdentityPrompt: plainIdentity,
     }, {
       resolveIdentityBeforeSend: liveResolve,
     });
-    await syncEntered;
+    await putEntered;
     currentlyAuthorized = false;
-    releaseSync();
-    await revokedSend;
+    releasePut();
+    await revokedDuringPut;
     emitCompleteTurn('oc-msg-2', 'ok2');
     await vi.waitFor(() => expect(completes).toHaveLength(2));
 
     expect(putMock).toHaveBeenCalledTimes(1);
-    const secondPutValue = String(putMock.mock.calls[0]?.[0]?.value ?? '');
-    expect(secondPutValue).toContain('OpenCode Plain Rule');
-    expect(secondPutValue).not.toContain('OpenCode Secret');
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Plain Rule');
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).not.toContain('OpenCode Secret');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toBe('Revoked during put turn');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).not.toContain('OpenCode Secret');
 
     // 3. Auth-heal retry: initial dispatch runs while authorized, then revocation hits before retry executes
     currentlyAuthorized = true;
     putMock.mockClear();
+    promptMock.mockClear();
     await dispatchSharedContextSend(provider, route, {
       userMessage: 'Heal retry OpenCode turn',
       identityPrompt: protectedIdentity,
@@ -6332,8 +6344,9 @@ describe('OpenCodeSdkProvider', () => {
     }, {
       resolveIdentityBeforeSend: liveResolve,
     });
-    await vi.waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
-    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Secret');
+    await vi.waitFor(() => expect(promptMock).toHaveBeenCalledTimes(1));
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).not.toContain('OpenCode Secret');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toContain('OpenCode Secret');
 
     let enteredCredList!: () => void;
     const credListEntered = new Promise<void>((resolve) => { enteredCredList = resolve; });
@@ -6344,6 +6357,7 @@ describe('OpenCodeSdkProvider', () => {
       return [{ id: 'cred-oc-expired', integrationID: 'opencode', active: true, value: { type: 'api', key: 'sk-old-1' } }];
     });
     putMock.mockClear();
+    promptMock.mockClear();
     harness.queue.push({
       type: 'session.step.started',
       data: {
@@ -6371,13 +6385,16 @@ describe('OpenCodeSdkProvider', () => {
     currentlyAuthorized = false;
     releaseCredList();
 
-    await vi.waitFor(() => expect(putMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(promptMock).toHaveBeenCalledTimes(1));
     const retryPutValue = String(putMock.mock.calls[0]?.[0]?.value ?? '');
     expect(retryPutValue).toContain('OpenCode Plain Rule');
     expect(retryPutValue).not.toContain('OpenCode Secret');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toBe('Heal retry OpenCode turn');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).not.toContain('OpenCode Secret');
 
     emitCompleteTurn('oc-msg-3', 'ok3');
     await vi.waitFor(() => expect(completes).toHaveLength(3));
+    sendSpy.mockRestore();
     await provider.disconnect();
   });
 });

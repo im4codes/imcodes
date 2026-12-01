@@ -36,8 +36,10 @@ import { handleSessionIdentityPush } from '../../src/daemon/session-identity-ser
 import { syncSessionIdentities, syncSessionIdentity } from '../../src/daemon/session-identity-sync.js';
 import {
   __resetSharedMemoryAclStateForTests,
+  getKnownServerAclEpochWatermark,
   getSharedMemoryAclEpoch,
   invalidateSharedMemoryAcl,
+  invalidateSharedMemoryAclForReconnect,
 } from '../../src/daemon/shared-context-acl-state.js';
 import {
   __clearCloudSkillDocsIndexCacheForTests,
@@ -46,7 +48,7 @@ import {
 import { identityPromptHash } from '../../src/util/identity-prompt-hash.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 import { getSession, upsertSession } from '../../src/store/session-store.js';
-import { dispatchSharedContextSend } from '../../src/agent/transport-runtime-assembly.js';
+import { dispatchSharedContextSend, rematerializeOutboundPayload } from '../../src/agent/transport-runtime-assembly.js';
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
 
 const require = createRequire(import.meta.url);
@@ -2346,5 +2348,299 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
     );
     expect(acceptedAtWatermark.prompt).toContain('Epoch Secret');
     expect(acceptedAtWatermark.snapshot.confirmedTargetAuthorization?.aclEpoch).toBe(6);
+  });
+
+  it('Round 5 P0 1: empty plain identity with structured protected entries defaults to empty on TransportSessionRuntime and fails closed without live resolver', async () => {
+    const home = makeHome('imcodes-unitb-r5p01-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    // Structured entries only (no [CloudDoc: ...] tag inside text!) and NO plain user/project identity -> plainPrompt is undefined!
+    const rec = seedStoreSession('sess-struct-only', { runtimeType: 'transport', agentType: 'qoder-sdk', state: 'running' });
+    const receivedByRuntime: any[] = [];
+    const runtimeProvider = {
+      id: 'qoder-sdk',
+      connectionMode: 'local-sdk' as const,
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: false,
+        sessionRestore: true,
+        multiTurn: true,
+        attachments: false,
+      },
+      createSession: vi.fn(async () => 'psid-struct-only'),
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        receivedByRuntime.push(payload);
+      }),
+      onDelta: vi.fn(() => () => {}),
+      onComplete: vi.fn(() => () => {}),
+      onError: vi.fn(() => () => {}),
+    };
+    const runtime = new TransportSessionRuntime(runtimeProvider as never, 'sess-struct-only');
+    await runtime.initialize({
+      sessionKey: 'sess-struct-only',
+      sessionName: 'sess-struct-only',
+      projectName: 'p1',
+      cwd: home,
+    });
+    mockBatchAuthFetch(() => ({ allowedDocIds: ['cdoc_struct'], aclEpoch: getSharedMemoryAclEpoch() }));
+
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: '',
+      contentHash: 'h-empty-plain',
+      revision: 1,
+      updatedAt: 100,
+      aclEpoch: getSharedMemoryAclEpoch(),
+      authorizedSessionNames: ['sess-struct-only'],
+      protectedCloudDocEntries: [
+        { docId: 'cdoc_struct', text: 'Structured Secret Without Tag' },
+      ],
+    });
+
+    const resolved = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(resolved.plainPrompt).toBeUndefined();
+    expect(resolved.prompt).toContain('Structured Secret Without Tag');
+
+    runtime.setIdentityPrompt({
+      prompt: resolved.prompt,
+      plainPrompt: resolved.plainPrompt,
+      snapshot: resolved.snapshot,
+    });
+    runtime.send('Run turn with empty plain baseline');
+    await vi.waitFor(() => expect(receivedByRuntime).toHaveLength(1));
+
+    // 1. Default serialized payload delivered to adapter MUST NOT contain the structured secret!
+    const serializedDefault = JSON.stringify(receivedByRuntime[0]);
+    expect(serializedDefault).not.toContain('Structured Secret Without Tag');
+
+    // 2. While authorized, explicit outbound rematerializer yields the structured secret cleanly.
+    const materializedAuthorized = rematerializeOutboundPayload(receivedByRuntime[0]);
+    expect(materializedAuthorized.sessionSystemText).toContain('Structured Secret Without Tag');
+
+    // 3. After revocation, rematerializer drops back to empty (no secret!).
+    invalidateSharedMemoryAcl();
+    const materializedRevoked = rematerializeOutboundPayload(receivedByRuntime[0]);
+    expect(materializedRevoked.sessionSystemText ?? '').not.toContain('Structured Secret Without Tag');
+
+    // 4. Direct dispatchSharedContextSend WITHOUT resolveIdentityBeforeSend ALSO fails closed to plain (even on rematerializeOutboundPayload)!
+    const noResolverPayloads: any[] = [];
+    const noResolverAdapter = {
+      id: 'qwen',
+      connectionMode: 'local-sdk' as const,
+      capabilities: { streaming: true, toolCalling: true, approval: false, sessionRestore: false, multiTurn: true, attachments: false },
+      send: vi.fn(async (_sid: string, payload: unknown) => {
+        noResolverPayloads.push(payload);
+      }),
+    };
+    await dispatchSharedContextSend(noResolverAdapter as never, 'psid-no-resolver', {
+      userMessage: 'No live resolver turn',
+      identityPrompt: resolved.prompt,
+      plainIdentityPrompt: null,
+    });
+    expect(JSON.stringify(noResolverPayloads[0])).not.toContain('Structured Secret Without Tag');
+    expect(rematerializeOutboundPayload(noResolverPayloads[0]).sessionSystemText ?? '').not.toContain('Structured Secret Without Tag');
+  });
+
+  it('Round 5 P0 3a: monotonically tracks confirmed per-target server aclEpoch so delayed lower epochs are rejected', async () => {
+    const home = makeHome('imcodes-unitb-r5p03a-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const rec = seedStoreSession('sess-mono', { runtimeType: 'transport' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-mono' }),
+    };
+    await putLocalSessionIdentityProfile({ scope: 'user', scopeKey: '', content: 'Mono Plain', source: 'web' });
+    setLiveProtectedUserIdentityOverlay({
+      content: 'Mono Plain\n[CloudDoc: D1 | id=cdoc_1] Mono Secret',
+      aclEpoch: 5,
+      authorizedSessionNames: new Set(['sess-mono']),
+    });
+
+    // 1. Server confirms per-target aclEpoch=8 (higher than overlay epoch 5, outer aclEpoch omitted)
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-mono',
+        sessionInstanceId: rec.sessionInstanceId,
+        runtimeEpoch: rec.runtimeEpoch,
+        actorKind: 'owner',
+        actorUserId: 'owner-1',
+        aclEpoch: 8,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const confirmed8 = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(confirmed8.prompt).toContain('Mono Secret');
+    expect(confirmed8.snapshot.confirmedTargetAuthorization?.aclEpoch).toBe(8);
+
+    // 2. Later, a delayed online auth response for the SAME target carries aclEpoch=6 (>= overlay 5, < confirmed 8): MUST reject!
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-mono',
+        sessionInstanceId: rec.sessionInstanceId,
+        runtimeEpoch: rec.runtimeEpoch,
+        actorKind: 'owner',
+        actorUserId: 'owner-1',
+        aclEpoch: 6,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const delayed6 = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(delayed6.prompt).toContain('Mono Plain');
+    expect(delayed6.prompt).not.toContain('Mono Secret');
+    expect(delayed6.snapshot.confirmedTargetAuthorization).toBeUndefined();
+
+    // 3. Re-confirming at aclEpoch=8 still succeeds cleanly!
+    mockBatchAuthFetch(() => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-mono',
+        sessionInstanceId: rec.sessionInstanceId,
+        runtimeEpoch: rec.runtimeEpoch,
+        actorKind: 'owner',
+        actorUserId: 'owner-1',
+        aclEpoch: 8,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    }));
+    const reconfirmed8 = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(reconfirmed8.prompt).toContain('Mono Secret');
+  });
+
+  it('Round 5 P0 3b: socket reconnects invalidate local snapshots without incrementing server ACL floor so identical-epoch re-confirmation succeeds', async () => {
+    const home = makeHome('imcodes-unitb-r5p03b-');
+    vi.stubEnv('IMCODES_HOME', home);
+    resetIdentityStoreCacheForTests();
+    writeFileSync(join(home, 'server.json'), JSON.stringify({
+      workerUrl: 'https://cloud.example.test',
+      serverId: 'srv-1',
+      token: 'srv-tok',
+    }));
+
+    const rec = seedStoreSession('sess-reconn', { runtimeType: 'transport' });
+    const mockRuntime = {
+      getTurnOriginSummary: () => ({ state: 'owner' as const, actorUserId: null, authority: 'owner-reconn' }),
+    };
+    const sameBody = 'Reconnect Plain\n[CloudDoc: D1 | id=cdoc_1] Reconnect Secret';
+
+    const makeAuthServerResponse = () => ({
+      omitOuterAclEpoch: true,
+      allowedDocIds: ['cdoc_1'],
+      targets: [{
+        serverId: 'srv-1',
+        sessionName: 'sess-reconn',
+        sessionInstanceId: rec.sessionInstanceId,
+        runtimeEpoch: rec.runtimeEpoch,
+        actorKind: 'owner' as const,
+        actorUserId: 'owner-1',
+        aclEpoch: 2,
+        authorized: true,
+        allowedDocIds: ['cdoc_1'],
+      }],
+    });
+    mockBatchAuthFetch(makeAuthServerResponse);
+
+    // 1. Initial push + confirmation at server aclEpoch=2
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: sameBody,
+      contentHash: 'h-reconn',
+      revision: 10,
+      updatedAt: 1000,
+      aclEpoch: 2,
+      authorizedSessionNames: ['sess-reconn'],
+    });
+    const before = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(before.prompt).toContain('Reconnect Secret');
+
+    // 2. Simulate 5 socket reconnects (local counter jumps to 5 while server ACL stays at 2!)
+    for (let i = 0; i < 5; i += 1) {
+      invalidateSharedMemoryAclForReconnect();
+    }
+    expect(getSharedMemoryAclEpoch()).toBe(5);
+    expect(getKnownServerAclEpochWatermark()).toBe(0);
+
+    // Old pre-reconnect proof MUST fail closed immediately!
+    const oldProofAfterReconnect = enforceCurrentAuthorizationOnPrompt(before, before.snapshot, {
+      sessionName: 'sess-reconn',
+      sessionInstanceId: rec.sessionInstanceId,
+      runtimeEpoch: rec.runtimeEpoch,
+      runtime: mockRuntime,
+    });
+    expect(oldProofAfterReconnect).toContain('Reconnect Plain');
+    expect(oldProofAfterReconnect).not.toContain('Reconnect Secret');
+
+    // 3. Server re-pushes unchanged identity (aclEpoch=2, revision=10, updatedAt=1000) and confirms target at same aclEpoch=2!
+    await handleSessionIdentityPush({
+      scope: 'user',
+      content: sameBody,
+      contentHash: 'h-reconn',
+      revision: 10,
+      updatedAt: 1000,
+      aclEpoch: 2,
+      authorizedSessionNames: ['sess-reconn'],
+    });
+    expect(getLiveProtectedUserIdentityOverlay()?.aclEpoch).toBe(2);
+
+    const afterReconnect = await resolveEffectiveIdentityPromptWithSnapshot(
+      { ...rec, runtime: mockRuntime },
+      { boundServerId: async () => 'srv-1' },
+    );
+    expect(afterReconnect.prompt).toContain('Reconnect Secret');
+    expect(afterReconnect.snapshot.confirmedTargetAuthorization?.aclEpoch).toBe(2);
+
+    // Pre-reconnect snapshot STILL fails even after re-push; new post-reconnect snapshot succeeds!
+    const replayOldProof = enforceCurrentAuthorizationOnPrompt(before, before.snapshot, {
+      sessionName: 'sess-reconn',
+      sessionInstanceId: rec.sessionInstanceId,
+      runtimeEpoch: rec.runtimeEpoch,
+      runtime: mockRuntime,
+    });
+    expect(replayOldProof).not.toContain('Reconnect Secret');
+    const validNewProof = enforceCurrentAuthorizationOnPrompt(afterReconnect, afterReconnect.snapshot, {
+      sessionName: 'sess-reconn',
+      sessionInstanceId: rec.sessionInstanceId,
+      runtimeEpoch: rec.runtimeEpoch,
+      runtime: mockRuntime,
+    });
+    expect(validNewProof).toContain('Reconnect Secret');
   });
 });

@@ -1773,6 +1773,8 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     const liveResolve = () => (currentlyAuthorized ? protectedIdentity : plainIdentity);
 
     // 1. Positive authorized turn sends protected identity in options.systemPrompt
+    //    while the default serialized payload handed to provider.send() stays plain-only.
+    const sendSpy = vi.spyOn(p, 'send');
     sdkMock.state.scripts.push([{ type: 'result', subtype: 'success', result: 'ok', uuid: 'qd-acl-1' }]);
     await dispatchSharedContextSend(p, route, {
       userMessage: 'Positive Qoder turn',
@@ -1781,6 +1783,9 @@ describe('Qoder SDK readiness and streaming fixtures', () => {
     }, {
       resolveIdentityBeforeSend: liveResolve,
     });
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).toContain('Qoder Plain Rule');
+    expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).not.toContain('Qoder Secret');
+    sendSpy.mockRestore();
     await vi.waitFor(() => expect(events.completions).toHaveLength(1));
     expect(String(sdkMock.state.calls[0]?.options.systemPrompt ?? '')).toContain('Qoder Secret');
 

@@ -35,7 +35,7 @@ import {
   setLiveProtectedUserIdentityOverlay,
   type ProtectedCloudDocEntry,
 } from './session-identity-resolver.js';
-import { getSharedMemoryAclEpoch } from './shared-context-acl-state.js';
+import { getKnownServerAclEpochWatermark } from './shared-context-acl-state.js';
 import { syncSessionIdentities } from './session-identity-sync.js';
 
 /** Server -> daemon: get/set/delete a PROJECT/SESSION profile on local disk. */
@@ -102,7 +102,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
   if (cmd.scope !== 'user') return;
   try {
     if (cmd.deleted === true) {
-      const currentGlobalEpoch = Math.max(getSharedMemoryAclEpoch(), getLastKnownEffectiveAclEpoch());
+      const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
       const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)
         ? Math.trunc(cmd.aclEpoch)
         : undefined;
@@ -138,7 +138,7 @@ export async function handleSessionIdentityPush(cmd: Record<string, unknown>): P
         ? new Set((cmd.authorizedSessionNames as unknown[]).filter((item): item is string => typeof item === 'string'))
         : null;
       // Compare ONLY against global server epoch (never mixed with local scoped invalidation counters).
-      const currentGlobalEpoch = Math.max(getSharedMemoryAclEpoch(), getLastKnownEffectiveAclEpoch());
+      const currentGlobalEpoch = Math.max(getKnownServerAclEpochWatermark(), getLastKnownEffectiveAclEpoch());
       const seqBefore = getAclInvalidationSeq();
       const globalSeqBefore = getGlobalAclInvalidationSeq();
       const pushEpoch = typeof cmd.aclEpoch === 'number' && Number.isFinite(cmd.aclEpoch)

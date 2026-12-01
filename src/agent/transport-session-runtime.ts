@@ -720,6 +720,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _systemPrompt: string | undefined;
   private _identityPrompt: string | undefined;
   private _identityPlainPrompt: string | undefined;
+  private _identityHasPlainContract = false;
   private _identityAuthSnapshot: IdentityAuthorizationSnapshot | null = null;
   private _identitySessionName: string | undefined;
   private _identityInstanceId: string | undefined;
@@ -1594,6 +1595,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       const nextPlain = promptOrContract.plainPrompt?.trim() || undefined;
       const nextSnapshot = promptOrContract.snapshot ?? null;
       this._identityPlainPrompt = nextPlain;
+      this._identityHasPlainContract = true;
       if (nextSnapshot && !this.isSnapshotCurrent(nextSnapshot)) {
         this._identityPrompt = nextPlain;
         this._identityAuthSnapshot = null;
@@ -1605,6 +1607,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     this._identityPrompt = promptOrContract?.trim() || undefined;
     this._identityPlainPrompt = this._identityPrompt;
+    this._identityHasPlainContract = false;
     this._identityAuthSnapshot = null;
   }
   refreshIdentityPrompt(): void {
@@ -5653,7 +5656,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         description: this._description,
         systemPrompt: this._systemPrompt,
         identityPrompt: this.resolveCurrentTurnIdentityPrompt(),
-        ...(this._identityPlainPrompt !== undefined ? { plainIdentityPrompt: this._identityPlainPrompt } : {}),
+        ...(this._identityHasPlainContract || this._identityPlainPrompt !== undefined
+          ? { plainIdentityPrompt: this._identityPlainPrompt ?? null }
+          : {}),
         suppressMcpMemorySearchGuidance: false,
         suppressAgentProgressGuidance: false,
         suppressFilePathReportingGuidance: false,

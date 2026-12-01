@@ -40,7 +40,7 @@ import {
   isCronSilentResult,
 } from '../../../shared/cron-types.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
-import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { rematerializeOutboundPayload, resolveOutboundProtectedIdentityDelta } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
@@ -3893,28 +3893,15 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     }
   }
 
-  private async applyOutboundSystemInstruction(
-    state: OpenCodeSessionState,
-    generation: number,
-    payload: ProviderContextPayload,
-  ): Promise<ProviderContextPayload | null> {
-    let outbound = rematerializeOutboundPayload(payload);
-    let system = composeProviderSystemText(outbound);
-    await this.applySystemInstruction(state, system);
-    this.assertRouteOwner(state);
-    if (!this.isCurrent(state, generation) || state.cancelled) return null;
-    const latest = rematerializeOutboundPayload(payload);
-    if (latest !== outbound) {
-      outbound = latest;
-      const nextSystem = composeProviderSystemText(outbound);
-      if (nextSystem !== system) {
-        system = nextSystem;
-        await this.applySystemInstruction(state, system);
-        this.assertRouteOwner(state);
-        if (!this.isCurrent(state, generation) || state.cancelled) return null;
-      }
+  private buildOutboundPromptText(payload: ProviderContextPayload): string {
+    const outbound = rematerializeOutboundPayload(payload);
+    const protectedDelta = outbound !== payload
+      ? resolveOutboundProtectedIdentityDelta(payload)
+      : undefined;
+    if (protectedDelta) {
+      return `<imcodes-protected-context>\n${protectedDelta}\n</imcodes-protected-context>\n\n${outbound.assembledMessage}`;
     }
-    return outbound;
+    return outbound.assembledMessage;
   }
 
   async send(
@@ -4006,8 +3993,10 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         await this.syncSessionModelAndEffort(state);
         this.assertRouteOwner(state);
         if (!this.isCurrent(state, generation) || state.cancelled) return;
-        const outboundPayload = await this.applyOutboundSystemInstruction(state, generation, payload);
-        if (!outboundPayload) return;
+        // Persist ONLY the non-protected baseline system instruction so OpenCode SQLite never retains protected content.
+        await this.applySystemInstruction(state, composeProviderSystemText(payload));
+        this.assertRouteOwner(state);
+        if (!this.isCurrent(state, generation) || state.cancelled) return;
         const admissionAbort = new AbortController();
         state.pendingAdmissionAbort = admissionAbort;
         try {
@@ -4017,7 +4006,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
               {
                 sessionID: state.providerSessionId,
                 id: messageId,
-                text: outboundPayload.assembledMessage,
+                text: this.buildOutboundPromptText(payload),
                 ...(files.length > 0 ? { files } : {}),
               },
               admissionAbort.signal,
@@ -6211,8 +6200,9 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         await this.syncSessionModelAndEffort(state);
         if (aborted()) return;
         this.assertRouteOwner(state);
-        const retryOutboundPayload = await this.applyOutboundSystemInstruction(state, healGeneration, params.payload);
-        if (!retryOutboundPayload) return;
+        await this.applySystemInstruction(state, composeProviderSystemText(params.payload));
+        if (aborted()) return;
+        this.assertRouteOwner(state);
         this.emitStatus(state.routeId, { status: 'working', label: 'OpenCode is working…' });
         state.authHealPhase = 'retry-dispatched';
         state.authHealRetryAcked = false;
@@ -6226,7 +6216,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
               {
                 sessionID: state.providerSessionId,
                 id: retryMessageId,
-                text: retryOutboundPayload.assembledMessage,
+                text: this.buildOutboundPromptText(params.payload),
                 ...(params.files.length > 0 ? { files: params.files } : {}),
               },
               admissionAbort.signal,
