@@ -1555,6 +1555,7 @@ export function browserLaunchArgsForTest(userDataDir: string, args: Record<strin
 export interface BrowserDiscoveryDeps {
   platform?: BrowserPlatform;
   env?: NodeJS.ProcessEnv;
+  cwd?: string;
   homeDir?: string;
   uid?: number;
   extraCacheRoots?: string[];
@@ -1690,49 +1691,58 @@ async function ancestorsAreSafe(startPath: string, trustedUid: number | undefine
   return true;
 }
 
-async function isTrustedPlaywrightExecutable(
+async function resolveTrustedPlaywrightExecutable(
   root: string,
   versionDirName: string,
   relExe: string,
   trustedUid: number | undefined,
-): Promise<boolean> {
-  const versionDir = join(root, versionDirName);
+): Promise<string | null> {
+  const configuredRoot = resolve(root);
+  const versionDir = join(configuredRoot, versionDirName);
   const subDir = join(versionDir, dirname(relExe));
   const exePath = join(versionDir, relExe);
+
+  let rootLstat;
+  try {
+    rootLstat = await lstat(configuredRoot);
+  } catch {
+    return null;
+  }
+  if (!isTrustedOwner(rootLstat.uid, trustedUid)) return null;
 
   for (const dir of [versionDir, subDir]) {
     let st;
     try {
       st = await lstat(dir);
     } catch {
-      return false;
+      return null;
     }
-    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
   }
   let exeLstat;
   try {
     exeLstat = await lstat(exePath);
   } catch {
-    return false;
+    return null;
   }
-  if (exeLstat.isSymbolicLink() || !exeLstat.isFile()) return false;
+  if (exeLstat.isSymbolicLink() || !exeLstat.isFile()) return null;
 
   let realRoot: string;
   let realExe: string;
   try {
-    realRoot = await realpath(root);
+    realRoot = await realpath(configuredRoot);
     realExe = await realpath(exePath);
   } catch {
-    return false;
+    return null;
   }
 
   const relFromRoot = relative(realRoot, realExe);
   if (!relFromRoot || relFromRoot.startsWith('..') || isAbsolute(relFromRoot)) {
-    return false;
+    return null;
   }
 
   // Ensure both the configured cache root path (before resolving root symlinks) and the resolved binary path stay inside trusted ownership/mode boundaries.
-  if (!await ancestorsAreSafe(dirname(resolve(root)), trustedUid, false)) return false;
+  if (!await ancestorsAreSafe(dirname(configuredRoot), trustedUid, false)) return null;
 
   let cur = realExe;
   while (true) {
@@ -1740,35 +1750,37 @@ async function isTrustedPlaywrightExecutable(
     try {
       st = await lstat(cur);
     } catch {
-      return false;
+      return null;
     }
-    if (!isTrustedOwner(st.uid, trustedUid)) return false;
-    if ((st.mode & 0o022) !== 0) return false;
+    if (!isTrustedOwner(st.uid, trustedUid)) return null;
+    if ((st.mode & 0o022) !== 0) return null;
     if (cur === realRoot) {
       const parentAboveRoot = dirname(cur);
       if (parentAboveRoot !== cur && !await ancestorsAreSafe(parentAboveRoot, trustedUid, false)) {
-        return false;
+        return null;
       }
       break;
     }
     const parent = dirname(cur);
-    if (parent === cur) return false;
+    if (parent === cur) return null;
     cur = parent;
   }
 
-  return isExecutableRegularFile(realExe);
+  return (await isExecutableRegularFile(realExe)) ? realExe : null;
 }
 
 async function collectPlaywrightCacheRoots(deps: BrowserDiscoveryDeps): Promise<string[]> {
   const env = deps.env ?? process.env;
+  const cwd = deps.cwd ?? process.cwd();
   const homeDir = deps.homeDir ?? homedir();
   const extraCacheRoots = deps.extraCacheRoots ?? [];
   const roots: string[] = [];
   const seen = new Set<string>();
-  const addRoot = (root: string | undefined) => {
+  const addRoot = (root: string | undefined, allowRelative = false) => {
     const trimmed = root?.trim();
-    if (!trimmed || !isAbsolute(trimmed)) return;
-    const normalized = resolve(trimmed);
+    if (!trimmed) return;
+    if (!isAbsolute(trimmed) && !allowRelative) return;
+    const normalized = isAbsolute(trimmed) ? resolve(trimmed) : resolve(cwd, trimmed);
     if (seen.has(normalized)) return;
     seen.add(normalized);
     roots.push(normalized);
@@ -1784,7 +1796,7 @@ async function collectPlaywrightCacheRoots(deps: BrowserDiscoveryDeps): Promise<
   }
   const envPath = env.PLAYWRIGHT_BROWSERS_PATH?.trim();
   if (envPath && envPath !== '0') {
-    addRoot(envPath);
+    addRoot(envPath, true);
   }
   for (const root of extraCacheRoots) {
     addRoot(root);
@@ -1799,7 +1811,7 @@ const PLAYWRIGHT_CHROMIUM_RELATIVE_EXES = ['chrome-linux64/chrome', 'chrome-linu
 async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Promise<string | null> {
   const trustedUid = deps.uid !== undefined ? deps.uid : process.getuid?.();
   const roots = await collectPlaywrightCacheRoots(deps);
-  const candidates: Array<{ revision: number; rootOrder: number; relOrder: number; root: string; versionDirName: string; relExe: string; exePath: string }> = [];
+  const candidates: Array<{ revision: number; rootOrder: number; relOrder: number; root: string; versionDirName: string; relExe: string }> = [];
 
   for (let rootOrder = 0; rootOrder < roots.length; rootOrder += 1) {
     const root = roots[rootOrder];
@@ -1832,7 +1844,6 @@ async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Pro
           root,
           versionDirName: entry.name,
           relExe,
-          exePath: join(root, entry.name, relExe),
         });
       }
     }
@@ -1845,8 +1856,14 @@ async function findPlaywrightChromiumExecutable(deps: BrowserDiscoveryDeps): Pro
   ));
 
   for (const candidate of candidates) {
-    if (await isTrustedPlaywrightExecutable(candidate.root, candidate.versionDirName, candidate.relExe, trustedUid)) {
-      return candidate.exePath;
+    const verifiedExe = await resolveTrustedPlaywrightExecutable(
+      candidate.root,
+      candidate.versionDirName,
+      candidate.relExe,
+      trustedUid,
+    );
+    if (verifiedExe) {
+      return verifiedExe;
     }
   }
   return null;

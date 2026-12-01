@@ -18,13 +18,13 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function resolveAndLaunchXfceHelper(root: string, url: string) {
+async function resolveAndLaunchXfceHelper(root: string, url: string, xdgDataHome = join(root, 'home/.local/share')) {
   const helpersRc = await readFile(join(root, 'home/.config/xfce4/helpers.rc'), 'utf8');
   const match = /^WebBrowser=(.+)$/m.exec(helpersRc);
   expect(match?.[1]).toBeTruthy();
   const id = match![1].trim();
   const searchDirs = [
-    join(root, 'home/.local/share/xfce4/helpers'),
+    join(xdgDataHome, 'xfce4/helpers'),
     join(root, 'usr/local/share/xfce4/helpers'),
     join(root, 'usr/share/xfce4/helpers'),
   ];
@@ -580,6 +580,42 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect(resolved.id).toBe('chromium');
     expect(resolved.binary).toBe('chromium-browser');
     expect(await readFile(join(mixed.root, 'launched-browsers'), 'utf8')).toContain('launched chromium-browser https://mixed-binaries.example');
+  });
+
+  it('writes generated XFCE helpers under custom XDG_DATA_HOME inside HOME and skips unsafe outside XDG_DATA_HOME', async () => {
+    // 1. Custom XDG_DATA_HOME inside $TARGET_HOME writes, verifies, resolves, and launches from that XDG dir.
+    const customXdg = await desktopShellFixture(dirs, {
+      chromeDownloadOk: true,
+      curlOk: false,
+      xdgDataHome: 'home/.xdg-custom/data',
+    });
+    const resCustom = await customXdg.run(script, ['--user', 'ai', '--no-firefox']);
+    expect(resCustom.code).toBe(0);
+    expect(existsSync(join(customXdg.root, 'home/.local/share/xfce4/helpers/google-chrome.desktop'))).toBe(false);
+    expect(existsSync(join(customXdg.root, 'home/.xdg-custom/data/xfce4/helpers/google-chrome.desktop'))).toBe(true);
+    expect(await readFile(join(customXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+    const resolvedCustom = await resolveAndLaunchXfceHelper(
+      customXdg.root,
+      'https://custom-xdg.example',
+      join(customXdg.root, 'home/.xdg-custom/data'),
+    );
+    expect(resolvedCustom.id).toBe('google-chrome');
+    expect(await readFile(join(customXdg.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://custom-xdg.example');
+
+    // 2. XDG_DATA_HOME outside $TARGET_HOME with no visible system helper skips writing outside and keeps existing helpers.rc.
+    const outsideXdg = await desktopShellFixture(dirs, {
+      snapFirefox: true,
+      chromeDownloadOk: true,
+      curlOk: false,
+      xdgDataHome: 'outside-xdg',
+    });
+    await mkdir(join(outsideXdg.root, 'outside-xdg'), { recursive: true });
+    await mkdir(join(outsideXdg.root, 'home/.config/xfce4'), { recursive: true });
+    await writeFile(join(outsideXdg.root, 'home/.config/xfce4/helpers.rc'), 'WebBrowser=firefox\n');
+    expect((await outsideXdg.run(script, ['--user', 'ai', '--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(outsideXdg.root, 'outside-xdg/xfce4/helpers/google-chrome.desktop'))).toBe(false);
+    expect(existsSync(join(outsideXdg.root, 'home/.local/share/xfce4/helpers/google-chrome.desktop'))).toBe(false);
+    expect(await readFile(join(outsideXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
   });
 });
 

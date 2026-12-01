@@ -786,6 +786,9 @@ if has_non_snap_chrome || command -v firefox >/dev/null 2>&1 || command -v firef
 set -euo pipefail
 TARGET_HOME="$1"
 XDG_DATA_HOME="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
+while [[ "$XDG_DATA_HOME" == */ && "$XDG_DATA_HOME" != "/" ]]; do
+  XDG_DATA_HOME="${XDG_DATA_HOME%/}"
+done
 XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
 bin_is_snap_wrapper() {
@@ -983,6 +986,66 @@ filter_non_snap_binaries() {
   printf '%s\n' "$out"
 }
 
+resolve_safe_user_helpers_dir() {
+  local target_norm="$TARGET_HOME"
+  while [[ "$target_norm" == */ && "$target_norm" != "/" ]]; do
+    target_norm="${target_norm%/}"
+  done
+  local data_norm="$XDG_DATA_HOME"
+  [[ -n "$target_norm" && -n "$data_norm" ]] || return 1
+  if [[ "$data_norm" == "$target_norm" ]]; then
+    printf '%s\n' "$target_norm/xfce4/helpers"
+    return 0
+  fi
+  if [[ "$data_norm" == "$target_norm/"* ]]; then
+    local rel="${data_norm#"$target_norm/"}"
+    local old_ifs="$IFS" seg="" joined=""
+    IFS='/'
+    for seg in $rel; do
+      [[ -n "$seg" ]] || continue
+      if [[ "$seg" == "." || "$seg" == ".." ]]; then
+        IFS="$old_ifs"
+        return 1
+      fi
+      joined+="/$seg"
+    done
+    IFS="$old_ifs"
+    printf '%s\n' "${target_norm}${joined}/xfce4/helpers"
+    return 0
+  fi
+  return 1
+}
+
+ensure_user_helper_dirs() {
+  local target_norm="$TARGET_HOME"
+  while [[ "$target_norm" == */ && "$target_norm" != "/" ]]; do
+    target_norm="${target_norm%/}"
+  done
+  local data_norm="$XDG_DATA_HOME"
+  [[ -n "$target_norm" && -n "$data_norm" ]] || return 1
+  local -a parts=()
+  if [[ "$data_norm" == "$target_norm" ]]; then
+    parts=(xfce4 helpers)
+  elif [[ "$data_norm" == "$target_norm/"* ]]; then
+    local rel="${data_norm#"$target_norm/"}"
+    local old_ifs="$IFS" seg=""
+    IFS='/'
+    for seg in $rel; do
+      [[ -n "$seg" ]] || continue
+      if [[ "$seg" == "." || "$seg" == ".." ]]; then
+        IFS="$old_ifs"
+        return 1
+      fi
+      parts+=("$seg")
+    done
+    IFS="$old_ifs"
+    parts+=(xfce4 helpers)
+  else
+    return 1
+  fi
+  safe_ensure_dir_under "$target_norm" "${parts[@]}"
+}
+
 ensure_user_helper_desktop() {
   local id="$1"
   local icon="$2"
@@ -990,12 +1053,17 @@ ensure_user_helper_desktop() {
   local binaries="$4"
   local allow_snap="${5:-0}"
   [[ -n "$binaries" ]] || return 1
-  local user_helpers_dir="$TARGET_HOME/.local/share/xfce4/helpers"
-  safe_ensure_dir_under "$TARGET_HOME" .local share xfce4 helpers || return 1
+  local user_helpers_dir=""
+  user_helpers_dir="$(resolve_safe_user_helpers_dir)" || return 1
+  ensure_user_helper_dirs || return 1
   local content=""
   content=$'[Desktop Entry]\nVersion=1.0\nEncoding=UTF-8\nType=X-XFCE-Helper\nIcon='"${icon}"$'\nName='"${name}"$'\nStartupNotify=true\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries='"${binaries}"$'\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n'
-  if safe_write_regular_file "$user_helpers_dir/$id.desktop" "$content" && helper_valid_for_web "$user_helpers_dir/$id.desktop" "$allow_snap"; then
-    return 0
+  if safe_write_regular_file "$user_helpers_dir/$id.desktop" "$content"; then
+    local resolved_helper=""
+    resolved_helper="$(find_helper_desktop "$id" 2>/dev/null || true)"
+    if [[ "$resolved_helper" == "$user_helpers_dir/$id.desktop" ]] && helper_valid_for_web "$resolved_helper" "$allow_snap"; then
+      return 0
+    fi
   fi
   return 1
 }

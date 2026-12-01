@@ -547,12 +547,12 @@ describe('computer use runner open-computer-use CLI', () => {
 
       // 1. Numeric revision comparison picks same-UID 1255 over 1243, 999, non-exec 1300, and empty 1350.
       //    Unconfigured other-account /home/* dirs are never scanned or preferred even at higher revision 1999.
-      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1255);
-      await expect(firstExistingBrowserForTest({ channel: 'chromium' }, noSystem)).resolves.toBe(rev1255);
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1255));
+      await expect(firstExistingBrowserForTest({ channel: 'chromium' }, noSystem)).resolves.toBe(realpathSync(rev1255));
 
       // Older chrome-linux/chrome layout is supported when chrome-linux64 is absent.
       rmSync(join(pwHome, 'chromium-1255'), { recursive: true, force: true });
-      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1243Legacy);
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1243Legacy));
 
       // 2. Trust boundary checks: other-UID process (e.g. root UID 0) must reject files owned by current non-root UID.
       if (process.getuid && process.getuid() !== 0) {
@@ -578,19 +578,19 @@ describe('computer use runner open-computer-use CLI', () => {
         await expect(firstExistingBrowserForTest({}, {
           ...noSystem,
           env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
-        })).resolves.toBe(rev1243Legacy);
+        })).resolves.toBe(realpathSync(rev1243Legacy));
 
         chmodSync(writableParent, 0o755);
         await expect(firstExistingBrowserForTest({}, {
           ...noSystem,
           env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
-        })).resolves.toBe(writableRev1500);
+        })).resolves.toBe(realpathSync(writableRev1500));
 
         chmodSync(writableRev1500, 0o777);
         await expect(firstExistingBrowserForTest({}, {
           ...noSystem,
           env: { PLAYWRIGHT_BROWSERS_PATH: writableRoot },
-        })).resolves.toBe(rev1243Legacy);
+        })).resolves.toBe(realpathSync(rev1243Legacy));
       } finally {
         chmodSync(writableParent, 0o755);
       }
@@ -602,7 +602,49 @@ describe('computer use runner open-computer-use CLI', () => {
       const escapeDir = join(customPw, 'chromium-1600', 'chrome-linux64');
       mkdirSync(escapeDir, { recursive: true });
       symlinkSync(outsideExe, join(escapeDir, 'chrome'));
-      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1243Legacy);
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // Cache root symlink alias returns the verified canonical realpath (not unverified alias), and enforces trust on both.
+      const managedCache = join(sandbox, 'managed-cache');
+      const managedRev1700 = join(managedCache, 'chromium-1700', 'chrome-linux64', 'chrome');
+      mkdirSync(join(managedRev1700, '..'), { recursive: true });
+      writeFileSync(managedRev1700, '#!/bin/sh\nexit 0\n');
+      chmodSync(managedRev1700, 0o755);
+      const cacheLink = join(sandbox, 'cache-link');
+      symlinkSync(managedCache, cacheLink);
+      const canonicalManagedExe = realpathSync(managedRev1700);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        env: { PLAYWRIGHT_BROWSERS_PATH: cacheLink },
+      })).resolves.toBe(canonicalManagedExe);
+
+      // Relative PLAYWRIGHT_BROWSERS_PATH (e.g. ./managed-cache or ../untrusted) resolves against cwd and stays trust-checked.
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        cwd: sandbox,
+        env: { PLAYWRIGHT_BROWSERS_PATH: './managed-cache' },
+      })).resolves.toBe(canonicalManagedExe);
+      const untrustedRelRoot = join(sandbox, 'untrusted-rel');
+      const untrustedRelExe = join(untrustedRelRoot, 'chromium-1800', 'chrome-linux64', 'chrome');
+      mkdirSync(join(untrustedRelExe, '..'), { recursive: true });
+      writeFileSync(untrustedRelExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(untrustedRelExe, 0o755);
+      chmodSync(untrustedRelRoot, 0o777);
+      try {
+        await expect(firstExistingBrowserForTest({}, {
+          ...noSystem,
+          cwd: managedCache,
+          env: { PLAYWRIGHT_BROWSERS_PATH: '../untrusted-rel' },
+        })).resolves.toBe(realpathSync(rev1243Legacy));
+      } finally {
+        chmodSync(untrustedRelRoot, 0o755);
+      }
+      // Relative XDG_CACHE_HOME remains rejected (absolute only).
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        cwd: sandbox,
+        env: { XDG_CACHE_HOME: './rel-xdg' },
+      })).resolves.toBe(realpathSync(rev1243Legacy));
 
       // 3. Invalid system browser candidates (Snap wrapper, snap symlink, non-executable, directory) must NOT block Playwright fallback.
       await expect(firstExistingBrowserForTest({}, {
@@ -614,7 +656,7 @@ describe('computer use runner open-computer-use CLI', () => {
           if (cmd === 'chromium') return snapSymlink;
           return null;
         },
-      })).resolves.toBe(rev1243Legacy);
+      })).resolves.toBe(realpathSync(rev1243Legacy));
 
       // 4. Real non-Snap native system browser wins over Playwright fallback.
       await expect(firstExistingBrowserForTest({}, {
@@ -653,11 +695,11 @@ describe('computer use runner open-computer-use CLI', () => {
       mkdirSync(join(rev1400, '..'), { recursive: true });
       writeFileSync(rev1400, '#!/bin/sh\nexit 0\n');
       chmodSync(rev1400, 0o755);
-      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(rev1400);
+      await expect(firstExistingBrowserForTest({}, noSystem)).resolves.toBe(realpathSync(rev1400));
       await expect(firstExistingBrowserForTest({}, {
         ...noSystem,
         env: { PLAYWRIGHT_BROWSERS_PATH: '0' },
-      })).resolves.toBe(rev1243Legacy);
+      })).resolves.toBe(realpathSync(rev1243Legacy));
     } finally {
       rmSync(sandbox, { recursive: true, force: true });
     }

@@ -32,6 +32,7 @@ export async function desktopShellFixture(dirs: string[], options: {
   fail?: string;
   readyAt?: number;
   euid?: number;
+  xdgDataHome?: string;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'imcodes-desktop-shell-'));
   dirs.push(root);
@@ -490,7 +491,9 @@ xdpyinfo() {
         env: {
           PATH: join(root, 'bin'), HOME: join(root, 'home'),
           TMPDIR: join(root, 'tmp'),
-          XDG_DATA_HOME: join(root, 'home/.local/share'),
+          XDG_DATA_HOME: options.xdgDataHome
+            ? (options.xdgDataHome.startsWith('/') ? options.xdgDataHome : join(root, options.xdgDataHome))
+            : join(root, 'home/.local/share'),
           XDG_DATA_DIRS: `${join(root, 'usr/local/share')}:${join(root, 'usr/share')}`,
           IMCODES_HOME: join(root, 'home/.imcodes'), CODEX_HOME: join(root, 'home/.codex'),
           BASH_ENV: shims, FIXTURE_ROOT: root, SUDO_USER: 'ai',
