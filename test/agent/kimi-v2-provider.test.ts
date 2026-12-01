@@ -17,6 +17,10 @@ import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { __testing__ as transportRelayTesting } from '../../src/daemon/transport-relay.js';
 import { PREFERENCE_CONTEXT_END, PREFERENCE_CONTEXT_START } from '../../shared/preference-ingest.js';
 import { SUPERVISION_CONTRACT_PREAMBLE_END, SUPERVISION_CONTRACT_PREAMBLE_START } from '../../shared/supervision-config.js';
+import {
+  dispatchSharedContextSend,
+  SharedContextDispatchError,
+} from '../../src/agent/transport-runtime-assembly.js';
 
 const {
   mockSpawn,
@@ -2725,5 +2729,53 @@ describe('KimiV2Provider', () => {
       }
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('R5 P0 #1: rethrows SharedContextDispatchError without emitting onError or sending prompt on pre-RPC invalidation', async () => {
+    let releaseNewSession!: () => void;
+    let newSessionEntered = false;
+    let calls = 0;
+    const gate = new Promise<void>((res) => { releaseNewSession = res; });
+    const conn = makeMockConn({
+      newSession: vi.fn(async () => {
+        calls += 1;
+        if (calls === 2) {
+          newSessionEntered = true;
+          await gate;
+        }
+        return { sessionId: `kimi-r5-${calls}` };
+      }),
+    });
+    state.connQueue.push(conn);
+
+    const provider = new KimiV2Provider();
+    await provider.connect({});
+    const errors: Array<{ code: string; message: string }> = [];
+    provider.onError((_sid, err) => errors.push(err));
+    const sid = 'kimi-v2-r5-p0-1';
+    await provider.createSession({ sessionKey: sid, cwd: '/tmp/proj' });
+    const st = (provider as unknown as { sessions: Map<string, { loaded: boolean; providerSessionId: string }> }).sessions.get(sid)!;
+    st.loaded = false;
+    st.providerSessionId = '';
+
+    let cloudDocsValid = true;
+    const sendPromise = dispatchSharedContextSend(provider, sid, {
+      providerId: provider.id,
+      userMessage: 'hello kimi v2',
+      systemPrompt: 'sys',
+    }, {
+      resolveCloudSkillDocsBeforeSend: () => (
+        cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+      ),
+    });
+
+    await vi.waitFor(() => expect(newSessionEntered).toBe(true));
+    cloudDocsValid = false;
+    releaseNewSession();
+
+    await expect(sendPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+    expect(errors).toEqual([]);
+    expect(conn.prompt).not.toHaveBeenCalled();
+    await provider.disconnect();
   });
 });

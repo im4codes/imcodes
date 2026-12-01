@@ -48,7 +48,7 @@ import logger from '../../util/logger.js';
 import { withTimeoutOutcome } from '../../util/timeout-outcome.js';
 import { getCursorRuntimeConfig } from '../cursor-runtime-config.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
-import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
 import { sessionSystemContractKey, shouldInjectSessionSystemContract } from '../session-system-contract.js';
 import {
@@ -1234,6 +1234,15 @@ export class CursorAcpProvider implements TransportProvider {
         throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'Cursor ACP prompt write failed', true);
       }
     } catch (err) {
+      if (!promptDispatched && err instanceof SharedContextDispatchError) {
+        if (!turn.settled) {
+          turn.settled = true;
+          this.clearTurnTimersAndState(state, turn);
+          this.clearStatus(routeId, state);
+        }
+        turn.resolvePhysicalTerminal();
+        throw err;
+      }
       const normalized = this.normalizeError(err, state.acpSessionId);
       this.failTurn(state, turn, normalized);
       if (!promptDispatched) {

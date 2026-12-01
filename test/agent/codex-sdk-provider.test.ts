@@ -409,7 +409,11 @@ import {
   type SessionIdentityProfile,
 } from '../../shared/session-identity.js';
 import { buildAuditConvergenceContract } from '../../shared/audit-convergence.js';
-import { compileAgentContextArtifact } from '../../src/agent/transport-runtime-assembly.js';
+import {
+  compileAgentContextArtifact,
+  dispatchSharedContextSend,
+  SharedContextDispatchError,
+} from '../../src/agent/transport-runtime-assembly.js';
 import { REAL_DEVICE_TESTING_SYSTEM_GUIDANCE } from '../../shared/transport-runtime-prompts.js';
 
 const activeCodexProviders = new Set<CodexSdkProvider>();
@@ -9160,6 +9164,103 @@ describe('CodexSdkProvider normalChannel startup serialization', () => {
       if (origHome === undefined) delete process.env.HOME; else process.env.HOME = origHome;
       if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
       await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it('R5 P0 #1: rethrows SharedContextDispatchError without emitting onError or sending turn/start or thread/compact/start on pre-RPC invalidation', async () => {
+    const provider = createCodexProvider();
+    const startIdx = childProcessMock.children.length;
+    await provider.connect({ binaryPath: 'codex' });
+    const child = childProcessMock.children[startIdx]!;
+    const sid = await provider.createSession({ sessionKey: 'codex-r5-p0-1', cwd: '/tmp/proj', agentId: 'gpt-5.4' });
+
+    const errors: ProviderError[] = [];
+    provider.onError((_id, err) => errors.push(err));
+
+    const assemblyInput = {
+      providerId: provider.id,
+      userMessage: 'hello codex',
+      systemPrompt: 'sys',
+    };
+
+    // 1) Normal startTurn path: suspend during pre-RPC prompt lookup, invalidate before turn/start -> must reject with SharedContextDispatchError, zero onError, zero turn/start!
+    let releasePromptGate!: () => void;
+    const promptGate = new Promise<void>((res) => { releasePromptGate = res; });
+    let holdOnce = true;
+    const origGetBase = (await import('../../src/agent/codex-runtime-config.js')).getCodexBaseInstructions as ReturnType<typeof vi.fn>;
+    const prevImpl = origGetBase.getMockImplementation();
+    origGetBase.mockImplementation(async (model?: string) => {
+      if (holdOnce) {
+        holdOnce = false;
+        await promptGate;
+      }
+      return prevImpl ? prevImpl(model) : undefined;
+    });
+
+    try {
+      let cloudDocsValid = true;
+      const sendPromise = dispatchSharedContextSend(provider, sid, assemblyInput, {
+        resolveCloudSkillDocsBeforeSend: () => (
+          cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+        ),
+      });
+      await waitForCondition(() => holdOnce === false);
+      cloudDocsValid = false;
+      releasePromptGate();
+
+      await expect(sendPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+      expect(errors).toEqual([]);
+      expect(child.requests.filter((r) => r.method === 'turn/start')).toHaveLength(0);
+
+      // Clean retry after invalidation works normally (turnStartInFlight was cleared)
+      cloudDocsValid = true;
+      await dispatchSharedContextSend(provider, sid, {
+        providerId: provider.id,
+        userMessage: 'hello codex clean retry',
+        systemPrompt: 'sys',
+      }, {
+        resolveCloudSkillDocsBeforeSend: () => ({ valid: true }),
+      });
+      expect(child.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+      expect(errors).toEqual([]);
+
+      // Complete turn-1 so compact can run next
+      child.emits({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed', items: [], error: null } } });
+      await new Promise((r) => realSetTimeout(r, 15));
+
+      // 2) startCompact path (/compact): suspend pre-RPC base instructions on loaded=false -> invalidate -> must reject with SharedContextDispatchError, zero onError, zero thread/compact/start!
+      const state = (provider as unknown as { sessions: Map<string, { loaded: boolean }> }).sessions.get(sid)!;
+      state.loaded = false;
+      let releaseCompactGate!: () => void;
+      const compactGate = new Promise<void>((res) => { releaseCompactGate = res; });
+      holdOnce = true;
+      origGetBase.mockImplementation(async (model?: string) => {
+        if (holdOnce) {
+          holdOnce = false;
+          await compactGate;
+        }
+        return prevImpl ? prevImpl(model) : undefined;
+      });
+      cloudDocsValid = true;
+      const compactPromise = dispatchSharedContextSend(provider, sid, {
+        providerId: provider.id,
+        userMessage: '/compact',
+        systemPrompt: 'sys',
+      }, {
+        resolveCloudSkillDocsBeforeSend: () => (
+          cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+        ),
+      });
+      await waitForCondition(() => holdOnce === false);
+      cloudDocsValid = false;
+      releaseCompactGate();
+
+      await expect(compactPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+      expect(errors).toEqual([]);
+      expect(child.requests.filter((r) => r.method === 'thread/compact/start')).toHaveLength(0);
+    } finally {
+      origGetBase.mockImplementation(prevImpl);
+      await provider.disconnect();
     }
   });
 });

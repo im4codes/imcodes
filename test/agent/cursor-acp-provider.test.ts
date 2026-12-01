@@ -13,6 +13,10 @@ import { getCursorRuntimeConfig, __cursorRuntimeConfigInternals } from '../../sr
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
 import { __testing__ as transportRelayTesting } from '../../src/daemon/transport-relay.js';
 import { resetTransportQueueStoreForTests } from '../../src/daemon/transport-queue-store.js';
+import {
+  dispatchSharedContextSend,
+  SharedContextDispatchError,
+} from '../../src/agent/transport-runtime-assembly.js';
 import type { ProviderContextPayload } from '../../shared/context-types.js';
 import {
   IMCODES_DAEMON_NAMESPACE_ENV,
@@ -1785,5 +1789,47 @@ describe('CursorAcpProvider', () => {
 
     await provider.disconnect();
     expect(provider.canListSessions()).toBe(true);
+  });
+
+  it('R5 P0 #1: rethrows SharedContextDispatchError without emitting onError or sending session/prompt on pre-RPC invalidation', async () => {
+    let releaseSessionNew!: () => void;
+    let sessionNewEntered = false;
+    const sessionNewGate = new Promise<void>((res) => { releaseSessionNew = res; });
+    installHarness((req, proc) => {
+      if (req.method === 'initialize') {
+        proc.reply(req.id!, { protocolVersion: 1, agentCapabilities: { loadSession: true } });
+      } else if (req.method === 'authenticate') {
+        proc.reply(req.id!, {});
+      } else if (req.method === 'session/new') {
+        sessionNewEntered = true;
+        void sessionNewGate.then(() => proc.reply(req.id!, { sessionId: 'acp-r5-1' }));
+      }
+    });
+
+    const provider = new CursorAcpProvider();
+    await provider.connect({ binaryPath: 'cursor-agent' });
+    const errors: Array<{ sid: string; message: string }> = [];
+    provider.onError((sid, err) => errors.push({ sid, message: err.message }));
+    const sid = await provider.createSession({ sessionKey: 'cursor-r5-p0-1', cwd: '/tmp/proj' });
+
+    let cloudDocsValid = true;
+    const sendPromise = dispatchSharedContextSend(provider, sid, {
+      providerId: provider.id,
+      userMessage: 'hello cursor',
+      systemPrompt: 'sys',
+    }, {
+      resolveCloudSkillDocsBeforeSend: () => (
+        cloudDocsValid ? { valid: true } : { valid: false, historyInvalidated: true }
+      ),
+    });
+
+    await vi.waitFor(() => expect(sessionNewEntered).toBe(true));
+    cloudDocsValid = false;
+    releaseSessionNew();
+
+    await expect(sendPromise).rejects.toBeInstanceOf(SharedContextDispatchError);
+    expect(errors).toEqual([]);
+    expect(spawnedProcesses[0]!.requests.filter((r) => r.method === 'session/prompt')).toHaveLength(0);
+    await provider.disconnect();
   });
 });

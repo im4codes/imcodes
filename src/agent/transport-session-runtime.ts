@@ -5746,9 +5746,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         pendingCloudSkillDocsCommit,
         cloudDocsServerId,
         requiresThreadRotation,
+        rotateAsShared,
       } = await this.reconcileStartupCloudSkillDocsForTurn(rawStartupMemory, { suppressMemoryContext });
       if (requiresThreadRotation) {
-        await this.rotateProviderThreadForAudienceIsolation();
+        await this.rotateProviderThreadForAudienceIsolation({ markSharedHistory: rotateAsShared === true });
         const rotatedRawStartup = suppressMemoryContext
           ? null
           : this._startupMemory
@@ -5785,8 +5786,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         const liveEpoch = cloudDocsServerId ? readCloudSkillDocsCacheEpoch(cloudDocsServerId) : undefined;
         const threadHasHistory = !this.providerIsolatesCloudDocsHistory()
           && (this._deliveredPrivateCloudSkillDocsInThread
-            || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
-            || (this._hasNonOwnerTurnInThread && this._deliveredCloudSkillDocsHadNonEmpty));
+            || this._deliveredCloudSkillDocsHadNonEmpty
+            || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0));
         if (!startupMemory?.cloudSkillDocsIndex) {
           const historyState = this.evaluateActiveThreadCloudDocsHistoryValidity();
           if (!historyState.valid) {
@@ -7246,31 +7247,35 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (params.providerIsolatesHistory) return false;
     const prevScope = this._threadCloudSkillDocsScope;
     const hasThreadDocs = this._deliveredPrivateCloudSkillDocsInThread
-      || (prevScope !== null && prevScope.itemIds.length > 0)
-      || (this._hasNonOwnerTurnInThread && this._deliveredCloudSkillDocsHadNonEmpty);
+      || this._deliveredCloudSkillDocsHadNonEmpty
+      || (prevScope !== null && prevScope.itemIds.length > 0);
     if (!hasThreadDocs) return false;
 
     if (this._deliveredPrivateCloudSkillDocsInThread && params.isSharedPersistentThread) {
       return true;
     }
 
+    // Regardless of single-owner vs shared thread, if this thread already holds
+    // prior Cloud Docs and re-verification fails (`!params.nextIndex`) after an
+    // epoch/TTL/audience invalidation (`unverifiedAfterChange`), rotate once to
+    // a clean thread instead of stalling ordinary turns in a retry loop.
+    if (!params.nextIndex) {
+      return params.unverifiedAfterChange === true;
+    }
+
     const sharedContextActive = params.isSharedPersistentThread
       || prevScope?.visibility === 'shared_common'
-      || params.nextIndex?.visibility === 'shared_common';
+      || params.nextIndex.visibility === 'shared_common';
     if (!sharedContextActive) {
-      if (params.nextIndex?.audienceDigest === 'fail_closed') return true;
+      if (params.nextIndex.audienceDigest === 'fail_closed') return true;
       if (
         prevScope?.audienceDigest
-        && params.nextIndex?.audienceDigest
+        && params.nextIndex.audienceDigest
         && prevScope.audienceDigest !== params.nextIndex.audienceDigest
       ) {
         return true;
       }
       return false;
-    }
-
-    if (!params.nextIndex) {
-      return params.unverifiedAfterChange === true;
     }
     if (this._deliveredPrivateCloudSkillDocsInThread && params.nextIndex.visibility === 'shared_common') {
       return true;
@@ -7314,7 +7319,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     });
   }
 
-  private async rotateProviderThreadForAudienceIsolation(): Promise<void> {
+  private async rotateProviderThreadForAudienceIsolation(options?: { markSharedHistory?: boolean }): Promise<void> {
+    const markShared = options?.markSharedHistory === true;
     const baseConfig = this._lastInitConfig;
     if (
       !baseConfig
@@ -7345,7 +7351,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       cloudSkillDocsDeliveredHadNonEmpty: undefined,
       cloudSkillDocsActorStates: undefined,
       cloudSkillDocsPrivateInThread: false,
-      cloudSkillDocsSharedHistory: true,
+      cloudSkillDocsSharedHistory: markShared,
       cloudSkillDocsThreadScope: undefined,
     };
     if (oldSid && this.provider.endSession) {
@@ -7382,7 +7388,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._initializingProviderSessionId = null;
     }
     this._startupMemoryInjected = false;
-    this._hasNonOwnerTurnInThread = true;
+    this._hasNonOwnerTurnInThread = markShared;
     this._deliveredPrivateCloudSkillDocsInThread = false;
     this._threadCloudSkillDocsScope = null;
     this._cloudSkillDocsStartupDelivered = false;
@@ -7402,7 +7408,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     try {
       this._onCloudSkillDocsStartupCleared?.({
         preserveSharedHistory: false,
-        sharedHistory: true,
+        sharedHistory: markShared,
         clearPrivateInThread: true,
         clearThreadScope: true,
         clearResumeIds: true,
@@ -7429,6 +7435,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     } | null;
     cloudDocsServerId: string;
     requiresThreadRotation?: boolean;
+    rotateAsShared?: boolean;
   }> {
     const turnOrigin = this.getTurnOriginSummary();
     const currentServerId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
@@ -7440,6 +7447,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         pendingCloudSkillDocsCommit: null,
         cloudDocsServerId: currentServerId,
         requiresThreadRotation: true,
+        rotateAsShared: this._hasNonOwnerTurnInThread
+          || turnOrigin.state === 'participant'
+          || turnOrigin.state === 'mixed'
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common',
       };
     }
     if (turnOrigin.state === 'participant' || turnOrigin.state === 'mixed') {
@@ -7511,6 +7522,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         pendingCloudSkillDocsCommit: null,
         cloudDocsServerId: currentServerId,
         requiresThreadRotation: true,
+        rotateAsShared: isSharedPersistentThread
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common'
+          || startupMemory.cloudSkillDocsIndex.visibility === 'shared_common',
       };
     }
     const bindingMatches = !actorDelivered && bootstrapSharedSafe && Boolean(
@@ -7574,6 +7588,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         pendingCloudSkillDocsCommit: null,
         cloudDocsServerId: currentServerId,
         requiresThreadRotation: true,
+        rotateAsShared: true,
       };
     }
 
@@ -7606,6 +7621,8 @@ export class TransportSessionRuntime implements SessionRuntime {
           pendingCloudSkillDocsCommit: null,
           cloudDocsServerId: currentServerId,
           requiresThreadRotation: true,
+          rotateAsShared: isSharedPersistentThread
+            || this._threadCloudSkillDocsScope?.visibility === 'shared_common',
         };
       }
       return {
@@ -7638,6 +7655,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         pendingCloudSkillDocsCommit: null,
         cloudDocsServerId: currentServerId,
         requiresThreadRotation: true,
+        rotateAsShared: isSharedPersistentThread
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common'
+          || effectiveIndex.visibility === 'shared_common',
       };
     }
 

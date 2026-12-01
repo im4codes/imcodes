@@ -85,7 +85,7 @@ import { normalizeTransportCwd, resolveCodexPathForSdk, resolveExecutableForSpaw
 import { getCodexBaseInstructions } from '../codex-runtime-config.js';
 import { buildGeneratedImageReportingPrompt } from '../../../shared/transport-runtime-prompts.js';
 import { composeProviderSystemText, getProviderSystemTextParts, composeProviderSystemTextSpanned, getProviderSessionSystemTextSpanned } from '../provider-context-routing.js';
-import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import {
   collectCodexTomlMcpServerKeysForIncognito,
   findEnabledImcodesMcpKeysFromConfig,
@@ -4522,6 +4522,16 @@ export class CodexSdkProvider implements TransportProvider {
         state.turnStartInFlight = false;
         throw err;
       }
+      if (err instanceof SharedContextDispatchError) {
+        this.clearActiveTurnLease(state);
+        state.runningTurnId = undefined;
+        state.turnStartInFlight = false;
+        this.clearActiveItemEvidence(state);
+        this.clearRawChecklistPollTimer(state);
+        this.clearPendingSessionSystemTextUpdate(state);
+        this.clearCodexAuthRecoveryState(state);
+        throw err;
+      }
       if (!this.isSessionStateActiveOnChannel(sessionId, state, channel, channelGeneration)) {
         this.clearActiveTurnLease(state);
         state.runningTurnId = undefined;
@@ -4707,7 +4717,7 @@ export class CodexSdkProvider implements TransportProvider {
       state.runningTurnId = undefined;
       state.turnStartInFlight = false;
       state.compactObserved = false;
-      if (!this.isSessionStateActiveOnChannel(sessionId, state, channel, generation)) {
+      if (!this.isSessionStateActiveOnChannel(sessionId, state, channel, generation) || err instanceof SharedContextDispatchError) {
         throw err;
       }
       this.emitError(sessionId, this.normalizeError(err));

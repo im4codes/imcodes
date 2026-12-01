@@ -85,7 +85,7 @@ import { filterAcpJsonLines } from './acp-json-filter.js';
 import { acpPlanEntriesToInput } from './acp-plan.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
-import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { SharedContextDispatchError, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
 import { sessionSystemContractKey, shouldInjectSessionSystemContract } from '../session-system-contract.js';
 import {
@@ -2240,6 +2240,7 @@ export class KimiV2Provider implements TransportProvider {
     }
 
     let boundEntry: KimiConnectionEntry | undefined = this.getSessionConnectionEntry(state);
+    let promptDispatched = false;
     try {
       const { entry, connection } = await this.ensureConnected({
         sessionKey: state.sessionKey,
@@ -2277,6 +2278,7 @@ export class KimiV2Provider implements TransportProvider {
         sessionId: state.providerSessionId,
         prompt: contentBlocks,
       });
+      promptDispatched = true;
 
       // Only captured child exit or native ACP prompt response/RequestError counts as physical stop proof.
       const onCapturedExit = () => {
@@ -2289,6 +2291,15 @@ export class KimiV2Provider implements TransportProvider {
 
       void this.trackPromptSettlement(promptRpc, entry, capturedChild, boundGeneration, onCapturedExit, state, turn);
     } catch (err) {
+      if (!promptDispatched && err instanceof SharedContextDispatchError) {
+        if (!turn.settled) {
+          turn.settled = true;
+          this.clearTurnTimersAndState(state, turn);
+          this.clearStatus(state.sessionKey, state);
+        }
+        turn.resolvePhysicalTerminal();
+        throw err;
+      }
       const normalizedErr = this.normalizeProviderException(err, boundEntry);
       const code = (normalizedErr as { code?: string }).code ?? inferErrorCode(err);
       this.failTurn(state, turn, normalizedErr, code, code === PROVIDER_ERROR_CODES.CANCELLED, boundEntry);

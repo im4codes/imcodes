@@ -426,7 +426,13 @@ export class DeepseekHarnessProvider implements TransportProvider {
       this.clearStatus(sessionId, state);
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
     }
-    const outboundPayload = rematerializeOutboundPayload(payload);
+    let outboundPayload: ProviderContextPayload;
+    try {
+      outboundPayload = rematerializeOutboundPayload(payload);
+    } catch (err) {
+      this.clearStatus(sessionId, state);
+      throw err;
+    }
     const outboundSystemParts = getProviderSystemTextParts(outboundPayload);
     const outboundSessionSystemText = outboundSystemParts.sessionSystemText;
     const outboundIncludeSessionSystemText = !!outboundSessionSystemText

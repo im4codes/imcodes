@@ -14,7 +14,7 @@ import {
 } from '../agy-incognito-isolation.js';
 import { inIncognitoContext, setSessionIncognito } from '../../../shared/session-incognito-context.js';
 import { confirmPromiseStop } from '../provider-stop-confirmation.js';
-import { getTurnPayloadSystemPromptRebuilder, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
+import { SharedContextDispatchError, getTurnPayloadSystemPromptRebuilder, rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 
 const AGY_EMITTED_TEXT_STEP_LIMIT = 512;
 /**
@@ -3197,6 +3197,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnStartedAtMs = Date.now();
     state.promptSubmittedGeneration = null;
     (state.activePromptGenerations ??= new Set()).add(generation);
+    let promptDispatched = false;
     try {
       const resolveSessionSystemText = () => getProviderSystemTextParts(rematerializeOutboundPayload(payload)).sessionSystemText;
       await this.ensureSessionReady(sessionId, state, {
@@ -3284,6 +3285,7 @@ export class KimiSdkProvider implements TransportProvider {
         prompt: promptBlocks,
         messageId: randomUUID(),
       }));
+      promptDispatched = true;
       this.promptTerminals.set(state, turn);
       this.trackPromptSettlement(
         connection!,
@@ -3321,6 +3323,10 @@ export class KimiSdkProvider implements TransportProvider {
         }
       }
     } catch (err) {
+      if (!promptDispatched && err instanceof SharedContextDispatchError) {
+        this.failTurn(sessionId, state, generation, err, { emitError: false });
+        throw err;
+      }
       this.failTurn(sessionId, state, generation, err);
       throw this.normalizeError(err);
     }
@@ -3412,6 +3418,7 @@ export class KimiSdkProvider implements TransportProvider {
     state: KimiSdkSessionState,
     generation: number,
     error: unknown,
+    options?: { emitError?: boolean },
   ): void {
     if (this.sessions.get(sessionId) !== state) return;
     const run = this.steeringRunTerminals.get(state);
@@ -3439,7 +3446,7 @@ export class KimiSdkProvider implements TransportProvider {
     const previousTurnModel = state.turnModel;
     state.turnModel = undefined;
     state.cancelled = false;
-    state.stoppedByCancel = true;
+    state.stoppedByCancel = options?.emitError !== false;
     state.agyCompactControl = undefined;
     state.agyLastEmittedStepIndex = undefined;
     this.retireOpenToolCalls(sessionId, state, {
@@ -3447,7 +3454,7 @@ export class KimiSdkProvider implements TransportProvider {
       terminalReason: 'provider_error',
       decisionReason: 'turn_failed',
     });
-    if (!this.supportsSystemPromptMetaForState(state)) {
+    if (options?.emitError !== false && !this.supportsSystemPromptMetaForState(state)) {
       state.sessionSystemTextInjected = undefined;
     }
     this.cancelPendingApprovals(sessionId);
@@ -3457,7 +3464,9 @@ export class KimiSdkProvider implements TransportProvider {
     state.lastActivityAt = Date.now();
     this.refreshIdleHibernateTimer();
     if (this.isDisconnecting) return;
-    this.emitError(sessionId, this.normalizeError(error));
+    if (options?.emitError !== false) {
+      this.emitError(sessionId, this.normalizeError(error));
+    }
     this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
     this.scheduleDeferredSharedRecycleIfDrained();
   }

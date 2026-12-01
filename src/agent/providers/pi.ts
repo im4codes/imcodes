@@ -500,7 +500,13 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
       await this.ensureChild(state);
       await this.flushPendingModelSelection(state);
       await this.ensureChild(state);
-      const outboundPayload = rematerializeOutboundPayload(payload);
+      let outboundPayload: ProviderContextPayload;
+      try {
+        outboundPayload = rematerializeOutboundPayload(payload);
+      } catch (err) {
+        this.clearStatus(sessionId, state);
+        throw err;
+      }
       const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
       const outboundIncludeSessionSystemText = !isSlashControl
         && !!outboundSessionSystemText

@@ -2531,4 +2531,148 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       removeSession(r4Sess);
     }
   });
+
+  it('R5 P0 #2: single-owner persistent thread holding prior Cloud Docs rotates once cleanly on unverified TTL/epoch refresh instead of looping or dropping turns', async () => {
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-r5' });
+    setMemoryInjectionEnabled(false);
+    setMemoryDaemonEnabled(false);
+    invalidateCloudSkillDocsIndexCache('srv-1');
+
+    const r5Sess = 'deck_cloud_docs_r5_owner_unverified';
+    let fakeNow = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    let seq = 0;
+    const histories = new Map<string, string[]>();
+    const completes: Array<(sid: string, msg: AgentMessage) => void> = [];
+    const provider: TransportProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'persistent',
+      sessionOwnership: 'shared',
+      capabilities: {
+        streaming: false, toolCalling: false, approval: false, sessionRestore: true,
+        multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+        actorHistoryIsolation: false,
+        activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+      },
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      createSession: vi.fn(async () => {
+        const sid = `r5-t-${++seq}`;
+        histories.set(sid, []);
+        return sid;
+      }),
+      endSession: vi.fn(async () => {}),
+      notifyActiveDelegation: vi.fn(async () => AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED),
+      send: vi.fn(async (sid, payload) => {
+        const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+        histories.set(sid, [...(histories.get(sid) ?? []), text]);
+        setTimeout(() => {
+          const msg: AgentMessage = { id: `r5-${Date.now()}-${Math.random()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of completes) cb(sid, msg);
+        }, 0);
+      }),
+      cancel: vi.fn(async () => {}),
+      onDelta: () => () => {},
+      onComplete: (cb) => { completes.push(cb); return () => {}; },
+      onError: () => () => {},
+      onToolCall: () => {},
+      onStatus: () => () => {},
+      onUsage: () => () => {},
+      onSessionInfo: () => () => {},
+      onApprovalRequest: () => () => {},
+    };
+    upsertSession({
+      name: r5Sess, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+      state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+    });
+    const rt = new TransportSessionRuntime(provider, r5Sess);
+    rt.onCloudSkillDocsStartupDelivered = (meta) => {
+      const cur = getSession(r5Sess);
+      if (!cur) return;
+      upsertSession({
+        ...cur,
+        cloudSkillDocsStartupDelivered: true,
+        cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+        cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+        cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+        cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+        cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+        cloudSkillDocsActorStates: meta?.actorStates,
+        ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+        ...(meta?.privateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+        ...(meta?.threadScope ? { cloudSkillDocsThreadScope: meta.threadScope } : {}),
+        updatedAt: Date.now(),
+      });
+    };
+    rt.onCloudSkillDocsStartupCleared = (clearOpts) => {
+      const cur = getSession(r5Sess);
+      if (!cur) return;
+      upsertSession({
+        ...cur,
+        cloudSkillDocsStartupDelivered: undefined,
+        cloudSkillDocsDeliveredEpoch: undefined,
+        cloudSkillDocsDeliveredFingerprint: undefined,
+        cloudSkillDocsLastVerifiedAt: undefined,
+        cloudSkillDocsDeliveredActorKey: undefined,
+        cloudSkillDocsDeliveredHadNonEmpty: undefined,
+        cloudSkillDocsActorStates: undefined,
+        cloudSkillDocsSharedHistory: clearOpts?.preserveSharedHistory
+          ? cur.cloudSkillDocsSharedHistory
+          : clearOpts?.sharedHistory
+            ? true
+            : undefined,
+        cloudSkillDocsPrivateInThread: clearOpts?.clearPrivateInThread ? undefined : cur.cloudSkillDocsPrivateInThread,
+        cloudSkillDocsThreadScope: clearOpts?.clearThreadScope ? undefined : cur.cloudSkillDocsThreadScope,
+        updatedAt: Date.now(),
+      });
+    };
+    try {
+      await rt.initialize({ sessionKey: r5Sess, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+
+      // Turn 1 (single-owner): delivers actor_private Cloud Docs onto r5-t-1
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_r5_priv', name: 'owner-only.md', folderId: null, folderPath: null, summary: 'R5_OWNER_ONLY_SECRET', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      rt.send('Turn 1 owner initial', 'r5-m1');
+      await vi.waitFor(() => expect(histories.get('r5-t-1')?.length).toBe(1), { timeout: 5_000 });
+      expect(histories.get('r5-t-1')?.[0]).toContain('R5_OWNER_ONLY_SECRET');
+      expect(seq).toBe(1);
+
+      // Advance past 60s TTL while server fails with 500 continuously:
+      // single-owner non-isolated thread MUST rotate ONCE to r5-t-2 and deliver Turn 2 cleanly (no loop, no dropped turn).
+      fakeNow += 61_000;
+      skillIndexStatus = 500;
+      skillIndexPayload = null;
+      rt.send('Turn 2 ordinary message while index down', 'r5-m2');
+      await vi.waitFor(() => expect(histories.get('r5-t-2')?.length).toBe(1), { timeout: 5_000 });
+
+      expect(seq).toBe(2);
+      expect(histories.get('r5-t-1')?.length).toBe(1);
+      expect(histories.get('r5-t-2')?.[0]).toContain('Turn 2 ordinary message while index down');
+      expect(histories.get('r5-t-2')?.[0]).not.toContain('R5_OWNER_ONLY_SECRET');
+      expect(rt.getStatus()).not.toBe('error');
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+
+      // Server recovers -> Turn 3 delivers updated catalog cleanly without extra rotation
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_r5_priv', name: 'owner-only.md', folderId: null, folderPath: null, summary: 'R5_OWNER_RECOVERED', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      requestLog = [];
+      rt.send('Turn 3 after recovery', 'r5-m3');
+      await vi.waitFor(() => expect(histories.get('r5-t-2')?.length).toBe(2), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+      expect(histories.get('r5-t-2')?.[1]).toContain('R5_OWNER_RECOVERED');
+      expect(seq).toBe(2);
+      expect(rt.getStatus()).not.toBe('error');
+
+      await rt.kill();
+    } finally {
+      nowSpy.mockRestore();
+      removeSession(r5Sess);
+    }
+  });
 });
