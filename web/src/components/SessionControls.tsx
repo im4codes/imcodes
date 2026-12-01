@@ -13107,6 +13107,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               handleCancelUploadChoice();
             }
           }}
+          onPaste={(e) => {
+            const files = (e as ClipboardEvent).clipboardData?.files;
+            if (!files || files.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            requestOrUploadFiles(files, 'paste');
+          }}
+          onDragEnter={(e) => {
+            const de = e as DragEvent;
+            if (!dataTransferHasFiles(de.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDragOver={(e) => {
+            const de = e as DragEvent;
+            if (!dataTransferHasFiles(de.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDrop={(e) => {
+            const de = e as DragEvent;
+            if (!dataTransferHasFiles(de.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setFileDragActive(false);
+            requestOrUploadFiles(de.dataTransfer?.files ?? null, 'drop');
+          }}
         >
           <div
             class="ask-dialog upload-choice-dialog"
@@ -13114,6 +13141,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             aria-modal="true"
             aria-labelledby="upload-choice-dialog-title"
             data-testid="upload-transport-choice-dialog"
+            tabIndex={-1}
           >
             <h2 id="upload-choice-dialog-title" class="upload-choice-title">
               {t('upload.choice_title')}

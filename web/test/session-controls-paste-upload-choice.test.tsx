@@ -292,6 +292,10 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
 
     fireEvent.paste(input, { clipboardData: { files: [cancelFile], getData: () => '' } });
     await screen.findByTestId('upload-transport-choice-dialog');
+    // Confirm dialog moves initial focus onto the primary choice button and Escape restores focus to composer
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByTestId('upload-choice-direct-btn'));
+    });
     const leakedEscapes: string[] = [];
     const onInputEsc = (ev: KeyboardEvent) => leakedEscapes.push(ev.key);
     input.addEventListener('keydown', onInputEsc);
@@ -300,6 +304,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
     expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
     expect(leakedEscapes).toEqual([]);
+    expect(document.activeElement).toBe(input);
 
     // 4) Paperclip file input still uploads directly without double-prompting
     const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
@@ -334,10 +339,16 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       dataTransfer: { files: [f1, f2, f3], types: ['Files'], dropEffect: 'copy' },
     });
     await screen.findByTestId('upload-transport-choice-dialog');
-    // Re-paste another file while dialog is open -> appends without losing earlier files
-    fireEvent.paste(input, {
-      clipboardData: { files: [f4], getData: () => '' },
+    // Initial focus moves to upload-choice-direct-btn; re-pasting onto document.activeElement
+    // (as a real Ctrl+V does while the modal holds focus) must append cleanly once!
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByTestId('upload-choice-direct-btn'));
     });
+    const f4Mutable = [f4];
+    fireEvent.paste(document.activeElement!, {
+      clipboardData: { files: f4Mutable, getData: () => '' },
+    });
+    f4Mutable.length = 0;
 
     await waitFor(() => {
       expect(screen.getByTestId('upload-choice-summary').textContent).toBe('4 files selected (14 B)');
@@ -348,8 +359,20 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(listText).toContain('three.png');
     expect(listText).toContain('+1 more');
 
+    // Also dropping another file directly onto the modal overlay appends exactly once
+    const f5 = new File(['555555'], 'five.png', { type: 'image/png' });
+    fireEvent.drop(screen.getByTestId('upload-transport-choice-overlay'), {
+      dataTransfer: { files: [f5], types: ['Files'], dropEffect: 'copy' },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('upload-choice-summary').textContent).toBe('5 files selected (20 B)');
+    });
+
     fireEvent.click(screen.getByTestId('upload-choice-relay-btn'));
-    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(5));
+    expect(document.activeElement).toBe(input);
+    const uploadedNames = directMocks.uploadFileWithDirectFallback.mock.calls.map((c) => c[0]?.file?.name);
+    expect(uploadedNames).toEqual(['one.png', 'two.png', 'three.png', 'four.png', 'five.png']);
     for (const call of directMocks.uploadFileWithDirectFallback.mock.calls) {
       expect(call[0]).toHaveProperty('preferRelay', true);
     }
