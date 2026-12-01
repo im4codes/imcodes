@@ -39,6 +39,10 @@ import { WIN32_GPU_MIN_VRAM_MB } from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
 import {
+  createPcAppClipboardController,
+  type PcAppClipboardController,
+} from './clipboard-ipc.js';
+import {
   createPcAppDownloadController,
   type PcAppDownloadController,
   type PcAppDownloadSaveDialogResult,
@@ -82,6 +86,7 @@ export interface PcAppShellDeps {
   preloadPath?: string;
   ipcMain?: PcAppIpcMainLike;
   autoUpdater?: PcAppAutoUpdaterController | null;
+  writeClipboardText?: (text: string) => void;
   voiceDeps?: Partial<
     Pick<
       PcAppVoiceControllerDeps,
@@ -166,6 +171,7 @@ export interface PcAppShellInstance {
   bind: BindCoordinator;
   voice: ReturnType<typeof createPcAppVoiceController>;
   downloads: PcAppDownloadController;
+  clipboard: PcAppClipboardController;
   getLocale: () => PcAppLocale;
   getWindow: () => ShellWindowLike | null;
   getMainWindow: () => ShellWindowLike | null;
@@ -544,10 +550,15 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return false;
     return true;
   };
+  const clipboardController = createPcAppClipboardController({
+    isTrustedSender: isTrustedMainWindowSender,
+    writeText: deps.writeClipboardText,
+  });
   if (deps.ipcMain) {
     voice.registerIpc(deps.ipcMain);
     downloads.registerIpc(deps.ipcMain);
     deps.autoUpdater?.registerIpc(deps.ipcMain, isTrustedMainWindowSender);
+    clipboardController.registerIpc(deps.ipcMain);
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -764,6 +775,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         voice.unregisterIpc(deps.ipcMain);
         downloads.unregisterIpc(deps.ipcMain);
         deps.autoUpdater?.unregisterIpc(deps.ipcMain);
+        clipboardController.unregisterIpc(deps.ipcMain);
       }
     })();
     return disposePromise;
@@ -775,6 +787,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     bind,
     voice,
     downloads,
+    clipboard: clipboardController,
     getLocale: () => activeLocale,
     getWindow: () => mainWindow,
     getMainWindow: () => mainWindow,

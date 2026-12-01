@@ -139,12 +139,17 @@ export interface PcAppUpdaterBridge {
   subscribe?: (listener: (status: PcAppAutoUpdateStatus) => void) => () => void;
 }
 
+export interface PcAppClipboardBridge {
+  writeText?: (text: string) => Promise<boolean>;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
   appVersion?: string;
   downloads?: PcAppDownloadsBridge;
   updater?: PcAppUpdaterBridge;
+  clipboard?: PcAppClipboardBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;
@@ -207,7 +212,13 @@ export function readNativePlatformEnvironment(): NativePlatformEnvironment {
 export function getPcAppBridge(env: NativePlatformEnvironment = readNativePlatformEnvironment()): PcAppBridge | null {
   const bridge = env.pcApp;
   if (!bridge || typeof bridge !== 'object') return null;
-  if (bridge.isElectron !== true && typeof bridge.voice !== 'object' && typeof bridge.downloads !== 'object' && typeof bridge.updater !== 'object') return null;
+  if (
+    bridge.isElectron !== true
+    && typeof bridge.voice !== 'object'
+    && typeof bridge.downloads !== 'object'
+    && typeof bridge.updater !== 'object'
+    && typeof bridge.clipboard !== 'object'
+  ) return null;
   return bridge;
 }
 

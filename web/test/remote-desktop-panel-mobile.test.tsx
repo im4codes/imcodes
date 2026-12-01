@@ -6439,6 +6439,132 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       }
     });
 
+    it('supports stage onCopy/onCut in PC App with keydown dedupe and syncs async clipboard_update via native bridge', async () => {
+      const STORAGE_KEY = 'imcodes.web.remote-desktop.clipboard_sync.v1';
+      localStorage.removeItem(STORAGE_KEY);
+      requestRemoteClipboard.mockClear();
+      tapChords.mockClear();
+
+      const pcWrite = vi.fn(async () => true);
+      (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+        platform: 'darwin',
+        isElectron: true,
+        clipboard: { writeText: pcWrite },
+      };
+
+      const browserWrite = vi.fn(async () => {
+        throw new Error('Document is not focused.');
+      });
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { readText: vi.fn(async () => ''), writeText: browserWrite },
+      });
+
+      const rendered = await renderPanel({ capabilities: [...LINUX_TARGET_CAPABILITIES] });
+      try {
+        const currentHooks = clientHooks.at(-1)!;
+        const baseSnapshot = {
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          inputEnabled: true,
+          atomicButtonClick: true,
+          route: 'direct',
+          displays: [{
+            id: 'display-primary',
+            label: 'Display 1',
+            primary: true,
+            available: true,
+            width: 1920,
+            height: 1080,
+            dpiScale: 1,
+            rotation: 0,
+          }],
+          selectedDisplayId: 'display-primary',
+          layoutRevision: 1,
+          stream: null,
+        };
+
+        // 1. Async remote clipboard_update (without user gesture) writes directly via PC App bridge
+        //    and transitions toast to synced immediately without touching navigator.clipboard.writeText.
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            remoteClipboardUpdate: { id: 10, text: 'linux async ctrl+shift+c' },
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(pcWrite).toHaveBeenCalledWith('linux async ctrl+shift+c');
+        expect(browserWrite).not.toHaveBeenCalled();
+        expect(await rendered.findByText('remote_desktop.clipboard_synced')).toBeTruthy();
+
+        // 2. Electron Edit menu copy dispatches DOM copy without keydown -> triggers copyRemoteSelection once.
+        requestRemoteClipboard.mockResolvedValueOnce('electron menu copied');
+        await act(async () => {
+          const copyEvent = new Event('copy', { bubbles: true, cancelable: true });
+          rendered.stage.dispatchEvent(copyEvent);
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('electron menu copied'));
+
+        // 3. Electron Edit menu cut dispatches DOM cut -> copies first then taps remote cut chord once.
+        requestRemoteClipboard.mockResolvedValueOnce('electron menu cut');
+        await act(async () => {
+          const cutEvent = new Event('cut', { bubbles: true, cancelable: true });
+          rendered.stage.dispatchEvent(cutEvent);
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(2);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('electron menu cut'));
+        await vi.waitFor(() => expect(tapChords).toHaveBeenCalledWith([[
+          { code: 'ControlLeft', key: 'Control' },
+          { code: 'KeyX', key: 'x' },
+        ]]));
+
+        // 4. keydown handled copy/cut suppresses immediate duplicate DOM copy/cut event within 750ms.
+        requestRemoteClipboard.mockResolvedValueOnce('deduped keyboard copy');
+        await act(async () => {
+          fireEvent.keyDown(rendered.stage, {
+            code: 'KeyC',
+            key: 'c',
+            ctrlKey: true,
+            modifierStates: { Control: true },
+          });
+          rendered.stage.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('deduped keyboard copy'));
+
+        requestRemoteClipboard.mockResolvedValueOnce('deduped keyboard cut');
+        await act(async () => {
+          fireEvent.keyDown(rendered.stage, {
+            code: 'KeyX',
+            key: 'X',
+            ctrlKey: true,
+            shiftKey: true,
+            modifierStates: { Control: true, Shift: true },
+          });
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(4);
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('deduped keyboard cut'));
+
+        // 5. While clipboard sync is toggled OFF, stage copy/cut events do not trigger copyRemoteSelection.
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.clipboard_sync' }) as HTMLButtonElement).click();
+        });
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(4);
+      } finally {
+        rendered.unmount();
+        Reflect.deleteProperty(globalThis as object, '__IMCODES_PC_APP__');
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    });
+
     it('isolates generation-fenced pending writes (late A reject after B or OFF) and excludes Paste button pointerdown', async () => {
       const STORAGE_KEY = 'imcodes.web.remote-desktop.clipboard_sync.v1';
       localStorage.removeItem(STORAGE_KEY);

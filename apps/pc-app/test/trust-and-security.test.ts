@@ -286,6 +286,7 @@ describe('PC App V1 exact-origin trust and §4.7 security guards', () => {
 
     expect(askPermission('clipboard-read', 'https://app.im.codes/chat')).toBe(true);
     expect(askPermission('clipboard-sanitized-write', 'https://app.im.codes/chat')).toBe(true);
+    expect(askPermission('clipboard-write', 'https://app.im.codes/chat')).toBe(true);
     expect(askPermission('media', 'https://app.im.codes/call')).toBe(true);
     expect(askPermission('fullscreen', 'https://app.im.codes/remote-desktop')).toBe(true);
     expect(askPermission('keyboardLock', 'https://app.im.codes/remote-desktop')).toBe(true);
@@ -293,6 +294,11 @@ describe('PC App V1 exact-origin trust and §4.7 security guards', () => {
     expect(askPermission('geolocation', 'https://app.im.codes/chat')).toBe(false);
     expect(askPermission('openExternal', 'https://app.im.codes/chat')).toBe(false);
     expect(askPermission('clipboard-read', 'https://evil.example/frame')).toBe(false);
+    expect(askPermission('clipboard-write', 'https://evil.example/frame')).toBe(false);
+    expect(askPermission('clipboard-write', 'https://second.im.codes/frame')).toBe(false);
+    expect(askPermission('clipboard-write', 'https://app.im.codes/chat', {})).toBe(false);
+    expect(session.permissionCheckHandler!(wc, 'clipboard-write', 'https://app.im.codes')).toBe(true);
+    expect(session.permissionCheckHandler!(wc, 'clipboard-write', 'https://evil.example')).toBe(false);
     expect(askPermission('notifications', 'https://evil.example/frame')).toBe(false);
     expect(askPermission('notifications', 'https://second.im.codes/frame')).toBe(false);
     expect(askPermission('fullscreen', 'https://evil.example/frame')).toBe(false);

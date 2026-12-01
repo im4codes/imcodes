@@ -56,6 +56,7 @@ const INTERNAL_VIRTUAL_HOSTS = new Set([
 export const ALLOWED_WEB_PERMISSIONS = new Set<string>([
   'clipboard-read',
   'clipboard-sanitized-write',
+  'clipboard-write',
   'media',
   'fullscreen',
   'keyboardLock',

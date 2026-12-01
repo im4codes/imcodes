@@ -41,6 +41,10 @@ const UPDATER_CHANNELS = {
   event: 'imcodes:pc-updater:event',
 } as const;
 
+const CLIPBOARD_CHANNELS = {
+  writeText: 'imcodes:pc-clipboard:write-text',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -133,6 +137,15 @@ if (isHttpContext) {
     },
   });
 
+  const clipboardBridge = Object.freeze({
+    writeText: (text: string) => {
+      if (typeof text !== 'string' || text.length === 0) {
+        return Promise.resolve(false);
+      }
+      return ipcRenderer.invoke(CLIPBOARD_CHANNELS.writeText, text);
+    },
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -144,5 +157,6 @@ if (isHttpContext) {
     voice: voiceBridge,
     downloads: downloadsBridge,
     updater: updaterBridge,
+    clipboard: clipboardBridge,
   }));
 }

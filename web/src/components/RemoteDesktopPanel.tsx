@@ -48,7 +48,7 @@ import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
 import { downloadAttachment, getApiBaseUrl } from '../api.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
-import { isPcAppDesktop } from '../native-platform.js';
+import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import {
   canRevealSavedDownload,
@@ -915,6 +915,8 @@ export function RemoteDesktopPanel({
   const suppressedCommandCodesRef = useRef(new Set<string>());
   const syntheticCommandControlRef = useRef(false);
   const commandMiddleDragPointerRef = useRef<number | null>(null);
+  const forwardedCopyShortcutAtRef = useRef(0);
+  const forwardedCutShortcutAtRef = useRef(0);
   const forwardedPasteShortcutAtRef = useRef(0);
   // Keys whose press was tapped on the remote as a translated shortcut; their
   // release has nothing left to deliver.
@@ -1271,13 +1273,29 @@ export function RemoteDesktopPanel({
 
   const writeRemoteClipboardLocally = useCallback(async (text: string): Promise<boolean> => {
     if (!text) return false;
-    const writeText = navigator.clipboard?.writeText;
-    if (typeof writeText !== 'function') return false;
+    const pcAppWriteText = getPcAppBridge()?.clipboard?.writeText;
+    const browserWriteText = navigator.clipboard?.writeText;
+    const hasPcAppWriter = typeof pcAppWriteText === 'function';
+    const hasBrowserWriter = typeof browserWriteText === 'function';
+    if (!hasPcAppWriter && !hasBrowserWriter) return false;
     const writeEpoch = clipboardWriteEpochRef.current;
     const attemptId = ++latestClipboardWriteAttemptRef.current;
     pendingRemoteClipboardWriteRef.current = null;
     try {
-      await writeText.call(navigator.clipboard, text);
+      let wrote = false;
+      if (hasPcAppWriter) {
+        try {
+          wrote = Boolean(await pcAppWriteText!(text));
+        } catch {
+          wrote = false;
+        }
+      }
+      if (!wrote) {
+        if (!hasBrowserWriter) {
+          throw new Error('clipboard_write_unavailable');
+        }
+        await browserWriteText!.call(navigator.clipboard, text);
+      }
       if (writeEpoch !== clipboardWriteEpochRef.current
         || attemptId !== latestClipboardWriteAttemptRef.current) {
         return false;
@@ -1670,6 +1688,8 @@ export function RemoteDesktopPanel({
     suppressedCommandCodesRef.current.clear();
     syntheticCommandControlRef.current = false;
     commandMiddleDragPointerRef.current = null;
+    forwardedCopyShortcutAtRef.current = 0;
+    forwardedCutShortcutAtRef.current = 0;
     forwardedPasteShortcutAtRef.current = 0;
     heldModifiersRef.current = [];
     setHeldModifiers([]);
@@ -3073,13 +3093,18 @@ export function RemoteDesktopPanel({
     if (clipboardShortcut && shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatform)) {
       // A PC operator's Control+C on Linux: take the selection AND let the
       // keystroke through below -- it interrupts a remote terminal.
-      if (down) void copyRemoteSelection();
+      if (down) {
+        forwardedCopyShortcutAtRef.current = Date.now();
+        void copyRemoteSelection();
+      }
     } else if (clipboardShortcut) {
       event.preventDefault();
       if (!down) return;
       if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY) {
+        forwardedCopyShortcutAtRef.current = Date.now();
         void copyRemoteSelection();
       } else if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.CUT) {
+        forwardedCutShortcutAtRef.current = Date.now();
         void cutRemoteSelection();
       } else {
         // Some browsers still emit a paste event after a handled keydown.
@@ -4511,6 +4536,26 @@ export function RemoteDesktopPanel({
           onContextMenu={(event) => event.preventDefault()}
           onCompositionEnd={(event) => {
             if (snapshot.inputEnabled) clientRef.current?.text((event as CompositionEvent).data);
+          }}
+          onCopy={(event) => {
+            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+            commandChordKeysRef.current += 1;
+            event.preventDefault();
+            if (Date.now() - forwardedCopyShortcutAtRef.current < 750) {
+              forwardedCopyShortcutAtRef.current = 0;
+              return;
+            }
+            void copyRemoteSelection();
+          }}
+          onCut={(event) => {
+            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+            commandChordKeysRef.current += 1;
+            event.preventDefault();
+            if (Date.now() - forwardedCutShortcutAtRef.current < 750) {
+              forwardedCutShortcutAtRef.current = 0;
+              return;
+            }
+            void cutRemoteSelection();
           }}
           onPaste={(event) => {
             if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;

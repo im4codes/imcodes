@@ -86,6 +86,7 @@ export async function startPcApp(): Promise<void> {
     preloadPath: resolveRuntimePreloadPath(),
     ipcMain,
     autoUpdater: autoUpdaterController,
+    writeClipboardText: (text) => clipboard.writeText(text),
     onLocaleChanged: (locale) => voiceHud.setLocale(locale),
     onCheckForUpdates: () => {
       void autoUpdaterController.checkForUpdatesManual();
