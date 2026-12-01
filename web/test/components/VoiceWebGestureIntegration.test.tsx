@@ -1448,6 +1448,56 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
       results: { length: 1, 0: { 0: { transcript: 'mid' }, isFinal: true } },
     });
     expect(input.textContent).toBe('base one two ta midil');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    rec8.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 6. Round 3 P0 counterexample: non-collapsed suffix selection starting right at segment-end boundary [8, 13] (' tail')
+    input.focus();
+    input.textContent = 'base tail';
+    setCaret(4);
+    fireEvent.input(input);
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec9 = instances[8];
+    rec9.onstart?.();
+    rec9.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one' }, isFinal: false } },
+    });
+    expect(input.textContent).toBe('base one tail');
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Select suffix ' tail' starting at prevBeforeLen = 8 -> [8, 13]
+    const suffixRange = document.createRange();
+    const textNode9 = input.firstChild as Text;
+    suffixRange.setStart(textNode9, 8);
+    suffixRange.setEnd(textNode9, 13);
+    sel.removeAllRanges();
+    sel.addRange(suffixRange);
+    fireEvent(document, new Event('selectionchange'));
+
+    rec9.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'one two' }, isFinal: true } },
+    });
+    rec9.onend?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.textContent).toBe('base one two tail');
+    expect(sel.rangeCount).toBeGreaterThan(0);
+    expect(sel.toString()).toBe(' tail');
+    expect(sel.getRangeAt(0).startOffset).toBe(12);
+    expect(sel.getRangeAt(0).endOffset).toBe(17);
+
+    // Restarting dictation must replace ONLY the preserved ' tail' selection, keeping 'base one two' intact
+    fireEvent.click(compactMic);
+    await vi.advanceTimersByTimeAsync(0);
+    const rec10 = instances[9];
+    rec10.onstart?.();
+    rec10.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'end' }, isFinal: true } },
+    });
+    expect(input.textContent).toBe('base one two end');
   });
 
   it('synchronously starts a new Web Speech recognizer inside the gesture on immediate restart before prior stop drain finishes', async () => {

@@ -1882,14 +1882,26 @@ function remapSelectionAcrossInlineVoiceDrain(
     return { start: caret, end: caret };
   }
   const delta = newBeforeLen - prevBeforeLen;
-  const mapOffset = (pos: number, isRangeEnd: boolean): number => {
+  if (priorSel.start >= prevBeforeLen) {
+    return {
+      start: clamp(priorSel.start + delta),
+      end: clamp(priorSel.end + delta),
+    };
+  }
+  if (priorSel.end <= prefixLen) {
+    return {
+      start: clamp(priorSel.start),
+      end: clamp(priorSel.end),
+    };
+  }
+  const mapEndpoint = (pos: number, isRangeEnd: boolean): number => {
     if (pos > prevBeforeLen) return clamp(pos + delta);
-    if (isRangeEnd && pos === prevBeforeLen && priorSel.start < prevBeforeLen) return clamp(newBeforeLen);
+    if (isRangeEnd && pos === prevBeforeLen) return clamp(newBeforeLen);
     if (pos < prefixLen) return clamp(pos);
     return clamp(Math.min(pos, newBeforeLen));
   };
-  const mappedStart = mapOffset(priorSel.start, false);
-  const mappedEnd = Math.max(mappedStart, mapOffset(priorSel.end, true));
+  const mappedStart = mapEndpoint(priorSel.start, false);
+  const mappedEnd = Math.max(mappedStart, mapEndpoint(priorSel.end, true));
   return { start: mappedStart, end: mappedEnd };
 }
 
@@ -1925,15 +1937,21 @@ function writeInlineVoiceSegmentDom(
   const cleanBefore = before.replace(/\r\n?/g, '\n');
   const cleanAfter = after.replace(/\r\n?/g, '\n');
   let beforeNode: Text | null = null;
-  if (cleanBefore.length > 0) {
-    beforeNode = document.createTextNode(cleanBefore);
-    root.appendChild(beforeNode);
-  }
   if (robotHost) {
+    if (cleanBefore.length > 0) {
+      beforeNode = document.createTextNode(cleanBefore);
+      root.appendChild(beforeNode);
+    }
     root.appendChild(robotHost);
-  }
-  if (cleanAfter.length > 0) {
-    root.appendChild(document.createTextNode(cleanAfter));
+    if (cleanAfter.length > 0) {
+      root.appendChild(document.createTextNode(cleanAfter));
+    }
+  } else {
+    const combined = `${cleanBefore}${cleanAfter}`;
+    if (combined.length > 0) {
+      beforeNode = document.createTextNode(combined);
+      root.appendChild(beforeNode);
+    }
   }
   if (restoreCaret && typeof window !== 'undefined' && typeof document !== 'undefined') {
     try {
@@ -1941,7 +1959,7 @@ function writeInlineVoiceSegmentDom(
       if (sel && typeof document.createRange === 'function') {
         const range = document.createRange();
         if (beforeNode) {
-          range.setStart(beforeNode, beforeNode.data.length);
+          range.setStart(beforeNode, Math.min(cleanBefore.length, beforeNode.data.length));
         } else {
           range.setStart(root, 0);
         }
