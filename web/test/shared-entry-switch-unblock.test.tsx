@@ -4,11 +4,15 @@ import { resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  apiFetch,
+  configure,
+  configureExpectedUserId,
   openSharedEntry,
   SharedOpenTimeoutError,
   DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS,
   configureApiKey,
   clearApiKey,
+  refreshSession,
   resetRefreshStateForTesting,
   onAuthExpired,
   type OpenSharedEntryResponse,
@@ -445,6 +449,161 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
       if (originalLocksDesc) {
         Object.defineProperty(navigator, 'locks', originalLocksDesc);
       }
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample: queued old cookie write before epoch reset never executes after reset and allows new-epoch request to succeed', async () => {
+    clearApiKey();
+    configure('');
+    let oldRefreshStarted = false;
+    let newRefreshCalls = 0;
+    let oldLogoutCalls = 0;
+    let phase: 'old' | 'new' = 'old';
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/auth/refresh')) {
+        if (phase === 'old') {
+          oldRefreshStarted = true;
+          return new Promise<Response>(() => {});
+        }
+        newRefreshCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/api/auth/logout')) {
+        oldLogoutCalls += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (u.includes('/api/shares/open')) {
+        if (newRefreshCalls === 0) {
+          return new Response('', { status: 401 });
+        }
+        return new Response(JSON.stringify({
+          server: { id: 'srv-new-epoch', name: 'New Epoch', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'server', serverId: 'srv-new-epoch' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-new-epoch'],
+            primaryShareId: 'share-new-epoch',
+            authorizedAt: Date.now(),
+          },
+          sessions: [],
+          subSessions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    // 1. Old refresh holds the mutex + queue.
+    const pOldRefresh = refreshSession().catch((e) => e);
+    await vi.waitFor(() => expect(oldRefreshStarted).toBe(true));
+
+    // 2. Old cookie-mutating logout queues behind the held refresh in the old epoch.
+    const pOldQueuedLogout = apiFetch('/api/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ all: true }),
+    }).catch((e) => e);
+    await Promise.resolve();
+    expect(oldLogoutCalls).toBe(0);
+
+    // 3. Reset epoch while old logout is still queued behind old refresh.
+    phase = 'new';
+    resetRefreshStateForTesting();
+
+    // 4. New-epoch request starts promptly and succeeds; queued old logout must NEVER fire.
+    const newRes = await openSharedEntry({ kind: 'server', serverId: 'srv-new-epoch' });
+    expect(newRes.server.id).toBe('srv-new-epoch');
+    expect(newRefreshCalls).toBe(1);
+
+    const oldRefreshErr = await pOldRefresh;
+    const oldLogoutErr = await pOldQueuedLogout;
+    expect(oldRefreshErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+    expect(oldLogoutErr).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+    expect(oldLogoutCalls).toBe(0);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('counterexample: already in-flight generic cookie write holds Web Lock until settled and never updates marker or broadcasts after epoch reset', async () => {
+    clearApiKey();
+    configure('');
+    configureExpectedUserId('user-old');
+    localStorage.clear();
+
+    const bcSpy = typeof BroadcastChannel !== 'undefined'
+      ? vi.spyOn(BroadcastChannel.prototype, 'postMessage')
+      : null;
+
+    let oldSwitchInFlight = false;
+    let releaseOldSwitch!: () => void;
+    let newSwitchRanWhileOldInFlight = false;
+    let oldSwitchSettled = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/api/auth/switch-account')) {
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) as { userId?: string } : {};
+        if (body.userId === 'user-old') {
+          oldSwitchInFlight = true;
+          await new Promise<void>((resolve) => { releaseOldSwitch = resolve; });
+          oldSwitchSettled = true;
+          return new Response(JSON.stringify({ ok: true, user: { id: 'user-old', username: 'old', displayName: 'Old' } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        newSwitchRanWhileOldInFlight = !oldSwitchSettled;
+        return new Response(JSON.stringify({ ok: true, user: { id: 'user-new', username: 'new', displayName: 'New' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    try {
+      // 1. Generic write (switch-account) acquires the Web Lock and pauses mid-HTTP.
+      const pOldSwitch = apiFetch('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-old' }),
+      }).catch((e) => e);
+      await vi.waitFor(() => expect(oldSwitchInFlight).toBe(true));
+
+      // 2. Epoch resets while the non-abortable HTTP mutation is already in flight.
+      resetRefreshStateForTesting();
+
+      // 3. New-epoch cookie mutation must serialize behind the still-in-flight old mutation
+      // (never running concurrently without the Web Lock).
+      const pNewSwitch = apiFetch<{ ok: boolean; user: { id: string } }>('/api/auth/switch-account', {
+        method: 'POST',
+        body: JSON.stringify({ userId: 'user-new' }),
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(newSwitchRanWhileOldInFlight).toBe(false);
+
+      // 4. Complete the old HTTP write: old op must abort cleanly BEFORE updating marker or broadcasting,
+      // then the new-epoch mutation acquires the lock and writes 'user-new'.
+      releaseOldSwitch();
+      const oldResult = await pOldSwitch;
+      expect(oldResult).toMatchObject({ status: 503, body: 'auth_cookie_mutex_aborted' });
+
+      const newResult = await pNewSwitch;
+      expect(newResult.user.id).toBe('user-new');
+      expect(newSwitchRanWhileOldInFlight).toBe(false);
+      expect(JSON.parse(localStorage.getItem('imcodes_cookie_active_user_v1') ?? '{}')).toMatchObject({ userId: 'user-new' });
+      const accountMsgs = (bcSpy?.mock.calls ?? [])
+        .map(([msg]) => msg as { type?: string; userId?: string | null })
+        .filter((msg) => msg?.type === 'account-changed');
+      expect(accountMsgs.map((m) => m.userId)).toEqual(['user-new']);
+    } finally {
+      releaseOldSwitch?.();
+      bcSpy?.mockRestore();
       vi.unstubAllGlobals();
     }
   });

@@ -468,14 +468,25 @@ function dispatchAccountChangedWindowEvent(userId: string | null): void {
   }
 }
 
-async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
+type AuthCookieMutexOptions = {
+  expectedEpoch?: number;
+  forceUnwindOnEpochReset?: boolean;
+};
+
+async function withCrossTabCookieMutex<T>(
+  fn: () => Promise<T>,
+  options: AuthCookieMutexOptions = {},
+): Promise<T> {
+  const startEpoch = options.expectedEpoch ?? _authCookieEpoch;
+  if (_authCookieEpoch !== startEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
   if (typeof window === 'undefined' || _apiKey) {
     return fn();
   }
   if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
     throw new ApiError(503, 'auth_cookie_mutex_unavailable');
   }
-  const startEpoch = _authCookieEpoch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   let acquired = false;
   let timedOut = false;
@@ -512,6 +523,12 @@ async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
         }
         acquired = true;
         if (timer !== null) clearTimeout(timer);
+        if (!options.forceUnwindOnEpochReset) {
+          // Non-abortable generic auth mutations (login/logout/switch-account) must hold
+          // the exclusive Web Lock until settled so a replacement operation never overlaps
+          // an in-flight cookie mutation on the origin.
+          return await fn();
+        }
         let releaseEpochRace!: (err: unknown) => void;
         const epochPromise = new Promise<never>((_resolve, reject) => {
           releaseEpochRace = reject;
@@ -532,7 +549,7 @@ async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
       },
     );
   } catch (err) {
-    if (epochAborted || _authCookieEpoch !== startEpoch) {
+    if (epochAborted || (!acquired && _authCookieEpoch !== startEpoch)) {
       throw new ApiError(503, 'auth_cookie_mutex_aborted');
     }
     if (timedOut || (!acquired && controller?.signal.aborted && err instanceof DOMException && err.name === 'AbortError')) {
@@ -545,8 +562,20 @@ async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function enqueueAuthCookieOp<T>(fn: () => Promise<T>): Promise<T> {
-  const run = () => withCrossTabCookieMutex(fn);
+function enqueueAuthCookieOp<T>(
+  fn: (enqueuedEpoch: number) => Promise<T>,
+  options: { forceUnwindOnEpochReset?: boolean } = {},
+): Promise<T> {
+  const enqueuedEpoch = _authCookieEpoch;
+  const run = () => {
+    if (_authCookieEpoch !== enqueuedEpoch) {
+      return Promise.reject(new ApiError(503, 'auth_cookie_mutex_aborted'));
+    }
+    return withCrossTabCookieMutex(() => fn(enqueuedEpoch), {
+      expectedEpoch: enqueuedEpoch,
+      forceUnwindOnEpochReset: options.forceUnwindOnEpochReset,
+    });
+  };
   const next = _authCookieQueue.then(run, run);
   _authCookieQueue = next.then(() => undefined, () => undefined);
   return next;
@@ -632,8 +661,11 @@ async function waitForCrossTabRefresh(): Promise<boolean | null> {
   });
 }
 
-async function verifyCurrentSession(signal?: AbortSignal): Promise<boolean> {
+async function verifyCurrentSession(signal?: AbortSignal, expectedEpoch?: number): Promise<boolean> {
   const res = await rawFetch('/api/auth/user/me', { signal });
+  if (expectedEpoch !== undefined && _authCookieEpoch !== expectedEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
   if (res.ok) {
     _lastRefreshAt = Date.now();
     return true;
@@ -677,11 +709,11 @@ async function performSingleRefreshHttp(): Promise<boolean> {
       const waited = await waitForCrossTabRefresh();
       if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
       if (waited !== null) {
-        if (waited) return verifyCurrentSession(controller?.signal);
+        if (waited) return verifyCurrentSession(controller?.signal, startAuthEpoch);
         _crossTabRefreshLocked = false;
         _crossTabRefreshStartedAt = 0;
       } else {
-        const verified = await verifyCurrentSession(controller?.signal);
+        const verified = await verifyCurrentSession(controller?.signal, startAuthEpoch);
         if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
         if (verified) return true;
         if (Date.now() - _crossTabRefreshStartedAt < REFRESH_LOCK_STALE_MS) {
@@ -778,7 +810,10 @@ async function doRefresh(): Promise<boolean> {
   const startExpectedUserId = _expectedUserId;
   const startAuthEpoch = _authIdentityEpoch;
   const startCookieUser = readCookieActiveUserMarker()?.userId ?? null;
-  return enqueueAuthCookieOp(async () => {
+  return enqueueAuthCookieOp(async (enqueuedEpoch) => {
+    if (_authCookieEpoch !== enqueuedEpoch) {
+      throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    }
     const currentCookieMarker = readCookieActiveUserMarker();
     const currentCookieUser = currentCookieMarker?.userId ?? null;
     const expectedMismatch = Boolean(startExpectedUserId && _expectedUserId !== startExpectedUserId);
@@ -799,7 +834,7 @@ async function doRefresh(): Promise<boolean> {
       return false;
     }
     return performSingleRefreshHttp();
-  });
+  }, { forceUnwindOnEpochReset: true });
 }
 
 /** Attempt a token refresh. Returns true if successful. Exported for use by WsClient. */
@@ -1383,8 +1418,14 @@ export async function apiFetch<T = unknown>(
     if (normalizedPath === '/api/auth/switch-account' || normalizedPath === '/api/auth/logout') {
       stopProactiveRefresh();
     }
-    return enqueueAuthCookieOp(async () => {
-      const result = await apiFetchInner<T>(path, opts, { heldAuthCookieQueue: true });
+    return enqueueAuthCookieOp(async (enqueuedEpoch) => {
+      if (_authCookieEpoch !== enqueuedEpoch) {
+        throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      }
+      const result = await apiFetchInner<T>(path, opts, { heldAuthCookieQueue: true, cookieEpoch: enqueuedEpoch });
+      if (_authCookieEpoch !== enqueuedEpoch) {
+        throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      }
       if (normalizedPath === '/api/auth/switch-account') {
         const switchedUserId = (result as { user?: { id?: string } } | null)?.user?.id ?? null;
         writeCookieActiveUserMarker(switchedUserId);
@@ -1419,7 +1460,7 @@ export async function apiFetch<T = unknown>(
 async function apiFetchInner<T = unknown>(
   path: string,
   opts: ApiRequestInit = {},
-  internalOpts: { heldAuthCookieQueue: boolean },
+  internalOpts: { heldAuthCookieQueue: boolean; cookieEpoch?: number },
 ): Promise<T> {
   const startBaseUrl = _baseUrl;
   const startExpectedUserId = opts.expectedUserId !== undefined ? opts.expectedUserId : _expectedUserId;
@@ -1429,6 +1470,9 @@ async function apiFetchInner<T = unknown>(
   const res = await rawFetch(path, opts);
 
   throwIfAborted(opts.signal);
+  if (internalOpts.cookieEpoch !== undefined && _authCookieEpoch !== internalOpts.cookieEpoch) {
+    throw new ApiError(503, 'auth_cookie_mutex_aborted');
+  }
 
   if (res.status === 409) {
     return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId);
