@@ -486,7 +486,7 @@ async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
       },
     );
   } catch (err) {
-    if (timedOut || (err instanceof DOMException && err.name === 'AbortError')) {
+    if (timedOut || (!acquired && controller?.signal.aborted && err instanceof DOMException && err.name === 'AbortError')) {
       throw new ApiError(503, 'auth_cookie_mutex_busy');
     }
     throw err;
