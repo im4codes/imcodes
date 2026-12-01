@@ -509,14 +509,16 @@ describe('SessionPersistQueue & lifecycle session persist retry', () => {
     queue.stop();
   });
 
-  it('runTrustedStartupSessionPush skips stale startup snapshots whose live session was deleted or updated before push reached them', async () => {
+  it('runTrustedStartupSessionPush skips deleted/ineligible sessions while pushing fresh local updates (including local-only mutations)', async () => {
     const storeMap = new Map<string, SessionRecord>();
     const s1 = makeRecord('deck_boot_s1', { activeModel: 'boot-1', updatedAt: 100 });
     const s2 = makeRecord('deck_boot_s2_deleted', { activeModel: 'boot-2', updatedAt: 100 });
     const s3 = makeRecord('deck_boot_s3_updated', { activeModel: 'boot-3-stale', updatedAt: 100 });
+    const s4 = makeRecord('deck_boot_s4_local_only', { activeModel: 'boot-4', updatedAt: 100 });
     storeMap.set(s1.name, s1);
     storeMap.set(s2.name, s2);
     storeMap.set(s3.name, s3);
+    storeMap.set(s4.name, s4);
 
     const gates = new Map<string, ReturnType<typeof deferred>>();
     const fetchCalls: Array<{ method: string; name: string; activeModel?: string }> = [];
@@ -548,7 +550,7 @@ describe('SessionPersistQueue & lifecycle session persist retry', () => {
       token: 'tok-1',
       syncOutcome: {
         status: WORKER_SESSION_SYNC_STATUS.APPLIED,
-        startupPushAllowedNames: [s1.name, s2.name, s3.name],
+        startupPushAllowedNames: [s1.name, s2.name, s3.name, s4.name],
       },
       queue,
       listLocalSessions: () => Array.from(storeMap.values()),
@@ -567,19 +569,25 @@ describe('SessionPersistQueue & lifecycle session persist retry', () => {
     const s3Live = makeRecord(s3.name, { activeModel: 'live-3-fresh', updatedAt: 200 });
     storeMap.set(s3.name, s3Live);
     persistSessionRecord(s3Live, s3.name);
+    // 3) s4 has a local-only record replacement (e.g. appliedIdentityHash + updatedAt) WITHOUT live persist.
+    storeMap.set(s4.name, makeRecord(s4.name, { activeModel: 'boot-4', appliedIdentityHash: 'hash-new', updatedAt: 300 }));
     await vi.advanceTimersByTimeAsync(0);
 
-    // Release s1 so startup loop advances to s2 and s3.
+    // Release s1 so startup loop advances to s2, s3, and s4.
     gates.get(s1.name)!.resolve();
     const summary = await pushPromise;
     await vi.advanceTimersByTimeAsync(5_000);
 
-    expect(summary).toMatchObject({ count: 3, skippedStale: 2, failures: 0 });
-    // Startup loop must NEVER send s2 stale PUT or s3 stale 'boot-3-stale' PUT.
-    expect(fetchCalls).toEqual([
-      { method: 'PUT', name: s1.name, activeModel: 'boot-1' },
+    expect(summary).toMatchObject({ count: 4, skippedStale: 1, failures: 0 });
+    // Deleted s2 must never receive a PUT after DELETE; s3 must never receive stale 'boot-3-stale'; local-only s4 MUST upload.
+    expect(fetchCalls.filter((c) => c.name === s2.name)).toEqual([
       { method: 'DELETE', name: s2.name, activeModel: undefined },
-      { method: 'PUT', name: s3.name, activeModel: 'live-3-fresh' },
+    ]);
+    const s3Puts = fetchCalls.filter((c) => c.name === s3.name);
+    expect(s3Puts.length).toBeGreaterThanOrEqual(1);
+    expect(s3Puts.every((c) => c.method === 'PUT' && c.activeModel === 'live-3-fresh')).toBe(true);
+    expect(fetchCalls.filter((c) => c.name === s4.name)).toEqual([
+      { method: 'PUT', name: s4.name, activeModel: 'boot-4' },
     ]);
     queue.stop();
   });

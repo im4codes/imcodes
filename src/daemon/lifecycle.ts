@@ -580,12 +580,7 @@ export async function runTrustedStartupSessionPush(params: {
   for (const [index, s] of pushableSessions.entries()) {
     if (index > 0) await yieldEventLoop();
     const current = getLocalSession(s.name);
-    if (
-      !current
-      || current !== s
-      || current.updatedAt !== s.updatedAt
-      || !shouldPersistMainSessionToWorkerOnStartup(current)
-    ) {
+    if (!current || !shouldPersistMainSessionToWorkerOnStartup(current)) {
       skippedStale += 1;
       continue;
     }
