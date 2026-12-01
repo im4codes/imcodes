@@ -494,7 +494,9 @@ describe('account-watch enterprise user identity strip before disconnect', () =>
     d1.onEvent = (ev) => timeline1.push(ev);
 
     stopWatch = startAccountConnectionWatch(db, 60_000, { DATABASE_URL: 'postgres://localhost/test' });
-    await flushAsync();
+    await vi.waitFor(() => {
+      expect(fakePgClients[0]).toBeDefined();
+    }, { timeout: 2000 });
     const pgClient = fakePgClients[0]!;
     expect(pgClient).toBeDefined();
 
@@ -504,9 +506,10 @@ describe('account-watch enterprise user identity strip before disconnect', () =>
       channel: ACCOUNT_REVOCATION_CHANNEL,
       payload: JSON.stringify({ userId: 'target-1', kind: 'disable' }),
     });
-    await flushAsync();
+    await vi.waitFor(() => {
+      expect(d1.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    }, { timeout: 2000 });
     expect(timeline1).toEqual(['push:deleted', `close:${ACCOUNT_WS_CLOSE_CODE}`]);
-    expect(d1.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
 
     // Delete notification for target-2 when compose throws: daemon STILL closes cleanly
     throwForUser2 = true;
@@ -514,8 +517,9 @@ describe('account-watch enterprise user identity strip before disconnect', () =>
       channel: ACCOUNT_REVOCATION_CHANNEL,
       payload: JSON.stringify({ userId: 'target-2', kind: 'delete' }),
     });
-    await flushAsync();
-    expect(d2.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    await vi.waitFor(() => {
+      expect(d2.closed?.code).toBe(ACCOUNT_WS_CLOSE_CODE);
+    }, { timeout: 2000 });
   });
 
   it('strips inactive daemon users concurrently before close in closeConnectionsOfInactiveUsers without stalling on single-user failure', async () => {
