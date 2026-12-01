@@ -1438,4 +1438,387 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     expect(pushTokens.has('user-a:tok-other-device')).toBe(true);
     expect(revokedKeyCalls).toContainEqual({ path: '/api/auth/user/me/keys/kid-a', auth: 'Bearer deck_key_user_a' });
   }, 30000);
+
+  it('P0 #4g: remote key revocation or disabling A between offline logout and cold restart lets healthy B sign in while A push stops and other-device token stays', async () => {
+    const { Hono } = await import('hono');
+    const { sha256Hex } = await import('../../server/src/security/crypto.js');
+    const { pushRoutes } = await import('../../server/src/routes/push.js');
+    const { authRoutes } = await import('../../server/src/routes/auth.js');
+    nativeState.isNative = true;
+    nativeState.platform = 'android';
+    nativeState.serverUrl = 'https://native.example';
+
+    const pushTokens = new Map<string, { userId: string; token: string; platform: string }>([
+      ['user-a:tok-other-device', { userId: 'user-a', token: 'tok-other-device', platform: 'ios-apns' }],
+    ]);
+    let failDelete = false;
+    const keyHashA = sha256Hex('deck_key_user_a');
+    const keyHashB = sha256Hex('deck_key_user_b');
+    const apiKeyRows = new Map<string, { id: string; user_id: string; key_hash: string; revoked_at: number | null }>([
+      ['kid-a', { id: 'kid-a', user_id: 'user-a', key_hash: keyHashA, revoked_at: null }],
+      ['kid-b', { id: 'kid-b', user_id: 'user-b', key_hash: keyHashB, revoked_at: null }],
+    ]);
+    const userStatus = new Map<string, string>([
+      ['user-a', 'active'],
+      ['user-b', 'active'],
+    ]);
+
+    const mockDb = {
+      queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
+        const s = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (s.includes('from api_keys') && s.includes('ak.id = $1') && s.includes('ak.key_hash = $2')) {
+          const ak = [...apiKeyRows.values()].find((k) => k.id === params[0] && k.key_hash === params[1]);
+          if (!ak) return null;
+          return { id: ak.id, revoked_at: ak.revoked_at, grace_expires_at: null, user_status: userStatus.get(ak.user_id) ?? 'active' };
+        }
+        if (s.includes('from api_keys') && s.includes('key_hash = $1')) {
+          const ak = [...apiKeyRows.values()].find((k) => k.key_hash === params[0]);
+          if (!ak) return null;
+          if (s.includes('revoked_at is null') && ak.revoked_at !== null) return null;
+          return {
+            id: ak.id,
+            user_id: ak.user_id,
+            revoked_at: ak.revoked_at,
+            grace_expires_at: null,
+            user_status: userStatus.get(ak.user_id) ?? 'active',
+            password_must_change: false,
+            sessions_valid_after: 0,
+          };
+        }
+        if (s.includes('select id from api_keys where id = $1 and user_id = $2')) {
+          const ak = apiKeyRows.get(String(params[0]));
+          return ak && ak.user_id === params[1] ? { id: ak.id } : null;
+        }
+        return null;
+      }),
+      query: vi.fn(async () => []),
+      execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+        const s = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (s.startsWith('insert into push_tokens')) {
+          const [userId, token, platform] = params as [string, string, string];
+          pushTokens.set(`${userId}:${token}`, { userId, token, platform });
+          return { rowCount: 1 };
+        }
+        if (s.startsWith('delete from push_tokens')) {
+          if (failDelete) throw new Error('offline_or_db_500');
+          const [userId, token] = params as [string, string];
+          return { rowCount: pushTokens.delete(`${userId}:${token}`) ? 1 : 0 };
+        }
+        if (s.startsWith('update api_keys set revoked_at = $1')) {
+          const ak = apiKeyRows.get(String(params[1]));
+          if (ak && ak.user_id === params[2]) ak.revoked_at = Number(params[0]);
+          return { rowCount: 1 };
+        }
+        return { rowCount: 0 };
+      }),
+    };
+
+    const serverApp = new Hono();
+    serverApp.use('/*', async (c, next) => {
+      (c as any).env = {
+        DB: mockDb,
+        JWT_SIGNING_KEY: 'round6-push-unregister-secret-32c',
+        SERVER_URL: 'https://native.example',
+      };
+      return next();
+    });
+    serverApp.route('/api/push', pushRoutes);
+    serverApp.route('/api/auth', authRoutes);
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'deck_key_user_a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      apiKey: 'deck_key_user_b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+
+    fetchMock.mockImplementation(async (url: string, init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/push/register' || path === '/api/push/unregister' || path.startsWith('/api/auth/user/me/keys/')) {
+        return serverApp.request(path, {
+          method: init?.method ?? 'GET',
+          headers: { ...(auth ? { Authorization: auth } : {}), 'Content-Type': 'application/json' },
+          body: init?.body,
+        });
+      }
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer deck_key_user_a') {
+          if (apiKeyRows.get('kid-a')?.revoked_at !== null || userStatus.get('user-a') !== 'active') {
+            return makeJsonResponse({ error: 'unauthorized' }, 401);
+          }
+          return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+        }
+        if (auth === 'Bearer deck_key_user_b') {
+          return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        }
+        return makeJsonResponse({ error: 'unauthorized' }, 401);
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_a',
+            project_name: 'A',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/a',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      return makeJsonResponse({ servers: {} });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+    await waitFor(() => expect(pushListeners.registration).toBeTypeOf('function'));
+    await pushListeners.registration!({ value: 'tok-device-1' });
+    expect(pushTokens.has('user-a:tok-device-1')).toBe(true);
+
+    // 1. Offline logout fails on DELETE /api/push/unregister -> pending unregister saved WITH scoped unregisterToken
+    failDelete = true;
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getByTestId('sign-out-current-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('sign-out-current-btn'));
+    await waitFor(() => expect(screen.getByTestId('quick-switch-user-b')).toBeTruthy());
+    expect(pushTokens.has('user-a:tok-device-1')).toBe(true);
+
+    // 2. Remotely revoke kid-a & disable Alice BEFORE cold restart (Bearer deck_key_user_a is now 401!)
+    apiKeyRows.get('kid-a')!.revoked_at = Date.now();
+    userStatus.set('user-a', 'disabled');
+    expect((await serverApp.request('/api/push/preferences', { headers: { Authorization: 'Bearer deck_key_user_a' } })).status).toBe(401);
+
+    // 3. Cold restart, network recovers -> healthy Bob quick-switches cleanly!
+    failDelete = false;
+    cleanup();
+    vi.resetModules();
+    const { App: ColdApp } = await import('../src/app.js');
+    const coldBio = await import('../src/biometric-auth.js');
+    const coldRegistry = await import('../src/push-token-registry.js');
+    render(<ColdApp />);
+    await waitFor(() => expect(screen.getByTestId('quick-switch-user-b')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('quick-switch-user-b'));
+
+    await waitFor(() => expect(screen.getAllByTestId('account-switcher-trigger').length).toBeGreaterThan(0), { timeout: 5000 });
+    await waitFor(() => expect(screen.getAllByText('Bob').length).toBeGreaterThan(0), { timeout: 5000 });
+    expect(await coldBio.getActiveAccountId('https://native.example')).toBe('user-b');
+    // Alice's push on this device is deleted on server & pending cleaned; other device stays untouched!
+    expect(pushTokens.has('user-a:tok-device-1')).toBe(false);
+    expect(pushTokens.has('user-a:tok-other-device')).toBe(true);
+    expect(await coldRegistry.getPendingPushUnregisters('https://native.example')).toEqual([]);
+  }, 30000);
+
+  it('P0 #4h: after push unregister 200, key revoke 500 retains {pushUnregistered:true, keyRevoked:false} and blocks Bob until key revoke returns 200', async () => {
+    const { Hono } = await import('hono');
+    const { sha256Hex } = await import('../../server/src/security/crypto.js');
+    const { pushRoutes } = await import('../../server/src/routes/push.js');
+    nativeState.isNative = true;
+    nativeState.platform = 'android';
+    nativeState.serverUrl = 'https://native.example';
+
+    const pushTokens = new Map<string, { userId: string; token: string; platform: string }>([
+      ['user-a:tok-other-device', { userId: 'user-a', token: 'tok-other-device', platform: 'ios-apns' }],
+    ]);
+    let failDelete = false;
+    let failKeyRevoke = false;
+    let unregisterCallCount = 0;
+    const keyRevokeCalls: Array<{ path: string; status: number }> = [];
+    const keyHashA = sha256Hex('deck_key_user_a');
+    const keyHashC = sha256Hex('deck_key_user_c');
+
+    const mockDb = {
+      queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
+        const s = sql.toLowerCase();
+        if (s.includes('from api_keys') && s.includes('key_hash = $1')) {
+          if (params[0] === keyHashA) {
+            return { id: 'kid-a', user_id: 'user-a', user_status: 'active', password_must_change: false, sessions_valid_after: 0 };
+          }
+          if (params[0] === keyHashC) {
+            return { id: 'kid-c', user_id: 'user-c', user_status: 'active', password_must_change: false, sessions_valid_after: 0 };
+          }
+        }
+        return null;
+      }),
+      query: vi.fn(async () => []),
+      execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO push_tokens')) {
+          const [userId, token, platform] = params as [string, string, string];
+          pushTokens.set(`${userId}:${token}`, { userId, token, platform });
+          return { rowCount: 1 };
+        }
+        if (sql.includes('DELETE FROM push_tokens')) {
+          if (failDelete) throw new Error('db_delete_failed');
+          const [userId, token] = params as [string, string];
+          return { rowCount: pushTokens.delete(`${userId}:${token}`) ? 1 : 0 };
+        }
+        return { rowCount: 0 };
+      }),
+    };
+
+    const serverApp = new Hono();
+    serverApp.use('/*', async (c, next) => {
+      (c as any).env = {
+        DB: mockDb,
+        JWT_SIGNING_KEY: 'round6-push-unregister-secret-32c',
+      };
+      return next();
+    });
+    serverApp.route('/api/push', pushRoutes);
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'deck_key_user_a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-c',
+      username: 'charlie',
+      displayName: 'Charlie',
+      apiKey: 'deck_key_user_c',
+      keyId: 'kid-c',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+
+    fetchMock.mockImplementation(async (url: string, init, headers) => {
+      const path = new URL(url, 'https://native.example').pathname;
+      const auth = headers['authorization'] ?? '';
+      if (path === '/api/push/unregister') {
+        unregisterCallCount += 1;
+        return serverApp.request(path, {
+          method: init?.method ?? 'DELETE',
+          headers: { ...(auth ? { Authorization: auth } : {}), 'Content-Type': 'application/json' },
+          body: init?.body,
+        });
+      }
+      if (path === '/api/push/register') {
+        return serverApp.request(path, {
+          method: init?.method ?? 'POST',
+          headers: { Authorization: auth, 'Content-Type': 'application/json' },
+          body: init?.body,
+        });
+      }
+      if (path.startsWith('/api/auth/user/me/keys/') && (init?.method ?? 'GET').toUpperCase() === 'DELETE') {
+        const status = failKeyRevoke ? 500 : 200;
+        keyRevokeCalls.push({ path, status });
+        return makeJsonResponse(status === 200 ? { ok: true } : { error: 'key_revoke_500' }, status);
+      }
+      if (path === '/api/auth/password/login') {
+        return makeJsonResponse({
+          userId: 'user-b',
+          username: 'bob',
+          displayName: 'Bob',
+          apiKey: 'deck_key_user_b',
+          keyId: 'kid-b',
+          passwordMustChange: false,
+        });
+      }
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer deck_key_user_b') return makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true });
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') return makeJsonResponse({ servers: [{ id: 'srv-1', name: 'Srv 1', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }] });
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_a',
+            project_name: 'A',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/a',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path.includes('/sub-sessions')) return makeJsonResponse({ subSessions: [] });
+      return makeJsonResponse({ servers: {} });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+    await waitFor(() => expect(pushListeners.registration).toBeTypeOf('function'));
+    await pushListeners.registration!({ value: 'tok-device-1' });
+    expect(pushTokens.has('user-a:tok-device-1')).toBe(true);
+
+    // 1. Sign out all fails on DELETE /api/push/unregister (500) -> pending saved
+    failDelete = true;
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getByTestId('sign-out-all-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('sign-out-all-btn'));
+    await waitFor(() => expect(screen.queryByTestId('account-switcher-trigger')).toBeNull());
+    await waitFor(() => expect(unregisterCallCount).toBe(1));
+    const regBeforeCold = await import('../src/push-token-registry.js');
+    await waitFor(async () => expect(await regBeforeCold.getPendingPushUnregisters('https://native.example')).toHaveLength(1));
+    expect(keyRevokeCalls).toEqual([]);
+
+    // 2. Cold restart -> Bob login hits unregister 200, THEN DELETE /keys/kid-a returns 500!
+    // Must remove tok-device-1, keep tok-other-device, keep pending { pushUnregistered: true, keyRevoked: false }, and BLOCK Bob!
+    failDelete = false;
+    failKeyRevoke = true;
+    cleanup();
+    vi.resetModules();
+    const { App: ColdApp } = await import('../src/app.js');
+    const coldBio = await import('../src/biometric-auth.js');
+    const coldRegistry = await import('../src/push-token-registry.js');
+    render(<ColdApp />);
+    await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
+    fireEvent.click(screen.getByText('login.password_signin'));
+    await waitFor(() => expect(screen.getByPlaceholderText('login.username_placeholder')).toBeTruthy());
+    fireEvent.input(screen.getByPlaceholderText('login.username_placeholder'), { target: { value: 'bob' } });
+    fireEvent.input(screen.getByPlaceholderText('login.password_placeholder'), { target: { value: 'secret' } });
+    fireEvent.click(screen.getByText('login.signin'));
+
+    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0));
+    expect(await coldBio.getActiveAccountId('https://native.example')).toBeNull();
+    expect(pushTokens.has('user-a:tok-device-1')).toBe(false);
+    expect(pushTokens.has('user-a:tok-other-device')).toBe(true);
+    expect(unregisterCallCount).toBe(2);
+    expect(keyRevokeCalls).toEqual([{ path: '/api/auth/user/me/keys/kid-a', status: 500 }]);
+    const retainedPending = await coldRegistry.getPendingPushUnregisters('https://native.example');
+    expect(retainedPending).toHaveLength(1);
+    expect(retainedPending[0]).toMatchObject({
+      userId: 'user-a',
+      revokeKeyId: 'kid-a',
+      pushUnregistered: true,
+      keyRevoked: false,
+    });
+
+    // 3. Key revocation recovers (200) -> retry Bob login -> skips redundant unregister, revokes kid-a, clears pending, keeps tok-other-device, activates Bob!
+    failKeyRevoke = false;
+    fireEvent.click(screen.getByText('login.signin'));
+    await waitFor(() => expect(screen.getAllByTestId('account-switcher-trigger').length).toBeGreaterThan(0), { timeout: 5000 });
+    await waitFor(() => expect(screen.getAllByText('Bob').length).toBeGreaterThan(0), { timeout: 5000 });
+    expect(await coldBio.getActiveAccountId('https://native.example')).toBe('user-b');
+    expect(unregisterCallCount).toBe(2);
+    expect(keyRevokeCalls).toEqual([
+      { path: '/api/auth/user/me/keys/kid-a', status: 500 },
+      { path: '/api/auth/user/me/keys/kid-a', status: 200 },
+    ]);
+    expect(await coldRegistry.getPendingPushUnregisters('https://native.example')).toEqual([]);
+    expect(pushTokens.has('user-a:tok-other-device')).toBe(true);
+  }, 30000);
 });

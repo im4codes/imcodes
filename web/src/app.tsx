@@ -607,15 +607,20 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
     if (serverUrl) {
       const remaining = await getRegisteredPushTargets(serverUrl, activeUserId).catch(() => []);
       for (const target of remaining) {
-        const retryKey = target.apiKey?.trim() || activeApiKey?.trim();
-        if (!retryKey) continue;
+        const retryKey = target.apiKey?.trim() || activeApiKey?.trim() || null;
+        const unregToken = target.unregisterToken?.trim() || null;
+        if (!unregToken && !retryKey) continue;
+        const effectiveKeyId = target.revokeKeyId ?? activeKeyId;
         pendingItems.push({
           serverUrl: target.serverUrl,
           userId: target.userId ?? activeUserId,
           token: target.token,
           platform: target.platform,
+          unregisterToken: unregToken,
           apiKey: retryKey,
-          revokeKeyId: activeKeyId,
+          revokeKeyId: effectiveKeyId,
+          pushUnregistered: target.pushUnregistered === true || !target.token,
+          keyRevoked: typeof target.keyRevoked === 'boolean' ? target.keyRevoked : !effectiveKeyId,
         });
       }
     }
@@ -627,8 +632,22 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
       await apiFetch(`/api/auth/user/me/keys/${activeKeyId}`, {
         method: 'DELETE',
         ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
-      }).catch(() => {});
-    } catch { /* ignore */ }
+      });
+    } catch {
+      return {
+        failed: true,
+        pendingItems: serverUrl && activeApiKey ? [{
+          serverUrl,
+          userId: activeUserId,
+          token: '',
+          platform: 'android',
+          apiKey: activeApiKey,
+          revokeKeyId: activeKeyId,
+          pushUnregistered: true,
+          keyRevoked: false,
+        }] : [],
+      };
+    }
   }
   return { failed: false, pendingItems: [] };
 }

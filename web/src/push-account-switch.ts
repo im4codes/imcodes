@@ -2,8 +2,9 @@ import { getAuthKey } from './biometric-auth.js';
 import { getSavedAccountCredentials } from './biometric-auth-v3.js';
 import { stopAndroidBackgroundPushOnLogout } from './push-notifications.js';
 import {
-  clearRegisteredPushTarget,
   getRegisteredPushTargets,
+  markPendingKeyRevoked,
+  markPendingPushUnregistered,
   waitForInFlightPushRegistrations,
 } from './push-token-registry.js';
 
@@ -53,51 +54,95 @@ export async function preparePushNotificationsForAccountSwitch(
       || (!target.userId ? (await getAuthKey(target.serverUrl).catch(() => null))?.trim() : null)
       || null;
 
-    if (!bearerKey) {
-      if (options?.requireConfirmed) {
-        return { ok: false, error: 'missing_credentials' };
-      }
-      continue;
-    }
+    const unregisterToken = target.unregisterToken?.trim() || null;
 
-    let res: Response | null = null;
-    try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    if (!target.pushUnregistered && target.token) {
+      if (!unregisterToken && !bearerKey) {
+        if (options?.requireConfirmed) {
+          return { ok: false, error: 'missing_credentials' };
+        }
+        continue;
+      }
+
+      let res: Response | null = null;
       try {
-        res = await fetch(`${target.serverUrl}/api/push/unregister`, {
-          method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${bearerKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ token: target.token }),
-          ...(controller ? { signal: controller.signal } : {}),
-        });
-      } finally {
-        if (timer !== null) clearTimeout(timer);
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        try {
+          res = await fetch(`${target.serverUrl}/api/push/unregister`, {
+            method: 'DELETE',
+            headers: {
+              ...(bearerKey ? { Authorization: `Bearer ${bearerKey}` } : {}),
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              token: target.token,
+              ...(unregisterToken ? { unregisterToken } : {}),
+            }),
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      } catch {
+        res = null;
       }
-    } catch {
-      res = null;
+
+      if (!res || !res.ok) {
+        if (options?.requireConfirmed) {
+          return {
+            ok: false,
+            status: res?.status ?? 0,
+            error: 'push_unregister_failed',
+          };
+        }
+        continue;
+      }
+
+      await markPendingPushUnregistered(target.serverUrl, target.userId ?? options?.fromUserId ?? null, target.token);
     }
 
-    if (!res || !res.ok) {
-      if (options?.requireConfirmed) {
-        return {
-          ok: false,
-          status: res?.status ?? 0,
-          error: 'push_unregister_failed',
-        };
+    if (target.revokeKeyId && !target.keyRevoked) {
+      if (!bearerKey) {
+        if (options?.requireConfirmed) {
+          return { ok: false, error: 'missing_credentials' };
+        }
+        continue;
       }
-      continue;
-    }
+      let revokeRes: Response | null = null;
+      try {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        try {
+          revokeRes = await fetch(`${target.serverUrl}/api/auth/user/me/keys/${encodeURIComponent(target.revokeKeyId)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${bearerKey}` },
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      } catch {
+        revokeRes = null;
+      }
 
-    await clearRegisteredPushTarget(target.serverUrl, target.userId ?? options?.fromUserId ?? null, target.token);
-    if (target.revokeKeyId) {
-      await fetch(`${target.serverUrl}/api/auth/user/me/keys/${encodeURIComponent(target.revokeKeyId)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${bearerKey}` },
-      }).catch(() => {});
+      if (!revokeRes || !revokeRes.ok) {
+        if (options?.requireConfirmed) {
+          return {
+            ok: false,
+            status: revokeRes?.status ?? 0,
+            error: 'key_revoke_failed',
+          };
+        }
+        continue;
+      }
+
+      await markPendingKeyRevoked(
+        target.serverUrl,
+        target.userId ?? options?.fromUserId ?? null,
+        target.token,
+        target.revokeKeyId,
+      );
     }
   }
 

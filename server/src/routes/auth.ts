@@ -420,10 +420,50 @@ authRoutes.get('/user/me/keys', async (c) => {
 
 // DELETE /api/auth/user/me/keys/:keyId — revoke a specific API key
 authRoutes.delete('/user/me/keys/:keyId', async (c) => {
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
-
   const keyId = c.req.param('keyId');
+  const userId = await resolveUserId(c);
+  if (!userId) {
+    // Allow an already-revoked/disabled key holder presenting the exact matching raw key + keyId
+    // to confirm idempotently that this specific key is inactive on the server.
+    const authHeader = c.req.header('Authorization');
+    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (bearer && keyId) {
+      let existing: {
+        id: string;
+        revoked_at: number | null;
+        grace_expires_at: number | null;
+        user_status: string;
+      } | null = null;
+      try {
+        existing = await c.env.DB.queryOne<{
+          id: string;
+          revoked_at: number | null;
+          grace_expires_at: number | null;
+          user_status: string;
+        }>(
+          `SELECT ak.id, ak.revoked_at, ak.grace_expires_at, u.status AS user_status
+             FROM api_keys ak
+             JOIN users u ON u.id = ak.user_id
+            WHERE ak.id = $1 AND ak.key_hash = $2
+            LIMIT 1`,
+          [keyId, sha256Hex(bearer)],
+        );
+      } catch (err) {
+        logger.error({ err, keyId }, 'Failed to check API key revocation state');
+        return c.json({ error: 'service_unavailable' }, 503);
+      }
+      if (existing) {
+        const now = Date.now();
+        const isRevoked = existing.revoked_at !== null;
+        const isExpiredGrace = existing.grace_expires_at !== null && existing.grace_expires_at <= now;
+        const isDisabled = !isUserStatusActive(existing.user_status);
+        if (isRevoked || isExpiredGrace || isDisabled) {
+          return c.json({ ok: true, alreadyRevoked: true, revokedAt: existing.revoked_at ?? now });
+        }
+      }
+    }
+    return c.json({ error: 'unauthorized' }, 401);
+  }
 
   // Verify ownership
   const key = await c.env.DB.queryOne<{ id: string }>(

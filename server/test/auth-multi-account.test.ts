@@ -738,4 +738,189 @@ describe('server multi-account HttpOnly cookie slots', () => {
     // Must not send a Set-Cookie deleting or overwriting rcc_accounts on stale concurrent rotation
     expect(staleAccountsRes.headers.get('set-cookie') ?? '').not.toContain(`${COOKIE_ACCOUNTS}=;`);
   });
+
+  it('Round 6 P0: issues device-scoped unregisterToken, authorizes cleanup after remote key revoke / user disable, and confirms already-revoked keys idempotently', async () => {
+    const { Hono } = await import('hono');
+    const { sha256Hex } = await import('../src/security/crypto.js');
+    const { pushRoutes } = await import('../src/routes/push.js');
+    const { authRoutes } = await import('../src/routes/auth.js');
+    const keyRawA = 'deck_push_key_a_1234567890';
+    const keyRawB = 'deck_push_key_b_1234567890';
+    const keyHashA = sha256Hex(keyRawA);
+    const keyHashB = sha256Hex(keyRawB);
+    let failKeyRevokeCheckDb = false;
+
+    const usersMap = new Map<string, { id: string; username: string; display_name: string; status: string; sessions_valid_after: number }>([
+      ['user-a', { id: 'user-a', username: 'alice', display_name: 'Alice', status: 'active', sessions_valid_after: 0 }],
+      ['user-b', { id: 'user-b', username: 'bob', display_name: 'Bob', status: 'active', sessions_valid_after: 0 }],
+    ]);
+    const apiKeysMap = new Map<string, { id: string; user_id: string; key_hash: string; revoked_at: number | null; grace_expires_at: number | null }>([
+      ['kid-a', { id: 'kid-a', user_id: 'user-a', key_hash: keyHashA, revoked_at: null, grace_expires_at: null }],
+      ['kid-b', { id: 'kid-b', user_id: 'user-b', key_hash: keyHashB, revoked_at: null, grace_expires_at: null }],
+    ]);
+    const pushTokensMap = new Map<string, { user_id: string; token: string; platform: string }>([
+      ['user-a:tok-other-device', { user_id: 'user-a', token: 'tok-other-device', platform: 'ios-apns' }],
+      ['user-a:tok-legacy', { user_id: 'user-a', token: 'tok-legacy', platform: 'android' }],
+    ]);
+
+    const memDb = {
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        const s = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (s.includes('from api_keys') && s.includes('ak.id = $1') && s.includes('ak.key_hash = $2')) {
+          if (failKeyRevokeCheckDb) throw new Error('db_down');
+          const ak = [...apiKeysMap.values()].find((k) => k.id === params[0] && k.key_hash === params[1]);
+          if (!ak) return null;
+          const u = usersMap.get(ak.user_id)!;
+          return { id: ak.id, revoked_at: ak.revoked_at, grace_expires_at: ak.grace_expires_at, user_status: u.status };
+        }
+        if (s.includes('from api_keys') && s.includes('key_hash = $1')) {
+          const ak = [...apiKeysMap.values()].find((k) => k.key_hash === params[0]);
+          if (!ak) return null;
+          const u = usersMap.get(ak.user_id)!;
+          // Active lookup (authorization.ts) filters revoked_at IS NULL, recovery lookup inspects full row.
+          if (s.includes('revoked_at is null') && ak.revoked_at !== null) return null;
+          return {
+            id: ak.id,
+            user_id: ak.user_id,
+            revoked_at: ak.revoked_at,
+            grace_expires_at: ak.grace_expires_at,
+            user_status: u.status,
+            password_must_change: false,
+            sessions_valid_after: u.sessions_valid_after,
+          };
+        }
+        if (s.includes('select id from api_keys where id = $1 and user_id = $2')) {
+          const ak = apiKeysMap.get(String(params[0]));
+          return ak && ak.user_id === params[1] ? { id: ak.id } : null;
+        }
+        if (s.includes('select sessions_valid_after from users where id = $1')) {
+          const u = usersMap.get(String(params[0]));
+          return u ? { sessions_valid_after: u.sessions_valid_after } : null;
+        }
+        if (s.includes('select to_regclass')) return { rel: null };
+        return null;
+      },
+      query: async () => [],
+      execute: async (sql: string, params: unknown[] = []) => {
+        const s = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (s.startsWith('insert into push_tokens')) {
+          const [uid, tok, plat] = params as [string, string, string];
+          pushTokensMap.set(`${uid}:${tok}`, { user_id: uid, token: tok, platform: plat });
+          return { changes: 1 };
+        }
+        if (s.startsWith('delete from push_tokens')) {
+          const [uid, tok] = params as [string, string];
+          return { changes: pushTokensMap.delete(`${uid}:${tok}`) ? 1 : 0 };
+        }
+        if (s.startsWith('update api_keys set revoked_at = $1 where id = $2 and user_id = $3')) {
+          const ak = apiKeysMap.get(String(params[1]));
+          if (ak && ak.user_id === params[2]) ak.revoked_at = Number(params[0]);
+          return { changes: 1 };
+        }
+        if (s.startsWith('update api_keys set revoked_at = $1 where user_id = $2')) {
+          for (const ak of apiKeysMap.values()) {
+            if (ak.user_id === params[1] && ak.revoked_at === null) ak.revoked_at = Number(params[0]);
+          }
+          return { changes: 1 };
+        }
+        if (s.startsWith('update users set status = $1')) {
+          const u = usersMap.get(String(params[2]));
+          if (u) {
+            u.status = String(params[0]);
+            u.sessions_valid_after = Number(params[1]);
+          }
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      },
+      transaction: async <R>(fn: (tx: typeof memDb) => Promise<R>): Promise<R> => fn(memDb),
+    } as unknown as Database;
+
+    const srvApp = new Hono();
+    srvApp.use('/*', async (c, next) => {
+      (c as any).env = makeEnv(memDb);
+      return next();
+    });
+    srvApp.route('/api/push', pushRoutes);
+    srvApp.route('/api/auth', authRoutes);
+
+    // 1. Register A's device token -> receives scoped unregisterToken
+    const regRes = await srvApp.request('/api/push/register', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${keyRawA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-device-1', platform: 'android' }),
+    });
+    expect(regRes.status).toBe(200);
+    const { unregisterToken } = await regRes.json() as { ok: boolean; unregisterToken?: string };
+    expect(typeof unregisterToken).toBe('string');
+    expect(pushTokensMap.has('user-a:tok-device-1')).toBe(true);
+
+    // 2. Scope isolation checks on unregisterToken & cross-account Bearer
+    expect((await srvApp.request('/api/push/preferences', { headers: { Authorization: `Bearer ${unregisterToken}` } })).status).toBe(401);
+    expect((await srvApp.request('/api/auth/user/me', { headers: { Authorization: `Bearer ${unregisterToken}` } })).status).toBe(401);
+    const wrongTokRes = await srvApp.request('/api/push/unregister', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-other-device', unregisterToken }),
+    });
+    expect(wrongTokRes.status).toBe(401);
+    expect(pushTokensMap.has('user-a:tok-other-device')).toBe(true);
+
+    // Bob's valid API key CANNOT delete Alice's tok-device-1!
+    const bobUnregRes = await srvApp.request('/api/push/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keyRawB}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-device-1' }),
+    });
+    expect(bobUnregRes.status).toBe(200);
+    expect(pushTokensMap.has('user-a:tok-device-1')).toBe(true);
+
+    // 3. Remotely revoke kid-a -> Bearer keyA is now rejected by /api/auth/user/me & /api/push/preferences
+    const remoteRevoke = await srvApp.request('/api/auth/user/me/keys/kid-a', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keyRawA}` },
+    });
+    expect(remoteRevoke.status).toBe(200);
+    expect((await srvApp.request('/api/push/preferences', { headers: { Authorization: `Bearer ${keyRawA}` } })).status).toBe(401);
+
+    // 4. Scoped unregisterToken deletes (user-a, tok-device-1) cleanly WITHOUT A's key, keeping tok-other-device!
+    const scopedUnreg = await srvApp.request('/api/push/unregister', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-device-1', unregisterToken }),
+    });
+    expect(scopedUnreg.status).toBe(200);
+    expect(pushTokensMap.has('user-a:tok-device-1')).toBe(false);
+    expect(pushTokensMap.has('user-a:tok-other-device')).toBe(true);
+
+    // 5. Legacy/disabled recovery: raw revoked keyA cleans tok-legacy cleanly while preserving tok-other-device;
+    //    disabled user via disableUserEndingSessionsTx also succeeds & confirms idempotent key revocation!
+    await disableUserEndingSessionsTx(memDb, 'user-a', Date.now());
+    const legacyUnreg = await srvApp.request('/api/push/unregister', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keyRawA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'tok-legacy' }),
+    });
+    expect(legacyUnreg.status).toBe(200);
+    expect(pushTokensMap.has('user-a:tok-legacy')).toBe(false);
+    expect(pushTokensMap.has('user-a:tok-other-device')).toBe(true);
+
+    // 6. Idempotent confirmation on DELETE /api/auth/user/me/keys/kid-a with revoked keyA -> 200 alreadyRevoked: true,
+    //    wrong keyId -> 401, DB outage -> 503 (never swallowed as 200/401).
+    const confirmRevoked = await srvApp.request('/api/auth/user/me/keys/kid-a', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keyRawA}` },
+    });
+    expect(confirmRevoked.status).toBe(200);
+    expect(await confirmRevoked.json()).toMatchObject({ ok: true, alreadyRevoked: true });
+    expect((await srvApp.request('/api/auth/user/me/keys/kid-b', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keyRawA}` },
+    })).status).toBe(401);
+    failKeyRevokeCheckDb = true;
+    expect((await srvApp.request('/api/auth/user/me/keys/kid-a', {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${keyRawA}` },
+    })).status).toBe(503);
+  });
 });

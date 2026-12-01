@@ -16,7 +16,10 @@ export interface RegisteredPushTarget {
   userId?: string | null;
   generation: number;
   confirmed?: boolean;
+  unregisterToken?: string | null;
   revokeKeyId?: string | null;
+  pushUnregistered?: boolean;
+  keyRevoked?: boolean;
 }
 
 export interface PendingPushUnregister {
@@ -24,8 +27,11 @@ export interface PendingPushUnregister {
   platform: PushPlatform;
   serverUrl: string;
   userId: string | null;
-  apiKey: string;
+  unregisterToken?: string | null;
+  apiKey?: string | null;
   revokeKeyId?: string | null;
+  pushUnregistered: boolean;
+  keyRevoked: boolean;
   updatedAt: number;
 }
 
@@ -36,6 +42,7 @@ interface PersistedPushTarget {
   userId: string | null;
   updatedAt: number;
   confirmed?: boolean;
+  unregisterToken?: string | null;
 }
 
 const PUSH_TARGET_STORAGE_PREFIX = 'deck_push_target_v1:';
@@ -105,42 +112,67 @@ async function removeKnownPushUser(serverUrl: string, userId: string | null): Pr
   }
 }
 
+async function writePendingPushUnregisters(normalized: string, items: PendingPushUnregister[]): Promise<void> {
+  if (items.length === 0) {
+    inMemoryPendingUnregisters.delete(normalized);
+  } else {
+    inMemoryPendingUnregisters.set(normalized, items);
+  }
+  const key = pendingUnregisterKey(normalized);
+  if (key) {
+    try {
+      if (items.length === 0) {
+        await removeStoredValue(key);
+      } else {
+        await writeStoredValue(key, JSON.stringify(items));
+      }
+    } catch {
+      // Best-effort durable persistence
+    }
+  }
+}
+
 export async function recordPendingPushUnregister(input: {
   serverUrl: string;
   userId?: string | null;
   token: string;
   platform: PushPlatform;
-  apiKey: string;
+  unregisterToken?: string | null;
+  apiKey?: string | null;
   revokeKeyId?: string | null;
+  pushUnregistered?: boolean;
+  keyRevoked?: boolean;
 }): Promise<void> {
   const normalized = normalizeCredentialServerUrl(input.serverUrl) ?? input.serverUrl.replace(/\/+$/, '');
   const cleanUserId = typeof input.userId === 'string' && input.userId.trim() ? input.userId.trim() : null;
-  if (!normalized || !input.token || !input.apiKey) return;
+  const cleanUnregToken = typeof input.unregisterToken === 'string' && input.unregisterToken.trim() ? input.unregisterToken.trim() : null;
+  const cleanApiKey = typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : null;
+  const cleanKeyId = typeof input.revokeKeyId === 'string' && input.revokeKeyId.trim() ? input.revokeKeyId.trim() : null;
+  if (!normalized) return;
+  if (!cleanUnregToken && !cleanApiKey) return;
+  if (!input.token && (!cleanKeyId || input.keyRevoked === true)) return;
 
   const entry: PendingPushUnregister = {
     token: input.token,
     platform: input.platform,
     serverUrl: normalized,
     userId: cleanUserId,
-    apiKey: input.apiKey,
-    revokeKeyId: input.revokeKeyId ?? null,
+    unregisterToken: cleanUnregToken,
+    apiKey: cleanApiKey,
+    revokeKeyId: cleanKeyId,
+    pushUnregistered: input.pushUnregistered === true || !input.token,
+    keyRevoked: typeof input.keyRevoked === 'boolean' ? input.keyRevoked : !cleanKeyId,
     updatedAt: Date.now(),
   };
+  if (entry.pushUnregistered && entry.keyRevoked) return;
 
   const existing = await getPendingPushUnregisters(normalized);
+  const entryIdentity = `${entry.userId ?? ''}|${entry.token}|${entry.revokeKeyId ?? ''}`;
   const next = [
     entry,
-    ...existing.filter((item) => !(item.token === entry.token && (item.userId ?? null) === cleanUserId)),
+    ...existing.filter((item) => `${item.userId ?? ''}|${item.token}|${item.revokeKeyId ?? ''}` !== entryIdentity),
   ];
-  inMemoryPendingUnregisters.set(normalized, next);
-  const key = pendingUnregisterKey(normalized);
-  if (key) {
-    try {
-      await writeStoredValue(key, JSON.stringify(next));
-    } catch {
-      // Best-effort durable persistence
-    }
-  }
+  await writePendingPushUnregisters(normalized, next);
 }
 
 export async function getPendingPushUnregisters(serverUrl: string): Promise<PendingPushUnregister[]> {
@@ -155,15 +187,25 @@ export async function getPendingPushUnregisters(serverUrl: string): Promise<Pend
         const parsed = JSON.parse(raw) as unknown;
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
-            if (
-              item
-              && typeof item === 'object'
-              && typeof (item as PendingPushUnregister).token === 'string'
-              && typeof (item as PendingPushUnregister).apiKey === 'string'
-              && typeof (item as PendingPushUnregister).serverUrl === 'string'
-            ) {
-              fromStorage.push(item as PendingPushUnregister);
-            }
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as Partial<PendingPushUnregister>;
+            const hasTokenStr = typeof rec.token === 'string';
+            const hasCred = (typeof rec.apiKey === 'string' && rec.apiKey.length > 0)
+              || (typeof rec.unregisterToken === 'string' && rec.unregisterToken.length > 0);
+            if (!hasTokenStr || !hasCred || typeof rec.serverUrl !== 'string') continue;
+            const revokeKeyId = typeof rec.revokeKeyId === 'string' && rec.revokeKeyId.trim() ? rec.revokeKeyId.trim() : null;
+            fromStorage.push({
+              token: rec.token!,
+              platform: (rec.platform ?? 'android') as PushPlatform,
+              serverUrl: rec.serverUrl,
+              userId: typeof rec.userId === 'string' ? rec.userId : null,
+              unregisterToken: typeof rec.unregisterToken === 'string' ? rec.unregisterToken : null,
+              apiKey: typeof rec.apiKey === 'string' ? rec.apiKey : null,
+              revokeKeyId,
+              pushUnregistered: rec.pushUnregistered === true || !rec.token,
+              keyRevoked: typeof rec.keyRevoked === 'boolean' ? rec.keyRevoked : !revokeKeyId,
+              updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : 0,
+            });
           }
         }
       }
@@ -172,10 +214,70 @@ export async function getPendingPushUnregisters(serverUrl: string): Promise<Pend
     }
   }
   const merged = new Map<string, PendingPushUnregister>();
-  for (const item of [...(inMemoryPendingUnregisters.get(normalized) ?? []), ...fromStorage]) {
-    merged.set(`${item.userId ?? ''}|${item.token}`, item);
+  for (const item of [...fromStorage, ...(inMemoryPendingUnregisters.get(normalized) ?? [])]) {
+    merged.set(`${item.userId ?? ''}|${item.token}|${item.revokeKeyId ?? ''}`, item);
   }
-  return [...merged.values()];
+  return [...merged.values()].filter((item) => !(item.pushUnregistered && item.keyRevoked));
+}
+
+export async function markPendingPushUnregistered(
+  serverUrl: string,
+  userId?: string | null,
+  token?: string,
+): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  await removeRegisteredTargetBuckets(normalized, cleanUserId, token);
+  const existing = await getPendingPushUnregisters(normalized);
+  const remaining: PendingPushUnregister[] = [];
+  for (const item of existing) {
+    const userMatch = !cleanUserId || item.userId === cleanUserId;
+    const tokenMatch = token === undefined || item.token === token;
+    if (!userMatch || !tokenMatch) {
+      remaining.push(item);
+      continue;
+    }
+    const nextItem: PendingPushUnregister = {
+      ...item,
+      pushUnregistered: true,
+      updatedAt: Date.now(),
+    };
+    if (!nextItem.keyRevoked) {
+      remaining.push(nextItem);
+    }
+  }
+  await writePendingPushUnregisters(normalized, remaining);
+}
+
+export async function markPendingKeyRevoked(
+  serverUrl: string,
+  userId?: string | null,
+  token?: string,
+  keyId?: string | null,
+): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  const cleanKeyId = typeof keyId === 'string' && keyId.trim() ? keyId.trim() : null;
+  const existing = await getPendingPushUnregisters(normalized);
+  const remaining: PendingPushUnregister[] = [];
+  for (const item of existing) {
+    const userMatch = !cleanUserId || item.userId === cleanUserId;
+    const tokenMatch = token === undefined || item.token === token;
+    const keyMatch = !cleanKeyId || item.revokeKeyId === cleanKeyId;
+    if (!userMatch || !tokenMatch || !keyMatch) {
+      remaining.push(item);
+      continue;
+    }
+    const nextItem: PendingPushUnregister = {
+      ...item,
+      keyRevoked: true,
+      updatedAt: Date.now(),
+    };
+    if (!nextItem.pushUnregistered) {
+      remaining.push(nextItem);
+    }
+  }
+  await writePendingPushUnregisters(normalized, remaining);
 }
 
 export async function clearPendingPushUnregister(
@@ -191,23 +293,7 @@ export async function clearPendingPushUnregister(
     const tokenMatch = !token || item.token === token;
     return !(userMatch && tokenMatch);
   });
-  if (remaining.length === 0) {
-    inMemoryPendingUnregisters.delete(normalized);
-  } else {
-    inMemoryPendingUnregisters.set(normalized, remaining);
-  }
-  const key = pendingUnregisterKey(normalized);
-  if (key) {
-    try {
-      if (remaining.length === 0) {
-        await removeStoredValue(key);
-      } else {
-        await writeStoredValue(key, JSON.stringify(remaining));
-      }
-    } catch {
-      // Ignore storage cleanup error
-    }
-  }
+  await writePendingPushUnregisters(normalized, remaining);
 }
 
 function targetBucketKey(serverUrl: string, userId?: string | null): string | null {
@@ -237,17 +323,30 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
   const cleanUserId = typeof target.userId === 'string' && target.userId.trim() ? target.userId.trim() : null;
   const bucketKey = targetBucketKey(normalized, cleanUserId);
   let confirmed = target.confirmed !== false;
-  if (bucketKey && target.confirmed !== true) {
+  let preservedUnregisterToken = typeof target.unregisterToken === 'string' && target.unregisterToken.trim()
+    ? target.unregisterToken.trim()
+    : null;
+  if (bucketKey) {
     const existingMem = inMemoryTargets.get(bucketKey);
-    if (existingMem && existingMem.token === target.token && existingMem.confirmed !== false) {
-      confirmed = true;
+    if (existingMem && existingMem.token === target.token) {
+      if (target.confirmed !== true && existingMem.confirmed !== false) {
+        confirmed = true;
+      }
+      if (!preservedUnregisterToken && existingMem.unregisterToken) {
+        preservedUnregisterToken = existingMem.unregisterToken;
+      }
     } else if (!existingMem) {
       try {
         const raw = await readStoredValue(bucketKey);
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<PersistedPushTarget> | null;
-          if (parsed?.token === target.token && parsed.confirmed !== false) {
-            confirmed = true;
+          if (parsed?.token === target.token) {
+            if (target.confirmed !== true && parsed.confirmed !== false) {
+              confirmed = true;
+            }
+            if (!preservedUnregisterToken && typeof parsed.unregisterToken === 'string' && parsed.unregisterToken) {
+              preservedUnregisterToken = parsed.unregisterToken;
+            }
           }
         }
       } catch {
@@ -260,6 +359,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
     serverUrl: normalized,
     userId: cleanUserId,
     confirmed,
+    unregisterToken: preservedUnregisterToken,
   };
   if (bucketKey) {
     inMemoryTargets.set(bucketKey, entry);
@@ -270,6 +370,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
       userId: cleanUserId,
       updatedAt: Date.now(),
       confirmed,
+      ...(preservedUnregisterToken ? { unregisterToken: preservedUnregisterToken } : {}),
     };
     try {
       await writeStoredValue(bucketKey, JSON.stringify(persisted));
@@ -291,7 +392,7 @@ export async function getRegisteredPushTargets(
   for (const [key, item] of inMemoryTargets.entries()) {
     if (normalized && item.serverUrl !== normalized) continue;
     if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
-    results.set(`${item.serverUrl}|${item.userId ?? ''}|${item.token}`, item);
+    results.set(`${item.serverUrl}|${item.userId ?? ''}|${item.token}|`, item);
     void key;
   }
 
@@ -312,21 +413,6 @@ export async function getRegisteredPushTargets(
     const fallbackKey = targetBucketKey(normalized, UNKNOWN_USER_BUCKET);
     if (fallbackKey) candidateKeys.add(fallbackKey);
 
-    for (const pending of await getPendingPushUnregisters(normalized)) {
-      if (cleanUserId && pending.userId && pending.userId !== cleanUserId) continue;
-      const dedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}`;
-      results.set(dedup, {
-        token: pending.token,
-        platform: pending.platform,
-        apiKey: pending.apiKey,
-        serverUrl: pending.serverUrl,
-        userId: pending.userId,
-        generation: 0,
-        confirmed: true,
-        revokeKeyId: pending.revokeKeyId ?? null,
-      });
-    }
-
     for (const storageKey of candidateKeys) {
       try {
         const raw = await readStoredValue(storageKey);
@@ -337,13 +423,16 @@ export async function getRegisteredPushTargets(
         }
         const entry: RegisteredPushTarget = {
           token: parsed.token,
-          platform: (parsed.platform ?? 'android-fcm') as PushPlatform,
+          platform: (parsed.platform ?? 'android') as PushPlatform,
           serverUrl: parsed.serverUrl,
           userId: typeof parsed.userId === 'string' ? parsed.userId : cleanUserId,
           generation: 0,
           confirmed: parsed.confirmed !== false,
+          unregisterToken: typeof parsed.unregisterToken === 'string' ? parsed.unregisterToken : null,
+          pushUnregistered: false,
+          keyRevoked: true,
         };
-        const dedup = `${entry.serverUrl}|${entry.userId ?? ''}|${entry.token}`;
+        const dedup = `${entry.serverUrl}|${entry.userId ?? ''}|${entry.token}|`;
         if (!results.has(dedup)) {
           results.set(dedup, entry);
         }
@@ -351,19 +440,38 @@ export async function getRegisteredPushTargets(
         // Ignore malformed storage entry
       }
     }
+
+    for (const pending of await getPendingPushUnregisters(normalized)) {
+      if (cleanUserId && pending.userId && pending.userId !== cleanUserId) continue;
+      // Preserve in-memory credentials/unregisterToken when a matching bucket record also exists.
+      const bucketDedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}|`;
+      const bucketEntry = results.get(bucketDedup);
+      if (bucketEntry) results.delete(bucketDedup);
+      const pendingDedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}|${pending.revokeKeyId ?? ''}`;
+      results.set(pendingDedup, {
+        token: pending.token,
+        platform: pending.platform,
+        apiKey: pending.apiKey ?? bucketEntry?.apiKey ?? null,
+        serverUrl: pending.serverUrl,
+        userId: pending.userId,
+        generation: 0,
+        confirmed: true,
+        unregisterToken: pending.unregisterToken ?? bucketEntry?.unregisterToken ?? null,
+        revokeKeyId: pending.revokeKeyId ?? null,
+        pushUnregistered: pending.pushUnregistered,
+        keyRevoked: pending.keyRevoked,
+      });
+    }
   }
 
   return [...results.values()];
 }
 
-export async function clearRegisteredPushTarget(
-  serverUrl: string,
-  userId?: string | null,
+async function removeRegisteredTargetBuckets(
+  normalized: string,
+  cleanUserId: string | null,
   token?: string,
 ): Promise<void> {
-  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
-  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
-
   for (const [key, item] of [...inMemoryTargets.entries()]) {
     if (item.serverUrl !== normalized) continue;
     if (cleanUserId && item.userId && item.userId !== cleanUserId) continue;
@@ -399,6 +507,16 @@ export async function clearRegisteredPushTarget(
   if (cleanUserId) {
     await removeKnownPushUser(normalized, cleanUserId);
   }
+}
+
+export async function clearRegisteredPushTarget(
+  serverUrl: string,
+  userId?: string | null,
+  token?: string,
+): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  await removeRegisteredTargetBuckets(normalized, cleanUserId, token);
   await clearPendingPushUnregister(normalized, cleanUserId, token);
 }
 

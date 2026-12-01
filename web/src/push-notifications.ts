@@ -976,6 +976,12 @@ async function registerDeviceToken(
         }
         return;
       }
+      const regPayload = typeof res.json === 'function'
+        ? await (res.json() as Promise<{ unregisterToken?: unknown } | null>).catch(() => null)
+        : null;
+      const unregisterToken = typeof regPayload?.unregisterToken === 'string' && regPayload.unregisterToken
+        ? regPayload.unregisterToken
+        : undefined;
       await recordRegisteredPushTarget({
         token,
         platform,
@@ -984,6 +990,7 @@ async function registerDeviceToken(
         userId: activeUserId,
         generation: generation ?? nativePushGeneration,
         confirmed: true,
+        ...(unregisterToken ? { unregisterToken } : {}),
       });
       if (generation === undefined || generation === nativePushGeneration) {
         if (!includeNotificationTypes) {

@@ -16,7 +16,7 @@ import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../
 import { Hono } from 'hono';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
-import { timingSafeEqual, sha256Hex } from '../security/crypto.js';
+import { timingSafeEqual, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
 import { loadUserAccess } from '../security/user-status.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
@@ -56,6 +56,8 @@ export const pushRoutes = new Hono<{
 }>();
 
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
+const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
+const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
 const pushRelayRateLimiter = new MemoryRateLimiter();
 const PUSH_RELAY_RATE_LIMIT = 60;
 const PUSH_RELAY_RATE_WINDOW_MS = 60_000;
@@ -89,9 +91,9 @@ async function checkPushStreamApiKeyState(
   return { ok: true, sessionEpoch: access.sessionsValidAfter };
 }
 
-// Auth required for register/unregister/preferences/stream; relay is protected by optional PUSH_RELAY_SECRET + rate limit
+// Auth required for register/preferences/stream; /unregister verifies either active auth,
+// a scoped push-unregister credential issued at registration, or proof of an owned revoked/disabled key.
 pushRoutes.use('/register', requireAuth());
-pushRoutes.use('/unregister', requireAuth());
 pushRoutes.use('/preferences', requireAuth());
 pushRoutes.use('/stream', requireAuth({ refuseDaemonCredential: true }));
 
@@ -248,6 +250,7 @@ pushRoutes.post('/register', async (c) => {
     ? rawTypes.filter(isPushNotificationType)
     : undefined;
 
+  let registeredOk = false;
   try {
     if (hasExplicitTypes) {
       await c.env.DB.execute(
@@ -284,11 +287,24 @@ pushRoutes.post('/register', async (c) => {
         [userId, body.token, body.platform, seededTypes, Date.now()],
       );
     }
+    registeredOk = true;
   } catch (err) {
     logger.warn({ err }, 'push_tokens insert failed');
   }
 
-  return c.json({ ok: true });
+  const unregisterToken = registeredOk && c.env.JWT_SIGNING_KEY
+    ? signJwt(
+        {
+          type: PUSH_UNREGISTER_JWT_TYPE,
+          sub: userId,
+          tok: sha256Hex(body.token),
+        },
+        c.env.JWT_SIGNING_KEY,
+        PUSH_UNREGISTER_TOKEN_TTL_SECS,
+      )
+    : undefined;
+
+  return c.json({ ok: true, ...(unregisterToken ? { unregisterToken } : {}) });
 });
 
 // GET /api/push/preferences — get notification types and allowed servers preferences
@@ -409,15 +425,91 @@ pushRoutes.post('/preferences', async (c) => {
 
 // DELETE /api/push/unregister — remove device token
 pushRoutes.delete('/unregister', async (c) => {
-  const userId = c.get('userId' as never) as string;
-  const body = await c.req.json<{ token: string }>().catch(() => null);
-  if (!body?.token) return c.json({ error: 'token required' }, 400);
+  const body = await c.req.json<{ token?: unknown; unregisterToken?: unknown }>().catch(() => null);
+  const token = typeof body?.token === 'string' ? body.token : '';
+  if (!token) return c.json({ error: 'token required' }, 400);
+
+  let targetUserId: string | null = null;
+  if (typeof body?.unregisterToken === 'string' && body.unregisterToken.length > 0) {
+    const signingKey = c.env.JWT_SIGNING_KEY;
+    if (!signingKey) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    const payload = verifyJwt(body.unregisterToken, signingKey);
+    if (
+      !payload
+      || payload.type !== PUSH_UNREGISTER_JWT_TYPE
+      || typeof payload.sub !== 'string'
+      || !payload.sub
+      || typeof payload.tok !== 'string'
+      || !timingSafeEqual(payload.tok, sha256Hex(token))
+    ) {
+      return c.json({ error: 'unauthorized' }, 401);
+    }
+    targetUserId = payload.sub;
+  } else {
+    let authed = false;
+    const authResponse = await requireAuth()(c as never, async () => {
+      authed = true;
+    });
+    if (authed) {
+      const resolvedUserId = c.get('userId' as never) as string | undefined;
+      const resolvedServerId = c.get('serverId' as never) as string | undefined;
+      if (resolvedServerId || !resolvedUserId) {
+        return c.json({ error: 'unauthorized' }, 401);
+      }
+      targetUserId = resolvedUserId;
+    } else {
+      // Recovery branch for devices whose login API key was revoked or owner disabled
+      // before an upgrade that persisted unregisterToken: cryptographic proof of the
+      // departing user's raw key authorizes deleting ONLY this device token for that owner.
+      const authHeader = c.req.header('Authorization');
+      const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (bearer) {
+        let row: {
+          user_id: string;
+          revoked_at: number | null;
+          grace_expires_at: number | null;
+          user_status: string;
+        } | null = null;
+        try {
+          row = await c.env.DB.queryOne<{
+            user_id: string;
+            revoked_at: number | null;
+            grace_expires_at: number | null;
+            user_status: string;
+          }>(
+            `SELECT ak.user_id, ak.revoked_at, ak.grace_expires_at, u.status AS user_status
+               FROM api_keys ak
+               JOIN users u ON u.id = ak.user_id
+              WHERE ak.key_hash = $1
+              LIMIT 1`,
+            [sha256Hex(bearer)],
+          );
+        } catch (err) {
+          logger.error({ err }, 'Failed to verify recovery key during push unregister');
+          return c.json({ error: 'failed to unregister push token' }, 500);
+        }
+        if (row) {
+          const now = Date.now();
+          const keyRevoked = row.revoked_at !== null || (row.grace_expires_at !== null && row.grace_expires_at <= now);
+          const userInactive = !isUserStatusActive(row.user_status);
+          if (keyRevoked || userInactive) {
+            targetUserId = row.user_id;
+          }
+        }
+      }
+      if (!targetUserId) {
+        return authResponse instanceof Response ? authResponse : c.json({ error: 'unauthorized' }, 401);
+      }
+    }
+  }
 
   try {
     await c.env.DB.execute('DELETE FROM push_tokens WHERE user_id = $1 AND token = $2',
-      [userId, body.token]);
+      [targetUserId, token]);
   } catch (err) {
-    logger.error({ err, userId }, 'Failed to unregister push token');
+    logger.error({ err, userId: targetUserId }, 'Failed to unregister push token');
     return c.json({ error: 'failed to unregister push token' }, 500);
   }
 
