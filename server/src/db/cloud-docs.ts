@@ -19,6 +19,7 @@ import type {
   SharedCloudFolderItem,
 } from '../../../shared/cloud-docs.js';
 import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOCS_RECENT_MAX_LIMIT,
   buildRecentDocumentSourceKey,
@@ -2235,6 +2236,30 @@ export async function commitCloudDocContentWithLeaseInTx(
   );
   if (!row) return { status: 'conflict' };
   return { status: 'committed', doc: row };
+}
+
+export async function updateCloudDocAutoAiSummaryIfUnchanged(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    expectedContentSha256: string;
+    aiSummary: string;
+  },
+): Promise<boolean> {
+  const normalized = sanitizeCloudDocAiSummary(params.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+  if (!normalized) return false;
+  const row = await db.queryOne<{ id: string }>(
+    `UPDATE cloud_docs
+        SET ai_summary = $1
+      WHERE id = $2
+        AND user_id = $3
+        AND content_sha256 = $4
+        AND ai_summary_source = 'auto'
+      RETURNING id`,
+    [normalized, params.docId, params.userId, params.expectedContentSha256],
+  );
+  return Boolean(row?.id);
 }
 
 export async function listActiveWopiLocksForDoc(

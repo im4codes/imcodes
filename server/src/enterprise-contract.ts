@@ -21,6 +21,7 @@ import type {
   EnterpriseDelegationPayload,
   EnterpriseDelegationReceipt,
 } from '../../shared/enterprise-delegation.js';
+import type { ContextModelConfig } from '../../shared/context-types.js';
 
 export type {
   EnterpriseDelegationPayload,
@@ -325,6 +326,7 @@ export interface EnterpriseHostDeps {
     opts: { kind: 'disable' | 'session_reset'; sessionsValidAfter?: number },
   ) => Promise<void>;
   pushEffectiveUserIdentityToOnlineDaemons: (db: Database, userId: string) => Promise<void>;
+  pushSharedContextRuntimeConfigToUserDaemons: (db: Database, userId: string) => Promise<void>;
   resolveDaemonCallerAuthority: typeof import('./security/daemon-scope.js').resolveDaemonCallerAuthority;
   daemonScopeFailure: typeof import('./security/daemon-scope.js').daemonScopeFailure;
   resolveEffectiveTeamMemberships: typeof import('./security/effective-team-membership.js').resolveEffectiveTeamMemberships;
@@ -460,6 +462,25 @@ export interface EnterpriseServerPlugin {
     db: Database,
     ctx: EnterpriseIdentityTargetAuthorizationContext,
   ) => Promise<EnterpriseIdentityTargetAuthorizationResult | null>;
+  resolveSharedContextRuntimeConfig?: (
+    db: Database,
+    params: {
+      userId: string;
+      serverId: string;
+      persistedConfig: ContextModelConfig | null;
+    },
+  ) => Promise<Partial<ContextModelConfig> | null>;
+  runServerTextCompletion?: (
+    db: Database,
+    params: {
+      userId: string;
+      serverId?: string | null;
+      purpose: 'memory_compression' | 'cloud_doc_summary';
+      systemPrompt: string;
+      userPrompt: string;
+      maxTokens: number;
+    },
+  ) => Promise<{ text: string; model: string } | null>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 

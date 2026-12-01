@@ -9,7 +9,6 @@ import {
   DEFAULT_CONTEXT_MODEL_BY_BACKEND,
   DEFAULT_PRIMARY_CONTEXT_BACKEND,
   OPENCODE_FALLBACK_MODEL_IDS,
-  SHARED_CONTEXT_RUNTIME_BACKENDS,
   inferSharedContextRuntimeBackend,
   isKnownSharedContextModelForBackend,
   normalizeSharedContextPresetValue,
@@ -282,7 +281,14 @@ export const SUPERVISION_TRANSPORT_CONFIG_KEY = 'supervision' as const;
 export const SUPERVISION_MODE_PROJECTION_KEY = 'supervisionMode' as const;
 export const SUPERVISION_USER_DEFAULT_PREF_KEY = 'supervision.user_default' as const;
 
-export const SUPERVISION_SUPPORTED_BACKENDS = SHARED_CONTEXT_RUNTIME_BACKENDS;
+export const SUPERVISION_SUPPORTED_BACKENDS = [
+  'claude-code-sdk',
+  'codex-sdk',
+  'agy-sdk',
+  'opencode-sdk',
+  'openclaw',
+] as const satisfies readonly SharedContextRuntimeBackend[];
+export type SupervisionSupportedBackend = typeof SUPERVISION_SUPPORTED_BACKENDS[number];
 export const SUPERVISION_SUPPORTED_TARGET_SESSION_TYPES = TRANSPORT_SESSION_AGENT_TYPES;
 export const SUPERVISION_UNSUPPORTED_TARGET_SESSION_TYPES = PROCESS_SESSION_AGENT_TYPES;
 export const SUPERVISION_SUPPORTED_UI_LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
@@ -1338,9 +1344,9 @@ function normalizeNonNegativeInteger(value: unknown, fallback: number): number {
   return int >= 0 ? int : fallback;
 }
 
-export function isSupportedSupervisionBackend(value: string | null | undefined): value is SharedContextRuntimeBackend {
+export function isSupportedSupervisionBackend(value: string | null | undefined): value is SupervisionSupportedBackend {
   const trimmed = trimString(value);
-  return !!trimmed && SUPERVISION_SUPPORTED_BACKENDS.includes(trimmed as SharedContextRuntimeBackend);
+  return !!trimmed && (SUPERVISION_SUPPORTED_BACKENDS as readonly string[]).includes(trimmed);
 }
 
 export function isSupportedSupervisionTargetSessionType(value: string | null | undefined): boolean {
@@ -1874,7 +1880,7 @@ export function mergeTransportConfigPreservingSupervision(
   return incoming;
 }
 
-export function getSupportedSupervisionBackendOptions(): readonly SharedContextRuntimeBackend[] {
+export function getSupportedSupervisionBackendOptions(): readonly SupervisionSupportedBackend[] {
   return SUPERVISION_SUPPORTED_BACKENDS;
 }
 
@@ -1889,6 +1895,7 @@ export function getSupervisionModelOptions(backend: SharedContextRuntimeBackend)
     case 'opencode-sdk':
       return OPENCODE_FALLBACK_MODEL_IDS;
     case 'openclaw':
+    case 'server-proxy':
       return [];
   }
 }

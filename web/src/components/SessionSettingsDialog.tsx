@@ -26,6 +26,7 @@ import {
   buildTransportConfigWithSupervision,
   hasInvalidSessionSupervisionSnapshot,
   isSupportedSupervisionBackend,
+  type SupervisionSupportedBackend,
   normalizeSupervisorDefaultConfig,
   readSupervisionSnapshotFromTransportConfig,
   resolveSupervisionAuditBlockingSeverities,
@@ -150,7 +151,7 @@ type SupervisionRuntimeDraft = {
   executionPools?: SupervisionExecutionPoolsConfig;
 };
 
-function labelForBackend(t: (key: string, params?: Record<string, unknown>) => string, backend: SharedContextRuntimeBackend): string {
+function labelForBackend(t: (key: string, params?: Record<string, unknown>) => string, backend: SupervisionSupportedBackend): string {
   return t({
     'claude-code-sdk': 'session.agentType.claude_code_sdk',
     'codex-sdk': 'session.agentType.codex_sdk',

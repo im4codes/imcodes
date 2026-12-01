@@ -24,6 +24,7 @@ export const SHARED_CONTEXT_RUNTIME_BACKENDS = [
   'agy-sdk',
   'opencode-sdk',
   'openclaw',
+  'server-proxy',
 ] as const satisfies readonly SharedContextRuntimeBackend[];
 export const LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS = [
   'claude-code-sdk',
@@ -42,6 +43,7 @@ export const DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL = 'gpt-6-luna';
 export const DEFAULT_AGY_CONTEXT_MODEL = 'gemini-3.8-flash-low';
 export const DEFAULT_OPENCODE_CONTEXT_MODEL = 'opencode/big-pickle';
 export const DEFAULT_OPENCLAW_CONTEXT_MODEL = 'default';
+export const DEFAULT_SERVER_PROXY_CONTEXT_MODEL = 'default';
 export const OPENCODE_FALLBACK_MODEL_IDS = [DEFAULT_OPENCODE_CONTEXT_MODEL] as const;
 export const DEFAULT_CONTEXT_MODEL_BY_BACKEND: Record<SharedContextRuntimeBackend, string> = {
   'claude-code-sdk': 'haiku',
@@ -49,6 +51,7 @@ export const DEFAULT_CONTEXT_MODEL_BY_BACKEND: Record<SharedContextRuntimeBacken
   'agy-sdk': DEFAULT_AGY_CONTEXT_MODEL,
   'opencode-sdk': DEFAULT_OPENCODE_CONTEXT_MODEL,
   openclaw: DEFAULT_OPENCLAW_CONTEXT_MODEL,
+  'server-proxy': DEFAULT_SERVER_PROXY_CONTEXT_MODEL,
 };
 export const DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL = DEFAULT_CONTEXT_MODEL_BY_BACKEND[DEFAULT_PRIMARY_CONTEXT_BACKEND];
 
@@ -229,6 +232,7 @@ export function isKnownSharedContextModelForBackend(
       return !hasMalformedSlash && !isClaudeShaped && !isCodexShaped && !isOpenCodeShaped && !isQwenShaped;
     case 'opencode-sdk':
       return !isClaudeShaped && !isCodexShaped && !isAgyShaped && !isQwenShaped;
+    case 'server-proxy':
     case 'openclaw':
       return true;
   }
@@ -427,22 +431,43 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
   const primarySupported = supported.has(config.primaryContextBackend);
   const backupSupported = !config.backupContextBackend || supported.has(config.backupContextBackend);
   if (primarySupported && backupSupported) return config;
+
+  const fallbackDefaultBackend: SharedContextRuntimeBackend =
+    supported.has(DEFAULT_PRIMARY_CONTEXT_BACKEND)
+      ? DEFAULT_PRIMARY_CONTEXT_BACKEND
+      : (SHARED_CONTEXT_RUNTIME_BACKENDS.find((b) => supported.has(b)) ?? DEFAULT_PRIMARY_CONTEXT_BACKEND);
+
+  const promotedBackup =
+    !primarySupported && config.backupContextBackend && config.backupContextModel && supported.has(config.backupContextBackend)
+      ? {
+          primaryContextBackend: config.backupContextBackend,
+          primaryContextModel: config.backupContextModel,
+          primaryContextPreset: config.backupContextPreset,
+        }
+      : null;
+
   return {
     ...config,
     ...(primarySupported
       ? {}
-      : {
-          primaryContextBackend: DEFAULT_PRIMARY_CONTEXT_BACKEND,
-          primaryContextModel: DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL,
+      : promotedBackup ?? {
+          primaryContextBackend: fallbackDefaultBackend,
+          primaryContextModel: getDefaultSharedContextModelForBackend(fallbackDefaultBackend),
           primaryContextPreset: undefined,
         }),
-    ...(backupSupported
-      ? {}
-      : {
-          backupContextBackend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
-          backupContextModel: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
+    ...(promotedBackup
+      ? {
+          backupContextBackend: undefined,
+          backupContextModel: undefined,
           backupContextPreset: undefined,
-        }),
+        }
+      : backupSupported
+        ? {}
+        : {
+            backupContextBackend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
+            backupContextModel: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
+            backupContextPreset: undefined,
+          }),
   };
 }
 

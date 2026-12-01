@@ -249,6 +249,10 @@ export function buildEnterpriseHostDeps(options: {
     revokeAccountEverywhere,
     pushEffectiveUserIdentityToOnlineDaemons: (db, userId) =>
       WsBridge.pushEffectiveUserIdentityToOnlineDaemons(db, userId),
+    pushSharedContextRuntimeConfigToUserDaemons: async (db, userId) => {
+      const { publishLatestSharedContextRuntimeConfigForUser } = await import('./routes/server.js');
+      await publishLatestSharedContextRuntimeConfigForUser(db, userId);
+    },
     resolveDaemonCallerAuthority,
     daemonScopeFailure,
     resolveEffectiveTeamMemberships,

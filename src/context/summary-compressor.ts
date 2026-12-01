@@ -28,6 +28,13 @@ import { redactSensitiveText } from '../util/redact-secrets.js';
 import { ensurePinnedNotesSection, redactSummaryPreservingPinned } from '../util/redact-with-pinned-region.js';
 import { incrementCounter } from '../util/metrics.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
+import { getContextModelConfig } from './context-model-config.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import {
+  buildCloudDocAutoSummaryPrompts,
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  sanitizeCloudDocAiSummary,
+} from '../../shared/cloud-docs.js';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -189,8 +196,8 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   // Permanent errors — don't retry. Retrying these used to hold the global
   // compression lane for minutes and made daemon upgrades look stuck.
-  if (msg.includes('invalid api key') || msg.includes('401') || msg.includes('unauthorized')) return { retryable: false, code: 'auth' };
-  if (msg.includes('model not found') || msg.includes('not supported')) return { retryable: false, code: 'model' };
+  if (msg.includes('invalid api key') || msg.includes('401') || msg.includes('403') || msg.includes('unauthorized') || msg.includes('forbidden')) return { retryable: false, code: 'auth' };
+  if (msg.includes('model not found') || msg.includes('not supported') || msg.includes('compression_proxy_unavailable')) return { retryable: false, code: 'model' };
   if (msg.includes('invalid session')) return { retryable: false, code: 'session' };
   if (
     msg.includes('quota')
@@ -254,16 +261,116 @@ async function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+export interface ServerProxyCredentials {
+  workerUrl: string;
+  serverId: string;
+  token: string;
+  sharedMachineAuthority?: string | null;
+}
+
+export interface ProviderCallOptions {
+  systemPrompt?: string;
+  purpose?: 'memory_compression' | 'cloud_doc_summary';
+  maxTokens?: number;
+  serverProxyCredentials?: ServerProxyCredentials;
+  fetchImpl?: typeof fetch;
+}
+
+export interface SummarizeTextWithCompressionModelInput {
+  title: string;
+  content: string;
+  modelConfig?: ContextModelConfig;
+  maxChars?: number;
+  serverProxyCredentials?: ServerProxyCredentials;
+  fetchImpl?: typeof fetch;
+}
+
+const SERVER_PROXY_TIMEOUT_MS = 30_000;
+
+async function sendViaServerProxy(
+  prompt: string,
+  options?: ProviderCallOptions,
+): Promise<{ text: string; model?: string }> {
+  let creds = options?.serverProxyCredentials;
+  if (!creds) {
+    const { loadCredentials } = await import('../bind/bind-flow.js');
+    const loaded = await loadCredentials().catch(() => null);
+    if (loaded) {
+      creds = {
+        workerUrl: loaded.workerUrl,
+        serverId: loaded.serverId,
+        token: loaded.token,
+      };
+    }
+  }
+  if (!creds?.workerUrl || !creds?.serverId || !creds?.token) {
+    throw new Error('Server proxy unauthorized: daemon credentials unavailable');
+  }
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SERVER_PROXY_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(
+      `${baseUrl}/api/server/${encodeURIComponent(creds.serverId)}/shared-context/compress-proxy`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${creds.token}`,
+          ...(creds.sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: creds.sharedMachineAuthority } : {}),
+        },
+        body: JSON.stringify({
+          purpose: options?.purpose ?? 'memory_compression',
+          systemPrompt: options?.systemPrompt ?? COMPRESSOR_SYSTEM_PROMPT,
+          userPrompt: prompt,
+          maxTokens: Math.max(16, Math.min(4096, Math.round(options?.maxTokens ?? 1024))),
+        }),
+        signal: controller.signal,
+      },
+    );
+    const body = await res.json().catch(() => null) as { text?: string; model?: string; error?: string } | null;
+    if (res.status === 401 || res.status === 403) {
+      throw new Error(`Server proxy unauthorized (${res.status})`);
+    }
+    if (res.status === 503 || body?.error === 'compression_proxy_unavailable') {
+      throw new Error(`compression_proxy_unavailable (${res.status})`);
+    }
+    if (!res.ok) {
+      throw new Error(`Server proxy HTTP ${res.status}${body?.error ? `: ${body.error}` : ''}`);
+    }
+    const text = typeof body?.text === 'string' ? body.text.trim() : '';
+    if (!text) {
+      throw new Error('Server proxy returned empty response');
+    }
+    return {
+      text,
+      ...(typeof body?.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
+    };
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`Compression timed out after ${SERVER_PROXY_TIMEOUT_MS}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Try a backend with transient-error retries.
  * Retries with exponential backoff + jitter on transient errors.
  * Permanent errors (auth, model not found) fail fast.
  */
-async function sendWithRetry(prompt: string, selection: CompressionBackendSelection): Promise<string> {
+async function sendWithRetry(
+  prompt: string,
+  selection: CompressionBackendSelection,
+  callOptions?: ProviderCallOptions,
+): Promise<{ text: string; model?: string }> {
   let lastErr: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES_PER_BACKEND; attempt++) {
     try {
-      return await sendToProvider(selection, prompt);
+      return await sendToProvider(selection, prompt, callOptions);
     } catch (err) {
       lastErr = err;
       const classification = classifyCompressionError(err);
@@ -283,7 +390,9 @@ async function sendWithRetry(prompt: string, selection: CompressionBackendSelect
         throw err;
       }
       // Tear down and retry with fresh provider
-      await shutdownCompressionProvider();
+      if (selection.backend !== 'server-proxy') {
+        await shutdownCompressionProvider();
+      }
       const delay = Math.min(RETRY_BASE_DELAY_MS * Math.pow(2, attempt), RETRY_MAX_DELAY_MS)
         + Math.random() * 500;
       logger.warn({ err, backend: selection.backend, attempt: attempt + 1, delay }, 'SDK compression retry after transient error');
@@ -728,72 +837,25 @@ ${serializedEvents}`);
     pinnedNotes: input.pinnedNotes,
     mode,
   });
-  const now = Date.now();
 
-  // Track the last error from any tier so we can attach it to the final
-  // local-fallback CompressionResult (callers persist this for analytics).
-  let lastErr: unknown;
-
-  // Try primary (gated by circuit breaker)
-  if (canCall(modelConfig.primaryContextBackend, now)) {
-    try {
-      const result = await sendWithRetry(prompt, {
-        backend: modelConfig.primaryContextBackend,
-        model: modelConfig.primaryContextModel,
-        preset: modelConfig.primaryContextPreset,
-      });
-      recordSuccess(modelConfig.primaryContextBackend);
-      const summary = finalizeCompressionSummary(result, mode, input.pinnedNotes ?? [], extraRedactPatterns);
-      return {
-        summary,
-        model: modelConfig.primaryContextModel,
-        backend: modelConfig.primaryContextBackend,
-        usedBackup: false, fromSdk: true,
-        inputTokens, outputTokens: await countTokensAsync(summary),
-        targetTokens, durationMs: Date.now() - startedAt,
-      };
-    } catch (err) {
-      lastErr = err;
-      recordFailure(modelConfig.primaryContextBackend, now);
-      await shutdownCompressionProvider();
-      logger.warn({ err, backend: modelConfig.primaryContextBackend },
-        'Primary SDK compression failed; circuit breaker updated');
-    }
-  } else {
-    logger.debug({ backend: modelConfig.primaryContextBackend },
-      'Primary skipped — circuit breaker open');
-  }
-
-  // Try backup (gated by its own circuit breaker)
-  if (modelConfig.backupContextBackend && modelConfig.backupContextModel) {
-    if (canCall(modelConfig.backupContextBackend, now)) {
-      try {
-        const result = await sendWithRetry(prompt, {
-          backend: modelConfig.backupContextBackend,
-          model: modelConfig.backupContextModel,
-          preset: modelConfig.backupContextPreset,
-        });
-        recordSuccess(modelConfig.backupContextBackend);
-        const summary = finalizeCompressionSummary(result, mode, input.pinnedNotes ?? [], extraRedactPatterns);
-        return {
-          summary,
-          model: modelConfig.backupContextModel,
-          backend: modelConfig.backupContextBackend,
-          usedBackup: true, fromSdk: true,
-          inputTokens, outputTokens: await countTokensAsync(summary),
-          targetTokens, durationMs: Date.now() - startedAt,
-        };
-      } catch (err) {
-        lastErr = err;
-        recordFailure(modelConfig.backupContextBackend, now);
-        await shutdownCompressionProvider();
-        logger.warn({ err, backend: modelConfig.backupContextBackend },
-          'Backup SDK compression failed; circuit breaker updated');
-      }
-    } else {
-      logger.debug({ backend: modelConfig.backupContextBackend },
-        'Backup skipped — circuit breaker open');
-    }
+  const executed = await executeWithPrimaryAndBackupBreaker(modelConfig, prompt, {
+    purpose: 'memory_compression',
+    systemPrompt: COMPRESSOR_SYSTEM_PROMPT,
+    maxTokens: targetTokens,
+  });
+  if (executed.ok) {
+    const summary = finalizeCompressionSummary(executed.text, mode, input.pinnedNotes ?? [], extraRedactPatterns);
+    return {
+      summary,
+      model: executed.model,
+      backend: executed.backend,
+      usedBackup: executed.usedBackup,
+      fromSdk: true,
+      inputTokens,
+      outputTokens: await countTokensAsync(summary),
+      targetTokens,
+      durationMs: Date.now() - startedAt,
+    };
   }
 
   // All SDK attempts failed / circuits open — local fallback
@@ -802,8 +864,10 @@ ${serializedEvents}`);
     input.pinnedNotes ?? [],
     extraRedactPatterns,
   );
-  const errorClassification = lastErr ? classifyCompressionError(lastErr) : undefined;
-  const errorMessage = lastErr instanceof Error ? lastErr.message : (lastErr ? String(lastErr) : undefined);
+  const errorClassification = executed.lastErr ? classifyCompressionError(executed.lastErr) : undefined;
+  const errorMessage = executed.lastErr instanceof Error
+    ? executed.lastErr.message
+    : (executed.lastErr ? String(executed.lastErr) : undefined);
   return {
     summary: fallbackSummary,
     model: 'local-fallback', backend: 'none', usedBackup: false, fromSdk: false,
@@ -811,6 +875,103 @@ ${serializedEvents}`);
     targetTokens, durationMs: Date.now() - startedAt,
     errorCode: errorClassification?.code,
     errorMessage: errorMessage ? errorMessage.slice(0, 500) : undefined,
+  };
+}
+
+async function executeWithPrimaryAndBackupBreaker(
+  modelConfig: ContextModelConfig,
+  prompt: string,
+  callOptions?: ProviderCallOptions,
+): Promise<
+  | { ok: true; text: string; model: string; backend: string; usedBackup: boolean }
+  | { ok: false; lastErr: unknown }
+> {
+  const now = Date.now();
+  let lastErr: unknown;
+
+  const tiers: Array<{ backend: ContextModelConfig['primaryContextBackend']; model: string; preset?: string; usedBackup: boolean }> = [
+    {
+      backend: modelConfig.primaryContextBackend,
+      model: modelConfig.primaryContextModel,
+      preset: modelConfig.primaryContextPreset,
+      usedBackup: false,
+    },
+    ...(modelConfig.backupContextBackend && modelConfig.backupContextModel
+      ? [{
+          backend: modelConfig.backupContextBackend,
+          model: modelConfig.backupContextModel,
+          preset: modelConfig.backupContextPreset,
+          usedBackup: true,
+        }]
+      : []),
+  ];
+
+  for (const tier of tiers) {
+    if (!canCall(tier.backend, now)) {
+      logger.debug({ backend: tier.backend, usedBackup: tier.usedBackup }, 'Compression tier skipped — circuit breaker open');
+      continue;
+    }
+    try {
+      const result = await sendWithRetry(
+        prompt,
+        { backend: tier.backend, model: tier.model, preset: tier.preset },
+        callOptions,
+      );
+      recordSuccess(tier.backend);
+      return {
+        ok: true,
+        text: result.text,
+        model: result.model ?? tier.model,
+        backend: tier.backend,
+        usedBackup: tier.usedBackup,
+      };
+    } catch (err) {
+      lastErr = err;
+      recordFailure(tier.backend, now);
+      if (tier.backend !== 'server-proxy') {
+        await shutdownCompressionProvider();
+      }
+      logger.warn(
+        { err, backend: tier.backend, usedBackup: tier.usedBackup },
+        'Compression tier failed; circuit breaker updated',
+      );
+    }
+  }
+
+  return { ok: false, lastErr };
+}
+
+export async function summarizeTextWithCompressionModel(
+  input: SummarizeTextWithCompressionModelInput,
+): Promise<{ summary: string; model: string; backend: string } | null> {
+  if (!acceptingCompression) return null;
+  const maxChars = Math.max(20, Math.min(input.maxChars ?? CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS, 400));
+  const safeTitle = redactSensitiveText(input.title.trim()).trim();
+  const safeContent = redactSensitiveText(input.content.trim()).trim();
+  if (!safeContent) return null;
+
+  const modelConfig = input.modelConfig ?? getContextModelConfig();
+  const probeNow = Date.now();
+  const anyTierCallable = breakerWouldAllow(modelConfig.primaryContextBackend, probeNow)
+    || Boolean(modelConfig.backupContextBackend && modelConfig.backupContextModel
+      && breakerWouldAllow(modelConfig.backupContextBackend, probeNow));
+  if (!anyTierCallable) return null;
+
+  const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(safeTitle || input.title, safeContent, maxChars);
+  const executed = await executeWithPrimaryAndBackupBreaker(modelConfig, userPrompt, {
+    purpose: 'cloud_doc_summary',
+    systemPrompt,
+    maxTokens: 120,
+    serverProxyCredentials: input.serverProxyCredentials,
+    fetchImpl: input.fetchImpl,
+  });
+  if (!executed.ok) return null;
+  const summary = sanitizeCloudDocAiSummary(executed.text, maxChars);
+  if (!summary) return null;
+  return {
+    summary,
+    model: executed.model,
+    backend: executed.backend,
   };
 }
 
@@ -841,7 +1002,15 @@ export async function resolveCompressionProviderSessionConfig(
   return resolveProcessingProviderSessionConfig(selection);
 }
 
-async function sendToProvider(selection: CompressionBackendSelection, prompt: string): Promise<string> {
+async function sendToProvider(
+  selection: CompressionBackendSelection,
+  prompt: string,
+  callOptions?: ProviderCallOptions,
+): Promise<{ text: string; model?: string }> {
+  if (selection.backend === 'server-proxy') {
+    return sendViaServerProxy(prompt, callOptions);
+  }
+
   // claude-code-sdk: use SDK query() directly — the transport provider's spawn
   // hook adds CLI flags that cause exit code 1 in one-shot compression mode.
   // SDK query() handles subprocess lifecycle and subscription auth correctly.
@@ -855,17 +1024,24 @@ async function sendToProvider(selection: CompressionBackendSelection, prompt: st
       const { resolvePresetEnv } = await import('../daemon/cc-presets.js');
       const presetEnv = await resolvePresetEnv(preset, undefined, selectedModel);
       const resolvedModel = presetEnv['ANTHROPIC_MODEL']?.trim() || selectedModel;
-      return sendViaSdkQuery(prompt, presetEnv, resolvedModel);
+      return {
+        text: await sendViaSdkQuery(prompt, presetEnv, resolvedModel, callOptions?.systemPrompt),
+      };
     }
-    return sendViaSdkQuery(prompt, undefined, selectedModel);
+    return {
+      text: await sendViaSdkQuery(prompt, undefined, selectedModel, callOptions?.systemPrompt),
+    };
   }
 
   // Other backends: use the transport provider's send/onComplete flow.
+  const effectivePrompt = callOptions?.systemPrompt && callOptions.systemPrompt !== COMPRESSOR_SYSTEM_PROMPT
+    ? `${callOptions.systemPrompt}\n\n${prompt}`
+    : prompt;
   const sessionConfig = await resolveCompressionProviderSessionConfig(selection);
   const { provider, sessionId } = await getCompressionProvider(selection.backend, sessionConfig);
   const compressionTimeoutMs = getCompressionTimeoutMs();
 
-  return new Promise<string>((resolve, reject) => {
+  return new Promise<{ text: string }>((resolve, reject) => {
     const timer = setTimeout(() => {
       offComplete(); offError();
       // Tear down the underlying provider session so a stuck CLI subprocess
@@ -883,7 +1059,7 @@ async function sendToProvider(selection: CompressionBackendSelection, prompt: st
       clearTimeout(timer); offComplete(); offError();
       const text = typeof message.content === 'string' ? message.content.trim() : '';
       if (!text) { reject(new Error('Provider returned empty response')); return; }
-      resolve(text);
+      resolve({ text });
     });
 
     const offError = provider.onError((sid: string, error: ProviderError) => {
@@ -892,7 +1068,7 @@ async function sendToProvider(selection: CompressionBackendSelection, prompt: st
       reject(new Error(`Provider error: ${error.code} — ${error.message}`));
     });
 
-    provider.send(sessionId, prompt).catch((err) => {
+    provider.send(sessionId, effectivePrompt).catch((err) => {
       clearTimeout(timer); offComplete(); offError();
       reject(err);
     });
@@ -904,7 +1080,12 @@ async function sendToProvider(selection: CompressionBackendSelection, prompt: st
  * Strips CLAUDECODE env to avoid nested-session detection.
  * SDK manages subprocess lifecycle and subscription auth.
  */
-async function sendViaSdkQuery(prompt: string, presetEnv?: Record<string, string>, model?: string): Promise<string> {
+async function sendViaSdkQuery(
+  prompt: string,
+  presetEnv?: Record<string, string>,
+  model?: string,
+  systemPrompt = COMPRESSOR_SYSTEM_PROMPT,
+): Promise<string> {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const abortController = new AbortController();
   let timedOut = false;
@@ -921,7 +1102,7 @@ async function sendViaSdkQuery(prompt: string, presetEnv?: Record<string, string
     let result = '';
     const pathToClaudeCodeExecutable = resolveClaudeCodePathForSdk();
     stream = query({
-      prompt: COMPRESSOR_SYSTEM_PROMPT + '\n\n' + prompt,
+      prompt: systemPrompt + '\n\n' + prompt,
       options: {
         maxTurns: 1,
         pathToClaudeCodeExecutable,

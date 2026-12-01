@@ -625,6 +625,7 @@ const PROCESSING_MODEL_OPTIONS_BY_BACKEND: Record<SharedContextRuntimeBackend, r
   'agy-sdk': AGY_FALLBACK_MODEL_IDS,
   'opencode-sdk': OPENCODE_FALLBACK_MODEL_IDS,
   openclaw: [],
+  'server-proxy': [],
 };
 
 function resolveProcessingModelForBackend(
@@ -3117,7 +3118,7 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
                     <label style={fieldLabelStyle}>
                       <span>{t('sharedContext.management.processingPrimaryBackend')}</span>
                       <div style={backendChipRowStyle}>
-                        {SHARED_CONTEXT_RUNTIME_BACKENDS.map((backend) => (
+                        {SHARED_CONTEXT_RUNTIME_BACKENDS.filter((backend) => backend !== 'server-proxy').map((backend) => (
                           <button
                             key={`primary:${backend}`}
                             type="button"
@@ -3154,7 +3155,7 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
                     <label style={fieldLabelStyle}>
                       <span>{t('sharedContext.management.processingBackupBackend')}</span>
                       <div style={backendChipRowStyle}>
-                        {SHARED_CONTEXT_RUNTIME_BACKENDS.map((backend) => (
+                        {SHARED_CONTEXT_RUNTIME_BACKENDS.filter((backend) => backend !== 'server-proxy').map((backend) => (
                           <button
                             key={`backup:${backend}`}
                             type="button"

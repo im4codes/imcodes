@@ -327,7 +327,13 @@ export interface ContextReplicationState {
 
 export type SharedContextModelSelectionMode = 'auto' | 'manual';
 
-export type SharedContextRuntimeBackend = 'claude-code-sdk' | 'codex-sdk' | 'agy-sdk' | 'opencode-sdk' | 'openclaw';
+export type SharedContextRuntimeBackend =
+  | 'claude-code-sdk'
+  | 'codex-sdk'
+  | 'agy-sdk'
+  | 'opencode-sdk'
+  | 'openclaw'
+  | 'server-proxy';
 
 export interface ContextModelConfig {
   modelSelectionMode?: SharedContextModelSelectionMode;

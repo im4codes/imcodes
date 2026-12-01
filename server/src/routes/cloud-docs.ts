@@ -8,6 +8,7 @@ import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../s
 import { USER_STATUS, userStatusDenialCode } from '../../../shared/user-status.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
+import { getFullServersByUserId } from '../db/queries.js';
 import { WsBridge } from '../ws/bridge.js';
 import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
@@ -132,6 +133,7 @@ import {
   rowToCloudDocItem,
   rowToRecentDocumentBase,
   touchCloudDocOpened,
+  updateCloudDocAutoAiSummaryIfUnchanged,
   updateCloudDocFolder,
   updateCloudDocMetadata,
   upsertCloudDocEditorSession,
@@ -141,9 +143,12 @@ import {
 } from '../db/cloud-docs.js';
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
+  CLOUD_DOCS_AUTO_SUMMARY_SUBPATH,
   CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_WS,
   CLOUD_DOC_CONTENT_MAX_CHARS,
   CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS,
   CLOUD_DOC_DOCBUILDER_MAX_ARGUMENT_BYTES,
@@ -159,6 +164,7 @@ import {
   CLOUD_DOC_OPS_MAX_PAYLOAD_BYTES,
   ONLYOFFICE_LIVE_PLUGIN_BASE_PATH,
   ONLYOFFICE_LIVE_PLUGIN_GUID,
+  buildCloudDocAutoSummaryPrompts,
   type CloudDocAiIndexMode,
   type CloudDocDocStateResponse,
   type CloudDocEditMode,
@@ -185,6 +191,7 @@ import {
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
+import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   assertEnterpriseSchemaGuardInTx,
@@ -527,14 +534,99 @@ async function parseBoundedMultipartForm(c: RouteContext): Promise<FormData | Re
   }
 }
 
+const CLOUD_DOC_AUTO_SUMMARY_EXCERPT_BYTES = 8_192;
+
 async function deriveAutoAiSummaryFromBytes(ext: string, bytes: Buffer): Promise<string> {
   if (!bytes || bytes.length === 0) return '';
   try {
-    const extracted = await extractCloudDocContent(ext, bytes, 8_192);
+    const extracted = await extractCloudDocContent(ext, bytes, CLOUD_DOC_AUTO_SUMMARY_EXCERPT_BYTES);
     return extractCloudDocAiSummary(extracted.content, ext);
   } catch {
     return '';
   }
+}
+
+export function scheduleCloudDocAutoSummary(params: {
+  db: Database;
+  userId: string;
+  docId: string;
+  name: string;
+  ext: string;
+  contentSha256: string;
+  bytes: Buffer;
+  aiSummarySource?: string;
+  jwtSigningKey?: string;
+}): void {
+  if ((params.aiSummarySource ?? 'auto') !== 'auto') return;
+  if (!params.bytes || params.bytes.length === 0) return;
+  void (async () => {
+    try {
+      const extracted = await extractCloudDocContent(
+        params.ext,
+        params.bytes,
+        CLOUD_DOC_AUTO_SUMMARY_EXCERPT_BYTES,
+      ).catch(() => null);
+      const excerpt = extracted?.content?.trim() ?? '';
+      if (!excerpt) return;
+
+      const plugin = getLoadedEnterpriseServerPlugin();
+      if (plugin?.runServerTextCompletion) {
+        const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(
+          params.name,
+          excerpt,
+          CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+        );
+        const completion = await plugin.runServerTextCompletion(params.db, {
+          userId: params.userId,
+          serverId: null,
+          purpose: 'cloud_doc_summary',
+          systemPrompt,
+          userPrompt,
+          maxTokens: 120,
+        }).catch(() => null);
+        const summary = completion?.text
+          ? sanitizeCloudDocAiSummary(completion.text, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS)
+          : '';
+        if (summary) {
+          await updateCloudDocAutoAiSummaryIfUnchanged(params.db, {
+            docId: params.docId,
+            userId: params.userId,
+            expectedContentSha256: params.contentSha256,
+            aiSummary: summary,
+          });
+          return;
+        }
+      }
+
+      const ownerServers = await getFullServersByUserId(params.db, params.userId);
+      if (ownerServers.length === 0) return;
+      const summaryToken = params.jwtSigningKey
+        ? signJwt(
+            {
+              scope: 'cloud_doc_auto_summary',
+              docId: params.docId,
+              sub: params.userId,
+              contentSha256: params.contentSha256,
+            },
+            params.jwtSigningKey,
+            300,
+          )
+        : undefined;
+      WsBridge.sendToOneOnlineUserDaemon(
+        ownerServers.map((srv) => srv.id),
+        CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+        {
+          docId: params.docId,
+          name: params.name,
+          contentSha256: params.contentSha256,
+          excerpt,
+          ...(summaryToken ? { summaryToken } : {}),
+        },
+      );
+    } catch {
+      // Async refinement must never throw or disturb document write responses.
+    }
+  })();
 }
 
 async function persistNewCloudDoc(
@@ -574,6 +666,17 @@ async function persistNewCloudDoc(
       storageKey,
       aiSummary,
       aiSummarySource: 'auto',
+    });
+    scheduleCloudDocAutoSummary({
+      db: c.env.DB,
+      userId: row.user_id,
+      docId: row.id,
+      name: row.name,
+      ext: row.ext,
+      contentSha256: row.content_sha256,
+      bytes: params.bytes,
+      aiSummarySource: row.ai_summary_source,
+      jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
     return { row, bytesWritten: writeResult.sizeBytes };
   } catch (err) {
@@ -852,6 +955,17 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       saveSeq: finalSaveSeq,
       contentSha256: writeResult.sha256,
     }).catch(() => {});
+    scheduleCloudDocAutoSummary({
+      db: c.env.DB,
+      userId: committedDoc.user_id,
+      docId: committedDoc.id,
+      name: committedDoc.name,
+      ext: committedDoc.ext,
+      contentSha256: writeResult.sha256,
+      bytes: prepared.nextBytes,
+      aiSummarySource: committedDoc.ai_summary_source,
+      jwtSigningKey: c.env.JWT_SIGNING_KEY,
+    });
 
     return {
       ok: true,
@@ -918,6 +1032,17 @@ export async function commitUpdatedCloudDocBytes(
       saveSeq: finalSaveSeq,
       contentSha256: writeResult.sha256,
     }).catch(() => {});
+    scheduleCloudDocAutoSummary({
+      db: c.env.DB,
+      userId: committed.doc.user_id,
+      docId: committed.doc.id,
+      name: committed.doc.name,
+      ext: committed.doc.ext,
+      contentSha256: writeResult.sha256,
+      bytes: params.nextBytes,
+      aiSummarySource: committed.doc.ai_summary_source,
+      jwtSigningKey: c.env.JWT_SIGNING_KEY,
+    });
     return { doc: committed.doc, bytesWritten: writeResult.sizeBytes };
   } catch (err) {
     if (isDefinitelyUncommittedDbError(err)) {
@@ -2559,6 +2684,19 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       if (tx1.current.storage_key !== newStorageKey) {
         await deletePreviousStorageKeyIfNotPinned(c.env.DB, storage, tx1.current.id, tx1.current.storage_key, newStorageKey).catch(() => {});
       }
+      if (isFinalSave) {
+        scheduleCloudDocAutoSummary({
+          db: c.env.DB,
+          userId: committedDoc.user_id,
+          docId: committedDoc.id,
+          name: committedDoc.name,
+          ext: committedDoc.ext,
+          contentSha256: writeResult.sha256,
+          bytes,
+          aiSummarySource: committedDoc.ai_summary_source,
+          jwtSigningKey: c.env.JWT_SIGNING_KEY,
+        });
+      }
 
       let roomClosedOps: DbCloudDocLiveOpRow[] = [];
       if (isFinalSave && l2SavepointOk && boundRoomId) {
@@ -3865,6 +4003,17 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             saveSeq: finalSaveSeq,
             contentSha256: writeResult.sha256,
           }).catch(() => {});
+          scheduleCloudDocAutoSummary({
+            db: c.env.DB,
+            userId: committed.doc.user_id,
+            docId: committed.doc.id,
+            name: committed.doc.name,
+            ext: committed.doc.ext,
+            contentSha256: writeResult.sha256,
+            bytes: batch.outBytes,
+            aiSummarySource: committed.doc.ai_summary_source,
+            jwtSigningKey: c.env.JWT_SIGNING_KEY,
+          });
           const body: CloudDocOpsResponse = {
             ok: true,
             doc: rowToCloudDocItem(committed.doc),
@@ -4805,6 +4954,97 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
       return c.json({ doc: rowToCloudDocItem(updated) });
     });
+  });
+
+  // ── Cloud Docs: Async auto-summary writeback (daemon / owner) ───────────────
+  routes.post(`/cloud-docs/:id${CLOUD_DOCS_AUTO_SUMMARY_SUBPATH}`, async (c): Promise<Response> => {
+    const docId = c.req.param('id') ?? '';
+    const regularAuth = await requireRegularUser(c);
+    let userId: string | null = regularAuth instanceof Response ? null : regularAuth.userId;
+    let body: {
+      contentSha256?: unknown;
+      aiSummary?: unknown;
+      summaryToken?: unknown;
+    } | null = null;
+
+    if (!userId) {
+      // On a shared/contributed FULL daemon host, allow a server-issued summaryToken
+      // scoped strictly to this (docId, owner userId, contentSha256) so owner background
+      // summarization can run without weakening general shared-host daemon boundaries.
+      const outcome = await resolveAuthOutcome(c);
+      const serverIdHdr = c.req.header(SERVER_ID_HEADER)?.trim();
+      if (
+        !outcome.auth
+        || outcome.auth.nodeRole !== NODE_ROLE.FULL
+        || !outcome.auth.serverId
+        || serverIdHdr !== outcome.auth.serverId
+        || !c.env.JWT_SIGNING_KEY
+      ) {
+        return regularAuth as Response;
+      }
+      body = await c.req.json().catch(() => null) as {
+        contentSha256?: unknown;
+        aiSummary?: unknown;
+        summaryToken?: unknown;
+      } | null;
+      const tokenStr = typeof body?.summaryToken === 'string' ? body.summaryToken.trim() : '';
+      const shaStr = typeof body?.contentSha256 === 'string' ? body.contentSha256.trim() : '';
+      if (tokenStr && shaStr) {
+        const claims = verifyJwt(tokenStr, c.env.JWT_SIGNING_KEY) as Record<string, unknown> | null;
+        if (
+          claims
+          && claims.scope === 'cloud_doc_auto_summary'
+          && claims.docId === docId
+          && claims.sub === outcome.auth.userId
+          && claims.contentSha256 === shaStr
+        ) {
+          userId = outcome.auth.userId;
+        }
+      }
+      if (!userId) {
+        return regularAuth as Response;
+      }
+    }
+
+    const access = await resolveCloudDocAccess(c.env.DB, docId, userId);
+    if (!access.allowed) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    if (!access.isOwner) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+
+    if (body === null) {
+      body = await c.req.json().catch(() => null) as {
+        contentSha256?: unknown;
+        aiSummary?: unknown;
+        summaryToken?: unknown;
+      } | null;
+    }
+
+    if (
+      !body
+      || typeof body.contentSha256 !== 'string'
+      || !body.contentSha256.trim()
+      || typeof body.aiSummary !== 'string'
+    ) {
+      return c.json({ error: 'invalid_body' }, 400);
+    }
+    if (body.aiSummary.length > 2_000) {
+      return c.json({ error: 'invalid_body' }, 400);
+    }
+    const sanitized = sanitizeCloudDocAiSummary(body.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+    if (!sanitized) {
+      return c.json({ error: 'invalid_body' }, 400);
+    }
+
+    const updated = await updateCloudDocAutoAiSummaryIfUnchanged(c.env.DB, {
+      docId,
+      userId,
+      expectedContentSha256: body.contentSha256.trim(),
+      aiSummary: sanitized,
+    });
+    return c.json({ ok: true, updated });
   });
 
   // ── Cloud Docs: Delete ──────────────────────────────────────────────────────

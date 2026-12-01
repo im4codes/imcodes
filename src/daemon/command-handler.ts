@@ -446,7 +446,10 @@ import {
   searchLocalMemorySemanticForManagement,
   searchLocalMemorySemanticFrontOfTurn,
 } from '../context/memory-recall-client.js';
-import { resumeAcceptingCompression, stopAcceptingCompression } from '../context/summary-compressor.js';
+import { resumeAcceptingCompression, stopAcceptingCompression, summarizeTextWithCompressionModel } from '../context/summary-compressor.js';
+import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../shared/cloud-docs.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { loadCredentials } from '../bind/bind-flow.js';
 import { closeLiveContextMaterializationAdmission, reopenLiveContextMaterializationAdmission } from '../context/live-context-ingestion.js';
 import { getInflightMasterCompactionCount, resumeAcceptingMasterCompactions, stopAcceptingMasterCompactions } from './master-compaction-registry.js';
 import { detectRepo, parseRemotes } from '../repo/detector.js';
@@ -2875,6 +2878,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY:
       void handleSharedContextRuntimeConfigApply(cmd);
+      break;
+    case CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST:
+      void handleCloudDocSummaryRequest(cmd);
       break;
     case MEMORY_FEATURE_CONFIG_MSG.APPLY:
       handleMemoryFeatureConfigApply(cmd);
@@ -17135,5 +17141,68 @@ async function prependLocalMemory(
       text: prompt,
       timelinePayload: buildMemoryContextStatusPayload(query, 'failed'),
     }; // non-fatal
+  }
+}
+
+const inFlightCloudDocSummaries = new Set<string>();
+let cloudDocSummaryActive = false;
+
+export async function handleCloudDocSummaryRequest(
+  cmd: Record<string, unknown>,
+  deps?: {
+    summarize?: typeof summarizeTextWithCompressionModel;
+    loadCreds?: () => Promise<{ workerUrl: string; serverId: string; token: string } | null>;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<boolean> {
+  const docId = typeof cmd.docId === 'string' ? cmd.docId.trim() : '';
+  const name = typeof cmd.name === 'string' ? cmd.name.trim() : '';
+  const contentSha256 = typeof cmd.contentSha256 === 'string' ? cmd.contentSha256.trim() : '';
+  const excerpt = typeof cmd.excerpt === 'string' ? cmd.excerpt.trim() : '';
+  if (!docId || !name || !contentSha256 || !excerpt) return false;
+
+  const dedupeKey = `${docId}:${contentSha256}`;
+  if (cloudDocSummaryActive || inFlightCloudDocSummaries.has(dedupeKey)) {
+    return false;
+  }
+
+  cloudDocSummaryActive = true;
+  inFlightCloudDocSummaries.add(dedupeKey);
+  try {
+    const summarizeFn = deps?.summarize ?? summarizeTextWithCompressionModel;
+    const summaryRes = await summarizeFn({
+      title: name,
+      content: excerpt,
+    }).catch(() => null);
+    if (!summaryRes?.summary) return false;
+
+    const creds = await (deps?.loadCreds ?? loadCredentials)().catch(() => null);
+    if (!creds?.workerUrl || !creds?.token) return false;
+
+    const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+    const fetchFn = deps?.fetchImpl ?? fetch;
+    const summaryToken = typeof cmd.summaryToken === 'string' && cmd.summaryToken.trim()
+      ? cmd.summaryToken.trim()
+      : undefined;
+    const res = await fetchFn(
+      `${baseUrl}/api/cloud-docs/${encodeURIComponent(docId)}/auto-summary`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${creds.token}`,
+          ...(creds.serverId ? { [SERVER_ID_HEADER]: creds.serverId } : {}),
+        },
+        body: JSON.stringify({
+          contentSha256,
+          aiSummary: summaryRes.summary,
+          ...(summaryToken ? { summaryToken } : {}),
+        }),
+      },
+    ).catch(() => null);
+    return Boolean(res?.ok);
+  } finally {
+    cloudDocSummaryActive = false;
+    inFlightCloudDocSummaries.delete(dedupeKey);
   }
 }

@@ -1,0 +1,357 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import type { Database } from '../src/db/client.js';
+import type { Env } from '../src/env.js';
+import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
+import * as sharedMachineAuthority from '../src/share/shared-machine-authority.js';
+import { serverRoutes, publishLatestSharedContextRuntimeConfigForUser } from '../src/routes/server.js';
+import { WsBridge } from '../src/ws/bridge.js';
+import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import {
+  LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
+  SHARED_CONTEXT_RUNTIME_BACKENDS,
+  SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL,
+  SHARED_CONTEXT_RUNTIME_CONFIG_MSG,
+} from '../../shared/shared-context-runtime-config.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { USER_STATUS } from '../../shared/user-status.js';
+
+const SIGNING_KEY = 'shared-context-server-proxy-signing-key-32';
+const DAEMON_TOKEN = 'daemon-token-secret';
+const CTRL_TOKEN = 'ctrl-token-secret';
+
+function createFakeServerEnv(opts: { sharedHost?: boolean } = {}) {
+  const sendCalls: Array<{ serverId: string; payload: string }> = [];
+  let persistedRuntimeConfig: Record<string, unknown> | null = {
+    modelSelectionMode: 'auto',
+    primaryContextBackend: 'codex-sdk',
+    primaryContextModel: 'gpt-6-luna',
+    memoryRecallMinScore: 0.4,
+    memoryScoringWeights: { similarity: 0.4, recency: 0.25, frequency: 0.15, project: 0.2 },
+  };
+  const prefs = new Map<string, string>();
+  const servers = new Map<string, Record<string, unknown>>([
+    ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
+    ['srv-2', { id: 'srv-2', name: 'Node 2', user_id: 'owner-1', team_id: null, token_hash: sha256Hex('tok-2'), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
+    ['srv-ctrl', { id: 'srv-ctrl', name: 'Controlled', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(CTRL_TOKEN), node_role: NODE_ROLE.CONTROLLED, revoked_at: null, status: 'online' }],
+  ]);
+
+  vi.spyOn(WsBridge, 'get').mockImplementation((serverId: string) => ({
+    sendToDaemon: (payload: string) => {
+      sendCalls.push({ serverId, payload });
+    },
+    getSupportedSharedContextRuntimeBackends: () => [...SHARED_CONTEXT_RUNTIME_BACKENDS],
+  }) as unknown as WsBridge);
+
+  const db = {
+    async queryOne<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
+      const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM servers WHERE id = $1 AND token_hash = $2')) {
+        const [id, hash] = params as [string, string];
+        const row = servers.get(id);
+        return row && row.token_hash === hash
+          ? ({ ...row, owner_status: USER_STATUS.ACTIVE } as unknown as T)
+          : null;
+      }
+      if (s.includes('FROM servers WHERE id = $1')) {
+        const [id] = params as [string];
+        const row = servers.get(id);
+        return row ? ({ ...row, owner_status: USER_STATUS.ACTIVE } as unknown as T) : null;
+      }
+      if (s.includes('FROM users WHERE id = $1')) {
+        const [id] = params as [string];
+        if (id === 'owner-1' || id === 'user-bob') {
+          return { id, status: USER_STATUS.ACTIVE, sessions_valid_after: 0 } as unknown as T;
+        }
+        return null;
+      }
+      if (s.includes('SELECT shared_context_runtime_config FROM servers WHERE id = $1')) {
+        return { shared_context_runtime_config: persistedRuntimeConfig ? JSON.stringify(persistedRuntimeConfig) : null } as unknown as T;
+      }
+      if (s.includes('FROM user_prefs WHERE user_id = $1 AND key = $2')) {
+        const [uid, key] = params as [string, string];
+        const val = prefs.get(`${uid}:${key}`);
+        return val !== undefined ? ({ value: val } as unknown as T) : null;
+      }
+      if (s.includes('FROM server_shares')) {
+        if (opts.sharedHost && params[0] === 'srv-1' && params[1] === 'user-bob') {
+          return { id: 'share-1' } as unknown as T;
+        }
+        return null;
+      }
+      return null;
+    },
+    async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+      const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM servers WHERE user_id = $1')) {
+        const [uid] = params as [string];
+        return [...servers.values()].filter((r) => r.user_id === uid) as unknown as T[];
+      }
+      if (opts.sharedHost && s.includes('FROM server_shares')) {
+        return [{ shared: true }] as unknown as T[];
+      }
+      return [] as T[];
+    },
+    async execute(): Promise<{ changes: number }> {
+      return { changes: 1 };
+    },
+    async exec(): Promise<void> {},
+  } as unknown as Database;
+
+  const env = {
+    DB: db,
+    JWT_SIGNING_KEY: SIGNING_KEY,
+    BOT_ENCRYPTION_KEY: 'a'.repeat(32),
+    TRUSTED_PROXIES: '',
+    SERVER_URL: 'http://localhost',
+  } as unknown as Env;
+
+  const app = new Hono<{ Bindings: Env }>();
+  app.use('*', async (c, next) => {
+    c.env = env;
+    await next();
+  });
+  app.route('/api/server', serverRoutes);
+
+  return {
+    app,
+    db,
+    env,
+    sendCalls,
+    setPersisted: (next: Record<string, unknown> | null) => { persistedRuntimeConfig = next; },
+  };
+}
+
+function userBearer(userId = 'owner-1') {
+  return signJwt({ sub: userId, role: 'owner', type: ACCOUNT_SESSION_JWT_TYPE }, SIGNING_KEY, 300);
+}
+
+describe('server shared-context server-proxy & enterprise plugin hooks', () => {
+  beforeEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
+  });
+
+  afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
+    vi.restoreAllMocks();
+  });
+
+  it('merges plugin resolveSharedContextRuntimeConfig override and downgrades for legacy daemons lacking server-proxy', async () => {
+    const ctx = createFakeServerEnv();
+    const resolveSharedContextRuntimeConfig = vi.fn().mockResolvedValue({
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'org-gpt-4o-mini',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+    __setLoadedEnterpriseServerPluginForTests({
+      resolveSharedContextRuntimeConfig,
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+    // User endpoint returns merged config preserving explicit modelSelectionMode='manual' when override sets model fields.
+    const userRes = await ctx.app.request('/api/server/srv-1/shared-context/runtime-config', {
+      headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+    });
+    expect(userRes.status).toBe(200);
+    await expect(userRes.json()).resolves.toMatchObject({
+      snapshot: {
+        effective: {
+          modelSelectionMode: 'manual',
+          primaryContextBackend: 'server-proxy',
+          primaryContextModel: 'org-gpt-4o-mini',
+          backupContextBackend: 'claude-code-sdk',
+          backupContextModel: 'haiku',
+        },
+      },
+    });
+
+    // Daemon advertising server-proxy receives canonical server-proxy config.
+    const modernRes = await ctx.app.request('/api/server/srv-1/shared-context/runtime-config/daemon', {
+      headers: {
+        Authorization: `Bearer ${DAEMON_TOKEN}`,
+        [SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.HTTP_BACKENDS_HEADER]: SHARED_CONTEXT_RUNTIME_BACKENDS.join(','),
+      },
+    });
+    expect(modernRes.status).toBe(200);
+    await expect(modernRes.json()).resolves.toMatchObject({
+      config: {
+        primaryContextBackend: 'server-proxy',
+        primaryContextModel: 'org-gpt-4o-mini',
+      },
+    });
+
+    // Legacy daemon without capability header falls back to supported backup (claude-code-sdk / haiku).
+    const legacyRes = await ctx.app.request('/api/server/srv-1/shared-context/runtime-config/daemon', {
+      headers: {
+        Authorization: `Bearer ${DAEMON_TOKEN}`,
+        [SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.HTTP_BACKENDS_HEADER]: LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS.join(','),
+      },
+    });
+    expect(legacyRes.status).toBe(200);
+    await expect(legacyRes.json()).resolves.toMatchObject({
+      config: {
+        primaryContextBackend: 'claude-code-sdk',
+        primaryContextModel: 'haiku',
+      },
+    });
+
+    // Hook errors gracefully fall back to persisted config instead of failing GET.
+    resolveSharedContextRuntimeConfig.mockRejectedValueOnce(new Error('plugin boom'));
+    const fallbackRes = await ctx.app.request('/api/server/srv-1/shared-context/runtime-config', {
+      headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+    });
+    expect(fallbackRes.status).toBe(200);
+    await expect(fallbackRes.json()).resolves.toMatchObject({
+      snapshot: {
+        effective: {
+          primaryContextBackend: 'codex-sdk',
+          primaryContextModel: 'gpt-6-luna',
+        },
+      },
+    });
+  });
+
+  it('publishLatestSharedContextRuntimeConfigForUser pushes effective config only to user FULL daemons', async () => {
+    const ctx = createFakeServerEnv();
+    __setLoadedEnterpriseServerPluginForTests({
+      resolveSharedContextRuntimeConfig: vi.fn().mockResolvedValue({
+        primaryContextBackend: 'server-proxy',
+        primaryContextModel: 'default',
+      }),
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+    await publishLatestSharedContextRuntimeConfigForUser(ctx.db, 'owner-1');
+    expect(ctx.sendCalls.map((c) => c.serverId).sort()).toEqual(['srv-1', 'srv-2']);
+    for (const call of ctx.sendCalls) {
+      expect(JSON.parse(call.payload)).toMatchObject({
+        type: SHARED_CONTEXT_RUNTIME_CONFIG_MSG.APPLY,
+        config: {
+          primaryContextBackend: 'server-proxy',
+          primaryContextModel: 'default',
+        },
+      });
+    }
+  });
+
+  it('enforces auth, shared-host authority, input bounds, 503 failover statuses, and returns text on POST compress-proxy', async () => {
+    const ctx = createFakeServerEnv();
+    const runServerTextCompletion = vi.fn().mockResolvedValue({ text: 'Compressed summary', model: 'org-gpt-4o-mini' });
+
+    // Unauthenticated rejected 401
+    expect((await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'memory_compression', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 64 }),
+    })).status).toBe(401);
+
+    // Controlled node forbidden 403
+    expect((await ctx.app.request('/api/server/srv-ctrl/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${CTRL_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'memory_compression', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 64 }),
+    })).status).toBe(403);
+
+    // No plugin hook -> 503 compression_proxy_unavailable
+    const noHook = await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'memory_compression', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 64 }),
+    });
+    expect(noHook.status).toBe(503);
+    await expect(noHook.json()).resolves.toEqual({ error: 'compression_proxy_unavailable' });
+
+    __setLoadedEnterpriseServerPluginForTests({
+      runServerTextCompletion,
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+    // Validation bounds -> 400 invalid_body
+    expect((await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'unknown_purpose', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 64 }),
+    })).status).toBe(400);
+    expect((await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'cloud_doc_summary', systemPrompt: '', userPrompt: 'usr', maxTokens: 64 }),
+    })).status).toBe(400);
+
+    // Plugin throws -> 503 instead of 500
+    runServerTextCompletion.mockRejectedValueOnce(new Error('upstream timeout'));
+    const threw = await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'cloud_doc_summary', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 120 }),
+    });
+    expect(threw.status).toBe(503);
+    await expect(threw.json()).resolves.toEqual({ error: 'compression_proxy_unavailable' });
+
+    // Plugin returns null -> 503
+    runServerTextCompletion.mockResolvedValueOnce(null);
+    const nulled = await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'cloud_doc_summary', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 120 }),
+    });
+    expect(nulled.status).toBe(503);
+
+    // Normal FULL daemon succeeds -> 200
+    const okRes = await ctx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, [SERVER_ID_HEADER]: 'srv-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'cloud_doc_summary', systemPrompt: 'sys', userPrompt: 'doc text', maxTokens: 120 }),
+    });
+    expect(okRes.status).toBe(200);
+    await expect(okRes.json()).resolves.toEqual({ text: 'Compressed summary', model: 'org-gpt-4o-mini' });
+    expect(runServerTextCompletion).toHaveBeenLastCalledWith(ctx.db, {
+      userId: 'owner-1',
+      serverId: 'srv-1',
+      purpose: 'cloud_doc_summary',
+      systemPrompt: 'sys',
+      userPrompt: 'doc text',
+      maxTokens: 120,
+    });
+
+    // Shared host blocks absent authority header (403) and delegates participant actorUserId when header present (200).
+    const sharedCtx = createFakeServerEnv({ sharedHost: true });
+    __setLoadedEnterpriseServerPluginForTests({
+      runServerTextCompletion,
+    } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+    const blockedShared = await sharedCtx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${DAEMON_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ purpose: 'memory_compression', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 64 }),
+    });
+    expect(blockedShared.status).toBe(403);
+
+    vi.spyOn(sharedMachineAuthority, 'resolveSharedMachineAuthority').mockResolvedValueOnce({
+      kind: 'participant',
+      actorUserId: 'user-bob',
+      sessionName: 'main',
+      rootSessionName: 'main',
+      projectName: 'proj',
+      tokenHash: 'hash',
+      grantCreatedAt: Date.now(),
+      shareTarget: { kind: 'server', serverId: 'srv-1' },
+    } as never);
+    const participantRes = await sharedCtx.app.request('/api/server/srv-1/shared-context/compress-proxy', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${DAEMON_TOKEN}`,
+        [SHARED_MACHINE_AUTHORITY_HEADER]: 'participant-authority-grant',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ purpose: 'memory_compression', systemPrompt: 'sys', userPrompt: 'usr', maxTokens: 64 }),
+    });
+    expect(participantRes.status).toBe(200);
+    expect(runServerTextCompletion).toHaveBeenLastCalledWith(sharedCtx.db, expect.objectContaining({
+      userId: 'user-bob',
+      serverId: 'srv-1',
+    }));
+  });
+});

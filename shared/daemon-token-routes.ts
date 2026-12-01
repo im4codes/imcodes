@@ -6,6 +6,7 @@ import { MESSAGE_PINS_API_PATH } from './message-pins.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
 import {
   CLOUD_DOCS_API_PATH,
+  CLOUD_DOCS_AUTO_SUMMARY_SUBPATH,
   CLOUD_DOCS_CONVERT_SUBPATH,
   CLOUD_DOCS_DOC_STATE_SUBPATH,
   CLOUD_DOCS_DOCBUILDER_SUBPATH,
@@ -97,6 +98,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${server}/bindings`),
   full('DELETE', `${server}/bindings`),
   full('GET', `${server}/shared-context/runtime-config/daemon`),
+  full('POST', `${server}/shared-context/compress-proxy`),
   full('POST', `${server}/shared-context/processed`),
   full('POST', `${server}/shared-context/supersede`),
   full('POST', `${server}/shared-context/authored-bindings`),
@@ -126,6 +128,7 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_OPS_SUBPATH}/:opId`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_DOC_STATE_SUBPATH}`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_FILE_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOCS_AUTO_SUMMARY_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id/content`),
   full('PUT', `${CLOUD_DOCS_API_PATH}/:id/content`),
   full('GET', `${CLOUD_DOCS_API_PATH}/:id/download`),

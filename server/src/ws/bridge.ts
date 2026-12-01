@@ -16280,6 +16280,29 @@ export class WsBridge {
     return sent;
   }
 
+  static sendToOneOnlineUserDaemon(
+    serverIds: Iterable<string>,
+    event: string,
+    data: Record<string, unknown>,
+  ): boolean {
+    const serialized = JSON.stringify({ ...data, type: event });
+    const seen = new Set<string>();
+    for (const serverId of serverIds) {
+      if (!serverId || seen.has(serverId)) continue;
+      seen.add(serverId);
+      const bridge = WsBridge.instances.get(serverId);
+      if (!bridge || !bridge.authenticated || !bridge.daemonWs) continue;
+      if (bridge.daemonNodeRole !== NODE_ROLE.FULL) continue;
+      try {
+        bridge.sendToDaemon(serialized);
+        return true;
+      } catch (error) {
+        logger.warn({ err: error, serverId, event }, 'failed to send event to online user daemon');
+      }
+    }
+    return false;
+  }
+
   private static async broadcastSessionIdentityUserPush(
     userId: string,
     send: (bridge: WsBridge) => void,

@@ -55,6 +55,7 @@ import {
   adaptSharedContextRuntimeConfigForSupportedBackends,
   buildSharedContextRuntimeConfigSnapshot,
   defaultSharedContextRuntimeConfig,
+  hasExplicitSharedContextModelSelection,
   LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
   normalizeMemoryRecallMinScore,
   normalizeMemoryScoringWeights,
@@ -63,6 +64,7 @@ import {
   SHARED_CONTEXT_RUNTIME_BACKENDS,
   SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL,
   SHARED_CONTEXT_RUNTIME_CONFIG_MSG,
+  type SharedContextRuntimeConfigInput,
 } from '../../../shared/shared-context-runtime-config.js';
 import { searchSemanticMemoryView } from '../util/semantic-memory-view.js';
 import {
@@ -277,18 +279,65 @@ async function runSerializedRuntimeConfigPublish<T>(
   }
 }
 
+async function resolveEffectiveSharedContextRuntimeConfig(
+  db: Env['DB'],
+  serverId: string,
+  userId: string,
+): Promise<{
+  persisted: ContextModelConfig | null;
+  effective: ContextModelConfig;
+  personalSyncEnabled: boolean;
+}> {
+  const personalSyncEnabled = await getPersonalMemorySyncEnabled(db, userId);
+  const persisted = await getServerSharedContextRuntimeConfig(db, serverId);
+  const baseInput: SharedContextRuntimeConfigInput = {
+    ...(persisted ?? defaultSharedContextRuntimeConfig()),
+    enablePersonalMemorySync: personalSyncEnabled,
+  };
+  let pluginOverride: Partial<ContextModelConfig> | null | undefined;
+  try {
+    pluginOverride = await getLoadedEnterpriseServerPlugin()?.resolveSharedContextRuntimeConfig?.(db, {
+      userId,
+      serverId,
+      persistedConfig: persisted,
+    });
+  } catch (err) {
+    logger.warn({ err, serverId, userId }, 'Plugin resolveSharedContextRuntimeConfig failed; falling back to persisted config');
+    pluginOverride = null;
+  }
+
+  let mergedInput: SharedContextRuntimeConfigInput = baseInput;
+  if (pluginOverride) {
+    const definedEntries = Object.fromEntries(
+      Object.entries(pluginOverride).filter(([, value]) => value !== undefined),
+    ) as Partial<ContextModelConfig>;
+    mergedInput = {
+      ...baseInput,
+      ...definedEntries,
+      modelSelectionMode:
+        definedEntries.modelSelectionMode
+        ?? (hasExplicitSharedContextModelSelection(definedEntries) ? 'manual' : baseInput.modelSelectionMode),
+      enablePersonalMemorySync:
+        definedEntries.enablePersonalMemorySync !== undefined
+          ? definedEntries.enablePersonalMemorySync
+          : personalSyncEnabled,
+    };
+  }
+
+  return {
+    persisted,
+    effective: normalizeSharedContextRuntimeConfig(mergedInput),
+    personalSyncEnabled,
+  };
+}
+
 async function publishLatestSharedContextRuntimeConfig(
   db: Env['DB'],
   serverId: string,
   userId: string,
 ): Promise<ContextModelConfig> {
   return runSerializedRuntimeConfigPublish(serverId, async () => {
-    const personalSyncEnabled = await getPersonalMemorySyncEnabled(db, userId);
-    const persisted = await getServerSharedContextRuntimeConfig(db, serverId);
-    const latest = normalizeSharedContextRuntimeConfig({
-      ...(persisted ?? defaultSharedContextRuntimeConfig()),
-      enablePersonalMemorySync: personalSyncEnabled,
-    });
+    const { effective: latest } = await resolveEffectiveSharedContextRuntimeConfig(db, serverId, userId);
     try {
       // Pass canonical config into WsBridge so offline-queued frames are adapted
       // against each reconnecting daemon generation's own authenticated capabilities.
@@ -301,6 +350,20 @@ async function publishLatestSharedContextRuntimeConfig(
     }
     return latest;
   });
+}
+
+export async function publishLatestSharedContextRuntimeConfigForUser(
+  db: Env['DB'],
+  userId: string,
+): Promise<void> {
+  const servers = await getFullServersByUserId(db, userId);
+  await Promise.all(
+    servers.map(async (srv) => {
+      await publishLatestSharedContextRuntimeConfig(db, srv.id, userId).catch((err) => {
+        logger.warn({ err, serverId: srv.id, userId }, 'Failed to push shared-context runtime config to server');
+      });
+    }),
+  );
 }
 
 function matchesMemoryQuery(summary: string, content: unknown, query: string): boolean {
@@ -691,13 +754,19 @@ serverRoutes.get('/:id/shared-context/runtime-config', requireAuth(), async (c) 
   const serverId = c.req.param('id') ?? '';
   const server = await getServerById(c.env.DB, serverId);
   if (!server || server.user_id !== userId) return c.json({ error: 'not_found' }, 404);
-  const persisted = await getServerSharedContextRuntimeConfig(c.env.DB, serverId);
-  const personalSyncEnabled = await getPersonalMemorySyncEnabled(c.env.DB, userId);
+  const { persisted, effective, personalSyncEnabled } = await resolveEffectiveSharedContextRuntimeConfig(
+    c.env.DB,
+    serverId,
+    userId,
+  );
   return c.json({
-    snapshot: buildSharedContextRuntimeConfigSnapshot({
-      ...(persisted ?? defaultSharedContextRuntimeConfig()),
-      enablePersonalMemorySync: personalSyncEnabled,
-    }),
+    snapshot: buildSharedContextRuntimeConfigSnapshot(
+      {
+        ...(persisted ?? defaultSharedContextRuntimeConfig()),
+        enablePersonalMemorySync: personalSyncEnabled,
+      },
+      effective,
+    ),
   });
 });
 
@@ -854,18 +923,68 @@ serverRoutes.get('/:id/shared-context/runtime-config/daemon', async (c) => {
   if (authority.kind === 'invalid') {
     return c.json({ error: 'forbidden' }, 403);
   }
-  const persisted = await getServerSharedContextRuntimeConfig(c.env.DB, serverId);
-  const personalSyncEnabled = await getPersonalMemorySyncEnabled(c.env.DB, serverRow.userId);
-  const config = normalizeSharedContextRuntimeConfig({
-    ...(persisted ?? defaultSharedContextRuntimeConfig()),
-    enablePersonalMemorySync: personalSyncEnabled,
-  });
+  const { effective: config } = await resolveEffectiveSharedContextRuntimeConfig(
+    c.env.DB,
+    serverId,
+    serverRow.userId,
+  );
   return c.json({
     config: resolveHttpDaemonCompatibleRuntimeConfig(
       config,
       c.req.header(SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.HTTP_BACKENDS_HEADER),
     ),
   });
+});
+
+const compressProxySchema = z.object({
+  purpose: z.enum(['memory_compression', 'cloud_doc_summary']),
+  systemPrompt: z.string().min(1).max(40_000),
+  userPrompt: z.string().min(1).max(120_000),
+  maxTokens: z.number().int().min(16).max(4096),
+});
+
+serverRoutes.post('/:id/shared-context/compress-proxy', async (c) => {
+  const serverId = c.req.param('id');
+  const authed = await authenticateDaemonServer(c, serverId);
+  if (!authed.ok) return daemonAuthFailure(c, authed);
+  const access = await resolveDaemonSelfAccess(c, authed.auth, { blockSharedHost: true });
+  if (!access.ok) return access.response;
+  if (access.authority.kind === 'invalid') {
+    return c.json({ error: 'invalid_shared_machine_authority' }, 403);
+  }
+  const actingUserId = access.authority.kind === 'absent'
+    ? authed.auth.userId
+    : access.authority.actorUserId;
+
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = compressProxySchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.runServerTextCompletion) {
+    return c.json({ error: 'compression_proxy_unavailable' }, 503);
+  }
+
+  let result: { text: string; model?: string } | null = null;
+  try {
+    result = await plugin.runServerTextCompletion(c.env.DB, {
+      userId: actingUserId,
+      serverId,
+      purpose: parsed.data.purpose,
+      systemPrompt: parsed.data.systemPrompt,
+      userPrompt: parsed.data.userPrompt,
+      maxTokens: parsed.data.maxTokens,
+    });
+  } catch (err) {
+    logger.warn({ err, serverId, userId: actingUserId }, 'Shared context compression proxy hook threw error');
+    return c.json({ error: 'compression_proxy_unavailable' }, 503);
+  }
+  if (!result) {
+    return c.json({ error: 'compression_proxy_unavailable' }, 503);
+  }
+  return c.json({ text: result.text, model: result.model });
 });
 
 /**

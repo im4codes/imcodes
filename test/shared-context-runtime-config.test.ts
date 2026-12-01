@@ -7,6 +7,7 @@ import {
   DEFAULT_MEMORY_RECALL_MIN_SCORE,
   DEFAULT_PRIMARY_CONTEXT_BACKEND,
   DEFAULT_PRIMARY_CONTEXT_RUNTIME_MODEL,
+  DEFAULT_SERVER_PROXY_CONTEXT_MODEL,
   LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
   SHARED_CONTEXT_RUNTIME_BACKENDS,
   adaptSharedContextRuntimeConfigForSupportedBackends,
@@ -660,5 +661,57 @@ describe('OpenCode provider/model validation and daemon compatibility negotiatio
       sessionAgentType: 'agy-sdk',
       activeSessionAgentTypes: ['codex-sdk'],
     })).toEqual(manualConfig);
+  });
+
+  it('supports server-proxy backend and downgrades safely for legacy daemons without server-proxy capability', () => {
+    expect(SHARED_CONTEXT_RUNTIME_BACKENDS).toContain('server-proxy');
+    expect(LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS).not.toContain('server-proxy');
+    expect(getDefaultSharedContextModelForBackend('server-proxy')).toBe(DEFAULT_SERVER_PROXY_CONTEXT_MODEL);
+    expect(isKnownSharedContextModelForBackend('server-proxy', 'default')).toBe(true);
+    expect(isKnownSharedContextModelForBackend('server-proxy', 'org-gpt-4o-mini')).toBe(true);
+
+    const proxyWithBackup = normalizeSharedContextRuntimeConfig({
+      modelSelectionMode: 'manual',
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'default',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+    expect(proxyWithBackup).toMatchObject({
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'default',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+
+    // Legacy daemon lacking server-proxy promotes its supported backup backend.
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS),
+    ).toMatchObject({
+      primaryContextBackend: 'claude-code-sdk',
+      primaryContextModel: 'haiku',
+      backupContextBackend: undefined,
+      backupContextModel: undefined,
+    });
+
+    // When both primary and backup are unsupported, falls back to supported default.
+    const proxyOnly = normalizeSharedContextRuntimeConfig({
+      modelSelectionMode: 'manual',
+      primaryContextBackend: 'server-proxy',
+      primaryContextModel: 'default',
+    });
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyOnly, LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS),
+    ).toMatchObject({
+      primaryContextBackend: 'codex-sdk',
+      primaryContextModel: 'gpt-6-luna',
+      backupContextBackend: undefined,
+      backupContextModel: undefined,
+    });
+
+    // Modern daemon advertising server-proxy keeps server-proxy intact.
+    expect(
+      adaptSharedContextRuntimeConfigForSupportedBackends(proxyWithBackup, SHARED_CONTEXT_RUNTIME_BACKENDS),
+    ).toEqual(proxyWithBackup);
   });
 });
