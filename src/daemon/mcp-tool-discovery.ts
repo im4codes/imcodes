@@ -30,6 +30,7 @@ import {
 import type { RemoteMcpExtensionCatalogResponse, RemoteMcpToolDescriptor } from '../../shared/mcp-extensions.js';
 import {
   createCrossProcessAclTracker,
+  type RemoteMcpExtensionInvokeBinding,
   type RemoteMcpExtensionListOutcome,
   type RemoteMcpExtensionsClient,
 } from './mcp-extensions-client.js';
@@ -154,6 +155,7 @@ export function registerMcpToolDiscovery(
   const remoteTools = new Map<string, RegisteredTool>();
   const remoteToolFingerprints = new Map<string, string>();
   const remoteRawSchemas = new Map<string, Record<string, unknown>>();
+  const remoteToolBindings = new Map<string, RemoteMcpExtensionInvokeBinding>();
   // Validator per (connection, descriptorFingerprint) using an isolated AJV instance
   // so identical `$id` values across callers or catalog revisions never shadow constraints.
   const remoteValidators = new Map<string, ReturnType<AjvJsonSchemaValidator['getValidator']>>();
@@ -169,7 +171,8 @@ export function registerMcpToolDiscovery(
 
   let catalogGeneration = 1;
   let publicationSeq = 0;
-  let latestRemoteListSeq = 0;
+  let latestSelectionSeq = 0;
+  let latestCatalogSeq = 0;
   let aclGeneration = 0;
   let lastObservedActorKey = resolveAclSelector()?.actorUserId ?? '';
   const latestRemoteDescriptors = new Map<string, RemoteMcpToolDescriptor>();
@@ -192,13 +195,15 @@ export function registerMcpToolDiscovery(
     remoteTools.delete(existingName);
     remoteToolFingerprints.delete(existingName);
     remoteRawSchemas.delete(existingName);
+    remoteToolBindings.delete(existingName);
     remoteValidators.delete(existingName);
     return wasEnabled;
   };
 
-  const revokeAllRemoteTools = (notifyHost = true, bumpListSeq = true): boolean => {
-    if (bumpListSeq) {
-      latestRemoteListSeq += 1;
+  const revokeAllRemoteTools = (notifyHost = true, bumpSeq = true): boolean => {
+    if (bumpSeq) {
+      latestSelectionSeq += 1;
+      latestCatalogSeq += 1;
     }
     aclGeneration += 1;
     latestRemoteDescriptors.clear();
@@ -247,9 +252,12 @@ export function registerMcpToolDiscovery(
   const verifyPublishedRemoteActorAndAcl = async (): Promise<void> => {
     if (!options.remoteExtensions) return;
     if (remoteTools.size > 0 && options.remoteExtensions.refreshTurnActor) {
-      const ok = await options.remoteExtensions.refreshTurnActor();
-      if (!ok) {
+      const outcome = await options.remoteExtensions.refreshTurnActor().catch(() => 'denied' as const);
+      if (outcome === false || outcome === 'denied') {
         revokeAllRemoteTools(false);
+        return;
+      }
+      if (outcome === 'stale') {
         return;
       }
     }
@@ -400,17 +408,24 @@ export function registerMcpToolDiscovery(
 
     const remoteDescriptors = new Map<string, RemoteMcpToolDescriptor>();
     const remoteGroupsById = new Map<string, { id: string; summary: string; aliases: string[]; tools: string[] }>();
+    let activeRemoteBinding: RemoteMcpExtensionInvokeBinding | undefined;
     let revokedByCatalogFailure = false;
     let discoverySuperseded = false;
     let discoveryAclAborted = false;
 
+    // Sequence ALL selection-changing queries on this connection (including local-first
+    // built-in selections) BEFORE any async await so an older in-flight remote lookup
+    // can never overwrite a newer built-in selection or invoke a stale fallbackCall.
+    const mySelectionSeq = activate !== false ? ++latestSelectionSeq : 0;
+    const myCatalogSeq = requiresRemoteCatalog ? ++latestCatalogSeq : 0;
+
     if (requiresRemoteCatalog && options.remoteExtensions) {
-      const reqSeq = ++latestRemoteListSeq;
-      let turnActorOk = true;
+      let turnOutcome: 'ok' | 'denied' | 'stale' = 'ok';
       if (options.remoteExtensions.refreshTurnActor) {
-        turnActorOk = await options.remoteExtensions.refreshTurnActor().catch(() => false);
+        const res = await options.remoteExtensions.refreshTurnActor().catch(() => 'denied' as const);
+        turnOutcome = res === true || res === 'ok' ? 'ok' : res === 'stale' ? 'stale' : 'denied';
       }
-      if (syncRemoteStateBeforeRequest()) {
+      if (turnOutcome === 'ok' && syncRemoteStateBeforeRequest()) {
         revokedByCatalogFailure = true;
       }
       const startAclGen = aclGeneration;
@@ -418,26 +433,33 @@ export function registerMcpToolDiscovery(
       aclTracker.onActorSelected(startAclSel);
       const startAclSnap = aclTracker.snapshot();
 
-      const rawCatalog = turnActorOk
+      const rawCatalog = turnOutcome === 'ok'
         ? await options.remoteExtensions.list().catch(() => null)
         : null;
       const latestAclSel = resolveAclSelector();
 
-      if (
-        aclGeneration !== startAclGen
-        || aclTracker.hasChangedSince(startAclSnap)
-      ) {
-        // Real ACL / disconnect invalidation occurred mid-flight: revoke any remote tools and discard response.
-        discoveryAclAborted = true;
-        if (revokeAllRemoteTools(false)) {
-          revokedByCatalogFailure = true;
-        }
-      } else if (reqSeq !== latestRemoteListSeq) {
-        // Out-of-order response superseded by a newer list request: NEVER commit selections or run fallback.
+      const isSuperseded = (mySelectionSeq > 0 && mySelectionSeq !== latestSelectionSeq)
+        || (myCatalogSeq > 0 && myCatalogSeq !== latestCatalogSeq);
+      const aclChanged = turnOutcome === 'denied'
+        || aclGeneration !== startAclGen
+        || aclTracker.hasChangedSince(startAclSnap);
+
+      if (isSuperseded) {
+        // Out-of-order or actor-superseded response: ONLY discard this stale attempt.
+        // Never revoke a newer active catalog or actor's tools.
         discoverySuperseded = true;
+        if (aclChanged) discoveryAclAborted = true;
         for (const [name, desc] of latestRemoteDescriptors) remoteDescriptors.set(name, desc);
         for (const [gid, grp] of latestRemoteGroupsById) {
           remoteGroupsById.set(gid, { ...grp, aliases: [...grp.aliases], tools: [...grp.tools] });
+        }
+      } else if (turnOutcome === 'stale') {
+        discoverySuperseded = true;
+      } else if (aclChanged) {
+        // Latest request saw mid-flight ACL invalidation/denial: revoke any remote tools and discard.
+        discoveryAclAborted = true;
+        if (revokeAllRemoteTools(false)) {
+          revokedByCatalogFailure = true;
         }
       } else {
         const remoteCatalog = normalizeRemoteListOutcome(rawCatalog);
@@ -447,6 +469,12 @@ export function registerMcpToolDiscovery(
           }
         } else {
           lastObservedActorKey = latestAclSel?.actorUserId ?? '';
+          if (rawCatalog && typeof rawCatalog === 'object' && 'status' in rawCatalog && rawCatalog.status === 'ok') {
+            activeRemoteBinding = {
+              ...(rawCatalog.catalogGeneration !== undefined ? { catalogGeneration: rawCatalog.catalogGeneration } : {}),
+              ...(rawCatalog.partitionKey !== undefined ? { partitionKey: rawCatalog.partitionKey } : {}),
+            };
+          }
           const groupMetaMap = new Map(
             (remoteCatalog.groups ?? []).map((group) => [group.id, group]),
           );
@@ -593,9 +621,15 @@ export function registerMcpToolDiscovery(
     const publishedGroupIds = exactGroup && publishedNames.length > 0 ? [exactGroup.id] : [];
 
     const ensureRemoteProxyRegistered = (toolName: string): void => {
-      if (tools.has(toolName) || !options.remoteExtensions) return;
+      if (!options.remoteExtensions) return;
       const desc = remoteDescriptors.get(toolName);
       if (!desc) return;
+      if (activeRemoteBinding) {
+        remoteToolBindings.set(desc.name, activeRemoteBinding);
+      } else {
+        remoteToolBindings.delete(desc.name);
+      }
+      if (tools.has(toolName)) return;
       const rawSchema = desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
         ? desc.inputSchema
         : { type: 'object', properties: {} };
@@ -609,10 +643,14 @@ export function registerMcpToolDiscovery(
         description: desc.description,
         inputSchema: z.record(z.string(), z.unknown()),
       }, async (args): Promise<CallToolResult> => {
+        if (!remoteTools.has(desc.name)) {
+          return discoveryError(`remote extension tool ${desc.name} is no longer active`);
+        }
         const argRecord = args && typeof args === 'object' && !Array.isArray(args)
           ? args
           : {};
-        const resp = await options.remoteExtensions!.invoke({ toolName: desc.name, arguments: argRecord });
+        const binding = remoteToolBindings.get(desc.name);
+        const resp = await options.remoteExtensions!.invoke({ toolName: desc.name, arguments: argRecord }, binding);
         return {
           content: resp.content,
           ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
@@ -781,6 +819,12 @@ export function registerMcpToolDiscovery(
                   ? toJsonSchemaCompat(obj, { strictUnions: true, pipeStrategy: 'input' })
                   : EMPTY_OBJECT_JSON_SCHEMA;
               })();
+          const toolMeta = remoteTools.has(name) && process.env[IMCODES_MEMORY_MCP_BACKEND_ENV] === '1'
+            ? {
+                ...(tool._meta && typeof tool._meta === 'object' && !Array.isArray(tool._meta) ? tool._meta : {}),
+                imcodesRemoteExtension: true,
+              }
+            : tool._meta;
           const toolDefinition: Record<string, unknown> = {
             name,
             title: tool.title,
@@ -788,7 +832,7 @@ export function registerMcpToolDiscovery(
             inputSchema,
             annotations: tool.annotations,
             execution: tool.execution,
-            _meta: tool._meta,
+            _meta: toolMeta,
           };
           if (tool.outputSchema) {
             const obj = normalizeObjectSchema(tool.outputSchema);

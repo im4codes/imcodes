@@ -131,16 +131,31 @@ export function createCrossProcessAclTracker(
   };
 }
 
+export interface RemoteMcpExtensionInvokeBinding {
+  catalogGeneration?: number;
+  partitionKey?: string;
+}
+
 export type RemoteMcpExtensionListOutcome =
-  | { status: 'ok'; catalog: RemoteMcpExtensionCatalogResponse }
+  | {
+      status: 'ok';
+      catalog: RemoteMcpExtensionCatalogResponse;
+      catalogGeneration?: number;
+      partitionKey?: string;
+    }
   | { status: 'denied'; httpStatus: number }
   | { status: 'error'; httpStatus?: number; error: string };
 
+export type TurnActorRefreshOutcome = boolean | 'ok' | 'denied' | 'stale';
+
 export interface RemoteMcpExtensionsClient {
   list: () => Promise<RemoteMcpExtensionListOutcome | RemoteMcpExtensionCatalogResponse | null>;
-  invoke: (req: RemoteMcpExtensionInvokeRequest) => Promise<RemoteMcpExtensionInvokeResponse>;
+  invoke: (
+    req: RemoteMcpExtensionInvokeRequest,
+    binding?: RemoteMcpExtensionInvokeBinding,
+  ) => Promise<RemoteMcpExtensionInvokeResponse>;
   getEffectiveActorUserId?: () => string | undefined;
-  refreshTurnActor?: () => Promise<boolean>;
+  refreshTurnActor?: () => Promise<TurnActorRefreshOutcome>;
   invalidate?: (reason?: string) => void;
   onInvalidated?: (listener: (reason?: string) => void) => () => void;
   dispose?: () => void;
@@ -179,6 +194,9 @@ export function createRemoteMcpExtensionsClient(
 
   let clientGeneration = 0;
   let manualOrAclInvalidationSeq = 0;
+  let allInvalidationSeq = 0;
+  let authorityStartSeq = 0;
+  let authorityCommittedSeq = 0;
   let lastEffectiveActorUserId: string | undefined = options.resolveActorUserId?.()?.trim()
     || options.actorUserId?.trim()
     || undefined;
@@ -194,6 +212,7 @@ export function createRemoteMcpExtensionsClient(
 
   const invalidate = (reason = 'manual'): void => {
     clientGeneration += 1;
+    allInvalidationSeq += 1;
     if (reason !== 'actor_changed') {
       manualOrAclInvalidationSeq += 1;
     }
@@ -271,11 +290,16 @@ export function createRemoteMcpExtensionsClient(
 
   const resolveAuthority = async (): Promise<
     { ok: true; authority: string | null; actorUserId?: string; isParticipantScoped: boolean; actorChanged: boolean }
-    | { ok: false }
+    | { ok: false; stale: boolean }
   > => {
+    const reqAuthSeq = ++authorityStartSeq;
     if (options.loadTurnAuthorityState) {
       try {
         const state = await options.loadTurnAuthorityState();
+        if (reqAuthSeq < authorityCommittedSeq) {
+          return { ok: false, stale: true };
+        }
+        authorityCommittedSeq = reqAuthSeq;
         const isParticipantScoped = state.isParticipantScoped || state.actorKind === 'participant';
         const nextActor = isParticipantScoped
           ? (state.actorUserId?.trim() || undefined)
@@ -284,7 +308,7 @@ export function createRemoteMcpExtensionsClient(
           actorStateUnknown = true;
           lastEffectiveActorUserId = undefined;
           invalidate('participant_actor_unknown');
-          return { ok: false };
+          return { ok: false, stale: false };
         }
         const actorChanged = actorStateUnknown || lastEffectiveActorUserId !== nextActor;
         actorStateUnknown = false;
@@ -301,18 +325,23 @@ export function createRemoteMcpExtensionsClient(
           actorChanged,
         };
       } catch {
+        if (reqAuthSeq < authorityCommittedSeq) {
+          return { ok: false, stale: true };
+        }
+        authorityCommittedSeq = reqAuthSeq;
         actorStateUnknown = true;
         lastEffectiveActorUserId = undefined;
         invalidate('authority_unavailable');
-        return { ok: false };
+        return { ok: false, stale: false };
       }
     }
     const staticActor = resolveStaticActorUserId();
-    const actorChanged = actorStateUnknown || lastEffectiveActorUserId !== staticActor;
-    actorStateUnknown = false;
-    lastEffectiveActorUserId = staticActor;
-    aclTracker.onActorSelected(staticActor ? { actorUserId: staticActor } : undefined);
     if (!options.loadSharedMachineAuthority) {
+      authorityCommittedSeq = Math.max(authorityCommittedSeq, reqAuthSeq);
+      const actorChanged = actorStateUnknown || lastEffectiveActorUserId !== staticActor;
+      actorStateUnknown = false;
+      lastEffectiveActorUserId = staticActor;
+      aclTracker.onActorSelected(staticActor ? { actorUserId: staticActor } : undefined);
       if (actorChanged) invalidate('actor_changed');
       return {
         ok: true,
@@ -324,19 +353,32 @@ export function createRemoteMcpExtensionsClient(
     }
     try {
       const authority = await options.loadSharedMachineAuthority();
+      if (reqAuthSeq < authorityCommittedSeq) {
+        return { ok: false, stale: true };
+      }
+      authorityCommittedSeq = reqAuthSeq;
+      const nextStaticActor = resolveStaticActorUserId();
+      const actorChanged = actorStateUnknown || lastEffectiveActorUserId !== nextStaticActor;
+      actorStateUnknown = false;
+      lastEffectiveActorUserId = nextStaticActor;
+      aclTracker.onActorSelected(nextStaticActor ? { actorUserId: nextStaticActor } : undefined);
       if (actorChanged) invalidate('actor_changed');
       return {
         ok: true,
         authority: authority ?? null,
-        ...(staticActor ? { actorUserId: staticActor } : {}),
+        ...(nextStaticActor ? { actorUserId: nextStaticActor } : {}),
         isParticipantScoped: false,
         actorChanged,
       };
     } catch {
+      if (reqAuthSeq < authorityCommittedSeq) {
+        return { ok: false, stale: true };
+      }
+      authorityCommittedSeq = reqAuthSeq;
       actorStateUnknown = true;
       lastEffectiveActorUserId = undefined;
       invalidate('authority_unavailable');
-      return { ok: false };
+      return { ok: false, stale: false };
     }
   };
 
@@ -360,12 +402,13 @@ export function createRemoteMcpExtensionsClient(
 
   return {
     getEffectiveActorUserId: () => resolveEffectiveActorUserId(),
-    refreshTurnActor: async () => {
+    refreshTurnActor: async (): Promise<TurnActorRefreshOutcome> => {
       if (!options.loadTurnAuthorityState && !options.loadSharedMachineAuthority && !options.resolveActorUserId) {
-        return !actorStateUnknown;
+        return actorStateUnknown ? 'denied' : 'ok';
       }
       const res = await resolveAuthority();
-      return res.ok;
+      if (res.ok) return 'ok';
+      return res.stale ? 'stale' : 'denied';
     },
     invalidate,
     onInvalidated: (listener) => {
@@ -388,6 +431,9 @@ export function createRemoteMcpExtensionsClient(
       }
       const auth = await resolveAuthority();
       if (!auth.ok) {
+        if (auth.stale) {
+          return { status: 'error', error: 'stale_catalog_discarded' };
+        }
         cache.clear();
         return { status: 'error', error: 'remote_mcp_extensions_authority_unavailable' };
       }
@@ -409,7 +455,12 @@ export function createRemoteMcpExtensionsClient(
         && !aclTracker.hasChangedSince(cached.aclSnapshot)
         && cached.clientGeneration === startGeneration
       ) {
-        return { status: 'ok', catalog: cached.catalog };
+        return {
+          status: 'ok',
+          catalog: cached.catalog,
+          catalogGeneration: startGeneration,
+          partitionKey,
+        };
       }
 
       const reqListSeq = (listSeqByPartition.get(partitionKey) ?? 0) + 1;
@@ -447,7 +498,12 @@ export function createRemoteMcpExtensionsClient(
             clientGeneration: startGeneration,
             catalog: EMPTY_CATALOG,
           });
-          return { status: 'ok', catalog: EMPTY_CATALOG };
+          return {
+            status: 'ok',
+            catalog: EMPTY_CATALOG,
+            catalogGeneration: startGeneration,
+            partitionKey,
+          };
         }
         if (res.status === 401 || res.status === 403) {
           cache.delete(partitionKey);
@@ -473,7 +529,12 @@ export function createRemoteMcpExtensionsClient(
           clientGeneration: startGeneration,
           catalog,
         });
-        return { status: 'ok', catalog };
+        return {
+          status: 'ok',
+          catalog,
+          catalogGeneration: startGeneration,
+          partitionKey,
+        };
       } catch (err) {
         if (isCurrentForPartition() && clientGeneration === startGeneration) {
           cache.delete(partitionKey);
@@ -488,8 +549,25 @@ export function createRemoteMcpExtensionsClient(
         inflightControllers.delete(timeoutController);
       }
     },
-    invoke: async (req: RemoteMcpExtensionInvokeRequest) => {
-      const startInvalidationSeq = manualOrAclInvalidationSeq;
+    invoke: async (
+      req: RemoteMcpExtensionInvokeRequest,
+      binding?: RemoteMcpExtensionInvokeBinding,
+    ) => {
+      // Capture generation, full invalidation sequence (including actor_changed), and ACL
+      // snapshot BEFORE awaiting credentials or turn authority, and fail closed if the active
+      // catalog generation or authority partition shifts before HTTP send.
+      const startGeneration = clientGeneration;
+      const startAllInvalidationSeq = allInvalidationSeq;
+      const startAclSnap = aclTracker.snapshot();
+      const invokeStaleError = (error: string): RemoteMcpExtensionInvokeResponse => ({
+        isError: true,
+        structuredContent: { status: 'error', error },
+        content: [{ type: 'text', text: JSON.stringify({ status: 'error', error }) }],
+      });
+      if (binding?.catalogGeneration !== undefined && startGeneration !== binding.catalogGeneration) {
+        return invokeStaleError('catalog_generation_mismatch');
+      }
+
       const creds = await resolveCreds();
       if (!creds) {
         return {
@@ -499,36 +577,36 @@ export function createRemoteMcpExtensionsClient(
       }
       const auth = await resolveAuthority();
       if (!auth.ok) {
-        return {
-          isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ status: 'error', error: 'remote_mcp_extensions_authority_unavailable' }) }],
-        };
+        return invokeStaleError(auth.stale ? 'acl_invalidated_during_invoke' : 'remote_mcp_extensions_authority_unavailable');
       }
-      if (manualOrAclInvalidationSeq !== startInvalidationSeq) {
-        return {
-          isError: true,
-          structuredContent: { status: 'error', error: 'acl_invalidated_during_invoke' },
-          content: [{ type: 'text', text: JSON.stringify({ status: 'error', error: 'acl_invalidated_during_invoke' }) }],
-        };
+      const currentPartitionKey = buildPartitionKey(creds, auth);
+      if (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration) {
+        return invokeStaleError('catalog_generation_mismatch');
       }
-      const startGeneration = clientGeneration;
+      if (binding?.partitionKey !== undefined && currentPartitionKey !== binding.partitionKey) {
+        return invokeStaleError('authority_partition_mismatch');
+      }
+      if (
+        allInvalidationSeq !== startAllInvalidationSeq
+        || isStaleGeneration(startGeneration, startAclSnap)
+      ) {
+        return invokeStaleError('acl_invalidated_during_invoke');
+      }
       const actorSel = resolveActorSelector();
-      aclTracker.onActorSelected(actorSel);
-      const startAclSnap = aclTracker.snapshot();
-
-      if (isStaleGeneration(startGeneration, startAclSnap)) {
-        return {
-          isError: true,
-          structuredContent: { status: 'error', error: 'acl_invalidated_during_invoke' },
-          content: [{ type: 'text', text: JSON.stringify({ status: 'error', error: 'acl_invalidated_during_invoke' }) }],
-        };
-      }
       const timeoutController = new AbortController();
       inflightControllers.add(timeoutController);
       const aclSignal = createSharedMemoryAclSignal(timeoutController.signal, actorSel);
       const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
       timer.unref?.();
       try {
+        if (
+          allInvalidationSeq !== startAllInvalidationSeq
+          || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+          || (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration)
+          || (binding?.partitionKey !== undefined && currentPartitionKey !== binding.partitionKey)
+        ) {
+          return invokeStaleError('acl_invalidated_during_invoke');
+        }
         const url = daemonApiUrl(creds.serverUrl, 'POST', MCP_EXTENSIONS_INVOKE_API_PATH);
         const res = await fetchImpl(url, {
           method: 'POST',
@@ -537,12 +615,12 @@ export function createRemoteMcpExtensionsClient(
           signal: aclSignal.signal,
         });
         const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        if (isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)) {
-          return {
-            isError: true,
-            structuredContent: { status: 'error', error: 'acl_invalidated_during_invoke' },
-            content: [{ type: 'text', text: JSON.stringify({ status: 'error', error: 'acl_invalidated_during_invoke' }) }],
-          };
+        if (
+          allInvalidationSeq !== startAllInvalidationSeq
+          || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+          || (binding?.catalogGeneration !== undefined && clientGeneration !== binding.catalogGeneration)
+        ) {
+          return invokeStaleError('acl_invalidated_during_invoke');
         }
         if (!res.ok) {
           const message = payload && typeof payload.error === 'string'

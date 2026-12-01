@@ -36,7 +36,9 @@ const remoteExtTool = {
   name: 'fixture_remote_ext',
   description: 'Remote dynamic fixture extension tool.',
   inputSchema: { type: 'object', properties: { value: { type: 'string' } } },
+  _meta: { imcodesRemoteExtension: true },
 };
+const catalogMode = process.env.IMCODES_MCP_TOOL_CATALOG_MODE === 'static_full' ? 'static_full' : 'dynamic';
 const baseTools = [echoTool];
 const searchTool = {
   name: 'mcp_tool_search',
@@ -78,15 +80,19 @@ lines.on('line', (line) => {
     return;
   }
   if (message.method === 'tools/list') {
-    const tools = dynamicCatalog
-      ? (dynamicPublishedTool === 'fixture_echo'
-          ? [searchTool, echoTool]
-          : dynamicPublishedTool === 'fixture_other'
-            ? [searchTool, otherTool]
-            : dynamicPublishedTool === 'fixture_remote_ext'
-              ? [searchTool, remoteExtTool]
-              : [searchTool])
-      : baseTools;
+    const tools = catalogMode === 'static_full' && dynamicCatalog
+      ? (dynamicPublishedTool === 'fixture_remote_ext'
+          ? [searchTool, echoTool, otherTool, remoteExtTool]
+          : [searchTool, echoTool, otherTool])
+      : dynamicCatalog
+        ? (dynamicPublishedTool === 'fixture_echo'
+            ? [searchTool, echoTool]
+            : dynamicPublishedTool === 'fixture_other'
+              ? [searchTool, otherTool]
+              : dynamicPublishedTool === 'fixture_remote_ext'
+                ? [searchTool, remoteExtTool]
+                : [searchTool])
+        : baseTools;
     process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools } })}\n`);
     if (!readyCrashScheduled && Number.isSafeInteger(crashAfterReadyMs) && crashAfterReadyMs > 0) {
       readyCrashScheduled = true;
@@ -119,7 +125,9 @@ lines.on('line', (line) => {
           result: {
             content: [{ type: 'text', text: JSON.stringify({ published: committedTool ? [committedTool] : [], fallbackExecuted: Boolean(fallbackCall) }) }],
             structuredContent: { published: committedTool ? [committedTool] : [], fallbackExecuted: Boolean(fallbackCall) },
-            ...(activate ? { _meta: { imcodesPublishedQuery: committedTool, imcodesPublishedSeq: committedSeq, imcodesPublishedRemoteTools: remoteTools } } : {}),
+            ...(activate && catalogMode !== 'static_full'
+              ? { _meta: { imcodesPublishedQuery: committedTool, imcodesPublishedSeq: committedSeq, imcodesPublishedRemoteTools: remoteTools } }
+              : {}),
           },
         })}\n`);
       };
@@ -130,10 +138,12 @@ lines.on('line', (line) => {
     }
     if (
       dynamicCatalog
-      && (message.params?.name === 'fixture_echo'
-        || message.params?.name === 'fixture_other'
-        || message.params?.name === 'fixture_remote_ext')
-      && dynamicPublishedTool !== message.params?.name
+      && (catalogMode === 'static_full'
+        ? (message.params?.name === 'fixture_remote_ext' && dynamicPublishedTool !== 'fixture_remote_ext')
+        : ((message.params?.name === 'fixture_echo'
+            || message.params?.name === 'fixture_other'
+            || message.params?.name === 'fixture_remote_ext')
+          && dynamicPublishedTool !== message.params?.name))
     ) {
       process.stdout.write(`${JSON.stringify({
         jsonrpc: '2.0',

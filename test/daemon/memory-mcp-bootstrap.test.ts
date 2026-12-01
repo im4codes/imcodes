@@ -810,4 +810,91 @@ describe('memory MCP lightweight bootstrap', () => {
     expect(calls.some((c) => c.name === 'mcp_tool_search' && c.arguments.query === 'fixture_remote_ext' && c.arguments.activate === true && !('fallbackCall' in c.arguments) && calls.indexOf(c) > 0)).toBe(false);
     await expect(client.callTool({ name: 'fixture_remote_ext', arguments: { value: 'stale' } })).rejects.toThrow();
   }, 20_000);
+
+  it('counterexample (R2-2a): static_full mode derives remote tools from tools/list and strips them cleanly on disconnect/reap without replay', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-static-full-remote-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'static_full',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_BACKEND_IDLE_MS: '200',
+    });
+    await client.connect(transport);
+
+    // static_full omits _meta from mcp_tool_search replies; remote marker is carried on tools/list itself
+    await client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'fixture_remote_ext' },
+    });
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_remote_ext') ? true : undefined
+    ), 5_000);
+    const exposedRemote = (await client.listTools()).tools.find((t) => t.name === 'fixture_remote_ext');
+    expect((exposedRemote as { _meta?: unknown } | undefined)?._meta).toBeUndefined();
+
+    // Wait for idle reap -> fixture_remote_ext must be stripped while disconnected; static built-ins remain
+    await waitFor(async () => ((await readFile(join(home, 'logs', 'mcp-lifecycle.log'), 'utf8').catch(() => '')).includes('"idle_timeout"') ? true : undefined), 8_000);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+    const disconnectedTools = (await client.listTools()).tools.map((t) => t.name);
+    expect(disconnectedTools).not.toContain('fixture_remote_ext');
+    expect(disconnectedTools).toEqual(expect.arrayContaining(['mcp_tool_search', 'fixture_echo', 'fixture_other']));
+
+    // Waking gen 2 via built-in tool never replays fixture_remote_ext
+    const echoRes = await client.callTool({ name: 'fixture_echo', arguments: { value: 'hello-gen2' } });
+    expect(echoRes).toMatchObject({ structuredContent: { echoed: 'hello-gen2' } });
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('fixture_remote_ext');
+  }, 20_000);
+
+  it('counterexample (R2-2b): strips published remote tool and skips replay when backend crashes while fallbackCall response is still in flight', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-inflight-crash-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'dynamic',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_EXIT_CALL_VALUE: 'crash-now',
+    });
+    await client.connect(transport);
+
+    // 1. Confirm a local selection first
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'fixture_echo' } });
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_echo') ? true : undefined
+    ), 5_000);
+
+    // 2. Activate remote tool with long fallbackCall delay -> list_changed + tools/list run BEFORE search response returns
+    const inFlightSearchErr = client.callTool({
+      name: 'mcp_tool_search',
+      arguments: {
+        query: 'fixture_remote_ext',
+        fallbackCall: { name: 'fixture_remote_ext', arguments: { delayMs: 5_000 } },
+      },
+    }).then(() => null, (err: unknown) => err);
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_remote_ext') ? true : undefined
+    ), 5_000);
+
+    // 3. Crash backend while inFlightSearchErr has NEVER returned discovery _meta!
+    await expect(client.callTool({ name: 'fixture_remote_ext', arguments: { value: 'crash-now' } })).rejects.toThrow();
+    expect(await inFlightSearchErr).toBeInstanceOf(Error);
+
+    // 4. Immediately after crash & across reconnect, fixture_remote_ext is stripped and neither remote nor superseded local is replayed
+    expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('fixture_remote_ext');
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    const gen2Tools = (await client.listTools()).tools.map((t) => t.name);
+    expect(gen2Tools).toEqual(['mcp_tool_search']);
+  }, 20_000);
 });

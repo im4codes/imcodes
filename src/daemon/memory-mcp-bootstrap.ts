@@ -142,7 +142,16 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   const configuredMode = process.env.IMCODES_MCP_TOOL_CATALOG_MODE === 'static_full'
     ? 'static_full'
     : 'dynamic';
+  const usingTestBackend = Boolean(
+    process.env.NODE_ENV === 'test' && process.env.IMCODES_MEMORY_MCP_TEST_BACKEND_ENTRY,
+  );
+  const staticBuiltinToolNames = new Set(
+    [...catalogs.dynamic, ...catalogs.static_full]
+      .map((tool) => tool.name)
+      .filter((name): name is string => typeof name === 'string' && name.length > 0),
+  );
   let cachedTools: Tool[] = catalogs[configuredMode];
+  let cachedRemoteToolNames = new Set<string>();
   let backend: ChildProcessWithoutNullStreams | null = null;
   let backendReady = false;
   let generation = 0;
@@ -248,17 +257,75 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     force.unref?.();
   };
 
+  const extractSanitizedCatalog = (next: Tool[]): { sanitizedTools: Tool[]; remoteToolNames: Set<string> } => {
+    const remoteToolNames = new Set<string>();
+    const sanitizedTools = next.map((tool) => {
+      const name = typeof tool.name === 'string' ? tool.name : '';
+      const rawMeta = tool._meta && typeof tool._meta === 'object' && !Array.isArray(tool._meta)
+        ? (tool._meta as Record<string, unknown>)
+        : undefined;
+      const markedRemote = rawMeta?.imcodesRemoteExtension === true;
+      if (markedRemote || (name && !usingTestBackend && !staticBuiltinToolNames.has(name))) {
+        if (name) remoteToolNames.add(name);
+      }
+      if (!rawMeta || !Object.prototype.hasOwnProperty.call(rawMeta, 'imcodesRemoteExtension')) {
+        return tool;
+      }
+      const nextMeta = { ...rawMeta };
+      delete nextMeta.imcodesRemoteExtension;
+      const cleanedTool = { ...tool };
+      if (Object.keys(nextMeta).length === 0) {
+        delete cleanedTool._meta;
+      } else {
+        cleanedTool._meta = nextMeta;
+      }
+      return cleanedTool;
+    });
+    return { sanitizedTools, remoteToolNames };
+  };
+
+  const applyBackendToolsSnapshot = (next: Tool[]): { sanitizedTools: Tool[]; changed: boolean } => {
+    const { sanitizedTools, remoteToolNames } = extractSanitizedCatalog(next);
+    const changed = JSON.stringify(sanitizedTools) !== JSON.stringify(cachedTools);
+    cachedTools = sanitizedTools;
+    cachedRemoteToolNames = remoteToolNames;
+    if (cachedRemoteToolNames.size > 0) {
+      // Authoritative remote presence comes from the cached tools/list itself:
+      // works in static_full AND even while a fallbackCall discovery response is still in flight.
+      lastPublishedDiscoveryQuery = null;
+      lastPublishedSelectionHasRemote = true;
+      publishedRemoteToolNames = new Set(cachedRemoteToolNames);
+    } else if (lastPublishedSelectionHasRemote && publishedRemoteToolNames.size > 0) {
+      lastPublishedDiscoveryQuery = null;
+      lastPublishedSelectionHasRemote = false;
+      publishedRemoteToolNames.clear();
+    }
+    return { sanitizedTools, changed };
+  };
+
   const clearRemoteSelectionOnDisconnect = () => {
-    const hadRemote = lastPublishedSelectionHasRemote || publishedRemoteToolNames.size > 0;
-    if (!hadRemote) return;
-    if (publishedRemoteToolNames.size > 0) {
-      const before = cachedTools.length;
-      cachedTools = cachedTools.filter((tool) => typeof tool.name !== 'string' || !publishedRemoteToolNames.has(tool.name));
-      if (clientInitialized && cachedTools.length !== before) {
+    const before = cachedTools.length;
+    const filtered = cachedTools.filter((tool) => {
+      const name = typeof tool.name === 'string' ? tool.name : '';
+      if (!name) return false;
+      if (cachedRemoteToolNames.has(name) || publishedRemoteToolNames.has(name)) return false;
+      return usingTestBackend || staticBuiltinToolNames.has(name);
+    });
+    if (filtered.length !== before) {
+      cachedTools = filtered;
+      if (clientInitialized) {
         writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     }
-    lastPublishedDiscoveryQuery = null;
+    if (
+      cachedRemoteToolNames.size > 0
+      || publishedRemoteToolNames.size > 0
+      || lastPublishedSelectionHasRemote
+      || filtered.length !== before
+    ) {
+      lastPublishedDiscoveryQuery = null;
+    }
+    cachedRemoteToolNames.clear();
     lastPublishedSelectionHasRemote = false;
     publishedRemoteToolNames.clear();
   };
@@ -440,16 +507,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     startupTimer.unref?.();
 
     const completeCatalogReady = (next: Tool[]) => {
-      const changed = JSON.stringify(next) !== JSON.stringify(cachedTools);
-      cachedTools = next;
-      if (lastPublishedSelectionHasRemote && publishedRemoteToolNames.size > 0) {
-        const nextNames = new Set(next.map((t) => t.name).filter((n): n is string => typeof n === 'string'));
-        if (![...publishedRemoteToolNames].some((name) => nextNames.has(name))) {
-          lastPublishedDiscoveryQuery = null;
-          lastPublishedSelectionHasRemote = false;
-          publishedRemoteToolNames.clear();
-        }
-      }
+      const { changed } = applyBackendToolsSnapshot(next);
       backendReady = true;
       if (stableBackendTimer) clearTimeout(stableBackendTimer);
       stableBackendTimer = setTimeout(() => {
@@ -524,6 +582,10 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
         const discovery = settledRequest.discovery;
         if (settledRequest.generation === generation && !message.error && message.result && typeof message.result === 'object') {
           const resultObj = message.result as Record<string, unknown>;
+          if (Array.isArray(resultObj.tools)) {
+            const { sanitizedTools } = applyBackendToolsSnapshot(resultObj.tools as Tool[]);
+            resultObj.tools = sanitizedTools;
+          }
           const meta = resultObj._meta && typeof resultObj._meta === 'object' && !Array.isArray(resultObj._meta)
             ? (resultObj._meta as Record<string, unknown>)
             : undefined;
@@ -537,11 +599,14 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
               const nextRemoteNames = Array.isArray(rawRemoteNames)
                 ? rawRemoteNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
                 : [];
-              lastPublishedDiscoveryQuery = typeof rawPublished === 'string' && rawPublished.trim().length > 0
+              const mergedRemoteNames = new Set([...nextRemoteNames, ...cachedRemoteToolNames]);
+              lastPublishedSelectionHasRemote = mergedRemoteNames.size > 0;
+              publishedRemoteToolNames = mergedRemoteNames;
+              lastPublishedDiscoveryQuery = !lastPublishedSelectionHasRemote
+                && typeof rawPublished === 'string'
+                && rawPublished.trim().length > 0
                 ? rawPublished.trim()
                 : null;
-              lastPublishedSelectionHasRemote = nextRemoteNames.length > 0;
-              publishedRemoteToolNames = new Set(nextRemoteNames);
               if (seq !== undefined) lastAppliedPublishedSeq = seq;
             }
             delete meta.imcodesPublishedQuery;

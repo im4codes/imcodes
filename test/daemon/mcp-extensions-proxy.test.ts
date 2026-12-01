@@ -193,7 +193,7 @@ describe('Remote MCP extension proxy', () => {
     });
 
     const catalogOutcome = await remoteClient.list();
-    expect(catalogOutcome).toEqual({
+    expect(catalogOutcome).toMatchObject({
       status: 'ok',
       catalog: { groups: [], tools: [sampleDescriptor] },
     });
@@ -208,9 +208,9 @@ describe('Remote MCP extension proxy', () => {
     return404 = true;
     remoteClient.invalidate?.('reconnect');
     const skewOutcome = await remoteClient.list();
-    expect(skewOutcome).toEqual({ status: 'ok', catalog: { groups: [], tools: [] } });
+    expect(skewOutcome).toMatchObject({ status: 'ok', catalog: { groups: [], tools: [] } });
     const cachedSkewOutcome = await remoteClient.list();
-    expect(cachedSkewOutcome).toEqual({ status: 'ok', catalog: { groups: [], tools: [] } });
+    expect(cachedSkewOutcome).toMatchObject({ status: 'ok', catalog: { groups: [], tools: [] } });
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
@@ -713,7 +713,7 @@ describe('Remote MCP extension proxy', () => {
 
       // Cache must still hold [v2Desc] cleanly (3rd list() hits cache without another fetch!)
       const nextList = await realClient.list();
-      expect(nextList).toEqual({
+      expect(nextList).toMatchObject({
         status: 'ok',
         catalog: { groups: [{ id: 'ext_seq', summary: 'Seq' }], tools: [v2Desc] },
       });
@@ -723,6 +723,189 @@ describe('Remote MCP extension proxy', () => {
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  it('counterexample (R2-1): local-first selection supersedes slow remote discovery, stale actor response never revokes newer active catalog, concurrent hook commits stay ordered, and invoke validates partition + generation before fetch', async () => {
+    const toolADesc: RemoteMcpToolDescriptor = {
+      name: 'ext_actor_a',
+      groupId: 'ext_r2',
+      groupSummary: 'R2',
+      description: 'Actor A tool',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    };
+    const toolBDesc: RemoteMcpToolDescriptor = {
+      name: 'ext_actor_b',
+      groupId: 'ext_r2',
+      groupSummary: 'R2',
+      description: 'Actor B tool',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    };
+
+    // Part A: Local-first built-in selection supersedes in-flight slow remote discovery & rejects stale fallbackCall
+    let releaseSlowLocalRace!: () => void;
+    const slowLocalRaceGate = new Promise<void>((resolve) => { releaseSlowLocalRace = resolve; });
+    const invokeLocalRace = vi.fn(async () => ({
+      structuredContent: { ok: true },
+      content: [{ type: 'text' as const, text: 'ok' }],
+    }));
+    const localRaceHarness = await connectHarness({
+      list: async () => {
+        await slowLocalRaceGate;
+        return {
+          status: 'ok',
+          catalog: { groups: [{ id: 'ext_r2', summary: 'R2' }], tools: [toolADesc] },
+        };
+      },
+      invoke: invokeLocalRace,
+    });
+    try {
+      const slowRemote = localRaceHarness.client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ext_actor_a',
+          fallbackCall: { name: 'ext_actor_a', arguments: { q: 'stale' } },
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Synchronous local-first built-in selection completes immediately
+      const localBuiltin = await localRaceHarness.client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'list_memory_summaries', activate: true },
+      });
+      expect(localBuiltin.isError).not.toBe(true);
+      expect((await localRaceHarness.client.listTools()).tools.map((t) => t.name)).toContain('list_memory_summaries');
+
+      releaseSlowLocalRace();
+      const slowRemoteRes = await slowRemote;
+      expect(slowRemoteRes.isError).toBe(true);
+      expect(invokeLocalRace).not.toHaveBeenCalled();
+      const toolsAfter = (await localRaceHarness.client.listTools()).tools.map((t) => t.name);
+      expect(toolsAfter).toContain('list_memory_summaries');
+      expect(toolsAfter).not.toContain('ext_actor_a');
+    } finally {
+      await localRaceHarness.client.close();
+      await localRaceHarness.server.close();
+    }
+
+    // Part B: Slow stale actor A discovery resolving AFTER actor switched to B and published ext_actor_b
+    // NEVER revokes ext_actor_b; concurrent hook authority commits stay ordered; invoke verifies partition + generation
+    let releaseSlowHookA!: () => void;
+    const slowHookAGate = new Promise<void>((resolve) => { releaseSlowHookA = resolve; });
+    let hookCall = 0;
+    let currentHookState: { actorUserId: string; authority: string } = { actorUserId: 'user-a', authority: 'auth-a' };
+
+    const clientB = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.invalid',
+      serverId: 'srv-r2',
+      token: 'tok-r2',
+      actorUserId: 'user-owner',
+      loadTurnAuthorityState: async () => {
+        hookCall += 1;
+        if (hookCall === 1) {
+          // Concurrent slow hook read for call #1
+          await slowHookAGate;
+          return { authority: 'auth-a-stale', actorKind: 'participant', actorUserId: 'user-a-stale', isParticipantScoped: true };
+        }
+        return {
+          authority: currentHookState.authority,
+          actorKind: 'participant',
+          actorUserId: currentHookState.actorUserId,
+          isParticipantScoped: true,
+        };
+      },
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+    });
+
+    // Trigger concurrent refreshTurnActor: call #1 hangs on slowHookAGate, call #2 resolves immediately with user-b
+    currentHookState = { actorUserId: 'user-b', authority: 'auth-b' };
+    const slowAuthPromise = clientB.refreshTurnActor!();
+    const fastAuthRes = await clientB.refreshTurnActor!();
+    expect(fastAuthRes).toBe('ok');
+    expect(clientB.getEffectiveActorUserId?.()).toBe('user-b');
+    releaseSlowHookA();
+    expect(await slowAuthPromise).toBe('stale');
+    expect(clientB.getEffectiveActorUserId?.()).toBe('user-b');
+
+    // Now test discovery + invoke partition binding using clean deterministic hook state
+    hookCall = 10; // bypass hookCall === 1 gate
+    let actorSwitchSlowList!: () => void;
+    const actorSwitchSlowGate = new Promise<void>((resolve) => { actorSwitchSlowList = resolve; });
+    let phase = 'a-slow';
+    const invokeCalls2: string[] = [];
+    let currentTurn: { actorUserId: string; authority: string } = { actorUserId: 'user-a', authority: 'auth-a' };
+
+    const boundClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.invalid',
+      serverId: 'srv-r2b',
+      token: 'tok-r2b',
+      actorUserId: 'user-owner',
+      loadTurnAuthorityState: async () => ({
+        authority: currentTurn.authority,
+        actorKind: 'participant',
+        actorUserId: currentTurn.actorUserId,
+        isParticipantScoped: true,
+      }),
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith(MCP_EXTENSIONS_API_PATH)) {
+          if (phase === 'a-slow') {
+            phase = 'b-fast';
+            await actorSwitchSlowGate;
+            return new Response(JSON.stringify({ groups: [{ id: 'ext_r2', summary: 'R2' }], tools: [toolADesc] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ groups: [{ id: 'ext_r2', summary: 'R2' }], tools: [toolBDesc] }), { status: 200 });
+        }
+        invokeCalls2.push(String((init?.headers as Record<string, string>)?.[SHARED_MACHINE_AUTHORITY_HEADER] ?? ''));
+        return new Response(JSON.stringify({
+          structuredContent: { ok: true },
+          content: [{ type: 'text', text: 'ok' }],
+        }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const r2Harness = await connectHarness(boundClient);
+    try {
+      // Request 1 starts under user-a and blocks in slow list()
+      const staleReqA = r2Harness.client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'ext_actor_a' },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      // Actor switches to user-b and Request 2 publishes ext_actor_b
+      currentTurn = { actorUserId: 'user-b', authority: 'auth-b' };
+      const reqB = await r2Harness.client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'ext_actor_b' },
+      });
+      expect(reqB.isError).not.toBe(true);
+      expect((await r2Harness.client.listTools()).tools.map((t) => t.name)).toContain('ext_actor_b');
+
+      // Release slow stale Request 1 -> MUST NOT revoke active ext_actor_b!
+      actorSwitchSlowList();
+      await staleReqA;
+      expect((await r2Harness.client.listTools()).tools.map((t) => t.name)).toContain('ext_actor_b');
+
+      // Now verify invoke fails closed BEFORE fetch if binding generation/partition mismatches!
+      const listResB = await boundClient.list();
+      expect(listResB).toMatchObject({ status: 'ok' });
+      const bGen = (listResB as { catalogGeneration?: number }).catalogGeneration;
+      const bPart = (listResB as { partitionKey?: string }).partitionKey;
+      expect(bGen).toBeTypeOf('number');
+      expect(bPart).toBeTypeOf('string');
+
+      // Actor shifts after selection -> explicit binding fails BEFORE HTTP invoke send!
+      currentTurn = { actorUserId: 'user-c', authority: 'auth-c' };
+      const staleInvokeRes = await boundClient.invoke(
+        { toolName: 'ext_actor_b', arguments: { q: 'nope' } },
+        { catalogGeneration: bGen, partitionKey: bPart },
+      );
+      expect(staleInvokeRes.isError).toBe(true);
+      expect(invokeCalls2).toHaveLength(0);
+    } finally {
+      await r2Harness.client.close();
+      await r2Harness.server.close();
     }
   });
 
