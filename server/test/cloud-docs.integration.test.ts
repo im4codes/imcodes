@@ -4,16 +4,26 @@
  * and concurrent CAS commitCloudDocContent).
  */
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { createUser } from '../src/db/queries.js';
+import type { Env } from '../src/env.js';
+import { buildApp } from '../src/index.js';
+import { signJwt } from '../src/security/crypto.js';
+import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
+import type { EnterpriseCloudDocShareChangeContext } from '../src/enterprise-contract.js';
 import {
   commitCloudDocContent,
   createCloudDocFolder,
   deleteCloudDocFolderTree,
   getCloudDocById,
   insertCloudDoc,
+  listCloudDocSharesForTarget,
   listRecentDocumentsRaw,
   listSharedCloudItemsForUser,
   resolveCloudDocAccess,
@@ -331,5 +341,285 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
     }
 
     await deleteCloudDocFolderTree(db, 'cd-owner', folder.id);
+  });
+
+  it('rolls back real PostgreSQL share mutations when onCloudDocShareChangedInTx throws and serializes concurrent doc share updates', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-cd-pg-share-hooks-'));
+    try {
+      const storage = new LocalCloudDocStorage(tmpDir);
+      const jwtKey = 'pg-integration-cloud-doc-hooks-secret-32chars';
+      const env: Env = {
+        DB: db,
+        DATABASE_URL: process.env.TEST_DATABASE_URL!,
+        JWT_SIGNING_KEY: jwtKey,
+        BOT_ENCRYPTION_KEY: 'test-bot-key',
+        SERVER_URL: 'https://app.im.codes',
+        IMCODES_CLOUD_DOCS_DIR: tmpDir,
+        NODE_ENV: 'test',
+      };
+      const app = buildApp(env, { cloudDocStorage: storage });
+      const ownerToken = signJwt({ sub: 'cd-owner', username: 'cd_owner', role: 'user' }, jwtKey);
+      const authHeaders = {
+        Authorization: `Bearer ${ownerToken}`,
+        'Content-Type': 'application/json',
+      };
+
+      const doc = await insertCloudDoc(db, {
+        id: 'cd-pg-hook-doc',
+        userId: 'cd-owner',
+        folderId: null,
+        name: 'PgHookDoc.docx',
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 64,
+        contentSha256: 'hooksha',
+        storageKey: 'cd-owner/cd-pg-hook-doc/v1',
+      });
+
+      const recordedChanges: EnterpriseCloudDocShareChangeContext[] = [];
+      let shouldThrow = true;
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'pg-test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        onCloudDocShareChangedInTx: async (tx, change) => {
+          // Prove real transactional isolation: share write is visible inside `tx`, aborted on throw
+          if (change.changeKind === 'grant') {
+            const inTxRow = await tx.queryOne<{ id: string }>(
+              'SELECT id FROM cloud_doc_shares WHERE id = $1 AND revoked_at IS NULL',
+              [change.shareId],
+            );
+            expect(inTxRow?.id).toBe(change.shareId);
+          }
+          if (shouldThrow) {
+            throw new Error('pg_rollback_hook');
+          }
+          recordedChanges.push(change);
+        },
+      });
+
+      // 1. Throw on grant -> real PostgreSQL rolls back INSERT
+      const badGrant = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'cd-team-1',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(badGrant.status).toBe(500);
+      expect(await listCloudDocSharesForTarget(db, 'doc', doc.id)).toEqual([]);
+
+      // 2. Grant succeeds when hook stops throwing
+      shouldThrow = false;
+      const okGrant = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: doc.id,
+          shareMode: 'team',
+          targetTeamId: 'cd-team-1',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(okGrant.status).toBe(201);
+      const { share } = (await okGrant.json()) as { share: { id: string } };
+
+      // 3. Throw on revoke -> real PostgreSQL rolls back `revoked_at`
+      shouldThrow = true;
+      const badRevoke = await app.request(`/api/cloud-docs/shares/${share.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      expect(badRevoke.status).toBe(500);
+      const sharesAfterFailedRevoke = await listCloudDocSharesForTarget(db, 'doc', doc.id);
+      expect(sharesAfterFailedRevoke).toHaveLength(1);
+      expect(sharesAfterFailedRevoke[0]!.id).toBe(share.id);
+
+      // 4. Two concurrent POST updates on the same doc serialize via FOR UPDATE doc row lock with zero unique/deadlock errors
+      shouldThrow = false;
+      recordedChanges.length = 0;
+      const [concurrentA, concurrentB] = await Promise.all([
+        app.request('/api/cloud-docs/shares', {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            targetKind: 'doc',
+            targetId: doc.id,
+            shareMode: 'team',
+            targetTeamId: 'cd-team-1',
+            role: 'editor',
+            allowDownload: false,
+          }),
+        }),
+        app.request('/api/cloud-docs/shares', {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            targetKind: 'doc',
+            targetId: doc.id,
+            shareMode: 'user',
+            targetUserId: 'cd-outsider',
+            role: 'viewer',
+            allowDownload: true,
+          }),
+        }),
+      ]);
+      expect(concurrentA.status).toBe(201);
+      expect(concurrentB.status).toBe(201);
+      expect(recordedChanges.length).toBe(2);
+      const finalShares = await listCloudDocSharesForTarget(db, 'doc', doc.id);
+      expect(finalShares).toHaveLength(2);
+
+      // 5. P0-3 counterexample: ancestor folder delete overlaps with concurrent descendant doc share write in PostgreSQL.
+      // POST holds FOR UPDATE on nestedDoc inside authorizeCloudDocShareInTx while DELETE blocks on nestedDoc lock,
+      // then re-reads locked activeShares after POST commits so folder_delete sees updated previousRole='editor' and leaves zero shares.
+      const parentRes = await app.request('/api/cloud-docs/folders', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'PgOverlapParent' }),
+      });
+      expect(parentRes.status).toBe(201);
+      const { folder: parentFolder } = (await parentRes.json()) as { folder: { id: string } };
+
+      const childRes = await app.request('/api/cloud-docs/folders', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'PgOverlapChild', parentId: parentFolder.id }),
+      });
+      expect(childRes.status).toBe(201);
+      const { folder: childFolder } = (await childRes.json()) as { folder: { id: string } };
+
+      const nestedDoc = await insertCloudDoc(db, {
+        id: 'cd-pg-nested-tree-doc',
+        userId: 'cd-owner',
+        folderId: childFolder.id,
+        name: 'PgNestedTree.docx',
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 64,
+        contentSha256: 'nestedsha',
+        storageKey: 'cd-owner/cd-pg-nested-tree-doc/v1',
+      });
+
+      recordedChanges.length = 0;
+      const initialNestedShareRes = await app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: nestedDoc.id,
+          shareMode: 'team',
+          targetTeamId: 'cd-team-1',
+          role: 'viewer',
+          allowDownload: true,
+        }),
+      });
+      expect(initialNestedShareRes.status).toBe(201);
+      const { share: nestedShare } = (await initialNestedShareRes.json()) as { share: { id: string } };
+
+      let resolvePostLockedDoc!: () => void;
+      const postLockedDocPromise = new Promise<void>((resolve) => {
+        resolvePostLockedDoc = resolve;
+      });
+      let releasePostCommit!: () => void;
+      const allowPostCommitPromise = new Promise<void>((resolve) => {
+        releasePostCommit = resolve;
+      });
+
+      recordedChanges.length = 0;
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'pg-test-enterprise',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 2 },
+        registerRoutes: () => {},
+        authorizeCloudDocShareInTx: async (_tx, ctx) => {
+          if (ctx.shareMode === 'team' && ctx.targetTeamId === 'cd-team-1') {
+            resolvePostLockedDoc();
+            await allowPostCommitPromise;
+          }
+          return { allowed: true };
+        },
+        onCloudDocShareChangedInTx: async (_tx, change) => {
+          recordedChanges.push(change);
+        },
+      });
+
+      const overlappingPostPromise = app.request('/api/cloud-docs/shares', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          targetKind: 'doc',
+          targetId: nestedDoc.id,
+          shareMode: 'team',
+          targetTeamId: 'cd-team-1',
+          role: 'editor',
+          allowDownload: true,
+        }),
+      });
+
+      await postLockedDocPromise;
+
+      let treeDeleteSettled = false;
+      const overlappingDeletePromise = app
+        .request(`/api/cloud-docs/folders/${parentFolder.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        })
+        .then((res) => {
+          treeDeleteSettled = true;
+          return res;
+        });
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(treeDeleteSettled).toBe(false);
+
+      releasePostCommit();
+      const [overlapPostRes, overlapDeleteRes] = await Promise.all([
+        overlappingPostPromise,
+        overlappingDeletePromise,
+      ]);
+      expect(overlapPostRes.status).toBe(201);
+      expect(overlapDeleteRes.status).toBe(200);
+
+      const nestedEvents = recordedChanges.filter((c) => c.targetId === nestedDoc.id);
+      expect(nestedEvents).toHaveLength(2);
+      expect(nestedEvents[0]).toMatchObject({
+        changeKind: 'update',
+        shareId: nestedShare.id,
+        previousRole: 'viewer',
+        newRole: 'editor',
+      });
+      expect(nestedEvents[1]).toMatchObject({
+        changeKind: 'folder_delete',
+        shareId: nestedShare.id,
+        previousRole: 'editor',
+        newRole: null,
+      });
+
+      const remainingShares = await db.query<{ id: string }>(
+        'SELECT id FROM cloud_doc_shares WHERE target_id = ANY($1::text[])',
+        [[parentFolder.id, childFolder.id, nestedDoc.id]],
+      );
+      expect(remainingShares).toEqual([]);
+      const remainingDocs = await db.query<{ id: string }>(
+        'SELECT id FROM cloud_docs WHERE id = $1',
+        [nestedDoc.id],
+      );
+      expect(remainingDocs).toEqual([]);
+      const remainingFolders = await db.query<{ id: string }>(
+        'SELECT id FROM cloud_doc_folders WHERE id = ANY($1::text[])',
+        [[parentFolder.id, childFolder.id]],
+      );
+      expect(remainingFolders).toEqual([]);
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

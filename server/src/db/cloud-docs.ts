@@ -285,6 +285,19 @@ export async function getCloudDocFolderByIdAnyOwner(
   );
 }
 
+export async function getCloudDocFolderByIdForUpdate(
+  tx: Database,
+  folderId: string,
+): Promise<CloudDocFolderRow | null> {
+  return tx.queryOne<CloudDocFolderRow>(
+    `SELECT id, user_id, parent_id, name, ai_index_mode, created_at, updated_at
+     FROM cloud_doc_folders
+     WHERE id = $1
+     FOR UPDATE`,
+    [folderId],
+  );
+}
+
 export async function createCloudDocFolder(
   db: Database,
   params: { userId: string; name: string; parentId?: string | null; aiIndexMode?: CloudDocAiIndexMode },
@@ -379,53 +392,95 @@ export async function isDescendantFolder(
   return false;
 }
 
+export interface DeletedCloudDocFolderTreeResult {
+  deletedFolderIds: string[];
+  storageKeys: string[];
+  activeShares: CloudDocShareRow[];
+}
+
+export async function deleteCloudDocFolderTreeInTx(
+  tx: Database,
+  userId: string,
+  folderId: string,
+): Promise<DeletedCloudDocFolderTreeResult | null> {
+  const lockedRoot = await getCloudDocFolderByIdForUpdate(tx, folderId);
+  if (!lockedRoot || lockedRoot.user_id !== userId) return null;
+
+  const lockedFolderIds = new Set<string>([folderId]);
+  const orderedFolderIds: string[] = [folderId];
+  const lockedDocIds = new Set<string>();
+  let docsInTree: Array<{ id: string; folder_id: string | null; storage_key: string }> = [];
+  let frontier: string[] = [folderId];
+
+  // Acquire FOR UPDATE locks on all descendant folders (top-down, sorted by id within depth)
+  // and all docs inside them (sorted by id) before reading activeShares or mutating rows.
+  for (;;) {
+    let lockedMore = false;
+    while (frontier.length > 0) {
+      const childRows = await tx.query<{ id: string }>(
+        `SELECT id
+         FROM cloud_doc_folders
+         WHERE user_id = $1 AND parent_id = ANY($2::text[])
+         ORDER BY id ASC
+         FOR UPDATE`,
+        [userId, frontier],
+      );
+      const nextFrontier: string[] = [];
+      for (const row of childRows) {
+        if (!lockedFolderIds.has(row.id)) {
+          lockedFolderIds.add(row.id);
+          orderedFolderIds.push(row.id);
+          nextFrontier.push(row.id);
+          lockedMore = true;
+        }
+      }
+      frontier = nextFrontier;
+    }
+
+    docsInTree = await tx.query<{ id: string; folder_id: string | null; storage_key: string }>(
+      `SELECT id, folder_id, storage_key
+       FROM cloud_docs
+       WHERE user_id = $1 AND folder_id = ANY($2::text[])
+       ORDER BY id ASC
+       FOR UPDATE`,
+      [userId, orderedFolderIds],
+    );
+    for (const d of docsInTree) {
+      if (!lockedDocIds.has(d.id)) {
+        lockedDocIds.add(d.id);
+        lockedMore = true;
+      }
+    }
+
+    if (!lockedMore) break;
+    frontier = orderedFolderIds;
+  }
+
+  const storageKeys = docsInTree.map((d) => d.storage_key);
+  const activeShares: CloudDocShareRow[] = [];
+
+  for (const d of docsInTree) {
+    activeShares.push(...await getActiveSharesByTarget(tx, 'doc', d.id));
+    await tx.execute(`DELETE FROM recent_documents WHERE cloud_doc_id = $1`, [d.id]);
+    await tx.execute(`DELETE FROM cloud_doc_shares WHERE target_kind = 'doc' AND target_id = $1`, [d.id]);
+    await tx.execute(`DELETE FROM cloud_docs WHERE id = $1 AND user_id = $2`, [d.id, userId]);
+  }
+  for (const fid of orderedFolderIds) {
+    activeShares.push(...await getActiveSharesByTarget(tx, 'folder', fid));
+    await tx.execute(`DELETE FROM cloud_doc_shares WHERE target_kind = 'folder' AND target_id = $1`, [fid]);
+    await tx.execute(`DELETE FROM cloud_doc_folders WHERE id = $1 AND user_id = $2`, [fid, userId]);
+  }
+
+  return { deletedFolderIds: orderedFolderIds, storageKeys, activeShares };
+}
+
 export async function deleteCloudDocFolderTree(
   db: Database,
   userId: string,
   folderId: string,
 ): Promise<{ deletedFolderIds: string[]; storageKeys: string[] } | null> {
-  return runInTx(db, async (tx) => {
-    const folders = await tx.query<CloudDocFolderRow>(
-      `SELECT id, user_id, parent_id, name, created_at, updated_at
-       FROM cloud_doc_folders
-       WHERE user_id = $1`,
-      [userId],
-    );
-    const root = folders.find((f) => f.id === folderId);
-    if (!root) return null;
-
-    const toDelete = new Set<string>([folderId]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const f of folders) {
-        if (f.parent_id && toDelete.has(f.parent_id) && !toDelete.has(f.id)) {
-          toDelete.add(f.id);
-          changed = true;
-        }
-      }
-    }
-
-    const folderIds = [...toDelete];
-    const docs = await tx.query<{ id: string; folder_id: string | null; storage_key: string }>(
-      `SELECT id, folder_id, storage_key FROM cloud_docs WHERE user_id = $1`,
-      [userId],
-    );
-    const docsInTree = docs.filter((d) => d.folder_id && toDelete.has(d.folder_id));
-    const storageKeys = docsInTree.map((d) => d.storage_key);
-
-    for (const d of docsInTree) {
-      await tx.execute(`DELETE FROM recent_documents WHERE cloud_doc_id = $1`, [d.id]);
-      await tx.execute(`DELETE FROM cloud_doc_shares WHERE target_kind = 'doc' AND target_id = $1`, [d.id]);
-      await tx.execute(`DELETE FROM cloud_docs WHERE id = $1 AND user_id = $2`, [d.id, userId]);
-    }
-    for (const fid of folderIds) {
-      await tx.execute(`DELETE FROM cloud_doc_shares WHERE target_kind = 'folder' AND target_id = $1`, [fid]);
-      await tx.execute(`DELETE FROM cloud_doc_folders WHERE id = $1 AND user_id = $2`, [fid, userId]);
-    }
-
-    return { deletedFolderIds: folderIds, storageKeys };
-  });
+  const res = await runInTx(db, (tx) => deleteCloudDocFolderTreeInTx(tx, userId, folderId));
+  return res ? { deletedFolderIds: res.deletedFolderIds, storageKeys: res.storageKeys } : null;
 }
 
 // ── Cloud Docs ────────────────────────────────────────────────────────────────
@@ -725,19 +780,32 @@ export async function touchCloudDocOpened(
   );
 }
 
+export interface DeletedCloudDocRecordResult {
+  doc: CloudDocRow;
+  activeShares: CloudDocShareRow[];
+}
+
+export async function deleteCloudDocRecordInTx(
+  tx: Database,
+  docId: string,
+  userId: string,
+): Promise<DeletedCloudDocRecordResult | null> {
+  const existing = await getCloudDocByIdForUpdate(tx, docId);
+  if (!existing || existing.user_id !== userId) return null;
+  const activeShares = await getActiveSharesByTarget(tx, 'doc', docId);
+  await tx.execute(`DELETE FROM recent_documents WHERE cloud_doc_id = $1`, [docId]);
+  await tx.execute(`DELETE FROM cloud_doc_shares WHERE target_kind = 'doc' AND target_id = $1`, [docId]);
+  await tx.execute(`DELETE FROM cloud_docs WHERE id = $1 AND user_id = $2`, [docId, userId]);
+  return { doc: existing, activeShares };
+}
+
 export async function deleteCloudDocRecord(
   db: Database,
   docId: string,
   userId: string,
 ): Promise<CloudDocRow | null> {
-  return runInTx(db, async (tx) => {
-    const existing = await getCloudDocById(tx, docId, userId);
-    if (!existing) return null;
-    await tx.execute(`DELETE FROM recent_documents WHERE cloud_doc_id = $1`, [docId]);
-    await tx.execute(`DELETE FROM cloud_doc_shares WHERE target_kind = 'doc' AND target_id = $1`, [docId]);
-    await tx.execute(`DELETE FROM cloud_docs WHERE id = $1 AND user_id = $2`, [docId, userId]);
-    return existing;
-  });
+  const res = await runInTx(db, (tx) => deleteCloudDocRecordInTx(tx, docId, userId));
+  return res?.doc ?? null;
 }
 
 // ── Recent Documents ──────────────────────────────────────────────────────────
@@ -1066,7 +1134,14 @@ export async function listCloudDocSharesForTarget(
   return records;
 }
 
-export async function upsertCloudDocShare(
+export interface CloudDocShareUpsertMutationResult {
+  share: CloudDocShareRecord;
+  changeKind: 'grant' | 'update' | null;
+  previousRole: CloudDocShareRole | null;
+  previousAllowDownload: boolean | null;
+}
+
+export async function upsertCloudDocShareWithChange(
   db: Database,
   params: {
     targetKind: CloudDocShareTargetKind;
@@ -1078,7 +1153,7 @@ export async function upsertCloudDocShare(
     allowDownload: boolean;
     createdBy: string;
   },
-): Promise<CloudDocShareRecord> {
+): Promise<CloudDocShareUpsertMutationResult> {
   const now = Date.now();
   const targetTeamId = params.shareMode === 'team' ? (params.targetTeamId ?? null) : null;
   const targetUserId = params.shareMode === 'user' ? (params.targetUserId ?? null) : null;
@@ -1100,8 +1175,20 @@ export async function upsertCloudDocShare(
       );
 
   let shareId: string;
+  let changeKind: 'grant' | 'update' | null;
+  let previousRole: CloudDocShareRole | null = null;
+  let previousAllowDownload: boolean | null = null;
+
   if (existing) {
     shareId = existing.id;
+    previousRole = existing.role;
+    previousAllowDownload = Boolean(existing.allow_download);
+    // Preserve OSS upsert semantics (always refresh updated_at on repeat POST) while
+    // suppressing onCloudDocShareChangedInTx when role and allowDownload are both unchanged.
+    changeKind =
+      previousRole === params.role && previousAllowDownload === params.allowDownload
+        ? null
+        : 'update';
     await db.execute(
       `UPDATE cloud_doc_shares
        SET role = $1, allow_download = $2, updated_at = $3
@@ -1109,6 +1196,7 @@ export async function upsertCloudDocShare(
       [params.role, params.allowDownload, now, shareId],
     );
   } else {
+    changeKind = 'grant';
     shareId = `cds_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     await db.execute(
       `INSERT INTO cloud_doc_shares (
@@ -1136,7 +1224,29 @@ export async function upsertCloudDocShare(
   if (!found) {
     throw new Error('Failed to load saved cloud_doc_share');
   }
-  return found;
+  return {
+    share: found,
+    changeKind,
+    previousRole,
+    previousAllowDownload,
+  };
+}
+
+export async function upsertCloudDocShare(
+  db: Database,
+  params: {
+    targetKind: CloudDocShareTargetKind;
+    targetId: string;
+    shareMode: CloudDocShareMode;
+    targetTeamId?: string | null;
+    targetUserId?: string | null;
+    role: CloudDocShareRole;
+    allowDownload: boolean;
+    createdBy: string;
+  },
+): Promise<CloudDocShareRecord> {
+  const result = await upsertCloudDocShareWithChange(db, params);
+  return result.share;
 }
 
 export async function getCloudDocShareById(

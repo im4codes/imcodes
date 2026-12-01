@@ -88,8 +88,8 @@ import {
   commitCloudDocContent,
   commitCloudDocContentWithLeaseInTx,
   createCloudDocFolder,
-  deleteCloudDocFolderTree,
-  deleteCloudDocRecord,
+  deleteCloudDocFolderTreeInTx,
+  deleteCloudDocRecordInTx,
   deleteLegacyNullRoomSessionsByKeyInTx,
   deleteRecentDocument,
   findCloudDocLiveOpByIdempotencyKey,
@@ -99,6 +99,7 @@ import {
   getCloudDocByIdForUpdate,
   getCloudDocEditorSessionById,
   getCloudDocFolderById,
+  getCloudDocFolderByIdForUpdate,
   getCloudDocShareById,
   insertCloudDoc,
   insertPendingCloudDocLiveOp,
@@ -132,7 +133,7 @@ import {
   updateCloudDocFolder,
   updateCloudDocMetadata,
   upsertCloudDocEditorSession,
-  upsertCloudDocShare,
+  upsertCloudDocShareWithChange,
   upsertRecentDocument,
   verifyAndActivateCloudDocEditorSession,
 } from '../db/cloud-docs.js';
@@ -157,6 +158,7 @@ import {
   type CloudDocDocStateResponse,
   type CloudDocEditMode,
   type CloudDocOpsResponse,
+  type CloudDocTeamOption,
   type RecentDocumentAccessReason,
   type RecentDocumentItem,
   extractCloudDocAiSummary,
@@ -196,6 +198,51 @@ class CloudDocShareRouteAbortError extends Error {
     super(code);
     this.name = 'CloudDocShareRouteAbortError';
   }
+}
+
+/**
+ * Unified candidate-team eligibility resolver shared by both `GET /cloud-docs/teams`
+ * and `POST /cloud-docs/shares` (`shareMode === 'team'`).
+ *
+ * Boundary: ensures list and write endpoints evaluate the exact same candidate team set
+ * without calling mutating hooks on read. Write-time 403/409 policy enforcement stays
+ * independently owned by `plugin.authorizeCloudDocShareInTx` inside the mutation tx.
+ */
+async function listShareableTeams(db: Database, userId: string): Promise<CloudDocTeamOption[]> {
+  const directTeams = await listUserTeamsForCloudDocs(db, userId);
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.resolveCloudDocShareableTeams) {
+    return directTeams;
+  }
+  const pluginTeams = await plugin.resolveCloudDocShareableTeams(db, userId);
+  if (!pluginTeams) {
+    return directTeams;
+  }
+  const merged = new Map<string, CloudDocTeamOption>();
+  for (const team of directTeams) {
+    merged.set(team.id, team);
+  }
+  for (const team of pluginTeams) {
+    const id = typeof team?.id === 'string' ? team.id.trim() : '';
+    if (!id || merged.has(id)) continue;
+    merged.set(id, {
+      id,
+      name: typeof team.name === 'string' && team.name.trim() ? team.name : id,
+      role: typeof team.role === 'string' && team.role.trim() ? team.role : 'member',
+    });
+  }
+  return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function toShareTxErrorResponse(c: RouteContext, err: unknown): Response | null {
+  const guardErr = isEnterpriseSchemaGuardHttpError(err);
+  if (guardErr) {
+    return c.json({ error: guardErr.code }, guardErr.status);
+  }
+  if (err instanceof CloudDocShareRouteAbortError) {
+    return c.json({ error: err.code }, err.status);
+  }
+  return null;
 }
 
 export interface CloudDocOnlyOfficeTokenClaims {
@@ -981,7 +1028,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
 
-    const teams = await listUserTeamsForCloudDocs(c.env.DB, auth.userId);
+    const teams = await listShareableTeams(c.env.DB, auth.userId);
     return c.json({ teams });
   });
 
@@ -1059,14 +1106,16 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
         if (targetKind === 'doc') {
-          const owned = await getCloudDocById(tx, targetId, auth.userId);
-          if (!owned) {
-            const anyDoc = await getCloudDocById(tx, targetId);
-            throw new CloudDocShareRouteAbortError(anyDoc ? 403 : 404, anyDoc ? 'forbidden' : 'not_found');
+          const doc = await getCloudDocByIdForUpdate(tx, targetId);
+          if (!doc) {
+            throw new CloudDocShareRouteAbortError(404, 'not_found');
+          }
+          if (doc.user_id !== auth.userId) {
+            throw new CloudDocShareRouteAbortError(403, 'forbidden');
           }
         } else {
-          const owned = await getCloudDocFolderById(tx, auth.userId, targetId);
-          if (!owned) {
+          const folder = await getCloudDocFolderByIdForUpdate(tx, targetId);
+          if (!folder || folder.user_id !== auth.userId) {
             const access = await resolveCloudDocFolderAccess(tx, targetId, auth.userId);
             throw new CloudDocShareRouteAbortError(access.allowed ? 403 : 404, access.allowed ? 'forbidden' : 'folder_not_found');
           }
@@ -1078,7 +1127,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         if (shareMode === 'team') {
           const teamId = body.targetTeamId?.trim() || '';
           if (!teamId) throw new CloudDocShareRouteAbortError(400, 'team_id_required');
-          const userTeams = await listUserTeamsForCloudDocs(tx, auth.userId);
+          const userTeams = await listShareableTeams(tx, auth.userId);
           if (!userTeams.some((t) => t.id === teamId)) {
             throw new CloudDocShareRouteAbortError(403, 'forbidden');
           }
@@ -1126,7 +1175,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           }
         }
 
-        return upsertCloudDocShare(tx, {
+        const mutation = await upsertCloudDocShareWithChange(tx, {
           targetKind,
           targetId,
           shareMode,
@@ -1136,16 +1185,28 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           allowDownload,
           createdBy: auth.userId,
         });
+        if (mutation.changeKind !== null && plugin?.onCloudDocShareChangedInTx) {
+          await plugin.onCloudDocShareChangedInTx(tx, {
+            changeKind: mutation.changeKind,
+            actorUserId: auth.userId,
+            targetKind,
+            targetId,
+            shareId: mutation.share.id,
+            shareMode,
+            targetTeamId: resolvedTeamId,
+            targetUserId: resolvedUserId,
+            previousRole: mutation.previousRole,
+            newRole: role,
+            previousAllowDownload: mutation.previousAllowDownload,
+            newAllowDownload: allowDownload,
+          });
+        }
+        return mutation.share;
       });
       return c.json({ share }, 201);
     } catch (err) {
-      const guardErr = isEnterpriseSchemaGuardHttpError(err);
-      if (guardErr) {
-        return c.json({ error: guardErr.code }, guardErr.status);
-      }
-      if (err instanceof CloudDocShareRouteAbortError) {
-        return c.json({ error: err.code }, err.status);
-      }
+      const handled = toShareTxErrorResponse(c, err);
+      if (handled) return handled;
       throw err;
     }
   });
@@ -1155,23 +1216,61 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (auth instanceof Response) return auth;
 
     const shareId = c.req.param('shareId');
-    const revoked = await revokeCloudDocShare(c.env.DB, {
-      shareId,
-      createdBy: auth.userId,
-    });
-    if (!revoked) {
-      const existingShare = await getCloudDocShareById(c.env.DB, shareId);
-      if (existingShare && existingShare.revoked_at === null) {
-        const targetAccess = existingShare.target_kind === 'doc'
-          ? await resolveCloudDocAccess(c.env.DB, existingShare.target_id, auth.userId)
-          : await resolveCloudDocFolderAccess(c.env.DB, existingShare.target_id, auth.userId);
-        if (targetAccess.allowed) {
-          return c.json({ error: 'forbidden' }, 403);
+    const plugin = getLoadedEnterpriseServerPlugin();
+    try {
+      await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
+
+        const initialShare = await getCloudDocShareById(tx, shareId);
+        if (!initialShare) {
+          throw new CloudDocShareRouteAbortError(404, 'not_found');
         }
-      }
-      return c.json({ error: 'not_found' }, 404);
+        // Preserve parent-before-share lock ordering to serialize concurrent share mutations on the same doc/folder.
+        if (initialShare.target_kind === 'doc') {
+          await getCloudDocByIdForUpdate(tx, initialShare.target_id);
+        } else {
+          await getCloudDocFolderByIdForUpdate(tx, initialShare.target_id);
+        }
+
+        const existingShare = await getCloudDocShareById(tx, shareId);
+        if (!existingShare || existingShare.revoked_at !== null) {
+          throw new CloudDocShareRouteAbortError(404, 'not_found');
+        }
+
+        const revoked = await revokeCloudDocShare(tx, {
+          shareId,
+          createdBy: auth.userId,
+        });
+        if (!revoked) {
+          const targetAccess = existingShare.target_kind === 'doc'
+            ? await resolveCloudDocAccess(tx, existingShare.target_id, auth.userId)
+            : await resolveCloudDocFolderAccess(tx, existingShare.target_id, auth.userId);
+          throw new CloudDocShareRouteAbortError(targetAccess.allowed ? 403 : 404, targetAccess.allowed ? 'forbidden' : 'not_found');
+        }
+
+        if (plugin?.onCloudDocShareChangedInTx) {
+          await plugin.onCloudDocShareChangedInTx(tx, {
+            changeKind: 'revoke',
+            actorUserId: auth.userId,
+            targetKind: existingShare.target_kind,
+            targetId: existingShare.target_id,
+            shareId: existingShare.id,
+            shareMode: existingShare.share_mode,
+            targetTeamId: existingShare.target_team_id,
+            targetUserId: existingShare.target_user_id,
+            previousRole: existingShare.role,
+            newRole: null,
+            previousAllowDownload: Boolean(existingShare.allow_download),
+            newAllowDownload: null,
+          });
+        }
+      });
+      return c.json({ ok: true });
+    } catch (err) {
+      const handled = toShareTxErrorResponse(c, err);
+      if (handled) return handled;
+      throw err;
     }
-    return c.json({ ok: true });
   });
 
   // ── Cloud Docs: Folder CRUD ─────────────────────────────────────────────────
@@ -1287,16 +1386,47 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (auth instanceof Response) return auth;
 
     const folderId = c.req.param('id');
-    const folderAccess = await resolveCloudDocFolderAccess(c.env.DB, folderId, auth.userId);
-    if (!folderAccess.allowed) return c.json({ error: 'folder_not_found' }, 404);
-    if (!folderAccess.isOwner) return c.json({ error: 'forbidden' }, 403);
+    const plugin = getLoadedEnterpriseServerPlugin();
+    try {
+      const deleted = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
-    const deleted = await deleteCloudDocFolderTree(c.env.DB, auth.userId, folderId);
-    if (!deleted) return c.json({ error: 'folder_not_found' }, 404);
+        const folderAccess = await resolveCloudDocFolderAccess(tx, folderId, auth.userId);
+        if (!folderAccess.allowed) throw new CloudDocShareRouteAbortError(404, 'folder_not_found');
+        if (!folderAccess.isOwner) throw new CloudDocShareRouteAbortError(403, 'forbidden');
 
-    // Best-effort blob cleanup strictly after DB delete commits
-    await Promise.all(deleted.storageKeys.map((key) => storage.delete(key).catch(() => {})));
-    return c.json({ ok: true, deletedFolderIds: deleted.deletedFolderIds });
+        const res = await deleteCloudDocFolderTreeInTx(tx, auth.userId, folderId);
+        if (!res) throw new CloudDocShareRouteAbortError(404, 'folder_not_found');
+
+        if (plugin?.onCloudDocShareChangedInTx) {
+          for (const share of res.activeShares) {
+            await plugin.onCloudDocShareChangedInTx(tx, {
+              changeKind: 'folder_delete',
+              actorUserId: auth.userId,
+              targetKind: share.target_kind,
+              targetId: share.target_id,
+              shareId: share.id,
+              shareMode: share.share_mode,
+              targetTeamId: share.target_team_id,
+              targetUserId: share.target_user_id,
+              previousRole: share.role,
+              newRole: null,
+              previousAllowDownload: Boolean(share.allow_download),
+              newAllowDownload: null,
+            });
+          }
+        }
+        return res;
+      });
+
+      // Best-effort blob cleanup strictly after DB delete commits
+      await Promise.all(deleted.storageKeys.map((key) => storage.delete(key).catch(() => {})));
+      return c.json({ ok: true, deletedFolderIds: deleted.deletedFolderIds });
+    } catch (err) {
+      const handled = toShareTxErrorResponse(c, err);
+      if (handled) return handled;
+      throw err;
+    }
   });
 
   // ── Cloud Docs: Create blank / initial-content document ─────────────────────
@@ -4430,15 +4560,45 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (auth instanceof Response) return auth;
 
     const docId = c.req.param('id');
-    const deleted = await deleteCloudDocRecord(c.env.DB, docId, auth.userId);
-    if (!deleted) {
-      const access = await resolveCloudDocAccess(c.env.DB, docId, auth.userId);
-      if (access.allowed) return c.json({ error: 'forbidden' }, 403);
-      return c.json({ error: 'not_found' }, 404);
-    }
+    const plugin = getLoadedEnterpriseServerPlugin();
+    try {
+      const deleted = await withEnterpriseGuardedTransaction(c.env.DB, async (tx) => {
+        await assertEnterpriseSchemaGuardInTx(tx, plugin);
 
-    await storage.delete(deleted.storage_key).catch(() => {});
-    return c.json({ ok: true });
+        const res = await deleteCloudDocRecordInTx(tx, docId, auth.userId);
+        if (!res) {
+          const access = await resolveCloudDocAccess(tx, docId, auth.userId);
+          throw new CloudDocShareRouteAbortError(access.allowed ? 403 : 404, access.allowed ? 'forbidden' : 'not_found');
+        }
+
+        if (plugin?.onCloudDocShareChangedInTx) {
+          for (const share of res.activeShares) {
+            await plugin.onCloudDocShareChangedInTx(tx, {
+              changeKind: 'doc_delete',
+              actorUserId: auth.userId,
+              targetKind: 'doc',
+              targetId: docId,
+              shareId: share.id,
+              shareMode: share.share_mode,
+              targetTeamId: share.target_team_id,
+              targetUserId: share.target_user_id,
+              previousRole: share.role,
+              newRole: null,
+              previousAllowDownload: Boolean(share.allow_download),
+              newAllowDownload: null,
+            });
+          }
+        }
+        return res.doc;
+      });
+
+      await storage.delete(deleted.storage_key).catch(() => {});
+      return c.json({ ok: true });
+    } catch (err) {
+      const handled = toShareTxErrorResponse(c, err);
+      if (handled) return handled;
+      throw err;
+    }
   });
 
   // ── Recent Documents: List with real-time per-server & per-doc access ──────

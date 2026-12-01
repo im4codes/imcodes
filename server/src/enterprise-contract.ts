@@ -3,6 +3,11 @@ import type { Env } from './env.js';
 import type { Database } from './db/client.js';
 import type { DbUser } from './db/queries.js';
 import type { EnterpriseUserSummary } from '../../shared/enterprise-contract.js';
+import type {
+  CloudDocShareMode,
+  CloudDocShareRole,
+  CloudDocShareTargetKind,
+} from '../../shared/cloud-docs.js';
 
 export type EnterpriseTeamMutationAction =
   | 'rename'
@@ -44,6 +49,28 @@ export interface EnterpriseCloudDocShareTxContext {
   shareMode: 'team' | 'user';
   targetTeamId: string | null;
   targetUserId: string | null;
+}
+
+export type EnterpriseCloudDocShareChangeKind =
+  | 'grant'
+  | 'update'
+  | 'revoke'
+  | 'doc_delete'
+  | 'folder_delete';
+
+export interface EnterpriseCloudDocShareChangeContext {
+  changeKind: EnterpriseCloudDocShareChangeKind;
+  actorUserId: string;
+  targetKind: CloudDocShareTargetKind;
+  targetId: string;
+  shareId: string;
+  shareMode: CloudDocShareMode;
+  targetTeamId: string | null;
+  targetUserId: string | null;
+  previousRole: CloudDocShareRole | null;
+  newRole: CloudDocShareRole | null;
+  previousAllowDownload: boolean | null;
+  newAllowDownload: boolean | null;
 }
 
 export type EnterpriseMutationDispatchResult =
@@ -239,6 +266,29 @@ export interface EnterpriseServerPlugin {
     tx: Database,
     ctx: EnterpriseCloudDocShareTxContext,
   ) => Promise<{ allowed: true } | { allowed: false; status: 403 | 409; error: string }>;
+  /**
+   * Optional extension returning candidate shareable teams for Cloud Docs
+   * (merged unconditionally with direct team memberships). Return `null`/`undefined`
+   * when unmanaged so default OSS behavior applies unchanged.
+   *
+   * Boundary: governs shared candidate-team eligibility parity across list and write
+   * endpoints only; independent write-time 403/409 policy decisions remain owned by
+   * `authorizeCloudDocShareInTx`.
+   */
+  resolveCloudDocShareableTeams?: (
+    db: Database,
+    userId: string,
+    docId?: string,
+  ) => Promise<EnrichedTeamItem[] | null>;
+  /**
+   * Optional hook invoked inside the Cloud Docs share-mutation transaction after a share
+   * grant, role/download update, revoke, or shared target deletion. Throwing aborts and
+   * rolls back the share mutation transaction.
+   */
+  onCloudDocShareChangedInTx?: (
+    tx: Database,
+    change: EnterpriseCloudDocShareChangeContext,
+  ) => Promise<void>;
   canUseExternalAuth?: (db: Database, userId: string) => Promise<boolean>;
   canUserSelfDelete?: (db: Database, userId: string) => Promise<boolean>;
   resolveEffectiveTeamMemberships?: (db: Database, userId: string) => Promise<EffectiveTeamMembership[]>;
@@ -275,7 +325,6 @@ export interface EnterpriseServerPlugin {
       reason: string;
     },
   ) => Promise<EnterpriseSharedContextAclInvalidationTarget | null>;
-  resolveCloudDocShareableTeams?: (db: Database, userId: string) => Promise<EnrichedTeamItem[]>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 
