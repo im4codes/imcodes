@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import type { MachineListItem } from '../../src/api/machines.js';
 
 let mockState: {
@@ -134,5 +135,47 @@ describe('MobileRemoteDesktopMenuList', () => {
     fireEvent.click(screen.getByTestId('mobile-remote-menu-group-t1'));
     expect(screen.getByTestId('mobile-remote-node-shared')).toBeTruthy();
     expect(screen.getByTestId('mobile-remote-node-own')).toBeTruthy();
+  });
+
+  it('shows Updating / Restarting only within the reconnect window and reverts to Offline once expired', () => {
+    const now = Date.now();
+    const activeUpgrading = makeMachine({
+      serverId: 'm-upg-live',
+      displayName: 'Upgrading Mac',
+      online: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - 30_000,
+    });
+    const staleUpgrading = makeMachine({
+      serverId: 'm-upg-stale',
+      displayName: 'Dead Mac',
+      online: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+    });
+    const activeWref = makeMachine({
+      serverId: 'm-wref-live',
+      displayName: 'Refreshing Win',
+      online: false,
+      workerRefresh: { attemptId: 'att-1', phase: 'started', recordedAt: now - 30_000 },
+    });
+    const staleWref = makeMachine({
+      serverId: 'm-wref-stale',
+      displayName: 'Stale Win',
+      online: false,
+      workerRefresh: {
+        attemptId: 'att-2',
+        phase: 'started',
+        recordedAt: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+      },
+    });
+    mockState.machines = [activeUpgrading, staleUpgrading, activeWref, staleWref];
+
+    render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} />);
+
+    expect(screen.getByTestId('mobile-remote-node-m-upg-live').getAttribute('title')).toBe('Updating / Restarting…');
+    expect(screen.getByTestId('mobile-remote-node-m-wref-live').getAttribute('title')).toBe('Updating / Restarting…');
+    expect(screen.getByTestId('mobile-remote-node-m-upg-stale').getAttribute('title')).toBe('Offline');
+    expect(screen.getByTestId('mobile-remote-node-m-wref-stale').getAttribute('title')).toBe('Offline');
   });
 });

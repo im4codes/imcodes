@@ -17,6 +17,7 @@ import {
 } from '@shared/controlled-node-abi.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
+import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import { installClipboardStub, removeClipboardStub } from './support/clipboard-stub.js';
 import { stubDisplayMode } from './support/display-mode.js';
 import { RemoteDesktopWindowBlockedNotice } from '../src/components/RemoteDesktopWindowBlockedNotice.js';
@@ -2241,16 +2242,47 @@ it('keeps explicit initialTab install after delayed machine load even when initi
   });
 });
 
-it('shows upgrading status instead of plain offline during self-upgrade or worker install restart', async () => {
+it('shows upgrading status instead of plain offline during reconnect window, expires when stale, and lets newer list state override stale push events', async () => {
+  const now = Date.now();
   machines = [
-    machine({ serverId: 'srv-upg', displayName: 'Upgrading Node', online: false, updateAvailable: false, upgradeStatus: 'upgrading' }),
-    machine({ serverId: 'srv-wref', displayName: 'Worker Refresh Node', online: false, workerRefresh: { phase: 'started', recordedAt: 100 } }),
+    machine({
+      serverId: 'srv-upg',
+      displayName: 'Upgrading Node',
+      online: false,
+      updateAvailable: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - 30_000,
+    }),
+    machine({
+      serverId: 'srv-wref',
+      displayName: 'Worker Refresh Node',
+      online: false,
+      workerRefresh: { attemptId: 'att-wref-1', phase: 'started', recordedAt: now - 30_000 },
+    }),
+    machine({
+      serverId: 'srv-stale-upg',
+      displayName: 'Stale Upgrading Node',
+      online: false,
+      updateAvailable: false,
+      upgradeStatus: 'upgrading',
+      lastSeenMs: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+    }),
+    machine({
+      serverId: 'srv-stale-wref',
+      displayName: 'Stale Refresh Node',
+      online: false,
+      workerRefresh: {
+        attemptId: 'att-wref-stale',
+        phase: 'started',
+        recordedAt: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+      },
+    }),
     machine({ serverId: 'srv-off', displayName: 'Offline Node', online: false }),
   ];
   machinesLoaded = true;
   const view = render(<ControlledNodesPanel />);
   await waitFor(() => {
-    expect(view.container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(3);
+    expect(view.container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(5);
   });
   const rows = [...view.container.querySelectorAll('.controlled-nodes-machine-row')];
   expect(rows[0]!.className).toContain('is-upgrading');
@@ -2260,6 +2292,84 @@ it('shows upgrading status instead of plain offline during self-upgrade or worke
   expect(rows[1]!.className).toContain('is-upgrading');
   expect(rows[1]!.querySelector('.controlled-nodes-status.upgrading')?.textContent).toContain('controlled_nodes.status_upgrading');
 
+  // Expired reconnect window converges permanently offline nodes back to plain offline.
   expect(rows[2]!.className).not.toContain('is-upgrading');
   expect(rows[2]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  expect(rows[2]!.textContent).not.toContain('controlled_nodes.upgrade_status_upgrading');
+
+  expect(rows[3]!.className).not.toContain('is-upgrading');
+  expect(rows[3]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+
+  expect(rows[4]!.className).not.toContain('is-upgrading');
+  expect(rows[4]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+
+  // A live WS 'started' push updates srv-off to upgrading within the window, then a newer terminal
+  // list item overrides the cached push even without another WS event (and late stale started cannot revert it).
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('controlled-node-worker-refresh-status', {
+      detail: {
+        serverId: 'srv-off',
+        attemptId: 'att-push-1',
+        phase: 'started',
+        recordedAt: now - 10_000,
+      },
+    }));
+  });
+  await waitFor(() => {
+    expect(view.container.querySelectorAll('.controlled-nodes-machine-row')[4]!.querySelector('.controlled-nodes-status.upgrading')).toBeTruthy();
+  });
+
+  machines = machines.map((item) => item.serverId === 'srv-off'
+    ? {
+        ...item,
+        workerRefresh: {
+          attemptId: 'att-push-1',
+          phase: 'failed',
+          reason: 'worker_checksum_mismatch',
+          recordedAt: now - 5_000,
+        },
+      }
+    : item);
+  view.rerender(<ControlledNodesPanel />);
+  await waitFor(() => {
+    const offRow = view.container.querySelectorAll('.controlled-nodes-machine-row')[4]!;
+    expect(offRow.className).not.toContain('is-upgrading');
+    expect(offRow.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  });
+
+  // Late arriving older 'started' push must not clobber the newer terminal phase.
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('controlled-node-worker-refresh-status', {
+      detail: {
+        serverId: 'srv-off',
+        attemptId: 'att-push-1',
+        phase: 'started',
+        recordedAt: now - 8_000,
+      },
+    }));
+  });
+  const offRowAfterLatePush = view.container.querySelectorAll('.controlled-nodes-machine-row')[4]!;
+  expect(offRowAfterLatePush.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+
+  // Authoritative newer server upgrade terminal status supersedes recent lastSeenMs.
+  getMachineUpgradeStatus.mockImplementationOnce(async () => ({
+    currentVersion: '2026.4.904-dev.876',
+    latestVersion: '2026.4.905-dev.877',
+    upgrade: {
+      upgradeId: 'upgrade-term',
+      targetVersion: '2026.4.905-dev.877',
+      source: 'manual' as const,
+      status: 'terminal_blocked' as const,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+      lastSentAt: now - 10_000,
+    },
+  }));
+  machines = machines.map((item) => ({ ...item }));
+  view.rerender(<ControlledNodesPanel />);
+  await waitFor(() => {
+    const firstRow = view.container.querySelectorAll('.controlled-nodes-machine-row')[0]!;
+    expect(firstRow.className).not.toContain('is-upgrading');
+    expect(firstRow.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  });
 });

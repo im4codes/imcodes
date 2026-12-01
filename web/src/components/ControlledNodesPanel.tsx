@@ -38,8 +38,11 @@ import { REMOTE_DESKTOP_CAPABILITY, REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/r
 import { CONTROLLED_NODE_OS_MAC } from '@shared/controlled-node-artifacts.js';
 import {
   canInstallRemoteDesktopWorker,
+  isControlledNodeUpgrading,
+  isControlledNodeUpgradingRestart,
   machineAccessRole,
   needsRemoteDesktopPermission,
+  resolveControlledNodeWorkerRefresh,
 } from '../controlled-node-remote-desktop.js';
 import { MACHINE_IDENTITY_UNAVAILABLE, normalizeMachineDisplayName } from '@shared/machine-reference.js';
 import { formatByteSize } from '../util/byte-size.js';
@@ -230,9 +233,8 @@ export function ControlledNodesPanel({
       const serverId = detail.serverId;
       const attemptId = detail.attemptId;
       const recordedAt = detail.recordedAt;
-      setWorkerRefreshByServerId((previous) => ({
-        ...previous,
-        [serverId]: {
+      setWorkerRefreshByServerId((previous) => {
+        const incoming: NonNullable<MachineListItem['workerRefresh']> = {
           attemptId,
           phase: detail.phase as NonNullable<MachineListItem['workerRefresh']>['phase'],
           ...(typeof detail.installedVersion === 'string' ? { installedVersion: detail.installedVersion } : {}),
@@ -240,8 +242,12 @@ export function ControlledNodesPanel({
           ...(typeof detail.artifactSha256 === 'string' ? { artifactSha256: detail.artifactSha256 } : {}),
           ...(typeof detail.reason === 'string' ? { reason: detail.reason } : {}),
           recordedAt,
-        },
-      }));
+        };
+        return {
+          ...previous,
+          [serverId]: resolveControlledNodeWorkerRefresh(incoming, previous[serverId]) ?? incoming,
+        };
+      });
     };
     window.addEventListener('controlled-node-worker-refresh-status', onWorkerRefresh);
     return () => window.removeEventListener('controlled-node-worker-refresh-status', onWorkerRefresh);
@@ -772,7 +778,7 @@ export function ControlledNodesPanel({
 
   const renderControlPanel = (machine: MachineListItem) => {
     const upgrade = upgradeStatusByServerId[machine.serverId];
-    const workerRefresh = workerRefreshByServerId[machine.serverId] ?? machine.workerRefresh;
+    const workerRefresh = resolveControlledNodeWorkerRefresh(machine.workerRefresh, workerRefreshByServerId[machine.serverId]);
     const connection = connectionSummaries.find((item) => item.serverId === machine.serverId);
     const status = upgrade?.upgrade?.status;
     const actionable = machineAccessRole(machine) !== 'viewer' && machine.online;
@@ -893,8 +899,15 @@ export function ControlledNodesPanel({
   };
 
   const renderUpgradeAction = (machine: MachineListItem, inMobileMenu: boolean) => {
-    if ((!machine.updateAvailable && machine.upgradeStatus !== 'upgrading') || machineAccessRole(machine) === 'viewer') return null;
-    const status = machine.upgradeStatus;
+    const upgradingActive = machine.upgradeStatus === 'upgrading'
+      && isControlledNodeUpgrading(
+        { ...machine, workerRefresh: undefined },
+        { serverUpgrade: upgradeStatusByServerId[machine.serverId]?.upgrade },
+      );
+    const status = machine.upgradeStatus === 'upgrading' && !upgradingActive
+      ? undefined
+      : machine.upgradeStatus;
+    if ((!machine.updateAvailable && status !== 'upgrading') || machineAccessRole(machine) === 'viewer') return null;
     const statusKey = status === 'upgrading'
       ? 'controlled_nodes.upgrade_status_upgrading'
       : status === 'deferred'
@@ -1158,8 +1171,10 @@ export function ControlledNodesPanel({
         )}
         <ul class="controlled-nodes-machine-list">
           {visibleMachines.map((m) => {
-            const rowWorkerRefresh = workerRefreshByServerId[m.serverId] ?? m.workerRefresh;
-            const isUpgradingRestart = !m.online && (m.upgradeStatus === 'upgrading' || rowWorkerRefresh?.phase === 'started');
+            const isUpgradingRestart = isControlledNodeUpgradingRestart(m, {
+              pushedWorkerRefresh: workerRefreshByServerId[m.serverId],
+              serverUpgrade: upgradeStatusByServerId[m.serverId]?.upgrade,
+            });
             return (
             <li key={m.serverId} class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}${isUpgradingRestart ? ' is-upgrading' : ''}`}>
               <span class="controlled-nodes-machine-rail" aria-hidden="true" />

@@ -168,6 +168,7 @@ describe('controlled-node access-role normalization', () => {
     apiFetch.mockResolvedValueOnce({
       machines: withNodeIds([{
         serverId: 'worker-refresh', refName: 'worker-refresh', online: true, execEnabled: true,
+        lastSeenMs: 999_000,
         workerRefresh: {
           attemptId: 'attempt-1234', phase: 'failed', installedVersion: '2026.9.1-dev.1',
           targetVersion: '2026.10.1-dev.2', artifactSha256: VALID_SHA256,
@@ -175,7 +176,9 @@ describe('controlled-node access-role normalization', () => {
         },
       }]),
     });
-    expect((await listControllableMachines())[0]?.workerRefresh).toEqual(expect.objectContaining({
+    const [machine] = await listControllableMachines();
+    expect(machine?.lastSeenMs).toBe(999_000);
+    expect(machine?.workerRefresh).toEqual(expect.objectContaining({
       attemptId: 'attempt-1234',
       phase: 'failed',
       installedVersion: '2026.9.1-dev.1',

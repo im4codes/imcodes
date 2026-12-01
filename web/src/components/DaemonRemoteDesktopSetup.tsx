@@ -27,6 +27,7 @@ import {
 } from '../api/machines.js';
 import {
   canInstallRemoteDesktopWorker,
+  isControlledNodeUpgrading,
   machineAccessRole,
   needsRemoteDesktopPermission,
 } from '../controlled-node-remote-desktop.js';
@@ -275,7 +276,7 @@ export function DaemonRemoteDesktopSetup({
         </>
       );
     }
-    const upgrading = node.upgradeStatus === 'upgrading' || node.workerRefresh?.phase === 'started';
+    const upgrading = isControlledNodeUpgrading(node);
     if (!node.online) {
       return (
         <p class="daemon-rd-setup-note" role={upgrading ? 'status' : undefined}>

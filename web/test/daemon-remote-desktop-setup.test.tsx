@@ -31,6 +31,7 @@ vi.mock('../src/api/machines.js', () => ({
   setMachineHostServer: vi.fn(async () => undefined),
 }));
 
+import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import { DaemonRemoteDesktopSetup } from '../src/components/DaemonRemoteDesktopSetup.js';
 import type { MachineListItem } from '../src/api/machines.js';
 
@@ -129,11 +130,12 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     expect(screen.queryByRole('button', { name: 'remote_desktop.setup_enable_exec' })).toBeNull();
   });
 
-  it('distinguishes upgrading/worker-restart from plain offline', () => {
+  it('distinguishes upgrading/worker-restart from plain offline within reconnect window and falls back once expired', () => {
+    const now = Date.now();
     const { rerender } = render(
       <DaemonRemoteDesktopSetup
         serverId="srv-1"
-        machines={[linkedNode({ online: false, upgradeStatus: 'upgrading', execEnabled: true })]}
+        machines={[linkedNode({ online: false, upgradeStatus: 'upgrading', lastSeenMs: now - 30_000, execEnabled: true })]}
         onClose={vi.fn()}
         onOpen={vi.fn()}
         onChanged={vi.fn()}
@@ -145,13 +147,31 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
     rerender(
       <DaemonRemoteDesktopSetup
         serverId="srv-1"
-        machines={[linkedNode({ online: false, execEnabled: true, workerRefresh: { phase: 'started', recordedAt: 1 } })]}
+        machines={[linkedNode({ online: false, execEnabled: true, workerRefresh: { phase: 'started', recordedAt: now - 30_000 } })]}
         onClose={vi.fn()}
         onOpen={vi.fn()}
         onChanged={vi.fn()}
       />,
     );
     expect(screen.getByText('remote_desktop.setup_node_upgrading')).toBeTruthy();
+
+    rerender(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({
+          online: false,
+          upgradeStatus: 'upgrading',
+          lastSeenMs: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+          execEnabled: true,
+          workerRefresh: { phase: 'started', recordedAt: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000 },
+        })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('remote_desktop.setup_node_offline')).toBeTruthy();
+    expect(screen.queryByText('remote_desktop.setup_node_upgrading')).toBeNull();
 
     rerender(
       <DaemonRemoteDesktopSetup

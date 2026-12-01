@@ -8,6 +8,7 @@ import {
   resolveMachineGroup,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
+import { isControlledNodeUpgradingRestart } from '../controlled-node-remote-desktop.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 
@@ -73,7 +74,7 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
           {visible.map((machine) => {
             const selectable = canOpenRemoteDesktopMachine(machine);
             const statusSymbol = machine.online ? '●' : '○';
-            const isUpgradingRestart = !machine.online && (machine.upgradeStatus === 'upgrading' || machine.workerRefresh?.phase === 'started');
+            const isUpgradingRestart = isControlledNodeUpgradingRestart(machine);
             const disabledReason = isUpgradingRestart
               ? t('controlled_nodes.status_upgrading', { defaultValue: 'Updating / Restarting…' })
               : !machine.online

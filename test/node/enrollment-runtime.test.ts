@@ -2098,6 +2098,137 @@ describe('controlled node enrollment and runtime', () => {
     runtimeUpg.stop();
   });
 
+  it('serializes DAEMON_UPGRADE behind pending Linux desktop provisioning and launches it once after provision settles', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-linux-upgrade-mutex-'));
+    temporaryDirs.push(dir);
+    const workerPath = join(dir, 'imcodes-linux-remote-desktop-worker');
+    await writeFile(workerPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const remoteDesktopWorker = new LinuxRemoteDesktopWorkerHost(() => {}, { workerPath });
+    const socket = new MockSocket();
+    let now = 10_000;
+    let displayUp = false;
+    let resolveProvision!: (value: { ok: true; user: string }) => void;
+    const provision = vi.fn(() => new Promise<{ ok: true; user: string }>((resolve) => {
+      resolveProvision = resolve;
+    }));
+    const startSelfUpgrade = vi.fn(async () => ({ ok: true as const, targetVersion: '2026.12.1', artifactSha256: 'c'.repeat(64) }));
+    const repairMissingRemoteDesktopWorker = vi.fn(async () => ({ ok: true as const, targetVersion: DAEMON_VERSION }));
+
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      remoteDesktopWorker,
+      startSelfUpgrade,
+      repairMissingRemoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayUp,
+        provisionSupported: () => true,
+        provision,
+        checkElevation: vi.fn(async () => true),
+      },
+    });
+    runtime.start();
+    socket.open();
+    await Promise.resolve();
+
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    now += 10_000;
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledOnce());
+
+    // While provision is still pending, both DAEMON_UPGRADE and extra heartbeat_acks must defer cleanly.
+    socket.emit('message', JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.DAEMON_UPGRADE,
+      targetVersion: '2026.12.1',
+    }));
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startSelfUpgrade).not.toHaveBeenCalled();
+    expect(repairMissingRemoteDesktopWorker).not.toHaveBeenCalled();
+    expect(socket.sent.map((raw) => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.ALREADY_IN_PROGRESS,
+      targetVersion: '2026.12.1',
+    }));
+
+    // Once provisioning finishes, deferred upgrade starts exactly once.
+    displayUp = true;
+    resolveProvision({ ok: true, user: 'dev' });
+    await vi.waitFor(() => expect(startSelfUpgrade).toHaveBeenCalledOnce());
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(startSelfUpgrade).toHaveBeenCalledOnce();
+    expect(repairMissingRemoteDesktopWorker).not.toHaveBeenCalled();
+    runtime.stop();
+  });
+
+  it('defers worker repair during Linux desktop provisioning and runs post-provision repair only after releasing provision flag', async () => {
+    const socket = new MockSocket();
+    let now = 10_000;
+    let provisionSettled = false;
+    let resolveProvision!: (value: { ok: true; user: string }) => void;
+    const provision = vi.fn(() => new Promise<{ ok: true; user: string }>((resolve) => {
+      resolveProvision = resolve;
+    }));
+    let sawRepairWhileProvisionActive = false;
+    const repairMissingRemoteDesktopWorker = vi.fn(async () => {
+      if (!provisionSettled) sawRepairWhileProvisionActive = true;
+      return { ok: true as const, targetVersion: DAEMON_VERSION };
+    });
+
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      remoteDesktopWorker: {
+        available: vi.fn(() => false),
+        handle: vi.fn(async () => false),
+        applyAutoUnlockSecret: vi.fn(async () => false),
+        autoUnlockConfigured: vi.fn(async () => false),
+        close: vi.fn(),
+      },
+      repairMissingRemoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => false,
+        provisionSupported: () => true,
+        provision,
+        checkElevation: vi.fn(async () => true),
+      },
+    });
+    runtime.start();
+    socket.open();
+    await Promise.resolve();
+
+    // First ack sets auth grace; trigger manual desktop install before grace elapses.
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await vi.waitFor(() => expect(provision).toHaveBeenCalledOnce());
+
+    // Even after repair auth grace passes, worker repair must NOT start while provision is in flight.
+    now += 20_000;
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(repairMissingRemoteDesktopWorker).not.toHaveBeenCalled();
+
+    // After provision finishes and clears linuxDesktopProvisionInFlight, post-provision repair runs once.
+    provisionSettled = true;
+    resolveProvision({ ok: true, user: 'dev' });
+    await vi.waitFor(() => expect(repairMissingRemoteDesktopWorker).toHaveBeenCalledOnce());
+    expect(sawRepairWhileProvisionActive).toBe(false);
+    runtime.stop();
+  });
+
   it('backs off a failed missing-worker repair and retries on a later authenticated heartbeat', async () => {
     const socket = new MockSocket();
     let now = 10_000;

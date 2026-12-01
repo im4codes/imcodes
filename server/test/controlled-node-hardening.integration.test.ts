@@ -522,7 +522,7 @@ describe('owner-scoped machine listing (DB presence)', () => {
     const list = (await mine.json() as { machines: { serverId: string; online: boolean; execEnabled: boolean; os?: string; nodeRole: string; accessRole?: string }[] }).machines;
     expect(list.length).toBe(1);
     expect(list[0].online).toBe(false); // no heartbeat yet
-    expect(list[0].execEnabled).toBe(false); // a new node does NOT execute until its owner switches execution on (migration 100)
+    expect(list[0].execEnabled).toBe(true); // newly enrolled controlled nodes default to execution enabled (migration 130)
     expect(list[0].nodeRole).toBe(NODE_ROLE.CONTROLLED);
     expect(list[0].os).toBe('linux');
     expect(list[0]).not.toHaveProperty('accessRole'); // rolling-upgrade compatibility with strict old daemons

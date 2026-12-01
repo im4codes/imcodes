@@ -102,8 +102,8 @@ describe('059 reusable controlled-node installers', () => {
   });
 });
 
-describe('100 controlled-node execution default (secure by default)', () => {
-  it('new server rows are NOT executable until their owner switches execution on; existing explicit values never change', async () => {
+describe('130 controlled-node execution default (enabled by default)', () => {
+  it('new server rows default to executable; existing explicit values and share grants never change', async () => {
     const userId = `u_${hex(4)}`;
     await createUser(db, userId);
     const defaultedId = `ctl_default_${hex(6)}`;
@@ -122,8 +122,8 @@ describe('100 controlled-node execution default (secure by default)', () => {
       );
     }
 
-    // Applying the migration again changes no row (it only sets the column default).
-    const sql = await readFile(migFile('100_machine_execute_grant_and_audit.sql'), 'utf8');
+    // Applying migration 130 again changes no row (it only sets the column default).
+    const sql = await readFile(migFile('130_controlled_node_exec_default_enabled.sql'), 'utf8');
     await db.execute(sql);
 
     const rows = await db.query<{ id: string; exec_enabled: boolean }>(
@@ -131,11 +131,11 @@ describe('100 controlled-node execution default (secure by default)', () => {
       [defaultedId, enabledId, disabledId],
     );
     expect(new Map(rows.map((row) => [row.id, row.exec_enabled]))).toEqual(new Map([
-      [defaultedId, false],
+      [defaultedId, true],
       [enabledId, true],
       [disabledId, false],
     ]));
-    // A share created before the grant existed means "no execute".
+    // A share created before or after migration 130 keeps opt-in execute default false.
     const shareColumn = await db.queryOne<{ column_default: string; is_nullable: string }>(
       `SELECT column_default, is_nullable FROM information_schema.columns WHERE table_name = 'server_shares' AND column_name = 'exec_granted'`);
     expect(shareColumn).toMatchObject({ column_default: 'false', is_nullable: 'NO' });

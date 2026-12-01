@@ -275,6 +275,23 @@ export function controlledNodeUpgradeStaggerMs(serverId: string): number {
 /** Controlled-node handoff watchdog window after scheduling an upgrade task. */
 export const CONTROLLED_NODE_UPGRADE_HANDOFF_TIMEOUT_MS = 60_000;
 
+/**
+ * Bounded offline grace window for keeping a controlled node in its transient
+ * "Updating / Restarting…" indicator after `upgrading` or `worker_refresh`
+ * `started` before converging back to plain offline.
+ */
+export const CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS = 5 * 60_000;
+
+export function isWithinControlledNodeReconnectWindow(
+  observedAtMs: number | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  return typeof observedAtMs === 'number'
+    && Number.isFinite(observedAtMs)
+    && observedAtMs > 0
+    && nowMs - observedAtMs <= CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS;
+}
+
 export const CONTROLLED_NODE_UPGRADE_STATUS = {
   CURRENT: 'current',
   AVAILABLE: 'available',

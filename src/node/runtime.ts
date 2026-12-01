@@ -1463,8 +1463,9 @@ export function createControlledNodeRuntime(
   };
   const linuxDesktopInstallable = (): boolean => linuxDesktopMissing && linuxDesktop.provisionSupported();
   const provisionLinuxDesktop = async (): Promise<void> => {
-    if (headlessProfile || linuxDesktopProvisionInFlight) return;
+    if (headlessProfile || linuxDesktopProvisionInFlight || upgradeInFlight) return;
     linuxDesktopProvisionInFlight = true;
+    let needsPostProvisionWorkerRepair = false;
     logger.info('installing a basic desktop environment for remote desktop on this headless Linux box');
     try {
       const result = await linuxDesktop.provision();
@@ -1486,7 +1487,7 @@ export function createControlledNodeRuntime(
             logger.warn({ err: error }, 'failed to start worker after desktop provision');
           }
         } else if (!remoteDesktopWorker.available()) {
-          repairMissingRemoteDesktopWorker(true);
+          needsPostProvisionWorkerRepair = true;
         }
       } else {
         logger.warn({ reason: result.reason, detail: result.detail }, 'basic desktop environment install failed');
@@ -1500,6 +1501,13 @@ export function createControlledNodeRuntime(
       // desktop; one that did not keeps offering the (idempotent) install.
       refreshRemoteDesktopCapabilityState();
       republishCapabilitiesIfChanged();
+      // Replay any daemon upgrade deferred while desktop install held the gate
+      // BEFORE attempting same-version worker repair, so we do not launch two
+      // overlapping self-upgrade tasks after provisioning completes.
+      checkDeferredDaemonUpgrade();
+      if (needsPostProvisionWorkerRepair) {
+        repairMissingRemoteDesktopWorker(true);
+      }
     }
   };
   autoProvisionLinuxDesktopIfReady = (): boolean => {
@@ -1518,7 +1526,7 @@ export function createControlledNodeRuntime(
     return true;
   };
   const repairMissingRemoteDesktopWorker = (force = false) => {
-    if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || remoteDesktopWorkerBusy()) return false;
+    if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || linuxDesktopProvisionInFlight || remoteDesktopWorkerBusy()) return false;
     const now = options.now?.() ?? Date.now();
     if (!force && (remoteDesktopWorkerRepairEligibleAt === null
       || now < remoteDesktopWorkerRepairEligibleAt)) return false;
@@ -1561,7 +1569,7 @@ export function createControlledNodeRuntime(
   const refreshRemoteDesktopWorkerIfDue = (force = false): boolean => {
     if (platform !== 'win32' && platform !== 'linux') return false;
     if (arch !== 'x64' || !remoteDesktopFeatureEnabled || !remoteDesktopWorkerAvailable) return false;
-    if (remoteDesktopWorkerRefreshInFlight || upgradeInFlight) return false;
+    if (remoteDesktopWorkerRefreshInFlight || upgradeInFlight || linuxDesktopProvisionInFlight) return false;
     const now = options.now?.() ?? Date.now();
     if (!force && (remoteDesktopWorkerRepairEligibleAt === null
       || now < remoteDesktopWorkerRepairEligibleAt
@@ -1702,7 +1710,7 @@ export function createControlledNodeRuntime(
     return true;
   };
   const startDeferredDaemonUpgrade = (targetVersion: string): boolean => {
-    if (upgradeInFlight || remoteDesktopWorkerBusy()) return false;
+    if (upgradeInFlight || linuxDesktopProvisionInFlight || remoteDesktopWorkerBusy()) return false;
     upgradeInFlight = true;
     pendingDaemonUpgradeTarget = undefined;
     const startSelfUpgrade = options.startSelfUpgrade ?? startControlledNodeSelfUpgrade;
@@ -1735,7 +1743,7 @@ export function createControlledNodeRuntime(
     return true;
   };
   checkDeferredDaemonUpgrade = (): void => {
-    if (pendingDaemonUpgradeTarget && !upgradeInFlight) {
+    if (pendingDaemonUpgradeTarget && !upgradeInFlight && !linuxDesktopProvisionInFlight) {
       startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
     }
   };
@@ -2049,9 +2057,7 @@ export function createControlledNodeRuntime(
         repairMissingRemoteDesktopWorker();
         refreshRemoteDesktopWorkerIfDue();
         autoProvisionLinuxDesktopIfReady();
-        if (pendingDaemonUpgradeTarget && !upgradeInFlight) {
-          startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
-        }
+        checkDeferredDaemonUpgrade();
         // macOS installs itself. The components are part of this release, the
         // node already knows it has none, and making a human click a button to
         // fetch them is asking them to do what the node can do unprompted. The

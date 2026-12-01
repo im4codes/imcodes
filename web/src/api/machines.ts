@@ -90,6 +90,7 @@ export interface MachineListItem {
   displayName: string;
   os?: string;
   online: boolean;
+  lastSeenMs?: number;
   execEnabled: boolean;
   accessRole?: MachineAccessRole;
   /** Browser-only label management. Legacy absence never grants a non-owner authority. */
@@ -387,6 +388,9 @@ function normalizeMachine(raw: unknown): MachineListItem | null {
     displayName: typeof raw.displayName === 'string' && raw.displayName ? raw.displayName : nodeId,
     ...(typeof raw.os === 'string' && raw.os ? { os: raw.os } : {}),
     online: raw.online === true,
+    ...(typeof raw.lastSeenMs === 'number' && Number.isFinite(raw.lastSeenMs) && raw.lastSeenMs >= 0
+      ? { lastSeenMs: raw.lastSeenMs }
+      : {}),
     execEnabled: raw.execEnabled === true,
     // Old Servers return owned machines only and omit this field. A present but
     // malformed role fails closed in the UI; Server-side action checks remain

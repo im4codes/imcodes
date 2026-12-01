@@ -67,6 +67,7 @@ import {
   DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES,
 } from '../../shared/direct-file-transfer.js';
 import {
+  CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS,
   CONTROLLED_NODE_UPGRADE_STAGGER_MAX_MS,
   controlledNodeUpgradeStaggerMs,
   DAEMON_UPGRADE_BLOCKED_ACK_DISPOSITION,
@@ -1135,6 +1136,67 @@ describe('WsBridge', () => {
       expect(listed.machines[0]?.workerRefresh).toEqual(expect.objectContaining({
         phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.SUCCEEDED,
         installedVersion: '2026.10.1',
+      }));
+    });
+
+    it('bounds persisted offline upgrading status by reconnect window and prefers newer workerRefresh by recordedAt', async () => {
+      const now = 1_700_000_000_000;
+      const baseRow = {
+        user_id: 'test-user',
+        ref_name: 'worker',
+        display_name: 'worker',
+        status: 'offline',
+        exec_enabled: true,
+        os: CONTROLLED_NODE_OS_LINUX,
+        daemon_version: '2026.9.1',
+        auto_unlock_configured: false,
+        revoked_at: null,
+        access_role: 'owner',
+        access_expires_at: null,
+        controlled_capabilities: [],
+        controlled_upgrade_status: CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING,
+        controlled_upgrade_target_version: '2026.10.0',
+        controlled_upgrade_reason: null,
+        controlled_worker_refresh_attempt_id: 'attempt-db-new',
+        controlled_worker_refresh_phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+        controlled_worker_refresh_installed_version: null,
+        controlled_worker_refresh_target_version: '2026.10.1',
+        controlled_worker_refresh_artifact_sha256: null,
+        controlled_worker_refresh_reason: 'worker_failed',
+        controlled_worker_refresh_recorded_at: now - 5_000,
+        node_role: 'controlled',
+        host_server_id: null,
+        remote_desktop_host_id: null,
+        team_ids: [],
+        team_names: [],
+      };
+      const listDb = {
+        query: async () => [
+          {
+            id: `${serverId}-fresh`,
+            node_id: '1234567891',
+            last_heartbeat_at: now - 30_000,
+            ...baseRow,
+          },
+          {
+            id: `${serverId}-expired`,
+            node_id: '1234567892',
+            last_heartbeat_at: now - CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 1_000,
+            ...baseRow,
+          },
+        ],
+      } as unknown as import('../src/db/client.js').Database;
+
+      const listed = await listControlledMachines(listDb, 'test-user', now);
+      const fresh = listed.machines.find((m) => m.serverId === `${serverId}-fresh`)!;
+      const expired = listed.machines.find((m) => m.serverId === `${serverId}-expired`)!;
+      expect(fresh.upgradeStatus).toBe(CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING);
+      expect(fresh.lastSeenMs).toBe(now - 30_000);
+      expect(expired.upgradeStatus).toBeUndefined();
+      expect(expired.workerRefresh).toEqual(expect.objectContaining({
+        attemptId: 'attempt-db-new',
+        phase: CONTROLLED_NODE_WORKER_REFRESH_PHASE.FAILED,
+        recordedAt: now - 5_000,
       }));
     });
 

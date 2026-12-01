@@ -81,10 +81,12 @@ import {
   CONTROLLED_NODE_UPGRADE_STATUS,
   DAEMON_UPGRADE_DELIVERY_STATUS,
   DAEMON_UPGRADE_SOURCE,
+  isWithinControlledNodeReconnectWindow,
   type ControlledNodeUpgradeStatus,
 } from '../../../shared/daemon-upgrade.js';
 import {
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
+  pickLatestControlledNodeWorkerRefresh,
   type ControlledNodeWorkerRefreshPhase,
 } from '../../../shared/controlled-node-worker-refresh.js';
 import { checkControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
@@ -212,9 +214,9 @@ export async function listControlledMachines(
       && Object.values(CONTROLLED_NODE_WORKER_REFRESH_PHASE).includes(
         persistedWorkerRefreshPhase as ControlledNodeWorkerRefreshPhase,
       )
-      ? persistedWorkerRefreshPhase
+      ? persistedWorkerRefreshPhase as ControlledNodeWorkerRefreshPhase
       : null;
-    const workerRefresh = liveWorkerRefresh ?? (r.controlled_worker_refresh_attempt_id
+    const persistedWorkerRefresh = r.controlled_worker_refresh_attempt_id
       && workerRefreshPhase
       && typeof r.controlled_worker_refresh_recorded_at === 'number'
       ? {
@@ -227,22 +229,31 @@ export async function listControlledMachines(
         ...(r.controlled_worker_refresh_reason ? { reason: r.controlled_worker_refresh_reason } : {}),
         recordedAt: r.controlled_worker_refresh_recorded_at,
       }
-      : undefined);
+      : undefined;
+    const workerRefresh = pickLatestControlledNodeWorkerRefresh(persistedWorkerRefresh, liveWorkerRefresh);
     const platformKey = `${typeof r.os === 'string' ? r.os.trim().toLowerCase() : ''}|${typeof r.arch === 'string' ? r.arch.trim().toLowerCase() : ''}|${typeof r.abi_profile === 'string' ? r.abi_profile.trim().toLowerCase() : ''}`;
     const artifactAvailable = availabilityByPlatformKey.get(platformKey) ?? true;
     const persistedUpgradeStatus = Object.values(CONTROLLED_NODE_UPGRADE_STATUS)
       .includes(r.controlled_upgrade_status as ControlledNodeUpgradeStatus)
       ? r.controlled_upgrade_status as ControlledNodeUpgradeStatus
       : null;
+    const offlineUpgradingExpired = !online
+      && persistedUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
+      && !isWithinControlledNodeReconnectWindow(r.last_heartbeat_at, nowMs);
     const upgrade = !artifactAvailable
       ? null
-      : persistedUpgradeStatus
+      : persistedUpgradeStatus && !offlineUpgradingExpired
         ? {
           status: persistedUpgradeStatus,
           ...(r.controlled_upgrade_target_version ? { targetVersion: r.controlled_upgrade_target_version } : {}),
           ...(r.controlled_upgrade_reason ? { reason: r.controlled_upgrade_reason } : {}),
         }
-        : liveUpgrade;
+        : liveUpgrade && (!offlineUpgradingExpired || (
+          liveUpgrade.status !== CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
+          && liveUpgrade.status !== CONTROLLED_NODE_UPGRADE_STATUS.CURRENT
+        ))
+          ? liveUpgrade
+          : null;
     const canExecute = evaluateMachineAction({
       accessRole: r.access_role,
       accessSource: r.access_source,
