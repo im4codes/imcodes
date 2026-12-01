@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from '../../src/daemon/mcp-extensions-client.js';
@@ -62,6 +63,80 @@ async function connectHarness(
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   return { server, client };
+}
+
+type TrackedStdioWorker = {
+  client: Client;
+  transport: StdioClientTransport;
+  getPid: () => number | null;
+  close: () => Promise<void>;
+};
+
+function createDeadlineSignal(timeoutMs: number, reason: string): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(reason));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    dispose: () => clearTimeout(timer),
+  };
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+async function spawnTrackedStdioWorker(params: {
+  name: string;
+  workerScript: string;
+  cwd: string;
+  env: Record<string, string>;
+  signal: AbortSignal;
+  workers: TrackedStdioWorker[];
+}): Promise<TrackedStdioWorker> {
+  const client = new Client({ name: params.name, version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', params.workerScript],
+    cwd: params.cwd,
+    env: params.env,
+    stderr: 'pipe',
+  });
+  let capturedPid: number | null = null;
+  const origStart = transport.start.bind(transport);
+  transport.start = async () => {
+    try {
+      await origStart();
+    } finally {
+      capturedPid = transport.pid;
+    }
+  };
+  // Client.connect() triggers fire-and-forget this.close() when initialization aborts;
+  // share one single-owner closePromise so finally always waits until the child exits.
+  const origClose = transport.close.bind(transport);
+  let closePromise: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    closePromise ??= origClose();
+    return closePromise;
+  };
+  transport.close = close;
+
+  const worker: TrackedStdioWorker = {
+    client,
+    transport,
+    getPid: () => capturedPid ?? transport.pid,
+    close,
+  };
+  params.workers.push(worker);
+  await client.connect(transport, { signal: params.signal });
+  return worker;
 }
 
 afterEach(() => {
@@ -449,7 +524,6 @@ describe('Remote MCP extension proxy', () => {
     const { join } = await import('node:path');
     const { tmpdir } = await import('node:os');
     const { pathToFileURL } = await import('node:url');
-    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
 
     const aclDir = mkdtempSync(join(tmpdir(), 'imcodes-acl-real-subproc-'));
     const origAclDir = process.env.IMCODES_ACL_EPOCH_DIR;
@@ -517,47 +591,45 @@ describe('Remote MCP extension proxy', () => {
       await mcp.connect(new StdioServerTransport());
     `);
 
-    const clients: Array<InstanceType<typeof Client>> = [];
-    const transports: Array<InstanceType<typeof StdioClientTransport>> = [];
-    const spawnWorker = async (actorId: string) => {
-      const client = new Client({ name: `subproc-${actorId}`, version: '1.0.0' });
-      const transport = new StdioClientTransport({
-        command: process.execPath,
-        args: ['--import', 'tsx', workerScript],
-        cwd: repoRoot,
-        env: {
-          ...process.env,
-          IMCODES_ACL_EPOCH_DIR: aclDir,
-          TEST_ACTOR_ID: actorId,
-          TEST_HTTP_PORT: String(port),
-        },
-        stderr: 'pipe',
-      });
-      clients.push(client);
-      transports.push(transport);
-      await client.connect(transport);
-      return client;
-    };
+    const outerTimeoutMs = 45_000;
+    const cleanupReserveMs = 8_000;
+    const deadline = createDeadlineSignal(
+      outerTimeoutMs - cleanupReserveMs,
+      `cross-process stdio test exceeded ${outerTimeoutMs - cleanupReserveMs}ms deadline`,
+    );
+    const workers: TrackedStdioWorker[] = [];
+    const spawnWorker = (actorId: string) => spawnTrackedStdioWorker({
+      name: `subproc-${actorId}`,
+      workerScript,
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        IMCODES_ACL_EPOCH_DIR: aclDir,
+        TEST_ACTOR_ID: actorId,
+        TEST_HTTP_PORT: String(port),
+      } as Record<string, string>,
+      signal: deadline.signal,
+      workers,
+    });
 
     try {
-      const [clientA, clientB] = await Promise.all([spawnWorker('user-a'), spawnWorker('user-b')]);
+      const [{ client: clientA }, { client: clientB }] = await Promise.all([spawnWorker('user-a'), spawnWorker('user-b')]);
+      const reqOptions = { signal: deadline.signal };
       await Promise.all([
-        clientA.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_actor_a_tool' } }),
-        clientB.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_actor_b_tool' } }),
+        clientA.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_actor_a_tool' } }, undefined, reqOptions),
+        clientB.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_actor_b_tool' } }, undefined, reqOptions),
       ]);
-      expect((await clientA.listTools()).tools.some((t) => t.name === 'ext_actor_a_tool')).toBe(true);
-      expect((await clientB.listTools()).tools.some((t) => t.name === 'ext_actor_b_tool')).toBe(true);
+      expect((await clientA.listTools(undefined, reqOptions)).tools.some((t) => t.name === 'ext_actor_a_tool')).toBe(true);
+      expect((await clientB.listTools(undefined, reqOptions)).tools.some((t) => t.name === 'ext_actor_b_tool')).toBe(true);
 
       // Invalidate ONLY actor user-a in parent daemon process -> actor-a child drops tool while actor-b stays intact!
       allowActorA = false;
       invalidateSharedMemoryAcl(undefined, { actorUserId: 'user-a' });
-      expect((await clientA.listTools()).tools.some((t) => t.name === 'ext_actor_a_tool')).toBe(false);
-      expect((await clientB.listTools()).tools.some((t) => t.name === 'ext_actor_b_tool')).toBe(true);
+      expect((await clientA.listTools(undefined, reqOptions)).tools.some((t) => t.name === 'ext_actor_a_tool')).toBe(false);
+      expect((await clientB.listTools(undefined, reqOptions)).tools.some((t) => t.name === 'ext_actor_b_tool')).toBe(true);
     } finally {
-      await Promise.allSettled([
-        ...clients.map((client) => client.close()),
-        ...transports.map((transport) => transport.close()),
-      ]);
+      deadline.dispose();
+      await Promise.allSettled(workers.map((worker) => worker.close()));
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       __resetSharedMemoryAclStateForTests();
       if (origAclDir === undefined) delete process.env.IMCODES_ACL_EPOCH_DIR;
@@ -565,6 +637,57 @@ describe('Remote MCP extension proxy', () => {
       rmSync(aclDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  it('counterexample: internal deadline aborts stalled stdio initialize before Vitest timeout and exits both spawned workers cleanly', async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+
+    const workDir = mkdtempSync(join(tmpdir(), 'imcodes-stalled-stdio-'));
+    const stalledScript = join(workDir, 'stalled-worker.mts');
+    writeFileSync(stalledScript, `
+      process.stdin.resume();
+      setInterval(() => {}, 1_000);
+    `);
+
+    const deadline = createDeadlineSignal(1_200, 'stalled-initialize-deadline');
+    const workers: TrackedStdioWorker[] = [];
+    const spawnStalled = (name: string) => spawnTrackedStdioWorker({
+      name,
+      workerScript: stalledScript,
+      cwd: process.cwd(),
+      env: process.env as Record<string, string>,
+      signal: deadline.signal,
+      workers,
+    });
+
+    let caughtError: unknown;
+    const pids: number[] = [];
+    try {
+      try {
+        await Promise.all([spawnStalled('stalled-a'), spawnStalled('stalled-b')]);
+      } catch (err) {
+        caughtError = err;
+      }
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toContain('stalled-initialize-deadline');
+      expect(workers).toHaveLength(2);
+      for (const worker of workers) {
+        const pid = worker.getPid();
+        expect(typeof pid === 'number' && pid > 0).toBe(true);
+        pids.push(pid!);
+        expect(isProcessAlive(pid!)).toBe(true);
+      }
+    } finally {
+      deadline.dispose();
+      await Promise.allSettled(workers.map((worker) => worker.close()));
+      rmSync(workDir, { recursive: true, force: true });
+    }
+    expect(pids).toHaveLength(2);
+    for (const pid of pids) {
+      expect(isProcessAlive(pid)).toBe(false);
+    }
+  }, 15_000);
 
   it('counterexample (F2): isolates Ajv $id compilation across updated schema versions and independent connections', async () => {
     const fixedSchemaId = 'https://example.invalid/schemas/ext_shared_id_tool.json';
