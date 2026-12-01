@@ -1755,7 +1755,7 @@ describe('16-Scenario Cross-Layer Collaborative Security & Usability Simulation 
     expect(hxWriteRes.status).toBe(200);
     const hxRecallRes = await fetch(`${baseUrl}/api/memory/projection-owner?projectionId=${hxProjId}&projectId=hx_${tag}`, { headers: daemonHttpHeaders(HOST_X.id, HOST_X.token) });
     expect(hxRecallRes.status).toBe(200);
-    expect(await hxRecallRes.json()).toEqual({ originServerId: HOST_X.id });
+    expect(await hxRecallRes.json()).toMatchObject({ originServerId: HOST_X.id, scope: 'personal', projectId: `hx_${tag}`, userId: OWNER_O });
     expect((await fetch(`${baseUrl}/api/cloud-docs`, { headers: userHeaders(OWNER_O) })).status).toBe(200);
     recordScenario(1, 'Host X Unshared Full Usability (exec, IPC CU, file, echo PF, alias, VM, memory recall, cloud-docs)', 'PASS');
 
