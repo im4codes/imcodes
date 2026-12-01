@@ -2809,4 +2809,132 @@ describe('CloudDocsPanel', () => {
       outer.remove();
     }
   });
+
+  it('renders trimmed aiSummary subtitles with full hover titles across own/shared list and grid views and updates live on edit', async () => {
+    const longSummary = '这是一个用于验证超长 AI 一句话摘要截断与悬浮全文提示的测试文案 — architecture overview, API boundaries https://example.com/docs/v2/spec-architecture-summary-with-extra-long-suffix-0123456789abcdef';
+    const ownWithSummary = makeDoc({
+      id: 'doc-sum-1',
+      name: 'Architecture.docx',
+      aiSummary: `  ${longSummary}  `,
+    });
+    const ownWhitespace = makeDoc({
+      id: 'doc-sum-empty',
+      name: 'BlankNotes.docx',
+      aiSummary: '   \n\t  ',
+    });
+    const ownNoSummary = makeDoc({
+      id: 'doc-sum-none',
+      name: 'Legacy.docx',
+    });
+    const sharedWithSummary: SharedCloudDocItem = {
+      id: 'sdoc-sum-1',
+      userId: 'u-alice',
+      folderId: null,
+      name: 'SharedRunbook.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 512,
+      docVersion: 1,
+      aiIndexMode: 'auto',
+      aiSummary: 'On-call runbook for shared deployment recovery and rollback steps.',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      lastOpenedAt: null,
+      role: 'viewer',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedVia: 'doc',
+      sharedTeamName: null,
+      folderName: null,
+    };
+    const sharedEmpty: SharedCloudDocItem = {
+      ...sharedWithSummary,
+      id: 'sdoc-sum-empty',
+      name: 'SharedRaw.docx',
+      ext: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      aiSummary: '',
+    };
+
+    const updatedSummary = 'Updated concise summary after editing metadata cleanly.';
+    let currentDocs = [ownWithSummary, ownWhitespace, ownNoSummary];
+    listCloudDocsApiMock.mockImplementation(async () => ({
+      folders: [],
+      docs: currentDocs,
+      sharedFolders: [],
+      sharedDocs: [sharedWithSummary, sharedEmpty],
+    }));
+    updateCloudDocApiMock.mockImplementation(async (id: string, body: { name?: string; aiSummary?: string }) => {
+      const nextSummary = body.aiSummary ?? '';
+      currentDocs = currentDocs.map((d) => (d.id === id ? { ...d, name: body.name ?? d.name, aiSummary: nextSummary } : d));
+      const updatedDoc = currentDocs.find((d) => d.id === id)!;
+      return { ok: true, doc: updatedDoc };
+    });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+
+    // Own docs (list view)
+    const ownSub = await screen.findByTestId('cloud-doc-subtitle-doc-sum-1');
+    expect(ownSub.className).toContain('cloud-docs-row-subtitle');
+    expect(ownSub.textContent).toBe(longSummary);
+    expect(ownSub.getAttribute('title')).toBe(longSummary);
+    expect(ownSub.parentElement?.className).toContain('cloud-docs-row-meta');
+    expect(ownSub.previousElementSibling?.className).toContain('cloud-docs-row-title');
+
+    expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-empty')).toBeNull();
+    expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-none')).toBeNull();
+
+    // Own docs (grid view)
+    fireEvent.click(screen.getByTestId('cloud-docs-view-grid'));
+    const ownRowGrid = screen.getByTestId('cloud-doc-row-doc-sum-1');
+    expect(ownRowGrid.className).toContain('is-card');
+    const ownSubGrid = screen.getByTestId('cloud-doc-subtitle-doc-sum-1');
+    expect(ownSubGrid.getAttribute('title')).toBe(longSummary);
+    expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-empty')).toBeNull();
+
+    // Shared docs (grid + list views)
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-shared'));
+    const sharedSubGrid = await screen.findByTestId('cloud-doc-subtitle-sdoc-sum-1');
+    expect(screen.getByTestId('shared-cloud-doc-row-sdoc-sum-1').className).toContain('is-card');
+    expect(sharedSubGrid.textContent).toBe('On-call runbook for shared deployment recovery and rollback steps.');
+    expect(sharedSubGrid.getAttribute('title')).toBe('On-call runbook for shared deployment recovery and rollback steps.');
+    expect(screen.queryByTestId('cloud-doc-subtitle-sdoc-sum-empty')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('cloud-docs-view-list'));
+    expect(screen.getByTestId('shared-cloud-doc-row-sdoc-sum-1').className).not.toContain('is-card');
+    expect(screen.getByTestId('cloud-doc-subtitle-sdoc-sum-1').getAttribute('title')).toBe(
+      'On-call runbook for shared deployment recovery and rollback steps.',
+    );
+
+    // Edit aiSummary via rename modal -> subtitle and tooltip update live, then clear -> subtitle disappears
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-my-docs'));
+    fireEvent.click(await screen.findByTestId('cloud-doc-more-doc-sum-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-sum-1'));
+    const summaryInput = screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement;
+    fireEvent.input(summaryInput, { target: { value: updatedSummary } });
+    fireEvent.click(screen.getByTestId('cloud-docs-rename-submit'));
+
+    await waitFor(() => {
+      const el = screen.getByTestId('cloud-doc-subtitle-doc-sum-1');
+      expect(el.textContent).toBe(updatedSummary);
+      expect(el.getAttribute('title')).toBe(updatedSummary);
+    });
+
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-sum-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-sum-1'));
+    fireEvent.input(screen.getByTestId('cloud-docs-ai-summary-input'), { target: { value: '   ' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-rename-submit'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('cloud-doc-subtitle-doc-sum-1')).toBeNull();
+    });
+  });
+
+  it('keeps single-line ellipsis truncation CSS on .cloud-docs-row-subtitle', () => {
+    const css = readFileSync(stylesPath, 'utf8');
+    expect(css).toMatch(
+      /\.cloud-docs-row-subtitle\s*\{[^}]*color:\s*#94a3b8;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+    );
+  });
 });

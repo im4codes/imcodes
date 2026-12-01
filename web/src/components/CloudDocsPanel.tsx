@@ -340,6 +340,25 @@ function FolderPlusIcon() {
   );
 }
 
+/** Shared title + optional single-line AI summary subtitle used across own and shared Cloud Doc rows/cards. */
+function CloudDocRowMeta({ doc }: { doc: Pick<CloudDocItem, 'id' | 'name' | 'aiSummary'> }) {
+  const summary = (doc.aiSummary ?? '').trim();
+  return (
+    <div class="cloud-docs-row-meta">
+      <div class="cloud-docs-row-title" title={doc.name}>{doc.name}</div>
+      {summary ? (
+        <div
+          class="cloud-docs-row-subtitle"
+          title={summary}
+          data-testid={`cloud-doc-subtitle-${doc.id}`}
+        >
+          {summary}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function PencilIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -3193,9 +3212,7 @@ export function CloudDocsPanel({
                       onClick={() => handleOpenSharedCloudDoc(doc)}
                     >
                       <span class="cloud-docs-row-icon"><DocKindIcon name={doc.name} size={viewMode === 'grid' ? 28 : 22} /></span>
-                      <div class="cloud-docs-row-meta">
-                        <div class="cloud-docs-row-title" title={doc.name}>{doc.name}</div>
-                      </div>
+                      <CloudDocRowMeta doc={doc} />
                     </button>
                     <div class="cloud-docs-row-col is-details">
                       <span class="cloud-docs-badge is-cloud">
@@ -3391,9 +3408,7 @@ export function CloudDocsPanel({
                     onClick={() => handleOpenCloudDoc(doc)}
                   >
                     <span class="cloud-docs-row-icon"><DocKindIcon name={doc.name} size={viewMode === 'grid' ? 28 : 22} /></span>
-                    <div class="cloud-docs-row-meta">
-                      <div class="cloud-docs-row-title" title={doc.name}>{doc.name}</div>
-                    </div>
+                    <CloudDocRowMeta doc={doc} />
                   </button>
                   <div class="cloud-docs-row-col is-details">
                     {docIndexed && (
