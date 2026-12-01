@@ -8,7 +8,10 @@ import {
   resolveMachineGroup,
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
-import { isControlledNodeUpgradingRestart } from '../controlled-node-remote-desktop.js';
+import {
+  isControlledNodeUpgradingRestart,
+  useControlledNodeUpgradingExpiryTick,
+} from '../controlled-node-remote-desktop.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 
@@ -28,6 +31,7 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
   const visible = machinesInGroup(machines, group);
+  useControlledNodeUpgradingExpiryTick(visible);
 
   useEffect(() => {
     void refetch().catch(() => {});

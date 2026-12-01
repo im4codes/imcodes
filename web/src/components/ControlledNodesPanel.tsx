@@ -43,6 +43,7 @@ import {
   machineAccessRole,
   needsRemoteDesktopPermission,
   resolveControlledNodeWorkerRefresh,
+  useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
 import { MACHINE_IDENTITY_UNAVAILABLE, normalizeMachineDisplayName } from '@shared/machine-reference.js';
 import { formatByteSize } from '../util/byte-size.js';
@@ -771,6 +772,17 @@ export function ControlledNodesPanel({
   const machineTeams = machineGroupsOf(machines);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   const visibleMachines = machinesInGroup(machines, machineGroup);
+  const serverUpgradeSnapshots = useMemo(() => {
+    const out: Record<string, { status?: string | null; updatedAt?: number | null }> = {};
+    for (const [id, entry] of Object.entries(upgradeStatusByServerId)) {
+      if (entry?.upgrade) out[id] = entry.upgrade;
+    }
+    return out;
+  }, [upgradeStatusByServerId]);
+  useControlledNodeUpgradingExpiryTick(visibleMachines, {
+    pushedWorkerRefreshByServerId: workerRefreshByServerId,
+    serverUpgradeByServerId: serverUpgradeSnapshots,
+  });
 
   const showEmptyCatalog = !availLoading && !availError && sortedTargets.length === 0;
   const onlineMachineCount = machines.filter((machine) => machine.online).length;

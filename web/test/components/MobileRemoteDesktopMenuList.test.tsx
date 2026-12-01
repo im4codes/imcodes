@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
@@ -177,5 +177,49 @@ describe('MobileRemoteDesktopMenuList', () => {
     expect(screen.getByTestId('mobile-remote-node-m-wref-live').getAttribute('title')).toBe('Updating / Restarting…');
     expect(screen.getByTestId('mobile-remote-node-m-upg-stale').getAttribute('title')).toBe('Offline');
     expect(screen.getByTestId('mobile-remote-node-m-wref-stale').getAttribute('title')).toBe('Offline');
+  });
+
+  it('automatically transitions multiple idle reconnecting nodes back to Offline sequentially as each window expires', async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      vi.setSystemTime(t0);
+      mockState.machines = [
+        makeMachine({
+          serverId: 'm-early',
+          displayName: 'Early Expiring Node',
+          online: false,
+          upgradeStatus: 'upgrading',
+          lastSeenMs: t0 - (CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS - 10_000),
+        }),
+        makeMachine({
+          serverId: 'm-later',
+          displayName: 'Later Expiring Node',
+          online: false,
+          workerRefresh: { attemptId: 'att-seq', phase: 'started', recordedAt: t0 - 10_000 },
+        }),
+      ];
+
+      render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} />);
+
+      expect(screen.getByTestId('mobile-remote-node-m-early').getAttribute('title')).toBe('Updating / Restarting…');
+      expect(screen.getByTestId('mobile-remote-node-m-later').getAttribute('title')).toBe('Updating / Restarting…');
+
+      // Advance past early node's expiry only: early flips to Offline while later remains reconnecting.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(screen.getByTestId('mobile-remote-node-m-early').getAttribute('title')).toBe('Offline');
+      expect(screen.getByTestId('mobile-remote-node-m-later').getAttribute('title')).toBe('Updating / Restarting…');
+
+      // Advance past later node's expiry without replacing props/rerender: later also turns Offline.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS);
+      });
+      expect(screen.getByTestId('mobile-remote-node-m-early').getAttribute('title')).toBe('Offline');
+      expect(screen.getByTestId('mobile-remote-node-m-later').getAttribute('title')).toBe('Offline');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

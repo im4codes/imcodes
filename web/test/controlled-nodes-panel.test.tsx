@@ -2373,3 +2373,34 @@ it('shows upgrading status instead of plain offline during reconnect window, exp
     expect(firstRow.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
   });
 });
+
+it('automatically transitions idle ControlledNodesPanel reconnecting row back to offline on window expiry', async () => {
+  vi.useFakeTimers();
+  try {
+    const t0 = 1_700_000_000_000;
+    vi.setSystemTime(t0);
+    machines = [
+      machine({
+        serverId: 'srv-idle-exp',
+        displayName: 'Idle Exp Node',
+        online: false,
+        updateAvailable: false,
+        upgradeStatus: 'upgrading',
+        lastSeenMs: t0 - 30_000,
+      }),
+    ];
+    machinesLoaded = true;
+    const view = render(<ControlledNodesPanel />);
+    expect(view.container.querySelector('.controlled-nodes-status.upgrading')).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS + 1_000);
+    });
+
+    const row = view.container.querySelector('.controlled-nodes-machine-row')!;
+    expect(row.className).not.toContain('is-upgrading');
+    expect(row.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+  } finally {
+    vi.useRealTimers();
+  }
+});

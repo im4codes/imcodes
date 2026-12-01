@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_STATE } from '@shared/remote-desktop-login-screen.js';
 
@@ -183,5 +183,32 @@ describe('DaemonRemoteDesktopSetup linked status clarity', () => {
       />,
     );
     expect(screen.getByText('remote_desktop.setup_node_offline')).toBeTruthy();
+  });
+
+  it('automatically reverts from setup_node_upgrading to setup_node_offline while idle once the reconnect window expires', async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      vi.setSystemTime(t0);
+      render(
+        <DaemonRemoteDesktopSetup
+          serverId="srv-1"
+          machines={[linkedNode({ online: false, upgradeStatus: 'upgrading', lastSeenMs: t0 - 30_000, execEnabled: true })]}
+          onClose={vi.fn()}
+          onOpen={vi.fn()}
+          onChanged={vi.fn()}
+        />,
+      );
+      expect(screen.getByText('remote_desktop.setup_node_upgrading')).toBeTruthy();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS + 1_000);
+      });
+
+      expect(screen.getByText('remote_desktop.setup_node_offline')).toBeTruthy();
+      expect(screen.queryByText('remote_desktop.setup_node_upgrading')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

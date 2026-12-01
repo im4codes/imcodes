@@ -30,6 +30,7 @@ import {
   isControlledNodeUpgrading,
   machineAccessRole,
   needsRemoteDesktopPermission,
+  useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import { copyToClipboardWhenReady } from '../util/clipboard.js';
@@ -103,6 +104,7 @@ export function DaemonRemoteDesktopSetup({
 }: DaemonRemoteDesktopSetupProps) {
   const { t } = useTranslation();
   const linked = machines.find((machine) => machine.hostServerId === serverId) ?? null;
+  useControlledNodeUpgradingExpiryTick(linked ? [linked] : []);
   // Only the owner can link a node, and a node already linked to another
   // daemon is someone else's computer until it is unlinked there.
   const candidates = machines.filter((machine) => (
