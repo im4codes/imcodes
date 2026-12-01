@@ -232,13 +232,23 @@ describe('daemon unified main-tree turn authority', () => {
       identity: idOf(exec),
       sessionRunning: true,
       now: t,
-    })).toEqual({ required: false, actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER, authority: token });
+    })).toEqual({
+      required: false,
+      isParticipantScoped: false,
+      actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+      authority: token,
+    });
     expect(resolveSessionEffectiveSharedMachineAuthority({
       sessionName: nested.name,
       identity: idOf(nested),
       sessionRunning: true,
       now: t,
-    })).toEqual({ required: false, actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER, authority: token });
+    })).toEqual({
+      required: false,
+      isParticipantScoped: false,
+      actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+      authority: token,
+    });
 
     // Direct child finishes, nested grandchild still runs -> still alive!
     t += 5_000;
@@ -386,7 +396,12 @@ describe('daemon unified main-tree turn authority', () => {
       identity: idOf(sess),
       sessionRunning: true,
       now: t + 200,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+    });
     expect(readSenderParticipantTurn(sess.name)).toEqual({
       actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
       authority: null,
@@ -406,7 +421,12 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: t + 300,
       runtime: mixedTransportRuntime,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+    });
   });
 
   it('retains tree grant while registered activity probe reports transport/task-pair child active', async () => {
@@ -563,7 +583,12 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: t + 100,
       runtime: p1Runtime,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: null,
+    });
 
     // Even if a test tree holds P2 directly, a runtime claiming local P1 cannot combine P1 actorUserId with P2 authority!
     clearProcessSharedMachineAuthoritiesForTests();
@@ -639,7 +664,9 @@ describe('daemon unified main-tree turn authority', () => {
       runtime: p1OldRuntime,
     })).toEqual({
       required: true,
+      isParticipantScoped: true,
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokP1B,
     });
     expect(readSenderParticipantTurn(sub.name)).toEqual({ actorUserId: 'user-p1', authority: tokP1B });
@@ -687,6 +714,7 @@ describe('daemon unified main-tree turn authority', () => {
       runtime: ownerOldChildRuntime,
     })).toEqual({
       required: false,
+      isParticipantScoped: false,
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
       authority: tokO2,
     });
@@ -880,7 +908,9 @@ describe('daemon unified main-tree turn authority', () => {
       runtime: h.runtime,
     })).toEqual({
       required: true,
+      isParticipantScoped: true,
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokP1_2,
     });
 
@@ -909,7 +939,9 @@ describe('daemon unified main-tree turn authority', () => {
       runtime: h.runtime,
     })).toEqual({
       required: true,
+      isParticipantScoped: true,
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokP1_3,
     });
 
@@ -931,7 +963,12 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: Date.now(),
       runtime: h.runtime,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+    });
     expect(sentFrames).toEqual(expect.arrayContaining([
       { type: DAEMON_MSG.TURN_AUTHORITY_REVOKE, rootSessionName: sessMain.name, tokenHash: sha256(tokP1_3) },
       { type: DAEMON_MSG.TURN_AUTHORITY_REVOKE, rootSessionName: sessMain.name, tokenHash: sha256(tokP2_conf) },
@@ -1006,7 +1043,12 @@ describe('daemon unified main-tree turn authority', () => {
       identity: idOf(procA),
       sessionRunning: true,
       now: Date.now() + 20,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: AMBIGUOUS_PARTICIPANT_ACTOR,
+      authority: null,
+    });
     expect(sentFrames).toEqual(expect.arrayContaining([
       { type: DAEMON_MSG.TURN_AUTHORITY_REVOKE, rootSessionName: procA.name, tokenHash: sha256(tokP1) },
       { type: DAEMON_MSG.TURN_AUTHORITY_REVOKE, rootSessionName: procA.name, tokenHash: sha256(tokP2) },
@@ -1207,7 +1249,9 @@ describe('daemon unified main-tree turn authority', () => {
       runtime: hMain.runtime,
     })).toEqual({
       required: true,
+      isParticipantScoped: true,
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokNewSub,
     });
     expect(resolveSessionEffectiveSharedMachineAuthority({
@@ -1218,7 +1262,9 @@ describe('daemon unified main-tree turn authority', () => {
       runtime: hSub.runtime,
     })).toEqual({
       required: true,
+      isParticipantScoped: true,
       actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT,
+      actorUserId: 'user-p1',
       authority: tokNewSub,
     });
 
@@ -1420,7 +1466,13 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: Date.now(),
       runtime: h.runtime,
-    })).toEqual({ required: true, actorKind: 'participant', authority: tokLatest });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorKind: 'participant',
+      actorUserId: 'user-p1',
+      authority: tokLatest,
+    });
     h.finishSend();
     await h.runtime.kill();
     clearResend(main.name);
@@ -1482,7 +1534,12 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: Date.now(),
       runtime: hUnprov.runtime,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: null,
+    });
     hUnprov.finishSend();
     await hUnprov.runtime.kill();
     clearResend(main.name);
@@ -1575,7 +1632,12 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: Date.now(),
       runtime: h.runtime,
-    })).toEqual({ required: true, authority: null });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorUserId: 'user-p1',
+      authority: null,
+    });
 
     // Finish active turn -> idle -> start fresh turn on new linkGen=61 and confirm clean recovery.
     h.finishSend();
@@ -1596,7 +1658,13 @@ describe('daemon unified main-tree turn authority', () => {
       sessionRunning: true,
       now: Date.now(),
       runtime: h.runtime,
-    })).toEqual({ required: true, actorKind: 'participant', authority: tokFreshAfterReconnect });
+    })).toEqual({
+      required: true,
+      isParticipantScoped: true,
+      actorKind: 'participant',
+      actorUserId: 'user-p1',
+      authority: tokFreshAfterReconnect,
+    });
 
     // Case B: Non-delivered ('stale') append that triggers restoreReservation() after disconnect also scrubs restored entry.
     expect(h.runtime.send('second participant append', 'msg-r6-part-b', undefined, undefined, {
