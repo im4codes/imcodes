@@ -8,9 +8,11 @@ import {
   CLOUD_DOCS_CONVERT_SUBPATH,
   CLOUD_DOCS_DOCBUILDER_SUBPATH,
   CLOUD_DOCS_FILE_SUBPATH,
+  CLOUD_DOCS_HISTORY_ISOLATED_HEADER,
   CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_INSPECT_SUBPATH,
   CLOUD_DOCS_OPS_SUBPATH,
+  CLOUD_DOCS_SESSION_NAME_HEADER,
   CLOUD_DOC_IDENTITY_AUTH_MAX_DOC_IDS,
   CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS,
   CLOUD_DOC_CONVERT_DEFAULT_TIMEOUT_MS,
@@ -189,6 +191,14 @@ export async function fetchCloudSkillDocsIndex(
     return { ...creds, timeoutMs: Math.max(50, creds.timeoutMs - elapsed) };
   };
 
+  const normalizeIndexResponse = (res: CloudSkillDocIndexResponse): CloudSkillDocIndexResponse => ({
+    docs: res.docs,
+    foldedFolders: res.foldedFolders,
+    totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
+    truncated: Boolean(res.truncated),
+    ...(res.visibility === 'actor_private' || res.visibility === 'shared_common' ? { visibility: res.visibility } : {}),
+  });
+
   const isDelegatedActor = Boolean(creds.sharedMachineAuthority?.trim());
   if (isDelegatedActor) {
     // Delegated shared-machine actors must never share owner or sibling cache/in-flight state.
@@ -208,19 +218,16 @@ export async function fetchCloudSkillDocsIndex(
         }
         return null;
       }
-      return {
-        docs: res.docs,
-        foldedFolders: res.foldedFolders,
-        totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
-        truncated: Boolean(res.truncated),
-      };
+      return normalizeIndexResponse(res);
     } catch {
       return null;
     }
   }
 
   const tokenDigest = computeCloudSkillDocsAuthorityDigest(cleanToken);
-  const cacheKey = `${cleanServerUrl}::${cleanServerId}::tok:${tokenDigest}`;
+  const sessionScope = creds.sessionName?.trim() ?? '';
+  const historyScope = creds.actorHistoryIsolated === true ? 'isolated' : 'shared';
+  const cacheKey = `${cleanServerUrl}::${cleanServerId}::tok:${tokenDigest}::sess:${sessionScope}::hist:${historyScope}`;
   const startEpoch = currentSkillDocsEpoch(cleanServerId);
   const inflightKey = `${cacheKey}::${startEpoch}`;
 
@@ -243,12 +250,7 @@ export async function fetchCloudSkillDocsIndex(
       if (res.status !== 'ok' || !Array.isArray(res.docs) || !Array.isArray(res.foldedFolders)) {
         return null;
       }
-      const value: CloudSkillDocIndexResponse = {
-        docs: res.docs,
-        foldedFolders: res.foldedFolders,
-        totalMatched: typeof res.totalMatched === 'number' ? res.totalMatched : res.docs.length,
-        truncated: Boolean(res.truncated),
-      };
+      const value = normalizeIndexResponse(res);
       // Prevent pre-write stale in-flight GET responses from refilling cache OR returning stale startup data.
       const endEpoch = currentSkillDocsEpoch(cleanServerId);
       if (endEpoch !== startEpoch) {
@@ -476,6 +478,8 @@ export interface CloudDocsHttpCredentials {
   serverId: string;
   token: string;
   sharedMachineAuthority?: string | null;
+  sessionName?: string;
+  actorHistoryIsolated?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -561,6 +565,10 @@ async function executeCloudDocsFetch<T extends object>(
     const headers: Record<string, string> = {
       ...daemonServerAuthHeaders({ serverId: creds.serverId, token: creds.token }),
       ...(creds.sharedMachineAuthority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: creds.sharedMachineAuthority } : {}),
+      ...(creds.sessionName?.trim() ? { [CLOUD_DOCS_SESSION_NAME_HEADER]: creds.sessionName.trim() } : {}),
+      ...(creds.actorHistoryIsolated !== undefined
+        ? { [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: creds.actorHistoryIsolated ? '1' : '0' }
+        : {}),
       ...(init.jsonBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
     };
     const body = init.formData !== undefined

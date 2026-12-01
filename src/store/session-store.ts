@@ -307,6 +307,16 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   cloudSkillDocsDeliveredFingerprint?: string;
   /** Daemon/server cache epoch when `cloudSkillDocsDeliveredFingerprint` was delivered/verified. */
   cloudSkillDocsDeliveredEpoch?: string;
+  /** Epoch ms when `cloudSkillDocsDeliveredFingerprint` was last verified against server/cache. */
+  cloudSkillDocsLastVerifiedAt?: number;
+  /** Canonical actor/session ledger key corresponding to `cloudSkillDocsDeliveredFingerprint`. */
+  cloudSkillDocsDeliveredActorKey?: string;
+  /** True when the last delivered Cloud Skill Docs catalog for this actor was non-empty. */
+  cloudSkillDocsDeliveredHadNonEmpty?: boolean;
+  /** Per-actor persisted delivery/verification state for cold-restore isolation. */
+  cloudSkillDocsActorStates?: Record<string, import('../../shared/cloud-docs.js').CloudSkillDocsActorDeliveryState>;
+  /** True once a persistent provider conversation has seen participant or mixed turns. */
+  cloudSkillDocsSharedHistory?: boolean;
   /** Ring buffer of per-turn memory-ID sets that have been injected into
    *  this session's recall prompts (most recent first, bounded by
    *  RECENT_INJECTION_HISTORY_SIZE). Persisted so daemon restart does not

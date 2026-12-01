@@ -1590,6 +1590,7 @@ export async function listCloudDocSkillIndexRecipientUserIds(
   const cleanDocIds = [...new Set((params.docIds ?? []).map((id) => id.trim()).filter(Boolean))];
   const seedFolderIds = [...new Set((params.folderIds ?? []).map((id) => id.trim()).filter(Boolean))];
   const expandedFolderIds = new Set<string>(seedFolderIds);
+  const descendantFolderIds = new Set<string>(seedFolderIds);
 
   if (seedFolderIds.length > 0 && params.ownerUserId.trim()) {
     const allFolders = await listCloudDocFolders(db, params.ownerUserId.trim()).catch(() => []);
@@ -1603,7 +1604,7 @@ export async function listCloudDocSkillIndexRecipientUserIds(
         childrenByParent.set(f.parentId, list);
       }
     }
-    // Walk ancestors (inherited shares) and descendants (folder subtree skill inheritance).
+    // Walk ancestors (inherited shares) and descendants (folder subtree skill inheritance & direct descendant doc shares).
     for (const startId of seedFolderIds) {
       let cur: string | null | undefined = startId;
       let hops = 0;
@@ -1616,6 +1617,9 @@ export async function listCloudDocSkillIndexRecipientUserIds(
       while (queue.length > 0 && expandedFolderIds.size < 2000) {
         const next = queue.shift()!;
         for (const childId of childrenByParent.get(next) ?? []) {
+          if (!descendantFolderIds.has(childId)) {
+            descendantFolderIds.add(childId);
+          }
           if (!expandedFolderIds.has(childId)) {
             expandedFolderIds.add(childId);
             queue.push(childId);
@@ -1625,26 +1629,45 @@ export async function listCloudDocSkillIndexRecipientUserIds(
     }
   }
 
+  const docIdSet = new Set<string>(cleanDocIds);
+  if (descendantFolderIds.size > 0 && params.ownerUserId.trim()) {
+    const descDocRows = await db.query<{ id: string }>(
+      `SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])`,
+      [params.ownerUserId.trim(), [...descendantFolderIds]],
+    ).catch(() => []);
+    for (const row of descDocRows) {
+      if (typeof row?.id === 'string' && row.id) docIdSet.add(row.id);
+    }
+  }
+
   const folderIdList = [...expandedFolderIds];
-  const shareRows: CloudDocShareRecord[] = [];
-  await Promise.all([
-    ...cleanDocIds.map((docId) =>
-      listCloudDocSharesForTarget(db, 'doc', docId)
-        .then((rows) => { shareRows.push(...rows); })
-        .catch(() => {}),
-    ),
-    ...folderIdList.map((folderId) =>
-      listCloudDocSharesForTarget(db, 'folder', folderId)
-        .then((rows) => { shareRows.push(...rows); })
-        .catch(() => {}),
-    ),
-  ]);
+  const docIdList = [...docIdSet];
+  const shareRows: Array<{
+    share_mode: CloudDocShareMode;
+    target_team_id: string | null;
+    target_user_id: string | null;
+  }> = (docIdList.length > 0 || folderIdList.length > 0)
+    ? await db.query<{
+        share_mode: CloudDocShareMode;
+        target_team_id: string | null;
+        target_user_id: string | null;
+      }>(
+        `SELECT share_mode, target_team_id, target_user_id
+         FROM cloud_doc_shares
+         WHERE revoked_at IS NULL
+           AND (
+             (target_kind = 'doc' AND target_id = ANY($1::text[]))
+             OR (target_kind = 'folder' AND target_id = ANY($2::text[]))
+           )`,
+        [docIdList, folderIdList],
+      ).catch(() => [])
+    : [];
 
   for (const share of shareRows) {
-    if (share.shareMode === 'user' && share.targetUserId) {
-      addUser(share.targetUserId);
-    } else if (share.shareMode === 'team' && share.targetTeamId) {
-      teamIds.add(share.targetTeamId);
+    if (share.share_mode === 'user' && share.target_user_id) {
+      addUser(share.target_user_id);
+    } else if (share.share_mode === 'team' && share.target_team_id) {
+      teamIds.add(share.target_team_id);
     }
   }
 
@@ -2270,16 +2293,18 @@ export async function listSharedCloudItemsForUser(
   return { sharedFolders, sharedDocs };
 }
 
-export async function listCloudSkillDocsIndex(
+type MatchedSkillCandidate = CloudSkillDocIndexItem & { folderName: string | null };
+
+async function collectMatchedCloudSkillDocsForUser(
   db: Database,
   userId: string,
-): Promise<CloudSkillDocIndexResponse> {
+): Promise<MatchedSkillCandidate[]> {
   const actingUser = await db.queryOne<UserStatusRow>(
     'SELECT id, status, username, display_name FROM users WHERE id = $1',
     [userId],
   );
   if (!actingUser || actingUser.status !== 'active') {
-    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
+    return [];
   }
 
   const [ownFolders, ownDocs, shared] = await Promise.all([
@@ -2321,7 +2346,6 @@ export async function listCloudSkillDocsIndex(
     return excluded;
   };
 
-  type MatchedSkillCandidate = CloudSkillDocIndexItem & { folderName: string | null };
   const seenDocIds = new Set<string>();
   const matched: MatchedSkillCandidate[] = [];
 
@@ -2377,6 +2401,10 @@ export async function listCloudSkillDocsIndex(
     || a.name.localeCompare(b.name)
   ));
 
+  return matched;
+}
+
+function packMatchedSkillCandidates(matched: MatchedSkillCandidate[]): CloudSkillDocIndexResponse {
   return packCloudSkillDocsIndex({
     candidates: matched,
     stripCandidate: ({ folderName: _fn, ...rest }) => rest,
@@ -2400,6 +2428,77 @@ export async function listCloudSkillDocsIndex(
       return [...byFolder.values()].sort((a, b) => (b.docCount - a.docCount) || a.name.localeCompare(b.name));
     },
   });
+}
+
+export async function listCloudSkillDocsIndex(
+  db: Database,
+  userId: string,
+): Promise<CloudSkillDocIndexResponse> {
+  const matched = await collectMatchedCloudSkillDocsForUser(db, userId);
+  return packMatchedSkillCandidates(matched);
+}
+
+/**
+ * Compute the mutually authorized skill-doc index shared by EVERY active user in a
+ * shared session/host (`ownerUserId`, `actingUserId`, and all `collaboratorUserIds`).
+ * Used for shared persistent threads so actor-private summaries or private folder names
+ * never enter shared conversation history.
+ */
+export async function listCommonCloudSkillDocsIndex(
+  db: Database,
+  params: {
+    ownerUserId: string;
+    actingUserId: string;
+    collaboratorUserIds: readonly string[];
+  },
+): Promise<CloudSkillDocIndexResponse> {
+  const audience = [...new Set(
+    [params.ownerUserId, params.actingUserId, ...params.collaboratorUserIds]
+      .map((id) => id.trim())
+      .filter(Boolean),
+  )];
+  if (audience.length <= 1) {
+    const index = await listCloudSkillDocsIndex(db, params.actingUserId);
+    return { ...index, visibility: 'actor_private' };
+  }
+  if (audience.length > 20) {
+    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' };
+  }
+
+  const perUserLists = await Promise.all(
+    audience.map((uid) => collectMatchedCloudSkillDocsForUser(db, uid)),
+  );
+  const perUserMaps = perUserLists.map((list) => new Map(list.map((item) => [item.id, item])));
+  const baseList = perUserLists[0] ?? [];
+  const commonCandidates: MatchedSkillCandidate[] = [];
+
+  for (const baseItem of baseList) {
+    const views = perUserMaps.map((m) => m.get(baseItem.id));
+    if (views.some((v) => !v)) continue;
+    const validViews = views as MatchedSkillCandidate[];
+    const allShareFolder = validViews.every(
+      (v) => v.folderId !== null && v.folderId === baseItem.folderId && v.folderPath === baseItem.folderPath,
+    );
+    const actingView = perUserMaps[audience.indexOf(params.actingUserId)]?.get(baseItem.id) ?? baseItem;
+    commonCandidates.push({
+      ...actingView,
+      folderId: allShareFolder ? actingView.folderId : null,
+      folderPath: allShareFolder ? actingView.folderPath : null,
+      folderName: allShareFolder ? actingView.folderName : null,
+      shared: true,
+    });
+  }
+
+  commonCandidates.sort((a, b) => (
+    (a.aiIndexMode === 'pin' ? 0 : 1) - (b.aiIndexMode === 'pin' ? 0 : 1)
+    || (b.updatedAt - a.updatedAt)
+    || a.name.localeCompare(b.name)
+  ));
+
+  return {
+    ...packMatchedSkillCandidates(commonCandidates),
+    visibility: 'shared_common',
+  };
 }
 
 // ── Concurrency Fence, Rollout State, Editor Sessions, DB WOPI Locks & Live Sockets ──

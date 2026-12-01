@@ -608,3 +608,230 @@ export async function isPrivateDeviceBlockedForActorOnSource(
   });
   return blocked.has(input.targetServerId);
 }
+
+function normalizeBoundaryQueryRows<T>(result: unknown): T[] {
+  if (Array.isArray(result)) return result as T[];
+  if (result && typeof result === 'object' && Array.isArray((result as { rows?: unknown }).rows)) {
+    return (result as { rows: T[] }).rows;
+  }
+  return [];
+}
+
+/**
+ * Resolve all server IDs among `candidateServerIds` that any user in `userIds` can access via
+ * active explicit shares (`server_shares`, `session_shares`, `sub_session_shares`) or shared
+ * machine-group membership (`machine_groups` + `team_members`, including hierarchy when active).
+ */
+export async function listSharedServerIdsForUsers(
+  db: Database,
+  userIds: readonly string[],
+  candidateServerIds: readonly string[],
+  now = Date.now(),
+): Promise<Set<string>> {
+  const cleanUsers = [...new Set(userIds.map((id) => id.trim()).filter(Boolean))];
+  const cleanServers = [...new Set(candidateServerIds.map((id) => id.trim()).filter(Boolean))];
+  if (cleanUsers.length === 0 || cleanServers.length === 0 || typeof (db as { query?: unknown })?.query !== 'function') {
+    return new Set();
+  }
+
+  const safeQuery = async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+    try {
+      return normalizeBoundaryQueryRows<T>(await db.query<T>(sql, params));
+    } catch {
+      return [];
+    }
+  };
+
+  const teamMemberPromise = isTeamHierarchyPluginActive()
+    ? (async () => {
+        const mgRows = await safeQuery<{ server_id: string; team_id: string }>(
+          'SELECT server_id, team_id FROM machine_groups WHERE server_id = ANY($1::text[])',
+          [cleanServers],
+        );
+        if (mgRows.length === 0) return [] as Array<{ server_id: string }>;
+        const serverRows = await safeQuery<{ id: string; user_id: string }>(
+          'SELECT id, user_id FROM servers WHERE id = ANY($1::text[])',
+          [cleanServers],
+        );
+        const ownerByServer = new Map(serverRows.map((row) => [row.id, row.user_id]));
+        const matched: Array<{ server_id: string }> = [];
+        const teamIdsByServer = new Map<string, string[]>();
+        for (const row of mgRows) {
+          const list = teamIdsByServer.get(row.server_id) ?? [];
+          list.push(row.team_id);
+          teamIdsByServer.set(row.server_id, list);
+        }
+        const allTeamIds = [...new Set(mgRows.map((row) => row.team_id))];
+        const expandedTeamIds = await expandTeamWithDescendants(db, allTeamIds).catch(() => allTeamIds);
+        const memberRows = expandedTeamIds.length > 0
+          ? await safeQuery<{ team_id: string; user_id: string }>(
+              'SELECT DISTINCT team_id, user_id FROM team_members WHERE user_id = ANY($1::text[]) AND team_id = ANY($2::text[])',
+              [cleanUsers, expandedTeamIds],
+            )
+          : [];
+        const userSet = new Set(memberRows.map((row) => row.user_id));
+        if (userSet.size > 0) {
+          for (const serverId of teamIdsByServer.keys()) {
+            const ownerId = ownerByServer.get(serverId);
+            if ([...userSet].some((uid) => uid !== ownerId)) {
+              matched.push({ server_id: serverId });
+            }
+          }
+        }
+        return matched;
+      })()
+    : safeQuery<{ server_id: string }>(
+        `SELECT DISTINCT mg.server_id
+           FROM machine_groups mg
+           JOIN team_members tm ON tm.team_id = mg.team_id
+           JOIN servers s ON s.id = mg.server_id
+          WHERE tm.user_id = ANY($1::text[])
+            AND mg.server_id = ANY($2::text[])
+            AND tm.user_id <> s.user_id`,
+        [cleanUsers, cleanServers],
+      );
+
+  const [srvShareRows, sessShareRows, subSessShareRows, groupRows] = await Promise.all([
+    safeQuery<{ server_id: string }>(
+      'SELECT DISTINCT server_id FROM server_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+      [cleanUsers, cleanServers, now],
+    ),
+    safeQuery<{ server_id: string }>(
+      'SELECT DISTINCT server_id FROM session_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+      [cleanUsers, cleanServers, now],
+    ),
+    safeQuery<{ server_id: string }>(
+      'SELECT DISTINCT server_id FROM sub_session_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+      [cleanUsers, cleanServers, now],
+    ),
+    teamMemberPromise,
+  ]);
+
+  const sharedServerIds = new Set<string>();
+  for (const row of [...srvShareRows, ...sessShareRows, ...subSessShareRows, ...groupRows]) {
+    if (typeof row?.server_id === 'string' && row.server_id) {
+      sharedServerIds.add(row.server_id);
+    }
+  }
+  return sharedServerIds;
+}
+
+/**
+ * List the distinct owner + active collaborator user IDs who can view or participate in
+ * `(serverId, sessionName)` under the same server/session/sub-session/machine-group rules.
+ */
+export async function listSharedSessionAudienceUserIds(
+  db: Database,
+  serverId: string,
+  sessionName?: string | null,
+  now = Date.now(),
+): Promise<{ ownerUserId: string | null; collaboratorUserIds: string[] }> {
+  const cleanServerId = serverId.trim();
+  const cleanSession = typeof sessionName === 'string' ? sessionName.trim() : '';
+  if (!cleanServerId || typeof (db as { query?: unknown })?.query !== 'function') {
+    return { ownerUserId: null, collaboratorUserIds: [] };
+  }
+
+  const safeQuery = async <T>(sql: string, params: unknown[]): Promise<T[]> => {
+    try {
+      return normalizeBoundaryQueryRows<T>(await db.query<T>(sql, params));
+    } catch {
+      return [];
+    }
+  };
+
+  const serverRows = await safeQuery<{ user_id: string }>('SELECT user_id FROM servers WHERE id = $1 LIMIT 1', [cleanServerId]);
+  const ownerUserId = typeof serverRows[0]?.user_id === 'string' ? serverRows[0].user_id : null;
+
+  const mainSessionNames: string[] = [];
+  const subSessionIds: string[] = [];
+  if (cleanSession) {
+    let current: string | null = cleanSession;
+    const seen = new Set<string>();
+    for (let depth = 0; depth < 20 && current; depth += 1) {
+      const curName: string = current;
+      if (seen.has(curName)) break;
+      seen.add(curName);
+      if (curName.startsWith('deck_sub_')) {
+        const subId: string = curName.slice('deck_sub_'.length);
+        if (!subId) break;
+        subSessionIds.push(subId);
+        const subRows: Array<{ parent_session: string | null }> = await safeQuery<{ parent_session: string | null }>(
+          'SELECT parent_session FROM sub_sessions WHERE server_id = $1 AND id = $2 LIMIT 1',
+          [cleanServerId, subId],
+        );
+        const nextParent = subRows[0]?.parent_session;
+        current = typeof nextParent === 'string' && nextParent.trim()
+          ? nextParent.trim()
+          : null;
+      } else {
+        mainSessionNames.push(curName);
+        break;
+      }
+    }
+  }
+
+  const [srvShareUsers, sessShareUsers, subSessShareUsers, mgTeamRows] = await Promise.all([
+    safeQuery<{ target_user_id: string }>(
+      'SELECT DISTINCT target_user_id FROM server_shares WHERE server_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)',
+      [cleanServerId, now],
+    ),
+    cleanSession
+      ? (mainSessionNames.length > 0
+          ? safeQuery<{ target_user_id: string }>(
+              'SELECT DISTINCT target_user_id FROM session_shares WHERE server_id = $1 AND session_name = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+              [cleanServerId, mainSessionNames, now],
+            )
+          : Promise.resolve([]))
+      : safeQuery<{ target_user_id: string }>(
+          'SELECT DISTINCT target_user_id FROM session_shares WHERE server_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)',
+          [cleanServerId, now],
+        ),
+    cleanSession
+      ? (subSessionIds.length > 0
+          ? safeQuery<{ target_user_id: string }>(
+              'SELECT DISTINCT target_user_id FROM sub_session_shares WHERE server_id = $1 AND sub_session_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
+              [cleanServerId, subSessionIds, now],
+            )
+          : Promise.resolve([]))
+      : safeQuery<{ target_user_id: string }>(
+          'SELECT DISTINCT target_user_id FROM sub_session_shares WHERE server_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)',
+          [cleanServerId, now],
+        ),
+    safeQuery<{ team_id: string }>(
+      'SELECT team_id FROM machine_groups WHERE server_id = $1',
+      [cleanServerId],
+    ),
+  ]);
+
+  let teamMemberUsers: Array<{ user_id: string }> = [];
+  if (mgTeamRows.length > 0) {
+    const teamIds = [...new Set(mgTeamRows.map((row) => row.team_id))];
+    const expandedTeamIds = isTeamHierarchyPluginActive()
+      ? await expandTeamWithDescendants(db, teamIds).catch(() => teamIds)
+      : teamIds;
+    if (expandedTeamIds.length > 0) {
+      teamMemberUsers = await safeQuery<{ user_id: string }>(
+        'SELECT DISTINCT user_id FROM team_members WHERE team_id = ANY($1::text[])',
+        [expandedTeamIds],
+      );
+    }
+  }
+
+  const collabSet = new Set<string>();
+  for (const row of [...srvShareUsers, ...sessShareUsers, ...subSessShareUsers]) {
+    if (typeof row?.target_user_id === 'string' && row.target_user_id && row.target_user_id !== ownerUserId) {
+      collabSet.add(row.target_user_id);
+    }
+  }
+  for (const row of teamMemberUsers) {
+    if (typeof row?.user_id === 'string' && row.user_id && row.user_id !== ownerUserId) {
+      collabSet.add(row.user_id);
+    }
+  }
+
+  return {
+    ownerUserId,
+    collaboratorUserIds: [...collabSet],
+  };
+}

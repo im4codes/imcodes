@@ -12,6 +12,7 @@ import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { LocalCloudDocStorage, buildCloudDocStorageKey } from '../src/storage/cloud-doc-storage.js';
 import { resolveOnlyOfficeJwtSecret } from '../src/routes/onlyoffice.js';
 import {
+  listCloudDocSkillIndexRecipientUserIds,
   listCloudSkillDocsIndex,
   listSharedCloudItemsForUser,
   resolveCloudDocAccess,
@@ -21,6 +22,8 @@ import {
   type CloudDocShareRow,
 } from '../src/db/cloud-docs.js';
 import {
+  CLOUD_DOCS_HISTORY_ISOLATED_HEADER,
+  CLOUD_DOCS_SESSION_NAME_HEADER,
   CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS,
   CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
   CLOUD_SKILL_DOCS_INDEX_MAX_ITEMS,
@@ -29,6 +32,7 @@ import {
   isDefaultSkillDocName,
   isDefaultSkillFolderName,
 } from '../../shared/cloud-docs.js';
+import { GlobalTaskHub } from '../src/services/global-task-hub.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { buildStartupCloudSkillDocsText } from '../../shared/memory-recall-format.js';
 
@@ -69,6 +73,10 @@ function createSkillIndexTestDb() {
   const folders = new Map<string, CloudDocFolderRow>();
   const docs = new Map<string, CloudDocRow>();
   const shares = new Map<string, CloudDocShareRow>();
+  const serverShares: Array<{ server_id: string; target_user_id: string; revoked_at: number | null; expires_at: number | null }> = [];
+  const sessionShares: Array<{ server_id: string; session_name: string; target_user_id: string; revoked_at: number | null; expires_at: number | null }> = [];
+  const subSessionShares: Array<{ server_id: string; sub_session_id: string; target_user_id: string; revoked_at: number | null; expires_at: number | null }> = [];
+  const subSessions = new Map<string, { id: string; server_id: string; parent_session: string | null }>();
   const queryLog: string[] = [];
 
   const db: Database = {
@@ -99,6 +107,88 @@ function createSkillIndexTestDb() {
       if (s.includes('FROM cloud_doc_shares WHERE target_kind = $1 AND target_id = $2 AND revoked_at IS NULL')) {
         const [kind, id] = params as [string, string];
         return [...shares.values()].filter((r) => r.target_kind === kind && r.target_id === id && r.revoked_at === null) as unknown as T[];
+      }
+      if (s.startsWith('SELECT share_mode, target_team_id, target_user_id FROM cloud_doc_shares WHERE revoked_at IS NULL')) {
+        const docIds = new Set((params[0] as string[]) ?? []);
+        const folderIds = new Set((params[1] as string[]) ?? []);
+        return [...shares.values()]
+          .filter((r) => r.revoked_at === null && (
+            (r.target_kind === 'doc' && docIds.has(r.target_id))
+            || (r.target_kind === 'folder' && folderIds.has(r.target_id))
+          ))
+          .map((r) => ({ share_mode: r.share_mode, target_team_id: r.target_team_id, target_user_id: r.target_user_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT server_id FROM server_shares WHERE')) {
+        const uids = new Set((params[0] as string[]) ?? []);
+        const sids = new Set((params[1] as string[]) ?? []);
+        const now = Number(params[2] ?? Date.now());
+        return [...new Set(serverShares
+          .filter((r) => r.revoked_at === null && (r.expires_at === null || r.expires_at > now) && uids.has(r.target_user_id) && sids.has(r.server_id))
+          .map((r) => r.server_id))].map((server_id) => ({ server_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT server_id FROM session_shares WHERE')) {
+        const uids = new Set((params[0] as string[]) ?? []);
+        const sids = new Set((params[1] as string[]) ?? []);
+        const now = Number(params[2] ?? Date.now());
+        return [...new Set(sessionShares
+          .filter((r) => r.revoked_at === null && (r.expires_at === null || r.expires_at > now) && uids.has(r.target_user_id) && sids.has(r.server_id))
+          .map((r) => r.server_id))].map((server_id) => ({ server_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT server_id FROM sub_session_shares WHERE')) {
+        const uids = new Set((params[0] as string[]) ?? []);
+        const sids = new Set((params[1] as string[]) ?? []);
+        const now = Number(params[2] ?? Date.now());
+        return [...new Set(subSessionShares
+          .filter((r) => r.revoked_at === null && (r.expires_at === null || r.expires_at > now) && uids.has(r.target_user_id) && sids.has(r.server_id))
+          .map((r) => r.server_id))].map((server_id) => ({ server_id })) as unknown as T[];
+      }
+      if (s === 'SELECT user_id FROM servers WHERE id = $1 LIMIT 1') {
+        const srv = servers.get(params[0] as string);
+        return (srv ? [{ user_id: srv.user_id }] : []) as unknown as T[];
+      }
+      if (s === 'SELECT parent_session FROM sub_sessions WHERE server_id = $1 AND id = $2 LIMIT 1') {
+        const [sid, subId] = params as [string, string];
+        const row = [...subSessions.values()].find((r) => r.server_id === sid && r.id === subId);
+        return (row ? [{ parent_session: row.parent_session }] : []) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT target_user_id FROM server_shares WHERE server_id = $1')) {
+        const [sid, now] = params as [string, number];
+        return [...new Set(serverShares
+          .filter((r) => r.server_id === sid && r.revoked_at === null && (r.expires_at === null || r.expires_at > now))
+          .map((r) => r.target_user_id))].map((target_user_id) => ({ target_user_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT target_user_id FROM session_shares WHERE server_id = $1 AND session_name = ANY($2::text[])')) {
+        const [sid, names, now] = params as [string, string[], number];
+        const nameSet = new Set(names ?? []);
+        return [...new Set(sessionShares
+          .filter((r) => r.server_id === sid && nameSet.has(r.session_name) && r.revoked_at === null && (r.expires_at === null || r.expires_at > now))
+          .map((r) => r.target_user_id))].map((target_user_id) => ({ target_user_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT target_user_id FROM session_shares WHERE server_id = $1')) {
+        const [sid, now] = params as [string, number];
+        return [...new Set(sessionShares
+          .filter((r) => r.server_id === sid && r.revoked_at === null && (r.expires_at === null || r.expires_at > now))
+          .map((r) => r.target_user_id))].map((target_user_id) => ({ target_user_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT target_user_id FROM sub_session_shares WHERE server_id = $1 AND sub_session_id = ANY($2::text[])')) {
+        const [sid, subIds, now] = params as [string, string[], number];
+        const idSet = new Set(subIds ?? []);
+        return [...new Set(subSessionShares
+          .filter((r) => r.server_id === sid && idSet.has(r.sub_session_id) && r.revoked_at === null && (r.expires_at === null || r.expires_at > now))
+          .map((r) => r.target_user_id))].map((target_user_id) => ({ target_user_id })) as unknown as T[];
+      }
+      if (s.startsWith('SELECT DISTINCT target_user_id FROM sub_session_shares WHERE server_id = $1')) {
+        const [sid, now] = params as [string, number];
+        return [...new Set(subSessionShares
+          .filter((r) => r.server_id === sid && r.revoked_at === null && (r.expires_at === null || r.expires_at > now))
+          .map((r) => r.target_user_id))].map((target_user_id) => ({ target_user_id })) as unknown as T[];
+      }
+      if (s === 'SELECT id FROM cloud_docs WHERE user_id = $1 AND folder_id = ANY($2::text[])') {
+        const [uid, fids] = params as [string, string[]];
+        const fidSet = new Set(fids ?? []);
+        return [...docs.values()]
+          .filter((d) => d.user_id === uid && d.folder_id !== null && fidSet.has(d.folder_id))
+          .map((d) => ({ id: d.id })) as unknown as T[];
       }
       if (s.includes("FROM cloud_doc_shares WHERE revoked_at IS NULL AND share_mode = 'user' AND target_user_id = $1")) {
         const userId = params[0] as string;
@@ -303,7 +393,10 @@ function createSkillIndexTestDb() {
     close: async () => {},
   };
 
-  return { db, users, teams, teamMembers, folders, docs, shares, queryLog };
+  return {
+    db, users, teams, teamMembers, folders, docs, shares,
+    serverShares, sessionShares, subSessionShares, subSessions, queryLog,
+  };
 }
 
 function bearer(userId: string) {
@@ -1192,5 +1285,182 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(broadcastSpy).toHaveBeenCalledWith('owner-1', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
     expect(broadcastSpy).toHaveBeenCalledWith('user-bob', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
     expect(broadcastSpy).not.toHaveBeenCalledWith('user-carol', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+  });
+
+  it('notifies sub_session_shares-only collaborator daemons, direct descendant doc share recipients under folder mutations, and intersects shared persistent thread skill-index', async () => {
+    const now = Date.now();
+    // P0 #3a: folder chain owner-1: f_root -> f_child -> doc_direct (directly shared to user-carol ONLY; folders NOT shared)
+    mem.folders.set('f_root', { id: 'f_root', user_id: 'owner-1', parent_id: null, name: 'SecretRoot', ai_index_mode: 'auto', created_at: now, updated_at: now });
+    mem.folders.set('f_child', { id: 'f_child', user_id: 'owner-1', parent_id: 'f_root', name: 'SecretChild', ai_index_mode: 'auto', created_at: now, updated_at: now });
+    mem.docs.set('doc_direct', {
+      id: 'doc_direct',
+      user_id: 'owner-1',
+      folder_id: 'f_child',
+      name: 'SKILL.md',
+      ext: '.md',
+      mime_type: 'text/markdown',
+      size_bytes: 64,
+      content_sha256: 'hash-direct',
+      storage_key: 'k-direct',
+      doc_version: 1,
+      ai_index_mode: 'pin',
+      ai_summary: 'Mutually shared sub-doc',
+      ai_summary_source: 'manual',
+      created_at: now,
+      updated_at: now,
+      last_opened_at: null,
+    });
+    mem.docs.set('doc_owner_private', {
+      id: 'doc_owner_private',
+      user_id: 'owner-1',
+      folder_id: 'f_root',
+      name: 'owner-private-skill.md',
+      ext: '.md',
+      mime_type: 'text/markdown',
+      size_bytes: 64,
+      content_sha256: 'hash-priv',
+      storage_key: 'k-priv',
+      doc_version: 1,
+      ai_index_mode: 'pin',
+      ai_summary: 'OWNER_PRIVATE_SECRET_NEVER_LEAK',
+      ai_summary_source: 'manual',
+      created_at: now,
+      updated_at: now + 10,
+      last_opened_at: null,
+    });
+    mem.shares.set('sh_carol_direct', {
+      id: 'sh_carol_direct',
+      target_kind: 'doc',
+      target_id: 'doc_direct',
+      share_mode: 'user',
+      target_team_id: null,
+      target_user_id: 'user-carol',
+      role: 'viewer',
+      allow_download: true,
+      created_by: 'owner-1',
+      created_at: now,
+      updated_at: now,
+      revoked_at: null,
+    });
+    mem.shares.set('sh_bob_direct', {
+      id: 'sh_bob_direct',
+      target_kind: 'doc',
+      target_id: 'doc_direct',
+      share_mode: 'user',
+      target_team_id: null,
+      target_user_id: 'user-bob',
+      role: 'viewer',
+      allow_download: true,
+      created_by: 'owner-1',
+      created_at: now,
+      updated_at: now,
+      revoked_at: null,
+    });
+
+    // Folder mutation on f_root MUST include direct descendant doc share recipient user-carol
+    const recipients = await listCloudDocSkillIndexRecipientUserIds(mem.db, {
+      ownerUserId: 'owner-1',
+      actorUserId: 'owner-1',
+      folderIds: ['f_root'],
+    });
+    expect(recipients).toContain('owner-1');
+    expect(recipients).toContain('user-carol');
+    expect(recipients).toContain('user-bob');
+
+    const broadcastUserSpy = vi.spyOn(WsBridge, 'broadcastToUserDaemons').mockResolvedValue();
+    const excludeFolderRes = await app.request('/api/cloud-docs/folders/f_root', {
+      method: 'PATCH',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiIndexMode: 'exclude' }),
+    });
+    expect(excludeFolderRes.status).toBe(200);
+    expect(broadcastUserSpy).toHaveBeenCalledWith('user-carol', CLOUD_SKILL_DOCS_WS.INVALIDATED, expect.any(Object));
+    // Re-enable f_root for intersection check below
+    await app.request('/api/cloud-docs/folders/f_root', {
+      method: 'PATCH',
+      headers: { ...bearer('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ aiIndexMode: 'auto' }),
+    });
+
+    // P0 #3b: GlobalTaskHub.notifyCloudSkillDocsInvalidated notifies daemon shared ONLY via sub_session_shares (payload-free)
+    mem.subSessionShares.push({
+      server_id: 'srv-sub-only',
+      sub_session_id: 'sub_abc',
+      target_user_id: 'user-bob',
+      revoked_at: null,
+      expires_at: null,
+    });
+    mem.subSessions.set('sub_abc', { id: 'sub_abc', server_id: 'srv-sub-only', parent_session: 'deck_main' });
+
+    const mockBridgeSub = { isDaemonConnected: () => true, daemonOwnerUserId: 'someone-else' };
+    const mockBridgeUnrelated = { isDaemonConnected: () => true, daemonOwnerUserId: 'someone-else' };
+    const getAllSpy = vi.spyOn(WsBridge, 'getAll').mockReturnValue(new Map([
+      ['srv-sub-only', mockBridgeSub as never],
+      ['srv-unrelated', mockBridgeUnrelated as never],
+    ]));
+    const broadcastServersSpy = vi.spyOn(WsBridge, 'broadcastToServerDaemons').mockImplementation(() => {});
+    const pgPoolStub = { query: vi.fn().mockResolvedValue({ rows: [] }) };
+    const hub = new GlobalTaskHub(mem.db, pgPoolStub as never);
+    await hub.notifyCloudSkillDocsInvalidated(mem.db, ['user-bob']);
+    expect(broadcastServersSpy).toHaveBeenCalledTimes(1);
+    const [targetSet, eventType, eventPayload] = broadcastServersSpy.mock.calls[0]!;
+    expect([...(targetSet as Set<string>)]).toEqual(['srv-sub-only']);
+    expect(eventType).toBe(CLOUD_SKILL_DOCS_WS.INVALIDATED);
+    expect(eventPayload).toEqual({ ts: expect.any(Number) });
+    getAllSpy.mockRestore();
+    broadcastServersSpy.mockRestore();
+
+    // P0 #4 Server intersection: unshared session -> actor_private (includes owner-private);
+    // sub_session_shares shared session without actorHistoryIsolated -> shared_common (mutual doc only, no SecretRoot/SecretChild folder leak!)
+    mem.subSessionShares.push({
+      server_id: 'srv-full',
+      sub_session_id: 'shared_codex_1',
+      target_user_id: 'user-bob',
+      revoked_at: null,
+      expires_at: null,
+    });
+    mem.subSessions.set('shared_codex_1', { id: 'shared_codex_1', server_id: 'srv-full', parent_session: 'deck_main' });
+
+    const unsharedRes = await app.request('/api/cloud-docs/skill-index', {
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_unshared_main',
+        [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: '0',
+      },
+    });
+    expect(unsharedRes.status).toBe(200);
+    const unsharedIdx = (await unsharedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
+    expect(unsharedIdx.visibility).toBe('actor_private');
+    expect(unsharedIdx.docs.map((d) => d.id)).toContain('doc_owner_private');
+
+    const sharedCommonRes = await app.request('/api/cloud-docs/skill-index', {
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_sub_shared_codex_1',
+        [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: '0',
+      },
+    });
+    expect(sharedCommonRes.status).toBe(200);
+    const sharedCommonIdx = (await sharedCommonRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
+    expect(sharedCommonIdx.visibility).toBe('shared_common');
+    expect(sharedCommonIdx.docs.map((d) => d.id)).toEqual(['doc_direct']);
+    expect(sharedCommonIdx.docs[0]!.folderPath).toBeNull();
+    expect(sharedCommonIdx.docs[0]!.folderId).toBeNull();
+
+    // History-isolated provider on same shared sub-session retains actor_private view
+    const isolatedRes = await app.request('/api/cloud-docs/skill-index', {
+      headers: {
+        Authorization: 'Bearer full-tok',
+        [SERVER_ID_HEADER]: 'srv-full',
+        [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_sub_shared_codex_1',
+        [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: '1',
+      },
+    });
+    expect(isolatedRes.status).toBe(200);
+    const isolatedIdx = (await isolatedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
+    expect(isolatedIdx.visibility).toBe('actor_private');
+    expect(isolatedIdx.docs.map((d) => d.id)).toContain('doc_owner_private');
   });
 });

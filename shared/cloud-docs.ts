@@ -16,6 +16,8 @@ export const CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH = '/generate-summary';
 export const CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH = '/generate-summaries';
 export const CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS = 100;
 export const CLOUD_DOC_SUMMARY_BATCH_CONCURRENCY = 3;
+export const CLOUD_DOCS_SESSION_NAME_HEADER = 'x-imcodes-session-name';
+export const CLOUD_DOCS_HISTORY_ISOLATED_HEADER = 'x-imcodes-actor-history-isolated';
 export const CLOUD_DOC_AUTO_SUMMARY_WS = {
   REQUEST: 'cloud_doc.summary_request',
   ACK: 'cloud_doc.summary_request_ack',
@@ -622,11 +624,15 @@ export interface CloudSkillDocIndexFolderSummary {
   ownerName?: string | null;
 }
 
+export type CloudSkillDocsVisibility = 'actor_private' | 'shared_common';
+
 export interface CloudSkillDocIndexResponse {
   docs: CloudSkillDocIndexItem[];
   foldedFolders: CloudSkillDocIndexFolderSummary[];
   totalMatched: number;
   truncated: boolean;
+  /** Optional server-declared catalog visibility (`shared_common` when intersected across shared session users). */
+  visibility?: CloudSkillDocsVisibility;
 }
 
 export interface CloudSkillDocsBinding {
@@ -634,6 +640,13 @@ export interface CloudSkillDocsBinding {
   /** Non-secret digest of the actor/token authority used to fetch this catalog. */
   authorityDigest: string;
   epoch?: string;
+}
+
+export interface CloudSkillDocsActorDeliveryState {
+  fingerprint: string | null;
+  epoch: string | null;
+  lastVerifiedAt: number | null;
+  hadNonEmpty?: boolean;
 }
 
 export interface CloudDocShareRecord {

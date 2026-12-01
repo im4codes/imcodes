@@ -19,6 +19,7 @@ import {
 } from '../ws/daemon-pod-rebalance.js';
 import { resolveMachineOperationalUser } from '../share/shared-machine-authority.js';
 import { isSharedOrContributedServer } from '../security/daemon-scope.js';
+import { listSharedSessionAudienceUserIds } from '../security/server-share-boundary.js';
 import type { Database } from '../db/client.js';
 import {
   checkOnlyOfficeDocumentInfoState,
@@ -127,6 +128,7 @@ import {
   listCloudDocFolders,
   listCloudDocIdsForShareTarget,
   listCloudDocSkillIndexRecipientUserIds,
+  listCommonCloudSkillDocsIndex,
   listCloudDocSharesForTarget,
   listCloudDocSummaryBatchPlan,
   listCloudDocs,
@@ -165,9 +167,11 @@ import {
   CLOUD_DOCS_AUTO_SUMMARY_SUBPATH,
   CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH,
   CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH,
+  CLOUD_DOCS_HISTORY_ISOLATED_HEADER,
   CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
+  CLOUD_DOCS_SESSION_NAME_HEADER,
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
   CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
   CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
@@ -2146,8 +2150,28 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
   // ── Cloud Docs: Bounded AI Skill Index for session startup ──────────────────
   routes.get('/cloud-docs/skill-index', async (c): Promise<Response> => {
-    const auth = await requireRegularUser(c);
+    const auth = await resolveRegularUserAuth(c);
     if (auth instanceof Response) return auth;
+    if (auth.serverId) {
+      const historyIsolated = c.req.header(CLOUD_DOCS_HISTORY_ISOLATED_HEADER) === '1';
+      if (!historyIsolated) {
+        const audience = await listSharedSessionAudienceUserIds(
+          c.env.DB,
+          auth.serverId,
+          c.req.header(CLOUD_DOCS_SESSION_NAME_HEADER),
+        );
+        if (audience.collaboratorUserIds.length > 0) {
+          const commonIndex = await listCommonCloudSkillDocsIndex(c.env.DB, {
+            ownerUserId: audience.ownerUserId ?? auth.daemonOwnerUserId ?? auth.userId,
+            actingUserId: auth.userId,
+            collaboratorUserIds: audience.collaboratorUserIds,
+          });
+          return c.json(commonIndex);
+        }
+      }
+      const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
+      return c.json({ ...index, visibility: 'actor_private' });
+    }
     const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
     return c.json(index);
   });

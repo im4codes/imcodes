@@ -2753,10 +2753,20 @@ function wireTransportCallbacks(
     if (!existing) return;
     const nextEpoch = meta?.epoch ?? undefined;
     const nextFingerprint = meta?.fingerprint ?? undefined;
+    const nextLastVerifiedAt = meta?.lastVerifiedAt ?? undefined;
+    const nextActorKey = meta?.actorKey ?? undefined;
+    const nextHadNonEmpty = meta?.hadNonEmpty;
+    const nextActorStates = meta?.actorStates;
+    const nextSharedHistory = meta?.sharedHistory === true ? true : existing.cloudSkillDocsSharedHistory;
     if (
       existing.cloudSkillDocsStartupDelivered === true
       && existing.cloudSkillDocsDeliveredEpoch === nextEpoch
       && existing.cloudSkillDocsDeliveredFingerprint === nextFingerprint
+      && existing.cloudSkillDocsLastVerifiedAt === nextLastVerifiedAt
+      && existing.cloudSkillDocsDeliveredActorKey === nextActorKey
+      && existing.cloudSkillDocsDeliveredHadNonEmpty === nextHadNonEmpty
+      && existing.cloudSkillDocsSharedHistory === nextSharedHistory
+      && JSON.stringify(existing.cloudSkillDocsActorStates ?? null) === JSON.stringify(nextActorStates ?? null)
     ) {
       return;
     }
@@ -2765,17 +2775,29 @@ function wireTransportCallbacks(
       cloudSkillDocsStartupDelivered: true,
       cloudSkillDocsDeliveredEpoch: nextEpoch,
       cloudSkillDocsDeliveredFingerprint: nextFingerprint,
+      cloudSkillDocsLastVerifiedAt: nextLastVerifiedAt,
+      cloudSkillDocsDeliveredActorKey: nextActorKey,
+      cloudSkillDocsDeliveredHadNonEmpty: nextHadNonEmpty,
+      cloudSkillDocsActorStates: nextActorStates,
+      ...(nextSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
       updatedAt: Date.now(),
     });
     logger.info({ sessionName }, 'Persisted cloudSkillDocsStartupDelivered state');
   };
-  runtime.onCloudSkillDocsStartupCleared = () => {
+  runtime.onCloudSkillDocsStartupCleared = (clearOpts) => {
     const existing = getSession(sessionName);
     if (!existing) return;
+    const preserveSharedHistory = clearOpts?.preserveSharedHistory === true;
+    const nextSharedHistory = preserveSharedHistory ? existing.cloudSkillDocsSharedHistory : undefined;
     if (
       existing.cloudSkillDocsStartupDelivered === undefined
       && existing.cloudSkillDocsDeliveredEpoch === undefined
       && existing.cloudSkillDocsDeliveredFingerprint === undefined
+      && existing.cloudSkillDocsLastVerifiedAt === undefined
+      && existing.cloudSkillDocsDeliveredActorKey === undefined
+      && existing.cloudSkillDocsDeliveredHadNonEmpty === undefined
+      && existing.cloudSkillDocsActorStates === undefined
+      && existing.cloudSkillDocsSharedHistory === nextSharedHistory
     ) {
       return;
     }
@@ -2784,6 +2806,11 @@ function wireTransportCallbacks(
       cloudSkillDocsStartupDelivered: undefined,
       cloudSkillDocsDeliveredEpoch: undefined,
       cloudSkillDocsDeliveredFingerprint: undefined,
+      cloudSkillDocsLastVerifiedAt: undefined,
+      cloudSkillDocsDeliveredActorKey: undefined,
+      cloudSkillDocsDeliveredHadNonEmpty: undefined,
+      cloudSkillDocsActorStates: undefined,
+      cloudSkillDocsSharedHistory: nextSharedHistory,
       updatedAt: Date.now(),
     });
     logger.info({ sessionName }, 'Cleared cloudSkillDocsStartupDelivered state after compaction');
@@ -3994,6 +4021,11 @@ export async function restoreTransportSessions(
       const preserveCloudDocsOnRestore = !freshOnRestore && s.cloudSkillDocsStartupDelivered === true;
       const preserveCloudDocsEpochOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredEpoch : undefined;
       const preserveCloudDocsFingerprintOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredFingerprint : undefined;
+      const preserveCloudDocsVerifiedAtOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsLastVerifiedAt : undefined;
+      const preserveCloudDocsActorKeyOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredActorKey : undefined;
+      const preserveCloudDocsHadNonEmptyOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsDeliveredHadNonEmpty : undefined;
+      const preserveCloudDocsActorStatesOnRestore = preserveCloudDocsOnRestore ? s.cloudSkillDocsActorStates : undefined;
+      const preserveCloudDocsSharedHistoryOnRestore = !freshOnRestore && s.cloudSkillDocsSharedHistory === true;
       if (freshQoderRestore) {
         logger.info({
           session: s.name,
@@ -4029,6 +4061,7 @@ export async function restoreTransportSessions(
           startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true || preserveStartupMemoryOnRestore,
           cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
             || (!freshOnRestore && (liveSession?.cloudSkillDocsStartupDelivered === true || preserveCloudDocsOnRestore)),
+          actorHistoryIsolated: provider.capabilities?.actorHistoryIsolation === true,
           ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
         });
       };
@@ -4260,6 +4293,11 @@ export async function restoreTransportSessions(
         cloudSkillDocsAlreadyDelivered: preserveCloudDocsOnRestore,
         ...(preserveCloudDocsEpochOnRestore ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpochOnRestore } : {}),
         ...(preserveCloudDocsFingerprintOnRestore ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprintOnRestore } : {}),
+        ...(preserveCloudDocsVerifiedAtOnRestore !== undefined ? { cloudSkillDocsLastVerifiedAt: preserveCloudDocsVerifiedAtOnRestore } : {}),
+        ...(preserveCloudDocsActorKeyOnRestore ? { cloudSkillDocsDeliveredActorKey: preserveCloudDocsActorKeyOnRestore } : {}),
+        ...(preserveCloudDocsHadNonEmptyOnRestore !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: preserveCloudDocsHadNonEmptyOnRestore } : {}),
+        ...(preserveCloudDocsActorStatesOnRestore ? { cloudSkillDocsActorStates: preserveCloudDocsActorStatesOnRestore } : {}),
+        ...(preserveCloudDocsSharedHistoryOnRestore ? { cloudSkillDocsSharedHistory: true } : {}),
       });
       if (rejectStaleRestoreInstance('after_runtime_initialize')) {
         await runtime.kill({ detachProviderSession: true }).catch((err) => {
@@ -4327,6 +4365,11 @@ export async function restoreTransportSessions(
           cloudSkillDocsStartupDelivered: undefined,
           cloudSkillDocsDeliveredEpoch: undefined,
           cloudSkillDocsDeliveredFingerprint: undefined,
+          cloudSkillDocsLastVerifiedAt: undefined,
+          cloudSkillDocsDeliveredActorKey: undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: undefined,
+          cloudSkillDocsActorStates: undefined,
+          cloudSkillDocsSharedHistory: undefined,
         } : {}),
         ...(freshQoderRestore
           ? { providerResumeId: undefined }
@@ -4834,6 +4877,11 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   const preserveCloudDocsDelivered = !opts.fresh && existing?.cloudSkillDocsStartupDelivered === true;
   const preserveCloudDocsEpoch = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredEpoch : undefined;
   const preserveCloudDocsFingerprint = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredFingerprint : undefined;
+  const preserveCloudDocsVerifiedAt = preserveCloudDocsDelivered ? existing?.cloudSkillDocsLastVerifiedAt : undefined;
+  const preserveCloudDocsActorKey = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredActorKey : undefined;
+  const preserveCloudDocsHadNonEmpty = preserveCloudDocsDelivered ? existing?.cloudSkillDocsDeliveredHadNonEmpty : undefined;
+  const preserveCloudDocsActorStates = preserveCloudDocsDelivered ? existing?.cloudSkillDocsActorStates : undefined;
+  const preserveCloudDocsSharedHistory = !opts.fresh && existing?.cloudSkillDocsSharedHistory === true;
   const boundServerId = await loadBoundServerIdForManagedMcp();
   const capabilityOwnerId = boundServerId ? getAuthenticatedCapabilityOwner(boundServerId) : undefined;
   const resolveRuntimeContextBootstrap = (
@@ -4851,6 +4899,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
       startupMemoryAlreadyInjected: refreshOpts?.startupMemoryAlreadyInjected === true || preserveStartupMemoryInject,
       cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
         || (!opts.fresh && (liveSession?.cloudSkillDocsStartupDelivered === true || preserveCloudDocsDelivered)),
+      actorHistoryIsolated: provider.capabilities?.actorHistoryIsolation === true,
       ...(onNamespaceResolved ? { onNamespaceResolved } : {}),
     });
   };
@@ -5226,6 +5275,11 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     cloudSkillDocsAlreadyDelivered: preserveCloudDocsDelivered,
     ...(preserveCloudDocsEpoch ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpoch } : {}),
     ...(preserveCloudDocsFingerprint ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprint } : {}),
+    ...(preserveCloudDocsVerifiedAt !== undefined ? { cloudSkillDocsLastVerifiedAt: preserveCloudDocsVerifiedAt } : {}),
+    ...(preserveCloudDocsActorKey ? { cloudSkillDocsDeliveredActorKey: preserveCloudDocsActorKey } : {}),
+    ...(preserveCloudDocsHadNonEmpty !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: preserveCloudDocsHadNonEmpty } : {}),
+    ...(preserveCloudDocsActorStates ? { cloudSkillDocsActorStates: preserveCloudDocsActorStates } : {}),
+    ...(preserveCloudDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
   });
   if (agentType === AGY_SDK_PROVIDER_ID && !ownsAgyLaunch(getSession(name))) {
     await runtime.kill({ detachProviderSession: true });
@@ -5344,7 +5398,12 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
           cloudSkillDocsStartupDelivered: true,
           ...(preserveCloudDocsEpoch ? { cloudSkillDocsDeliveredEpoch: preserveCloudDocsEpoch } : {}),
           ...(preserveCloudDocsFingerprint ? { cloudSkillDocsDeliveredFingerprint: preserveCloudDocsFingerprint } : {}),
+          ...(preserveCloudDocsVerifiedAt !== undefined ? { cloudSkillDocsLastVerifiedAt: preserveCloudDocsVerifiedAt } : {}),
+          ...(preserveCloudDocsActorKey ? { cloudSkillDocsDeliveredActorKey: preserveCloudDocsActorKey } : {}),
+          ...(preserveCloudDocsHadNonEmpty !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: preserveCloudDocsHadNonEmpty } : {}),
+          ...(preserveCloudDocsActorStates ? { cloudSkillDocsActorStates: preserveCloudDocsActorStates } : {}),
         } : {}),
+        ...(preserveCloudDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
         // Carry the dedup ring buffer over so previously-injected memories
         // are not re-injected into the same conversation after a rebuild.
         // recent-injection-history.ts owns writes; we just avoid clobbering.

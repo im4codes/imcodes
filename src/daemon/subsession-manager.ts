@@ -939,7 +939,12 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
           cloudSkillDocsStartupDelivered: true,
           ...(stored.cloudSkillDocsDeliveredEpoch ? { cloudSkillDocsDeliveredEpoch: stored.cloudSkillDocsDeliveredEpoch } : {}),
           ...(stored.cloudSkillDocsDeliveredFingerprint ? { cloudSkillDocsDeliveredFingerprint: stored.cloudSkillDocsDeliveredFingerprint } : {}),
+          ...(stored.cloudSkillDocsLastVerifiedAt !== undefined ? { cloudSkillDocsLastVerifiedAt: stored.cloudSkillDocsLastVerifiedAt } : {}),
+          ...(stored.cloudSkillDocsDeliveredActorKey ? { cloudSkillDocsDeliveredActorKey: stored.cloudSkillDocsDeliveredActorKey } : {}),
+          ...(stored.cloudSkillDocsDeliveredHadNonEmpty !== undefined ? { cloudSkillDocsDeliveredHadNonEmpty: stored.cloudSkillDocsDeliveredHadNonEmpty } : {}),
+          ...(stored.cloudSkillDocsActorStates ? { cloudSkillDocsActorStates: stored.cloudSkillDocsActorStates } : {}),
         } : {}),
+        ...(stored?.cloudSkillDocsSharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
         ...(stored?.recentInjectionHistory && stored.recentInjectionHistory.length > 0
           ? { recentInjectionHistory: stored.recentInjectionHistory }
           : {}),

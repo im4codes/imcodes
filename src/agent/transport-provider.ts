@@ -284,6 +284,9 @@ export interface ProviderCapabilities {
    * host supervised work.
    */
   nativeAgentAdmission: NativeAgentAdmissionMode;
+  /** True ONLY when this provider strictly isolates turn-injected preambles (`messagePreamble`)
+   *  so one actor's private context never persists into another actor's later turns on the same session. */
+  actorHistoryIsolation?: boolean;
 }
 
 export interface ProviderDelegationNotification {
@@ -419,6 +422,16 @@ export interface SessionConfig extends SessionIncognitoConfig {
   cloudSkillDocsDeliveredFingerprint?: string;
   /** Last delivered/verified Cloud Skill Docs cache epoch (paired with `cloudSkillDocsAlreadyDelivered`). */
   cloudSkillDocsDeliveredEpoch?: string;
+  /** Epoch ms when Cloud Skill Docs state was last verified with server/cache. */
+  cloudSkillDocsLastVerifiedAt?: number;
+  /** Canonical actor/session key for the legacy top-level delivered Cloud Skill Docs fields. */
+  cloudSkillDocsDeliveredActorKey?: string;
+  /** True when the last delivered Cloud Skill Docs catalog was non-empty. */
+  cloudSkillDocsDeliveredHadNonEmpty?: boolean;
+  /** Per-actor persisted Cloud Skill Docs delivery state restored across daemon restarts. */
+  cloudSkillDocsActorStates?: Record<string, import('../../shared/cloud-docs.js').CloudSkillDocsActorDeliveryState>;
+  /** True when the restored persistent thread has previously hosted participant or mixed turns. */
+  cloudSkillDocsSharedHistory?: boolean;
   /** One-shot cross-vendor context, delivered as message-side preamble. */
   pendingHandoff?: CrossVendorHandoffPack;
 }

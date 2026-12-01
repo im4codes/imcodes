@@ -2263,20 +2263,8 @@ export class GlobalTaskHub {
     if (extraServerIds.length === 0) return;
 
     const now = Date.now();
-    const [srvShareRows, sessShareRows] = await Promise.all([
-      activeDb.query<{ server_id: string }>(
-        'SELECT DISTINCT server_id FROM server_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
-        [cleanUsers, extraServerIds, now],
-      ).catch(() => []),
-      activeDb.query<{ server_id: string }>(
-        'SELECT DISTINCT server_id FROM session_shares WHERE target_user_id = ANY($1::text[]) AND server_id = ANY($2::text[]) AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $3)',
-        [cleanUsers, extraServerIds, now],
-      ).catch(() => []),
-    ]);
-    const targetServers = new Set<string>();
-    for (const row of [...srvShareRows, ...sessShareRows]) {
-      if (row.server_id) targetServers.add(row.server_id);
-    }
+    const { listSharedServerIdsForUsers } = await import('../security/server-share-boundary.js');
+    const targetServers = await listSharedServerIdsForUsers(activeDb, cleanUsers, extraServerIds, now);
     if (targetServers.size > 0) {
       WsBridge.broadcastToServerDaemons(targetServers, CLOUD_SKILL_DOCS_WS.INVALIDATED, payload);
     }

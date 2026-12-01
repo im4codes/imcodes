@@ -91,12 +91,25 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         : '';
       requestLog.push(`${req.method ?? 'GET'} ${url}`);
       if (url === '/api/cloud-docs/skill-index') {
-        if (smaHeader === 'sma-bob-turn') {
+        if (smaHeader.startsWith('sma-bob-turn')) {
           res.writeHead(skillIndexStatus, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             docs: [{
               id: 'cdoc_bob_1', name: 'bob-skill.md', folderId: 'fld_bob', folderPath: 'Skills',
               summary: 'BOB_PARTICIPANT_ONLY', aiIndexMode: 'auto', shared: true, ownerName: 'Bob', updatedAt: 2000,
+            }],
+            foldedFolders: [],
+            totalMatched: 1,
+            truncated: false,
+          }));
+          return;
+        }
+        if (smaHeader.startsWith('sma-carol-turn')) {
+          res.writeHead(skillIndexStatus, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            docs: [{
+              id: 'cdoc_carol_1', name: 'carol-skill.md', folderId: 'fld_carol', folderPath: 'Skills',
+              summary: 'CAROL_PARTICIPANT_ONLY', aiIndexMode: 'auto', shared: true, ownerName: 'Carol', updatedAt: 2000,
             }],
             foldedFolders: [],
             totalMatched: 1,
@@ -211,7 +224,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-rt' });
     setMemoryDaemonEnabled(false);
 
-    const makeRuntimeProvider = () => ({
+    const makeRuntimeProvider = (opts?: { actorHistoryIsolation?: boolean }) => ({
       id: 'test-transport',
       connectionMode: 'persistent',
       sessionOwnership: 'provider',
@@ -223,6 +236,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         multiTurn: true,
         attachments: false,
         contextSupport: 'full-normalized-context-injection',
+        ...(opts?.actorHistoryIsolation ? { actorHistoryIsolation: true } : {}),
       },
       connect: vi.fn(),
       disconnect: vi.fn(),
@@ -252,7 +266,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     resetAllSummarySyncHistories();
-    const prov1 = makeRuntimeProvider();
+    const prov1 = makeRuntimeProvider({ actorHistoryIsolation: true });
     const rt1 = new TransportSessionRuntime(prov1, 'deck_owner_deferred_to_part');
     rt1.setContextBootstrapResolver(async () => ownerBootstrap);
     rt1.deferContextBootstrap(Promise.resolve(ownerBootstrap));
@@ -276,7 +290,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     resetAllSummarySyncHistories();
-    const prov2 = makeRuntimeProvider();
+    const prov2 = makeRuntimeProvider({ actorHistoryIsolation: true });
     const rt2 = new TransportSessionRuntime(prov2, 'deck_owner_timeout_to_part');
     // Seed launch-time owner artifact, then hang dispatch-phase refresh past timeout
     (rt2 as unknown as { applyContextBootstrap(b: TransportContextBootstrap): void }).applyContextBootstrap(ownerBootstrap);
@@ -527,11 +541,21 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
             upsertSession({ ...cur, startupMemoryInjected: true, updatedAt: Date.now() });
           }
         };
-        rt.onCloudSkillDocsStartupDelivered = () => {
+        rt.onCloudSkillDocsStartupDelivered = (meta) => {
           const cur = getSession(sessionName);
-          if (cur && cur.cloudSkillDocsStartupDelivered !== true) {
-            upsertSession({ ...cur, cloudSkillDocsStartupDelivered: true, updatedAt: Date.now() });
-          }
+          if (!cur) return;
+          upsertSession({
+            ...cur,
+            cloudSkillDocsStartupDelivered: true,
+            cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+            cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+            cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+            cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+            cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+            cloudSkillDocsActorStates: meta?.actorStates,
+            ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+            updatedAt: Date.now(),
+          });
         };
         rt.setContextBootstrapResolver((refreshOpts) => {
           const live = getSession(sessionName);
@@ -568,7 +592,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
       expect(getSession(sessionName)?.startupMemoryInjected).toBeUndefined();
 
-      // T+61s: expire cache completely, call Turn 3 via REAL resolveTransportContextBootstrap -> ZERO GETs & ZERO cloud docs
+      // T+61s: expire cache completely -> performs bounded 1 GET verification, and since content is UNCHANGED sends ZERO duplicate cloud docs
       const baseNow = Date.now();
       const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow + 61_000);
       __clearCloudSkillDocsIndexCacheForTests();
@@ -576,20 +600,28 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       rt1.send('Turn 3 at T+61s', 'm-t61-3');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
       nowSpy.mockRestore();
-      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
       const p3 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { startupMemory?: unknown };
       expect(p3.startupMemory).toBeUndefined();
       await rt1.kill();
 
-      // 2. Cold restore of memory-off session that ALREADY delivered cloud docs (startupMemoryInjected=undefined, cloudSkillDocsStartupDelivered=true) -> ZERO GETs
+      // 2. Cold restore of memory-off session within 60s TTL -> ZERO GETs
       __clearCloudSkillDocsIndexCacheForTests();
       requestLog = [];
       const rtMemOffRestore = new TransportSessionRuntime(prov, sessionName);
       wireProdCallbacks(rtMemOffRestore);
+      const savedMemOff = getSession(sessionName);
       await rtMemOffRestore.initialize({
         sessionKey: sessionName,
-        startupMemoryAlreadyInjected: getSession(sessionName)?.startupMemoryInjected === true,
-        cloudSkillDocsAlreadyDelivered: getSession(sessionName)?.cloudSkillDocsStartupDelivered === true,
+        startupMemoryAlreadyInjected: savedMemOff?.startupMemoryInjected === true,
+        cloudSkillDocsAlreadyDelivered: savedMemOff?.cloudSkillDocsStartupDelivered === true,
+        cloudSkillDocsDeliveredEpoch: savedMemOff?.cloudSkillDocsDeliveredEpoch,
+        cloudSkillDocsDeliveredFingerprint: savedMemOff?.cloudSkillDocsDeliveredFingerprint,
+        cloudSkillDocsLastVerifiedAt: savedMemOff?.cloudSkillDocsLastVerifiedAt,
+        cloudSkillDocsDeliveredActorKey: savedMemOff?.cloudSkillDocsDeliveredActorKey,
+        cloudSkillDocsDeliveredHadNonEmpty: savedMemOff?.cloudSkillDocsDeliveredHadNonEmpty,
+        cloudSkillDocsActorStates: savedMemOff?.cloudSkillDocsActorStates,
+        cloudSkillDocsSharedHistory: savedMemOff?.cloudSkillDocsSharedHistory,
       });
       rtMemOffRestore.send('Turn after memory-off cold restore', 'm-restore-memoff');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
@@ -598,9 +630,20 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(p4.startupMemory).toBeUndefined();
       await rtMemOffRestore.kill();
 
-      // 3. Cold restore of older/404 record (startupMemoryInjected=true, cloudSkillDocsStartupDelivered=undefined) -> delivers cloud docs ONCE, keeps 0 follow-ups at T+61s
+      // 3. Cold restore of older/404 record (startupMemoryInjected=true, cloudSkillDocsStartupDelivered=undefined) -> delivers cloud docs ONCE, keeps 0 follow-ups within 60s TTL
       const curForLegacy = getSession(sessionName)!;
-      upsertSession({ ...curForLegacy, startupMemoryInjected: true, cloudSkillDocsStartupDelivered: undefined, updatedAt: Date.now() });
+      upsertSession({
+        ...curForLegacy,
+        startupMemoryInjected: true,
+        cloudSkillDocsStartupDelivered: undefined,
+        cloudSkillDocsDeliveredEpoch: undefined,
+        cloudSkillDocsDeliveredFingerprint: undefined,
+        cloudSkillDocsLastVerifiedAt: undefined,
+        cloudSkillDocsDeliveredActorKey: undefined,
+        cloudSkillDocsDeliveredHadNonEmpty: undefined,
+        cloudSkillDocsActorStates: undefined,
+        updatedAt: Date.now(),
+      });
       __clearCloudSkillDocsIndexCacheForTests();
       requestLog = [];
       const rtLegacyRestore = new TransportSessionRuntime(prov, sessionName);
@@ -617,10 +660,10 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index').length).toBeGreaterThanOrEqual(1);
 
-      // Follow-up at T+61s after legacy restore -> ZERO GETs
+      // Follow-up within TTL after legacy restore -> ZERO GETs
       __clearCloudSkillDocsIndexCacheForTests();
       requestLog = [];
-      rtLegacyRestore.send('Turn 2 after legacy restore T+61s', 'm-legacy-restore-2');
+      rtLegacyRestore.send('Turn 2 after legacy restore within TTL', 'm-legacy-restore-2');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
       const p6 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[5]![1] as { startupMemory?: unknown };
@@ -767,6 +810,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         multiTurn: true,
         attachments: false,
         contextSupport: 'full-normalized-context-injection',
+        actorHistoryIsolation: true,
         compact: {
           execution: 'slash-command',
           providerCommand: '/compact',
@@ -837,10 +881,15 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
             cloudSkillDocsStartupDelivered: true,
             cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
             cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+            cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+            cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+            cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+            cloudSkillDocsActorStates: meta?.actorStates,
+            ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
             updatedAt: Date.now(),
           });
         };
-        rt.onCloudSkillDocsStartupCleared = () => {
+        rt.onCloudSkillDocsStartupCleared = (clearOpts) => {
           const cur = getSession(sessionName);
           if (!cur) return;
           upsertSession({
@@ -848,6 +897,11 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
             cloudSkillDocsStartupDelivered: undefined,
             cloudSkillDocsDeliveredEpoch: undefined,
             cloudSkillDocsDeliveredFingerprint: undefined,
+            cloudSkillDocsLastVerifiedAt: undefined,
+            cloudSkillDocsDeliveredActorKey: undefined,
+            cloudSkillDocsDeliveredHadNonEmpty: undefined,
+            cloudSkillDocsActorStates: undefined,
+            cloudSkillDocsSharedHistory: clearOpts?.preserveSharedHistory ? cur.cloudSkillDocsSharedHistory : undefined,
             updatedAt: Date.now(),
           });
         };
@@ -942,20 +996,32 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(call4.messagePreamble ?? '').toContain('Updated blue-green deploy checklist');
       expect(call4.messagePreamble ?? '').toContain('Incident triage steps');
 
-      // Turn 5: all skill docs unpinned (empty index) + epoch bump -> zero stale docs & zero injection
+      // Turn 5: all skill docs unpinned (empty index) + epoch bump -> emits explicit empty-replacement marker once, dropping old catalog
       invalidateCloudSkillDocsIndexCache('srv-1');
       skillIndexPayload = { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
       rt.send('Turn 5 after unpin all', 'm-hot-5');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
       const call5 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[4]![1] as { messagePreamble?: string; startupMemory?: unknown };
       expect(call5.messagePreamble ?? '').not.toContain('Updated blue-green deploy checklist');
-      expect(call5.startupMemory).toBeUndefined();
+      expect(call5.messagePreamble ?? '').toContain('<cloud-skill-docs advisory="true">');
+      expect(call5.messagePreamble ?? '').toContain('previously injected Cloud Docs AI skill entries are now empty/inactive');
 
-      // Turn 6: follow-up while empty stays 0 GETs
+      // Turn 6: follow-up while empty stays 0 GETs and emits NO repeated empty notice (even after epoch bump while still empty)
       requestLog = [];
       rt.send('Turn 6 follow-up while empty', 'm-hot-6');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      const call6 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[5]![1] as { startupMemory?: unknown };
+      expect(call6.startupMemory).toBeUndefined();
+
+      // Also verify an epoch bump while still empty re-verifies (1 GET) without emitting a repeat empty notice
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      requestLog = [];
+      rt.send('Turn 6b epoch bump while still empty', 'm-hot-6b');
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(7), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+      const call6b = (prov.send as ReturnType<typeof vi.fn>).mock.calls[6]![1] as { startupMemory?: unknown };
+      expect(call6b.startupMemory).toBeUndefined();
 
       // Turn 7: user re-pins doc while previously empty + epoch bump -> injects newly pinned doc!
       invalidateCloudSkillDocsIndexCache('srv-1');
@@ -976,14 +1042,14 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         truncated: false,
       };
       rt.send('Turn 7 after re-pin', 'm-hot-7');
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(7), { timeout: 5_000 });
-      const call7 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[6]![1] as { messagePreamble?: string };
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(8), { timeout: 5_000 });
+      const call7 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[7]![1] as { messagePreamble?: string };
       expect(call7.messagePreamble ?? '').toContain('Newly re-pinned skill summary');
 
       // Turn 8: /compact stays byte-clean on slash command AND resets persisted + runtime delivered state
       rt.send(SESSION_COMPACT_COMMAND, 'm-hot-compact');
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(8), { timeout: 5_000 });
-      const compactCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[7]![1] as {
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(9), { timeout: 5_000 });
+      const compactCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[8]![1] as {
         userMessage?: string;
         assembledMessage?: string;
         messagePreamble?: string;
@@ -999,15 +1065,15 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
 
       // Turn 9: next ordinary turn after /compact re-injects <cloud-skill-docs> cleanly!
       rt.send('Turn 9 after /compact', 'm-hot-9');
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(9), { timeout: 5_000 });
-      const call9 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[8]![1] as { messagePreamble?: string };
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(10), { timeout: 5_000 });
+      const call9 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[9]![1] as { messagePreamble?: string };
       expect(call9.messagePreamble ?? '').toContain('<cloud-skill-docs advisory="true">');
       expect(call9.messagePreamble ?? '').toContain('Newly re-pinned skill summary');
       expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
 
       // Turn 10: /compact followed by cold restore STILL re-injects on next ordinary turn
       rt.send(SESSION_COMPACT_COMMAND, 'm-hot-compact-2');
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(10), { timeout: 5_000 });
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(11), { timeout: 5_000 });
       expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBeUndefined();
       await rt.kill();
 
@@ -1023,7 +1089,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       // Hold an active turn so Participant Bob + Owner messages drain together as a genuine `mixed` batch (must fail closed)
       holdComplete = true;
       rtRestoredAfterCompact.send('Hold turn before mixed', 'm-hold');
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(11), { timeout: 5_000 });
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(12), { timeout: 5_000 });
       await vi.waitFor(() => expect(releaseComplete).toBeTruthy(), { timeout: 5_000 });
       holdComplete = false;
       rtRestoredAfterCompact.send('Mixed owner+part', 'm-mixed', undefined, undefined, {
@@ -1039,8 +1105,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       const rel = releaseComplete!;
       releaseComplete = null;
       rel();
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(12), { timeout: 5_000 });
-      const mixedCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[11]![1] as { messagePreamble?: string };
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(13), { timeout: 5_000 });
+      const mixedCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[12]![1] as { messagePreamble?: string };
       expect(mixedCall.messagePreamble ?? '').not.toContain('Newly re-pinned skill summary');
       expect(mixedCall.messagePreamble ?? '').not.toContain('BOB_PARTICIPANT_ONLY');
 
@@ -1054,14 +1120,310 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         },
         sharedMachineAuthority: 'sma-bob-turn',
       });
-      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(13), { timeout: 5_000 });
-      const partCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[12]![1] as { messagePreamble?: string };
+      await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(14), { timeout: 5_000 });
+      const partCall = (prov.send as ReturnType<typeof vi.fn>).mock.calls[13]![1] as { messagePreamble?: string };
       expect(partCall.messagePreamble ?? '').toContain('BOB_PARTICIPANT_ONLY');
       expect(partCall.messagePreamble ?? '').not.toContain('Newly re-pinned skill summary');
 
       await rtRestoredAfterCompact.kill();
     } finally {
       removeSession(sessionName);
+    }
+  });
+
+  it('counterexamples for P0 #1/#2/#4/#5: same-epoch 60s TTL refresh & error retry, rotated participant token dedup, actor-scoped cold restore, unpin send-failure retry, shared persistent thread history isolation, and mid-flight recall invalidation strip', async () => {
+    vi.stubEnv('IMCODES_SHARED_CONTEXT_RUNTIME_SEND', '1');
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-p0.json'));
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-p0' });
+    setMemoryDaemonEnabled(false);
+
+    // ── 1) P0 #1 & #2: Same-epoch 60s TTL refresh (missed WS), 500 failure retry, and unpin failure retry ──
+    let currentTime = 1_700_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentTime);
+    let rejectNextSend = false;
+    let onCompleteA: ((s: string, m: AgentMessage) => void) | undefined;
+    const provIsolated = {
+      id: 'test-transport',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+        actorHistoryIsolation: true,
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      send: vi.fn().mockImplementation(async () => {
+        if (rejectNextSend) {
+          rejectNextSend = false;
+          throw new Error('transient provider send failure');
+        }
+        queueMicrotask(() => onCompleteA?.('prov-p0-a', { id: `m-${Math.random()}`, role: 'assistant', content: 'ok', timestamp: currentTime } as unknown as AgentMessage));
+      }),
+      cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('prov-p0-a'),
+      endSession: vi.fn(),
+      onDelta: () => () => undefined,
+      onComplete: (cb: (s: string, m: AgentMessage) => void) => { onCompleteA = cb; return () => undefined; },
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+    } as unknown as TransportProvider;
+
+    const sessionA = 'deck_p0_ttl_and_tokens';
+    removeSession(sessionA);
+    try {
+      upsertSession({
+        name: sessionA, projectName: 'demo', role: 'brain', agentType: 'claude-code-sdk', projectDir: tempDir,
+        state: 'idle', restarts: 0, restartTimestamps: [], createdAt: currentTime, updatedAt: currentTime,
+      });
+      const rtA = new TransportSessionRuntime(provIsolated, sessionA);
+      rtA.onCloudSkillDocsStartupDelivered = (meta) => {
+        const cur = getSession(sessionA);
+        if (!cur) return;
+        upsertSession({
+          ...cur,
+          cloudSkillDocsStartupDelivered: true,
+          cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+          cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+          cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+          cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+          cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+          cloudSkillDocsActorStates: meta?.actorStates,
+          ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+          updatedAt: currentTime,
+        });
+      };
+      await rtA.initialize({ sessionKey: sessionA, serverId: 'srv-1' });
+
+      // T=0: owner delivers v1
+      rtA.send('T0 initial', 'm-ttl-0');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { messagePreamble?: string }).messagePreamble ?? '').toContain('Zero-downtime deploy steps');
+
+      // Server updates doc WITHOUT WS invalidation (epoch does NOT change!)
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_skill_1', name: 'deploy.md', folderId: 'cdf_skills', folderPath: 'Skills', summary: 'TTL_REFRESHED_NO_WS_V2', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 2000 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      // T+30s (< 60s TTL): 0 GETs, no re-injection
+      currentTime += 30_000;
+      requestLog = [];
+      rtA.send('T+30s within TTL', 'm-ttl-30');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // T+61s (>= 60s TTL, SAME epoch) with 500 failure -> MUST NOT advance lastVerifiedAt
+      currentTime += 31_000;
+      skillIndexStatus = 500;
+      requestLog = [];
+      rtA.send('T+61s server 500', 'm-ttl-61-err');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { startupMemory?: unknown }).startupMemory).toBeUndefined();
+
+      // Next turn immediately retries (server recovered 200) -> hot-injects TTL_REFRESHED_NO_WS_V2!
+      skillIndexStatus = 200;
+      requestLog = [];
+      rtA.send('T+62s retry after 500', 'm-ttl-62-ok');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[3]![1] as { messagePreamble?: string }).messagePreamble ?? '').toContain('TTL_REFRESHED_NO_WS_V2');
+
+      // P0 #1b: Same participant Bob with rotated per-turn sharedMachineAuthority tokens deduplicates cleanly!
+      rtA.send('Bob turn 1 token-1', 'm-bob-t1', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-turn-1',
+      });
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[4]![1] as { messagePreamble?: string }).messagePreamble ?? '').toContain('BOB_PARTICIPANT_ONLY');
+
+      requestLog = [];
+      rtA.send('Bob turn 2 rotated token-2', 'm-bob-t2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-turn-2',
+      });
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[5]![1] as { startupMemory?: unknown }).startupMemory).toBeUndefined();
+
+      // Even across epoch bump with identical Bob catalog + fresh token-3, Bob deduplicates cleanly
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      requestLog = [];
+      rtA.send('Bob turn 3 epoch bump unchanged token-3', 'm-bob-t3', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-turn-3',
+      });
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(7), { timeout: 5_000 });
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[6]![1] as { startupMemory?: unknown }).startupMemory).toBeUndefined();
+
+      // P0 #1c: Cold restore actor isolation: saved Bob & Owner states must NOT suppress a brand-new participant user-carol!
+      await rtA.kill();
+      const savedA = getSession(sessionA)!;
+      const rtACold = new TransportSessionRuntime(provIsolated, sessionA);
+      await rtACold.initialize({
+        sessionKey: sessionA,
+        serverId: 'srv-1',
+        cloudSkillDocsAlreadyDelivered: savedA.cloudSkillDocsStartupDelivered === true,
+        cloudSkillDocsDeliveredEpoch: savedA.cloudSkillDocsDeliveredEpoch,
+        cloudSkillDocsDeliveredFingerprint: savedA.cloudSkillDocsDeliveredFingerprint,
+        cloudSkillDocsLastVerifiedAt: savedA.cloudSkillDocsLastVerifiedAt,
+        cloudSkillDocsDeliveredActorKey: savedA.cloudSkillDocsDeliveredActorKey,
+        cloudSkillDocsDeliveredHadNonEmpty: savedA.cloudSkillDocsDeliveredHadNonEmpty,
+        cloudSkillDocsActorStates: savedA.cloudSkillDocsActorStates,
+      });
+      rtACold.send('Bob restored within TTL', 'm-bob-restored', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-turn-restored',
+      });
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(8), { timeout: 5_000 });
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[7]![1] as { startupMemory?: unknown }).startupMemory).toBeUndefined();
+
+      rtACold.send('Carol first turn after restore', 'm-carol-restored', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-carol', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-carol-turn',
+      });
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(9), { timeout: 5_000 });
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[8]![1] as { messagePreamble?: string }).messagePreamble ?? '').toContain('CAROL_PARTICIPANT_ONLY');
+
+      // P0 #2: Unpin transition rejected by provider MUST retry empty replacement on next turn, then suppress repeats once accepted
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = { docs: [], foldedFolders: [], totalMatched: 0, truncated: false };
+      rejectNextSend = true;
+      rtACold.send('Owner unpin fails first', 'm-unpin-fail');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(10), { timeout: 5_000 });
+      // Wait for retryable error dispatch failure handling before sending Turn 11 -> reset runtime with clean send
+      await rtACold.kill();
+
+      const rtAColdRetry = new TransportSessionRuntime(provIsolated, sessionA);
+      await rtAColdRetry.initialize({
+        sessionKey: sessionA,
+        serverId: 'srv-1',
+        cloudSkillDocsAlreadyDelivered: savedA.cloudSkillDocsStartupDelivered === true,
+        cloudSkillDocsDeliveredEpoch: savedA.cloudSkillDocsDeliveredEpoch,
+        cloudSkillDocsDeliveredFingerprint: savedA.cloudSkillDocsDeliveredFingerprint,
+        cloudSkillDocsLastVerifiedAt: savedA.cloudSkillDocsLastVerifiedAt,
+        cloudSkillDocsDeliveredActorKey: savedA.cloudSkillDocsDeliveredActorKey,
+        cloudSkillDocsDeliveredHadNonEmpty: savedA.cloudSkillDocsDeliveredHadNonEmpty,
+        cloudSkillDocsActorStates: savedA.cloudSkillDocsActorStates,
+      });
+      rtAColdRetry.send('Owner unpin accepted retry', 'm-unpin-retry-ok');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(11), { timeout: 5_000 });
+      expect(((provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[10]![1] as { messagePreamble?: string }).messagePreamble ?? '').toContain('previously injected Cloud Docs AI skill entries are now empty/inactive');
+      await rtAColdRetry.kill();
+
+      // ── 2) P0 #4: Stateful persistent thread (Codex-style, actorHistoryIsolation=false) with accumulated threadHistory[] ──
+      const threadHistory: string[] = [];
+      let onCompleteCodex: ((s: string, m: AgentMessage) => void) | undefined;
+      const provCodexPersistent = {
+        id: 'codex-sdk',
+        connectionMode: 'local-sdk',
+        sessionOwnership: 'shared',
+        capabilities: {
+          streaming: true, toolCalling: true, approval: true, sessionRestore: true,
+          multiTurn: true, attachments: true, contextSupport: 'degraded-message-side-context-mapping',
+        },
+        connect: vi.fn(), disconnect: vi.fn(), cancel: vi.fn(), endSession: vi.fn(),
+        createSession: vi.fn().mockResolvedValue('codex-thr-1'),
+        onDelta: () => () => undefined,
+        onComplete: (cb: (s: string, m: AgentMessage) => void) => { onCompleteCodex = cb; return () => undefined; },
+        onError: () => () => undefined, onApprovalRequest: () => undefined, onStatus: () => () => undefined,
+        onUsage: () => () => undefined, onToolCall: () => () => undefined, respondApproval: vi.fn().mockResolvedValue(undefined),
+        send: vi.fn().mockImplementation(async (_sid: string, p: { messagePreamble?: string; userMessage: string }) => {
+          threadHistory.push([p.messagePreamble, p.userMessage].filter(Boolean).join('\n\n'));
+          queueMicrotask(() => onCompleteCodex?.('codex-thr-1', { id: `cm-${Math.random()}`, role: 'assistant', content: 'ok', timestamp: currentTime } as unknown as AgentMessage));
+        }),
+      } as unknown as TransportProvider;
+
+      const rtCodex = new TransportSessionRuntime(provCodexPersistent, 'deck_p0_codex_shared');
+      await rtCodex.initialize({ sessionKey: 'deck_p0_codex_shared', serverId: 'srv-1' });
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_common', name: 'common.md', folderId: null, folderPath: null, summary: 'COMMON_MUTUAL_DOC', aiIndexMode: 'pin', shared: true, ownerName: 'Alice', updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common',
+      };
+      rtCodex.send('Owner Turn 1 on shared Codex thread', 'c-1');
+      await vi.waitFor(() => expect(threadHistory).toHaveLength(1), { timeout: 5_000 });
+      expect(threadHistory.join('\n')).toContain('COMMON_MUTUAL_DOC');
+
+      // Participant joins thread -> marks thread shared permanently; subsequent Owner hot-refresh with non-shared_common private doc MUST NOT enter threadHistory!
+      rtCodex.send('Bob Turn 2 joins thread', 'c-2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-codex',
+      });
+      await vi.waitFor(() => expect(threadHistory).toHaveLength(2), { timeout: 5_000 });
+      // Participant turn did NOT get BOB_PARTICIPANT_ONLY private doc (server mock lacks shared_common -> fail-closed!)
+      expect(threadHistory.join('\n')).not.toContain('BOB_PARTICIPANT_ONLY');
+
+      // Now simulate owner adding private summary without visibility: 'shared_common' + epoch bump
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_priv', name: 'priv.md', folderId: null, folderPath: null, summary: 'OWNER_PRIVATE_HOT_SECRET', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 500 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private',
+      };
+      rtCodex.send('Owner Turn 3 after share', 'c-3');
+      await vi.waitFor(() => expect(threadHistory).toHaveLength(3), { timeout: 5_000 });
+      expect(threadHistory.join('\n')).not.toContain('OWNER_PRIVATE_HOT_SECRET');
+      // Even a subsequent mixed/participant turn sees zero owner-private hot-refresh leakage in full persistent threadHistory
+      rtCodex.send('Bob Turn 4 reads thread history', 'c-4', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-codex-2',
+      });
+      await vi.waitFor(() => expect(threadHistory).toHaveLength(4), { timeout: 5_000 });
+      expect(threadHistory.join('\n')).not.toContain('OWNER_PRIVATE_HOT_SECRET');
+      await rtCodex.kill();
+
+      // ── 3) P0 #5: Mid-flight invalidation during suspended recall await strips stale docs before send AND skips commit ──
+      const rtMidFlight = new TransportSessionRuntime(provIsolated, 'deck_p0_midflight');
+      await rtMidFlight.initialize({ sessionKey: 'deck_p0_midflight', serverId: 'srv-1' });
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_old', name: 'old.md', folderId: null, folderPath: null, summary: 'STALE_PRE_RECALL_DOC', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      let releaseRecall!: () => void;
+      const recallGate = new Promise<void>((resolve) => { releaseRecall = resolve; });
+      const origRecall = (rtMidFlight as unknown as { buildTransportMessageRecallResultWithinBudget: (...args: unknown[]) => Promise<unknown> }).buildTransportMessageRecallResultWithinBudget.bind(rtMidFlight);
+      let holdOnce = true;
+      vi.spyOn(rtMidFlight as unknown as { buildTransportMessageRecallResultWithinBudget: (...args: unknown[]) => Promise<unknown> }, 'buildTransportMessageRecallResultWithinBudget')
+        .mockImplementation(async (...args: unknown[]) => {
+          if (holdOnce) {
+            holdOnce = false;
+            await recallGate;
+          }
+          return origRecall(...args);
+        });
+
+      const sendCountBeforeMid = (provIsolated.send as ReturnType<typeof vi.fn>).mock.calls.length;
+      rtMidFlight.send('Turn suspended in recall', 'm-mid-1');
+      // Wait until reconciliation fetch completed and recall is paused
+      await vi.waitFor(() => expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index').length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+      // Invalidate mid-flight & update server payload while recall is still blocked!
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_new', name: 'new.md', folderId: null, folderPath: null, summary: 'FRESH_POST_INVALIDATION_DOC', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      releaseRecall();
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(sendCountBeforeMid + 1), { timeout: 5_000 });
+      const midCall1 = (provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[sendCountBeforeMid]![1] as { messagePreamble?: string };
+      expect(midCall1.messagePreamble ?? '').not.toContain('STALE_PRE_RECALL_DOC');
+
+      // Because mid-flight invalidation withheld ledger commit, the very next turn MUST fetch & deliver FRESH_POST_INVALIDATION_DOC!
+      rtMidFlight.send('Turn after mid-flight strip', 'm-mid-2');
+      await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(sendCountBeforeMid + 2), { timeout: 5_000 });
+      const midCall2 = (provIsolated.send as ReturnType<typeof vi.fn>).mock.calls[sendCountBeforeMid + 1]![1] as { messagePreamble?: string };
+      expect(midCall2.messagePreamble ?? '').toContain('FRESH_POST_INVALIDATION_DOC');
+      await rtMidFlight.kill();
+    } finally {
+      nowSpy.mockRestore();
+      removeSession(sessionA);
     }
   });
 });

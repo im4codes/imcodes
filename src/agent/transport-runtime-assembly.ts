@@ -184,6 +184,13 @@ export interface DispatchSharedContextSendOptions {
   onBeforeProviderSend?: () => void;
   /** Optional synchronous final-boundary identity recheck immediately before `provider.send()`. */
   resolveIdentityBeforeSend?: () => string | undefined;
+  /** Optional synchronous final-boundary Cloud Skill Docs recheck (epoch & live actor authority)
+   *  evaluated right before `provider.send()` and inside `rematerializeOutboundPayload()`. */
+  resolveCloudSkillDocsBeforeSend?: () => {
+    valid: boolean;
+    expectedBinding?: CloudSkillDocsBinding | null;
+    participantRestricted?: boolean;
+  };
 }
 
 export interface DispatchSharedContextSendResult {
@@ -222,6 +229,10 @@ const turnPayloadSystemPromptRebuilders = new WeakMap<
   ProviderContextPayload,
   TurnPayloadSystemPromptRebuilder
 >();
+const turnPayloadCloudDocsRevalidators = new WeakMap<
+  ProviderContextPayload,
+  () => ProviderContextPayload
+>();
 
 export function getTurnPayloadSystemPromptRebuilder(
   payload: ProviderContextPayload,
@@ -259,6 +270,15 @@ export function dispatchSharedContextSend(
       ? resolvedInput
       : { ...resolvedInput, identityPrompt: plainIdentity };
 
+    const sameCloudDocsBinding = (
+      a: CloudSkillDocsBinding | null | undefined,
+      b: CloudSkillDocsBinding | null | undefined,
+    ): boolean => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.actorKind === b.actorKind && a.authorityDigest === b.authorityDigest && a.epoch === b.epoch;
+    };
+
     const registerRebuilder = (
       targetPayload: ProviderContextPayload,
       state: { bakedInput: typeof resolvedInput; candidateInput: typeof resolvedInput },
@@ -269,37 +289,69 @@ export function dispatchSharedContextSend(
           ? options.resolveIdentityBeforeSend()?.trim() || undefined
           : plainIdentity
       );
-      const rebuildWith = (nextSystemPrompt?: string): ProviderContextPayload => {
-        const latestIdentity = resolveLatestLiveIdentity();
+      const rebuildWith = (
+        nextSystemPrompt?: string,
+        rebuildOpts: { includeLiveIdentity?: boolean } = {},
+      ): ProviderContextPayload => {
+        const includeLiveIdentity = rebuildOpts.includeLiveIdentity ?? true;
+        const latestIdentity = includeLiveIdentity
+          ? resolveLatestLiveIdentity()
+          : state.bakedInput.identityPrompt;
+        const latestCloudDocs = options?.resolveCloudSkillDocsBeforeSend?.();
+        const hasCloudDocsInState = Boolean(
+          state.bakedInput.startupMemory?.cloudSkillDocsIndex
+          || state.bakedInput.startupMemory?.cloudSkillDocsBinding
+          || state.candidateInput.startupMemory?.cloudSkillDocsIndex
+          || state.candidateInput.startupMemory?.cloudSkillDocsBinding,
+        );
+        const cloudDocsStateChanged = Boolean(
+          latestCloudDocs && hasCloudDocsInState && (
+            !latestCloudDocs.valid
+            || (latestCloudDocs.participantRestricted !== undefined
+              && Boolean(latestCloudDocs.participantRestricted) !== Boolean(state.bakedInput.participantRestricted))
+            || (latestCloudDocs.expectedBinding !== undefined
+              && !sameCloudDocsBinding(latestCloudDocs.expectedBinding, state.bakedInput.expectedCloudSkillDocsBinding))
+          ),
+        );
         const effectiveSystemPrompt = nextSystemPrompt !== undefined
           ? nextSystemPrompt
           : state.bakedInput.systemPrompt;
         if (
           effectiveSystemPrompt === state.bakedInput.systemPrompt
           && latestIdentity === state.bakedInput.identityPrompt
+          && !cloudDocsStateChanged
         ) {
           return targetPayload;
         }
-        const nextBakedInput = {
+        const nextStartupMemory = latestCloudDocs && !latestCloudDocs.valid && state.candidateInput.startupMemory
+          ? stripUnauthorizedCloudSkillDocs(state.candidateInput.startupMemory)
+          : state.candidateInput.startupMemory;
+        const nextCandidateInput = {
           ...state.candidateInput,
           systemPrompt: effectiveSystemPrompt,
+          ...(latestCloudDocs !== undefined ? {
+            ...(latestCloudDocs.participantRestricted !== undefined ? { participantRestricted: latestCloudDocs.participantRestricted } : {}),
+            ...(latestCloudDocs.expectedBinding !== undefined ? { expectedCloudSkillDocsBinding: latestCloudDocs.expectedBinding } : {}),
+            startupMemory: nextStartupMemory,
+          } : {}),
+        };
+        const nextBakedInput = {
+          ...nextCandidateInput,
           identityPrompt: latestIdentity,
         };
         const rebuilt = buildProviderContextPayload(provider, nextBakedInput);
         enforceDispatchAuthority(rebuilt);
         return registerRebuilder(rebuilt, {
           bakedInput: nextBakedInput,
-          candidateInput: {
-            ...state.candidateInput,
-            systemPrompt: effectiveSystemPrompt,
-          },
+          candidateInput: nextCandidateInput,
         });
       };
       turnPayloadSystemPromptRebuilders.set(targetPayload, {
         initialSystemPrompt: state.bakedInput.systemPrompt,
-        rebuild: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
-        rematerializeOutbound: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
+        rebuild: (nextSystemPrompt) => rebuildWith(nextSystemPrompt, { includeLiveIdentity: true }),
+        rematerializeOutbound: (nextSystemPrompt) => rebuildWith(nextSystemPrompt, { includeLiveIdentity: true }),
       });
+      turnPayloadCloudDocsRevalidators.set(targetPayload, () => rebuildWith(undefined, { includeLiveIdentity: false }));
       return targetPayload;
     };
 
@@ -315,16 +367,15 @@ export function dispatchSharedContextSend(
       return { disposition: 'legacy-sent', payload };
     }
     enforceDispatchAuthority(payload);
-    if (options?.onBeforeProviderSend) {
-      const patchedOptions: Pick<DispatchSharedContextSendOptions, 'sendTimeoutMs' | 'onBeforeProviderSend'> = {
-        sendTimeoutMs: options.sendTimeoutMs,
-        onBeforeProviderSend: options.onBeforeProviderSend,
-      };
-      await sendProviderWithTimeoutDynamic(provider, sessionId, () => payload, patchedOptions);
-      return { disposition: 'sent', payload };
-    }
-    await sendProviderWithTimeout(provider, sessionId, payload, options);
-    return { disposition: 'sent', payload };
+    let sentPayload = payload;
+    await sendProviderWithTimeoutDynamic(provider, sessionId, () => {
+      sentPayload = turnPayloadCloudDocsRevalidators.get(payload)?.() ?? payload;
+      return sentPayload;
+    }, {
+      sendTimeoutMs: options?.sendTimeoutMs,
+      onBeforeProviderSend: options?.onBeforeProviderSend,
+    });
+    return { disposition: 'sent', payload: sentPayload };
   });
 }
 
@@ -468,7 +519,7 @@ export function buildProviderContextPayload(
  * incoherent, so fail closed instead of forwarding unbound text.
  */
 function renderStartupCatalogSections(
-  artifact: Pick<TransportMemoryRecallArtifact, 'managedSkills' | 'cloudSkillDocsIndex'>,
+  artifact: Pick<TransportMemoryRecallArtifact, 'managedSkills' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious'>,
 ): string[] {
   const sections: string[] = [];
   if (artifact.managedSkills && artifact.managedSkills.length > 0) {
@@ -476,7 +527,9 @@ function renderStartupCatalogSections(
     if (rendered) sections.push(rendered);
   }
   if (artifact.cloudSkillDocsIndex) {
-    const rendered = buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex);
+    const rendered = buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex, {
+      replacePrevious: artifact.cloudSkillDocsReplacePrevious,
+    });
     if (rendered) sections.push(rendered);
   }
   return sections;
@@ -557,12 +610,13 @@ function containsManagedSkillsText(
 export function stripUnauthorizedCloudSkillDocs(
   startupMemory: TransportMemoryRecallArtifact,
 ): TransportMemoryRecallArtifact | undefined {
-  if (!startupMemory.cloudSkillDocsIndex && !startupMemory.cloudSkillDocsBinding) {
+  if (!startupMemory.cloudSkillDocsIndex && !startupMemory.cloudSkillDocsBinding && !startupMemory.cloudSkillDocsReplacePrevious) {
     return startupMemory;
   }
   const rest: TransportMemoryRecallArtifact = { ...startupMemory };
   delete rest.cloudSkillDocsIndex;
   delete rest.cloudSkillDocsBinding;
+  delete rest.cloudSkillDocsReplacePrevious;
   const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
   const managedText = hasSkills ? renderStartupManagedSkillsText(rest.managedSkills!) : '';
   const memText = rest.items.length > 0 && rest.startupBaseText === undefined
@@ -594,7 +648,9 @@ export function stripParticipantRestrictedStartupMemory(
     ? buildStartupProjectMemoryText(attachMemoryShortRefs(allowedItems))
     : '';
   const cloudDocsText = startupMemory.cloudSkillDocsIndex
-    ? buildStartupCloudSkillDocsText(startupMemory.cloudSkillDocsIndex)
+    ? buildStartupCloudSkillDocsText(startupMemory.cloudSkillDocsIndex, {
+        replacePrevious: startupMemory.cloudSkillDocsReplacePrevious,
+      })
     : '';
   const baseText = [memText, managedText].filter(Boolean).join('\n\n');
   const nextText = [baseText, cloudDocsText].filter(Boolean).join('\n\n');

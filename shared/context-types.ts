@@ -141,6 +141,8 @@ export interface TransportMemoryRecallArtifact {
   cloudSkillDocsIndex?: CloudSkillDocIndexResponse;
   /** Non-secret authority binding for cloudSkillDocsIndex (verified against canonical turn authority before injection). */
   cloudSkillDocsBinding?: CloudSkillDocsBinding;
+  /** True when rendering replaces/clears a previously delivered Cloud Skill Docs catalog in this conversation. */
+  cloudSkillDocsReplacePrevious?: boolean;
   /** Pre-rendered startup memory/skills text without cloudSkillDocsIndex, so stripping/recomputing never scrapes injectedText. */
   startupBaseText?: string;
 }

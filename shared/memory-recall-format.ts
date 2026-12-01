@@ -118,13 +118,27 @@ export function formatCloudSkillDocLine(doc: CloudSkillDocIndexItem): string {
   return `- ${citation}${scopeTag}${summary ? `: ${summary}` : ''}`;
 }
 
-function renderCloudSkillDocsEnvelope(docLines: readonly string[], foldedLine: string): string {
+function renderCloudSkillDocsEnvelope(
+  docLines: readonly string[],
+  foldedLine: string,
+  options?: { replacePrevious?: boolean; visibility?: 'actor_private' | 'shared_common' },
+): string {
+  const scopeNote = options?.visibility === 'shared_common'
+    ? 'Scope note: this shared-session catalog contains ONLY Cloud Docs mutually authorized for all session participants.'
+    : undefined;
+  const replaceNote = options?.replacePrevious
+    ? (docLines.length === 0 && !foldedLine
+        ? 'Catalog update: previously injected Cloud Docs AI skill entries are now empty/inactive (unpinned, excluded, or access revoked). Ignore all earlier <cloud-skill-docs> entries from prior turns.'
+        : 'Catalog update: this list supersedes any earlier <cloud-skill-docs> catalog in prior turns.')
+    : undefined;
   return [
     STARTUP_CLOUD_SKILL_DOCS_HEADER,
     '<cloud-skill-docs advisory="true">',
+    ...(scopeNote ? [scopeNote] : []),
+    ...(replaceNote ? [replaceNote] : []),
     ...docLines,
     ...(foldedLine ? [foldedLine] : []),
-    CLOUD_SKILL_DOCS_FOOTER,
+    ...(docLines.length === 0 && !foldedLine ? [] : [CLOUD_SKILL_DOCS_FOOTER]),
     '</cloud-skill-docs>',
   ].join('\n');
 }
@@ -279,17 +293,28 @@ export function packCloudSkillDocsIndex<T extends CloudSkillDocIndexItem>(params
   };
 }
 
-export function buildStartupCloudSkillDocsText(index: CloudSkillDocIndexResponse): string {
-  if (!index || (index.docs.length === 0 && index.foldedFolders.length === 0)) return '';
+export function buildStartupCloudSkillDocsText(
+  index: CloudSkillDocIndexResponse,
+  options?: { replacePrevious?: boolean },
+): string {
+  if (!index) return '';
+  const replacePrevious = options?.replacePrevious === true;
+  const renderOpts = {
+    ...(replacePrevious ? { replacePrevious: true } : {}),
+    ...(index.visibility ? { visibility: index.visibility } : {}),
+  };
+  if (index.docs.length === 0 && index.foldedFolders.length === 0) {
+    return replacePrevious ? renderCloudSkillDocsEnvelope([], '', renderOpts) : '';
+  }
 
   const kept: string[] = [];
   for (const doc of index.docs) {
     const line = formatCloudSkillDocLine(doc);
-    const candidate = renderCloudSkillDocsEnvelope([...kept, line], '');
+    const candidate = renderCloudSkillDocsEnvelope([...kept, line], '', renderOpts);
     if (candidate.length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
       if (kept.length === 0) {
         const strippedLine = formatCloudSkillDocLine({ ...doc, summary: '' });
-        if (renderCloudSkillDocsEnvelope([strippedLine], '').length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+        if (renderCloudSkillDocsEnvelope([strippedLine], '', renderOpts).length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
           kept.push(strippedLine);
         }
       }
@@ -302,22 +327,22 @@ export function buildStartupCloudSkillDocsText(index: CloudSkillDocIndexResponse
   const hasFoldable = index.foldedFolders.length > 0 && (index.truncated || kept.length === 0);
   if (hasFoldable) {
     const totalMatched = index.totalMatched || index.docs.length;
-    let remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '').length - 1;
+    let remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '', renderOpts).length - 1;
     let fitted = fitFoldedFoldersForBudget(index.foldedFolders, totalMatched, remainingForFold);
     while (fitted.keptFolders.length === 0 && kept.length > 1) {
       kept.pop();
-      remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '').length - 1;
+      remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '', renderOpts).length - 1;
       fitted = fitFoldedFoldersForBudget(index.foldedFolders, totalMatched, remainingForFold);
     }
-    while (kept.length > 1 && renderCloudSkillDocsEnvelope(kept, fitted.foldedLine).length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
+    while (kept.length > 1 && renderCloudSkillDocsEnvelope(kept, fitted.foldedLine, renderOpts).length > CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) {
       kept.pop();
-      remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '').length - 1;
+      remainingForFold = CLOUD_SKILL_DOCS_INDEX_MAX_CHARS - renderCloudSkillDocsEnvelope(kept, '', renderOpts).length - 1;
       fitted = fitFoldedFoldersForBudget(index.foldedFolders, totalMatched, remainingForFold);
     }
     foldedLine = fitted.foldedLine;
   }
 
-  const rendered = renderCloudSkillDocsEnvelope(kept, foldedLine);
+  const rendered = renderCloudSkillDocsEnvelope(kept, foldedLine, renderOpts);
   if (rendered.length <= CLOUD_SKILL_DOCS_INDEX_MAX_CHARS) return rendered;
-  return renderCloudSkillDocsEnvelope(kept, '');
+  return renderCloudSkillDocsEnvelope(kept, '', renderOpts);
 }
