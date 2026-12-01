@@ -6214,7 +6214,7 @@ describe('OpenCodeSdkProvider', () => {
     }
   }, 20_000);
 
-  it('keeps persistent instructions plain-only and re-materializes outbound sessions.prompt after lock/entry.put wait and during auth-heal retry', async () => {
+  it('keeps persistent instructions and queued prompts plain-only even when protected identity is authorized, including during entry.put wait and auth-heal retry', async () => {
     const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
     const harness = createHarness();
     harness.credentials.push({
@@ -6283,8 +6283,8 @@ describe('OpenCodeSdkProvider', () => {
       });
     };
 
-    // 1. Positive authorized turn: default serialized payload & persistent instructions stay PLAIN ONLY;
-    //    atomic sessions.prompt carries the live-rematerialized secret.
+    // 1. Even when protected identity is explicitly authorized, OpenCode's default payload, persistent
+    //    instructions.entry.put, and queued sessions.prompt MUST remain plain-only (never persisting secrets).
     await dispatchSharedContextSend(provider, route, {
       userMessage: 'Positive OpenCode turn',
       identityPrompt: protectedIdentity,
@@ -6298,8 +6298,8 @@ describe('OpenCodeSdkProvider', () => {
     expect(JSON.stringify(sendSpy.mock.calls[0]?.[1])).not.toContain('OpenCode Secret');
     expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Plain Rule');
     expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).not.toContain('OpenCode Secret');
-    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toContain('OpenCode Secret');
-    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toContain('Positive OpenCode turn');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toBe('Positive OpenCode turn');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).not.toContain('OpenCode Secret');
 
     // 2. Revocation IN-FLIGHT during instructions.entry.put RPC write itself ->
     //    entry.put only wrote plain identity AND sessions.prompt receives ONLY plain turn text!
@@ -6333,7 +6333,8 @@ describe('OpenCodeSdkProvider', () => {
     expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toBe('Revoked during put turn');
     expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).not.toContain('OpenCode Secret');
 
-    // 3. Auth-heal retry: initial dispatch runs while authorized, then revocation hits before retry executes
+    // 3. Auth-heal retry: even while protected identity stays authorized across initial turn and retry,
+    //    persistent instructions and retry queued sessions.prompt strictly remain plain-only.
     currentlyAuthorized = true;
     putMock.mockClear();
     promptMock.mockClear();
@@ -6345,8 +6346,10 @@ describe('OpenCodeSdkProvider', () => {
       resolveIdentityBeforeSend: liveResolve,
     });
     await vi.waitFor(() => expect(promptMock).toHaveBeenCalledTimes(1));
+    expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).toContain('OpenCode Plain Rule');
     expect(String(putMock.mock.calls[0]?.[0]?.value ?? '')).not.toContain('OpenCode Secret');
-    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toContain('OpenCode Secret');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).toBe('Heal retry OpenCode turn');
+    expect(String(promptMock.mock.calls[0]?.[0]?.text ?? '')).not.toContain('OpenCode Secret');
 
     let enteredCredList!: () => void;
     const credListEntered = new Promise<void>((resolve) => { enteredCredList = resolve; });
@@ -6382,7 +6385,6 @@ describe('OpenCodeSdkProvider', () => {
       },
     });
     await credListEntered;
-    currentlyAuthorized = false;
     releaseCredList();
 
     await vi.waitFor(() => expect(promptMock).toHaveBeenCalledTimes(1));

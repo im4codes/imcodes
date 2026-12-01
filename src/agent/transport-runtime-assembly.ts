@@ -216,7 +216,6 @@ export interface TurnPayloadSystemPromptRebuilder {
   initialSystemPrompt: string | undefined;
   rebuild: (nextSystemPrompt: string | undefined) => ProviderContextPayload;
   rematerializeOutbound: (nextSystemPrompt?: string | undefined) => ProviderContextPayload;
-  getProtectedIdentityDelta?: () => string | undefined;
 }
 
 const turnPayloadSystemPromptRebuilders = new WeakMap<
@@ -240,15 +239,6 @@ export function rematerializeOutboundPayload(
   nextSystemPrompt?: string,
 ): ProviderContextPayload {
   return turnPayloadSystemPromptRebuilders.get(payload)?.rematerializeOutbound(nextSystemPrompt) ?? payload;
-}
-
-/**
- * Resolve ONLY the protected identity addition at outbound prompt time (returns undefined when plain or revoked).
- */
-export function resolveOutboundProtectedIdentityDelta(
-  payload: ProviderContextPayload,
-): string | undefined {
-  return turnPayloadSystemPromptRebuilders.get(payload)?.getProtectedIdentityDelta?.();
 }
 
 export function dispatchSharedContextSend(
@@ -309,13 +299,6 @@ export function dispatchSharedContextSend(
         initialSystemPrompt: state.bakedInput.systemPrompt,
         rebuild: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
         rematerializeOutbound: (nextSystemPrompt) => rebuildWith(nextSystemPrompt),
-        getProtectedIdentityDelta: () => {
-          const latestIdentity = resolveLatestLiveIdentity();
-          if (!latestIdentity || latestIdentity === plainIdentity) return undefined;
-          if (!plainIdentity) return latestIdentity;
-          const overlay = stripProtectedCloudDocsFromUserIdentity(latestIdentity).protectedOverlay;
-          return overlay && overlay.trim().length > 0 ? overlay.trim() : latestIdentity;
-        },
       });
       return targetPayload;
     };

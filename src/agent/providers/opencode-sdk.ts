@@ -40,7 +40,6 @@ import {
   isCronSilentResult,
 } from '../../../shared/cron-types.js';
 import { composeProviderSystemText } from '../provider-context-routing.js';
-import { rematerializeOutboundPayload, resolveOutboundProtectedIdentityDelta } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
@@ -3893,17 +3892,6 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     }
   }
 
-  private buildOutboundPromptText(payload: ProviderContextPayload): string {
-    const outbound = rematerializeOutboundPayload(payload);
-    const protectedDelta = outbound !== payload
-      ? resolveOutboundProtectedIdentityDelta(payload)
-      : undefined;
-    if (protectedDelta) {
-      return `<imcodes-protected-context>\n${protectedDelta}\n</imcodes-protected-context>\n\n${outbound.assembledMessage}`;
-    }
-    return outbound.assembledMessage;
-  }
-
   async send(
     sessionId: string,
     payloadOrMessage: string | ProviderContextPayload,
@@ -4006,7 +3994,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
               {
                 sessionID: state.providerSessionId,
                 id: messageId,
-                text: this.buildOutboundPromptText(payload),
+                text: payload.assembledMessage,
                 ...(files.length > 0 ? { files } : {}),
               },
               admissionAbort.signal,
@@ -6216,7 +6204,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
               {
                 sessionID: state.providerSessionId,
                 id: retryMessageId,
-                text: this.buildOutboundPromptText(params.payload),
+                text: params.payload.assembledMessage,
                 ...(params.files.length > 0 ? { files: params.files } : {}),
               },
               admissionAbort.signal,
