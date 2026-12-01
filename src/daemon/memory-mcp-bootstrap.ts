@@ -6,7 +6,6 @@ import {
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_SERVER_INSTRUCTIONS } from '../../shared/mcp-tool-distribution.js';
-import { MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import {
   MCP_RESOURCE_PREFIX,
   SESSION_RESOURCE_HANDLE_TYPE,
@@ -151,7 +150,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       .map((tool) => tool.name)
       .filter((name): name is string => typeof name === 'string' && name.length > 0),
   );
-  const staticBuiltinGroupIds = new Set(MCP_TOOL_GROUPS.map((group) => group.id));
   let cachedTools: Tool[] = catalogs[configuredMode];
   let cachedRemoteToolNames = new Set<string>();
   let backend: ChildProcessWithoutNullStreams | null = null;
@@ -169,7 +167,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   let confirmedDiscoveryHasRemote = false;
   let publishedRemoteToolNames = new Set<string>();
   let lastAppliedPublishedSeq = 0;
-  let lastAppliedCompatSeq = 0;
   let generationDiscoverySeq = 0;
   const queued: QueuedMessage[] = [];
   const inFlight = new Map<string, InFlightRequest>();
@@ -473,7 +470,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     generation += 1;
     generationDiscoverySeq = 0;
     lastAppliedPublishedSeq = 0;
-    lastAppliedCompatSeq = 0;
     const currentGeneration = generation;
     const command = backendCommand();
     const child = spawn(command.command, command.args, {
@@ -575,7 +571,6 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
           // Never emit a second terminal response after the timeout.
           return;
         }
-        const discovery = settledRequest.discovery;
         if (settledRequest.generation === generation && !message.error && message.result && typeof message.result === 'object') {
           const resultObj = message.result as Record<string, unknown>;
           if (Array.isArray(resultObj.tools)) {
@@ -591,7 +586,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
             const rawSeq = meta.imcodesPublishedSeq;
             const rawRemoteNames = meta.imcodesPublishedRemoteTools;
             const backendSeq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : undefined;
-            if (backendSeq === undefined || backendSeq > lastAppliedPublishedSeq) {
+            if (backendSeq !== undefined && backendSeq > lastAppliedPublishedSeq) {
               const nextRemoteNames = Array.isArray(rawRemoteNames)
                 ? rawRemoteNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
                 : [];
@@ -603,55 +598,13 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
                 && rawPublished.trim().length > 0
                 ? rawPublished.trim()
                 : null;
-              if (backendSeq !== undefined) lastAppliedPublishedSeq = backendSeq;
+              lastAppliedPublishedSeq = backendSeq;
             }
             delete meta.imcodesPublishedQuery;
             delete meta.imcodesPublishedSeq;
             delete meta.imcodesPublishedRemoteTools;
             if (Object.keys(meta).length === 0) {
               delete resultObj._meta;
-            }
-          } else if (
-            !resultObj.isError
-            && discovery?.activatesSelection
-            && configuredMode !== 'static_full'
-          ) {
-            // Compatibility path only for non-error, confirmed built-in publications from a metadata-free backend.
-            // Error/rejected responses without authoritative _meta MUST NEVER alter confirmed replay state or seq.
-            const compatSeq = discovery.seq;
-            if (compatSeq === undefined || compatSeq > lastAppliedCompatSeq) {
-              const sc = resultObj.structuredContent as Record<string, unknown> | undefined;
-              if (sc && sc.status !== 'error' && (Array.isArray(sc.publishedGroups) || Array.isArray(sc.published))) {
-                const publishedGroups = Array.isArray(sc.publishedGroups)
-                  ? sc.publishedGroups.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
-                  : [];
-                const publishedTools = Array.isArray(sc.published)
-                  ? sc.published.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-                  : [];
-                if (publishedGroups.length > 0) {
-                  const gid = publishedGroups[0]!.trim();
-                  if (staticBuiltinGroupIds.has(gid) || usingTestBackend) {
-                    lastPublishedDiscoveryQuery = `group:${gid}`;
-                    confirmedDiscoveryHasRemote = false;
-                    publishedRemoteToolNames.clear();
-                  }
-                } else if (publishedTools.length > 0) {
-                  const chosen = publishedTools[0]!.trim();
-                  const isKnownBuiltin = usingTestBackend
-                    ? (!cachedRemoteToolNames.has(chosen) && !publishedRemoteToolNames.has(chosen))
-                    : staticBuiltinToolNames.has(chosen);
-                  if (isKnownBuiltin) {
-                    lastPublishedDiscoveryQuery = chosen;
-                    confirmedDiscoveryHasRemote = false;
-                    publishedRemoteToolNames.clear();
-                  }
-                } else {
-                  lastPublishedDiscoveryQuery = null;
-                  confirmedDiscoveryHasRemote = false;
-                  publishedRemoteToolNames.clear();
-                }
-                if (compatSeq !== undefined) lastAppliedCompatSeq = compatSeq;
-              }
             }
           }
         }

@@ -219,11 +219,7 @@ export function registerMcpToolDiscovery(
     return wasEnabled;
   };
 
-  const revokeAllRemoteTools = (notifyHost = true, bumpSeq = true): boolean => {
-    if (bumpSeq) {
-      latestSelectionSeq += 1;
-      latestCatalogSeq += 1;
-    }
+  const revokeAllRemoteTools = (notifyHost = true): boolean => {
     remoteSelectionGeneration += 1;
     aclGeneration += 1;
     latestRemoteDescriptors.clear();
@@ -257,7 +253,7 @@ export function registerMcpToolDiscovery(
     const currentActorKey = aclSel?.actorUserId ?? '';
     if (currentActorKey !== lastObservedActorKey) {
       aclTracker.onActorSelected(aclSel);
-      const revoked = revokeAllRemoteTools(false, false);
+      const revoked = revokeAllRemoteTools(false);
       options.remoteExtensions.invalidate?.('actor_changed');
       return revoked;
     }
@@ -284,8 +280,8 @@ export function registerMcpToolDiscovery(
     syncRemoteStateBeforeRequest();
   };
 
-  const unsubscribeRemoteInvalidation = options.remoteExtensions?.onInvalidated?.((reason) => {
-    revokeAllRemoteTools(true, reason !== 'actor_changed');
+  const unsubscribeRemoteInvalidation = options.remoteExtensions?.onInvalidated?.(() => {
+    revokeAllRemoteTools(true);
   });
 
   const lowLevelServer = (server as unknown as {
@@ -668,7 +664,9 @@ export function registerMcpToolDiscovery(
       .filter((match) => match.score > 0)
       .sort((left, right) => right.score - left.score || left.group.id.localeCompare(right.group.id));
 
-    const shouldPublish = activate !== false && !discoverySuperseded && !discoveryAclAborted;
+    const shouldPublish = activate !== false
+      && !discoverySuperseded
+      && (!discoveryAclAborted || !fallbackCall);
     // Free-text discovery is preview-only except for an exact, predeclared
     // group alias. Publication remains limited to one canonical exact tool or
     // one bounded group; arbitrary phrases can never become a long-tail wildcard.

@@ -991,4 +991,56 @@ describe('memory MCP lightweight bootstrap', () => {
     expect(replayCalls).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } }]);
     expect(replayCalls.some((c) => c.arguments.query === 'ext_revoked_remote')).toBe(false);
   }, 20_000);
+
+  it('counterexample (R5): late uncommitted superseded search returning status=ok with empty published[] never clears newer confirmed built-in replay', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-superseded-late-ok-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'dynamic',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_BACKEND_IDLE_MS: '200',
+    });
+    await client.connect(transport);
+
+    // 1. Start slow ordinary search that will be superseded and return status=ok, published: [], no _meta after 160ms
+    const lateSuperseded = client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'superseded_late_search', activate: true },
+    });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+
+    // 2. Newer built-in selection commits immediately with backend _meta.imcodesPublishedSeq = 1
+    const confirmedBuiltin = await client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'fixture_echo', activate: true },
+    });
+    expect(confirmedBuiltin).toMatchObject({ structuredContent: { published: ['fixture_echo'] } });
+
+    // 3. Late uncommitted superseded response arrives with status=ok, published:[], without _meta
+    const lateRes = await lateSuperseded;
+    expect(lateRes.isError).not.toBe(true);
+    expect(lateRes).toMatchObject({ structuredContent: { status: 'ok', published: [] } });
+
+    // 4. Reap idle backend -> generation 2 MUST replay fixture_echo!
+    await waitFor(async () => ((await readFile(join(home, 'logs', 'mcp-lifecycle.log'), 'utf8').catch(() => '')).includes('"idle_timeout"') ? true : undefined), 8_000);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+
+    const echoed = await client.callTool({ name: 'fixture_echo', arguments: { value: 'survived-late-superseded' } });
+    expect(echoed).toMatchObject({ structuredContent: { echoed: 'survived-late-superseded' } });
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+    expect((await client.listTools()).tools.map((t) => t.name)).toContain('fixture_echo');
+
+    const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
+    const replayCalls = calls.filter((c) => c.name === 'mcp_tool_search' && c.arguments.activate === true && c.arguments.query !== 'superseded_late_search');
+    expect(replayCalls).toEqual([
+      { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
+      { name: 'mcp_tool_search', arguments: { query: 'fixture_echo', activate: true } },
+    ]);
+  }, 20_000);
 });

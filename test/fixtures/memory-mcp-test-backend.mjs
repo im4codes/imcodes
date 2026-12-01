@@ -117,6 +117,27 @@ lines.on('line', (line) => {
       const query = String(message.params?.arguments?.query ?? '');
       const activate = message.params?.arguments?.activate !== false;
       const fallbackCall = message.params?.arguments?.fallbackCall;
+      if (query === 'superseded_late_search') {
+        const supersededResult = {
+          status: 'ok',
+          query,
+          matches: [],
+          groups: [],
+          published: [],
+          publishedGroups: [],
+        };
+        setTimeout(() => {
+          process.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              structuredContent: supersededResult,
+              content: [{ type: 'text', text: JSON.stringify(supersededResult) }],
+            },
+          })}\n`);
+        }, 160);
+        return;
+      }
       if (fallbackCall?.arguments?.rejectWithoutMeta === true) {
         const errResult = {
           status: 'error',
