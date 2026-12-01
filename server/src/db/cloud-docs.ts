@@ -2259,7 +2259,6 @@ export async function claimCloudDocAutoSummaryDispatch(
             ai_summary_claimed_at = $4
       WHERE id = $1
         AND user_id = $2
-        AND deleted_at IS NULL
         AND ai_summary_source = 'auto'
         AND content_sha256 = $3
         AND (
