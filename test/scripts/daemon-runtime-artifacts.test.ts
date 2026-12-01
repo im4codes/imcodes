@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -993,13 +994,18 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
       baseEnv: { PATH: '/usr/bin:/bin' },
     });
 
+    const realHostBinDir = realpathSync(hostBinDir);
+    const expectedPathPrefix = realHostBinDir === hostBinDir
+      ? `${hostBinDir}:`
+      : `${hostBinDir}:${realHostBinDir}:`;
+
     expect(inv.command).toBe(hostNode);
     expect(inv.command).not.toBe(foreignNode);
-    expect(inv.args).toEqual([hostNpmCli, 'ci', '--omit=dev', '--ignore-scripts', '--cpu=arm64', '--os=darwin', '--no-audit', '--no-fund']);
+    expect(inv.args).toEqual([realpathSync(hostNpmCli), 'ci', '--omit=dev', '--ignore-scripts', '--cpu=arm64', '--os=darwin', '--no-audit', '--no-fund']);
     expect(inv.env.npm_config_arch).toBe('arm64');
     expect(inv.env.npm_config_cpu).toBe('arm64');
     expect(inv.env.npm_config_os).toBe('darwin');
-    expect(inv.env.PATH.startsWith(`${hostBinDir}:`)).toBe(true);
+    expect(inv.env.PATH.startsWith(expectedPathPrefix)).toBe(true);
 
     const crossModulesDir = join(work, 'cross', 'node_modules');
     const prebuildScript = join(crossModulesDir, 'prebuild-install', 'bin.js');
