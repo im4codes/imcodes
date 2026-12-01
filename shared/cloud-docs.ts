@@ -9,6 +9,10 @@ export const CLOUD_DOCS_DOC_STATE_SUBPATH = '/doc-state';
 export const CLOUD_DOCS_CONVERT_SUBPATH = '/convert';
 export const CLOUD_DOCS_FILE_SUBPATH = '/file';
 export const CLOUD_DOCS_AUTO_SUMMARY_SUBPATH = '/auto-summary';
+export const CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH = '/generate-summary';
+export const CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH = '/generate-summaries';
+export const CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS = 100;
+export const CLOUD_DOC_SUMMARY_BATCH_CONCURRENCY = 3;
 export const CLOUD_DOC_AUTO_SUMMARY_WS = {
   REQUEST: 'cloud_doc.summary_request',
 } as const;
@@ -1356,4 +1360,23 @@ export interface CloudDocIdentityAuthorizationResponse {
   authorizedSessionNames: string[];
   targets?: CloudDocIdentityTargetAuthorizationResult[];
   aclEpoch?: number;
+}
+
+export type CloudDocGenerateSummaryStatus = 'completed' | 'queued' | 'skipped_unchanged' | 'skipped_empty';
+
+export interface CloudDocGenerateSummaryResponse {
+  status: CloudDocGenerateSummaryStatus;
+  doc?: CloudDocItem;
+}
+
+export interface CloudDocFolderGenerateSummariesResponse {
+  total: number;
+  completed: number;
+  queued: number;
+  skippedUnchanged: number;
+  skippedEmpty: number;
+  failed: number;
+  unavailable: number;
+  truncated: boolean;
+  updatedDocs: CloudDocItem[];
 }

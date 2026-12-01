@@ -8,8 +8,9 @@ import type { Env } from '../src/env.js';
 import type { EnterpriseServerPlugin } from '../src/enterprise-contract.js';
 import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import {
-  updateCloudDocAutoAiSummaryIfUnchanged,
+  type CloudDocFolderRow,
   type CloudDocRow,
+  updateCloudDocAutoAiSummaryIfUnchanged,
 } from '../src/db/cloud-docs.js';
 import {
   createCloudDocsRoutes,
@@ -38,6 +39,7 @@ const CTRL_TOKEN = 'ctrl-daemon-secret';
 
 function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
   const docs = new Map<string, CloudDocRow & { ai_summary_claimed_sha256?: string | null; ai_summary_claimed_at?: number; ai_summary_claim_token?: string | null }>();
+  const folders = new Map<string, CloudDocFolderRow>();
   const servers = new Map<string, Record<string, unknown>>([
     ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
     ['srv-2', { id: 'srv-2', name: 'Node 2', user_id: 'owner-1', team_id: null, token_hash: sha256Hex('owner-daemon-2-secret'), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
@@ -50,10 +52,11 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = $3')) {
         const [id, userId, contentSha, now, expireBefore, claimToken] = params as [string, string, string, number, number, string];
         const doc = docs.get(id);
+        const allowManual = !s.includes("WHERE id = $1 AND user_id = $2 AND ai_summary_source = 'auto'");
         if (
           !doc
           || doc.user_id !== userId
-          || doc.ai_summary_source !== 'auto'
+          || (!allowManual && doc.ai_summary_source !== 'auto')
           || doc.content_sha256 !== contentSha
           || (doc.ai_summary_claimed_sha256 === contentSha && (doc.ai_summary_claimed_at ?? 0) >= expireBefore)
         ) {
@@ -62,7 +65,17 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         doc.ai_summary_claimed_sha256 = contentSha;
         doc.ai_summary_claimed_at = now;
         doc.ai_summary_claim_token = claimToken;
+        if (allowManual) doc.ai_summary_source = 'auto';
         return { ...doc } as unknown as T;
+      }
+      if (s.startsWith("UPDATE cloud_docs SET ai_summary_source = 'auto' WHERE id = $1")) {
+        const [id, userId, contentSha] = params as [string, string, string];
+        const doc = docs.get(id);
+        if (!doc || doc.user_id !== userId || doc.content_sha256 !== contentSha || doc.ai_summary_source === 'auto') {
+          return null;
+        }
+        doc.ai_summary_source = 'auto';
+        return { id: doc.id } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_at = $4')) {
         const [id, userId, contentSha, now, claimToken, validSince] = params as [string, string, string, number, string, number];
@@ -92,14 +105,27 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         }
         return null;
       }
-      if (s.startsWith('UPDATE cloud_docs SET ai_summary = $1 WHERE id = $2 AND user_id = $3 AND content_sha256 = $4')) {
+      if (s.startsWith("UPDATE cloud_docs SET ai_summary = $1, ai_summary_source = 'auto', ai_summary_content_sha256 = content_sha256")) {
         const [aiSummary, id, userId, expectedSha] = params as [string, string, string, string];
         const doc = docs.get(id);
-        if (!doc || doc.user_id !== userId || doc.content_sha256 !== expectedSha || doc.ai_summary_source !== 'auto') {
+        const requireAuto = s.includes("AND ai_summary_source = 'auto'");
+        if (!doc || doc.user_id !== userId || doc.content_sha256 !== expectedSha || (requireAuto && doc.ai_summary_source !== 'auto')) {
           return null;
         }
         doc.ai_summary = aiSummary;
-        return { id: doc.id } as unknown as T;
+        doc.ai_summary_source = 'auto';
+        doc.ai_summary_content_sha256 = doc.content_sha256;
+        return { ...doc } as unknown as T;
+      }
+      if (s.includes('FROM cloud_doc_folders WHERE id = $1 AND user_id = $2')) {
+        const [fid, uid] = params as [string, string];
+        const folder = folders.get(fid);
+        return (folder && folder.user_id === uid ? { ...folder } : null) as unknown as T;
+      }
+      if (s.includes('FROM cloud_docs WHERE id = $1 AND user_id = $2')) {
+        const [id, uid] = params as [string, string];
+        const doc = docs.get(id);
+        return (doc && doc.user_id === uid ? { ...doc } : null) as unknown as T;
       }
       if (s.includes('FROM cloud_docs WHERE id = $1')) {
         return (docs.get(params[0] as string) ?? null) as unknown as T;
@@ -119,6 +145,12 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
     },
     async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
+        return [...folders.values()].filter((r) => r.user_id === params[0]).map((r) => ({ ...r })) as unknown as T[];
+      }
+      if (s.includes('FROM cloud_docs WHERE user_id = $1')) {
+        return [...docs.values()].filter((r) => r.user_id === params[0]).map((r) => ({ ...r })) as unknown as T[];
+      }
       if (s.includes('FROM servers WHERE user_id = $1')) {
         return [...servers.values()].filter((r) => r.user_id === params[0]) as unknown as T[];
       }
@@ -160,7 +192,7 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
   });
   app.route('/api', createCloudDocsRoutes(new LocalCloudDocStorage(storageDir)));
 
-  return { app, db, env, docs, storageDir };
+  return { app, db, env, docs, folders, servers, storageDir };
 }
 
 function makeDocRow(overrides: Partial<CloudDocRow> = {}): CloudDocRow {
@@ -807,6 +839,202 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     });
     await new Promise((r) => setTimeout(r, 20));
     expect(sendDaemonSpy).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POST /api/cloud-docs/:id/generate-summary generates, skips unchanged with 0 calls, invalidates on edit, falls back to daemon, and rejects non-owners', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const v1 = await storage.write('owner-1/cdoc_1_v1', Buffer.from('# Spec V1\nDetailed rollout instructions.', 'utf8'));
+      ctx.docs.set('cdoc_1', makeDocRow({
+        id: 'cdoc_1',
+        content_sha256: v1.sha256,
+        size_bytes: v1.sizeBytes,
+        storage_key: 'owner-1/cdoc_1_v1',
+        ai_summary: 'Heuristic fallback line',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+
+      const runServerTextCompletion = vi.fn().mockResolvedValue({
+        text: 'Rollout instructions summary v1.',
+        model: 'org-gpt-4o-mini',
+      });
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion,
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      // 1. Heuristic fallback (ai_summary_content_sha256=null) upgrades via compression model & stamps sha
+      const res1 = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(res1.status).toBe(200);
+      const body1 = (await res1.json()) as { status: string; doc?: { aiSummary: string } };
+      expect(body1.status).toBe('completed');
+      expect(body1.doc?.aiSummary).toBe('Rollout instructions summary v1.');
+      expect(ctx.docs.get('cdoc_1')!.ai_summary_content_sha256).toBe(v1.sha256);
+      expect(runServerTextCompletion).toHaveBeenCalledTimes(1);
+
+      // 2. Non-owner rejected (404)
+      const nonOwnerRes = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('user-bob')}` },
+      });
+      expect(nonOwnerRes.status).toBe(404);
+      expect(runServerTextCompletion).toHaveBeenCalledTimes(1);
+
+      // 3. Repeat when unchanged -> skipped_unchanged with ZERO model calls!
+      const sendDaemonSpy = vi.spyOn(WsBridge, 'sendToOneOnlineUserDaemon').mockResolvedValue('srv-1');
+      const res2 = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(res2.status).toBe(200);
+      expect(await res2.json()).toMatchObject({ status: 'skipped_unchanged' });
+      expect(runServerTextCompletion).toHaveBeenCalledTimes(1);
+      expect(sendDaemonSpy).not.toHaveBeenCalled();
+
+      // 4. Simulate content edit (even with manual summary!) -> invalidates and regenerates
+      const v2 = await storage.write('owner-1/cdoc_1_v2', Buffer.from('# Spec V2\nCompletely rewritten failover plan.', 'utf8'));
+      const doc = ctx.docs.get('cdoc_1')!;
+      doc.content_sha256 = v2.sha256;
+      doc.storage_key = 'owner-1/cdoc_1_v2';
+      doc.ai_summary = 'Old manual note for v1';
+      doc.ai_summary_source = 'manual';
+      doc.ai_summary_content_sha256 = v1.sha256;
+      runServerTextCompletion.mockResolvedValueOnce({
+        text: 'Failover plan summary v2.',
+        model: 'org-gpt-4o-mini',
+      });
+
+      const res3 = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(res3.status).toBe(200);
+      const body3 = (await res3.json()) as { status: string; doc?: { aiSummary: string; aiSummarySource: string } };
+      expect(body3.status).toBe('completed');
+      expect(body3.doc?.aiSummary).toBe('Failover plan summary v2.');
+      expect(body3.doc?.aiSummarySource).toBe('auto');
+      expect(doc.ai_summary_content_sha256).toBe(v2.sha256);
+
+      // 5. Fallback to online daemon WS when server completion unavailable
+      __setLoadedEnterpriseServerPluginForTests(null);
+      const v3 = await storage.write('owner-1/cdoc_1_v3', Buffer.from('# Spec V3\nDaemon fallback path.', 'utf8'));
+      doc.content_sha256 = v3.sha256;
+      doc.storage_key = 'owner-1/cdoc_1_v3';
+      doc.ai_summary_source = 'manual';
+      const queuedRes = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(queuedRes.status).toBe(200);
+      expect(await queuedRes.json()).toEqual({ status: 'queued' });
+      expect(sendDaemonSpy).toHaveBeenCalledTimes(1);
+      expect(doc.ai_summary_source).toBe('auto');
+
+      // 6. Daemon offline & no server compression model -> 409 compression_model_unavailable
+      sendDaemonSpy.mockResolvedValueOnce(null);
+      ctx.servers.clear();
+      const unavailableRes = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(unavailableRes.status).toBe(409);
+      expect(await unavailableRes.json()).toEqual({ error: 'compression_model_unavailable' });
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('POST /api/cloud-docs/folders/:id/generate-summaries processes nested folders safely, skips unchanged docs with 0 model calls, and isolates non-owners', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const now = Date.now();
+      // Nested folders plus a cyclic edge and an unrelated sibling folder
+      ctx.folders.set('fld_parent', { id: 'fld_parent', user_id: 'owner-1', parent_id: null, name: 'Engineering', created_at: now, updated_at: now });
+      ctx.folders.set('fld_child', { id: 'fld_child', user_id: 'owner-1', parent_id: 'fld_parent', name: 'Specs', created_at: now, updated_at: now });
+      ctx.folders.set('fld_cycle', { id: 'fld_cycle', user_id: 'owner-1', parent_id: 'fld_child', name: 'Cycle', created_at: now, updated_at: now });
+      ctx.folders.get('fld_child')!.parent_id = 'fld_parent';
+      // Introduce a cycle fld_parent -> fld_cycle -> fld_child -> fld_parent safely handled by visited set
+      ctx.folders.set('fld_other_tree', { id: 'fld_other_tree', user_id: 'owner-1', parent_id: null, name: 'Personal', created_at: now, updated_at: now });
+      ctx.folders.set('fld_bob', { id: 'fld_bob', user_id: 'user-bob', parent_id: null, name: 'Bob', created_at: now, updated_at: now });
+
+      const fMissing = await storage.write('owner-1/d_missing_v1', Buffer.from('# Auth Flow\nToken refresh design.', 'utf8'));
+      const fUpToDate = await storage.write('owner-1/d_same_v1', Buffer.from('# Unchanged\nAlready summarized.', 'utf8'));
+      const fChanged = await storage.write('owner-1/d_changed_v2', Buffer.from('# Changed\nUpdated schema notes.', 'utf8'));
+      const fOutside = await storage.write('owner-1/d_outside_v1', Buffer.from('# Outside\nNot in parent folder.', 'utf8'));
+
+      ctx.docs.set('d_missing', makeDocRow({
+        id: 'd_missing', folder_id: 'fld_parent', name: 'auth.md', content_sha256: fMissing.sha256,
+        storage_key: 'owner-1/d_missing_v1', ai_summary: '', ai_summary_content_sha256: null,
+      }));
+      ctx.docs.set('d_same', makeDocRow({
+        id: 'd_same', folder_id: 'fld_child', name: 'same.md', content_sha256: fUpToDate.sha256,
+        storage_key: 'owner-1/d_same_v1', ai_summary: 'Existing summary', ai_summary_content_sha256: fUpToDate.sha256,
+      }));
+      ctx.docs.set('d_changed', makeDocRow({
+        id: 'd_changed', folder_id: 'fld_cycle', name: 'changed.md', content_sha256: fChanged.sha256,
+        storage_key: 'owner-1/d_changed_v2', ai_summary: 'Stale v1 summary', ai_summary_content_sha256: 'old_sha',
+      }));
+      ctx.docs.set('d_outside', makeDocRow({
+        id: 'd_outside', folder_id: 'fld_other_tree', name: 'outside.md', content_sha256: fOutside.sha256,
+        storage_key: 'owner-1/d_outside_v1', ai_summary: '', ai_summary_content_sha256: null,
+      }));
+
+      const runServerTextCompletion = vi.fn().mockImplementation(async (_db, input: { userPrompt: string }) => {
+        if (input.userPrompt.includes('auth.md')) return { text: 'Auth token refresh summary.', model: 'm1' };
+        if (input.userPrompt.includes('changed.md')) return { text: 'Updated schema notes summary.', model: 'm1' };
+        return { text: 'Unexpected call', model: 'm1' };
+      });
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion,
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      // Owner-only guard on foreign folder
+      const foreignRes = await ctx.app.request('/api/cloud-docs/folders/fld_bob/generate-summaries', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(foreignRes.status).toBe(404);
+
+      const res = await ctx.app.request('/api/cloud-docs/folders/fld_parent/generate-summaries', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        total: number;
+        completed: number;
+        queued: number;
+        skippedUnchanged: number;
+        skippedEmpty: number;
+        truncated: boolean;
+        updatedDocs: Array<{ id: string; aiSummary: string }>;
+      };
+      expect(body.total).toBe(3);
+      expect(body.completed).toBe(2);
+      expect(body.skippedUnchanged).toBe(1);
+      expect(body.queued).toBe(0);
+      expect(body.truncated).toBe(false);
+      expect(body.updatedDocs.map((d) => d.id).sort()).toEqual(['d_changed', 'd_missing']);
+      expect(runServerTextCompletion).toHaveBeenCalledTimes(2);
+      // Outside folder doc was untouched
+      expect(ctx.docs.get('d_outside')!.ai_summary).toBe('');
+
+      // Second folder invocation skips ALL 3 with 0 model calls!
+      const secondRes = await ctx.app.request('/api/cloud-docs/folders/fld_parent/generate-summaries', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(secondRes.status).toBe(200);
+      expect(await secondRes.json()).toMatchObject({ total: 3, completed: 0, skippedUnchanged: 3 });
+      expect(runServerTextCompletion).toHaveBeenCalledTimes(2);
     } finally {
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     }

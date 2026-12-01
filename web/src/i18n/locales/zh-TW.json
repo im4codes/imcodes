@@ -6027,6 +6027,20 @@
       "exclude": "從 AI 技能索引排除",
       "allow": "恢復 AI 技能索引",
       "summary_placeholder": "AI 觸發摘要（可選）"
+    },
+    "ai_summary": {
+      "generate_doc": "產生 / 更新 AI 摘要",
+      "generate_folder": "一鍵產生 / 更新摘要",
+      "generate_short": "產生摘要",
+      "generating": "產生中...",
+      "doc_completed": "已更新 AI 摘要",
+      "doc_unchanged": "內容未變更，已保留現有 AI 摘要",
+      "doc_queued": "已派發至線上節點於背景產生 AI 摘要",
+      "doc_empty": "文件沒有可擷取的文字內容",
+      "folder_result": "已更新 {{completed}} 篇摘要，略過未變更 {{skipped}} 篇，背景產生中 {{queued}} 篇",
+      "folder_all_unchanged": "全部 {{count}} 篇文件摘要皆為最新，無需重複產生",
+      "folder_none_eligible": "沒有可產生摘要的文件",
+      "model_unavailable": "未設定壓縮模型且沒有可用的線上節點"
     }
   },
   "mobile_gesture": {

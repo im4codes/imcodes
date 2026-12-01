@@ -6027,6 +6027,20 @@
       "exclude": "Exclude from AI Skill Index",
       "allow": "Include in AI Skill Index",
       "summary_placeholder": "AI summary (optional)"
+    },
+    "ai_summary": {
+      "generate_doc": "Generate / Update AI Summary",
+      "generate_folder": "Generate / Update Folder Summaries",
+      "generate_short": "Generate AI Summary",
+      "generating": "Generating...",
+      "doc_completed": "AI summary updated",
+      "doc_unchanged": "Content unchanged — kept existing AI summary",
+      "doc_queued": "Queued AI summary generation on online node",
+      "doc_empty": "Document has no extractable text to summarize",
+      "folder_result": "Summaries updated: {{completed}}, unchanged skipped: {{skipped}}, queued: {{queued}}",
+      "folder_all_unchanged": "All {{count}} documents already have up-to-date AI summaries",
+      "folder_none_eligible": "No documents eligible for summary generation",
+      "model_unavailable": "No compression model configured and no online node available"
     }
   },
   "mobile_gesture": {

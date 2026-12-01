@@ -78,6 +78,8 @@ const uploadCloudDocApiMock = vi.fn();
 const updateCloudDocApiMock = vi.fn();
 const deleteCloudDocApiMock = vi.fn();
 const downloadCloudDocApiMock = vi.fn();
+const generateCloudDocSummaryApiMock = vi.fn();
+const generateCloudDocFolderSummariesApiMock = vi.fn();
 const listRecentDocumentsApiMock = vi.fn();
 const recordRecentDocumentApiMock = vi.fn();
 const deleteRecentDocumentApiMock = vi.fn();
@@ -105,6 +107,8 @@ vi.mock('../../src/api.js', () => ({
   updateCloudDocApi: (...args: unknown[]) => updateCloudDocApiMock(...args),
   deleteCloudDocApi: (...args: unknown[]) => deleteCloudDocApiMock(...args),
   downloadCloudDocApi: (...args: unknown[]) => downloadCloudDocApiMock(...args),
+  generateCloudDocSummaryApi: (...args: unknown[]) => generateCloudDocSummaryApiMock(...args),
+  generateCloudDocFolderSummariesApi: (...args: unknown[]) => generateCloudDocFolderSummariesApiMock(...args),
   getCloudDocDownloadUrl: (docId: string, inline?: boolean) =>
     `/api/cloud-docs/docs/${encodeURIComponent(docId)}/download${inline ? '?inline=1' : ''}`,
   listRecentDocumentsApi: (...args: unknown[]) => listRecentDocumentsApiMock(...args),
@@ -2936,5 +2940,208 @@ describe('CloudDocsPanel', () => {
     expect(css).toMatch(
       /\.cloud-docs-row-subtitle\s*\{[^}]*color:\s*#94a3b8;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );
+  });
+
+  it('generates or updates a single doc summary via row menu, context menu, and inline edit form and surfaces skip/queued/error states', async () => {
+    const doc = makeDoc({ id: 'doc-gen-1', name: 'Design.md', aiSummary: null });
+    let currentDoc = doc;
+    listCloudDocsApiMock.mockImplementation(async () => ({
+      folders: [],
+      docs: [currentDoc],
+      sharedFolders: [],
+      sharedDocs: [],
+    }));
+
+    const generatedDoc = makeDoc({
+      id: 'doc-gen-1',
+      name: 'Design.md',
+      aiSummary: 'Generated design architecture overview.',
+    });
+    generateCloudDocSummaryApiMock
+      .mockImplementationOnce(async () => {
+        currentDoc = generatedDoc;
+        return {
+          status: 'completed',
+          summary: generatedDoc.aiSummary,
+          doc: generatedDoc,
+        };
+      })
+      .mockResolvedValueOnce({
+        status: 'skipped_unchanged',
+        summary: generatedDoc.aiSummary,
+        doc: generatedDoc,
+      })
+      .mockResolvedValueOnce({
+        status: 'queued',
+        summary: null,
+        doc: currentDoc,
+      })
+      .mockResolvedValueOnce({
+        status: 'skipped_empty',
+        summary: null,
+        doc: currentDoc,
+      })
+      .mockRejectedValueOnce(new Error('compression_model_unavailable'));
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-gen-1');
+
+    // 1. Row ... menu -> completed updates subtitle live & shows notice
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-gen-1'));
+    fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-gen-1'));
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-gen-1');
+      expect(screen.getByTestId('cloud-doc-row-doc-gen-1').textContent).toContain('Generated design architecture overview.');
+      expect(screen.getByTestId('cloud-docs-summary-notice')).toBeTruthy();
+    });
+
+    // 2. Context menu -> skipped_unchanged notice
+    fireEvent.contextMenu(screen.getByTestId('cloud-doc-row-doc-gen-1'), { clientX: 80, clientY: 100 });
+    fireEvent.click(await screen.findByTestId('cloud-docs-ctx-generate-summary'));
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/unchanged|未变化|无需/i);
+    });
+
+    // 3. Inline edit form generate button -> queued, then skipped_empty, then unavailable error
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-gen-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-gen-1'));
+    const generateInlineBtn = await screen.findByTestId('cloud-docs-ai-summary-generate-btn');
+
+    fireEvent.click(generateInlineBtn);
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(3);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/queued|后台/i);
+    });
+
+    fireEvent.click(generateInlineBtn);
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(4);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/no extractable|无可提取/i);
+    });
+
+    fireEvent.click(generateInlineBtn);
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledTimes(5);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/compression model|未配置压缩模型/i);
+    });
+  });
+
+  it('generates recursive folder summaries via folder row menu, folder context menu, and toolbar while hiding own actions in Shared tab', async () => {
+    const folder = makeFolder({ id: 'fld-gen', name: 'Specs' });
+    const rootDoc = makeDoc({ id: 'doc-root-1', name: 'Root.md', folderId: null, aiSummary: null });
+    const childDoc = makeDoc({ id: 'doc-child-1', name: 'Child.md', folderId: 'fld-gen', aiSummary: null });
+    const sharedDoc: SharedCloudDocItem = {
+      id: 'sdoc-ro-1',
+      userId: 'u-alice',
+      folderId: null,
+      name: 'Shared.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 128,
+      docVersion: 1,
+      aiIndexMode: 'auto',
+      aiSummary: null,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_100_000,
+      lastOpenedAt: null,
+      role: 'viewer',
+      allowDownload: true,
+      ownerName: 'Alice',
+      ownerUsername: 'alice',
+      sharedVia: 'doc',
+      sharedTeamName: null,
+      folderName: null,
+    };
+
+    let currentDocs = [rootDoc, childDoc];
+    listCloudDocsApiMock.mockImplementation(async (opts?: { folderId?: string | null }) => ({
+      folders: opts?.folderId ? [] : [folder],
+      docs: opts?.folderId === 'fld-gen' ? [currentDocs[1]] : [currentDocs[0]],
+      sharedFolders: [],
+      sharedDocs: [sharedDoc],
+    }));
+
+    const updatedChild = { ...childDoc, aiSummary: 'Child spec summary.' };
+    const updatedRoot = { ...rootDoc, aiSummary: 'Root overview summary.' };
+
+    generateCloudDocFolderSummariesApiMock
+      .mockImplementationOnce(async () => {
+        currentDocs = [rootDoc, updatedChild];
+        return {
+          folderId: 'fld-gen',
+          totalDocs: 2,
+          generated: 1,
+          queued: 0,
+          skippedUnchanged: 1,
+          skippedEmpty: 0,
+          failed: 0,
+          unavailable: false,
+          truncated: false,
+          updatedDocs: [updatedChild],
+        };
+      })
+      .mockResolvedValueOnce({
+        folderId: 'fld-gen',
+        totalDocs: 2,
+        generated: 0,
+        queued: 0,
+        skippedUnchanged: 2,
+        skippedEmpty: 0,
+        failed: 0,
+        unavailable: false,
+        truncated: false,
+        updatedDocs: [],
+      })
+      .mockImplementationOnce(async () => {
+        currentDocs = [updatedRoot, updatedChild];
+        return {
+          folderId: null,
+          totalDocs: 2,
+          generated: 1,
+          queued: 0,
+          skippedUnchanged: 1,
+          skippedEmpty: 0,
+          failed: 0,
+          unavailable: false,
+          truncated: false,
+          updatedDocs: [updatedRoot],
+        };
+      });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-folder-row-fld-gen');
+    await screen.findByTestId('cloud-doc-row-doc-root-1');
+
+    // 1. Folder row ... menu
+    fireEvent.click(screen.getByTestId('cloud-folder-more-fld-gen'));
+    fireEvent.click(screen.getByTestId('generate-summaries-cloud-folder-fld-gen'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenCalledWith('fld-gen');
+      expect(screen.getByTestId('cloud-docs-summary-notice')).toBeTruthy();
+    });
+
+    // 2. Folder context menu -> all unchanged notice
+    fireEvent.contextMenu(screen.getByTestId('cloud-folder-row-fld-gen'), { clientX: 60, clientY: 80 });
+    fireEvent.click(await screen.findByTestId('cloud-docs-ctx-generate-folder-summaries'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/up-to-date|already up to date|均已是最新/i);
+    });
+
+    // 3. Root toolbar button calls generateCloudDocFolderSummariesApi(null) and updates visible root doc subtitle live
+    fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(3, null);
+      expect(screen.getByTestId('cloud-doc-row-doc-root-1').textContent).toContain('Root overview summary.');
+    });
+
+    // 4. Shared tab does NOT show own generate actions
+    fireEvent.click(screen.getByTestId('cloud-docs-tab-shared'));
+    await screen.findByTestId('shared-cloud-doc-row-sdoc-ro-1');
+    expect(screen.queryByTestId('cloud-docs-generate-folder-summaries-btn')).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-1'), { clientX: 60, clientY: 80 });
+    await screen.findByTestId('cloud-docs-context-menu');
+    expect(screen.queryByTestId('cloud-docs-ctx-generate-summary')).toBeNull();
   });
 });

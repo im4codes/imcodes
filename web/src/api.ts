@@ -134,6 +134,8 @@ import {
 import {
   CLOUD_DOCS_API_PATH,
   CLOUD_DOCS_DOC_STATE_SUBPATH,
+  CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH,
+  CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH,
   ONLYOFFICE_DOC_STATE_PATH,
   ONLYOFFICE_DOC_WS_PATH,
   ONLYOFFICE_DOC_WS_TICKET_PATH,
@@ -141,6 +143,8 @@ import {
   type CloudDocBlankType,
   type CloudDocDocStateResponse,
   type CloudDocFolder,
+  type CloudDocFolderGenerateSummariesResponse,
+  type CloudDocGenerateSummaryResponse,
   type CloudDocItem,
   type CloudDocShareMode,
   type CloudDocShareRecord,
@@ -5130,6 +5134,27 @@ export async function updateCloudDocApi(
     `/api/cloud-docs/${encodeURIComponent(docId)}`,
     { method: 'PATCH', body: JSON.stringify(body) },
   );
+}
+
+export async function generateCloudDocSummaryApi(
+  docId: string,
+): Promise<CloudDocGenerateSummaryResponse> {
+  return apiFetch<CloudDocGenerateSummaryResponse>(
+    `${CLOUD_DOCS_API_PATH}/${encodeURIComponent(docId)}${CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH}`,
+    { method: 'POST' },
+  );
+}
+
+export async function generateCloudDocFolderSummariesApi(
+  folderId: string | null,
+): Promise<CloudDocFolderGenerateSummariesResponse> {
+  const path = folderId
+    ? `${CLOUD_DOCS_API_PATH}/folders/${encodeURIComponent(folderId)}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`
+    : `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`;
+  return apiFetch<CloudDocFolderGenerateSummariesResponse>(path, {
+    method: 'POST',
+    ...(folderId ? {} : { body: JSON.stringify({ folderId: null }) }),
+  });
 }
 
 export async function deleteCloudDocApi(docId: string): Promise<{ ok: boolean }> {

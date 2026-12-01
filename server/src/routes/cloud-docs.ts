@@ -92,6 +92,7 @@ import {
   type CloudDocRow,
   type DbCloudDocLiveOpRow,
   acquireCloudDocWriteLeaseInTx,
+  applyCloudDocAutoAiSummaryIfUnchanged,
   claimCloudDocAutoSummaryDispatch,
   closeCloudDocEditorSessionsByRoomIdInTx,
   commitCloudDocContent,
@@ -112,9 +113,11 @@ import {
   getCloudDocShareById,
   insertCloudDoc,
   insertPendingCloudDocLiveOp,
+  isCloudDocSummaryUpToDate,
   isCloudDocWopiDbLocksReady,
   isDefinitelyUncommittedDbError,
   releaseCloudDocAutoSummaryDispatchClaim,
+  resetCloudDocSummarySourceForOnDemand,
   isDescendantFolder,
   listActiveCloudDocEditorSessions,
   listActiveCloudDocLiveOpsForDoc,
@@ -122,6 +125,7 @@ import {
   listActiveWopiLocksForDoc,
   listCloudDocFolders,
   listCloudDocIdsForShareTarget,
+  listCloudDocRows,
   listCloudDocSharesForTarget,
   listCloudDocs,
   listCloudSkillDocsIndex,
@@ -154,6 +158,8 @@ import {
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
   CLOUD_DOCS_AUTO_SUMMARY_SUBPATH,
+  CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH,
+  CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH,
   CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
@@ -174,12 +180,16 @@ import {
   CLOUD_DOC_IDENTITY_AUTH_MAX_TARGETS,
   CLOUD_DOC_LIVE_OP_HTTP_WAIT_MS,
   CLOUD_DOC_OPS_MAX_PAYLOAD_BYTES,
+  CLOUD_DOC_SUMMARY_BATCH_CONCURRENCY,
+  CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS,
   ONLYOFFICE_LIVE_PLUGIN_BASE_PATH,
   ONLYOFFICE_LIVE_PLUGIN_GUID,
   buildCloudDocAutoSummaryPrompts,
   type CloudDocAiIndexMode,
   type CloudDocDocStateResponse,
   type CloudDocEditMode,
+  type CloudDocFolderGenerateSummariesResponse,
+  type CloudDocGenerateSummaryResponse,
   type CloudDocOpsResponse,
   type CloudDocTeamOption,
   type RecentDocumentAccessReason,
@@ -756,6 +766,154 @@ setDefaultCloudDocAutoSummaryHandler(async (db, notification, findBridge, contex
   );
 });
 
+async function tryServerCompressionSummary(params: {
+  db: Database;
+  userId: string;
+  name: string;
+  excerpt: string;
+}): Promise<string> {
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (!plugin?.runServerTextCompletion) return '';
+  const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(
+    params.name,
+    params.excerpt,
+    CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  );
+  const completion = await plugin.runServerTextCompletion(params.db, {
+    userId: params.userId,
+    serverId: null,
+    purpose: 'cloud_doc_summary',
+    systemPrompt,
+    userPrompt,
+    maxTokens: 120,
+  }).catch(() => null);
+  return completion?.text
+    ? sanitizeCloudDocAutoAiSummary(completion.text, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS)
+    : '';
+}
+
+async function dispatchCloudDocAutoSummaryToDaemon(params: {
+  db: Database;
+  userId: string;
+  docId: string;
+  name: string;
+  contentSha256: string;
+  excerpt: string;
+  jwtSigningKey?: string;
+  rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
+  findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
+  allowManualOverride?: boolean;
+}): Promise<'queued' | 'unavailable'> {
+  const ownerServers = await getFullServersByUserId(params.db, params.userId);
+  if (ownerServers.length === 0) return 'unavailable';
+  const orderedServerIds = [...ownerServers]
+    .sort((a, b) => Number(b.status === 'online') - Number(a.status === 'online'))
+    .map((srv) => srv.id);
+
+  const lookupBridge = params.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
+  const hasLocalOnlineCandidate = lookupBridge
+    ? orderedServerIds.some((serverId) => Boolean(lookupBridge(serverId)?.isFullDaemonConnected?.()))
+    : false;
+  const rebalancer = params.rebalancer ?? daemonPodRebalancer;
+
+  const buildPayload = (serverId: string) => ({
+    docId: params.docId,
+    name: params.name,
+    contentSha256: params.contentSha256,
+    excerpt: params.excerpt,
+    ...(params.jwtSigningKey
+      ? {
+          summaryToken: signCloudDocAutoSummaryToken(
+            {
+              docId: params.docId,
+              userId: params.userId,
+              serverId,
+              contentSha256: params.contentSha256,
+            },
+            params.jwtSigningKey,
+          ),
+        }
+      : {}),
+  });
+
+  let targetServerIdsForNotify = orderedServerIds;
+
+  if (hasLocalOnlineCandidate) {
+    const claimToken = randomUUID();
+    const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
+      docId: params.docId,
+      userId: params.userId,
+      contentSha256: params.contentSha256,
+      claimToken,
+      allowManualOverride: params.allowManualOverride,
+    });
+    if (!claimed) return 'unavailable';
+    const failedLocalServerIds = new Set<string>();
+    const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
+    const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
+      orderedServerIds,
+      CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+      buildPayload,
+      {
+        ...(params.findBridge ? { findBridge: params.findBridge } : {}),
+        onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
+        onOutcome: (res) => { outcomeState.status = res.status; },
+      },
+    );
+    if (deliveredServerId || outcomeState.status === 'uncertain') return 'queued';
+    const released = await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+      docId: params.docId,
+      contentSha256: params.contentSha256,
+      claimToken,
+    }).catch(() => false);
+    if (!released) return 'unavailable';
+    const remaining = orderedServerIds.filter((id) => !failedLocalServerIds.has(id));
+    if (remaining.length === 0) return 'unavailable';
+    targetServerIdsForNotify = remaining;
+  } else if (!rebalancer.isPgListening()) {
+    if (params.allowManualOverride) {
+      await resetCloudDocSummarySourceForOnDemand(params.db, {
+        docId: params.docId,
+        userId: params.userId,
+        contentSha256: params.contentSha256,
+      });
+    }
+    // Single-pod fallback (or unit test mocks overriding WsBridge.sendToOneOnlineUserDaemon directly).
+    const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
+    const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
+      orderedServerIds,
+      CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
+      buildPayload,
+      {
+        ...(params.findBridge ? { findBridge: params.findBridge } : {}),
+        onOutcome: (res) => { outcomeState.status = res.status; },
+      },
+    );
+    return (deliveredServerId || outcomeState.status === 'uncertain') ? 'queued' : 'unavailable';
+  }
+
+  if (rebalancer.isPgListening()) {
+    const hasOnlineCandidate = ownerServers.some((srv) => srv.status === 'online' && targetServerIdsForNotify.includes(srv.id));
+    if (!hasOnlineCandidate) return 'unavailable';
+    if (params.allowManualOverride) {
+      await resetCloudDocSummarySourceForOnDemand(params.db, {
+        docId: params.docId,
+        userId: params.userId,
+        contentSha256: params.contentSha256,
+      });
+    }
+    const published = await rebalancer.publishCloudDocAutoSummaryDispatch(params.db, {
+      docId: params.docId,
+      userId: params.userId,
+      contentSha256: params.contentSha256,
+      targetServerIds: targetServerIdsForNotify,
+    });
+    return published ? 'queued' : 'unavailable';
+  }
+
+  return 'unavailable';
+}
+
 export function scheduleCloudDocAutoSummary(params: {
   db: Database;
   userId: string;
@@ -776,143 +934,150 @@ export function scheduleCloudDocAutoSummary(params: {
       const excerpt = await extractBoundedSummaryExcerpt(params.ext, params.bytes);
       if (!excerpt) return;
 
-      const plugin = getLoadedEnterpriseServerPlugin();
-      if (plugin?.runServerTextCompletion) {
-        const { systemPrompt, userPrompt } = buildCloudDocAutoSummaryPrompts(
-          params.name,
-          excerpt,
-          CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
-        );
-        const completion = await plugin.runServerTextCompletion(params.db, {
-          userId: params.userId,
-          serverId: null,
-          purpose: 'cloud_doc_summary',
-          systemPrompt,
-          userPrompt,
-          maxTokens: 120,
-        }).catch(() => null);
-        const summary = completion?.text
-          ? sanitizeCloudDocAutoAiSummary(completion.text, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS)
-          : '';
-        if (summary) {
-          await updateCloudDocAutoAiSummaryIfUnchanged(params.db, {
-            docId: params.docId,
-            userId: params.userId,
-            expectedContentSha256: params.contentSha256,
-            aiSummary: summary,
-          });
-          return;
-        }
-      }
-
-      const ownerServers = await getFullServersByUserId(params.db, params.userId);
-      if (ownerServers.length === 0) return;
-      const orderedServerIds = [...ownerServers]
-        .sort((a, b) => Number((b.status === 'online')) - Number((a.status === 'online')))
-        .map((srv) => srv.id);
-
-      const lookupBridge = params.findBridge ?? (typeof WsBridge.find === 'function' ? (id: string) => WsBridge.find(id) : null);
-      const hasLocalOnlineCandidate = lookupBridge
-        ? orderedServerIds.some((serverId) => Boolean(lookupBridge(serverId)?.isFullDaemonConnected?.()))
-        : false;
-      const rebalancer = params.rebalancer ?? daemonPodRebalancer;
-
-      let targetServerIdsForNotify = orderedServerIds;
-
-      if (hasLocalOnlineCandidate) {
-        const claimToken = randomUUID();
-        const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
+      const summary = await tryServerCompressionSummary({
+        db: params.db,
+        userId: params.userId,
+        name: params.name,
+        excerpt,
+      });
+      if (summary) {
+        await updateCloudDocAutoAiSummaryIfUnchanged(params.db, {
           docId: params.docId,
           userId: params.userId,
-          contentSha256: params.contentSha256,
-          claimToken,
+          expectedContentSha256: params.contentSha256,
+          aiSummary: summary,
         });
-        if (!claimed) return;
-        const failedLocalServerIds = new Set<string>();
-        const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
-        const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
-          orderedServerIds,
-          CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
-          (serverId) => ({
-            docId: params.docId,
-            name: params.name,
-            contentSha256: params.contentSha256,
-            excerpt,
-            ...(params.jwtSigningKey
-              ? {
-                  summaryToken: signCloudDocAutoSummaryToken(
-                    {
-                      docId: params.docId,
-                      userId: params.userId,
-                      serverId,
-                      contentSha256: params.contentSha256,
-                    },
-                    params.jwtSigningKey,
-                  ),
-                }
-              : {}),
-          }),
-          {
-            ...(params.findBridge ? { findBridge: params.findBridge } : {}),
-            onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
-            onOutcome: (res) => { outcomeState.status = res.status; },
-          },
-        );
-        if (deliveredServerId || outcomeState.status === 'uncertain') return;
-        const released = await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
-          docId: params.docId,
-          contentSha256: params.contentSha256,
-          claimToken,
-        }).catch(() => false);
-        if (!released) return;
-        const remaining = orderedServerIds.filter((id) => !failedLocalServerIds.has(id));
-        if (remaining.length === 0) return;
-        targetServerIdsForNotify = remaining;
-      } else if (!rebalancer.isPgListening()) {
-        // Single-pod fallback (or unit test mocks overriding WsBridge.sendToOneOnlineUserDaemon directly).
-        const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
-        const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
-          orderedServerIds,
-          CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
-          (serverId) => ({
-            docId: params.docId,
-            name: params.name,
-            contentSha256: params.contentSha256,
-            excerpt,
-            ...(params.jwtSigningKey
-              ? {
-                  summaryToken: signCloudDocAutoSummaryToken(
-                    {
-                      docId: params.docId,
-                      userId: params.userId,
-                      serverId,
-                      contentSha256: params.contentSha256,
-                    },
-                    params.jwtSigningKey,
-                  ),
-                }
-              : {}),
-          }),
-          {
-            ...(params.findBridge ? { findBridge: params.findBridge } : {}),
-            onOutcome: (res) => { outcomeState.status = res.status; },
-          },
-        );
-        if (deliveredServerId || outcomeState.status === 'uncertain') return;
+        return;
       }
 
-      if (rebalancer.isPgListening()) {
-        await rebalancer.publishCloudDocAutoSummaryDispatch(params.db, {
-          docId: params.docId,
-          userId: params.userId,
-          contentSha256: params.contentSha256,
-          targetServerIds: targetServerIdsForNotify,
-        });
-      }
+      await dispatchCloudDocAutoSummaryToDaemon({
+        db: params.db,
+        userId: params.userId,
+        docId: params.docId,
+        name: params.name,
+        contentSha256: params.contentSha256,
+        excerpt,
+        jwtSigningKey: params.jwtSigningKey,
+        rebalancer: params.rebalancer,
+        findBridge: params.findBridge,
+      });
     } catch {
       // Async refinement must never throw or disturb document write responses.
     }
   })();
+}
+
+type OnDemandSummaryOutcome =
+  | { outcome: 'skipped_unchanged'; doc: ReturnType<typeof rowToCloudDocItem> }
+  | { outcome: 'skipped_empty' }
+  | { outcome: 'completed'; doc: ReturnType<typeof rowToCloudDocItem> }
+  | { outcome: 'queued' }
+  | { outcome: 'unavailable' }
+  | { outcome: 'failed' };
+
+async function generateCloudDocSummaryOnDemand(params: {
+  db: Database;
+  storage: CloudDocStorage;
+  doc: CloudDocRow;
+  jwtSigningKey?: string;
+}): Promise<OnDemandSummaryOutcome> {
+  if (isCloudDocSummaryUpToDate(params.doc)) {
+    return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(params.doc) };
+  }
+
+  let bytes: Buffer;
+  try {
+    bytes = await params.storage.read(params.doc.storage_key);
+  } catch {
+    return { outcome: 'failed' };
+  }
+  if (!bytes || bytes.length === 0) {
+    return { outcome: 'skipped_empty' };
+  }
+
+  const excerpt = await extractBoundedSummaryExcerpt(params.doc.ext, bytes);
+  if (!excerpt) {
+    return { outcome: 'skipped_empty' };
+  }
+
+  const summary = await tryServerCompressionSummary({
+    db: params.db,
+    userId: params.doc.user_id,
+    name: params.doc.name,
+    excerpt,
+  });
+  if (summary) {
+    const updatedRow = await applyCloudDocAutoAiSummaryIfUnchanged(params.db, {
+      docId: params.doc.id,
+      userId: params.doc.user_id,
+      expectedContentSha256: params.doc.content_sha256,
+      aiSummary: summary,
+      allowManualOverride: true,
+    });
+    if (!updatedRow) return { outcome: 'failed' };
+    return { outcome: 'completed', doc: rowToCloudDocItem(updatedRow) };
+  }
+
+  const dispatched = await dispatchCloudDocAutoSummaryToDaemon({
+    db: params.db,
+    userId: params.doc.user_id,
+    docId: params.doc.id,
+    name: params.doc.name,
+    contentSha256: params.doc.content_sha256,
+    excerpt,
+    jwtSigningKey: params.jwtSigningKey,
+    allowManualOverride: true,
+  });
+  return dispatched === 'queued' ? { outcome: 'queued' } : { outcome: 'unavailable' };
+}
+
+function collectRecursiveFolderIds(
+  rootFolderId: string,
+  folders: ReadonlyArray<{ id: string; parentId: string | null }>,
+): Set<string> {
+  const childrenByParent = new Map<string, string[]>();
+  for (const folder of folders) {
+    if (!folder.parentId) continue;
+    const list = childrenByParent.get(folder.parentId) ?? [];
+    list.push(folder.id);
+    childrenByParent.set(folder.parentId, list);
+  }
+  const visited = new Set<string>([rootFolderId]);
+  const queue = [rootFolderId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const children = childrenByParent.get(cur);
+    if (!children) continue;
+    for (const childId of children) {
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+  return visited;
+}
+
+async function runWithBoundedConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= items.length) return;
+        results[idx] = await worker(items[idx]!);
+      }
+    }),
+  );
+  return results;
 }
 
 async function persistNewCloudDoc(
@@ -5258,6 +5423,164 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
 
       return c.json({ doc: rowToCloudDocItem(updated) });
     });
+  });
+
+  // ── Cloud Docs: On-demand AI summary generation (folder & single doc) ───────
+  const handleGenerateFolderSummaries = async (c: RouteContext, folderId: string | null): Promise<Response> => {
+    const auth = await requireRegularUser(c);
+    if (auth instanceof Response) return auth;
+
+    if (folderId !== null) {
+      const ownedFolder = await getCloudDocFolderById(c.env.DB, auth.userId, folderId);
+      if (!ownedFolder) {
+        return c.json({ error: 'folder_not_found' }, 404);
+      }
+    }
+
+    const [allFolders, allDocs] = await Promise.all([
+      listCloudDocFolders(c.env.DB, auth.userId),
+      listCloudDocRows(c.env.DB, auth.userId),
+    ]);
+
+    const subtreeFolderIds = folderId !== null
+      ? collectRecursiveFolderIds(folderId, allFolders)
+      : null;
+    const subtreeDocs = subtreeFolderIds
+      ? allDocs.filter((doc) => doc.folder_id !== null && subtreeFolderIds.has(doc.folder_id))
+      : allDocs;
+
+    let skippedUnchanged = 0;
+    const eligibleDocs: CloudDocRow[] = [];
+    for (const doc of subtreeDocs) {
+      if (isCloudDocSummaryUpToDate(doc)) {
+        skippedUnchanged += 1;
+      } else {
+        eligibleDocs.push(doc);
+      }
+    }
+
+    const truncated = eligibleDocs.length > CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS;
+    const batchDocs = eligibleDocs.slice(0, CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS);
+
+    const outcomes = await runWithBoundedConcurrency(
+      batchDocs,
+      CLOUD_DOC_SUMMARY_BATCH_CONCURRENCY,
+      (doc) => generateCloudDocSummaryOnDemand({
+        db: c.env.DB,
+        storage,
+        doc,
+        jwtSigningKey: c.env.JWT_SIGNING_KEY,
+      }),
+    );
+
+    let completed = 0;
+    let queued = 0;
+    let skippedEmpty = 0;
+    let failed = 0;
+    let unavailable = 0;
+    const updatedDocs: CloudDocFolderGenerateSummariesResponse['updatedDocs'] = [];
+
+    for (const res of outcomes) {
+      if (res.outcome === 'completed') {
+        completed += 1;
+        updatedDocs.push(res.doc);
+      } else if (res.outcome === 'queued') {
+        queued += 1;
+      } else if (res.outcome === 'skipped_unchanged') {
+        skippedUnchanged += 1;
+      } else if (res.outcome === 'skipped_empty') {
+        skippedEmpty += 1;
+      } else if (res.outcome === 'unavailable') {
+        unavailable += 1;
+      } else {
+        failed += 1;
+      }
+    }
+
+    if (completed === 0 && queued === 0 && unavailable > 0) {
+      return c.json({
+        error: 'compression_model_unavailable',
+        total: subtreeDocs.length,
+        skippedUnchanged,
+        skippedEmpty,
+        unavailable,
+      }, 409);
+    }
+
+    const payload: CloudDocFolderGenerateSummariesResponse = {
+      total: subtreeDocs.length,
+      completed,
+      queued,
+      skippedUnchanged,
+      skippedEmpty,
+      failed,
+      unavailable,
+      truncated,
+      updatedDocs,
+    };
+    return c.json(payload);
+  };
+
+  routes.post(`/cloud-docs${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`, async (c): Promise<Response> => {
+    let rawBody: { folderId?: unknown } = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim()) {
+        rawBody = JSON.parse(text) as { folderId?: unknown };
+      }
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    if (rawBody.folderId !== undefined && rawBody.folderId !== null && typeof rawBody.folderId !== 'string') {
+      return c.json({ error: 'invalid_folder_id' }, 400);
+    }
+    const folderId = typeof rawBody.folderId === 'string' && rawBody.folderId.trim()
+      ? rawBody.folderId.trim()
+      : null;
+    return handleGenerateFolderSummaries(c, folderId);
+  });
+
+  routes.post(`/cloud-docs/folders/:id${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`, async (c): Promise<Response> => {
+    const rawId = (c.req.param('id') ?? '').trim();
+    if (!rawId) {
+      return c.json({ error: 'invalid_folder_id' }, 400);
+    }
+    return handleGenerateFolderSummaries(c, rawId === 'root' ? null : rawId);
+  });
+
+  routes.post(`/cloud-docs/:id${CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH}`, async (c): Promise<Response> => {
+    const auth = await requireRegularUser(c);
+    if (auth instanceof Response) return auth;
+
+    const docId = (c.req.param('id') ?? '').trim();
+    if (!docId) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+
+    const ownedDoc = await getCloudDocById(c.env.DB, docId, auth.userId);
+    if (!ownedDoc) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+
+    const result = await generateCloudDocSummaryOnDemand({
+      db: c.env.DB,
+      storage,
+      doc: ownedDoc,
+      jwtSigningKey: c.env.JWT_SIGNING_KEY,
+    });
+    if (result.outcome === 'unavailable') {
+      return c.json({ error: 'compression_model_unavailable' }, 409);
+    }
+    if (result.outcome === 'failed') {
+      return c.json({ error: 'summary_generation_failed' }, 500);
+    }
+    const responseBody: CloudDocGenerateSummaryResponse = {
+      status: result.outcome,
+      ...(result.outcome === 'completed' || result.outcome === 'skipped_unchanged'
+        ? { doc: result.doc }
+        : {}),
+    };
+    return c.json(responseBody);
   });
 
   // ── Cloud Docs: Async auto-summary writeback (daemon / owner) ───────────────

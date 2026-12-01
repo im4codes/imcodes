@@ -9,6 +9,8 @@ import {
   deleteCloudDocFolderApi,
   deleteRecentDocumentApi,
   downloadCloudDocApi,
+  generateCloudDocFolderSummariesApi,
+  generateCloudDocSummaryApi,
   listCloudDocSharesApi,
   listCloudDocTeamsApi,
   listCloudDocsApi,
@@ -421,6 +423,20 @@ function QuoteIcon({ size = 14 }: { size?: number }) {
   );
 }
 
+function SparklesIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 3l1.7 4.8L18.5 9.5l-4.8 1.7L12 16l-1.7-4.8L5.5 9.5l4.8-1.7L12 3Z"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linejoin="round"
+      />
+      <path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" fill="currentColor" />
+    </svg>
+  );
+}
+
 export function buildUniqueAutoDocName(
   type: CloudDocBlankType,
   existingDocs: readonly CloudDocItem[],
@@ -652,6 +668,9 @@ export function CloudDocsPanel({
     | { kind: 'doc'; id: string; name: string }
     | null
   >(null);
+  const [generatingDocIds, setGeneratingDocIds] = useState<Set<string>>(() => new Set());
+  const [generatingFolderId, setGeneratingFolderId] = useState<string | null>(null);
+  const [summaryNotice, setSummaryNotice] = useState<{ kind: 'info' | 'warn' | 'error'; text: string } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
@@ -668,6 +687,7 @@ export function CloudDocsPanel({
   const searchComposingRef = useRef(false);
   const previewTitleCancelledRef = useRef(false);
   const savedStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const queuedSummaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editGenCounterRef = useRef(0);
   const activePreviewRef = useRef<{ docId: string | null; previewSeq: number; editGen: number }>({
     docId: null,
@@ -698,6 +718,7 @@ export function CloudDocsPanel({
       shareAbortRef.current = null;
       shareTargetRef.current = null;
       if (savedStatusTimerRef.current) clearTimeout(savedStatusTimerRef.current);
+      if (queuedSummaryRefreshTimerRef.current) clearTimeout(queuedSummaryRefreshTimerRef.current);
     };
   }, []);
 
@@ -1367,6 +1388,141 @@ export function CloudDocsPanel({
     }
   };
 
+  const mergeUpdatedSummaryDocs = useCallback((updatedDocsList: readonly CloudDocItem[]) => {
+    if (updatedDocsList.length === 0) return;
+    const byId = new Map(updatedDocsList.map((d) => [d.id, d]));
+    applyDocsProjection((prev) => prev.map((d) => byId.get(d.id) ?? d));
+  }, [applyDocsProjection]);
+
+  const scheduleQueuedSummaryRefresh = useCallback(() => {
+    if (queuedSummaryRefreshTimerRef.current) clearTimeout(queuedSummaryRefreshTimerRef.current);
+    queuedSummaryRefreshTimerRef.current = setTimeout(() => {
+      queuedSummaryRefreshTimerRef.current = null;
+      if (mountedRef.current) {
+        void refreshData();
+      }
+    }, 3000);
+  }, [refreshData]);
+
+  const handleSummaryActionError = useCallback((err: unknown) => {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const bodyText = err instanceof ApiError ? err.body : '';
+    if (rawMsg.includes('compression_model_unavailable') || bodyText.includes('compression_model_unavailable')) {
+      setSummaryNotice({
+        kind: 'error',
+        text: t('cloud_docs.ai_summary.model_unavailable', 'No compression model configured and no online node available'),
+      });
+      return;
+    }
+    setError(rawMsg);
+  }, [t]);
+
+  const handleGenerateDocSummary = async (docId: string) => {
+    if (busy || generatingDocIds.has(docId)) return;
+    setOpenMenu(null);
+    setError(null);
+    setSummaryNotice(null);
+    setGeneratingDocIds((prev) => {
+      const next = new Set(prev);
+      next.add(docId);
+      return next;
+    });
+    try {
+      const res = await generateCloudDocSummaryApi(docId);
+      if (!mountedRef.current) return;
+      if (res.doc) {
+        mergeUpdatedSummaryDocs([res.doc]);
+        const nextSummary = res.doc.aiSummary ?? '';
+        setRenamingTarget((prev) => (
+          prev && prev.kind === 'doc' && prev.id === docId
+            ? { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary }
+            : prev
+        ));
+      }
+      if (res.status === 'completed') {
+        setSummaryNotice({
+          kind: 'info',
+          text: t('cloud_docs.ai_summary.doc_completed', 'AI summary updated'),
+        });
+      } else if (res.status === 'skipped_unchanged') {
+        setSummaryNotice({
+          kind: 'info',
+          text: t('cloud_docs.ai_summary.doc_unchanged', 'Content unchanged — kept existing AI summary'),
+        });
+      } else if (res.status === 'queued') {
+        setSummaryNotice({
+          kind: 'info',
+          text: t('cloud_docs.ai_summary.doc_queued', 'Queued AI summary generation on online node'),
+        });
+        scheduleQueuedSummaryRefresh();
+      } else if (res.status === 'skipped_empty') {
+        setSummaryNotice({
+          kind: 'warn',
+          text: t('cloud_docs.ai_summary.doc_empty', 'Document has no extractable text to summarize'),
+        });
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      handleSummaryActionError(err);
+    } finally {
+      if (mountedRef.current) {
+        setGeneratingDocIds((prev) => {
+          if (!prev.has(docId)) return prev;
+          const next = new Set(prev);
+          next.delete(docId);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleGenerateFolderSummaries = async (folderId: string | null) => {
+    if (busy || generatingFolderId !== null) return;
+    setOpenMenu(null);
+    setError(null);
+    setSummaryNotice(null);
+    setGeneratingFolderId(folderId ?? 'root');
+    try {
+      const res = await generateCloudDocFolderSummariesApi(folderId);
+      if (!mountedRef.current) return;
+      if (res.updatedDocs?.length) {
+        mergeUpdatedSummaryDocs(res.updatedDocs);
+      }
+      if (res.completed > 0 || res.queued > 0) {
+        setSummaryNotice({
+          kind: 'info',
+          text: t(
+            'cloud_docs.ai_summary.folder_result',
+            'Summaries updated: {{completed}}, unchanged skipped: {{skipped}}, queued: {{queued}}',
+            { completed: res.completed, skipped: res.skippedUnchanged, queued: res.queued },
+          ),
+        });
+        if (res.queued > 0) scheduleQueuedSummaryRefresh();
+      } else if (res.skippedUnchanged > 0) {
+        setSummaryNotice({
+          kind: 'info',
+          text: t(
+            'cloud_docs.ai_summary.folder_all_unchanged',
+            'All {{count}} documents already have up-to-date AI summaries',
+            { count: res.skippedUnchanged },
+          ),
+        });
+      } else {
+        setSummaryNotice({
+          kind: 'warn',
+          text: t('cloud_docs.ai_summary.folder_none_eligible', 'No documents eligible for summary generation'),
+        });
+      }
+    } catch (err: unknown) {
+      if (!mountedRef.current) return;
+      handleSummaryActionError(err);
+    } finally {
+      if (mountedRef.current) {
+        setGeneratingFolderId(null);
+      }
+    }
+  };
+
   const commitPreviewTitleRename = async (explicitRaw?: string) => {
     if (!previewTarget || previewTarget.kind !== 'cloud_doc' || previewTarget.readOnly || !previewTarget.isOwner) return;
     const raw = (explicitRaw ?? previewTitleDraft).trim();
@@ -1974,6 +2130,17 @@ export function CloudDocsPanel({
           type="button"
           role="menuitem"
           class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-generate-summary"
+          disabled={busy || generatingDocIds.has(doc.id)}
+          onClick={() => runAction(() => { void handleGenerateDocSummary(doc.id); })}
+        >
+          <SparklesIcon />
+          <span>{t('cloud_docs.ai_summary.generate_doc', 'Generate / Update AI Summary')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
           data-testid="cloud-docs-ctx-move"
           disabled={busy}
           onClick={() => runAction(() => {
@@ -2042,6 +2209,17 @@ export function CloudDocsPanel({
           onClick={() => runAction(() => { void handleToggleFolderAiIndex(folder); })}
         >
           <span>{getAiIndexToggleLabel(normalizeCloudDocAiIndexMode(folder.aiIndexMode), getFolderAutoIndexed(folder))}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-generate-folder-summaries"
+          disabled={busy || generatingFolderId !== null}
+          onClick={() => runAction(() => { void handleGenerateFolderSummaries(folder.id); })}
+        >
+          <SparklesIcon />
+          <span>{t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}</span>
         </button>
         <div class="cloud-docs-context-divider" role="separator" />
         <button
@@ -2747,6 +2925,16 @@ export function CloudDocsPanel({
         </div>
       )}
 
+      {summaryNotice && (
+        <div
+          class={`cloud-docs-banner${summaryNotice.kind === 'error' ? ' is-error' : summaryNotice.kind === 'warn' ? ' is-warning' : ' is-info'}`}
+          data-testid="cloud-docs-summary-notice"
+        >
+          <span>{summaryNotice.text}</span>
+          <button type="button" class="cloud-docs-link-btn" onClick={() => setSummaryNotice(null)}><CloseIcon /></button>
+        </div>
+      )}
+
       {recentBlockedNotice && (
         <div class="cloud-docs-banner is-warning" data-testid="cloud-docs-recent-blocked">
           <span>
@@ -2871,6 +3059,21 @@ export function CloudDocsPanel({
               </span>
             ))}
           </div>
+          <button
+            type="button"
+            class="cloud-docs-btn"
+            data-testid="cloud-docs-generate-folder-summaries-btn"
+            onClick={() => void handleGenerateFolderSummaries(currentFolderId)}
+            disabled={busy || generatingFolderId !== null || (folders.length === 0 && docs.length === 0)}
+            title={t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+          >
+            <SparklesIcon />
+            <span>
+              {generatingFolderId !== null
+                ? t('cloud_docs.ai_summary.generating', 'Generating...')
+                : t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+            </span>
+          </button>
         </div>
       )}
 
@@ -2906,18 +3109,34 @@ export function CloudDocsPanel({
             }}
           />
           {renamingTarget.kind === 'doc' && (
-            <input
-              type="text"
-              class="cloud-docs-input"
-              data-testid="cloud-docs-ai-summary-input"
-              maxLength={CLOUD_DOC_AI_SUMMARY_MAX_CHARS}
-              placeholder={t('cloud_docs.ai_index.summary_placeholder', 'AI summary (optional)')}
-              value={renamingTarget.aiSummary}
-              onInput={(e) => {
-                const val = (e.currentTarget as HTMLInputElement).value;
-                setRenamingTarget((prev) => (prev && prev.kind === 'doc' ? { ...prev, aiSummary: val } : prev));
-              }}
-            />
+            <>
+              <input
+                type="text"
+                class="cloud-docs-input"
+                data-testid="cloud-docs-ai-summary-input"
+                maxLength={CLOUD_DOC_AI_SUMMARY_MAX_CHARS}
+                placeholder={t('cloud_docs.ai_index.summary_placeholder', 'AI summary (optional)')}
+                value={renamingTarget.aiSummary}
+                onInput={(e) => {
+                  const val = (e.currentTarget as HTMLInputElement).value;
+                  setRenamingTarget((prev) => (prev && prev.kind === 'doc' ? { ...prev, aiSummary: val } : prev));
+                }}
+              />
+              <button
+                type="button"
+                class="cloud-docs-btn"
+                data-testid="cloud-docs-ai-summary-generate-btn"
+                disabled={busy || generatingDocIds.has(renamingTarget.id)}
+                onClick={() => void handleGenerateDocSummary(renamingTarget.id)}
+              >
+                <SparklesIcon />
+                <span>
+                  {generatingDocIds.has(renamingTarget.id)
+                    ? t('cloud_docs.ai_summary.generating', 'Generating...')
+                    : t('cloud_docs.ai_summary.generate_short', 'Generate AI Summary')}
+                </span>
+              </button>
+            </>
           )}
           <button type="submit" class="cloud-docs-btn is-primary" data-testid="cloud-docs-rename-submit" disabled={busy || !renamingTarget.value.trim()}>
             {t('common.save', 'Save')}
@@ -3362,6 +3581,15 @@ export function CloudDocsPanel({
                           <button
                             type="button"
                             class="cloud-docs-popover-item"
+                            data-testid={`generate-summaries-cloud-folder-${folder.id}`}
+                            disabled={busy || generatingFolderId !== null}
+                            onClick={() => void handleGenerateFolderSummaries(folder.id)}
+                          >
+                            {t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
                             data-testid={`rename-cloud-folder-${folder.id}`}
                             onClick={() => {
                               setOpenMenu(null);
@@ -3486,6 +3714,15 @@ export function CloudDocsPanel({
                             onClick={() => void handleToggleDocAiIndex(doc)}
                           >
                             {getAiIndexToggleLabel(docMode, docAutoIndexed)}
+                          </button>
+                          <button
+                            type="button"
+                            class="cloud-docs-popover-item"
+                            data-testid={`generate-summary-cloud-doc-${doc.id}`}
+                            disabled={busy || generatingDocIds.has(doc.id)}
+                            onClick={() => void handleGenerateDocSummary(doc.id)}
+                          >
+                            {t('cloud_docs.ai_summary.generate_doc', 'Generate / Update AI Summary')}
                           </button>
                           <button
                             type="button"

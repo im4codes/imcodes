@@ -103,7 +103,7 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
     'id', 'user_id', 'folder_id', 'name', 'ext', 'mime_type',
     'size_bytes', 'content_sha256', 'storage_key', 'doc_version',
     'save_seq', 'write_lease_token', 'write_lease_epoch', 'write_lease_expires_at',
-    'ai_index_mode', 'ai_summary', 'ai_summary_source',
+    'ai_index_mode', 'ai_summary', 'ai_summary_source', 'ai_summary_content_sha256',
     'created_at', 'updated_at', 'last_opened_at',
   ]],
   ['cloud_doc_wopi_locks', [

@@ -797,4 +797,100 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('tracks ai_summary_content_sha256 across auto, manual, heuristic, and content edits in real PostgreSQL', async () => {
+    const {
+      insertCloudDoc,
+      getCloudDocById,
+      updateCloudDocMetadata,
+      commitCloudDocContent,
+      applyCloudDocAutoAiSummaryIfUnchanged,
+      isCloudDocSummaryUpToDate,
+    } = await import('../src/db/cloud-docs.js');
+
+    // 1. Auto heuristic fallback on insert leaves ai_summary_content_sha256 NULL -> not up-to-date
+    const row1 = await insertCloudDoc(db, {
+      id: 'cd-pg-sha-doc',
+      userId: 'cd-owner',
+      folderId: null,
+      name: 'Notes.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 32,
+      contentSha256: 'sha-content-1',
+      storageKey: 'cd-owner/cd-pg-sha-doc/v1',
+      aiSummary: 'Heuristic snippet',
+      aiSummarySource: 'auto',
+    });
+    expect(row1.ai_summary_content_sha256).toBeNull();
+    expect(isCloudDocSummaryUpToDate(row1)).toBe(false);
+
+    // 2. Compression model completion stamps ai_summary_content_sha256 = content_sha256
+    const row2 = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: row1.id,
+      userId: 'cd-owner',
+      expectedContentSha256: 'sha-content-1',
+      aiSummary: 'Compression model summary v1',
+    });
+    expect(row2?.ai_summary_content_sha256).toBe('sha-content-1');
+    expect(isCloudDocSummaryUpToDate(row2!)).toBe(true);
+
+    // 3. Content edit with auto source clears ai_summary_content_sha256 until model finishes
+    const committedAuto = await commitCloudDocContent(db, {
+      docId: row1.id,
+      userId: 'cd-owner',
+      expectedVersion: 1,
+      bumpVersion: true,
+      newStorageKey: 'cd-owner/cd-pg-sha-doc/v2',
+      sizeBytes: 64,
+      contentSha256: 'sha-content-2',
+      autoAiSummary: 'Heuristic v2 snippet',
+    });
+    expect(committedAuto.status).toBe('committed');
+    if (committedAuto.status === 'committed') {
+      expect(committedAuto.doc.ai_summary_content_sha256).toBeNull();
+      expect(isCloudDocSummaryUpToDate(committedAuto.doc)).toBe(false);
+    }
+
+    // 4. Manual PATCH stamps ai_summary_content_sha256, clearing to '' sets NULL, and subsequent content edit invalidates manual summary
+    const manualSaved = await updateCloudDocMetadata(db, {
+      userId: 'cd-owner',
+      docId: row1.id,
+      aiSummary: 'Manual curated summary for v2',
+    });
+    expect(manualSaved?.ai_summary_content_sha256).toBe('sha-content-2');
+    expect(isCloudDocSummaryUpToDate(manualSaved!)).toBe(true);
+
+    const committedAfterManual = await commitCloudDocContent(db, {
+      docId: row1.id,
+      userId: 'cd-owner',
+      expectedVersion: 2,
+      bumpVersion: true,
+      newStorageKey: 'cd-owner/cd-pg-sha-doc/v3',
+      sizeBytes: 96,
+      contentSha256: 'sha-content-3',
+      autoAiSummary: 'Ignored heuristic while manual',
+    });
+    expect(committedAfterManual.status).toBe('committed');
+    if (committedAfterManual.status === 'committed') {
+      expect(committedAfterManual.doc.ai_summary).toBe('Manual curated summary for v2');
+      expect(committedAfterManual.doc.ai_summary_content_sha256).toBe('sha-content-2');
+      expect(isCloudDocSummaryUpToDate(committedAfterManual.doc)).toBe(false);
+    }
+
+    // 5. Migration 131 partial-DDL recovery & backfill sets ai_summary_content_sha256 = content_sha256 for non-empty summaries
+    await db.exec('ALTER TABLE cloud_docs DROP COLUMN IF EXISTS ai_summary_content_sha256;');
+    await db.execute("DELETE FROM _migrations WHERE name = '131_cloud_doc_ai_summary_content_sha.sql'");
+    await runMigrations(db);
+    const backfilled = await getCloudDocById(db, row1.id, 'cd-owner');
+    expect(backfilled?.ai_summary_content_sha256).toBe('sha-content-3');
+
+    const cleared = await updateCloudDocMetadata(db, {
+      userId: 'cd-owner',
+      docId: row1.id,
+      aiSummary: '',
+    });
+    expect(cleared?.ai_summary_content_sha256).toBeNull();
+    expect(isCloudDocSummaryUpToDate((await getCloudDocById(db, row1.id))!)).toBe(false);
+  });
 });

@@ -6027,6 +6027,20 @@
       "exclude": "AI 스킬 색인에서 제외",
       "allow": "AI 스킬 색인에 포함",
       "summary_placeholder": "AI 요약 (선택 사항)"
+    },
+    "ai_summary": {
+      "generate_doc": "AI 요약 생성 / 업데이트",
+      "generate_folder": "폴더 요약 일괄 생성 / 업데이트",
+      "generate_short": "요약 생성",
+      "generating": "생성 중...",
+      "doc_completed": "AI 요약이 업데이트되었습니다",
+      "doc_unchanged": "내용 변경이 없어 기존 AI 요약을 유지했습니다",
+      "doc_queued": "온라인 노드에서 AI 요약 생성을 대기열에 추가했습니다",
+      "doc_empty": "문서에 요약할 수 있는 텍스트가 없습니다",
+      "folder_result": "요약 업데이트: {{completed}}개, 변경 없음 건너뜀: {{skipped}}개, 대기열: {{queued}}개",
+      "folder_all_unchanged": "모든 {{count}}개 문서의 AI 요약이 이미 최신입니다",
+      "folder_none_eligible": "요약을 생성할 수 있는 문서가 없습니다",
+      "model_unavailable": "압축 모델이 설정되지 않았고 사용 가능한 온라인 노드도 없습니다"
     }
   },
   "mobile_gesture": {

@@ -6027,6 +6027,20 @@
       "exclude": "从 AI 技能索引排除",
       "allow": "恢复 AI 技能索引",
       "summary_placeholder": "AI 触发摘要（可选）"
+    },
+    "ai_summary": {
+      "generate_doc": "生成 / 更新 AI 摘要",
+      "generate_folder": "一键生成 / 更新摘要",
+      "generate_short": "生成摘要",
+      "generating": "生成中...",
+      "doc_completed": "已更新 AI 摘要",
+      "doc_unchanged": "内容未变化，已保留现有 AI 摘要",
+      "doc_queued": "已派发至在线节点后台生成 AI 摘要",
+      "doc_empty": "文档没有可提取的文本内容",
+      "folder_result": "已更新 {{completed}} 篇摘要，跳过未变化 {{skipped}} 篇，后台生成中 {{queued}} 篇",
+      "folder_all_unchanged": "全部 {{count}} 篇文档摘要均已是最新，无需重复生成",
+      "folder_none_eligible": "没有可生成摘要的文档",
+      "model_unavailable": "未配置压缩模型且没有可用的在线节点"
     }
   },
   "mobile_gesture": {

@@ -6027,6 +6027,20 @@
       "exclude": "AI スキル索引から除外",
       "allow": "AI スキル索引に含める",
       "summary_placeholder": "AI 用サマリー（任意）"
+    },
+    "ai_summary": {
+      "generate_doc": "AI 要約を生成 / 更新",
+      "generate_folder": "フォルダの要約を一括生成 / 更新",
+      "generate_short": "要約を生成",
+      "generating": "生成中...",
+      "doc_completed": "AI 要約を更新しました",
+      "doc_unchanged": "内容に変更がないため、既存の AI 要約を保持しました",
+      "doc_queued": "オンラインノードで AI 要約生成をキューに登録しました",
+      "doc_empty": "要約可能なテキストがドキュメントにありません",
+      "folder_result": "要約を更新: {{completed}} 件、変更なしスキップ: {{skipped}} 件、キュー登録: {{queued}} 件",
+      "folder_all_unchanged": "すべての {{count}} 件のドキュメント要約は最新です",
+      "folder_none_eligible": "要約生成の対象となるドキュメントがありません",
+      "model_unavailable": "圧縮モデルが未設定で、利用可能なオンラインノードもありません"
     }
   },
   "mobile_gesture": {

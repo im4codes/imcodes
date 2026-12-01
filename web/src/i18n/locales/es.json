@@ -6027,6 +6027,20 @@
       "exclude": "Excluir del índice de IA",
       "allow": "Incluir en el índice de IA",
       "summary_placeholder": "Resumen para IA (opcional)"
+    },
+    "ai_summary": {
+      "generate_doc": "Generar / actualizar resumen de IA",
+      "generate_folder": "Generar / actualizar resúmenes de carpeta",
+      "generate_short": "Generar resumen",
+      "generating": "Generando...",
+      "doc_completed": "Resumen de IA actualizado",
+      "doc_unchanged": "Sin cambios de contenido; se conservó el resumen de IA",
+      "doc_queued": "Generación de resumen de IA en cola en un nodo en línea",
+      "doc_empty": "El documento no contiene texto extraíble para resumir",
+      "folder_result": "Resúmenes actualizados: {{completed}}, omitidos sin cambios: {{skipped}}, en cola: {{queued}}",
+      "folder_all_unchanged": "Los {{count}} documentos ya tienen su resumen de IA actualizado",
+      "folder_none_eligible": "No hay documentos aptos para generar resúmenes",
+      "model_unavailable": "No hay ningún modelo de compresión configurado ni nodos en línea disponibles"
     }
   },
   "mobile_gesture": {
