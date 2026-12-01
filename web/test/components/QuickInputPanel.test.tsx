@@ -2649,7 +2649,9 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
     const overlong = 'L'.repeat(501);
     act(() => {
       getQuick().recordHistory(overlong, 'sess-1');
+      vi.advanceTimersByTime(10);
       getQuick().recordHistory('normal-1', 'sess-1');
+      vi.advanceTimersByTime(10);
       getQuick().recordHistory('normal-2', 'sess-1');
     });
 
@@ -2686,8 +2688,11 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
 
     act(() => {
       getQuick().recordHistory(exact500Emoji, 'sess-1');
+      vi.advanceTimersByTime(10);
       getQuick().recordHistory(over501Emoji, 'sess-1');
+      vi.advanceTimersByTime(10);
       getQuick().recordHistory(exact500Cjk, 'sess-1');
+      vi.advanceTimersByTime(10);
       getQuick().recordHistory(over501Cjk, 'sess-1');
     });
 
@@ -2952,5 +2957,292 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
     });
     expect(sanitized.commands).toEqual(['/ok']);
     expect(sanitized.phrases).toEqual(['ok-phrase']);
+  });
+
+  it('keeps all 200 syncable history items and local >500 entries independent across full-200 GET and 409 rebase', async () => {
+    const scopeKey = 'https://im.test|user-1';
+    const localOnlyKey = `imcodes.quick_data.local_only:${encodeURIComponent(scopeKey)}`;
+    const newerOverlong = 'N'.repeat(505);
+    const items200 = Array.from({ length: 200 }, (_, i) => `srv-${200 - i}`); // srv-200 (newest) .. srv-1 (oldest)
+    const ts200 = Object.fromEntries(items200.map((item, idx) => [item, 10_000 - idx * 10]));
+
+    // Seed local-only storage with a newer >500 entry (ts=20_000 > 10_000)
+    localStorage.setItem(localOnlyKey, JSON.stringify({
+      v: 1,
+      scopeKey,
+      data: {
+        history: [newerOverlong],
+        sessionHistory: { 'sess-1': [newerOverlong] },
+        historyTimestamps: { [newerOverlong]: 20_000 },
+        sessionHistoryTimestamps: { 'sess-1': { [newerOverlong]: 20_000 } },
+        commands: [],
+        phrases: [],
+      },
+    }));
+
+    const conflictPayload = JSON.stringify({
+      error: 'version_conflict',
+      data: {
+        history: items200,
+        sessionHistory: { 'sess-1': items200 },
+        historyTimestamps: ts200,
+        sessionHistoryTimestamps: { 'sess-1': ts200 },
+        commands: [],
+        phrases: ['remote-phrase'],
+      },
+      version: 'v1:conflict-200',
+    });
+
+    apiFetchMock
+      // Initial GET has 199 items so local adds 1 short phrase before hitting 409 with 200 items
+      .mockResolvedValueOnce({
+        data: {
+          history: items200.slice(1), // 199 items (srv-199 .. srv-1)
+          sessionHistory: { 'sess-1': items200.slice(1) },
+          historyTimestamps: Object.fromEntries(items200.slice(1).map((item, idx) => [item, 9_990 - idx * 10])),
+          sessionHistoryTimestamps: {
+            'sess-1': Object.fromEntries(items200.slice(1).map((item, idx) => [item, 9_990 - idx * 10])),
+          },
+          commands: [],
+          phrases: [],
+        },
+        version: 'v1:init',
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('conflict'), { status: 409, body: conflictPayload }))
+      .mockResolvedValueOnce({ ok: true, version: 'v1:after-409' })
+      // Later GET brings 200 items that are ALL newer than an older local-only item
+      .mockResolvedValueOnce({
+        data: {
+          history: items200,
+          sessionHistory: { 'sess-1': items200 },
+          historyTimestamps: Object.fromEntries(items200.map((item, idx) => [item, 50_000 - idx * 10])),
+          sessionHistoryTimestamps: {
+            'sess-1': Object.fromEntries(items200.map((item, idx) => [item, 50_000 - idx * 10])),
+          },
+          commands: [],
+          phrases: ['remote-phrase'],
+        },
+        version: 'v1:newer-200',
+      })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:after-phrase-2' });
+
+    const { getQuick } = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    // Edit phrase (must hit 409 against full-200 conflict, then retry PUT with ALL 200 valid items intact!)
+    act(() => { getQuick().addPhrase('local-phrase'); });
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const putCalls = apiFetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'PUT');
+    expect(putCalls).toHaveLength(2);
+    const rebasedPut = JSON.parse((putCalls[1]![1] as RequestInit).body as string) as { data: QuickData };
+    expect(rebasedPut.data.history).toHaveLength(200);
+    expect(rebasedPut.data.history).toContain('srv-1');
+    expect(rebasedPut.data.history).toContain('srv-200');
+    expect(rebasedPut.data.sessionHistory['sess-1']).toHaveLength(200);
+    expect(rebasedPut.data.sessionHistory['sess-1']).toContain('srv-1');
+    expect(rebasedPut.data.phrases).toEqual(['remote-phrase', 'local-phrase']);
+    expect(getQuick().data.history[0]).toBe(newerOverlong);
+    expect(getQuick().data.history).toHaveLength(200);
+
+    // Visibility GET where all 200 synced items are NEWER (50_000 > 20_000), followed by another phrase edit:
+    // display view shows the 200 newer synced items, yet newerOverlong MUST NOT be evicted from local-only storage!
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(getQuick().data.history).toHaveLength(200);
+
+    act(() => { getQuick().addPhrase('local-phrase-2'); });
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const storedAfterFullSync = JSON.parse(localStorage.getItem(localOnlyKey)!) as { data: QuickData };
+    expect(storedAfterFullSync.data.history).toEqual([newerOverlong]);
+    expect(storedAfterFullSync.data.sessionHistory['sess-1']).toEqual([newerOverlong]);
+
+    const finalPut = JSON.parse((apiFetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as { data: QuickData };
+    expect(finalPut.data.history).toHaveLength(200);
+    expect(finalPut.data.history).toContain('srv-1');
+    expect(finalPut.data.sessionHistory['sess-1']).toHaveLength(200);
+    expect(finalPut.data.phrases).toContain('local-phrase-2');
+  });
+
+  it('prevents stale same-account tabs and pending replays from wiping or resurrecting local-only entries', async () => {
+    const scopeKey = 'https://im.test|user-1';
+    const localOnlyKey = `imcodes.quick_data.local_only:${encodeURIComponent(scopeKey)}`;
+    const pendingPrefix = `imcodes.quick_data.pending:${encodeURIComponent(scopeKey)}:`;
+    const overlongA = 'A'.repeat(505);
+    const overlongB = 'B'.repeat(505);
+
+    // 1. Tab B is open with empty memory while Tab A saves overlongA; Tab B then edits a short phrase,
+    // hits 409, and gets visibility refetch -> reload MUST retain overlongA.
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: ['s1'], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockRejectedValueOnce(Object.assign(new Error('conflict'), {
+        status: 409,
+        body: JSON.stringify({
+          error: 'version_conflict',
+          data: { history: ['s1'], sessionHistory: {}, commands: [], phrases: ['srv-p'] },
+          version: 'v1:1',
+        }),
+      }))
+      .mockResolvedValueOnce({ ok: true, version: 'v1:2' })
+      .mockResolvedValueOnce({
+        data: { history: ['s1'], sessionHistory: {}, commands: [], phrases: ['srv-p', 'tab-b-p'] },
+        version: 'v1:2',
+      });
+
+    const tabB = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    // Tab A writes overlongA to shared account-scoped local-only store while Tab B's memory still has [].
+    localStorage.setItem(localOnlyKey, JSON.stringify({
+      v: 1,
+      scopeKey,
+      data: {
+        history: [overlongA],
+        sessionHistory: {},
+        historyTimestamps: { [overlongA]: 5000 },
+        commands: [],
+        phrases: [],
+      },
+    }));
+
+    // Stale Tab B edits short phrase -> PUT 409 -> rebase -> PUT 200 -> visibility GET.
+    act(() => { tabB.getQuick().addPhrase('tab-b-p'); });
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    tabB.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-reload-1' });
+    apiFetchMock.mockResolvedValueOnce({
+      data: { history: ['s1'], sessionHistory: {}, commands: [], phrases: ['srv-p', 'tab-b-p'] },
+      version: 'v1:2',
+    });
+    const afterAddReload = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(afterAddReload.getQuick().data.history).toContain(overlongA);
+    expect(afterAddReload.getQuick().data.phrases).toEqual(['srv-p', 'tab-b-p']);
+
+    // 2. Stale Tab C still has overlongA in memory; Tab A deletes overlongA and adds overlongB;
+    // Tab C then edits a short phrase (and hits GET) -> overlongA MUST stay deleted (never resurrected) and overlongB stays.
+    // (`afterAddReload` currently plays stale Tab C with overlongA in memory!)
+    localStorage.setItem(localOnlyKey, JSON.stringify({
+      v: 1,
+      scopeKey,
+      data: {
+        history: [overlongB],
+        sessionHistory: {},
+        historyTimestamps: { [overlongB]: 6000 },
+        commands: [],
+        phrases: [],
+      },
+    }));
+
+    apiFetchMock.mockResolvedValueOnce({ ok: true, version: 'v1:3' });
+    act(() => { afterAddReload.getQuick().addPhrase('tab-c-short'); });
+    await act(async () => {
+      vi.advanceTimersByTime(2100);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(afterAddReload.getQuick().data.history).not.toContain(overlongA);
+    expect(afterAddReload.getQuick().data.history).toContain(overlongB);
+
+    // 3. Stale pending snapshot replay from an older tab carrying deleted overlongA in BOTH baseline and target
+    // MUST NOT resurrect overlongA once account local-only store exists without it; an explicit pending delete MUST also apply.
+    afterAddReload.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-reload-2' });
+    localStorage.setItem(`${pendingPrefix}stale-tab`, JSON.stringify({
+      v: 3,
+      entryId: 'stale-tab:1',
+      clientId: 'stale-tab',
+      scopeKey,
+      updatedAt: 1000,
+      baseline: { history: [overlongA, overlongB], sessionHistory: {}, commands: [], phrases: [] },
+      target: {
+        history: [overlongA], // deleted overlongB explicitly, untouched overlongA already deleted by Tab A
+        sessionHistory: {},
+        commands: [],
+        phrases: ['from-pending-sync'],
+      },
+    }));
+
+    apiFetchMock
+      .mockResolvedValueOnce({
+        data: { history: ['s1'], sessionHistory: {}, commands: [], phrases: ['srv-p', 'tab-b-p', 'tab-c-short'] },
+        version: 'v1:3',
+      })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:4' });
+    const afterPendingReplay = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(afterPendingReplay.getQuick().data.history).not.toContain(overlongA);
+    expect(afterPendingReplay.getQuick().data.history).not.toContain(overlongB);
+    expect(afterPendingReplay.getQuick().data.phrases).toContain('from-pending-sync');
+
+    afterPendingReplay.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-reload-3' });
+    apiFetchMock.mockResolvedValueOnce({
+      data: {
+        history: ['s1'],
+        sessionHistory: {},
+        commands: [],
+        phrases: ['srv-p', 'tab-b-p', 'tab-c-short', 'from-pending-sync'],
+      },
+      version: 'v1:4',
+    });
+    const finalTab = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(finalTab.getQuick().data.history).toEqual(['s1']);
+
+    // Direct mutator round-trip: record overlongC -> immediate reload preserves it -> removeHistory -> reload keeps deleted
+    const overlongC = 'C'.repeat(505);
+    act(() => { finalTab.getQuick().recordHistory(overlongC); });
+    finalTab.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-reload-4' });
+    apiFetchMock.mockResolvedValueOnce({
+      data: {
+        history: ['s1'],
+        sessionHistory: {},
+        commands: [],
+        phrases: ['srv-p', 'tab-b-p', 'tab-c-short', 'from-pending-sync'],
+      },
+      version: 'v1:4',
+    });
+    const tabAfterC = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(tabAfterC.getQuick().data.history).toEqual([overlongC, 's1']);
+
+    act(() => { tabAfterC.getQuick().removeHistory(overlongC); });
+    tabAfterC.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-reload-5' });
+    apiFetchMock.mockResolvedValueOnce({
+      data: {
+        history: ['s1'],
+        sessionHistory: {},
+        commands: [],
+        phrases: ['srv-p', 'tab-b-p', 'tab-c-short', 'from-pending-sync'],
+      },
+      version: 'v1:4',
+    });
+    const tabAfterDeleteC = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(tabAfterDeleteC.getQuick().data.history).toEqual(['s1']);
   });
 });

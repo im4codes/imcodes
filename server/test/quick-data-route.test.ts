@@ -429,4 +429,83 @@ describe('quick-data routes', () => {
     expect(saved.sessionHistory.deck_b).toHaveLength(200);
     expect(saved.sessionHistory.deck_c).toHaveLength(200);
   });
+
+  it('rejects raw >200 history lists even when overlong items would drop them <=200, accepts 199+1 overlong, and rejects orphan >500 timestamp keys', async () => {
+    const overlong = 'x'.repeat(501);
+    const valid199 = Array.from({ length: 199 }, (_, i) => `v-${i}`);
+    const valid200 = Array.from({ length: 200 }, (_, i) => `w-${i}`);
+
+    // Global: 200 valid + 1 overlong (201 raw) -> 400
+    const global201Res = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: { history: [...valid200, overlong], sessionHistory: {}, commands: [], phrases: [] },
+      }),
+    });
+    expect(global201Res.status).toBe(400);
+
+    // Session: 200 valid + 1 overlong (201 raw) -> 400
+    const session201Res = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: { history: [], sessionHistory: { deck_over: [...valid200, overlong] }, commands: [], phrases: [] },
+      }),
+    });
+    expect(session201Res.status).toBe(400);
+
+    // Orphan >500 timestamp key without matching dropped history entry (global & session) -> 400
+    const orphanGlobalTsRes = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: ['ok'],
+          sessionHistory: {},
+          historyTimestamps: { [overlong]: 1234 },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(orphanGlobalTsRes.status).toBe(400);
+
+    const orphanSessionTsRes = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: [],
+          sessionHistory: { deck_a: ['ok'] },
+          sessionHistoryTimestamps: { deck_a: { [overlong]: 1234 } },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(orphanSessionTsRes.status).toBe(400);
+
+    // Boundary 200 raw: 199 valid + 1 overlong (both global and session) -> 200 with 199 stored
+    const boundary200Res = await app.request('/api/quick-data', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: {
+          history: [...valid199, overlong],
+          sessionHistory: { deck_a: [...valid199, overlong] },
+          historyTimestamps: { [overlong]: 999, 'v-0': 100 },
+          sessionHistoryTimestamps: { deck_a: { [overlong]: 999, 'v-0': 100 } },
+          commands: [],
+          phrases: [],
+        },
+      }),
+    });
+    expect(boundary200Res.status).toBe(200);
+    const saved = upsertQuickDataMock.mock.calls[0][2] as Record<string, any>;
+    expect(saved.history).toEqual(valid199);
+    expect(saved.sessionHistory.deck_a).toEqual(valid199);
+    expect(saved.historyTimestamps).toEqual({ 'v-0': 100 });
+    expect(saved.sessionHistoryTimestamps).toEqual({ deck_a: { 'v-0': 100 } });
+  });
 });

@@ -30,10 +30,10 @@ function stripDroppedOverlongTimestampKeys(
   rawMap: unknown,
   droppedKeys: ReadonlySet<string>,
 ): unknown {
-  if (!isPlainRecord(rawMap)) return rawMap;
+  if (!isPlainRecord(rawMap) || droppedKeys.size === 0) return rawMap;
   const cleaned = new Map<string, unknown>();
   for (const [key, value] of Object.entries(rawMap)) {
-    if ((droppedKeys.has(key) || key.length > QUICK_DATA_ENTRY_MAX_LENGTH) && isValidTimestampValue(value)) {
+    if (droppedKeys.has(key) && isValidTimestampValue(value)) {
       continue;
     }
     cleaned.set(key, value);
@@ -41,28 +41,37 @@ function stripDroppedOverlongTimestampKeys(
   return Object.fromEntries(cleaned);
 }
 
+function filterOverlongHistoryEntries(rawEntries: unknown): { entries: unknown; dropped: Set<string> } {
+  const dropped = new Set<string>();
+  // Keep raw arrays already exceeding the 200-item limit intact so schema validation rejects them with 400.
+  if (!Array.isArray(rawEntries) || rawEntries.length > QUICK_DATA_HISTORY_MAX) {
+    return { entries: rawEntries, dropped };
+  }
+  const filtered: unknown[] = [];
+  for (const item of rawEntries) {
+    if (typeof item === 'string' && !isSyncableQuickDataEntry(item)) {
+      dropped.add(item);
+      continue;
+    }
+    filtered.push(item);
+  }
+  return { entries: filtered, dropped };
+}
+
 /**
- * Strip >500 UTF-16-code-unit history entries (and their valid timestamp keys)
- * before schema validation so older clients sending a single long message still
- * sync the rest of the snapshot. Non-string entries, >200 item counts, invalid
- * timestamps, and oversized commands/phrases remain rejected with HTTP 400.
+ * Strip >500 UTF-16-code-unit history entries (and their matching valid timestamp keys)
+ * before schema validation when the raw array is within the 200-item ceiling, so older
+ * clients sending a single long message still sync the rest of the snapshot. Over-limit
+ * arrays (>200), non-string entries, orphan/invalid timestamps, and oversized
+ * commands/phrases remain rejected with HTTP 400.
  */
 function sanitizeIncomingQuickData(raw: unknown): unknown {
   if (!isPlainRecord(raw)) return raw;
   const out = new Map<string, unknown>(Object.entries(raw));
-  const droppedGlobal = new Set<string>();
 
-  const rawHistory = out.get('history');
-  if (Array.isArray(rawHistory)) {
-    const filteredHistory: unknown[] = [];
-    for (const item of rawHistory) {
-      if (typeof item === 'string' && !isSyncableQuickDataEntry(item)) {
-        droppedGlobal.add(item);
-        continue;
-      }
-      filteredHistory.push(item);
-    }
-    out.set('history', filteredHistory);
+  const globalResult = filterOverlongHistoryEntries(out.get('history'));
+  if (globalResult.dropped.size > 0) {
+    out.set('history', globalResult.entries);
   }
 
   const droppedBySession = new Map<string, Set<string>>();
@@ -70,27 +79,15 @@ function sanitizeIncomingQuickData(raw: unknown): unknown {
   if (isPlainRecord(rawSessionHistory)) {
     const cleanedSessions = new Map<string, unknown>();
     for (const [session, rawEntries] of Object.entries(rawSessionHistory)) {
-      if (!Array.isArray(rawEntries)) {
-        cleanedSessions.set(session, rawEntries);
-        continue;
-      }
-      const droppedForSession = new Set<string>();
-      const filteredEntries: unknown[] = [];
-      for (const item of rawEntries) {
-        if (typeof item === 'string' && !isSyncableQuickDataEntry(item)) {
-          droppedForSession.add(item);
-          continue;
-        }
-        filteredEntries.push(item);
-      }
-      if (droppedForSession.size > 0) droppedBySession.set(session, droppedForSession);
-      cleanedSessions.set(session, filteredEntries);
+      const sessionResult = filterOverlongHistoryEntries(rawEntries);
+      if (sessionResult.dropped.size > 0) droppedBySession.set(session, sessionResult.dropped);
+      cleanedSessions.set(session, sessionResult.entries);
     }
     out.set('sessionHistory', Object.fromEntries(cleanedSessions));
   }
 
   if (out.has('historyTimestamps')) {
-    out.set('historyTimestamps', stripDroppedOverlongTimestampKeys(out.get('historyTimestamps'), droppedGlobal));
+    out.set('historyTimestamps', stripDroppedOverlongTimestampKeys(out.get('historyTimestamps'), globalResult.dropped));
   }
 
   const rawSessionTs = out.get('sessionHistoryTimestamps');

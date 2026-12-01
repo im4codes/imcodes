@@ -256,12 +256,17 @@ interface PendingQuickDataSnapshot {
   baseline: QuickData;
   target: QuickData;
   removedAllTexts?: string[];
+  localOnlyOps?: PreHydrationOp[];
 }
 
 interface PendingQuickDataSlot {
   storageKey: string;
   entryId: string;
   snapshot: PendingQuickDataSnapshot;
+  legacyLocal?: {
+    baseline: QuickData | null;
+    target: QuickData | null;
+  };
 }
 
 type PreHydrationOp =
@@ -308,6 +313,8 @@ let _authUnsubscribe: (() => void) | null = null;
 let _saveRevision = 0;
 let _inFlightSaves = 0;
 let _baseline: QuickData | null = null;
+let _syncedData: QuickData = EMPTY_QUICK_DATA;
+let _inMemoryLocalOnly: QuickData = EMPTY_QUICK_DATA;
 let _serverVersion: string | null = null;
 let _boundBinding: AuthBinding | null = null;
 const _inFlightControllers = new Set<AbortController>();
@@ -427,7 +434,61 @@ function getQuickDataPendingStorageKey(scope: AuthoritativeAuthScope | null, cli
   return `${getQuickDataPendingScopePrefix(scope)}${encodeURIComponent(clientId)}`;
 }
 
-function parsePendingSnapshotRecord(raw: string | null, expectedScopeKey: string): PendingQuickDataSnapshot | null {
+function parsePendingLocalOnlyOps(rawOps: unknown): PreHydrationOp[] | undefined {
+  if (!Array.isArray(rawOps) || rawOps.length === 0) return undefined;
+  const ops: PreHydrationOp[] = [];
+  for (const item of rawOps) {
+    if (!item || typeof item !== 'object') continue;
+    const rawOp = item as Record<string, unknown>;
+    switch (rawOp.type) {
+      case 'record_history':
+        if (typeof rawOp.text === 'string' && typeof rawOp.ts === 'number' && Number.isFinite(rawOp.ts)) {
+          ops.push({
+            type: 'record_history',
+            text: rawOp.text,
+            ...(typeof rawOp.sessionName === 'string' ? { sessionName: rawOp.sessionName } : {}),
+            ts: Math.trunc(rawOp.ts),
+          });
+        }
+        break;
+      case 'remove_history':
+        if (typeof rawOp.text === 'string') ops.push({ type: 'remove_history', text: rawOp.text });
+        break;
+      case 'remove_session_history':
+        if (typeof rawOp.sessionName === 'string' && typeof rawOp.text === 'string') {
+          ops.push({ type: 'remove_session_history', sessionName: rawOp.sessionName, text: rawOp.text });
+        }
+        break;
+      case 'clear_history':
+        ops.push({ type: 'clear_history' });
+        break;
+      case 'clear_session_history':
+        if (typeof rawOp.sessionName === 'string') {
+          ops.push({ type: 'clear_session_history', sessionName: rawOp.sessionName });
+        }
+        break;
+      case 'add_command':
+        if (typeof rawOp.cmd === 'string') ops.push({ type: 'add_command', cmd: rawOp.cmd });
+        break;
+      case 'remove_command':
+        if (typeof rawOp.cmd === 'string') ops.push({ type: 'remove_command', cmd: rawOp.cmd });
+        break;
+      case 'add_phrase':
+        if (typeof rawOp.phrase === 'string') ops.push({ type: 'add_phrase', phrase: rawOp.phrase });
+        break;
+      case 'remove_phrase':
+        if (typeof rawOp.phrase === 'string') ops.push({ type: 'remove_phrase', phrase: rawOp.phrase });
+        break;
+    }
+  }
+  return ops.length > 0 ? ops : undefined;
+}
+
+function parsePendingSnapshotSlot(
+  raw: string | null,
+  storageKey: string,
+  expectedScopeKey: string,
+): PendingQuickDataSlot | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PendingQuickDataSnapshot> | null;
@@ -443,16 +504,29 @@ function parsePendingSnapshotRecord(raw: string | null, expectedScopeKey: string
     ) {
       return null;
     }
+    const rawBaseline = normalizeQuickData(parsed.baseline);
+    const rawTarget = normalizeQuickData(parsed.target);
+    const legacyBaselineLocal = extractLocalOnlyQuickData(rawBaseline);
+    const legacyTargetLocal = extractLocalOnlyQuickData(rawTarget);
+    const localOnlyOps = parsePendingLocalOnlyOps(parsed.localOnlyOps);
     return {
-      v: 3,
+      storageKey,
       entryId: parsed.entryId,
-      clientId: parsed.clientId,
-      scopeKey: expectedScopeKey,
-      updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
-      baseline: sanitizeQuickDataForSync(normalizeQuickData(parsed.baseline)),
-      target: normalizeQuickData(parsed.target),
-      ...(Array.isArray(parsed.removedAllTexts)
-        ? { removedAllTexts: parsed.removedAllTexts.filter((item): item is string => typeof item === 'string') }
+      snapshot: {
+        v: 3,
+        entryId: parsed.entryId,
+        clientId: parsed.clientId,
+        scopeKey: expectedScopeKey,
+        updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
+        baseline: sanitizeQuickDataForSync(rawBaseline),
+        target: sanitizeQuickDataForSync(rawTarget),
+        ...(Array.isArray(parsed.removedAllTexts)
+          ? { removedAllTexts: parsed.removedAllTexts.filter((item): item is string => typeof item === 'string') }
+          : {}),
+        ...(localOnlyOps ? { localOnlyOps } : {}),
+      },
+      ...(!localOnlyOps && (legacyBaselineLocal !== null || legacyTargetLocal !== null)
+        ? { legacyLocal: { baseline: legacyBaselineLocal, target: legacyTargetLocal } }
         : {}),
     };
   } catch {
@@ -476,10 +550,8 @@ function readPendingSnapshots(scope: AuthoritativeAuthScope | null): PendingQuic
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
       if (!k || !k.startsWith(prefix)) continue;
-      const parsed = parsePendingSnapshotRecord(localStorage.getItem(k), scope.scopeKey);
-      if (parsed) {
-        slots.push({ storageKey: k, entryId: parsed.entryId, snapshot: parsed });
-      }
+      const slot = parsePendingSnapshotSlot(localStorage.getItem(k), k, scope.scopeKey);
+      if (slot) slots.push(slot);
     }
   } catch { /* ignore */ }
   slots.sort((a, b) => (a.snapshot.updatedAt !== b.snapshot.updatedAt
@@ -491,8 +563,8 @@ function readPendingSnapshots(scope: AuthoritativeAuthScope | null): PendingQuic
 function clearPendingSlotIfEntryId(storageKey: string, expectedScopeKey: string, expectedEntryId: string): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    const parsed = parsePendingSnapshotRecord(localStorage.getItem(storageKey), expectedScopeKey);
-    if (parsed && parsed.entryId === expectedEntryId) {
+    const slot = parsePendingSnapshotSlot(localStorage.getItem(storageKey), storageKey, expectedScopeKey);
+    if (slot && slot.entryId === expectedEntryId) {
       localStorage.removeItem(storageKey);
     }
   } catch { /* ignore */ }
@@ -537,49 +609,179 @@ function extractLocalOnlyQuickData(data: QuickData): QuickData | null {
   );
 }
 
-function writeLocalOnlySnapshot(scope: AuthoritativeAuthScope | null, data: QuickData): void {
+function readLocalOnlyStoreRecord(scope: AuthoritativeAuthScope | null): { exists: boolean; data: QuickData } {
+  if (!scope) return { exists: false, data: _inMemoryLocalOnly };
   const key = getQuickDataLocalOnlyStorageKey(scope);
-  if (!key || !scope) return;
-  const localOnly = extractLocalOnlyQuickData(data);
-  try {
-    if (!localOnly) {
-      localStorage.removeItem(key);
-    } else {
-      localStorage.setItem(key, JSON.stringify({ v: 1, scopeKey: scope.scopeKey, data: localOnly }));
-    }
-  } catch { /* ignore quota/private mode errors */ }
-}
-
-function readLocalOnlySnapshot(scope: AuthoritativeAuthScope | null): QuickData | null {
-  const key = getQuickDataLocalOnlyStorageKey(scope);
-  if (!key || !scope) return null;
+  if (!key) return { exists: false, data: _inMemoryLocalOnly };
   try {
     const raw = localStorage.getItem(key);
-    if (!raw) return null;
+    if (!raw) return { exists: false, data: EMPTY_QUICK_DATA };
     const parsed = JSON.parse(raw) as { v?: unknown; scopeKey?: unknown; data?: unknown } | null;
     if (!parsed || typeof parsed !== 'object' || parsed.v !== 1 || parsed.scopeKey !== scope.scopeKey) {
-      return null;
+      return { exists: false, data: EMPTY_QUICK_DATA };
     }
-    return extractLocalOnlyQuickData(normalizeQuickData(parsed.data));
+    return {
+      exists: true,
+      data: extractLocalOnlyQuickData(normalizeQuickData(parsed.data)) ?? EMPTY_QUICK_DATA,
+    };
   } catch {
-    return null;
+    return { exists: false, data: EMPTY_QUICK_DATA };
   }
 }
 
-function preserveLocalOnlyOverlongData(
-  synced: QuickData,
-  localSource: QuickData | null | undefined,
-  removedAllTexts?: ReadonlySet<string>,
+function readLocalOnlySnapshot(scope: AuthoritativeAuthScope | null): QuickData {
+  return readLocalOnlyStoreRecord(scope).data;
+}
+
+function writeLocalOnlyStoreRecord(scope: AuthoritativeAuthScope, data: QuickData): QuickData {
+  const key = getQuickDataLocalOnlyStorageKey(scope);
+  const cleaned = extractLocalOnlyQuickData(data) ?? EMPTY_QUICK_DATA;
+  if (!key) return cleaned;
+  try {
+    localStorage.setItem(key, JSON.stringify({ v: 1, scopeKey: scope.scopeKey, data: cleaned }));
+  } catch { /* ignore quota/private mode errors */ }
+  return cleaned;
+}
+
+function isLocalOnlyOp(op: PreHydrationOp): boolean {
+  switch (op.type) {
+    case 'record_history':
+    case 'remove_history':
+    case 'remove_session_history':
+      return !isSyncableQuickDataEntry(op.text);
+    case 'add_command':
+    case 'remove_command':
+      return !isSyncableQuickDataEntry(op.cmd);
+    case 'add_phrase':
+    case 'remove_phrase':
+      return !isSyncableQuickDataEntry(op.phrase);
+    case 'clear_history':
+    case 'clear_session_history':
+      return true;
+  }
+}
+
+function isSyncHistoryClearOrSyncOp(op: PreHydrationOp): boolean {
+  switch (op.type) {
+    case 'record_history':
+    case 'remove_history':
+    case 'remove_session_history':
+      return isSyncableQuickDataEntry(op.text);
+    case 'add_command':
+    case 'remove_command':
+      return isSyncableQuickDataEntry(op.cmd);
+    case 'add_phrase':
+    case 'remove_phrase':
+      return isSyncableQuickDataEntry(op.phrase);
+    case 'clear_history':
+    case 'clear_session_history':
+      return true;
+  }
+}
+
+function filterLocalOnlyOps(ops: readonly PreHydrationOp[]): PreHydrationOp[] {
+  return ops.filter(isLocalOnlyOp);
+}
+
+function applyLocalOnlyOp(base: QuickData, op: PreHydrationOp): QuickData {
+  if (!isLocalOnlyOp(op)) return base;
+  if (op.type === 'clear_history') {
+    const hasSessionItems = Object.values(base.sessionHistory).some((items) => items.length > 0);
+    if (base.history.length === 0 && !hasSessionItems && !base.historyTimestamps && !base.sessionHistoryTimestamps) {
+      return base;
+    }
+  } else if (op.type === 'clear_session_history') {
+    if ((readOwnRecordValue(base.sessionHistory, op.sessionName) ?? []).length === 0) return base;
+  }
+  const applied = applyPreHydrationOp(base, op);
+  if (applied === base) return base;
+  return extractLocalOnlyQuickData(applied) ?? EMPTY_QUICK_DATA;
+}
+
+function applyLocalOnlyOpsList(base: QuickData, ops: readonly PreHydrationOp[]): QuickData {
+  let acc = base;
+  for (const op of ops) acc = applyLocalOnlyOp(acc, op);
+  return acc;
+}
+
+function commitLocalOnlyOps(scope: AuthoritativeAuthScope | null, ops: readonly PreHydrationOp[]): QuickData {
+  if (ops.length === 0) return readLocalOnlySnapshot(scope);
+  const current = readLocalOnlyStoreRecord(scope);
+  const next = applyLocalOnlyOpsList(current.data, ops);
+  if (next === current.data) return current.data;
+  if (scope) {
+    return writeLocalOnlyStoreRecord(scope, next);
+  }
+  _inMemoryLocalOnly = next;
+  return next;
+}
+
+function composeQuickDataView(synced: QuickData, localOnly: QuickData | null | undefined): QuickData {
+  const localClean = localOnly ? extractLocalOnlyQuickData(localOnly) : null;
+  if (!localClean) return synced;
+  return mergeQuickDataThreeWay(EMPTY_QUICK_DATA, localClean, synced);
+}
+
+function replayPendingLocalOnlySlots(
+  scope: AuthoritativeAuthScope | null,
+  slots: readonly PendingQuickDataSlot[],
+  localPreOps: readonly PreHydrationOp[],
 ): QuickData {
-  if (!localSource) return synced;
-  const localOnly = extractLocalOnlyQuickData(localSource);
-  if (!localOnly) return synced;
-  return mergeQuickDataThreeWay(
-    EMPTY_QUICK_DATA,
-    localOnly,
-    synced,
-    removedAllTexts && removedAllTexts.size > 0 ? Array.from(removedAllTexts) : undefined,
-  );
+  const store = readLocalOnlyStoreRecord(scope);
+  let next = store.data;
+  let dirty = false;
+
+  for (const slot of slots) {
+    if (slot.snapshot.localOnlyOps?.length) {
+      const updated = applyLocalOnlyOpsList(next, slot.snapshot.localOnlyOps);
+      if (updated !== next) {
+        next = updated;
+        dirty = true;
+      }
+      continue;
+    }
+    if (slot.legacyLocal) {
+      const bLocal = slot.legacyLocal.baseline ?? EMPTY_QUICK_DATA;
+      const tLocal = slot.legacyLocal.target ?? EMPTY_QUICK_DATA;
+      const merged = !store.exists && !dirty
+        ? mergeQuickDataThreeWay(EMPTY_QUICK_DATA, tLocal, EMPTY_QUICK_DATA, slot.snapshot.removedAllTexts)
+        : mergeQuickDataThreeWay(bLocal, tLocal, next, slot.snapshot.removedAllTexts);
+      const cleaned = extractLocalOnlyQuickData(merged) ?? EMPTY_QUICK_DATA;
+      if (JSON.stringify(cleaned) !== JSON.stringify(next)) {
+        next = cleaned;
+        dirty = true;
+      }
+      continue;
+    }
+    if (slot.snapshot.removedAllTexts?.length) {
+      const removeOps: PreHydrationOp[] = slot.snapshot.removedAllTexts
+        .filter((text) => !isSyncableQuickDataEntry(text))
+        .map((text) => ({ type: 'remove_history', text }));
+      if (removeOps.length > 0) {
+        const updated = applyLocalOnlyOpsList(next, removeOps);
+        if (updated !== next) {
+          next = updated;
+          dirty = true;
+        }
+      }
+    }
+  }
+
+  if (localPreOps.length > 0) {
+    const updated = applyLocalOnlyOpsList(next, localPreOps);
+    if (updated !== next) {
+      next = updated;
+      dirty = true;
+    }
+  }
+
+  if (dirty) {
+    if (scope) {
+      return writeLocalOnlyStoreRecord(scope, next);
+    }
+    _inMemoryLocalOnly = next;
+  }
+  return next;
 }
 
 function resetInMemoryQuickDataForAuthChange(revalidateSubscribers: boolean): void {
@@ -594,6 +796,8 @@ function resetInMemoryQuickDataForAuthChange(revalidateSubscribers: boolean): vo
   _lastPermanent4xxWarnAt = 0;
   _saveRevision += 1;
   _baseline = null;
+  _syncedData = EMPTY_QUICK_DATA;
+  _inMemoryLocalOnly = EMPTY_QUICK_DATA;
   _serverVersion = null;
   _boundBinding = captureCurrentBinding();
   _pendingRemovedAllTexts.clear();
@@ -825,26 +1029,38 @@ export function mergeQuickDataForHydration(server: QuickData, local: QuickData):
   return mergeQuickDataThreeWay(EMPTY_QUICK_DATA, local, server);
 }
 
+function removeHistoryFromData(data: QuickData, text: string): QuickData {
+  const inGlobal = data.history.includes(text);
+  let inAnySession = false;
+  const nextSessionHistoryMap = new Map<string, string[]>();
+  for (const [session, list] of Object.entries(data.sessionHistory)) {
+    if (list.includes(text)) {
+      inAnySession = true;
+      nextSessionHistoryMap.set(session, list.filter((h) => h !== text));
+    } else {
+      nextSessionHistoryMap.set(session, list);
+    }
+  }
+  if (!inGlobal && !inAnySession) return data;
+  return buildQuickDataWithPrunedTimestamps(
+    inGlobal ? data.history.filter((h) => h !== text) : data.history,
+    Object.fromEntries(nextSessionHistoryMap),
+    data.historyTimestamps,
+    data.sessionHistoryTimestamps,
+    data.commands,
+    data.phrases,
+  );
+}
+
 function applyPreHydrationOp(data: QuickData, op: PreHydrationOp): QuickData {
   switch (op.type) {
     case 'record_history':
       return recordHistoryEntry(data, op.text, op.sessionName, op.ts);
-    case 'remove_history': {
-      const nextSessionHistoryMap = new Map<string, string[]>();
-      for (const [session, list] of Object.entries(data.sessionHistory)) {
-        nextSessionHistoryMap.set(session, list.filter((h) => h !== op.text));
-      }
-      return buildQuickDataWithPrunedTimestamps(
-        data.history.filter((h) => h !== op.text),
-        Object.fromEntries(nextSessionHistoryMap),
-        data.historyTimestamps,
-        data.sessionHistoryTimestamps,
-        data.commands,
-        data.phrases,
-      );
-    }
+    case 'remove_history':
+      return removeHistoryFromData(data, op.text);
     case 'remove_session_history': {
       const sh = readOwnRecordValue(data.sessionHistory, op.sessionName) ?? [];
+      if (!sh.includes(op.text)) return data;
       return buildQuickDataWithPrunedTimestamps(
         data.history,
         mapWithEntry(data.sessionHistory, op.sessionName, sh.filter((h) => h !== op.text)),
@@ -856,7 +1072,8 @@ function applyPreHydrationOp(data: QuickData, op: PreHydrationOp): QuickData {
     }
     case 'clear_history':
       return buildQuickDataWithPrunedTimestamps([], {}, undefined, undefined, data.commands, data.phrases);
-    case 'clear_session_history':
+    case 'clear_session_history': {
+      if ((readOwnRecordValue(data.sessionHistory, op.sessionName) ?? []).length === 0) return data;
       return buildQuickDataWithPrunedTimestamps(
         data.history,
         mapWithEntry(data.sessionHistory, op.sessionName, []),
@@ -865,18 +1082,23 @@ function applyPreHydrationOp(data: QuickData, op: PreHydrationOp): QuickData {
         data.commands,
         data.phrases,
       );
+    }
     case 'add_command':
       return data.commands.includes(op.cmd)
         ? data
         : { ...data, commands: [...data.commands, op.cmd].slice(-CUSTOM_LIST_MAX) };
     case 'remove_command':
-      return { ...data, commands: data.commands.filter((c) => c !== op.cmd) };
+      return data.commands.includes(op.cmd)
+        ? { ...data, commands: data.commands.filter((c) => c !== op.cmd) }
+        : data;
     case 'add_phrase':
       return data.phrases.includes(op.phrase)
         ? data
         : { ...data, phrases: [...data.phrases, op.phrase].slice(-CUSTOM_LIST_MAX) };
     case 'remove_phrase':
-      return { ...data, phrases: data.phrases.filter((p) => p !== op.phrase) };
+      return data.phrases.includes(op.phrase)
+        ? { ...data, phrases: data.phrases.filter((p) => p !== op.phrase) }
+        : data;
   }
 }
 
@@ -923,11 +1145,12 @@ function buildPendingSnapshotRecord(
   clientId = _clientInstanceId,
   baselineOverride?: QuickData,
 ): PendingQuickDataSnapshot {
+  const syncTarget = sanitizeQuickDataForSync(target);
   const removedSet = new Set<string>(_pendingRemovedAllTexts);
   if (extraRemovedAll) {
     for (const item of extraRemovedAll) removedSet.add(item);
   }
-  const targetGlobal = new Set(target.history);
+  const targetGlobal = new Set(syncTarget.history);
   for (const item of Array.from(removedSet)) {
     if (targetGlobal.has(item)) removedSet.delete(item);
   }
@@ -938,7 +1161,7 @@ function buildPendingSnapshotRecord(
     scopeKey: scope.scopeKey,
     updatedAt: Date.now(),
     baseline: sanitizeQuickDataForSync(baselineOverride ?? _baseline ?? EMPTY_QUICK_DATA),
-    target,
+    target: syncTarget,
     ...(removedSet.size > 0 ? { removedAllTexts: Array.from(removedSet) } : {}),
   };
 }
@@ -1134,9 +1357,12 @@ function runSave(
           if (typeof putRes?.version === 'string' && putRes.version) {
             _serverVersion = putRes.version;
           }
+          if (_saveRevision === opts.revision && _pendingSaveTuple === null) {
+            _syncedData = _baseline;
+          }
           if (attempt > 0 && _saveRevision === opts.revision) {
-            quickDataResource.mutate(currTarget);
-            if (opts.binding.scope) writeLocalOnlySnapshot(opts.binding.scope, currTarget);
+            const latestLocalOnly = readLocalOnlySnapshot(opts.binding.scope);
+            quickDataResource.mutate(composeQuickDataView(applyPendingAdds(_baseline), latestLocalOnly));
           }
           if (opts.binding.scope) {
             const ownKey = getQuickDataPendingStorageKey(opts.binding.scope, opts.clientId);
@@ -1192,9 +1418,10 @@ function runSave(
           }
 
           const rebasedTarget = mergeQuickDataThreeWay(currBaseline, currTarget, syncedConflict, currRemovedAll);
-          quickDataResource.mutate(rebasedTarget);
+          _syncedData = rebasedTarget;
+          const latestLocalOnly = readLocalOnlySnapshot(opts.binding.scope);
+          quickDataResource.mutate(composeQuickDataView(applyPendingAdds(rebasedTarget), latestLocalOnly));
           if (opts.binding.scope) {
-            writeLocalOnlySnapshot(opts.binding.scope, rebasedTarget);
             writePendingSnapshot(
               opts.binding.scope,
               buildPendingSnapshotRecord(
@@ -1307,13 +1534,14 @@ function rebasePendingDebounceTupleOntoServer(
   const syncedServer = sanitizeQuickDataForSync(server);
   const rebasedTarget = mergeQuickDataThreeWay(
     sanitizeQuickDataForSync(activePendingTuple.baselineSnapshot),
-    activePendingTuple.target,
+    sanitizeQuickDataForSync(activePendingTuple.target),
     syncedServer,
     activePendingTuple.removedAllTexts,
   );
   const rebasedGlobalSet = new Set(rebasedTarget.history);
   const rebasedRemovedAll = activePendingTuple.removedAllTexts.filter((item) => !rebasedGlobalSet.has(item));
   _baseline = syncedServer;
+  _syncedData = rebasedTarget;
   _serverVersion = serverVersion;
   _pendingSaveTuple = {
     ...activePendingTuple,
@@ -1323,7 +1551,6 @@ function rebasePendingDebounceTupleOntoServer(
     removedAllTexts: rebasedRemovedAll,
   };
   if (binding.scope) {
-    writeLocalOnlySnapshot(binding.scope, rebasedTarget);
     writePendingSnapshot(
       binding.scope,
       buildPendingSnapshotRecord(
@@ -1336,7 +1563,8 @@ function rebasePendingDebounceTupleOntoServer(
       ),
     );
   }
-  const rebasedView = applyPendingAdds(rebasedTarget);
+  const latestLocalOnly = readLocalOnlySnapshot(binding.scope);
+  const rebasedView = composeQuickDataView(applyPendingAdds(rebasedTarget), latestLocalOnly);
   quickDataResource.mutate(rebasedView);
   return rebasedView;
 }
@@ -1368,44 +1596,48 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
         return rebasedView;
       }
       if (hadPriorHydration && _inFlightSaves > 0) {
-        return normalizeQuickData(quickDataResource.peek().value ?? applyPendingAdds(server));
+        const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+        return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
       }
       _serverVersion = serverVersion;
       const syncedServer = sanitizeQuickDataForSync(server);
-      const localOnlySource = hadPriorHydration
-        ? normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA)
-        : readLocalOnlySnapshot(fetchBinding.scope);
-      const serverWithLocalOnly = preserveLocalOnlyOverlongData(syncedServer, localOnlySource, _pendingRemovedAllTexts);
       const shouldReplayPending = _debounceTimer === null && _inFlightSaves === 0;
       const pendingSlots = shouldReplayPending ? readPendingSnapshots(fetchBinding.scope) : [];
       if (_mutatedBeforeHydration || pendingSlots.length > 0) {
         const preOps = _preHydrationOps.splice(0);
         _mutatedBeforeHydration = false;
         const consolidated = pendingSlots.length > 0
-          ? consolidatePendingSlots(serverWithLocalOnly, pendingSlots)
-          : { merged: serverWithLocalOnly, removedAllTexts: [] as string[] };
-        let merged = consolidated.merged;
-        if (preOps.length > 0) {
-          merged = applyPreHydrationOps(merged, preOps);
+          ? consolidatePendingSlots(syncedServer, pendingSlots)
+          : { merged: syncedServer, removedAllTexts: [] as string[] };
+        let mergedSync = consolidated.merged;
+        const syncPreOps = preOps.filter(isSyncHistoryClearOrSyncOp);
+        if (syncPreOps.length > 0) {
+          mergedSync = sanitizeQuickDataForSync(applyPreHydrationOps(mergedSync, syncPreOps));
         }
+        const localOnly = replayPendingLocalOnlySlots(
+          fetchBinding.scope,
+          pendingSlots,
+          filterLocalOnlyOps(preOps),
+        );
         _baseline = syncedServer;
+        _syncedData = mergedSync;
         if (consolidated.removedAllTexts.length > 0) {
-          const mergedGlobal = new Set(merged.history);
+          const mergedGlobal = new Set(mergedSync.history);
           for (const item of consolidated.removedAllTexts) {
             if (!mergedGlobal.has(item)) _pendingRemovedAllTexts.add(item);
           }
         }
-        if (fetchBinding.scope) writeLocalOnlySnapshot(fetchBinding.scope, merged);
-        quickDataResource.mutate(merged);
+        const composedView = composeQuickDataView(applyPendingAdds(mergedSync), localOnly);
+        quickDataResource.mutate(composedView);
         if (pendingSlots.length > 0 && fetchBinding.scope) {
           const rev = ++_saveRevision;
           const clientId = _clientInstanceId;
           const entryId = makePendingEntryId(clientId, rev);
           writePendingSnapshot(
             fetchBinding.scope,
-            buildPendingSnapshotRecord(fetchBinding.scope, rev, merged, consolidated.removedAllTexts, clientId, syncedServer),
+            buildPendingSnapshotRecord(fetchBinding.scope, rev, mergedSync, consolidated.removedAllTexts, clientId, syncedServer),
           );
-          runSave(merged, {
+          runSave(mergedSync, {
             revision: rev,
             entryId,
             clientId,
@@ -1416,19 +1648,28 @@ let quickDataResource: SharedResource<QuickData> = createSharedResource<QuickDat
             consolidatedSlots: pendingSlots,
           });
         }
-        return applyPendingAdds(merged);
+        return composedView;
       }
       _baseline = syncedServer;
-      return applyPendingAdds(serverWithLocalOnly);
+      _syncedData = syncedServer;
+      const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
+      return composeQuickDataView(applyPendingAdds(syncedServer), latestLocalOnly);
     } catch {
       if (!isBindingCurrent(fetchBinding)) {
         return EMPTY_QUICK_DATA;
       }
+      const latestLocalOnly = readLocalOnlySnapshot(fetchBinding.scope);
       if (_hasHydratedFromServer) {
-        return normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA);
+        return composeQuickDataView(applyPendingAdds(_syncedData), latestLocalOnly);
       }
       const slots = readPendingSnapshots(fetchBinding.scope);
-      return slots.length > 0 ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots).merged : EMPTY_QUICK_DATA;
+      const consolidatedSync = slots.length > 0 ? consolidatePendingSlots(EMPTY_QUICK_DATA, slots).merged : EMPTY_QUICK_DATA;
+      const syncPreOps = _preHydrationOps.filter(isSyncHistoryClearOrSyncOp);
+      const offlineSync = syncPreOps.length > 0
+        ? sanitizeQuickDataForSync(applyPreHydrationOps(consolidatedSync, syncPreOps))
+        : consolidatedSync;
+      const offlineLocal = applyLocalOnlyOpsList(latestLocalOnly, filterLocalOnlyOps(_preHydrationOps));
+      return composeQuickDataView(offlineSync, offlineLocal);
     } finally {
       _inFlightControllers.delete(ctrl);
     }
@@ -1460,24 +1701,55 @@ function installQuickDataVisibilityListener(): void {
   _visibilityInstalled = true;
 }
 
-function updateQuickData(updater: (prev: QuickData) => QuickData, preOp?: PreHydrationOp): void {
-  const peeked = normalizeQuickData(quickDataResource.peek().value ?? EMPTY_QUICK_DATA);
-  const prev = _pendingSaveTuple !== null && _debounceTimer !== null
-    ? normalizeQuickData(_pendingSaveTuple.target)
-    : peeked;
-  const next = updater(prev);
-  if (next === prev) return;
+function updateQuickData(syncUpdater: (prevSync: QuickData) => QuickData, op?: PreHydrationOp): void {
+  const binding = _pendingSaveTuple?.binding ?? _boundBinding ?? captureCurrentBinding();
+  const hasPendingTuple = _pendingSaveTuple !== null && _debounceTimer !== null;
+  const prevSync = hasPendingTuple
+    ? sanitizeQuickDataForSync(_pendingSaveTuple!.target)
+    : _syncedData;
+  const nextSyncRaw = syncUpdater(prevSync);
+  const nextSync = nextSyncRaw === prevSync ? prevSync : sanitizeQuickDataForSync(nextSyncRaw);
+  const syncChanged = nextSync !== prevSync;
+  const localOp = op && isLocalOnlyOp(op) ? op : undefined;
+
+  let nextLocalOnly: QuickData;
+  let localChanged = false;
   if (!_hasHydratedFromServer) {
-    _mutatedBeforeHydration = true;
-    if (preOp) _preHydrationOps.push(preOp);
-  } else {
-    const binding = _pendingSaveTuple?.binding ?? _boundBinding ?? captureCurrentBinding();
-    if (isBindingCurrent(binding) && binding.scope) {
-      writeLocalOnlySnapshot(binding.scope, next);
+    const prevPreLocal = binding.scope
+      ? applyLocalOnlyOpsList(readLocalOnlySnapshot(binding.scope), filterLocalOnlyOps(_preHydrationOps))
+      : _inMemoryLocalOnly;
+    if (localOp) {
+      const candidate = applyLocalOnlyOp(prevPreLocal, localOp);
+      localChanged = candidate !== prevPreLocal;
+      nextLocalOnly = candidate;
+      if (localChanged) {
+        _inMemoryLocalOnly = applyLocalOnlyOp(_inMemoryLocalOnly, localOp);
+      }
+    } else {
+      nextLocalOnly = prevPreLocal;
     }
+    if (!syncChanged && !localChanged) return;
+    _syncedData = nextSync;
+    _mutatedBeforeHydration = true;
+    if (op) _preHydrationOps.push(op);
+  } else {
+    const prevLocal = readLocalOnlySnapshot(binding.scope);
+    if (localOp) {
+      nextLocalOnly = isBindingCurrent(binding)
+        ? commitLocalOnlyOps(binding.scope, [localOp])
+        : prevLocal;
+      localChanged = nextLocalOnly !== prevLocal && JSON.stringify(nextLocalOnly) !== JSON.stringify(prevLocal);
+    } else {
+      nextLocalOnly = prevLocal;
+    }
+    if (!syncChanged && !localChanged) return;
+    _syncedData = nextSync;
   }
-  quickDataResource.set(next);
-  scheduleSave(next, _hasHydratedFromServer);
+
+  quickDataResource.set(composeQuickDataView(applyPendingAdds(nextSync), nextLocalOnly));
+  if (_hasHydratedFromServer && syncChanged) {
+    scheduleSave(nextSync, true);
+  }
 }
 
 export interface UseQuickDataResult {
@@ -1499,25 +1771,30 @@ export interface UseQuickDataResult {
 // every memoized consumer (panes, windows, cards, composers) re-renders with it.
 const recordHistory = (text: string, sessionName?: string) => {
   const trimmed = text.trim();
+  if (!trimmed) return;
   const ts = Math.trunc(Date.now());
-  if (trimmed) _pendingRemovedAllTexts.delete(trimmed);
+  const syncable = isSyncableQuickDataEntry(trimmed);
+  if (syncable) _pendingRemovedAllTexts.delete(trimmed);
   updateQuickData(
-    (prev) => recordHistoryEntry(prev, text, sessionName, ts),
-    trimmed ? { type: 'record_history', text: trimmed, sessionName, ts } : undefined,
+    syncable ? (prev) => recordHistoryEntry(prev, trimmed, sessionName, ts) : (prev) => prev,
+    { type: 'record_history', text: trimmed, sessionName, ts },
   );
 };
 
 const addCommand = (cmd: string) => {
   const trimmed = cmd.trim();
   if (!trimmed) return;
+  const syncable = isSyncableQuickDataEntry(trimmed);
   // Mark pending BEFORE the optimistic mutation so a racing fetcher
   // (a no-op `set` doesn't trigger one, but defensive ordering keeps
   // the invariant simple) sees the addition.
-  _pendingCommandAdds.add(trimmed);
+  if (syncable) _pendingCommandAdds.add(trimmed);
   updateQuickData(
-    (prev) => prev.commands.includes(trimmed)
-      ? prev
-      : { ...prev, commands: [...prev.commands, trimmed].slice(-CUSTOM_LIST_MAX) },
+    syncable
+      ? (prev) => (prev.commands.includes(trimmed)
+          ? prev
+          : { ...prev, commands: [...prev.commands, trimmed].slice(-CUSTOM_LIST_MAX) })
+      : (prev) => prev,
     { type: 'add_command', cmd: trimmed },
   );
 };
@@ -1525,11 +1802,14 @@ const addCommand = (cmd: string) => {
 const addPhrase = (phrase: string) => {
   const trimmed = phrase.trim();
   if (!trimmed) return;
-  _pendingPhraseAdds.add(trimmed);
+  const syncable = isSyncableQuickDataEntry(trimmed);
+  if (syncable) _pendingPhraseAdds.add(trimmed);
   updateQuickData(
-    (prev) => prev.phrases.includes(trimmed)
-      ? prev
-      : { ...prev, phrases: [...prev.phrases, trimmed].slice(-CUSTOM_LIST_MAX) },
+    syncable
+      ? (prev) => (prev.phrases.includes(trimmed)
+          ? prev
+          : { ...prev, phrases: [...prev.phrases, trimmed].slice(-CUSTOM_LIST_MAX) })
+      : (prev) => prev,
     { type: 'add_phrase', phrase: trimmed },
   );
 };
@@ -1538,56 +1818,51 @@ const removeCommand = (cmd: string) => {
   // If the user adds-then-removes inside the debounce window, drop the
   // pending entry — there is nothing to preserve across a refresh.
   _pendingCommandAdds.delete(cmd);
+  const syncable = isSyncableQuickDataEntry(cmd);
   updateQuickData(
-    (prev) => prev.commands.includes(cmd) ? { ...prev, commands: prev.commands.filter((c) => c !== cmd) } : prev,
+    syncable
+      ? (prev) => (prev.commands.includes(cmd) ? { ...prev, commands: prev.commands.filter((c) => c !== cmd) } : prev)
+      : (prev) => prev,
     { type: 'remove_command', cmd },
   );
 };
 const removePhrase = (phrase: string) => {
   _pendingPhraseAdds.delete(phrase);
+  const syncable = isSyncableQuickDataEntry(phrase);
   updateQuickData(
-    (prev) => prev.phrases.includes(phrase) ? { ...prev, phrases: prev.phrases.filter((p) => p !== phrase) } : prev,
+    syncable
+      ? (prev) => (prev.phrases.includes(phrase) ? { ...prev, phrases: prev.phrases.filter((p) => p !== phrase) } : prev)
+      : (prev) => prev,
     { type: 'remove_phrase', phrase },
   );
 };
 const removeHistory = (text: string) => {
-  _pendingRemovedAllTexts.add(text);
-  updateQuickData((prev) => {
-    const inGlobal = prev.history.includes(text);
-    let inAnySession = false;
-    const nextSessionHistoryMap = new Map<string, string[]>();
-    for (const [session, list] of Object.entries(prev.sessionHistory)) {
-      if (list.includes(text)) {
-        inAnySession = true;
-        nextSessionHistoryMap.set(session, list.filter((h) => h !== text));
-      } else {
-        nextSessionHistoryMap.set(session, list);
-      }
-    }
-    if (!inGlobal && !inAnySession) return prev;
-    return buildQuickDataWithPrunedTimestamps(
-      inGlobal ? prev.history.filter((h) => h !== text) : prev.history,
-      Object.fromEntries(nextSessionHistoryMap),
-      prev.historyTimestamps,
-      prev.sessionHistoryTimestamps,
-      prev.commands,
-      prev.phrases,
-    );
-  }, { type: 'remove_history', text });
+  const syncable = isSyncableQuickDataEntry(text);
+  if (syncable) _pendingRemovedAllTexts.add(text);
+  updateQuickData(
+    syncable ? (prev) => removeHistoryFromData(prev, text) : (prev) => prev,
+    { type: 'remove_history', text },
+  );
 };
 const removeSessionHistory = (sessionName: string, text: string) => {
-  updateQuickData((prev) => {
-    const sh = readOwnRecordValue(prev.sessionHistory, sessionName) ?? [];
-    if (!sh.includes(text)) return prev;
-    return buildQuickDataWithPrunedTimestamps(
-      prev.history,
-      mapWithEntry(prev.sessionHistory, sessionName, sh.filter((h) => h !== text)),
-      prev.historyTimestamps,
-      prev.sessionHistoryTimestamps,
-      prev.commands,
-      prev.phrases,
-    );
-  }, { type: 'remove_session_history', sessionName, text });
+  const syncable = isSyncableQuickDataEntry(text);
+  updateQuickData(
+    syncable
+      ? (prev) => {
+          const sh = readOwnRecordValue(prev.sessionHistory, sessionName) ?? [];
+          if (!sh.includes(text)) return prev;
+          return buildQuickDataWithPrunedTimestamps(
+            prev.history,
+            mapWithEntry(prev.sessionHistory, sessionName, sh.filter((h) => h !== text)),
+            prev.historyTimestamps,
+            prev.sessionHistoryTimestamps,
+            prev.commands,
+            prev.phrases,
+          );
+        }
+      : (prev) => prev,
+    { type: 'remove_session_history', sessionName, text },
+  );
 };
 const clearHistory = () => {
   updateQuickData((prev) => {
@@ -1633,6 +1908,8 @@ export function __simulateReloadForTests(opts?: { clientId?: string }): void {
   _saveRevision = 0;
   _inFlightSaves = 0;
   _baseline = null;
+  _syncedData = EMPTY_QUICK_DATA;
+  _inMemoryLocalOnly = EMPTY_QUICK_DATA;
   _serverVersion = null;
   _boundBinding = null;
   _pendingRemovedAllTexts.clear();
