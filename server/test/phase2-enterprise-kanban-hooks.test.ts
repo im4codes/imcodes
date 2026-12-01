@@ -111,6 +111,9 @@ function makeBridgeDb(
         ] = params;
         const key = `${serverId}:${taskId}`;
         const prev = summaries.get(key);
+        const incomingUpdatedAt = Number(updatedAt ?? 0);
+        const prevUpdatedAt = Number(prev?.updated_at ?? 0);
+        const applyTimeGated = !prev || incomingUpdatedAt >= prevUpdatedAt;
         const resolveNullable = (val: unknown, oldVal: unknown) => {
           if (val === '__NULL__') return null;
           if (val === '') return oldVal ?? null;
@@ -123,26 +126,42 @@ function makeBridgeDb(
           brain_session: (brainSession as string) || (prev?.brain_session ?? ''),
           brain_label: (brainLabel as string) || (prev?.brain_label ?? ''),
           title: (title as string) || (prev?.title ?? ''),
-          status,
-          flags_json: (flagsJson as string) || (prev?.flags_json ?? '[]'),
-          round,
-          checklist_total: (checklistTotal as number) || (prev?.checklist_total ?? 0),
-          checklist_implemented: (checklistImplemented as number) || (prev?.checklist_implemented ?? 0),
-          checklist_audited: (checklistAudited as number) || (prev?.checklist_audited ?? 0),
+          status: applyTimeGated ? status : prev.status,
+          flags_json: applyTimeGated
+            ? ((flagsJson as string) || (prev?.flags_json ?? '[]'))
+            : (prev?.flags_json ?? '[]'),
+          round: applyTimeGated
+            ? ((Number(round) > 0 || Number(prev?.round ?? 0) === 0) ? round : prev.round)
+            : prev.round,
+          checklist_total: applyTimeGated && Number(checklistTotal) > 0
+            ? checklistTotal
+            : (prev?.checklist_total ?? 0),
+          checklist_implemented: applyTimeGated && Number(checklistTotal) > 0
+            ? checklistImplemented
+            : (prev?.checklist_implemented ?? 0),
+          checklist_audited: applyTimeGated && Number(checklistTotal) > 0
+            ? checklistAudited
+            : (prev?.checklist_audited ?? 0),
           executor_label: (executorLabel as string) || (prev?.executor_label ?? null),
           auditor_label: (auditorLabel as string) || (prev?.auditor_label ?? null),
           auditor: (auditor as string) || (prev?.auditor ?? null),
-          live_summary: resolveNullable(liveSummaryParam, prev?.live_summary),
-          is_terminal: isTerminal,
-          needs_attention: needsAttention,
+          live_summary: applyTimeGated
+            ? resolveNullable(liveSummaryParam, prev?.live_summary)
+            : (prev?.live_summary ?? null),
+          is_terminal: applyTimeGated ? isTerminal : prev.is_terminal,
+          needs_attention: applyTimeGated ? needsAttention : prev.needs_attention,
           created_at: prev?.created_at ?? createdAt,
-          updated_at: updatedAt,
+          updated_at: !prev || incomingUpdatedAt > prevUpdatedAt ? updatedAt : prev.updated_at,
           started_at: prev?.started_at ?? startedAt,
-          ended_at: endedAt,
+          ended_at: applyTimeGated ? endedAt : (prev?.ended_at ?? null),
           executor_model: (executorModel as string) || (prev?.executor_model ?? null),
           auditor_model: (auditorModel as string) || (prev?.auditor_model ?? null),
-          last_audit_json: resolveNullable(lastAuditParam, prev?.last_audit_json),
-          scheduling_json: resolveNullable(schedulingParam, prev?.scheduling_json),
+          last_audit_json: applyTimeGated
+            ? resolveNullable(lastAuditParam, prev?.last_audit_json)
+            : (prev?.last_audit_json ?? null),
+          scheduling_json: applyTimeGated
+            ? resolveNullable(schedulingParam, prev?.scheduling_json)
+            : (prev?.scheduling_json ?? null),
         });
         return { changes: 1 };
       }
@@ -407,6 +426,136 @@ describe('Phase 2 public core contracts for Enterprise Kanban', () => {
     expect(events).toHaveLength(6);
     expect(events[5]?.summary.status).toBe('done');
     expect(events[5]?.ctx).toBeUndefined();
+  });
+
+  it('populates eventUpdatedAt, eventStatus, eventRound, and summaryChanged on fresh, stale out-of-order, and duplicate replay frames', async () => {
+    const events: Array<{ summary: GlobalTaskSummaryRow; ctx?: TaskPairAuditEventContext }> = [];
+    __setLoadedEnterpriseServerPluginForTests(makeStubPlugin({
+      onTaskPairSummaryUpdated: async (_db, summary, eventContext) => {
+        events.push({ summary, ctx: eventContext });
+      },
+    }));
+
+    const { db } = makeBridgeDb();
+    const env = makeEnv(db);
+    const { ws } = await connectAuthenticatedDaemon('srv-1', db, env);
+
+    const baseTs = Date.now();
+    const newerTs = baseTs + 200;
+    const staleTs = baseTs + 100;
+
+    // 1. Fresh timeline event -> eventContext matches saved row and summaryChanged === true
+    ws.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: TASK_PAIR_TIMELINE_EVENT,
+        sessionId: 'deck_proj_brain',
+        ts: newerTs,
+        payload: {
+          taskId: 'tsk_same_source_1',
+          projectName: 'proj',
+          brain: 'deck_proj_brain',
+          executor: 'deck_sub_exec2',
+          auditor: 'deck_sub_aud2',
+          verb: 'PASS',
+          effect: 'verdict',
+          verdictJudgement: 'consistent',
+          toStatus: 'passed',
+          round: 2,
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(events).toHaveLength(1);
+    expect(events[0]?.summary).toMatchObject({
+      taskId: 'tsk_same_source_1',
+      status: 'passed',
+      round: 2,
+      updatedAt: newerTs,
+    });
+    expect(events[0]?.ctx).toMatchObject({
+      isAppliedVerdictEvent: true,
+      executorSession: 'deck_sub_exec2',
+      auditorSession: 'deck_sub_aud2',
+      eventUpdatedAt: newerTs,
+      eventStatus: 'passed',
+      eventRound: 2,
+      summaryChanged: true,
+    });
+
+    // 2. Out-of-order stale frame (staleTs < newerTs) carrying old status/round/executor:
+    //    saved row preserves newerTs values, while eventContext exposes stale frame version/status/round and summaryChanged === false.
+    ws.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: TASK_PAIR_TIMELINE_EVENT,
+        sessionId: 'deck_proj_brain',
+        ts: staleTs,
+        payload: {
+          taskId: 'tsk_same_source_1',
+          projectName: 'proj',
+          brain: 'deck_proj_brain',
+          executor: 'deck_sub_exec_stale',
+          verb: 'STARTED',
+          effect: 'started',
+          toStatus: 'working',
+          round: 1,
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(events).toHaveLength(2);
+    expect(events[1]?.summary).toMatchObject({
+      taskId: 'tsk_same_source_1',
+      status: 'passed',
+      round: 2,
+      updatedAt: newerTs,
+    });
+    expect(events[1]?.ctx).toMatchObject({
+      isAppliedVerdictEvent: false,
+      executorSession: 'deck_sub_exec_stale',
+      auditorSession: null,
+      eventUpdatedAt: staleTs,
+      eventStatus: 'working',
+      eventRound: 1,
+      summaryChanged: false,
+    });
+    expect(events[1]!.ctx!.eventUpdatedAt!).toBeLessThan(events[1]!.summary.updatedAt);
+
+    // 3. Same-timestamp idempotent replay (newerTs === saved.updatedAt, no field changes):
+    //    eventUpdatedAt === saved.updatedAt, eventStatus/eventRound match saved, summaryChanged === false.
+    ws.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: TASK_PAIR_TIMELINE_EVENT,
+        sessionId: 'deck_proj_brain',
+        ts: newerTs,
+        payload: {
+          taskId: 'tsk_same_source_1',
+          projectName: 'proj',
+          brain: 'deck_proj_brain',
+          executor: 'deck_sub_exec2',
+          auditor: 'deck_sub_aud2',
+          verb: 'PASS',
+          effect: 'verdict',
+          verdictJudgement: 'consistent',
+          toStatus: 'passed',
+          round: 2,
+        },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(events).toHaveLength(3);
+    expect(events[2]?.ctx).toMatchObject({
+      eventUpdatedAt: newerTs,
+      eventStatus: 'passed',
+      eventRound: 2,
+      summaryChanged: false,
+    });
+    expect(events[2]?.ctx?.eventUpdatedAt).toBe(events[2]?.summary.updatedAt);
   });
 
   it('delivers enterprise.delegation strictly via FULL daemon WS and binds enterprise.delegation.receipt to authenticated (serverId, userId)', async () => {

@@ -18435,6 +18435,12 @@ export class WsBridge {
             ...(judgementRaw !== undefined ? { verdictJudgement: judgementRaw } : {}),
             lastAudit: appliedAuditClear ? null : (eventLastAudit ?? saved.lastAudit ?? null),
             ...(deliveryRound !== undefined ? { deliveryRound } : {}),
+            ...(Number.isFinite(eventTs) ? { eventUpdatedAt: eventTs } : {}),
+            eventStatus: status,
+            ...(typeof payload.round === 'number' && Number.isInteger(payload.round) && payload.round >= 0
+              ? { eventRound: payload.round }
+              : {}),
+            summaryChanged: changed,
           };
           this.enqueueEnterpriseNotification(
             () => notifyEnterpriseTaskPairSummaryUpdated(db, saved, eventContext),

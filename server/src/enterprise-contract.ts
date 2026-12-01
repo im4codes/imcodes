@@ -36,6 +36,10 @@ export interface TaskPairAuditEventContext {
   verdictJudgement?: TaskPairVerdictJudgement;
   lastAudit?: GlobalTaskAuditSummary | null;
   deliveryRound?: number;
+  eventUpdatedAt?: number;
+  eventStatus?: string;
+  eventRound?: number;
+  summaryChanged?: boolean;
 }
 
 export interface EnterpriseCloudDocExtraGrantSingle {
