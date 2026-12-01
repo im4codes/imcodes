@@ -6044,7 +6044,10 @@
       "folder_truncated_suffix": "残りのドキュメントがあります — もう一度クリックして続行",
       "folder_all_unchanged": "すべての {{count}} 件のドキュメント要約は最新です",
       "folder_none_eligible": "要約生成の対象となるドキュメントがありません",
-      "model_unavailable": "圧縮モデルが未設定で、利用可能なオンラインノードもありません"
+      "model_unavailable": "圧縮モデルが未設定で、利用可能なオンラインノードもありません",
+      "doc_timeout": "AI 要約の生成がタイムアウトしました。もう一度お試しください",
+      "doc_failed": "AI 要約の生成に失敗しました。もう一度お試しください",
+      "queue_full": "オンラインノードの要約キューが満杯です。しばらくしてから再試行してください"
     }
   },
   "mobile_gesture": {

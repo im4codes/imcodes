@@ -6044,7 +6044,10 @@
       "folder_truncated_suffix": "仍有剩餘文件，再次點擊可繼續",
       "folder_all_unchanged": "全部 {{count}} 篇文件摘要皆為最新，無需重複產生",
       "folder_none_eligible": "沒有可產生摘要的文件",
-      "model_unavailable": "未設定壓縮模型且沒有可用的線上節點"
+      "model_unavailable": "未設定壓縮模型且沒有可用的線上節點",
+      "doc_timeout": "AI 摘要產生逾時，請重試",
+      "doc_failed": "AI 摘要產生失敗，請重試",
+      "queue_full": "線上節點摘要佇列已滿，請稍後再試"
     }
   },
   "mobile_gesture": {

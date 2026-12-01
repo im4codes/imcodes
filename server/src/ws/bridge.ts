@@ -35,6 +35,7 @@ import {
 } from '../../../shared/controlled-node-endpoints.js';
 import { AGENT_SKILLS_MESSAGE_PREFIX, AGENT_SKILLS_MSG } from '../../../shared/agent-skills.js';
 import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-mcp.js';
+import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
 import { ControlledBrowserReadGate } from './controlled-browser-read-gate.js';
 import { DaemonRequestTracker } from './daemon-request-tracker.js';
 import { CommandAckOriginRouter } from './command-ack-origin-router.js';
@@ -2798,6 +2799,7 @@ export class WsBridge {
   /** Connection generation whose persisted blocker replay has completed. */
   private upgradeBlockedSyncCompleteGeneration: number | null = null;
   private daemonSupportsRestartResponse = false;
+  private daemonSupportsCloudDocSummaryAck = false;
   private sessionDbMutationChains = new Map<string, Promise<void>>();
   private sessionRestartEpochs = new Map<string, number>();
   private committedSessionRestartEpochs = new Map<string, number>();
@@ -3174,6 +3176,7 @@ export class WsBridge {
    * reply: owner-only reads and changes of the machine's agent configuration.
    */
   private readonly machineConfigRequests = new DaemonRequestTracker();
+  private readonly cloudDocSummaryAckRequests = new DaemonRequestTracker();
 
   private pendingPreviewRequests = new Map<string, PendingPreviewRequest>();
 
@@ -6356,6 +6359,7 @@ export class WsBridge {
     this.upgradeBlockedSyncRequiredGeneration = null;
     this.upgradeBlockedSyncCompleteGeneration = null;
     this.daemonSupportsRestartResponse = false;
+    this.daemonSupportsCloudDocSummaryAck = false;
     this.supportedSharedContextRuntimeBackends = null;
 
     // Auth timeout
@@ -6601,6 +6605,8 @@ export class WsBridge {
           : connectionGeneration;
         this.daemonSupportsRestartResponse = this.daemonNodeRole === NODE_ROLE.FULL
           && msg.supportsSessionRestartResponse === true;
+        this.daemonSupportsCloudDocSummaryAck = this.daemonNodeRole === NODE_ROLE.FULL
+          && msg.supportsCloudDocSummaryAck === true;
         const controlledCapabilities = this.daemonNodeRole === NODE_ROLE.CONTROLLED
           ? parseAdvertisedControlledNodeCapabilities(msg.capabilities)
           : { ok: true as const, value: [] };
@@ -10431,6 +10437,13 @@ export class WsBridge {
       || type === TASK_PAIR_BRIEF_MSG.RESPONSE) {
       const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
       if (requestId) this.machineConfigRequests.resolve(requestId, msg);
+      return;
+    }
+
+    if (type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK) {
+      this.daemonSupportsCloudDocSummaryAck = this.daemonNodeRole === NODE_ROLE.FULL;
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
+      if (requestId) this.cloudDocSummaryAckRequests.resolve(requestId, msg);
       return;
     }
 
@@ -15979,6 +15992,7 @@ export class WsBridge {
   private rejectAllPendingMemorySourcesRequests(reason: string): void {
     this.memorySourcesRequests.rejectAll(reason);
     this.machineConfigRequests.rejectAll(reason);
+    this.cloudDocSummaryAckRequests.rejectAll(reason);
     this.sessionIdentityRequests.rejectAll(reason);
     for (const [, pending] of this.pendingRestartEntries) {
       clearTimeout(pending.cleanupTimer);
@@ -16358,6 +16372,46 @@ export class WsBridge {
     return sent;
   }
 
+  supportsCloudDocSummaryAck(): boolean {
+    return this.isFullDaemonConnected() && this.daemonSupportsCloudDocSummaryAck;
+  }
+
+  async sendCloudDocSummaryWithOutcome(
+    serializedFrame: string,
+    requestId: string,
+    timeoutMs = 5_000,
+  ): Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'> {
+    if (!this.isFullDaemonConnected()) return 'not_sent';
+    let ackSettled = false;
+    const ackPromise = this.cloudDocSummaryAckRequests
+      .request(requestId, timeoutMs, () => {})
+      .then((msg) => {
+        ackSettled = true;
+        return msg;
+      })
+      .catch(() => null);
+
+    const writeOutcome = await this.sendToDaemonLiveWithOutcome(serializedFrame, timeoutMs);
+    if (writeOutcome !== 'sent') {
+      if (!ackSettled) {
+        this.cloudDocSummaryAckRequests.resolve(requestId, { __aborted: true });
+      }
+      const maybeAck = await ackPromise;
+      if (maybeAck && maybeAck.__aborted !== true) {
+        if (maybeAck.accepted === true) return 'sent';
+        return maybeAck.reason === 'queue_full' ? 'queue_full' : 'rejected';
+      }
+      return writeOutcome;
+    }
+
+    const ack = await ackPromise;
+    if (!ack || ack.__aborted === true) {
+      return 'uncertain';
+    }
+    if (ack.accepted === true) return 'sent';
+    return ack.reason === 'queue_full' ? 'queue_full' : 'rejected';
+  }
+
   static async sendToOneOnlineUserDaemon(
     serverIds: Iterable<string>,
     event: string,
@@ -16365,20 +16419,28 @@ export class WsBridge {
     options?: {
       findBridge?: (serverId: string) => {
         isFullDaemonConnected?: () => boolean;
+        supportsCloudDocSummaryAck?: () => boolean;
         authenticated?: boolean;
         daemonWs?: { readyState?: number } | unknown;
         daemonNodeRole?: string;
+        sendCloudDocSummaryWithOutcome?: (
+          serializedFrame: string,
+          requestId: string,
+          timeoutMs?: number,
+        ) => Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'>;
         sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
         sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
         sendToDaemon?: (message: string) => boolean;
       } | undefined;
-      onAttemptFailed?: (serverId: string) => void;
-      onOutcome?: (outcome: { status: 'sent' | 'not_sent' | 'uncertain'; serverId?: string }) => void;
+      onAttemptFailed?: (serverId: string, reason?: 'not_sent' | 'queue_full' | 'rejected') => void;
+      onOutcome?: (outcome: { status: 'sent' | 'not_sent' | 'uncertain' | 'queue_full'; serverId?: string }) => void;
       timeoutMs?: number;
+      awaitSummaryAck?: boolean;
     },
   ): Promise<string | null> {
     const lookup = options?.findBridge ?? ((id: string) => WsBridge.instances.get(id));
     const seen = new Set<string>();
+    let sawQueueFull = false;
     for (const serverId of serverIds) {
       if (!serverId || seen.has(serverId)) continue;
       seen.add(serverId);
@@ -16386,9 +16448,15 @@ export class WsBridge {
       if (!bridge) continue;
       const br = bridge as {
         isFullDaemonConnected?: () => boolean;
+        supportsCloudDocSummaryAck?: () => boolean;
         authenticated?: boolean;
         daemonWs?: { readyState?: number } | null;
         daemonNodeRole?: string;
+        sendCloudDocSummaryWithOutcome?: (
+          serializedFrame: string,
+          requestId: string,
+          timeoutMs?: number,
+        ) => Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'>;
         sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
         sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
         sendToDaemon?: (message: string) => boolean;
@@ -16402,6 +16470,10 @@ export class WsBridge {
           && br.daemonNodeRole === NODE_ROLE.FULL,
         );
       if (!isOnlineFull) continue;
+      const useSummaryAck = event === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST
+        && options?.awaitSummaryAck !== false
+        && typeof br.sendCloudDocSummaryWithOutcome === 'function'
+        && br.supportsCloudDocSummaryAck?.() === true;
       const sendOutcomeFn = typeof br.sendToDaemonLiveWithOutcome === 'function'
         ? (msg: string) => br.sendToDaemonLiveWithOutcome!(msg, options?.timeoutMs)
         : (typeof br.sendToDaemonLiveAsync === 'function'
@@ -16409,11 +16481,29 @@ export class WsBridge {
           : (typeof br.sendToDaemon === 'function'
             ? async (msg: string) => (br.sendToDaemon!(msg) === true ? 'sent' as const : 'not_sent' as const)
             : null));
-      if (!sendOutcomeFn) continue;
+      if (!useSummaryAck && !sendOutcomeFn) continue;
       try {
         const data = typeof dataOrBuilder === 'function' ? dataOrBuilder(serverId) : dataOrBuilder;
+        if (useSummaryAck) {
+          const requestId = typeof data.requestId === 'string' && data.requestId ? data.requestId : randomUUID();
+          const serialized = JSON.stringify({ ...data, requestId, type: event });
+          const outcome = await br.sendCloudDocSummaryWithOutcome!(serialized, requestId, options?.timeoutMs);
+          if (outcome === 'sent') {
+            options?.onOutcome?.({ status: 'sent', serverId });
+            return serverId;
+          }
+          if (outcome === 'uncertain') {
+            options?.onOutcome?.({ status: 'uncertain', serverId });
+            return null;
+          }
+          if (outcome === 'queue_full') {
+            sawQueueFull = true;
+          }
+          options?.onAttemptFailed?.(serverId, outcome === 'queue_full' ? 'queue_full' : outcome === 'rejected' ? 'rejected' : 'not_sent');
+          continue;
+        }
         const serialized = JSON.stringify({ ...data, type: event });
-        const outcome = await sendOutcomeFn(serialized);
+        const outcome = await sendOutcomeFn!(serialized);
         if (outcome === 'sent') {
           options?.onOutcome?.({ status: 'sent', serverId });
           return serverId;
@@ -16423,13 +16513,13 @@ export class WsBridge {
           options?.onOutcome?.({ status: 'uncertain', serverId });
           return null;
         }
-        options?.onAttemptFailed?.(serverId);
+        options?.onAttemptFailed?.(serverId, 'not_sent');
       } catch (error) {
-        options?.onAttemptFailed?.(serverId);
+        options?.onAttemptFailed?.(serverId, 'not_sent');
         logger.warn({ err: error, serverId, event }, 'failed to send event to online user daemon');
       }
     }
-    options?.onOutcome?.({ status: 'not_sent' });
+    options?.onOutcome?.({ status: sawQueueFull ? 'queue_full' : 'not_sent' });
     return null;
   }
 

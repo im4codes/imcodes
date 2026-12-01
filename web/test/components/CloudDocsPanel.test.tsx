@@ -3354,4 +3354,72 @@ describe('CloudDocsPanel', () => {
       vi.useRealTimers();
     }
   });
+
+  it('stops polling immediately and reports timeout or queue_full from authoritative server status', async () => {
+    const docTimeout = makeDoc({
+      id: 'doc-timeout-1',
+      name: 'SlowTimeout.md',
+      aiSummary: '',
+      aiSummaryUpToDate: false,
+      aiSummaryPending: true,
+      aiSummaryError: null,
+    });
+    const docFull = makeDoc({
+      id: 'doc-full-1',
+      name: 'QueueFull.md',
+      aiSummary: '',
+      aiSummaryUpToDate: false,
+      aiSummaryPending: false,
+      aiSummaryError: null,
+    });
+    let pollIdx = 0;
+    listCloudDocsApiMock.mockImplementation(async () => {
+      pollIdx += 1;
+      const resolvedDoc = pollIdx >= 2
+        ? { ...docTimeout, aiSummaryPending: false, aiSummaryError: 'timeout' as const }
+        : docTimeout;
+      return {
+        folders: [],
+        docs: [resolvedDoc, docFull],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+
+    generateCloudDocSummaryApiMock
+      .mockResolvedValueOnce({ status: 'queued' })
+      .mockRejectedValueOnce(new Error('429 {"error":"summary_queue_full"}'));
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-timeout-1');
+
+    // 1. Queued job that transitions to authoritative aiSummaryError='timeout' stops polling immediately and displays timeout notice
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-timeout-1'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-timeout-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/timed out|超时/i);
+      const callsAfterTimeout = listCloudDocsApiMock.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(35_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(callsAfterTimeout);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2. Single-doc 429 summary_queue_full shows queue-full notice cleanly
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-full-1'));
+    fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-full-1'));
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/queue is full|队列已满/i);
+    });
+  });
 });

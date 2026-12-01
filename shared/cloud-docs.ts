@@ -9,12 +9,16 @@ export const CLOUD_DOCS_DOC_STATE_SUBPATH = '/doc-state';
 export const CLOUD_DOCS_CONVERT_SUBPATH = '/convert';
 export const CLOUD_DOCS_FILE_SUBPATH = '/file';
 export const CLOUD_DOCS_AUTO_SUMMARY_SUBPATH = '/auto-summary';
+export const CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH = '/auto-summary/start';
+export const CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH = '/auto-summary/fail';
+export const CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH = '/cloud-docs/auto-summary/heartbeat';
 export const CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH = '/generate-summary';
 export const CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH = '/generate-summaries';
 export const CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS = 100;
 export const CLOUD_DOC_SUMMARY_BATCH_CONCURRENCY = 3;
 export const CLOUD_DOC_AUTO_SUMMARY_WS = {
   REQUEST: 'cloud_doc.summary_request',
+  ACK: 'cloud_doc.summary_request_ack',
 } as const;
 export const CLOUD_DOCS_ONLYOFFICE_FILE_PATH = `${CLOUD_DOCS_API_PATH}/onlyoffice/file`;
 export const CLOUD_DOCS_ONLYOFFICE_SCRIPT_PATH = `${CLOUD_DOCS_API_PATH}/onlyoffice/script`;
@@ -369,12 +373,18 @@ export function extractCloudDocAiSummary(content: string, ext: string): string {
 
 export const CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_CHARS = 8_000;
 export const CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES = 8_192;
-/** Default claim lease for background/on-demand summaries (>= 10m max compression timeout + queue + writeback). */
+/** Default claim lease for background/on-demand summaries (>= 10m max compression timeout + heartbeat). */
 export const CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS = 15 * 60_000;
-/** Default callback JWT TTL aligned with the claim lease. */
+/** Default execution callback JWT TTL aligned with the claim lease. */
 export const CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS = 15 * 60;
+/** Bounded waiting deadline for queued daemon items before reporting timeout without calling the model. */
+export const CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS = 60 * 60_000;
+/** Dispatch ticket JWT TTL covering bounded wait before execution-start verification. */
+export const CLOUD_DOC_AUTO_SUMMARY_QUEUE_TICKET_TTL_SECONDS = 65 * 60;
 /** Maximum distinct (docId, contentSha256) requests buffered on a single daemon while busy. */
 export const CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX = 100;
+/** Versioned claim token prefix distinguishing new pods from baseline pods. */
+export const CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX = 'v2:';
 
 export function buildCloudDocAutoSummaryPrompts(
   title: string,
@@ -575,6 +585,8 @@ export interface CloudDocItem {
   aiSummary?: string;
   aiSummarySource?: CloudDocAiSummarySource;
   aiSummaryUpToDate?: boolean;
+  aiSummaryPending?: boolean;
+  aiSummaryError?: 'timeout' | 'failed' | null;
   createdAt: number;
   updatedAt: number;
   lastOpenedAt: number | null;

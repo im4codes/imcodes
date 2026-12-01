@@ -16,6 +16,9 @@ export const SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL = 'imcodes_shared_cont
 /** PostgreSQL NOTIFY/LISTEN channel dispatching cross-pod cloud_doc.summary_request without excerpt bloat. */
 export const CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL = 'imcodes_cloud_doc_auto_summary';
 
+/** PostgreSQL NOTIFY/LISTEN channel returning synchronous daemon accept/reject ACKs across pods. */
+export const CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL = 'imcodes_cloud_doc_auto_summary_ack';
+
 const DEFAULT_ACL_POLL_MS = 1_000;
 const DEFAULT_ACL_RECEIVER_LEASE_MS = 300_000;
 const DEFAULT_ACL_RETENTION_MS = 900_000;
@@ -97,6 +100,12 @@ export interface DaemonRebalanceNotification {
 export interface RebalanceBridgeTarget {
   rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
   isFullDaemonConnected?: () => boolean;
+  supportsCloudDocSummaryAck?: () => boolean;
+  sendCloudDocSummaryWithOutcome?: (
+    serializedFrame: string,
+    requestId: string,
+    timeoutMs?: number,
+  ) => Promise<'sent' | 'not_sent' | 'uncertain' | 'queue_full' | 'rejected'>;
   sendToDaemonLiveWithOutcome?: (message: string, timeoutMs?: number) => Promise<'sent' | 'not_sent' | 'uncertain'>;
   sendToDaemonLiveAsync?: (message: string, timeoutMs?: number) => Promise<boolean>;
   sendToDaemon?: (message: string) => boolean;
@@ -118,7 +127,19 @@ export interface CloudDocAutoSummaryPodNotification {
   targetServerIds: string[];
   attempt?: number;
   allowManualOverride?: boolean;
+  ignoreClearedError?: boolean;
   claimToken?: string;
+  requestId?: string;
+  queueTimeoutMs?: number;
+}
+
+export interface CloudDocAutoSummaryPodAck {
+  requestId: string;
+  originPodId: string;
+  ts: number;
+  status: 'accepted' | 'rejected' | 'uncertain';
+  reason?: 'queue_full' | 'unavailable' | 'stale' | 'rejected';
+  serverId?: string;
 }
 
 export type RuntimeConfigPushPodHandler = (
@@ -258,6 +279,10 @@ export class DaemonPodRebalancer {
 
   private readonly publishCooldowns = new Map<string, number>();
   private readonly kickCooldowns = new Map<string, number>();
+  private readonly pendingCloudDocSummaryAcks = new Map<string, {
+    resolve: (ack: CloudDocAutoSummaryPodAck | null) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   private readonly retiredClients = new WeakSet<PgListenerClient>();
 
   private running = false;
@@ -402,6 +427,11 @@ export class DaemonPodRebalancer {
     }
     this.publishCooldowns.clear();
     this.kickCooldowns.clear();
+    for (const [, waiter] of this.pendingCloudDocSummaryAcks) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(null);
+    }
+    this.pendingCloudDocSummaryAcks.clear();
   }
 
   /**
@@ -736,7 +766,10 @@ export class DaemonPodRebalancer {
       targetServerIds: string[];
       attempt?: number;
       allowManualOverride?: boolean;
+      ignoreClearedError?: boolean;
       claimToken?: string;
+      requestId?: string;
+      queueTimeoutMs?: number;
     },
   ): Promise<boolean> {
     if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
@@ -749,7 +782,12 @@ export class DaemonPodRebalancer {
       targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
       ...(typeof input.attempt === 'number' && input.attempt > 0 ? { attempt: input.attempt } : {}),
       ...(input.allowManualOverride ? { allowManualOverride: true } : {}),
+      ...(input.ignoreClearedError ? { ignoreClearedError: true } : {}),
       ...(typeof input.claimToken === 'string' && input.claimToken.trim() ? { claimToken: input.claimToken.trim() } : {}),
+      ...(typeof input.requestId === 'string' && input.requestId.trim() ? { requestId: input.requestId.trim() } : {}),
+      ...(typeof input.queueTimeoutMs === 'number' && Number.isFinite(input.queueTimeoutMs) && input.queueTimeoutMs > 0
+        ? { queueTimeoutMs: Math.floor(input.queueTimeoutMs) }
+        : {}),
     };
     if (envelope.targetServerIds.length === 0) return false;
     try {
@@ -762,6 +800,103 @@ export class DaemonPodRebalancer {
       logger.debug({ docId: input.docId, err }, 'Failed to publish cloud doc auto-summary pg_notify (non-fatal)');
       return false;
     }
+  }
+
+  /** Publish an accept/reject ACK for a correlated cross-pod `cloud_doc.summary_request`. */
+  async publishCloudDocAutoSummaryAck(
+    db: QueryableDb | null | undefined,
+    input: Omit<CloudDocAutoSummaryPodAck, 'originPodId' | 'ts'>,
+  ): Promise<boolean> {
+    if (!db || typeof db.query !== 'function' || !input.requestId) return false;
+    const envelope: CloudDocAutoSummaryPodAck = {
+      requestId: input.requestId,
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      status: input.status,
+      ...(input.reason ? { reason: input.reason } : {}),
+      ...(input.serverId ? { serverId: input.serverId } : {}),
+    };
+    try {
+      await db.query('SELECT pg_notify($1, $2)', [
+        CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
+        JSON.stringify(envelope),
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Dispatch cross-pod and wait up to `timeoutMs` for a correlated remote pod ACK (returns null if no ACK arrives). */
+  async publishAndAwaitCloudDocAutoSummaryDispatch(
+    db: QueryableDb | null | undefined,
+    input: {
+      docId: string;
+      userId: string;
+      contentSha256: string;
+      targetServerIds: string[];
+      attempt?: number;
+      allowManualOverride?: boolean;
+      ignoreClearedError?: boolean;
+      claimToken?: string;
+      queueTimeoutMs?: number;
+    },
+    timeoutMs = 1_500,
+  ): Promise<{ published: boolean; ack: CloudDocAutoSummaryPodAck | null }> {
+    const requestId = randomUUID();
+    const ackPromise = new Promise<CloudDocAutoSummaryPodAck | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingCloudDocSummaryAcks.delete(requestId);
+        resolve(null);
+      }, Math.max(50, timeoutMs));
+      timer.unref?.();
+      this.pendingCloudDocSummaryAcks.set(requestId, { resolve, timer });
+    });
+
+    const published = await this.publishCloudDocAutoSummaryDispatch(db, { ...input, requestId });
+    if (!published) {
+      const waiter = this.pendingCloudDocSummaryAcks.get(requestId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.pendingCloudDocSummaryAcks.delete(requestId);
+        waiter.resolve(null);
+      }
+      return { published: false, ack: null };
+    }
+    const ack = await ackPromise;
+    return { published: true, ack };
+  }
+
+  handleCloudDocAutoSummaryAckPayload(raw: string): boolean {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<CloudDocAutoSummaryPodAck>;
+    if (
+      typeof candidate.requestId !== 'string'
+      || candidate.requestId.length === 0
+      || (candidate.status !== 'accepted' && candidate.status !== 'rejected' && candidate.status !== 'uncertain')
+    ) {
+      return false;
+    }
+    const waiter = this.pendingCloudDocSummaryAcks.get(candidate.requestId);
+    if (!waiter) return false;
+    clearTimeout(waiter.timer);
+    this.pendingCloudDocSummaryAcks.delete(candidate.requestId);
+    waiter.resolve({
+      requestId: candidate.requestId,
+      originPodId: typeof candidate.originPodId === 'string' ? candidate.originPodId : '',
+      ts: typeof candidate.ts === 'number' ? candidate.ts : this.getNow(),
+      status: candidate.status,
+      ...(candidate.reason ? { reason: candidate.reason } : {}),
+      ...(candidate.serverId ? { serverId: candidate.serverId } : {}),
+    });
+    return true;
   }
 
   async handleSharedContextRuntimeConfigPayload(raw: string): Promise<boolean> {
@@ -849,8 +984,15 @@ export class DaemonPodRebalancer {
           ? { attempt: Math.floor(candidate.attempt) }
           : {}),
         ...(candidate.allowManualOverride === true ? { allowManualOverride: true } : {}),
+        ...(candidate.ignoreClearedError === true ? { ignoreClearedError: true } : {}),
         ...(typeof candidate.claimToken === 'string' && candidate.claimToken.trim().length > 0
           ? { claimToken: candidate.claimToken.trim() }
+          : {}),
+        ...(typeof candidate.requestId === 'string' && candidate.requestId.trim().length > 0
+          ? { requestId: candidate.requestId.trim() }
+          : {}),
+        ...(typeof candidate.queueTimeoutMs === 'number' && Number.isFinite(candidate.queueTimeoutMs) && candidate.queueTimeoutMs > 0
+          ? { queueTimeoutMs: Math.floor(candidate.queueTimeoutMs) }
           : {}),
       },
       this.findBridge,
@@ -932,6 +1074,8 @@ export class DaemonPodRebalancer {
           void this.handleCloudDocAutoSummaryPayload(msg.payload).catch((err) => {
             logger.warn({ err }, 'Cloud doc auto-summary cross-pod PG NOTIFY dispatch failed');
           });
+        } else if (msg.channel === CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL) {
+          this.handleCloudDocAutoSummaryAckPayload(msg.payload);
         }
       });
 
@@ -996,6 +1140,16 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'cloud_doc_auto_summary_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL}`),
+        this.listenTimeoutMs,
+        'cloud_doc_auto_summary_ack_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

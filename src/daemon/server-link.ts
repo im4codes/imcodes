@@ -693,6 +693,7 @@ export class ServerLink {
       [SHARED_CONTEXT_RUNTIME_CAPABILITY_PROTOCOL.AUTH_BACKENDS_FIELD]:
         SHARED_CONTEXT_RUNTIME_BACKENDS,
       supportsSessionRestartResponse: true,
+      supportsCloudDocSummaryAck: true,
     });
     const ws = useCoreLaneWorker
       ? new CoreLaneSocket(wsUrl, {

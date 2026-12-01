@@ -6044,7 +6044,10 @@
       "folder_truncated_suffix": "more remaining — click again to continue",
       "folder_all_unchanged": "All {{count}} documents already have up-to-date AI summaries",
       "folder_none_eligible": "No documents eligible for summary generation",
-      "model_unavailable": "No compression model configured and no online node available"
+      "model_unavailable": "No compression model configured and no online node available",
+      "doc_timeout": "AI summary generation timed out — please try again",
+      "doc_failed": "AI summary generation failed — please try again",
+      "queue_full": "Online node summary queue is full — please try again shortly"
     }
   },
   "mobile_gesture": {

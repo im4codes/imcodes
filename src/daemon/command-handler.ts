@@ -449,9 +449,14 @@ import {
 import { resumeAcceptingCompression, stopAcceptingCompression, summarizeTextWithCompressionModel } from '../context/summary-compressor.js';
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
   CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX,
   CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
+  CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS,
   CLOUD_DOC_AUTO_SUMMARY_WS,
+  CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH,
+  CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH,
+  CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH,
   sanitizeCloudDocAutoAiSummary,
   truncateUtf8ByBytes,
 } from '../../shared/cloud-docs.js';
@@ -812,23 +817,33 @@ const pendingBackgroundQuotaPushKeys = new Set<BackgroundQuotaProviderKey>();
 let backgroundQuotaPushTimer: ReturnType<typeof setTimeout> | null = null;
 const inFlightCloudDocSummaries = new Set<string>();
 const queuedCloudDocSummaryKeys = new Set<string>();
-const cloudDocSummaryQueue: Array<{
+type CloudDocSummaryExecDeps = {
+  summarize?: typeof summarizeTextWithCompressionModel;
+  loadCreds?: () => Promise<{ workerUrl: string; serverId: string; token: string } | null>;
+  fetchImpl?: typeof fetch;
+  writebackTimeoutMs?: number;
+  maxQueueSize?: number;
+  queueTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  now?: () => number;
+  serverLink?: Pick<ServerLink, 'send'>;
+};
+type CloudDocSummaryJob = {
   docId: string;
   name: string;
   contentSha256: string;
   excerpt: string;
   summaryToken?: string;
   dedupeKey: string;
-  deps?: {
-    summarize?: typeof summarizeTextWithCompressionModel;
-    loadCreds?: () => Promise<{ workerUrl: string; serverId: string; token: string } | null>;
-    fetchImpl?: typeof fetch;
-    writebackTimeoutMs?: number;
-    maxQueueSize?: number;
-  };
+  enqueuedAt: number;
+  queueDeadlineAt: number;
+  deps?: CloudDocSummaryExecDeps;
   resolve: (ok: boolean) => void;
-}> = [];
+};
+const cloudDocSummaryQueue: CloudDocSummaryJob[] = [];
+let activeCloudDocSummaryJob: CloudDocSummaryJob | null = null;
 let cloudDocSummaryActive = false;
+let cloudDocSummaryHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
 const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 
 function inFlightSessionSendKey(sessionName: string, clientMessageId: string): string {
@@ -2907,7 +2922,7 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void handleSharedContextRuntimeConfigApply(cmd);
       break;
     case CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST:
-      void handleCloudDocSummaryRequest(cmd);
+      void handleCloudDocSummaryRequest(cmd, { serverLink });
       break;
     case MEMORY_FEATURE_CONFIG_MSG.APPLY:
       handleMemoryFeatureConfigApply(cmd);
@@ -17171,95 +17186,270 @@ async function prependLocalMemory(
   }
 }
 
-type CloudDocSummaryExecDeps = {
-  summarize?: typeof summarizeTextWithCompressionModel;
-  loadCreds?: () => Promise<{ workerUrl: string; serverId: string; token: string } | null>;
-  fetchImpl?: typeof fetch;
-  writebackTimeoutMs?: number;
-  maxQueueSize?: number;
-};
-
-async function runCloudDocSummaryJob(job: {
-  docId: string;
-  name: string;
-  contentSha256: string;
-  excerpt: string;
-  summaryToken?: string;
-  dedupeKey: string;
-  deps?: CloudDocSummaryExecDeps;
-}): Promise<boolean> {
-  let writebackTimer: ReturnType<typeof setTimeout> | undefined;
+async function postCloudDocSummaryJson(
+  deps: CloudDocSummaryExecDeps | undefined,
+  url: string,
+  creds: { serverId: string; token: string },
+  body: Record<string, unknown>,
+): Promise<Response | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const summarizeFn = job.deps?.summarize ?? summarizeTextWithCompressionModel;
-    const summaryRes = await summarizeFn({
-      title: job.name,
-      content: job.excerpt,
-    }).catch(() => null);
-    const boundedSummary = sanitizeCloudDocAutoAiSummary(
-      summaryRes?.summary,
-      CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
-    );
-    if (!boundedSummary) return false;
-
-    const creds = await (job.deps?.loadCreds ?? loadCredentials)().catch(() => null);
-    if (!creds?.workerUrl || !creds?.token) return false;
-
-    const baseUrl = creds.workerUrl.replace(/\/+$/, '');
-    const fetchFn = job.deps?.fetchImpl ?? fetch;
-    const timeoutMs = Math.max(10, job.deps?.writebackTimeoutMs ?? DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS);
+    const fetchFn = deps?.fetchImpl ?? fetch;
+    const timeoutMs = Math.max(10, deps?.writebackTimeoutMs ?? DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS);
     const controller = new AbortController();
     const timeoutPromise = new Promise<null>((resolve) => {
-      writebackTimer = setTimeout(() => {
+      timer = setTimeout(() => {
         controller.abort();
         resolve(null);
       }, timeoutMs);
     });
-    const fetchPromise = fetchFn(
-      `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}/auto-summary`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${creds.token}`,
-          ...(creds.serverId ? { [SERVER_ID_HEADER]: creds.serverId } : {}),
-        },
-        body: JSON.stringify({
-          contentSha256: job.contentSha256,
-          aiSummary: boundedSummary,
-          ...(job.summaryToken ? { summaryToken: job.summaryToken } : {}),
-        }),
-        signal: controller.signal,
+    const fetchPromise = fetchFn(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${creds.token}`,
+        ...(creds.serverId ? { [SERVER_ID_HEADER]: creds.serverId } : {}),
       },
-    ).catch(() => null);
-    const res = await Promise.race([fetchPromise, timeoutPromise]);
-    return Boolean(res?.ok);
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    }).catch(() => null);
+    return await Promise.race([fetchPromise, timeoutPromise]);
   } finally {
-    if (writebackTimer !== undefined) clearTimeout(writebackTimer);
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+async function reportCloudDocSummaryFailure(
+  job: Pick<CloudDocSummaryJob, 'docId' | 'contentSha256' | 'deps'>,
+  creds: { workerUrl: string; serverId: string; token: string } | null | undefined,
+  summaryToken: string | undefined,
+  reason: 'timeout' | 'failed',
+): Promise<void> {
+  if (!creds?.workerUrl || !creds?.token || !summaryToken) return;
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+  await postCloudDocSummaryJson(
+    job.deps,
+    `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}${CLOUD_DOCS_AUTO_SUMMARY_FAIL_SUBPATH}`,
+    creds,
+    {
+      contentSha256: job.contentSha256,
+      summaryToken,
+      reason,
+    },
+  );
+}
+
+function stopCloudDocSummaryHeartbeatIfIdle(): void {
+  if (!cloudDocSummaryActive && cloudDocSummaryQueue.length === 0 && cloudDocSummaryHeartbeatTimer) {
+    clearInterval(cloudDocSummaryHeartbeatTimer);
+    cloudDocSummaryHeartbeatTimer = null;
+  }
+}
+
+async function sweepAndHeartbeatCloudDocSummaries(): Promise<void> {
+  const jobs: CloudDocSummaryJob[] = [
+    ...(activeCloudDocSummaryJob ? [activeCloudDocSummaryJob] : []),
+    ...cloudDocSummaryQueue,
+  ];
+  if (jobs.length === 0) {
+    stopCloudDocSummaryHeartbeatIfIdle();
+    return;
+  }
+  const refDeps = jobs.find((j) => j.deps)?.deps;
+  const creds = await (refDeps?.loadCreds ?? loadCredentials)().catch(() => null);
+  const now = refDeps?.now?.() ?? Date.now();
+
+  // Drop and report any queued items that exceeded their waiting deadline before model execution.
+  for (let i = cloudDocSummaryQueue.length - 1; i >= 0; i -= 1) {
+    const qJob = cloudDocSummaryQueue[i]!;
+    const qNow = qJob.deps?.now?.() ?? now;
+    if (qNow > qJob.queueDeadlineAt) {
+      cloudDocSummaryQueue.splice(i, 1);
+      queuedCloudDocSummaryKeys.delete(qJob.dedupeKey);
+      void reportCloudDocSummaryFailure(qJob, creds, qJob.summaryToken, 'timeout');
+      qJob.resolve(false);
+    }
+  }
+
+  if (!creds?.workerUrl || !creds?.token) return;
+  const itemsToRefresh = [
+    ...(activeCloudDocSummaryJob ? [activeCloudDocSummaryJob] : []),
+    ...cloudDocSummaryQueue,
+  ]
+    .filter((j) => typeof j.summaryToken === 'string' && j.summaryToken.length > 0)
+    .map((j) => ({
+      docId: j.docId,
+      contentSha256: j.contentSha256,
+      summaryToken: j.summaryToken!,
+    }));
+  if (itemsToRefresh.length === 0) {
+    stopCloudDocSummaryHeartbeatIfIdle();
+    return;
+  }
+
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+  const hbRes = await postCloudDocSummaryJson(
+    refDeps,
+    `${baseUrl}/api${CLOUD_DOCS_AUTO_SUMMARY_HEARTBEAT_PATH}`,
+    creds,
+    { items: itemsToRefresh },
+  );
+  if (hbRes?.ok) {
+    const hbData = await hbRes.json().catch(() => null) as {
+      results?: Array<{ docId?: string; contentSha256?: string; alive?: boolean }>;
+    } | null;
+    if (hbData && Array.isArray(hbData.results)) {
+      const deadKeys = new Set(
+        hbData.results
+          .filter((r) => r.alive === false && r.docId && r.contentSha256)
+          .map((r) => `${r.docId}:${r.contentSha256}`),
+      );
+      for (let i = cloudDocSummaryQueue.length - 1; i >= 0; i -= 1) {
+        const qJob = cloudDocSummaryQueue[i]!;
+        if (deadKeys.has(qJob.dedupeKey)) {
+          cloudDocSummaryQueue.splice(i, 1);
+          queuedCloudDocSummaryKeys.delete(qJob.dedupeKey);
+          qJob.resolve(false);
+        }
+      }
+    }
+  }
+  stopCloudDocSummaryHeartbeatIfIdle();
+}
+
+function ensureCloudDocSummaryHeartbeatTimer(deps?: CloudDocSummaryExecDeps): void {
+  if (cloudDocSummaryHeartbeatTimer) return;
+  const intervalMs = Math.max(
+    50,
+    deps?.heartbeatIntervalMs ?? Math.floor(CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS / 3),
+  );
+  cloudDocSummaryHeartbeatTimer = setInterval(() => {
+    void sweepAndHeartbeatCloudDocSummaries();
+  }, intervalMs);
+  if (typeof (cloudDocSummaryHeartbeatTimer as { unref?: () => void }).unref === 'function') {
+    (cloudDocSummaryHeartbeatTimer as { unref: () => void }).unref();
+  }
+}
+
+async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> {
+  const getNow = job.deps?.now ?? Date.now;
+  const creds = await (job.deps?.loadCreds ?? loadCredentials)().catch(() => null);
+  let activeSummaryToken = job.summaryToken;
+
+  if (getNow() > job.queueDeadlineAt) {
+    await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'timeout');
+    return false;
+  }
+  if (!creds?.workerUrl || !creds?.token) return false;
+  const baseUrl = creds.workerUrl.replace(/\/+$/, '');
+
+  // At dequeue / slot acquisition: verify claim + SHA + unverified state on server and mint fresh execution-window token.
+  if (activeSummaryToken) {
+    const startRes = await postCloudDocSummaryJson(
+      job.deps,
+      `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}${CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH}`,
+      creds,
+      {
+        contentSha256: job.contentSha256,
+        summaryToken: activeSummaryToken,
+      },
+    );
+    if (startRes) {
+      if (!startRes.ok && startRes.status !== 404) {
+        return false;
+      }
+      if (startRes.ok) {
+        const startData = await startRes.json().catch(() => null) as {
+          proceed?: unknown;
+          summaryToken?: unknown;
+        } | null;
+        if (startData?.proceed === false) {
+          return false;
+        }
+        if (startData?.proceed === true && typeof startData.summaryToken === 'string' && startData.summaryToken.trim()) {
+          activeSummaryToken = startData.summaryToken.trim();
+          job.summaryToken = activeSummaryToken;
+        }
+      }
+    }
+  }
+
+  let modelTimedOut = false;
+  const summarizeFn = job.deps?.summarize ?? summarizeTextWithCompressionModel;
+  const summaryRes = await summarizeFn({
+    title: job.name,
+    content: job.excerpt,
+  }).catch((err: unknown) => {
+    const errObj = err as { name?: unknown; message?: unknown } | null;
+    const msg = typeof errObj?.message === 'string' ? errObj.message : '';
+    if (errObj?.name === 'AbortError' || /timeout|timed out/i.test(msg)) {
+      modelTimedOut = true;
+    }
+    return null;
+  });
+  const boundedSummary = sanitizeCloudDocAutoAiSummary(
+    summaryRes?.summary,
+    CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  );
+  if (!boundedSummary) {
+    await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, modelTimedOut ? 'timeout' : 'failed');
+    return false;
+  }
+
+  const res = await postCloudDocSummaryJson(
+    job.deps,
+    `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}/auto-summary`,
+    creds,
+    {
+      contentSha256: job.contentSha256,
+      aiSummary: boundedSummary,
+      ...(activeSummaryToken ? { summaryToken: activeSummaryToken } : {}),
+    },
+  );
+  if (!res?.ok) {
+    await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+    return false;
+  }
+  return true;
 }
 
 function drainNextQueuedCloudDocSummary(): void {
   if (cloudDocSummaryActive) return;
-  const next = cloudDocSummaryQueue.shift();
-  if (!next) return;
-  queuedCloudDocSummaryKeys.delete(next.dedupeKey);
-  cloudDocSummaryActive = true;
-  inFlightCloudDocSummaries.add(next.dedupeKey);
-  void runCloudDocSummaryJob(next)
-    .then((ok) => {
-      next.resolve(ok);
-    })
-    .finally(() => {
-      cloudDocSummaryActive = false;
-      inFlightCloudDocSummaries.delete(next.dedupeKey);
-      drainNextQueuedCloudDocSummary();
-    });
+  while (cloudDocSummaryQueue.length > 0) {
+    const next = cloudDocSummaryQueue.shift()!;
+    queuedCloudDocSummaryKeys.delete(next.dedupeKey);
+    const getNow = next.deps?.now ?? Date.now;
+    if (getNow() > next.queueDeadlineAt) {
+      void (next.deps?.loadCreds ?? loadCredentials)()
+        .catch(() => null)
+        .then((creds) => reportCloudDocSummaryFailure(next, creds, next.summaryToken, 'timeout'))
+        .finally(() => next.resolve(false));
+      continue;
+    }
+    cloudDocSummaryActive = true;
+    activeCloudDocSummaryJob = next;
+    inFlightCloudDocSummaries.add(next.dedupeKey);
+    void runCloudDocSummaryJob(next)
+      .then((ok) => {
+        next.resolve(ok);
+      })
+      .finally(() => {
+        activeCloudDocSummaryJob = null;
+        cloudDocSummaryActive = false;
+        inFlightCloudDocSummaries.delete(next.dedupeKey);
+        drainNextQueuedCloudDocSummary();
+        stopCloudDocSummaryHeartbeatIfIdle();
+      });
+    return;
+  }
+  stopCloudDocSummaryHeartbeatIfIdle();
 }
 
 export async function handleCloudDocSummaryRequest(
   cmd: Record<string, unknown>,
   deps?: CloudDocSummaryExecDeps,
 ): Promise<boolean> {
+  const requestId = typeof cmd.requestId === 'string' && cmd.requestId.trim() ? cmd.requestId.trim() : undefined;
   const docId = typeof cmd.docId === 'string' ? cmd.docId.trim() : '';
   const name = typeof cmd.name === 'string' ? cmd.name.trim() : '';
   const contentSha256 = typeof cmd.contentSha256 === 'string' ? cmd.contentSha256.trim() : '';
@@ -17267,23 +17457,48 @@ export async function handleCloudDocSummaryRequest(
     typeof cmd.excerpt === 'string' ? cmd.excerpt.trim() : '',
     CLOUD_DOC_AUTO_SUMMARY_EXCERPT_MAX_BYTES,
   );
-  if (!docId || !name || !contentSha256 || !excerpt) return false;
+  const emitAck = (accepted: boolean, reason?: string): void => {
+    if (!requestId || !deps?.serverLink) return;
+    try {
+      deps.serverLink.send({
+        type: CLOUD_DOC_AUTO_SUMMARY_WS.ACK,
+        requestId,
+        docId,
+        accepted,
+        ...(reason ? { reason } : {}),
+      });
+    } catch {
+      // Ignore WS send failure during disconnect
+    }
+  };
+  if (!docId || !name || !contentSha256 || !excerpt) {
+    emitAck(false, 'invalid');
+    return false;
+  }
 
   const dedupeKey = `${docId}:${contentSha256}`;
   if (inFlightCloudDocSummaries.has(dedupeKey) || queuedCloudDocSummaryKeys.has(dedupeKey)) {
+    emitAck(true, 'duplicate');
     return false;
   }
 
   const summaryToken = typeof cmd.summaryToken === 'string' && cmd.summaryToken.trim()
     ? cmd.summaryToken.trim()
     : undefined;
+  const enqueuedAt = deps?.now?.() ?? Date.now();
+  const rawCmdQueueTimeout = typeof cmd.queueTimeoutMs === 'number' && Number.isFinite(cmd.queueTimeoutMs) && cmd.queueTimeoutMs > 0
+    ? cmd.queueTimeoutMs
+    : undefined;
+  const queueTimeoutMs = Math.max(50, deps?.queueTimeoutMs ?? rawCmdQueueTimeout ?? CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS);
+  const queueDeadlineAt = enqueuedAt + queueTimeoutMs;
 
   if (cloudDocSummaryActive) {
     const queueLimit = Math.max(0, deps?.maxQueueSize ?? CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX);
     if (cloudDocSummaryQueue.length >= queueLimit) {
+      emitAck(false, 'queue_full');
       return false;
     }
-    return new Promise<boolean>((resolve) => {
+    const queuedPromise = new Promise<boolean>((resolve) => {
       queuedCloudDocSummaryKeys.add(dedupeKey);
       cloudDocSummaryQueue.push({
         docId,
@@ -17292,27 +17507,41 @@ export async function handleCloudDocSummaryRequest(
         excerpt,
         summaryToken,
         dedupeKey,
+        enqueuedAt,
+        queueDeadlineAt,
         deps,
         resolve,
       });
     });
+    emitAck(true);
+    ensureCloudDocSummaryHeartbeatTimer(deps);
+    return queuedPromise;
   }
 
   cloudDocSummaryActive = true;
   inFlightCloudDocSummaries.add(dedupeKey);
+  const job: CloudDocSummaryJob = {
+    docId,
+    name,
+    contentSha256,
+    excerpt,
+    summaryToken,
+    dedupeKey,
+    enqueuedAt,
+    queueDeadlineAt,
+    deps,
+    resolve: () => {},
+  };
+  activeCloudDocSummaryJob = job;
+  emitAck(true);
+  ensureCloudDocSummaryHeartbeatTimer(deps);
   try {
-    return await runCloudDocSummaryJob({
-      docId,
-      name,
-      contentSha256,
-      excerpt,
-      summaryToken,
-      dedupeKey,
-      deps,
-    });
+    return await runCloudDocSummaryJob(job);
   } finally {
+    activeCloudDocSummaryJob = null;
     cloudDocSummaryActive = false;
     inFlightCloudDocSummaries.delete(dedupeKey);
     drainNextQueuedCloudDocSummary();
+    stopCloudDocSummaryHeartbeatIfIdle();
   }
 }

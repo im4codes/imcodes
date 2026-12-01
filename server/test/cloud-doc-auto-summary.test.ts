@@ -12,6 +12,7 @@ import {
   type CloudDocRow,
   claimCloudDocAutoSummaryDispatch,
   refreshCloudDocAutoSummaryDispatchClaim,
+  rowToCloudDocItem,
   updateCloudDocAutoAiSummaryIfUnchanged,
   updateCloudDocMetadata,
 } from '../src/db/cloud-docs.js';
@@ -26,6 +27,7 @@ import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import {
+  CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
   CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
   DaemonPodRebalancer,
   type RebalanceBridgeTarget,
@@ -35,7 +37,9 @@ import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
   CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
+  CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS,
   CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS,
+  CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX,
   CLOUD_DOC_AUTO_SUMMARY_WS,
   buildCloudDocAutoSummaryPrompts,
 } from '../../shared/cloud-docs.js';
@@ -50,7 +54,7 @@ const DAEMON_TOKEN = 'owner-daemon-secret';
 const CTRL_TOKEN = 'ctrl-daemon-secret';
 
 function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
-  const docs = new Map<string, CloudDocRow & { ai_summary_claimed_sha256?: string | null; ai_summary_claimed_at?: number; ai_summary_claim_token?: string | null }>();
+  const docs = new Map<string, CloudDocRow & { ai_summary_claimed_sha256?: string | null; ai_summary_claimed_at?: number; ai_summary_claim_token?: string | null; ai_summary_error?: string | null }>();
   const folders = new Map<string, CloudDocFolderRow>();
   const servers = new Map<string, Record<string, unknown>>([
     ['srv-1', { id: 'srv-1', name: 'Node 1', user_id: 'owner-1', team_id: null, token_hash: sha256Hex(DAEMON_TOKEN), node_role: NODE_ROLE.FULL, revoked_at: null, status: 'online' }],
@@ -65,11 +69,13 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         const [id, userId, contentSha, now, expireBefore, claimToken] = params as [string, string, string, number, number, string];
         const doc = docs.get(id);
         const allowManual = !s.includes("AND ai_summary_source = 'auto'");
+        const rejectCleared = s.includes("ai_summary_error IS DISTINCT FROM 'cleared'");
         const alreadyVerified = Boolean(doc?.ai_summary?.trim()) && doc?.ai_summary_content_sha256 === contentSha;
         if (
           !doc
           || doc.user_id !== userId
           || (!allowManual && doc.ai_summary_source !== 'auto')
+          || (rejectCleared && doc.ai_summary_error === 'cleared')
           || doc.content_sha256 !== contentSha
           || alreadyVerified
           || (doc.ai_summary_claimed_sha256 === contentSha && (doc.ai_summary_claimed_at ?? 0) >= expireBefore)
@@ -79,6 +85,7 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         doc.ai_summary_claimed_sha256 = contentSha;
         doc.ai_summary_claimed_at = now;
         doc.ai_summary_claim_token = claimToken;
+        doc.ai_summary_error = null;
         return { ...doc } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary = $1, ai_summary_source = $2')) {
@@ -95,6 +102,7 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         doc.ai_summary_claimed_sha256 = null;
         doc.ai_summary_claimed_at = 0;
         doc.ai_summary_claim_token = null;
+        doc.ai_summary_error = aiSummary.trim() ? null : 'cleared';
         return { ...doc } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_at = $4, ai_summary_claim_token = $7')) {
@@ -109,11 +117,13 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         ];
         const doc = docs.get(id);
         const allowManual = !s.includes("AND ai_summary_source = 'auto'");
+        const rejectCleared = s.includes("ai_summary_error IS DISTINCT FROM 'cleared'");
         const alreadyVerified = Boolean(doc?.ai_summary?.trim()) && doc?.ai_summary_content_sha256 === contentSha;
         if (
           !doc
           || doc.user_id !== userId
           || (!allowManual && doc.ai_summary_source !== 'auto')
+          || (rejectCleared && doc.ai_summary_error === 'cleared')
           || doc.content_sha256 !== contentSha
           || alreadyVerified
           || doc.ai_summary_claimed_sha256 !== contentSha
@@ -124,6 +134,7 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         }
         doc.ai_summary_claimed_at = now;
         doc.ai_summary_claim_token = claimToken;
+        doc.ai_summary_error = null;
         return { ...doc } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_at = $4')) {
@@ -144,7 +155,25 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
           return null;
         }
         doc.ai_summary_claimed_at = now;
-        return { id: doc.id } as unknown as T;
+        return { ...doc } as unknown as T;
+      }
+      if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = NULL, ai_summary_claimed_at = 0, ai_summary_claim_token = NULL, ai_summary_error = $4')) {
+        const [id, userId, contentSha, reason, claimToken] = params as [string, string, string, string, string];
+        const doc = docs.get(id);
+        if (
+          doc
+          && doc.user_id === userId
+          && doc.content_sha256 === contentSha
+          && doc.ai_summary_claimed_sha256 === contentSha
+          && doc.ai_summary_claim_token === claimToken
+        ) {
+          doc.ai_summary_claimed_sha256 = null;
+          doc.ai_summary_claimed_at = 0;
+          doc.ai_summary_claim_token = null;
+          doc.ai_summary_error = reason;
+          return { id: doc.id } as unknown as T;
+        }
+        return null;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = NULL')) {
         const [id, contentSha, claimToken] = params as [string, string, string];
@@ -163,12 +192,19 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         const wherePart = s.slice(s.indexOf(' WHERE ') + 7);
         const requireAuto = wherePart.includes("ai_summary_source = 'auto'");
         const requireClaimToken = wherePart.includes('ai_summary_claim_token = $5');
+        const isLegacySignedToken = !requireClaimToken && wherePart.includes('NOT LIKE');
         const claimToken = requireClaimToken ? (fifthParam as string) : undefined;
-        const expireBefore = !requireClaimToken ? Number(fifthParam ?? 0) : 0;
+        const expireBefore = !requireClaimToken && !isLegacySignedToken ? Number(fifthParam ?? 0) : 0;
         const hasActiveClaim = Boolean(doc?.ai_summary_claim_token)
           && doc?.ai_summary_claimed_sha256 === expectedSha
           && (doc?.ai_summary_claimed_at ?? 0) >= expireBefore;
         const alreadyVerified = Boolean(doc?.ai_summary?.trim()) && doc?.ai_summary_content_sha256 === expectedSha;
+        const legacySignedEligible = (
+          (!doc?.ai_summary_claim_token && doc?.ai_summary_error !== 'cleared')
+          || (doc?.ai_summary_claimed_sha256 === expectedSha
+            && typeof doc?.ai_summary_claim_token === 'string'
+            && !doc.ai_summary_claim_token.startsWith(CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX))
+        );
         if (
           !doc
           || doc.user_id !== userId
@@ -176,7 +212,9 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
           || (requireAuto && doc.ai_summary_source !== 'auto')
           || (requireClaimToken
             ? (doc.ai_summary_claimed_sha256 !== expectedSha || doc.ai_summary_claim_token !== claimToken)
-            : (hasActiveClaim || alreadyVerified))
+            : isLegacySignedToken
+              ? (alreadyVerified || !legacySignedEligible)
+              : (hasActiveClaim || alreadyVerified || doc.ai_summary_error === 'cleared'))
         ) {
           return null;
         }
@@ -186,6 +224,7 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         doc.ai_summary_claimed_sha256 = null;
         doc.ai_summary_claimed_at = 0;
         doc.ai_summary_claim_token = null;
+        doc.ai_summary_error = null;
         return { ...doc } as unknown as T;
       }
       if (s.includes('AS skipped_unchanged FROM cloud_docs d')) {
@@ -1888,12 +1927,13 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(winnerAfterClear).toBeNull();
       expect(frames).toHaveLength(0);
 
-      // Re-claim actively with tok-active-1: legacy callback WITHOUT summaryToken must be rejected & not clobber claim!
+      // Re-claim actively with tok-active-1 (explicit retry ignores cleared flag): legacy callback WITHOUT summaryToken must be rejected & not clobber claim!
       expect(await claimCloudDocAutoSummaryDispatch(ctx.db, {
         docId: 'cdoc_handoff',
         userId: 'owner-1',
         contentSha256: w1.sha256,
         claimToken: 'tok-active-1',
+        ignoreClearedError: true,
       })).not.toBeNull();
 
       const legacyDuringClaim = await ctx.app.request('/api/cloud-docs/cdoc_handoff/auto-summary', {
@@ -1936,6 +1976,607 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(legacyOverVerified.status).toBe(200);
       expect(await legacyOverVerified.json()).toMatchObject({ ok: true, updated: false });
       expect(ctx.docs.get('cdoc_handoff')!.ai_summary).toBe('Verified auto summary');
+    } finally {
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P0#1: propagates daemon queue_full ACK across local WS and cross-pod pg_notify without counting rejected items as queued', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    let releaseBusy: (() => void) | undefined;
+    const daemonPromises: Promise<boolean>[] = [];
+    let podARebalancer: DaemonPodRebalancer | undefined;
+    let podBRebalancer: DaemonPodRebalancer | undefined;
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const wBusy = await storage.write('owner-1/busy_ws', Buffer.from('# Busy\nActive slot blocker.', 'utf8'));
+      const w1 = await storage.write('owner-1/ack_1', Buffer.from('# One\nAccepted into daemon queue.', 'utf8'));
+      const w2 = await storage.write('owner-1/ack_2', Buffer.from('# Two\nRejected by queue_full.', 'utf8'));
+      const w3 = await storage.write('owner-1/ack_3', Buffer.from('# Three\nCross-pod rejected.', 'utf8'));
+
+      ctx.folders.set('fld_local', { id: 'fld_local', user_id: 'owner-1', parent_id: null, name: 'Local', created_at: Date.now(), updated_at: Date.now() });
+      ctx.folders.set('fld_remote', { id: 'fld_remote', user_id: 'owner-1', parent_id: null, name: 'Remote', created_at: Date.now(), updated_at: Date.now() });
+
+      ctx.docs.set('cdoc_ack_1', makeDocRow({
+        id: 'cdoc_ack_1',
+        folder_id: 'fld_local',
+        name: 'one.md',
+        storage_key: 'owner-1/ack_1',
+        content_sha256: w1.sha256,
+        size_bytes: w1.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      ctx.docs.set('cdoc_ack_2', makeDocRow({
+        id: 'cdoc_ack_2',
+        folder_id: 'fld_local',
+        name: 'two.md',
+        storage_key: 'owner-1/ack_2',
+        content_sha256: w2.sha256,
+        size_bytes: w2.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      ctx.docs.set('cdoc_ack_3', makeDocRow({
+        id: 'cdoc_ack_3',
+        folder_id: 'fld_remote',
+        name: 'three.md',
+        storage_key: 'owner-1/ack_3',
+        content_sha256: w3.sha256,
+        size_bytes: w3.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      WsBridge.disposeAll();
+      let busyEntered!: () => void;
+      const busyEnteredPromise = new Promise<void>((r) => { busyEntered = r; });
+
+      const summarize = vi.fn().mockImplementation(async (input: { title: string }) => {
+        if (input.title === 'busy.md') {
+          busyEntered();
+          await new Promise<void>((r) => { releaseBusy = r; });
+        }
+        return { summary: `ACK summary for ${input.title}`, model: 'haiku', backend: 'claude-code-sdk' };
+      });
+      const loadCreds = vi.fn().mockResolvedValue({
+        workerUrl: 'https://cloud.example.invalid',
+        serverId: 'srv-1',
+        token: DAEMON_TOKEN,
+      });
+      const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        return ctx.app.request(parsed.pathname, { method: init?.method, headers: init?.headers, body: init?.body });
+      });
+
+      const b1 = WsBridge.get('srv-1');
+      (b1 as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean; cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean } }).authenticated = true;
+      (b1 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (b1 as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      const b1Internal = b1 as unknown as {
+        daemonWs: unknown;
+        cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean };
+      };
+      const serverLink = {
+        send: (msg: Record<string, unknown>) => {
+          if (msg.type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK && typeof msg.requestId === 'string') {
+            b1Internal.cloudDocSummaryAckRequests.resolve(msg.requestId, msg);
+          }
+        },
+      };
+      b1Internal.daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+          const frame = JSON.parse(msg) as Record<string, unknown>;
+          if (frame.type === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST) {
+            daemonPromises.push(
+              handleCloudDocSummaryRequest(frame, {
+                summarize: summarize as never,
+                loadCreds,
+                fetchImpl: fetchImpl as unknown as typeof fetch,
+                maxQueueSize: 1,
+                serverLink,
+              }),
+            );
+          }
+        },
+      };
+
+      // Pre-occupy the single running slot on srv-1 (leaves room for exactly 1 queued item at maxQueueSize=1).
+      daemonPromises.push(
+        handleCloudDocSummaryRequest(
+          { docId: 'cdoc_busy', name: 'busy.md', contentSha256: wBusy.sha256, excerpt: 'Busy body' },
+          { summarize: summarize as never, loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch, maxQueueSize: 1, serverLink },
+        ),
+      );
+      await busyEnteredPromise;
+
+      // Batch folder request with 2 docs hits srv-1 directly: 1st accepted into queue (queued: 1), 2nd gets queue_full ACK (failed: 1, claim released!).
+      const batchRes = await ctx.app.request('/api/cloud-docs/folders/fld_local/generate-summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({}),
+      });
+      expect(batchRes.status).toBe(200);
+      const batchBody = await batchRes.json() as {
+        total: number;
+        completed: number;
+        queued: number;
+        failed: number;
+        unavailable: number;
+        queuedDocIds?: string[];
+      };
+      expect(batchBody).toMatchObject({ total: 2, completed: 0, queued: 1, failed: 1, unavailable: 0 });
+      expect(batchBody.queuedDocIds).toHaveLength(1);
+      const acceptedId = batchBody.queuedDocIds![0]!;
+      const rejectedId = acceptedId === 'cdoc_ack_1' ? 'cdoc_ack_2' : 'cdoc_ack_1';
+      expect(ctx.docs.get(rejectedId)!.ai_summary_claim_token).toBeNull();
+
+      // Single-doc request while full returns 429 summary_queue_full cleanly!
+      const singleFull = await ctx.app.request(`/api/cloud-docs/${rejectedId}/generate-summary`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(singleFull.status).toBe(429);
+      expect(await singleFull.json()).toMatchObject({ error: 'summary_queue_full' });
+
+      // Cross-pod pg_notify dispatch from Pod A -> Pod B (holding srv-1) also propagates queue_full ACK back cleanly!
+      ctx.servers.delete('srv-2');
+      const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+      const makePgClient = () => {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        const client = {
+          connect: async () => {},
+          query: async () => ({ rows: [] }),
+          end: async () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          },
+          emitNotification: (channel: string, payload: string) => {
+            for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+          },
+        };
+        fakePgClients.push(client);
+        return client;
+      };
+      const clusterDb = {
+        queryOne: ctx.db.queryOne.bind(ctx.db),
+        query: async (sql: string, queryParams: unknown[] = []) => {
+          if (sql.includes('SELECT pg_notify')) {
+            const ch = String(queryParams[0]);
+            const payload = String(queryParams[1]);
+            queueMicrotask(() => {
+              for (const c of fakePgClients) c.emitNotification(ch, payload);
+            });
+            return [];
+          }
+          return ctx.db.query(sql, queryParams);
+        },
+        execute: ctx.db.execute.bind(ctx.db),
+        exec: ctx.db.exec.bind(ctx.db),
+      } as unknown as Database;
+      registerCloudDocSummaryRuntimeDeps(clusterDb, { storage, jwtSigningKey: SIGNING_KEY });
+
+      podARebalancer = new DaemonPodRebalancer({ podId: () => 'pod-a', pgClientFactory: makePgClient });
+      podBRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-b',
+        findBridge: (id) => (id === 'srv-1' ? (b1 as unknown as RebalanceBridgeTarget) : undefined),
+        pgClientFactory: makePgClient,
+      });
+      await podARebalancer.start('postgres://pod-a.local/imcodes', clusterDb);
+      await podBRebalancer.start('postgres://pod-b.local/imcodes', clusterDb);
+
+      const remoteAck = await podARebalancer.publishAndAwaitCloudDocAutoSummaryDispatch(clusterDb, {
+        docId: 'cdoc_ack_3',
+        userId: 'owner-1',
+        contentSha256: w3.sha256,
+        targetServerIds: ['srv-1'],
+        allowManualOverride: true,
+        ignoreClearedError: true,
+      }, 1_000);
+      expect(remoteAck.published).toBe(true);
+      expect(remoteAck.ack).toMatchObject({ status: 'rejected', reason: 'queue_full' });
+      expect(ctx.docs.get('cdoc_ack_3')!.ai_summary_claim_token).toBeNull();
+
+      // Release busy job: accepted doc finishes and writes back its summary cleanly!
+      releaseBusy?.();
+      await Promise.all(daemonPromises);
+      expect(ctx.docs.get(acceptedId)!.ai_summary).toBe(
+        acceptedId === 'cdoc_ack_1' ? 'ACK summary for one.md' : 'ACK summary for two.md',
+      );
+      expect(ctx.docs.get(rejectedId)!.ai_summary).toBe('');
+    } finally {
+      releaseBusy?.();
+      await Promise.allSettled(daemonPromises);
+      await podARebalancer?.stop();
+      await podBRebalancer?.stop();
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P0#2: verifies claim/SHA via /auto-summary/start across >900s queue (920s), skips manual-saved doc without model calls, and reports expired deadline timeouts', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    let releaseStep: (() => void) | undefined;
+    const daemonPromises: Promise<boolean>[] = [];
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const blobs = await Promise.all([
+        storage.write('owner-1/q_1', Buffer.from('# Doc 1\nSlow step 1.', 'utf8')),
+        storage.write('owner-1/q_2', Buffer.from('# Doc 2\nSlow step 2.', 'utf8')),
+        storage.write('owner-1/q_3', Buffer.from('# Doc 3\nEdited manually while queued.', 'utf8')),
+        storage.write('owner-1/q_4', Buffer.from('# Doc 4\nCompletes past 900s at 920s.', 'utf8')),
+      ]);
+      ctx.folders.set('fld_slow', { id: 'fld_slow', user_id: 'owner-1', parent_id: null, name: 'Slow4', created_at: Date.now(), updated_at: Date.now() });
+      for (let i = 0; i < 4; i += 1) {
+        const id = `cdoc_slow_q_${i + 1}`;
+        ctx.docs.set(id, makeDocRow({
+          id,
+          folder_id: 'fld_slow',
+          name: `slow_${i + 1}.md`,
+          storage_key: `owner-1/q_${i + 1}`,
+          content_sha256: blobs[i]!.sha256,
+          size_bytes: blobs[i]!.sizeBytes,
+          ai_summary: '',
+          ai_summary_source: 'auto',
+          ai_summary_content_sha256: null,
+        }));
+      }
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      const baseNow = 1_800_000_000_000;
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(baseNow);
+
+      WsBridge.disposeAll();
+      const loadCreds = vi.fn().mockResolvedValue({
+        workerUrl: 'https://cloud.example.invalid',
+        serverId: 'srv-1',
+        token: DAEMON_TOKEN,
+      });
+      const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        return ctx.app.request(parsed.pathname, { method: init?.method, headers: init?.headers, body: init?.body });
+      });
+
+      const modelCalls: string[] = [];
+      let stepEntered!: () => void;
+      const summarize = vi.fn().mockImplementation(async (input: { title: string }) => {
+        modelCalls.push(input.title);
+        stepEntered();
+        await new Promise<void>((r) => { releaseStep = r; });
+        return { summary: `Fresh summary for ${input.title}`, model: 'haiku', backend: 'claude-code-sdk' };
+      });
+
+      const b1 = WsBridge.get('srv-1');
+      (b1 as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
+      (b1 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (b1 as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      const b1Internal = b1 as unknown as {
+        daemonWs: unknown;
+        cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean };
+      };
+      const serverLink = {
+        send: (msg: Record<string, unknown>) => {
+          if (msg.type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK && typeof msg.requestId === 'string') {
+            b1Internal.cloudDocSummaryAckRequests.resolve(msg.requestId, msg);
+          }
+        },
+      };
+      const dispatchedDocIds: string[] = [];
+      b1Internal.daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+          const frame = JSON.parse(msg) as Record<string, unknown>;
+          if (frame.type === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST) {
+            dispatchedDocIds.push(String(frame.docId));
+            daemonPromises.push(
+              handleCloudDocSummaryRequest(frame, {
+                summarize: summarize as never,
+                loadCreds,
+                fetchImpl: fetchImpl as unknown as typeof fetch,
+                now: () => Date.now(),
+                serverLink,
+              }),
+            );
+          }
+        },
+      };
+
+      const step1Entered = new Promise<void>((r) => { stepEntered = r; });
+      const batchRes = await ctx.app.request('/api/cloud-docs/folders/fld_slow/generate-summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({}),
+      });
+      expect(batchRes.status).toBe(200);
+      expect(await batchRes.json()).toMatchObject({ queued: 4 });
+      expect(daemonPromises).toHaveLength(4);
+      expect(dispatchedDocIds).toHaveLength(4);
+      const firstDocId = dispatchedDocIds[0]!;
+      const secondDocId = dispatchedDocIds[1]!;
+      const manualDocId = dispatchedDocIds[2]!;
+      const lateDocId = dispatchedDocIds[3]!;
+      const lateDocRow = ctx.docs.get(lateDocId)!;
+
+      // Step 1 executes for 230s while duplicate click on lateDocId mid-queue does NOT re-dispatch!
+      await step1Entered;
+      const dupMidQueue = await ctx.app.request(`/api/cloud-docs/${lateDocId}/generate-summary`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(dupMidQueue.status).toBe(200);
+      expect(await dupMidQueue.json()).toMatchObject({ status: 'queued' });
+      expect(daemonPromises).toHaveLength(4);
+
+      // User manually saves manualDocId while waiting in queue -> /auto-summary/start MUST abort manualDocId with 0 model calls!
+      await updateCloudDocMetadata(ctx.db, {
+        docId: manualDocId,
+        userId: 'owner-1',
+        aiSummary: 'User curated manual summary',
+        aiSummarySource: 'manual',
+      });
+
+      vi.setSystemTime(baseNow + 230_000);
+      const step2Entered = new Promise<void>((r) => { stepEntered = r; });
+      releaseStep?.();
+      await step2Entered;
+
+      // Heartbeat keeps queued lateDocId alive across 460s -> 690s
+      vi.setSystemTime(baseNow + 460_000);
+      const hbRes = await ctx.app.request('/api/cloud-docs/auto-summary/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${DAEMON_TOKEN}`, [SERVER_ID_HEADER]: 'srv-1' },
+        body: JSON.stringify({
+          items: [{
+            docId: lateDocId,
+            contentSha256: lateDocRow.content_sha256,
+            summaryToken: signCloudDocAutoSummaryToken(
+              {
+                docId: lateDocId,
+                userId: 'owner-1',
+                serverId: 'srv-1',
+                contentSha256: lateDocRow.content_sha256,
+                claimToken: lateDocRow.ai_summary_claim_token!,
+                overrideManual: true,
+              },
+              SIGNING_KEY,
+            ),
+          }],
+        }),
+      });
+      expect(hbRes.status).toBe(200);
+      expect(await hbRes.json()).toMatchObject({ ok: true, results: [{ docId: lateDocId, alive: true }] });
+
+      // Step 2 completes -> manualDocId is skipped by /auto-summary/start (0 model calls!), Step 3 runs lateDocId at t=+690s and finishes at +920s (>900s!)
+      const step4Entered = new Promise<void>((r) => { stepEntered = r; });
+      releaseStep?.();
+      await step4Entered;
+      vi.setSystemTime(baseNow + 920_000);
+      releaseStep?.();
+
+      const outcomes = await Promise.all(daemonPromises);
+      expect(outcomes).toEqual([true, true, false, true]);
+      expect(modelCalls).toEqual([
+        ctx.docs.get(firstDocId)!.name,
+        ctx.docs.get(secondDocId)!.name,
+        lateDocRow.name,
+      ]);
+      expect(ctx.docs.get(manualDocId)!.ai_summary).toBe('User curated manual summary');
+      expect(ctx.docs.get(lateDocId)!.ai_summary).toBe(`Fresh summary for ${lateDocRow.name}`);
+
+      // Also assert /auto-summary/fail marks timeout authoritatively on rowToCloudDocItem
+      ctx.docs.set('cdoc_timeout_item', makeDocRow({
+        id: 'cdoc_timeout_item',
+        name: 'timeout.md',
+        storage_key: 'owner-1/q_1',
+        content_sha256: blobs[0]!.sha256,
+        size_bytes: blobs[0]!.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+        ai_summary_claimed_sha256: blobs[0]!.sha256,
+        ai_summary_claimed_at: baseNow + 920_000,
+        ai_summary_claim_token: `${CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX}tok-exp-1`,
+      }));
+      const failTok = signCloudDocAutoSummaryToken(
+        {
+          docId: 'cdoc_timeout_item',
+          userId: 'owner-1',
+          serverId: 'srv-1',
+          contentSha256: blobs[0]!.sha256,
+          claimToken: `${CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX}tok-exp-1`,
+          ttlSeconds: CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS / 1000,
+        },
+        SIGNING_KEY,
+      );
+      const failRes = await ctx.app.request('/api/cloud-docs/cdoc_timeout_item/auto-summary/fail', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${DAEMON_TOKEN}`, [SERVER_ID_HEADER]: 'srv-1' },
+        body: JSON.stringify({ contentSha256: blobs[0]!.sha256, summaryToken: failTok, reason: 'timeout' }),
+      });
+      expect(failRes.status).toBe(200);
+      expect(rowToCloudDocItem(ctx.docs.get('cdoc_timeout_item')!, baseNow + 920_000)).toMatchObject({
+        aiSummaryPending: false,
+        aiSummaryError: 'timeout',
+      });
+    } finally {
+      releaseStep?.();
+      await Promise.allSettled(daemonPromises);
+      vi.useRealTimers();
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('P0#3: supports bidirectional rolling upgrade with baseline 7699a5fe5 pods (new->old pg_notify and old->new writeback)', async () => {
+    const ctx = createFakeCloudDocsSummaryDb({ sharedHost: true });
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const w1 = await storage.write('owner-1/roll_1', Buffer.from('# Rolling 1\nOld pod only holds daemon.', 'utf8'));
+      const w2 = await storage.write('owner-1/roll_2', Buffer.from('# Rolling 2\nOld pod dispatches to new pod.', 'utf8'));
+      ctx.docs.set('cdoc_roll_1', makeDocRow({
+        id: 'cdoc_roll_1',
+        name: 'roll1.md',
+        storage_key: 'owner-1/roll_1',
+        content_sha256: w1.sha256,
+        size_bytes: w1.sizeBytes,
+        ai_summary: 'Immediate rule summary',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      ctx.docs.set('cdoc_roll_2', makeDocRow({
+        id: 'cdoc_roll_2',
+        name: 'roll2.md',
+        storage_key: 'owner-1/roll_2',
+        content_sha256: w2.sha256,
+        size_bytes: w2.sizeBytes,
+        ai_summary: 'Immediate rule summary',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      // 1. Direction A (New Pod -> Old Pod 7699a5fe5 holding user's only daemon):
+      // Simulate baseline 7699a5fe5 pod receiver: ignores notification.claimToken, attempts plain-UUID DB claim (no expectedClaimToken!), sends WS without V2 ACK.
+      WsBridge.disposeAll();
+      const oldPodFrames: string[] = [];
+      const baselineNotifyHandler = async (payloadRaw: string) => {
+        const note = JSON.parse(payloadRaw) as { docId: string; userId: string; contentSha256: string };
+        // Exact 7699a5fe5 claimCloudDocAutoSummaryDispatch call: NO expectedClaimToken!
+        const claimedByOldPod = await claimCloudDocAutoSummaryDispatch(ctx.db, {
+          docId: note.docId,
+          userId: note.userId,
+          contentSha256: note.contentSha256,
+          claimToken: 'old-baseline-uuid-1',
+        });
+        if (claimedByOldPod) {
+          oldPodFrames.push(note.docId);
+        }
+      };
+
+      const fakeNotifyDb = {
+        queryOne: ctx.db.queryOne.bind(ctx.db),
+        query: async (sql: string, queryParams: unknown[] = []) => {
+          if (sql.includes('SELECT pg_notify') && String(queryParams[0]) === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL) {
+            await baselineNotifyHandler(String(queryParams[1]));
+            return [];
+          }
+          return ctx.db.query(sql, queryParams);
+        },
+        execute: ctx.db.execute.bind(ctx.db),
+        exec: ctx.db.exec.bind(ctx.db),
+      } as unknown as Database;
+
+      scheduleCloudDocAutoSummary({
+        db: fakeNotifyDb,
+        userId: 'owner-1',
+        docId: 'cdoc_roll_1',
+        name: 'roll1.md',
+        ext: '.md',
+        contentSha256: w1.sha256,
+        bytes: Buffer.from('# Rolling 1\nOld pod only holds daemon.', 'utf8'),
+        aiSummarySource: 'auto',
+        jwtSigningKey: SIGNING_KEY,
+        findBridge: () => undefined, // New Pod has no local daemon
+        rebalancer: {
+          isPgListening: () => true,
+          publishCloudDocAutoSummaryDispatch: (dbArg, input) =>
+            new DaemonPodRebalancer({ podId: () => 'pod-new' }).publishCloudDocAutoSummaryDispatch(dbArg, input),
+        },
+      });
+      await vi.waitFor(() => expect(oldPodFrames).toEqual(['cdoc_roll_1']));
+
+      // 2. Direction B (Old Pod 7699a5fe5 claimed with plain UUID & minted summaryToken WITHOUT claimToken -> New Pod /auto-summary writeback):
+      const claimedOld = await claimCloudDocAutoSummaryDispatch(ctx.db, {
+        docId: 'cdoc_roll_2',
+        userId: 'owner-1',
+        contentSha256: w2.sha256,
+        claimToken: 'old-baseline-uuid-2',
+      });
+      expect(claimedOld).not.toBeNull();
+      const oldPodJwtWithoutClaimToken = signJwt(
+        {
+          scope: 'cloud_doc_auto_summary',
+          docId: 'cdoc_roll_2',
+          sub: 'owner-1',
+          serverId: 'srv-1',
+          contentSha256: w2.sha256,
+        },
+        SIGNING_KEY,
+        300,
+      );
+      const writebackRes = await ctx.app.request('/api/cloud-docs/cdoc_roll_2/auto-summary', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${DAEMON_TOKEN}`,
+          [SERVER_ID_HEADER]: 'srv-1',
+        },
+        body: JSON.stringify({
+          contentSha256: w2.sha256,
+          aiSummary: 'Summary completed on old pod dispatch',
+          summaryToken: oldPodJwtWithoutClaimToken,
+        }),
+      });
+      expect(writebackRes.status).toBe(200);
+      expect(await writebackRes.json()).toMatchObject({ ok: true, updated: true });
+      expect(ctx.docs.get('cdoc_roll_2')!.ai_summary).toBe('Summary completed on old pod dispatch');
+
+      // Meanwhile an active v2 claim on cdoc_roll_2 (after edit) MUST still reject an old-pod legacy JWT lacking claimToken!
+      const w2v2 = await storage.write('owner-1/roll_2_v2', Buffer.from('# Rolling 2 v2', 'utf8'));
+      const row2 = ctx.docs.get('cdoc_roll_2')!;
+      row2.content_sha256 = w2v2.sha256;
+      row2.ai_summary = '';
+      row2.ai_summary_content_sha256 = null;
+      await claimCloudDocAutoSummaryDispatch(ctx.db, {
+        docId: 'cdoc_roll_2',
+        userId: 'owner-1',
+        contentSha256: w2v2.sha256,
+        claimToken: `${CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX}new-active-claim`,
+      });
+      const legacyVsV2Jwt = signJwt(
+        {
+          scope: 'cloud_doc_auto_summary',
+          docId: 'cdoc_roll_2',
+          sub: 'owner-1',
+          serverId: 'srv-1',
+          contentSha256: w2v2.sha256,
+        },
+        SIGNING_KEY,
+        300,
+      );
+      const blockedRes = await ctx.app.request('/api/cloud-docs/cdoc_roll_2/auto-summary', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${DAEMON_TOKEN}`,
+          [SERVER_ID_HEADER]: 'srv-1',
+        },
+        body: JSON.stringify({
+          contentSha256: w2v2.sha256,
+          aiSummary: 'Must not clobber v2 active claim',
+          summaryToken: legacyVsV2Jwt,
+        }),
+      });
+      expect(blockedRes.status).toBe(200);
+      expect(await blockedRes.json()).toMatchObject({ ok: true, updated: false });
+      expect(row2.ai_summary_claim_token).toBe(`${CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX}new-active-claim`);
     } finally {
       WsBridge.disposeAll();
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });

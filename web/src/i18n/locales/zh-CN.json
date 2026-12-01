@@ -6044,7 +6044,10 @@
       "folder_truncated_suffix": "仍有剩余文档，再次点击可继续",
       "folder_all_unchanged": "全部 {{count}} 篇文档摘要均已是最新，无需重复生成",
       "folder_none_eligible": "没有可生成摘要的文档",
-      "model_unavailable": "未配置压缩模型且没有可用的在线节点"
+      "model_unavailable": "未配置压缩模型且没有可用的在线节点",
+      "doc_timeout": "AI 摘要生成超时，请重试",
+      "doc_failed": "AI 摘要生成失败，请重试",
+      "queue_full": "在线节点摘要队列已满，请稍后再试"
     }
   },
   "mobile_gesture": {

@@ -6044,7 +6044,10 @@
       "folder_truncated_suffix": "quedan más documentos; haz clic de nuevo para continuar",
       "folder_all_unchanged": "Los {{count}} documentos ya tienen su resumen de IA actualizado",
       "folder_none_eligible": "No hay documentos aptos para generar resúmenes",
-      "model_unavailable": "No hay ningún modelo de compresión configurado ni nodos en línea disponibles"
+      "model_unavailable": "No hay ningún modelo de compresión configurado ni nodos en línea disponibles",
+      "doc_timeout": "La generación del resumen de IA agotó el tiempo de espera; inténtalo de nuevo",
+      "doc_failed": "Error al generar el resumen de IA; inténtalo de nuevo",
+      "queue_full": "La cola de resúmenes del nodo en línea está llena; inténtalo de nuevo en unos momentos"
     }
   },
   "mobile_gesture": {

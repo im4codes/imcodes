@@ -1402,7 +1402,7 @@ export function CloudDocsPanel({
   // Bounded schedule: fast initial checks over 60s, then low-frequency 30s polls up to 15m (matching claim lease / max model timeout).
   const QUEUED_SUMMARY_POLL_DELAYS_MS = [2_000, 3_000, 5_000, 5_000, 10_000, 15_000, 20_000] as const;
   const QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS = 30_000;
-  const QUEUED_SUMMARY_POLL_MAX_ATTEMPTS = QUEUED_SUMMARY_POLL_DELAYS_MS.length + 28;
+  const QUEUED_SUMMARY_POLL_MAX_ATTEMPTS = QUEUED_SUMMARY_POLL_DELAYS_MS.length + 118;
 
   const scheduleQueuedSummaryRefresh = useCallback((docIds: readonly string[]) => {
     const byId = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
@@ -1417,8 +1417,15 @@ export function CloudDocsPanel({
 
     const scheduleNext = () => {
       const idx = queuedSummaryPollAttemptRef.current;
-      if (idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS || pendingSummaryDocsRef.current.size === 0) {
+      if (pendingSummaryDocsRef.current.size === 0) {
+        return;
+      }
+      if (idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS) {
         pendingSummaryDocsRef.current.clear();
+        setSummaryNotice({
+          kind: 'error',
+          text: t('cloud_docs.ai_summary.doc_timeout', 'AI summary generation timed out — please try again'),
+        });
         return;
       }
       const delayMs = idx < QUEUED_SUMMARY_POLL_DELAYS_MS.length
@@ -1434,7 +1441,12 @@ export function CloudDocsPanel({
             const freshById = new Map(freshDocs.map((d) => [d.id, d]));
             for (const [pendingId, baseline] of [...pendingSummaryDocsRef.current.entries()]) {
               const doc = freshById.get(pendingId);
-              if (!doc) continue;
+              if (!doc) {
+                if (pendingId !== '__folder_batch__') {
+                  pendingSummaryDocsRef.current.delete(pendingId);
+                }
+                continue;
+              }
               const nextSummary = doc.aiSummary ?? '';
               const isResolved = doc.aiSummaryUpToDate !== undefined
                 ? (doc.aiSummaryUpToDate && nextSummary.trim().length > 0)
@@ -1446,6 +1458,22 @@ export function CloudDocsPanel({
                   if (prev.aiSummary !== prev.initialAiSummary) return prev;
                   return { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary };
                 });
+                continue;
+              }
+              if (doc.aiSummaryError === 'timeout') {
+                pendingSummaryDocsRef.current.delete(pendingId);
+                setSummaryNotice({
+                  kind: 'error',
+                  text: t('cloud_docs.ai_summary.doc_timeout', 'AI summary generation timed out — please try again'),
+                });
+              } else if (doc.aiSummaryError === 'failed') {
+                pendingSummaryDocsRef.current.delete(pendingId);
+                setSummaryNotice({
+                  kind: 'error',
+                  text: t('cloud_docs.ai_summary.doc_failed', 'AI summary generation failed — please try again'),
+                });
+              } else if (doc.aiSummaryPending === false) {
+                pendingSummaryDocsRef.current.delete(pendingId);
               }
             }
           }
@@ -1457,7 +1485,7 @@ export function CloudDocsPanel({
     };
 
     scheduleNext();
-  }, [refreshData]);
+  }, [refreshData, t]);
 
   const handleSummaryActionError = useCallback((err: unknown) => {
     const rawMsg = err instanceof Error ? err.message : String(err);
@@ -1466,6 +1494,13 @@ export function CloudDocsPanel({
       setSummaryNotice({
         kind: 'error',
         text: t('cloud_docs.ai_summary.model_unavailable', 'No compression model configured and no online node available'),
+      });
+      return;
+    }
+    if (rawMsg.includes('summary_queue_full') || bodyText.includes('summary_queue_full')) {
+      setSummaryNotice({
+        kind: 'error',
+        text: t('cloud_docs.ai_summary.queue_full', 'Online node summary queue is full — please try again shortly'),
       });
       return;
     }

@@ -21,6 +21,7 @@ import type {
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
   CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
+  CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
   CLOUD_DOCS_RECENT_MAX_LIMIT,
   buildRecentDocumentSourceKey,
@@ -79,9 +80,28 @@ export interface CloudDocRow {
   ai_summary_claimed_sha256?: string | null;
   ai_summary_claimed_at?: number | string;
   ai_summary_claim_token?: string | null;
+  ai_summary_error?: string | null;
   created_at: number | string;
   updated_at: number | string;
   last_opened_at: number | string | null;
+}
+
+export function isCloudDocSummaryClaimActive(
+  doc: {
+    content_sha256?: string | null;
+    ai_summary_claimed_sha256?: string | null;
+    ai_summary_claimed_at?: number | string | null;
+    ai_summary_claim_token?: string | null;
+  },
+  now = Date.now(),
+  leaseMs = CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
+): boolean {
+  const contentSha = typeof doc.content_sha256 === 'string' ? doc.content_sha256.trim() : '';
+  const claimedSha = typeof doc.ai_summary_claimed_sha256 === 'string' ? doc.ai_summary_claimed_sha256.trim() : '';
+  const claimToken = typeof doc.ai_summary_claim_token === 'string' ? doc.ai_summary_claim_token.trim() : '';
+  if (!contentSha || !claimedSha || claimedSha !== contentSha || !claimToken) return false;
+  const claimedAt = toNum(doc.ai_summary_claimed_at);
+  return claimedAt >= now - Math.max(1_000, leaseMs);
 }
 
 /**
@@ -228,7 +248,12 @@ export function rowToCloudDocFolder(row: CloudDocFolderRow): CloudDocFolder {
   };
 }
 
-export function rowToCloudDocItem(row: CloudDocRow): CloudDocItem {
+export function rowToCloudDocItem(row: CloudDocRow, now = Date.now()): CloudDocItem {
+  const upToDate = isCloudDocSummaryUpToDate(row);
+  const pending = !upToDate && isCloudDocSummaryClaimActive(row, now);
+  const rawErr = row.ai_summary_error === 'timeout' || row.ai_summary_error === 'failed'
+    ? row.ai_summary_error
+    : null;
   return {
     id: row.id,
     userId: row.user_id,
@@ -241,7 +266,9 @@ export function rowToCloudDocItem(row: CloudDocRow): CloudDocItem {
     aiIndexMode: normalizeCloudDocAiIndexMode(row.ai_index_mode),
     aiSummary: typeof row.ai_summary === 'string' ? row.ai_summary : '',
     aiSummarySource: normalizeCloudDocAiSummarySource(row.ai_summary_source),
-    aiSummaryUpToDate: isCloudDocSummaryUpToDate(row),
+    aiSummaryUpToDate: upToDate,
+    aiSummaryPending: pending,
+    aiSummaryError: !upToDate && !pending ? rawErr : null,
     createdAt: toNum(row.created_at),
     updatedAt: toNum(row.updated_at),
     lastOpenedAt: row.last_opened_at !== null && row.last_opened_at !== undefined
@@ -628,6 +655,7 @@ export async function listCloudDocRows(
   return db.query<CloudDocRow>(
     `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
             storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+            ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
             created_at, updated_at, last_opened_at
      FROM cloud_docs
      WHERE user_id = $1
@@ -666,7 +694,7 @@ export async function getCloudDocById(
       `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
               storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
               ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
-              ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+              ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
               created_at, updated_at, last_opened_at
        FROM cloud_docs
        WHERE id = $1 AND user_id = $2`,
@@ -677,7 +705,7 @@ export async function getCloudDocById(
     `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
             storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
             ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
-            ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+            ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
             created_at, updated_at, last_opened_at
      FROM cloud_docs
      WHERE id = $1`,
@@ -834,6 +862,7 @@ export async function updateCloudDocMetadata(
     pushSet('ai_summary_source', normalizeCloudDocAiSummarySource(params.aiSummarySource ?? 'manual'));
     assignments.push(
       `ai_summary_content_sha256 = CASE WHEN $${summaryIdx} <> '' THEN content_sha256 ELSE NULL END`,
+      cleanSummary ? 'ai_summary_error = NULL' : "ai_summary_error = 'cleared'",
     );
   }
   if (params.aiSummary !== undefined || params.aiSummarySource !== undefined) {
@@ -862,7 +891,9 @@ export async function updateCloudDocMetadata(
      SET ${assignments.join(', ')}
      WHERE ${whereClause}
      RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-       storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at`,
+       storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+       ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
+       created_at, updated_at, last_opened_at`,
     values,
   );
 }
@@ -881,6 +912,7 @@ function appendCommitAutoAiSummaryAssignments(
   );
   assignments.push(
     `ai_summary_content_sha256 = CASE WHEN ai_summary_source = 'auto' AND content_sha256 IS DISTINCT FROM $3 THEN NULL ELSE ai_summary_content_sha256 END`,
+    `ai_summary_error = CASE WHEN content_sha256 IS DISTINCT FROM $3 THEN NULL ELSE ai_summary_error END`,
   );
 }
 
@@ -2425,20 +2457,23 @@ export async function claimCloudDocAutoSummaryDispatch(
     leaseMs?: number;
     now?: number;
     allowManualOverride?: boolean;
+    ignoreClearedError?: boolean;
   },
 ): Promise<CloudDocRow | null> {
   const now = params.now ?? Date.now();
   const expireBefore = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
   const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
+  const clearedClause = params.ignoreClearedError ? '' : "\n        AND ai_summary_error IS DISTINCT FROM 'cleared'";
   if (params.expectedClaimToken) {
     // Handoff CAS: atomically rotate expectedClaimToken -> claimToken so exactly one pod wins and revoked/expired generations fail closed.
     return db.queryOne<CloudDocRow>(
       `UPDATE cloud_docs
           SET ai_summary_claimed_at = $4,
-              ai_summary_claim_token = $7
+              ai_summary_claim_token = $7,
+              ai_summary_error = NULL
         WHERE id = $1
           AND user_id = $2
-          AND content_sha256 = $3${sourceClause}
+          AND content_sha256 = $3${sourceClause}${clearedClause}
           AND (
             COALESCE(BTRIM(ai_summary), '') = ''
             OR ai_summary_content_sha256 IS DISTINCT FROM $3
@@ -2449,7 +2484,7 @@ export async function claimCloudDocAutoSummaryDispatch(
         RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
           storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
           ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
-          ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+          ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
           created_at, updated_at, last_opened_at`,
       [params.docId, params.userId, params.contentSha256, now, expireBefore, params.expectedClaimToken, params.claimToken],
     );
@@ -2458,10 +2493,11 @@ export async function claimCloudDocAutoSummaryDispatch(
     `UPDATE cloud_docs
         SET ai_summary_claimed_sha256 = $3,
             ai_summary_claimed_at = $4,
-            ai_summary_claim_token = $6
+            ai_summary_claim_token = $6,
+            ai_summary_error = NULL
       WHERE id = $1
         AND user_id = $2
-        AND content_sha256 = $3${sourceClause}
+        AND content_sha256 = $3${sourceClause}${clearedClause}
         AND (
           COALESCE(BTRIM(ai_summary), '') = ''
           OR ai_summary_content_sha256 IS DISTINCT FROM $3
@@ -2473,9 +2509,46 @@ export async function claimCloudDocAutoSummaryDispatch(
       RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
         storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
         ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
-        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
         created_at, updated_at, last_opened_at`,
     [params.docId, params.userId, params.contentSha256, now, expireBefore, params.claimToken],
+  );
+}
+
+async function queryRefreshOrStartCloudDocSummaryClaim(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    contentSha256: string;
+    claimToken: string;
+    leaseMs?: number;
+    now?: number;
+    allowManualOverride?: boolean;
+  },
+): Promise<CloudDocRow | null> {
+  const now = params.now ?? Date.now();
+  const validSince = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
+  const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
+  return db.queryOne<CloudDocRow>(
+    `UPDATE cloud_docs
+        SET ai_summary_claimed_at = $4
+      WHERE id = $1
+        AND user_id = $2
+        AND content_sha256 = $3${sourceClause}
+        AND (
+          COALESCE(BTRIM(ai_summary), '') = ''
+          OR ai_summary_content_sha256 IS DISTINCT FROM $3
+        )
+        AND ai_summary_claimed_sha256 = $3
+        AND ai_summary_claim_token = $5
+        AND ai_summary_claimed_at >= $6
+      RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+        storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
+        ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
+        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
+        created_at, updated_at, last_opened_at`,
+    [params.docId, params.userId, params.contentSha256, now, params.claimToken, validSince],
   );
 }
 
@@ -2491,24 +2564,49 @@ export async function refreshCloudDocAutoSummaryDispatchClaim(
     allowManualOverride?: boolean;
   },
 ): Promise<boolean> {
-  const now = params.now ?? Date.now();
-  const validSince = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
-  const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
+  const row = await queryRefreshOrStartCloudDocSummaryClaim(db, params);
+  return Boolean(row?.id);
+}
+
+/** Atomically verifies active claim + current SHA + unverified state when a queued daemon slot begins model execution. */
+export async function startCloudDocAutoSummaryExecution(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    contentSha256: string;
+    claimToken: string;
+    leaseMs?: number;
+    now?: number;
+    allowManualOverride?: boolean;
+  },
+): Promise<CloudDocRow | null> {
+  return queryRefreshOrStartCloudDocSummaryClaim(db, params);
+}
+
+export async function failCloudDocAutoSummaryDispatchClaim(
+  db: Database,
+  params: {
+    docId: string;
+    userId: string;
+    contentSha256: string;
+    claimToken: string;
+    reason: 'timeout' | 'failed';
+  },
+): Promise<boolean> {
   const row = await db.queryOne<{ id: string }>(
     `UPDATE cloud_docs
-        SET ai_summary_claimed_at = $4
+        SET ai_summary_claimed_sha256 = NULL,
+            ai_summary_claimed_at = 0,
+            ai_summary_claim_token = NULL,
+            ai_summary_error = $4
       WHERE id = $1
         AND user_id = $2
-        AND content_sha256 = $3${sourceClause}
-        AND (
-          COALESCE(BTRIM(ai_summary), '') = ''
-          OR ai_summary_content_sha256 IS DISTINCT FROM $3
-        )
+        AND content_sha256 = $3
         AND ai_summary_claimed_sha256 = $3
         AND ai_summary_claim_token = $5
-        AND ai_summary_claimed_at >= $6
       RETURNING id`,
-    [params.docId, params.userId, params.contentSha256, now, params.claimToken, validSince],
+    [params.docId, params.userId, params.contentSha256, params.reason, params.claimToken],
   );
   return Boolean(row?.id);
 }
@@ -2544,6 +2642,7 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
     aiSummary: string;
     allowManualOverride?: boolean;
     claimToken?: string;
+    hasLegacySignedSummaryToken?: boolean;
     now?: number;
     leaseMs?: number;
   },
@@ -2562,15 +2661,23 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
     }
     values.push(params.claimToken);
     conditions.push('ai_summary_claimed_sha256 = $4', `ai_summary_claim_token = $${values.length}`);
+  } else if (params.hasLegacySignedSummaryToken) {
+    // Baseline-pod signed callback (without claimToken): allow legacy baseline claims (plain UUID) or non-cleared unverified rows while protecting active v2 claims and same-SHA verified summaries.
+    conditions.push(
+      "ai_summary_source = 'auto'",
+      "(COALESCE(BTRIM(ai_summary), '') = '' OR ai_summary_content_sha256 IS DISTINCT FROM $4)",
+      `((ai_summary_claim_token IS NULL AND ai_summary_error IS DISTINCT FROM 'cleared') OR (ai_summary_claimed_sha256 = $4 AND ai_summary_claim_token NOT LIKE '${CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX}%'))`,
+    );
   } else {
-    // Legacy callback without claimToken: only allow unverified 'auto' rows that have no active unexpired claim.
+    // Claimless callback without summaryToken: only allow non-cleared unverified 'auto' rows with no active unexpired claim.
     const now = params.now ?? Date.now();
     const expireBefore = now - Math.max(1_000, params.leaseMs ?? CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS);
     values.push(expireBefore);
     const expireIdx = values.length;
     conditions.push(
       "ai_summary_source = 'auto'",
-      "(ai_summary_claim_token IS NULL OR ai_summary_claimed_sha256 IS DISTINCT FROM $4 OR ai_summary_claimed_at < $" + expireIdx + ")",
+      "ai_summary_error IS DISTINCT FROM 'cleared'",
+      `(ai_summary_claim_token IS NULL OR ai_summary_claimed_sha256 IS DISTINCT FROM $4 OR ai_summary_claimed_at < $${expireIdx})`,
       "(COALESCE(BTRIM(ai_summary), '') = '' OR ai_summary_content_sha256 IS DISTINCT FROM $4)",
     );
   }
@@ -2581,12 +2688,13 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
             ai_summary_content_sha256 = content_sha256,
             ai_summary_claimed_sha256 = NULL,
             ai_summary_claimed_at = 0,
-            ai_summary_claim_token = NULL
+            ai_summary_claim_token = NULL,
+            ai_summary_error = NULL
       WHERE ${conditions.join('\n        AND ')}
       RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
         storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
         ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256,
-        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token,
+        ai_summary_claimed_sha256, ai_summary_claimed_at, ai_summary_claim_token, ai_summary_error,
         created_at, updated_at, last_opened_at`,
     values,
   );

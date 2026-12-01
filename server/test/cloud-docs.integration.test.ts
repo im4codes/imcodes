@@ -23,6 +23,7 @@ import {
   commitCloudDocContent,
   createCloudDocFolder,
   deleteCloudDocFolderTree,
+  failCloudDocAutoSummaryDispatchClaim,
   getCloudDocById,
   insertCloudDoc,
   listCloudDocSharesForTarget,
@@ -30,6 +31,8 @@ import {
   listSharedCloudItemsForUser,
   resolveCloudDocAccess,
   revokeCloudDocShare,
+  rowToCloudDocItem,
+  startCloudDocAutoSummaryExecution,
   touchCloudDocOpened,
   updateCloudDocAutoAiSummaryIfUnchanged,
   updateCloudDocMetadata,
@@ -1188,11 +1191,41 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
     });
     expect(afterPatchHandoff).toBeNull();
 
-    // Write verified auto summary directly and prove legacy callback without claimToken cannot overwrite same-SHA verified row
+    // Stale claimless callback after PATCH clear MUST also be rejected
+    const staleAfterPatchClear = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      expectedContentSha256: 'sha-handoff-v1',
+      aiSummary: 'Stale delayed write after clear',
+      now: t0 + 350,
+    });
+    expect(staleAfterPatchClear).toBeNull();
+
+    // Explicit re-claim with ignoreClearedError succeeds, commits verified summary, and blocks subsequent legacy overwrites
+    const reclaimed = await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      contentSha256: 'sha-handoff-v1',
+      claimToken: 'v2:tok-pg-4',
+      ignoreClearedError: true,
+      now: t0 + 360,
+    });
+    expect(reclaimed?.ai_summary_claim_token).toBe('v2:tok-pg-4');
+
+    const started = await startCloudDocAutoSummaryExecution(db, {
+      docId: 'cd-pg-handoff-1',
+      userId: uid,
+      contentSha256: 'sha-handoff-v1',
+      claimToken: 'v2:tok-pg-4',
+      now: t0 + 380,
+    });
+    expect(started?.id).toBe('cd-pg-handoff-1');
+
     const verified = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
       docId: 'cd-pg-handoff-1',
       userId: uid,
       expectedContentSha256: 'sha-handoff-v1',
+      claimToken: 'v2:tok-pg-4',
       aiSummary: 'Verified PG summary',
       now: t0 + 400,
     });
@@ -1206,5 +1239,77 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
       now: t0 + 500,
     });
     expect(legacyOverVerified).toBeNull();
+
+    // Rolling upgrade SQL matrix + failCloudDocAutoSummaryDispatchClaim in real PG18:
+    await insertCloudDoc(db, {
+      id: 'cd-pg-rolling-1',
+      userId: uid,
+      folderId: null,
+      name: 'rolling.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 16,
+      contentSha256: 'sha-roll-v1',
+      storageKey: 'u-pg-handoff-1/cd-pg-rolling-1/v1',
+    });
+    // Baseline plain UUID claim + signed legacy writeback succeeds
+    await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-rolling-1',
+      userId: uid,
+      contentSha256: 'sha-roll-v1',
+      claimToken: 'plain-baseline-uuid',
+      now: t0 + 600,
+    });
+    const baselineCommit = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-rolling-1',
+      userId: uid,
+      expectedContentSha256: 'sha-roll-v1',
+      aiSummary: 'Baseline pod summary',
+      hasLegacySignedSummaryToken: true,
+      now: t0 + 610,
+    });
+    expect(baselineCommit?.ai_summary).toBe('Baseline pod summary');
+
+    // Active v2 claim -> failCloudDocAutoSummaryDispatchClaim sets ai_summary_error = 'timeout' -> rowToCloudDocItem reports authoritative timeout
+    await insertCloudDoc(db, {
+      id: 'cd-pg-fail-1',
+      userId: uid,
+      folderId: null,
+      name: 'fail.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 16,
+      contentSha256: 'sha-fail-v1',
+      storageKey: 'u-pg-handoff-1/cd-pg-fail-1/v1',
+    });
+    await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-fail-1',
+      userId: uid,
+      contentSha256: 'sha-fail-v1',
+      claimToken: 'v2:fail-tok-1',
+      now: t0 + 700,
+    });
+    // Legacy signed token must NOT overwrite an active v2 claim
+    expect(await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-fail-1',
+      userId: uid,
+      expectedContentSha256: 'sha-fail-v1',
+      aiSummary: 'Cannot steal v2 claim',
+      hasLegacySignedSummaryToken: true,
+      now: t0 + 710,
+    })).toBeNull();
+
+    expect(await failCloudDocAutoSummaryDispatchClaim(db, {
+      docId: 'cd-pg-fail-1',
+      userId: uid,
+      contentSha256: 'sha-fail-v1',
+      claimToken: 'v2:fail-tok-1',
+      reason: 'timeout',
+    })).toBe(true);
+    const failedRow = await getCloudDocById(db, 'cd-pg-fail-1', uid);
+    expect(rowToCloudDocItem(failedRow!, t0 + 720)).toMatchObject({
+      aiSummaryPending: false,
+      aiSummaryError: 'timeout',
+    });
   });
 });
