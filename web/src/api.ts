@@ -225,6 +225,7 @@ export function clearApiKey(): void {
 
 export function resetRefreshStateForTesting(): void {
   refreshPromise = null;
+  _inLockRefreshPromise = null;
   _lastRefreshFailure = null;
   _refreshRetryAt = 0;
   _crossTabRefreshLocked = false;
@@ -232,11 +233,8 @@ export function resetRefreshStateForTesting(): void {
   _authCookieEpoch += 1;
   _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
   _authCookieQueue = Promise.resolve();
-  notifyCookieOpDoneWaiters();
-  _cookieOpDoneWaiters.clear();
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(AUTH_COOKIE_LEASE_KEY);
       localStorage.removeItem(AUTH_COOKIE_ACTIVE_USER_KEY);
     }
   } catch { /* ignore */ }
@@ -409,18 +407,11 @@ let _refreshRetryAt = 0;
 // + BroadcastChannel/storage wakeup fallback for legacy/test environments.
 let _authCookieQueue: Promise<unknown> = Promise.resolve();
 let _authCookieEpoch = 0;
+let _inLockRefreshPromise: Promise<boolean> | null = null;
 const AUTH_COOKIE_LOCK_NAME = 'imcodes-auth-cookie-mutex';
-const AUTH_COOKIE_LEASE_KEY = 'imcodes_auth_cookie_lock_v1';
 const AUTH_COOKIE_ACTIVE_USER_KEY = 'imcodes_cookie_active_user_v1';
 const AUTH_COOKIE_LEASE_MS = 15_000;
 let _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
-const _cookieOpDoneWaiters = new Set<() => void>();
-
-function notifyCookieOpDoneWaiters(): void {
-  for (const wake of [..._cookieOpDoneWaiters]) {
-    wake();
-  }
-}
 
 function readCookieActiveUserMarker(): { userId: string | null; tabId?: string } | null {
   try {
@@ -459,155 +450,49 @@ function dispatchAccountChangedWindowEvent(userId: string | null): void {
   }
 }
 
-async function withLocalStorageCookieLock<T>(fn: () => Promise<T>): Promise<T> {
-  if (typeof localStorage === 'undefined') {
-    throw new ApiError(503, 'auth_cookie_mutex_unavailable');
-  }
-  const startEpoch = _authCookieEpoch;
-  const token = `${_refreshTabId}-${Math.random().toString(36).slice(2)}`;
-  const waitMs = _authCookieLockWaitMs;
-  const deadline = Date.now() + waitMs;
-  let acquired = false;
-  while (true) {
-    if (_authCookieEpoch !== startEpoch) {
-      throw new ApiError(503, 'auth_cookie_mutex_aborted');
-    }
-    const now = Date.now();
-    let holderExpired = true;
-    let readFailed = false;
-    try {
-      const raw = localStorage.getItem(AUTH_COOKIE_LEASE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown } | null;
-        if (parsed && typeof parsed.expiresAt === 'number' && parsed.expiresAt > now) {
-          holderExpired = false;
-        }
-      }
-    } catch (err) {
-      // Corrupt lease values can be replaced, but storage access failures must fail closed.
-      if (!(err instanceof SyntaxError)) {
-        readFailed = true;
-      }
-    }
-    if (readFailed) {
-      throw new ApiError(503, 'auth_cookie_mutex_unavailable');
-    }
-    if (holderExpired) {
-      try {
-        localStorage.setItem(AUTH_COOKIE_LEASE_KEY, JSON.stringify({ owner: _refreshTabId, token, expiresAt: now + AUTH_COOKIE_LEASE_MS }));
-        const confirmed = JSON.parse(localStorage.getItem(AUTH_COOKIE_LEASE_KEY) ?? 'null') as { token?: unknown } | null;
-        if (confirmed?.token === token) {
-          acquired = true;
-          break;
-        }
-      } catch {
-        throw new ApiError(503, 'auth_cookie_mutex_unavailable');
-      }
-    }
-    if (Date.now() >= deadline) {
-      throw new ApiError(503, 'auth_cookie_mutex_busy');
-    }
-    await new Promise<void>((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        _cookieOpDoneWaiters.delete(finish);
-        if (typeof window !== 'undefined') {
-          window.removeEventListener('storage', onStorage);
-        }
-        clearTimeout(timer);
-        resolve();
-      };
-      const onStorage = (ev: StorageEvent) => {
-        if (ev.key === AUTH_COOKIE_LEASE_KEY || ev.key === AUTH_COOKIE_ACTIVE_USER_KEY) {
-          finish();
-        }
-      };
-      _cookieOpDoneWaiters.add(finish);
-      if (typeof window !== 'undefined') {
-        window.addEventListener('storage', onStorage);
-      }
-      const remainingMs = Math.max(1, deadline - Date.now());
-      const timer = setTimeout(finish, Math.min(30, remainingMs));
-    });
-  }
-  if (!acquired) {
-    throw new ApiError(503, 'auth_cookie_mutex_busy');
-  }
-  const renewTimer = setInterval(() => {
-    if (_authCookieEpoch !== startEpoch) return;
-    try {
-      const raw = localStorage.getItem(AUTH_COOKIE_LEASE_KEY);
-      const parsed = raw ? (JSON.parse(raw) as { token?: unknown } | null) : null;
-      if (parsed?.token === token) {
-        localStorage.setItem(
-          AUTH_COOKIE_LEASE_KEY,
-          JSON.stringify({ owner: _refreshTabId, token, expiresAt: Date.now() + AUTH_COOKIE_LEASE_MS }),
-        );
-      }
-    } catch { /* best-effort lease renewal */ }
-  }, Math.max(1000, Math.floor(AUTH_COOKIE_LEASE_MS / 3)));
-  try {
-    return await fn();
-  } finally {
-    clearInterval(renewTimer);
-    if (_authCookieEpoch === startEpoch) {
-      try {
-        const raw = localStorage.getItem(AUTH_COOKIE_LEASE_KEY);
-        const parsed = raw ? (JSON.parse(raw) as { token?: unknown } | null) : null;
-        if (parsed?.token === token) {
-          localStorage.removeItem(AUTH_COOKIE_LEASE_KEY);
-        }
-      } catch { /* ignore */ }
-      publishRefreshMessage({ type: 'cookie-op-done', owner: _refreshTabId });
-    }
-  }
-}
-
 async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
   if (typeof window === 'undefined' || _apiKey) {
     return fn();
   }
-  if (typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function') {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    let acquired = false;
-    let timedOut = false;
-    const timer = controller
-      ? setTimeout(() => {
-          if (!acquired) {
-            timedOut = true;
-            controller.abort();
-          }
-        }, _authCookieLockWaitMs)
-      : null;
-    try {
-      return await (navigator.locks.request as (
-        name: string,
-        options: { signal?: AbortSignal },
-        callback: () => Promise<T>,
-      ) => Promise<T>)(
-        AUTH_COOKIE_LOCK_NAME,
-        controller ? { signal: controller.signal } : {},
-        () => {
-          if (timedOut) {
-            throw new ApiError(503, 'auth_cookie_mutex_busy');
-          }
-          acquired = true;
-          if (timer !== null) clearTimeout(timer);
-          return fn();
-        },
-      );
-    } catch (err) {
-      if (timedOut || (err instanceof DOMException && err.name === 'AbortError')) {
-        throw new ApiError(503, 'auth_cookie_mutex_busy');
-      }
-      throw err;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+  if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
+    throw new ApiError(503, 'auth_cookie_mutex_unavailable');
   }
-  return withLocalStorageCookieLock(fn);
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let acquired = false;
+  let timedOut = false;
+  const timer = controller
+    ? setTimeout(() => {
+        if (!acquired) {
+          timedOut = true;
+          controller.abort();
+        }
+      }, _authCookieLockWaitMs)
+    : null;
+  try {
+    return await (navigator.locks.request as (
+      name: string,
+      options: { signal?: AbortSignal },
+      callback: () => Promise<T>,
+    ) => Promise<T>)(
+      AUTH_COOKIE_LOCK_NAME,
+      controller ? { signal: controller.signal } : {},
+      () => {
+        if (timedOut) {
+          throw new ApiError(503, 'auth_cookie_mutex_busy');
+        }
+        acquired = true;
+        if (timer !== null) clearTimeout(timer);
+        return fn();
+      },
+    );
+  } catch (err) {
+    if (timedOut || (err instanceof DOMException && err.name === 'AbortError')) {
+      throw new ApiError(503, 'auth_cookie_mutex_busy');
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 function enqueueAuthCookieOp<T>(fn: () => Promise<T>): Promise<T> {
@@ -628,10 +513,6 @@ const _crossTabRefreshWaiters = new Set<(ok: boolean) => void>();
 _refreshChannel?.addEventListener('message', (e) => {
   const message = e.data as { type?: unknown; owner?: unknown; startedAt?: unknown; ok?: unknown; userId?: unknown } | string;
   const type = typeof message === 'string' ? message : message?.type;
-  if (type === 'cookie-op-done') {
-    notifyCookieOpDoneWaiters();
-    return;
-  }
   if (type === 'refresh-start') {
     if (typeof message !== 'string' && message.owner === _refreshTabId) return;
     _crossTabRefreshLocked = true;
@@ -649,7 +530,6 @@ _refreshChannel?.addEventListener('message', (e) => {
   }
   if (type === 'account-changed') {
     if (typeof message !== 'string' && message.owner === _refreshTabId) return;
-    notifyCookieOpDoneWaiters();
     dispatchAccountChangedWindowEvent(
       typeof message !== 'string' ? (typeof message.userId === 'string' ? message.userId : null) : null,
     );
@@ -828,6 +708,21 @@ export async function refreshSession(): Promise<boolean> {
     refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
   }
   return refreshPromise;
+}
+
+/**
+ * Resolve refresh for an apiFetch 401/CSRF retry.
+ * Callers already inside `enqueueAuthCookieOp` (`heldLock=true`) MUST never await an
+ * externally queued `refreshPromise` (which waits behind this very lock) or the queue deadlocks.
+ */
+function triggerRefreshForFetch(heldLock: boolean): Promise<boolean> {
+  if (heldLock) {
+    if (!_inLockRefreshPromise) {
+      _inLockRefreshPromise = performSingleRefreshHttp().finally(() => { _inLockRefreshPromise = null; });
+    }
+    return _inLockRefreshPromise;
+  }
+  return refreshSession();
 }
 
 /**
@@ -1502,12 +1397,10 @@ async function apiFetchInner<T = unknown>(
     for (let attempt = 0; attempt < 2; attempt++) {
       throwIfAborted(opts.signal);
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
-      if (!refreshPromise) {
-        refreshPromise = (internalOpts.heldAuthCookieQueue ? performSingleRefreshHttp() : doRefresh()).finally(() => { refreshPromise = null; });
-      }
+      const refreshAttemptPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
       let ok: boolean;
       try {
-        ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
+        ok = await waitForPromiseWithSignal(refreshAttemptPromise, opts.signal);
       } catch (err) {
         if (opts.signal?.aborted) throw err;
         if (err instanceof ApiError && err.status === 409) throw err;
@@ -1609,13 +1502,9 @@ async function apiFetchInner<T = unknown>(
         if (opts.expectedUserId === undefined) {
           assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
         }
-        if (!refreshPromise) {
-          refreshPromise = (
-            internalOpts.heldAuthCookieQueue ? performSingleRefreshHttp() : doRefresh()
-          ).finally(() => { refreshPromise = null; });
-        }
+        const csrfRefreshPromise = triggerRefreshForFetch(Boolean(internalOpts.heldAuthCookieQueue));
         try {
-          const ok = await waitForPromiseWithSignal(refreshPromise, opts.signal);
+          const ok = await waitForPromiseWithSignal(csrfRefreshPromise, opts.signal);
           throwIfAborted(opts.signal);
           if (opts.expectedUserId === undefined) {
             assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);

@@ -58,6 +58,15 @@ function createAuthTestApp() {
           : null;
       }
       if (s.startsWith('delete from auth_nonces') && s.includes('returning')) {
+        if (params.length === 4) {
+          const [nonce, userId, now, keyId] = params as [string, string, number, string];
+          const idx = nonces.findIndex(
+            (n) => n.nonce === nonce && n.user_id === userId && n.key_id === keyId && !n.used && n.expires_at > now,
+          );
+          if (idx === -1) return null;
+          const [row] = nonces.splice(idx, 1);
+          return { api_key: row.api_key, user_id: row.user_id, key_id: row.key_id };
+        }
         const [nonce, now] = params as [string, number];
         const row = nonces.find((n) => n.nonce === nonce && !n.used && n.expires_at > now);
         if (!row) return null;
@@ -252,9 +261,20 @@ describe('POST /api/auth/desktop/nonce & token-exchange & GitHub OAuth state', (
         `https://app.im.codes/api/auth/github/callback?code=code-1&state=${encodeURIComponent(stateJwt)}`,
         { headers: { Cookie: oauthCookie } },
       );
-      expect(cbRes.status).toBe(302);
-      const finalLoc = new URL(cbRes.headers.get('location')!, 'https://app.im.codes');
-      expect(finalLoc.searchParams.get('desktop_callback')).toBe(goodCb);
+      expect(cbRes.status).toBe(200);
+      const html = await cbRes.text();
+      const cfgMatch = /var cfg = (\{[\s\S]*?\});/.exec(html);
+      expect(cfgMatch).toBeTruthy();
+      const cfg = JSON.parse(cfgMatch![1]!) as { relayToken: string; exchangePath: string; redirectTo: string };
+      expect(new URL(cfg.redirectTo).searchParams.get('desktop_callback')).toBe(goodCb);
+      const exRes = await app.request(`https://app.im.codes${cfg.exchangePath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://app.im.codes' },
+        body: JSON.stringify({ relayToken: cfg.relayToken }),
+      });
+      expect(exRes.status).toBe(200);
+      const exJson = await exRes.json() as { ok: boolean; redirectTo: string };
+      expect(new URL(exJson.redirectTo).searchParams.get('desktop_callback')).toBe(goodCb);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -291,11 +311,27 @@ describe('POST /api/auth/desktop/nonce & token-exchange & GitHub OAuth state', (
         `https://app.im.codes/api/auth/google/callback?code=g-code-1&state=${encodeURIComponent(stateJwt)}`,
         { headers: { Cookie: oauthCookie } },
       );
-      expect(cbRes.status).toBe(302);
-      const finalLoc = new URL(cbRes.headers.get('location')!, 'https://app.im.codes');
-      expect(finalLoc.searchParams.get('desktop_callback')).toBe(goodCb);
+      expect(cbRes.status).toBe(200);
+      const getCookies = cbRes.headers.getSetCookie?.() ?? [cbRes.headers.get('set-cookie') ?? ''];
+      expect(getCookies.join('; ')).not.toContain('rcc_session');
+      const handoverHtml = await cbRes.text();
+      const cfgMatch = /var cfg = (\{[\s\S]*?\});/.exec(handoverHtml);
+      expect(cfgMatch).toBeTruthy();
+      const handoverCfg = JSON.parse(cfgMatch![1]!) as { relayToken: string; exchangePath: string; redirectTo: string };
+      expect(new URL(handoverCfg.redirectTo).searchParams.get('desktop_callback')).toBe(goodCb);
+      expect(handoverCfg.exchangePath).toBe('/api/auth/google/exchange');
 
-      const cookies = cbRes.headers.getSetCookie?.() ?? [cbRes.headers.get('set-cookie') ?? ''];
+      const exRes = await app.request(`https://app.im.codes${handoverCfg.exchangePath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: 'https://app.im.codes' },
+        body: JSON.stringify({ relayToken: handoverCfg.relayToken }),
+      });
+      expect(exRes.status).toBe(200);
+      const exJson = await exRes.json() as { ok: boolean; redirectTo: string };
+      expect(exJson.ok).toBe(true);
+      expect(new URL(exJson.redirectTo).searchParams.get('desktop_callback')).toBe(goodCb);
+
+      const cookies = exRes.headers.getSetCookie?.() ?? [exRes.headers.get('set-cookie') ?? ''];
       const joinedCookies = cookies.join('; ');
       const sessionPair = /rcc_session=([^;]+)/.exec(joinedCookies)?.[0];
       const csrfVal = /rcc_csrf=([^;]+)/.exec(joinedCookies)?.[1];

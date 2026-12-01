@@ -44,10 +44,13 @@ export async function preparePushNotificationsForAccountSwitch(
     const saved = target.userId
       ? await getSavedAccountCredentials(target.serverUrl, target.userId).catch(() => null)
       : null;
-    const bearerKey = options?.fromApiKey?.trim()
+    const sameUserFromKey = (!target.userId || target.userId === options?.fromUserId)
+      ? options?.fromApiKey?.trim()
+      : null;
+    const bearerKey = sameUserFromKey
       || target.apiKey?.trim()
       || saved?.apiKey?.trim()
-      || (await getAuthKey(target.serverUrl).catch(() => null))?.trim()
+      || (!target.userId ? (await getAuthKey(target.serverUrl).catch(() => null))?.trim() : null)
       || null;
 
     if (!bearerKey) {
@@ -90,6 +93,12 @@ export async function preparePushNotificationsForAccountSwitch(
     }
 
     await clearRegisteredPushTarget(target.serverUrl, target.userId ?? options?.fromUserId ?? null, target.token);
+    if (target.revokeKeyId) {
+      await fetch(`${target.serverUrl}/api/auth/user/me/keys/${encodeURIComponent(target.revokeKeyId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${bearerKey}` },
+      }).catch(() => {});
+    }
   }
 
   return { ok: true };

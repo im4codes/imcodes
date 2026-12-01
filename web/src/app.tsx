@@ -437,6 +437,11 @@ import {
 } from './biometric-auth-v3.js';
 import { preparePushNotificationsForAccountSwitch } from './push-account-switch.js';
 import {
+  getRegisteredPushTargets,
+  recordPendingPushUnregister,
+  type PendingPushUnregister,
+} from './push-token-registry.js';
+import {
   initPushNotifications,
   resetPushBadge,
   stopAndroidBackgroundPushOnLogout,
@@ -573,6 +578,59 @@ async function clearStoredAuthForServer(
   } else if (options?.clearActiveSession) {
     try { await clearActiveAccountSession(serverUrl); } catch { /* local revocation is best-effort */ }
   }
+}
+
+async function prepareNativeLogoutPushAndKeyRevocation(opts: {
+  serverUrl?: string | null;
+  activeUserId: string | null;
+  activeApiKey: string | null;
+}): Promise<{ failed: boolean; pendingItems: Array<Omit<PendingPushUnregister, 'updatedAt'>> }> {
+  const { serverUrl, activeUserId, activeApiKey } = opts;
+  let activeKeyId: string | null = null;
+  if (serverUrl && activeUserId) {
+    const saved = await getSavedAccountCredentials(serverUrl, activeUserId).catch(() => null);
+    activeKeyId = saved?.keyId ?? null;
+  }
+  if (!activeKeyId) {
+    activeKeyId = await getAuthKeyId(serverUrl).catch(() => null);
+  }
+
+  const pushTeardown = await preparePushNotificationsForAccountSwitch({
+    serverUrl,
+    fromUserId: activeUserId,
+    fromApiKey: activeApiKey,
+    requireConfirmed: true,
+  });
+
+  if (!pushTeardown.ok) {
+    const pendingItems: Array<Omit<PendingPushUnregister, 'updatedAt'>> = [];
+    if (serverUrl) {
+      const remaining = await getRegisteredPushTargets(serverUrl, activeUserId).catch(() => []);
+      for (const target of remaining) {
+        const retryKey = target.apiKey?.trim() || activeApiKey?.trim();
+        if (!retryKey) continue;
+        pendingItems.push({
+          serverUrl: target.serverUrl,
+          userId: target.userId ?? activeUserId,
+          token: target.token,
+          platform: target.platform,
+          apiKey: retryKey,
+          revokeKeyId: activeKeyId,
+        });
+      }
+    }
+    return { failed: true, pendingItems };
+  }
+
+  if (activeKeyId) {
+    try {
+      await apiFetch(`/api/auth/user/me/keys/${activeKeyId}`, {
+        method: 'DELETE',
+        ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
+      }).catch(() => {});
+    } catch { /* ignore */ }
+  }
+  return { failed: false, pendingItems: [] };
 }
 
 const DashboardPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DashboardPage.js')).then((m) => ({ default: m.DashboardPage })));
@@ -8937,31 +8995,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     authRef.current = null;
     try {
       if (isNative()) {
-        const activeKeyIdPromise = (
-          credentialServerUrl && activeUserId
-            ? getSavedAccountCredentials(credentialServerUrl, activeUserId).then((c) => c?.keyId ?? null).catch(() => null)
-            : Promise.resolve(null)
-        );
-        // Unregister server push token using active key BEFORE revoking that key on server.
-        await preparePushNotificationsForAccountSwitch({
+        const logoutPrep = await prepareNativeLogoutPushAndKeyRevocation({
           serverUrl: credentialServerUrl,
-          fromUserId: activeUserId,
-          fromApiKey: activeApiKey,
-          requireConfirmed: false,
-        }).catch(() => {});
-        try {
-          const keyId = (await activeKeyIdPromise) ?? (await getAuthKeyId(credentialServerUrl));
-          if (keyId) {
-            await apiFetch(`/api/auth/user/me/keys/${keyId}`, {
-              method: 'DELETE',
-              ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
-            }).catch(() => {});
-          }
-        } catch { /* ignore */ }
+          activeUserId,
+          activeApiKey,
+        });
+        if (logoutPrep.failed) {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+        }
         // Wait for any already-started auth attempt on this server to finish or abort,
-        // then clear active session + departing account slot inside the per-server lock.
+        // then record any pending push unregister and clear active session inside the per-server lock.
         await Promise.allSettled(staleAuthAttempts);
         await runWithServerAuthStorageLock(credentialServerUrl, async () => {
+          for (const item of logoutPrep.pendingItems) {
+            await recordPendingPushUnregister(item);
+          }
           await clearStoredAuthForServer(credentialServerUrl, activeUserId, { clearActiveSession: true });
         });
       } else {
@@ -8974,7 +9022,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       releaseCleanupGate();
     }
-  }, [auth?.baseUrl, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState]);
+  }, [auth?.baseUrl, holdAuthCredentialCleanupGate, nativeServerUrl, refreshSavedAccounts, resetVolatileSessionState, trans]);
 
   const handleSwitchAccount = useCallback(async (targetUserId: string) => {
     setAccountSwitchError(null);
@@ -9138,26 +9186,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     authRef.current = null;
     try {
       if (isNative() && targetServerUrl) {
-        const activeKeyIdPromise = activeUserId
-          ? getSavedAccountCredentials(targetServerUrl, activeUserId).then((c) => c?.keyId ?? null).catch(() => null)
-          : Promise.resolve(null);
-        await preparePushNotificationsForAccountSwitch({
+        const logoutPrep = await prepareNativeLogoutPushAndKeyRevocation({
           serverUrl: targetServerUrl,
-          fromUserId: activeUserId,
-          fromApiKey: activeApiKey,
-          requireConfirmed: false,
-        }).catch(() => {});
-        try {
-          const keyId = (await activeKeyIdPromise) ?? (await getAuthKeyId(targetServerUrl));
-          if (keyId) {
-            await apiFetch(`/api/auth/user/me/keys/${keyId}`, {
-              method: 'DELETE',
-              ...(activeApiKey ? { bearerToken: activeApiKey, skipAuthExpired: true } : {}),
-            }).catch(() => {});
-          }
-        } catch { /* ignore */ }
+          activeUserId,
+          activeApiKey,
+        });
+        if (logoutPrep.failed) {
+          setAccountSwitchError(trans('account.switch_error_generic'));
+        }
         await Promise.allSettled(staleAuthAttempts);
         await runWithServerAuthStorageLock(targetServerUrl, async () => {
+          for (const item of logoutPrep.pendingItems) {
+            await recordPendingPushUnregister(item);
+          }
           await clearAllSavedAccounts(targetServerUrl).catch(() => {});
         });
       } else {
@@ -9169,7 +9210,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } finally {
       releaseCleanupGate();
     }
-  }, [holdAuthCredentialCleanupGate, onRemountAccountRoot, resetVolatileSessionState]);
+  }, [holdAuthCredentialCleanupGate, onRemountAccountRoot, resetVolatileSessionState, trans]);
 
   const prepareWebAddAccountReload = useCallback(() => {
     resetVolatileSessionState();
@@ -10479,17 +10520,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
         if (!isCurrentNativeContext()) return;
 
-        if (isAddAccountSwitch) {
-          const pushTeardown = await preparePushNotificationsForAccountSwitch({
-            serverUrl: targetServerUrl,
-            fromUserId: prevUserId,
-            fromApiKey: prevApiKey,
-            requireConfirmed: true,
-          });
-          if (!isCurrentNativeContext()) return;
-          if (!pushTeardown.ok) {
-            throw new Error(trans('account.switch_error_generic'));
-          }
+        const pushTeardown = await preparePushNotificationsForAccountSwitch({
+          serverUrl: targetServerUrl,
+          fromUserId: isAddAccountSwitch ? prevUserId : null,
+          fromApiKey: isAddAccountSwitch ? prevApiKey : null,
+          requireConfirmed: true,
+        });
+        if (!isCurrentNativeContext()) return;
+        if (!pushTeardown.ok) {
+          throw new Error(trans('account.switch_error_generic'));
         }
 
         // Phase 2: promote saved slot to active and commit runtime auth inside the same lock.
@@ -10623,6 +10662,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         onChangeServer={isNative() ? handleChangeServer : undefined}
         savedAccounts={savedAccounts}
         onQuickSwitchAccount={handleSwitchAccount}
+        quickSwitchError={accountSwitchError}
       />
     );
   }

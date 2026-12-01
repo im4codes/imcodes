@@ -16,6 +16,17 @@ export interface RegisteredPushTarget {
   userId?: string | null;
   generation: number;
   confirmed?: boolean;
+  revokeKeyId?: string | null;
+}
+
+export interface PendingPushUnregister {
+  token: string;
+  platform: PushPlatform;
+  serverUrl: string;
+  userId: string | null;
+  apiKey: string;
+  revokeKeyId?: string | null;
+  updatedAt: number;
 }
 
 interface PersistedPushTarget {
@@ -28,10 +39,176 @@ interface PersistedPushTarget {
 }
 
 const PUSH_TARGET_STORAGE_PREFIX = 'deck_push_target_v1:';
+const PUSH_USERS_INDEX_PREFIX = 'deck_push_users_v1:';
+const PENDING_PUSH_UNREGISTER_PREFIX = 'deck_push_pending_unregister_v1:';
 const UNKNOWN_USER_BUCKET = '__active__';
 
 const inMemoryTargets = new Map<string, RegisteredPushTarget>();
+const inMemoryPendingUnregisters = new Map<string, PendingPushUnregister[]>();
 const inFlightPushRegisters = new Set<Promise<void>>();
+
+function pushUsersIndexKey(serverUrl: string): string | null {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return null;
+  return scopedCredentialKey(PUSH_USERS_INDEX_PREFIX, normalized);
+}
+
+function pendingUnregisterKey(serverUrl: string): string | null {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return null;
+  return scopedCredentialKey(PENDING_PUSH_UNREGISTER_PREFIX, normalized);
+}
+
+async function readKnownPushUsers(serverUrl: string): Promise<string[]> {
+  const key = pushUsersIndexKey(serverUrl);
+  if (!key) return [];
+  try {
+    const raw = await readStoredValue(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function addKnownPushUser(serverUrl: string, userId: string | null): Promise<void> {
+  if (!userId) return;
+  const key = pushUsersIndexKey(serverUrl);
+  if (!key) return;
+  const current = await readKnownPushUsers(serverUrl);
+  if (current.includes(userId)) return;
+  try {
+    await writeStoredValue(key, JSON.stringify([...current, userId]));
+  } catch {
+    // Best-effort durable persistence
+  }
+}
+
+async function removeKnownPushUser(serverUrl: string, userId: string | null): Promise<void> {
+  if (!userId) return;
+  const key = pushUsersIndexKey(serverUrl);
+  if (!key) return;
+  const current = await readKnownPushUsers(serverUrl);
+  if (!current.includes(userId)) return;
+  const next = current.filter((id) => id !== userId);
+  try {
+    if (next.length === 0) {
+      await removeStoredValue(key);
+    } else {
+      await writeStoredValue(key, JSON.stringify(next));
+    }
+  } catch {
+    // Best-effort durable persistence
+  }
+}
+
+export async function recordPendingPushUnregister(input: {
+  serverUrl: string;
+  userId?: string | null;
+  token: string;
+  platform: PushPlatform;
+  apiKey: string;
+  revokeKeyId?: string | null;
+}): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(input.serverUrl) ?? input.serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof input.userId === 'string' && input.userId.trim() ? input.userId.trim() : null;
+  if (!normalized || !input.token || !input.apiKey) return;
+
+  const entry: PendingPushUnregister = {
+    token: input.token,
+    platform: input.platform,
+    serverUrl: normalized,
+    userId: cleanUserId,
+    apiKey: input.apiKey,
+    revokeKeyId: input.revokeKeyId ?? null,
+    updatedAt: Date.now(),
+  };
+
+  const existing = await getPendingPushUnregisters(normalized);
+  const next = [
+    entry,
+    ...existing.filter((item) => !(item.token === entry.token && (item.userId ?? null) === cleanUserId)),
+  ];
+  inMemoryPendingUnregisters.set(normalized, next);
+  const key = pendingUnregisterKey(normalized);
+  if (key) {
+    try {
+      await writeStoredValue(key, JSON.stringify(next));
+    } catch {
+      // Best-effort durable persistence
+    }
+  }
+}
+
+export async function getPendingPushUnregisters(serverUrl: string): Promise<PendingPushUnregister[]> {
+  const normalized = normalizeCredentialServerUrl(serverUrl);
+  if (!normalized) return [];
+  const key = pendingUnregisterKey(normalized);
+  const fromStorage: PendingPushUnregister[] = [];
+  if (key) {
+    try {
+      const raw = await readStoredValue(key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (
+              item
+              && typeof item === 'object'
+              && typeof (item as PendingPushUnregister).token === 'string'
+              && typeof (item as PendingPushUnregister).apiKey === 'string'
+              && typeof (item as PendingPushUnregister).serverUrl === 'string'
+            ) {
+              fromStorage.push(item as PendingPushUnregister);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed storage entry
+    }
+  }
+  const merged = new Map<string, PendingPushUnregister>();
+  for (const item of [...(inMemoryPendingUnregisters.get(normalized) ?? []), ...fromStorage]) {
+    merged.set(`${item.userId ?? ''}|${item.token}`, item);
+  }
+  return [...merged.values()];
+}
+
+export async function clearPendingPushUnregister(
+  serverUrl: string,
+  userId?: string | null,
+  token?: string,
+): Promise<void> {
+  const normalized = normalizeCredentialServerUrl(serverUrl) ?? serverUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+  const existing = await getPendingPushUnregisters(normalized);
+  const remaining = existing.filter((item) => {
+    const userMatch = !cleanUserId || item.userId === cleanUserId;
+    const tokenMatch = !token || item.token === token;
+    return !(userMatch && tokenMatch);
+  });
+  if (remaining.length === 0) {
+    inMemoryPendingUnregisters.delete(normalized);
+  } else {
+    inMemoryPendingUnregisters.set(normalized, remaining);
+  }
+  const key = pendingUnregisterKey(normalized);
+  if (key) {
+    try {
+      if (remaining.length === 0) {
+        await removeStoredValue(key);
+      } else {
+        await writeStoredValue(key, JSON.stringify(remaining));
+      }
+    } catch {
+      // Ignore storage cleanup error
+    }
+  }
+}
 
 function targetBucketKey(serverUrl: string, userId?: string | null): string | null {
   const normalized = normalizeCredentialServerUrl(serverUrl);
@@ -99,6 +276,7 @@ export async function recordRegisteredPushTarget(target: RegisteredPushTarget): 
     } catch {
       // Best-effort durable persistence
     }
+    await addKnownPushUser(normalized, cleanUserId);
   }
 }
 
@@ -122,9 +300,32 @@ export async function getRegisteredPushTargets(
     if (cleanUserId) {
       const k = targetBucketKey(normalized, cleanUserId);
       if (k) candidateKeys.add(k);
+    } else {
+      // Logged-out / cold-restart path: include every persisted user bucket on this server
+      // so a previous account's uncleaned token is never skipped when another account signs in.
+      const knownUsers = await readKnownPushUsers(normalized);
+      for (const uid of knownUsers) {
+        const k = targetBucketKey(normalized, uid);
+        if (k) candidateKeys.add(k);
+      }
     }
     const fallbackKey = targetBucketKey(normalized, UNKNOWN_USER_BUCKET);
     if (fallbackKey) candidateKeys.add(fallbackKey);
+
+    for (const pending of await getPendingPushUnregisters(normalized)) {
+      if (cleanUserId && pending.userId && pending.userId !== cleanUserId) continue;
+      const dedup = `${pending.serverUrl}|${pending.userId ?? ''}|${pending.token}`;
+      results.set(dedup, {
+        token: pending.token,
+        platform: pending.platform,
+        apiKey: pending.apiKey,
+        serverUrl: pending.serverUrl,
+        userId: pending.userId,
+        generation: 0,
+        confirmed: true,
+        revokeKeyId: pending.revokeKeyId ?? null,
+      });
+    }
 
     for (const storageKey of candidateKeys) {
       try {
@@ -195,8 +396,13 @@ export async function clearRegisteredPushTarget(
       // Ignore storage cleanup error
     }
   }
+  if (cleanUserId) {
+    await removeKnownPushUser(normalized, cleanUserId);
+  }
+  await clearPendingPushUnregister(normalized, cleanUserId, token);
 }
 
 export function resetPushTokenRegistryForTests(): void {
   inMemoryTargets.clear();
+  inMemoryPendingUnregisters.clear();
 }

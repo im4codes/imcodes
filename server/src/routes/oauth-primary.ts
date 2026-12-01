@@ -253,6 +253,15 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
     });
   }
 
+  function buildOAuthRedirectTarget(safeTarget: string, desktopCallback: string | null): string {
+    if (desktopCallback) {
+      const dest = new URL('/', safeTarget);
+      dest.searchParams.set(DESKTOP_SETUP_CALLBACK_QUERY_PARAM, desktopCallback);
+      return dest.toString();
+    }
+    return safeTarget;
+  }
+
   function renderOAuthHandoverPage(c: OAuthContext, opts: { relayToken: string; redirectTo: string }): Response {
     const cspNonce = randomHex(16);
     c.header('Cache-Control', 'no-store');
@@ -277,9 +286,8 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
   var cfg = ${configJson};
   var tabId = 'oauth-' + Math.random().toString(36).slice(2);
   var LOCK_NAME = 'imcodes-auth-cookie-mutex';
-  var LEASE_KEY = 'imcodes_auth_cookie_lock_v1';
   var ACTIVE_USER_KEY = 'imcodes_cookie_active_user_v1';
-  var LEASE_MS = 15000;
+  var LOCK_WAIT_MS = 15000;
   var statusEl = document.getElementById('status');
   var retryBtn = document.getElementById('retry');
   var channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('imcodes-auth-refresh') : null;
@@ -290,77 +298,26 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
     if (statusEl) statusEl.textContent = msg;
     if (retryBtn) retryBtn.hidden = false;
   }
-  function withLocalStorageLock(fn) {
-    return (async function () {
-      if (typeof localStorage === 'undefined') throw new Error('auth_cookie_mutex_unavailable');
-      var token = tabId + '-' + Math.random().toString(36).slice(2);
-      var deadline = Date.now() + LEASE_MS;
-      var acquired = false;
-      while (true) {
-        var now = Date.now();
-        var expired = true;
-        try {
-          var raw = localStorage.getItem(LEASE_KEY);
-          if (raw) {
-            var parsed = JSON.parse(raw);
-            if (parsed && typeof parsed.expiresAt === 'number' && parsed.expiresAt > now) expired = false;
-          }
-        } catch (err) {
-          if (!(err instanceof SyntaxError)) throw new Error('auth_cookie_mutex_unavailable');
-        }
-        if (expired) {
-          try {
-            localStorage.setItem(LEASE_KEY, JSON.stringify({ owner: tabId, token: token, expiresAt: now + LEASE_MS }));
-            var confirmed = JSON.parse(localStorage.getItem(LEASE_KEY) || 'null');
-            if (confirmed && confirmed.token === token) { acquired = true; break; }
-          } catch (_) {
-            throw new Error('auth_cookie_mutex_unavailable');
-          }
-        }
-        if (Date.now() >= deadline) throw new Error('auth_cookie_mutex_busy');
-        await new Promise(function (r) { setTimeout(r, 30); });
-      }
-      if (!acquired) throw new Error('auth_cookie_mutex_busy');
-      var renew = setInterval(function () {
-        try {
-          var cur = JSON.parse(localStorage.getItem(LEASE_KEY) || 'null');
-          if (cur && cur.token === token) {
-            localStorage.setItem(LEASE_KEY, JSON.stringify({ owner: tabId, token: token, expiresAt: Date.now() + LEASE_MS }));
-          }
-        } catch (_) {}
-      }, 5000);
-      try {
-        return await fn();
-      } finally {
-        clearInterval(renew);
-        try {
-          var cur = JSON.parse(localStorage.getItem(LEASE_KEY) || 'null');
-          if (cur && cur.token === token) localStorage.removeItem(LEASE_KEY);
-        } catch (_) {}
-        publish({ type: 'cookie-op-done', owner: tabId });
-      }
-    })();
-  }
   async function withCookieMutex(fn) {
-    if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
-      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      var acquired = false;
-      var timedOut = false;
-      var timer = controller ? setTimeout(function () {
-        if (!acquired) { timedOut = true; controller.abort(); }
-      }, LEASE_MS) : null;
-      try {
-        return await navigator.locks.request(LOCK_NAME, controller ? { signal: controller.signal } : {}, function () {
-          if (timedOut) throw new Error('auth_cookie_mutex_busy');
-          acquired = true;
-          if (timer !== null) clearTimeout(timer);
-          return fn();
-        });
-      } finally {
-        if (timer !== null) clearTimeout(timer);
-      }
+    if (typeof navigator === 'undefined' || !navigator.locks || typeof navigator.locks.request !== 'function') {
+      throw new Error('auth_cookie_mutex_unavailable');
     }
-    return withLocalStorageLock(fn);
+    var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var acquired = false;
+    var timedOut = false;
+    var timer = controller ? setTimeout(function () {
+      if (!acquired) { timedOut = true; controller.abort(); }
+    }, LOCK_WAIT_MS) : null;
+    try {
+      return await navigator.locks.request(LOCK_NAME, controller ? { signal: controller.signal } : {}, function () {
+        if (timedOut) throw new Error('auth_cookie_mutex_busy');
+        acquired = true;
+        if (timer !== null) clearTimeout(timer);
+        return fn();
+      });
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
   async function completeHandover() {
     if (retryBtn) retryBtn.hidden = true;
@@ -427,31 +384,10 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
         ? parseDesktopSetupCallbackUrl(payload.desktopCallback)?.href ?? null
         : null;
       const safeTarget = allowed.has(payload.origin) ? payload.origin : c.env.SERVER_URL;
-
-      if (!desktopCallback) {
-        // Web handover: serve same-origin handover page without issuing cookies on GET so
-        // the client acquires the cross-tab cookie mutex before calling POST /exchange.
-        return renderOAuthHandoverPage(c, { relayToken, redirectTo: safeTarget });
-      }
-
-      const refreshRaw = randomHex(32);
-      const refreshHash = sha256Hex(refreshRaw);
-      const familyId = randomHex(16);
-      const refreshId = randomHex(16);
-      const relayResult = await redeemOAuthRelayToken(
-        c.env,
-        { sub: payload.sub, jti: payload.jti },
-        refreshHash,
-        familyId,
-        refreshId,
-      );
-      if (!relayResult.ok) {
-        return c.json({ error: relayResult.error }, relayResult.status);
-      }
-      applyOAuthSessionCookies(c, payload.sub, relayResult.token, refreshRaw);
-      const dest = new URL('/', safeTarget);
-      dest.searchParams.set(DESKTOP_SETUP_CALLBACK_QUERY_PARAM, desktopCallback);
-      return c.redirect(dest.toString());
+      return renderOAuthHandoverPage(c, {
+        relayToken,
+        redirectTo: buildOAuthRedirectTarget(safeTarget, desktopCallback),
+      });
     }
 
     if (!code || !state) {
@@ -533,45 +469,14 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
     }
 
     const safeTarget = (targetOrigin && allowed.has(targetOrigin)) ? targetOrigin : c.env.SERVER_URL;
-    if (!desktopCallback) {
-      const relayIssue = await issueOAuthRelayToken(c.env, userId, actualOrigin, null);
-      if (!relayIssue.ok) {
-        return c.json({ error: relayIssue.code }, 403);
-      }
-      return renderOAuthHandoverPage(c, { relayToken: relayIssue.relay, redirectTo: safeTarget });
+    const relayIssue = await issueOAuthRelayToken(c.env, userId, actualOrigin, desktopCallback);
+    if (!relayIssue.ok) {
+      return c.json({ error: relayIssue.code }, 403);
     }
-
-    const refreshRaw = randomHex(32);
-    const refreshHash = sha256Hex(refreshRaw);
-    const familyId = randomHex(16);
-    const refreshId = randomHex(16);
-    const sessionTx = await withTransaction(c.env.DB, async (tx) => {
-      const lockedUser = await tx.queryOne<{ status: string; sessions_valid_after: string | number }>(
-        'SELECT status, sessions_valid_after FROM users WHERE id = $1 FOR UPDATE',
-        [userId],
-      );
-      const txDecision = evaluateUserAccess(
-        lockedUser ? { status: lockedUser.status, sessionsValidAfter: Number(lockedUser.sessions_valid_after ?? 0) || 0 } : null,
-      );
-      if (!txDecision.ok) return { ok: false as const, code: txDecision.code };
-      const txNow = Date.now();
-      await tx.execute(
-        'INSERT INTO refresh_tokens (id, user_id, token_hash, family_id, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
-        [refreshId, userId, refreshHash, familyId, txNow + 30 * 24 * 3600 * 1000, txNow],
-      );
-      const token = signJwt(
-        { sub: userId, type: ACCOUNT_SESSION_JWT_TYPE, iat: alignedSessionIssuedAt(Number(lockedUser!.sessions_valid_after ?? 0) || 0, txNow) },
-        c.env.JWT_SIGNING_KEY,
-        4 * 3600,
-      );
-      return { ok: true as const, token };
+    return renderOAuthHandoverPage(c, {
+      relayToken: relayIssue.relay,
+      redirectTo: buildOAuthRedirectTarget(safeTarget, desktopCallback),
     });
-    if (!sessionTx.ok) return c.json({ error: sessionTx.code }, 403);
-
-    applyOAuthSessionCookies(c, userId, sessionTx.token, refreshRaw);
-    const dest = new URL('/', safeTarget);
-    dest.searchParams.set(DESKTOP_SETUP_CALLBACK_QUERY_PARAM, desktopCallback);
-    return c.redirect(dest.toString());
   });
 
   routes.post('/exchange', async (c): Promise<Response> => {
@@ -620,7 +525,14 @@ export function createPrimaryOAuthRoutes(config: PrimaryOAuthConfig) {
     applyOAuthSessionCookies(c, payload.sub, redeemed.token, refreshRaw);
     const allowed = allowedOAuthOrigins(c.env);
     const safeTarget = allowed.has(payload.origin) ? payload.origin : c.env.SERVER_URL;
-    return c.json({ ok: true, userId: payload.sub, redirectTo: safeTarget });
+    const desktopCallback = typeof payload.desktopCallback === 'string'
+      ? parseDesktopSetupCallbackUrl(payload.desktopCallback)?.href ?? null
+      : null;
+    return c.json({
+      ok: true,
+      userId: payload.sub,
+      redirectTo: buildOAuthRedirectTarget(safeTarget, desktopCallback),
+    });
   });
 
   return routes;

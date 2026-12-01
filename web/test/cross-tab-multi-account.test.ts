@@ -292,43 +292,77 @@ describe('P0 #1 cross-tab cookie serialization & account-change propagation', ()
     window.removeEventListener('imcodes:account-changed', listener);
   });
 
-  it('works cleanly with localStorage lease fallback when navigator.locks is unavailable', async () => {
+  it('fails closed with 503 when navigator.locks is unavailable (never falls back to non-atomic localStorage)', async () => {
     Object.defineProperty(navigator, 'locks', {
       configurable: true,
       value: undefined,
     });
-    const tab1Api = await import('../src/api.js?fallback=1');
-    const tab2Multi = await import('../src/api/multi-account.js?fallback=2');
+    const tab1Api = await import('../src/api.js?nolock=1');
+    const tab2Multi = await import('../src/api/multi-account.js?nolock=2');
     tab1Api.configure('http://localhost');
 
-    const order: string[] = [];
-    let releaseRefresh!: () => void;
+    let fetchCalled = false;
+    vi.stubGlobal('fetch', async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 200 });
+    });
+
+    const refreshErr = await tab1Api.refreshSession().catch((e) => e);
+    expect(refreshErr).toMatchObject({ status: 503, body: expect.stringContaining('auth_cookie_mutex_unavailable') });
+    const switchErr = await tab2Multi.switchAuthAccount('user-b').catch((e) => e);
+    expect(switchErr).toMatchObject({ status: 503, body: expect.stringContaining('auth_cookie_mutex_unavailable') });
+    expect(fetchCalled).toBe(false);
+  });
+
+  it('avoids CSRF retry deadlock when external refreshSession queues behind held-lock switchAuthAccount', async () => {
+    const tabApi = await import('../src/api.js?csrf-deadlock=1');
+    const tabMulti = await import('../src/api/multi-account.js?csrf-deadlock=2');
+    tabApi.configure('http://localhost');
+    tabApi.configureExpectedUserId('user-a');
+    tabApi.syncWebCookieUserMarker('user-a');
+
+    let switchAttempt = 0;
+    let refreshCount = 0;
+    let firstSwitchPaused = false;
+    let releaseFirstSwitch!: () => void;
+
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
       const path = new URL(String(input), 'http://localhost').pathname;
-      if (path === '/api/auth/refresh') {
-        order.push('refresh:start');
-        await new Promise<void>((r) => { releaseRefresh = r; });
-        order.push('refresh:end');
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
-      }
       if (path === '/api/auth/switch-account') {
-        order.push('switch');
+        switchAttempt += 1;
+        if (switchAttempt === 1) {
+          firstSwitchPaused = true;
+          await new Promise<void>((r) => { releaseFirstSwitch = r; });
+          return new Response(JSON.stringify({ error: 'csrf_rejected' }), { status: 403 });
+        }
         return new Response(JSON.stringify({ ok: true, user: { id: 'user-b', username: 'bob', displayName: 'Bob' } }), { status: 200 });
+      }
+      if (path === '/api/auth/refresh') {
+        refreshCount += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       return new Response('{}', { status: 200 });
     });
 
-    const p1 = tab1Api.refreshSession();
-    await vi.waitFor(() => expect(order).toEqual(['refresh:start']));
-    const p2 = tab2Multi.switchAuthAccount('user-b');
+    const pSwitch = tabMulti.switchAuthAccount('user-b');
+    await vi.waitFor(() => expect(firstSwitchPaused).toBe(true));
+
+    // External refreshSession (e.g. visibility/focus timer) queues behind switchAuthAccount's held Web Lock.
+    const pQueuedRefresh = tabApi.refreshSession();
     await Promise.resolve();
-    expect(order).toEqual(['refresh:start']);
-    releaseRefresh();
-    await Promise.all([p1, p2]);
-    expect(order).toEqual(['refresh:start', 'refresh:end', 'switch']);
+
+    // Release 403 csrf_rejected -> switchAuthAccount must refresh CSRF inline (NOT await pQueuedRefresh) and succeed!
+    releaseFirstSwitch();
+    const switched = await pSwitch;
+    expect(switched.user.id).toBe('user-b');
+
+    // Queued refresh acquires lock afterwards, detects account changed user-a -> user-b, and aborts cleanly.
+    await expect(pQueuedRefresh).resolves.toBe(false);
+    expect(refreshCount).toBe(1);
+    expect(JSON.parse(localStorage.getItem('imcodes_cookie_active_user_v1') ?? '{}')).toMatchObject({ userId: 'user-b' });
   });
 
-  it('fails closed with 503 when Web Locks or localStorage mutex times out or storage errors, and retries cleanly once released', async () => {
+  it('fails closed with 503 when Web Locks mutex times out and retries cleanly once released', async () => {
     const tab1Api = await import('../src/api.js?timeout=1');
     const tab2Api = await import('../src/api.js');
     const tab2Multi = await import('../src/api/multi-account.js?timeout=2');
@@ -372,42 +406,5 @@ describe('P0 #1 cross-tab cookie serialization & account-change propagation', ()
     // 2. Retry succeeds once lock is free.
     const retried = await tab2Multi.switchAuthAccount('user-b');
     expect(retried.user.id).toBe('user-b');
-
-    // 3. Same fail-closed guarantee for localStorage fallback on timeout and SecurityError.
-    vi.resetModules();
-    localStorage.clear();
-    Object.defineProperty(navigator, 'locks', {
-      configurable: true,
-      value: undefined,
-    });
-    const fbTab1 = await import('../src/api.js?ls-timeout=1');
-    const fbTab2 = await import('../src/api.js');
-    const fbMulti2 = await import('../src/api/multi-account.js?ls-timeout=2');
-    fbTab1.configure('http://localhost');
-    fbTab2.configure('http://localhost');
-    fbTab1.syncWebCookieUserMarker('user-a');
-    fbTab2.setAuthCookieLockWaitMsForTesting(50);
-
-    refreshLocked = false;
-    refreshFinished = false;
-    switchCalledWhileLocked = false;
-    const pFbRefresh = fbTab1.refreshSession().finally(() => { refreshFinished = true; });
-    await vi.waitFor(() => expect(refreshLocked).toBe(true));
-
-    const fbErr = await fbMulti2.switchAuthAccount('user-b').catch((e) => e);
-    expect(fbErr).toMatchObject({ status: 503 });
-    expect(switchCalledWhileLocked).toBe(false);
-
-    releaseSlowRefresh();
-    await pFbRefresh;
-    expect((await fbMulti2.switchAuthAccount('user-b')).user.id).toBe('user-b');
-
-    // Storage access throw fails closed (never falls through unlocked).
-    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-      throw new DOMException('Blocked', 'SecurityError');
-    });
-    const secErr = await fbMulti2.switchAuthAccount('user-b').catch((e) => e);
-    expect(secErr).toMatchObject({ status: 503 });
-    getItemSpy.mockRestore();
   });
 });

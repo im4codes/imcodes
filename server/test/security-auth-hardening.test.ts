@@ -2145,7 +2145,7 @@ describe('security hardening (tsk_3b375f8d07)', () => {
       throw new Error(`Unexpected external fetch: ${url}`);
     }));
 
-    // 1. Desktop callback path MUST still set cookies directly + redirect to /?desktop_callback=...
+    // 1. Desktop callback path MUST ALSO return 200 handover HTML without Set-Cookie (zero unlocked cookie writes on GET)
     const deskState = signJwt(
       { nonce: 'st-desk', origin: 'https://app.im.codes', provider: 'github', desktopCallback: 'http://127.0.0.1:43210/setup/callback?state=DesktopState123456' },
       env.JWT_SIGNING_KEY,
@@ -2154,9 +2154,43 @@ describe('security hardening (tsk_3b375f8d07)', () => {
     const deskRes = await app.request(`https://app.im.codes/api/auth/github/callback?code=c-desk&state=${encodeURIComponent(deskState)}`, {
       headers: { host: 'app.im.codes', cookie: 'oauth_state=st-desk' },
     });
-    expect(deskRes.status).toBe(302);
-    expect(deskRes.headers.get('set-cookie') ?? '').toContain(COOKIE_SESSION);
-    expect(deskRes.headers.get('location') ?? '').toContain('desktop_callback=');
+    expect(deskRes.status).toBe(200);
+    const deskSetCookie = deskRes.headers.get('set-cookie') ?? '';
+    expect(deskSetCookie).not.toContain(COOKIE_SESSION);
+    expect(deskSetCookie).not.toContain('rcc_refresh');
+    expect(deskSetCookie).not.toContain('rcc_acct_slots');
+    expect(deskRes.headers.get('content-security-policy') ?? '').toContain("script-src 'nonce-");
+    const deskHtml = await deskRes.text();
+    const deskScriptMatch = deskHtml.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
+    expect(deskScriptMatch).toBeTruthy();
+    const deskScript = deskScriptMatch![2]!;
+
+    // 1b. Handover script MUST fail closed (show retry, never call /exchange) when navigator.locks is unavailable
+    const noLockStatusEl = { textContent: '' };
+    const noLockRetryEl = { hidden: true, addEventListener: () => {} };
+    let noLockExchangeCalled = false;
+    vm.runInNewContext(deskScript, {
+      document: {
+        getElementById: (id: string) => (id === 'status' ? noLockStatusEl : id === 'retry' ? noLockRetryEl : null),
+      },
+      navigator: {},
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      BroadcastChannel: class { postMessage() {} close() {} },
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      window: { location: { replace: () => {} } },
+      fetch: async () => {
+        noLockExchangeCalled = true;
+        return new Response('{}', { status: 200 });
+      },
+    });
+    await vi.waitFor(() => expect(noLockRetryEl.hidden).toBe(false));
+    expect(noLockStatusEl.textContent).toContain('Please retry');
+    expect(noLockExchangeCalled).toBe(false);
 
     // 2. Same-origin Web OAuth callback MUST return 200 handover HTML without Set-Cookie
     const webState = signJwt({ nonce: 'st-web-b', origin: 'https://app.im.codes', provider: 'github' }, env.JWT_SIGNING_KEY, 300);
@@ -2297,5 +2331,68 @@ describe('security hardening (tsk_3b375f8d07)', () => {
     expect(acctRes.status).toBe(200);
     const acctJson = (await acctRes.json()) as { accounts: Array<{ userId: string }> };
     expect(acctJson.accounts.map((a) => a.userId)).toEqual(expect.arrayContaining(['user-a', meJson.id]));
+
+    // 4. Desktop OAuth handover script ALSO acquires navigator.locks mutex and redirects with desktop_callback after exchange
+    const deskEvents: string[] = [];
+    let deskReplacedUrl: string | null = null;
+    let releaseDeskWaiter!: () => void;
+    let deskLockHeld = false;
+    const holdLockPromise = sharedLocks.request('imcodes-auth-cookie-mutex', async () => {
+      deskLockHeld = true;
+      deskEvents.push('other-tab:start');
+      await new Promise<void>((r) => { releaseDeskWaiter = r; });
+      deskEvents.push('other-tab:end');
+    });
+    await vi.waitFor(() => expect(deskLockHeld).toBe(true));
+
+    vm.runInNewContext(deskScript, {
+      document: fakeDoc,
+      navigator: { locks: sharedLocks },
+      localStorage: sharedLocalStorage,
+      BroadcastChannel: MockBroadcast,
+      AbortController,
+      DOMException,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      window: {
+        location: {
+          replace: (url: string) => {
+            deskEvents.push('desk-oauth:redirect');
+            deskReplacedUrl = url;
+          },
+        },
+      },
+      fetch: async (path: string, init?: RequestInit) => {
+        deskEvents.push(`desk-oauth:fetch:${path}`);
+        const res = await app.request(`https://app.im.codes${path}`, {
+          method: init?.method ?? 'POST',
+          headers: {
+            host: 'app.im.codes',
+            origin: 'https://app.im.codes',
+            cookie: cookieHeader(),
+            ...((init?.headers as Record<string, string>) ?? {}),
+          },
+          body: init?.body as string | undefined,
+        });
+        applySetCookies(res);
+        return res;
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deskEvents).toEqual(['other-tab:start']);
+    releaseDeskWaiter();
+    await holdLockPromise;
+    await vi.waitFor(() => expect(deskReplacedUrl).toBeTruthy());
+    expect(deskEvents).toEqual([
+      'other-tab:start',
+      'other-tab:end',
+      'desk-oauth:fetch:/api/auth/github/exchange',
+      'desk-oauth:redirect',
+    ]);
+    expect(deskReplacedUrl).toContain('/?desktop_callback=');
+    expect(deskReplacedUrl).toContain(encodeURIComponent('http://127.0.0.1:43210/setup/callback?state=DesktopState123456'));
   });
 });

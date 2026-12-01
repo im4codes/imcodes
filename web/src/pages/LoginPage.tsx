@@ -76,6 +76,7 @@ interface Props {
   /** Saved accounts available for 1-click sign-in when currently logged out. */
   savedAccounts?: SavedAccountInfo[];
   onQuickSwitchAccount?: (userId: string) => void | Promise<void>;
+  quickSwitchError?: string | null;
   /** Called right before reloading or redirecting for a web add-account completion. */
   onBeforeWebComplete?: () => void;
 }
@@ -143,6 +144,7 @@ export function LoginPage({
   onCancelAddAccount,
   savedAccounts = [],
   onQuickSwitchAccount,
+  quickSwitchError = null,
   onBeforeWebComplete,
 }: Props) {
   const completeWebLogin = (options?: { markSessionNotStuck?: boolean }) => {
@@ -812,9 +814,9 @@ export function LoginPage({
           </div>
         )}
 
-        {error && (
-          <div style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
-            {error}
+        {(error || quickSwitchError) && (
+          <div role="alert" style={{ color: '#f87171', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
+            {error || quickSwitchError}
           </div>
         )}
         {resetSuccessMsg && (

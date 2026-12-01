@@ -91,3 +91,51 @@ export function ensureJsdomStorage(prop: 'localStorage' | 'sessionStorage'): voi
     configurable: true,
   });
 }
+
+export function ensureJsdomWebLocks(): void {
+  if (typeof navigator === 'undefined') return;
+  if (navigator.locks && typeof navigator.locks.request === 'function') return;
+  const tails = new Map<string, Promise<void>>();
+  const locks = {
+    request: async <T>(
+      name: string,
+      optionsOrCb: { signal?: AbortSignal } | (() => Promise<T>),
+      maybeCb?: () => Promise<T>,
+    ): Promise<T> => {
+      const options = typeof optionsOrCb === 'function' ? undefined : optionsOrCb;
+      const callback = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!;
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const prev = tails.get(name) ?? Promise.resolve();
+      let release!: () => void;
+      const mine = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const next = prev.then(() => mine, () => mine);
+      tails.set(name, next);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+          signal?.addEventListener('abort', onAbort, { once: true });
+          void prev.then(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+        return await callback();
+      } finally {
+        release();
+        if (tails.get(name) === next) {
+          tails.delete(name);
+        }
+      }
+    },
+  };
+  Object.defineProperty(navigator, 'locks', {
+    value: locks,
+    writable: true,
+    configurable: true,
+  });
+}
