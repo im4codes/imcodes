@@ -117,6 +117,7 @@ export interface CloudDocAutoSummaryPodNotification {
   contentSha256: string;
   targetServerIds: string[];
   attempt?: number;
+  allowManualOverride?: boolean;
 }
 
 export type RuntimeConfigPushPodHandler = (
@@ -727,7 +728,14 @@ export class DaemonPodRebalancer {
   /** Publish a compact cross-pod hint for `cloud_doc.summary_request` (excerpt stays out of NOTIFY). */
   async publishCloudDocAutoSummaryDispatch(
     db: QueryableDb | null | undefined,
-    input: { docId: string; userId: string; contentSha256: string; targetServerIds: string[]; attempt?: number },
+    input: {
+      docId: string;
+      userId: string;
+      contentSha256: string;
+      targetServerIds: string[];
+      attempt?: number;
+      allowManualOverride?: boolean;
+    },
   ): Promise<boolean> {
     if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
     const envelope: CloudDocAutoSummaryPodNotification = {
@@ -738,6 +746,7 @@ export class DaemonPodRebalancer {
       contentSha256: input.contentSha256,
       targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
       ...(typeof input.attempt === 'number' && input.attempt > 0 ? { attempt: input.attempt } : {}),
+      ...(input.allowManualOverride ? { allowManualOverride: true } : {}),
     };
     if (envelope.targetServerIds.length === 0) return false;
     try {

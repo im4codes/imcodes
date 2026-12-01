@@ -117,7 +117,6 @@ import {
   isCloudDocWopiDbLocksReady,
   isDefinitelyUncommittedDbError,
   releaseCloudDocAutoSummaryDispatchClaim,
-  resetCloudDocSummarySourceForOnDemand,
   isDescendantFolder,
   listActiveCloudDocEditorSessions,
   listActiveCloudDocLiveOpsForDoc,
@@ -125,8 +124,8 @@ import {
   listActiveWopiLocksForDoc,
   listCloudDocFolders,
   listCloudDocIdsForShareTarget,
-  listCloudDocRows,
   listCloudDocSharesForTarget,
+  listCloudDocSummaryBatchPlan,
   listCloudDocs,
   listCloudSkillDocsIndex,
   listRecentDocumentsRaw,
@@ -147,7 +146,6 @@ import {
   rowToCloudDocItem,
   rowToRecentDocumentBase,
   touchCloudDocOpened,
-  updateCloudDocAutoAiSummaryIfUnchanged,
   updateCloudDocFolder,
   updateCloudDocMetadata,
   upsertCloudDocEditorSession,
@@ -604,6 +602,8 @@ export function signCloudDocAutoSummaryToken(
     userId: string;
     serverId: string;
     contentSha256: string;
+    claimToken?: string;
+    overrideManual?: boolean;
   },
   jwtSigningKey: string,
 ): string {
@@ -614,6 +614,8 @@ export function signCloudDocAutoSummaryToken(
       sub: params.userId,
       serverId: params.serverId,
       contentSha256: params.contentSha256,
+      ...(params.claimToken ? { claimToken: params.claimToken } : {}),
+      ...(params.overrideManual ? { overrideManual: true } : {}),
     },
     jwtSigningKey,
     300,
@@ -626,7 +628,10 @@ export async function deliverCloudDocAutoSummaryLocally(
   db: Database,
   storage: CloudDocStorage,
   jwtSigningKey: string | undefined,
-  notification: Pick<CloudDocAutoSummaryPodNotification, 'docId' | 'userId' | 'contentSha256' | 'targetServerIds' | 'attempt'>,
+  notification: Pick<
+    CloudDocAutoSummaryPodNotification,
+    'docId' | 'userId' | 'contentSha256' | 'targetServerIds' | 'attempt' | 'allowManualOverride'
+  >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined = (id) => WsBridge.find(id),
   options?: {
     now?: () => number;
@@ -640,6 +645,7 @@ export async function deliverCloudDocAutoSummaryLocally(
   );
   if (!hasCandidateOnlineHere) return null;
 
+  const allowManualOverride = Boolean(notification.allowManualOverride);
   const getNow = options?.now ?? Date.now;
   const leaseMs = options?.leaseMs ?? 120_000;
   const claimToken = randomUUID();
@@ -650,6 +656,7 @@ export async function deliverCloudDocAutoSummaryLocally(
     claimToken,
     leaseMs,
     now: getNow(),
+    allowManualOverride,
   });
   if (!doc) return null;
 
@@ -668,6 +675,7 @@ export async function deliverCloudDocAutoSummaryLocally(
         contentSha256: notification.contentSha256,
         targetServerIds: remainingTargetServerIds,
         attempt: attempt + 1,
+        ...(allowManualOverride ? { allowManualOverride: true } : {}),
       });
     }
   };
@@ -703,6 +711,7 @@ export async function deliverCloudDocAutoSummaryLocally(
     claimToken,
     leaseMs,
     now: getNow(),
+    allowManualOverride,
   });
   if (!fenceValid) {
     return null;
@@ -726,6 +735,8 @@ export async function deliverCloudDocAutoSummaryLocally(
                 userId: doc.user_id,
                 serverId,
                 contentSha256: notification.contentSha256,
+                claimToken,
+                ...(allowManualOverride ? { overrideManual: true } : {}),
               },
               jwtSigningKey,
             ),
@@ -803,9 +814,44 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
   rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
   findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
   allowManualOverride?: boolean;
+  existingClaimToken?: string;
 }): Promise<'queued' | 'unavailable'> {
+  const releaseClaim = async (claimToken: string): Promise<boolean> =>
+    releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+      docId: params.docId,
+      contentSha256: params.contentSha256,
+      claimToken,
+    }).catch(() => false);
+
+  const ensureClaim = async (): Promise<{ claimToken: string; owned: boolean } | null> => {
+    if (params.existingClaimToken) {
+      const valid = await refreshCloudDocAutoSummaryDispatchClaim(params.db, {
+        docId: params.docId,
+        userId: params.userId,
+        contentSha256: params.contentSha256,
+        claimToken: params.existingClaimToken,
+        allowManualOverride: params.allowManualOverride,
+      });
+      return valid ? { claimToken: params.existingClaimToken, owned: true } : null;
+    }
+    const claimToken = randomUUID();
+    const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
+      docId: params.docId,
+      userId: params.userId,
+      contentSha256: params.contentSha256,
+      claimToken,
+      allowManualOverride: params.allowManualOverride,
+    });
+    return claimed ? { claimToken, owned: true } : null;
+  };
+
   const ownerServers = await getFullServersByUserId(params.db, params.userId);
-  if (ownerServers.length === 0) return 'unavailable';
+  if (ownerServers.length === 0) {
+    if (params.existingClaimToken) {
+      await releaseClaim(params.existingClaimToken);
+    }
+    return 'unavailable';
+  }
   const orderedServerIds = [...ownerServers]
     .sort((a, b) => Number(b.status === 'online') - Number(a.status === 'online'))
     .map((srv) => srv.id);
@@ -816,7 +862,7 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
     : false;
   const rebalancer = params.rebalancer ?? daemonPodRebalancer;
 
-  const buildPayload = (serverId: string) => ({
+  const buildPayload = (serverId: string, claimToken: string) => ({
     docId: params.docId,
     name: params.name,
     contentSha256: params.contentSha256,
@@ -829,6 +875,8 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
               userId: params.userId,
               serverId,
               contentSha256: params.contentSha256,
+              claimToken,
+              ...(params.allowManualOverride ? { overrideManual: true } : {}),
             },
             params.jwtSigningKey,
           ),
@@ -837,23 +885,18 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
   });
 
   let targetServerIdsForNotify = orderedServerIds;
+  let heldClaimToken: string | undefined = params.existingClaimToken;
 
   if (hasLocalOnlineCandidate) {
-    const claimToken = randomUUID();
-    const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
-      docId: params.docId,
-      userId: params.userId,
-      contentSha256: params.contentSha256,
-      claimToken,
-      allowManualOverride: params.allowManualOverride,
-    });
-    if (!claimed) return 'unavailable';
+    const activeClaim = await ensureClaim();
+    if (!activeClaim) return 'unavailable';
+    heldClaimToken = activeClaim.claimToken;
     const failedLocalServerIds = new Set<string>();
     const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
     const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
       orderedServerIds,
       CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
-      buildPayload,
+      (sid) => buildPayload(sid, activeClaim.claimToken),
       {
         ...(params.findBridge ? { findBridge: params.findBridge } : {}),
         onAttemptFailed: (sid) => { failedLocalServerIds.add(sid); },
@@ -861,56 +904,51 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
       },
     );
     if (deliveredServerId || outcomeState.status === 'uncertain') return 'queued';
-    const released = await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
-      docId: params.docId,
-      contentSha256: params.contentSha256,
-      claimToken,
-    }).catch(() => false);
+    const released = await releaseClaim(activeClaim.claimToken);
+    heldClaimToken = undefined;
     if (!released) return 'unavailable';
     const remaining = orderedServerIds.filter((id) => !failedLocalServerIds.has(id));
     if (remaining.length === 0) return 'unavailable';
     targetServerIdsForNotify = remaining;
   } else if (!rebalancer.isPgListening()) {
-    if (params.allowManualOverride) {
-      await resetCloudDocSummarySourceForOnDemand(params.db, {
-        docId: params.docId,
-        userId: params.userId,
-        contentSha256: params.contentSha256,
-      });
-    }
-    // Single-pod fallback (or unit test mocks overriding WsBridge.sendToOneOnlineUserDaemon directly).
+    const activeClaim = await ensureClaim();
+    if (!activeClaim) return 'unavailable';
     const outcomeState: { status: 'sent' | 'not_sent' | 'uncertain' } = { status: 'not_sent' };
     const deliveredServerId = await WsBridge.sendToOneOnlineUserDaemon(
       orderedServerIds,
       CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST,
-      buildPayload,
+      (sid) => buildPayload(sid, activeClaim.claimToken),
       {
         ...(params.findBridge ? { findBridge: params.findBridge } : {}),
         onOutcome: (res) => { outcomeState.status = res.status; },
       },
     );
-    return (deliveredServerId || outcomeState.status === 'uncertain') ? 'queued' : 'unavailable';
+    if (deliveredServerId || outcomeState.status === 'uncertain') return 'queued';
+    await releaseClaim(activeClaim.claimToken);
+    return 'unavailable';
   }
 
   if (rebalancer.isPgListening()) {
+    // Release any local pre-claim before publishing pg_notify so target pod's deliverCloudDocAutoSummaryLocally can claim.
+    if (heldClaimToken) {
+      await releaseClaim(heldClaimToken);
+      heldClaimToken = undefined;
+    }
     const hasOnlineCandidate = ownerServers.some((srv) => srv.status === 'online' && targetServerIdsForNotify.includes(srv.id));
     if (!hasOnlineCandidate) return 'unavailable';
-    if (params.allowManualOverride) {
-      await resetCloudDocSummarySourceForOnDemand(params.db, {
-        docId: params.docId,
-        userId: params.userId,
-        contentSha256: params.contentSha256,
-      });
-    }
     const published = await rebalancer.publishCloudDocAutoSummaryDispatch(params.db, {
       docId: params.docId,
       userId: params.userId,
       contentSha256: params.contentSha256,
       targetServerIds: targetServerIdsForNotify,
+      ...(params.allowManualOverride ? { allowManualOverride: true } : {}),
     });
     return published ? 'queued' : 'unavailable';
   }
 
+  if (heldClaimToken) {
+    await releaseClaim(heldClaimToken);
+  }
   return 'unavailable';
 }
 
@@ -923,16 +961,61 @@ export function scheduleCloudDocAutoSummary(params: {
   contentSha256: string;
   bytes: Buffer;
   aiSummarySource?: string;
+  aiSummary?: string | null;
+  aiSummaryContentSha256?: string | null;
   jwtSigningKey?: string;
   rebalancer?: Pick<DaemonPodRebalancer, 'isPgListening' | 'publishCloudDocAutoSummaryDispatch'>;
   findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
 }): void {
   if ((params.aiSummarySource ?? 'auto') !== 'auto') return;
   if (!params.bytes || params.bytes.length === 0) return;
+  if (
+    params.aiSummary !== undefined
+    && params.aiSummaryContentSha256 !== undefined
+    && isCloudDocSummaryUpToDate({
+      ai_summary: params.aiSummary,
+      ai_summary_content_sha256: params.aiSummaryContentSha256,
+      content_sha256: params.contentSha256,
+    })
+  ) {
+    return;
+  }
   void (async () => {
+    const claimToken = randomUUID();
+    let claimOwned = false;
     try {
+      const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
+        docId: params.docId,
+        userId: params.userId,
+        contentSha256: params.contentSha256,
+        claimToken,
+        allowManualOverride: false,
+      });
+      if (!claimed) return;
+      claimOwned = true;
+
       const excerpt = await extractBoundedSummaryExcerpt(params.ext, params.bytes);
-      if (!excerpt) return;
+      if (!excerpt) {
+        claimOwned = false;
+        await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+          docId: params.docId,
+          contentSha256: params.contentSha256,
+          claimToken,
+        }).catch(() => {});
+        return;
+      }
+
+      const fenceValid = await refreshCloudDocAutoSummaryDispatchClaim(params.db, {
+        docId: params.docId,
+        userId: params.userId,
+        contentSha256: params.contentSha256,
+        claimToken,
+        allowManualOverride: false,
+      });
+      if (!fenceValid) {
+        claimOwned = false;
+        return;
+      }
 
       const summary = await tryServerCompressionSummary({
         db: params.db,
@@ -941,15 +1024,19 @@ export function scheduleCloudDocAutoSummary(params: {
         excerpt,
       });
       if (summary) {
-        await updateCloudDocAutoAiSummaryIfUnchanged(params.db, {
+        claimOwned = false;
+        await applyCloudDocAutoAiSummaryIfUnchanged(params.db, {
           docId: params.docId,
           userId: params.userId,
           expectedContentSha256: params.contentSha256,
           aiSummary: summary,
+          allowManualOverride: false,
+          claimToken,
         });
         return;
       }
 
+      claimOwned = false;
       await dispatchCloudDocAutoSummaryToDaemon({
         db: params.db,
         userId: params.userId,
@@ -960,8 +1047,17 @@ export function scheduleCloudDocAutoSummary(params: {
         jwtSigningKey: params.jwtSigningKey,
         rebalancer: params.rebalancer,
         findBridge: params.findBridge,
+        allowManualOverride: false,
+        existingClaimToken: claimToken,
       });
     } catch {
+      if (claimOwned) {
+        await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+          docId: params.docId,
+          contentSha256: params.contentSha256,
+          claimToken,
+        }).catch(() => {});
+      }
       // Async refinement must never throw or disturb document write responses.
     }
   })();
@@ -985,77 +1081,120 @@ async function generateCloudDocSummaryOnDemand(params: {
     return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(params.doc) };
   }
 
-  let bytes: Buffer;
-  try {
-    bytes = await params.storage.read(params.doc.storage_key);
-  } catch {
-    return { outcome: 'failed' };
-  }
-  if (!bytes || bytes.length === 0) {
-    return { outcome: 'skipped_empty' };
-  }
-
-  const excerpt = await extractBoundedSummaryExcerpt(params.doc.ext, bytes);
-  if (!excerpt) {
-    return { outcome: 'skipped_empty' };
-  }
-
-  const summary = await tryServerCompressionSummary({
-    db: params.db,
-    userId: params.doc.user_id,
-    name: params.doc.name,
-    excerpt,
-  });
-  if (summary) {
-    const updatedRow = await applyCloudDocAutoAiSummaryIfUnchanged(params.db, {
-      docId: params.doc.id,
-      userId: params.doc.user_id,
-      expectedContentSha256: params.doc.content_sha256,
-      aiSummary: summary,
-      allowManualOverride: true,
-    });
-    if (!updatedRow) return { outcome: 'failed' };
-    return { outcome: 'completed', doc: rowToCloudDocItem(updatedRow) };
-  }
-
-  const dispatched = await dispatchCloudDocAutoSummaryToDaemon({
-    db: params.db,
-    userId: params.doc.user_id,
+  const claimToken = randomUUID();
+  const claimed = await claimCloudDocAutoSummaryDispatch(params.db, {
     docId: params.doc.id,
-    name: params.doc.name,
+    userId: params.doc.user_id,
     contentSha256: params.doc.content_sha256,
-    excerpt,
-    jwtSigningKey: params.jwtSigningKey,
+    claimToken,
     allowManualOverride: true,
   });
-  return dispatched === 'queued' ? { outcome: 'queued' } : { outcome: 'unavailable' };
-}
-
-function collectRecursiveFolderIds(
-  rootFolderId: string,
-  folders: ReadonlyArray<{ id: string; parentId: string | null }>,
-): Set<string> {
-  const childrenByParent = new Map<string, string[]>();
-  for (const folder of folders) {
-    if (!folder.parentId) continue;
-    const list = childrenByParent.get(folder.parentId) ?? [];
-    list.push(folder.id);
-    childrenByParent.set(folder.parentId, list);
-  }
-  const visited = new Set<string>([rootFolderId]);
-  const queue = [rootFolderId];
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
-    const children = childrenByParent.get(cur);
-    if (!children) continue;
-    for (const childId of children) {
-      if (!visited.has(childId)) {
-        visited.add(childId);
-        queue.push(childId);
-      }
+  if (!claimed) {
+    const latest = await getCloudDocById(params.db, params.doc.id, params.doc.user_id);
+    if (!latest) return { outcome: 'failed' };
+    if (isCloudDocSummaryUpToDate(latest)) {
+      return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(latest) };
     }
+    return { outcome: 'queued' };
   }
-  return visited;
+
+  let claimOwned = true;
+  const releaseIfOwned = async (): Promise<void> => {
+    if (!claimOwned) return;
+    claimOwned = false;
+    await releaseCloudDocAutoSummaryDispatchClaim(params.db, {
+      docId: claimed.id,
+      contentSha256: claimed.content_sha256,
+      claimToken,
+    }).catch(() => {});
+  };
+
+  try {
+    let bytes: Buffer;
+    try {
+      bytes = await params.storage.read(claimed.storage_key);
+    } catch {
+      await releaseIfOwned();
+      return { outcome: 'failed' };
+    }
+    if (!bytes || bytes.length === 0) {
+      await releaseIfOwned();
+      return { outcome: 'skipped_empty' };
+    }
+
+    const excerpt = await extractBoundedSummaryExcerpt(claimed.ext, bytes);
+    if (!excerpt) {
+      await releaseIfOwned();
+      return { outcome: 'skipped_empty' };
+    }
+
+    const fenceValid = await refreshCloudDocAutoSummaryDispatchClaim(params.db, {
+      docId: claimed.id,
+      userId: claimed.user_id,
+      contentSha256: claimed.content_sha256,
+      claimToken,
+      allowManualOverride: true,
+    });
+    if (!fenceValid) {
+      claimOwned = false;
+      const latest = await getCloudDocById(params.db, claimed.id, claimed.user_id);
+      if (latest && isCloudDocSummaryUpToDate(latest)) {
+        return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(latest) };
+      }
+      return { outcome: 'failed' };
+    }
+
+    const summary = await tryServerCompressionSummary({
+      db: params.db,
+      userId: claimed.user_id,
+      name: claimed.name,
+      excerpt,
+    });
+    if (summary) {
+      const updatedRow = await applyCloudDocAutoAiSummaryIfUnchanged(params.db, {
+        docId: claimed.id,
+        userId: claimed.user_id,
+        expectedContentSha256: claimed.content_sha256,
+        aiSummary: summary,
+        allowManualOverride: true,
+        claimToken,
+      });
+      if (updatedRow) {
+        claimOwned = false;
+        return { outcome: 'completed', doc: rowToCloudDocItem(updatedRow) };
+      }
+      await releaseIfOwned();
+      const latest = await getCloudDocById(params.db, claimed.id, claimed.user_id);
+      if (latest && isCloudDocSummaryUpToDate(latest)) {
+        return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(latest) };
+      }
+      return { outcome: 'failed' };
+    }
+
+    claimOwned = false;
+    const dispatched = await dispatchCloudDocAutoSummaryToDaemon({
+      db: params.db,
+      userId: claimed.user_id,
+      docId: claimed.id,
+      name: claimed.name,
+      contentSha256: claimed.content_sha256,
+      excerpt,
+      jwtSigningKey: params.jwtSigningKey,
+      allowManualOverride: true,
+      existingClaimToken: claimToken,
+    });
+    if (dispatched === 'queued') {
+      return { outcome: 'queued' };
+    }
+    const latest = await getCloudDocById(params.db, claimed.id, claimed.user_id);
+    if (latest && isCloudDocSummaryUpToDate(latest)) {
+      return { outcome: 'skipped_unchanged', doc: rowToCloudDocItem(latest) };
+    }
+    return { outcome: 'unavailable' };
+  } catch {
+    await releaseIfOwned();
+    return { outcome: 'failed' };
+  }
 }
 
 async function runWithBoundedConcurrency<T, R>(
@@ -1127,6 +1266,8 @@ async function persistNewCloudDoc(
       contentSha256: row.content_sha256,
       bytes: params.bytes,
       aiSummarySource: row.ai_summary_source,
+      aiSummary: row.ai_summary,
+      aiSummaryContentSha256: row.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
     return { row, bytesWritten: writeResult.sizeBytes };
@@ -1415,6 +1556,8 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       contentSha256: writeResult.sha256,
       bytes: prepared.nextBytes,
       aiSummarySource: committedDoc.ai_summary_source,
+      aiSummary: committedDoc.ai_summary,
+      aiSummaryContentSha256: committedDoc.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
 
@@ -1492,6 +1635,8 @@ export async function commitUpdatedCloudDocBytes(
       contentSha256: writeResult.sha256,
       bytes: params.nextBytes,
       aiSummarySource: committed.doc.ai_summary_source,
+      aiSummary: committed.doc.ai_summary,
+      aiSummaryContentSha256: committed.doc.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
     return { doc: committed.doc, bytesWritten: writeResult.sizeBytes };
@@ -3163,6 +3308,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           contentSha256: writeResult.sha256,
           bytes,
           aiSummarySource: committedDoc.ai_summary_source,
+          aiSummary: committedDoc.ai_summary,
+          aiSummaryContentSha256: committedDoc.ai_summary_content_sha256,
           jwtSigningKey: c.env.JWT_SIGNING_KEY,
         });
       }
@@ -4481,6 +4628,8 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             contentSha256: writeResult.sha256,
             bytes: batch.outBytes,
             aiSummarySource: committed.doc.ai_summary_source,
+            aiSummary: committed.doc.ai_summary,
+            aiSummaryContentSha256: committed.doc.ai_summary_content_sha256,
             jwtSigningKey: c.env.JWT_SIGNING_KEY,
           });
           const body: CloudDocOpsResponse = {
@@ -5426,7 +5575,11 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
   });
 
   // ── Cloud Docs: On-demand AI summary generation (folder & single doc) ───────
-  const handleGenerateFolderSummaries = async (c: RouteContext, folderId: string | null): Promise<Response> => {
+  const handleGenerateFolderSummaries = async (
+    c: RouteContext,
+    folderId: string | null,
+    cursor?: string | null,
+  ): Promise<Response> => {
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
 
@@ -5437,55 +5590,44 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       }
     }
 
-    const [allFolders, allDocs] = await Promise.all([
-      listCloudDocFolders(c.env.DB, auth.userId),
-      listCloudDocRows(c.env.DB, auth.userId),
-    ]);
+    const plan = await listCloudDocSummaryBatchPlan(c.env.DB, {
+      userId: auth.userId,
+      folderId,
+      cursor,
+      limit: CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS,
+    });
 
-    const subtreeFolderIds = folderId !== null
-      ? collectRecursiveFolderIds(folderId, allFolders)
-      : null;
-    const subtreeDocs = subtreeFolderIds
-      ? allDocs.filter((doc) => doc.folder_id !== null && subtreeFolderIds.has(doc.folder_id))
-      : allDocs;
-
-    let skippedUnchanged = 0;
-    const eligibleDocs: CloudDocRow[] = [];
-    for (const doc of subtreeDocs) {
-      if (isCloudDocSummaryUpToDate(doc)) {
-        skippedUnchanged += 1;
-      } else {
-        eligibleDocs.push(doc);
-      }
-    }
-
-    const truncated = eligibleDocs.length > CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS;
-    const batchDocs = eligibleDocs.slice(0, CLOUD_DOC_SUMMARY_BATCH_MAX_DOCS);
-
+    const batchDocs = plan.candidates;
     const outcomes = await runWithBoundedConcurrency(
       batchDocs,
       CLOUD_DOC_SUMMARY_BATCH_CONCURRENCY,
-      (doc) => generateCloudDocSummaryOnDemand({
-        db: c.env.DB,
-        storage,
-        doc,
-        jwtSigningKey: c.env.JWT_SIGNING_KEY,
+      async (doc) => ({
+        docId: doc.id,
+        result: await generateCloudDocSummaryOnDemand({
+          db: c.env.DB,
+          storage,
+          doc,
+          jwtSigningKey: c.env.JWT_SIGNING_KEY,
+        }),
       }),
     );
 
+    let skippedUnchanged = plan.skippedUnchanged;
     let completed = 0;
     let queued = 0;
     let skippedEmpty = 0;
     let failed = 0;
     let unavailable = 0;
     const updatedDocs: CloudDocFolderGenerateSummariesResponse['updatedDocs'] = [];
+    const queuedDocIds: string[] = [];
 
-    for (const res of outcomes) {
+    for (const { docId, result: res } of outcomes) {
       if (res.outcome === 'completed') {
         completed += 1;
         updatedDocs.push(res.doc);
       } else if (res.outcome === 'queued') {
         queued += 1;
+        queuedDocIds.push(docId);
       } else if (res.outcome === 'skipped_unchanged') {
         skippedUnchanged += 1;
       } else if (res.outcome === 'skipped_empty') {
@@ -5497,10 +5639,10 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       }
     }
 
-    if (completed === 0 && queued === 0 && unavailable > 0) {
+    if (batchDocs.length > 0 && unavailable === batchDocs.length) {
       return c.json({
         error: 'compression_model_unavailable',
-        total: subtreeDocs.length,
+        total: plan.total,
         skippedUnchanged,
         skippedEmpty,
         unavailable,
@@ -5508,25 +5650,27 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     }
 
     const payload: CloudDocFolderGenerateSummariesResponse = {
-      total: subtreeDocs.length,
+      total: plan.total,
       completed,
       queued,
       skippedUnchanged,
       skippedEmpty,
       failed,
       unavailable,
-      truncated,
+      truncated: plan.truncated,
+      nextCursor: plan.nextCursor,
+      queuedDocIds,
       updatedDocs,
     };
     return c.json(payload);
   };
 
   routes.post(`/cloud-docs${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`, async (c): Promise<Response> => {
-    let rawBody: { folderId?: unknown } = {};
+    let rawBody: { folderId?: unknown; cursor?: unknown } = {};
     try {
       const text = await c.req.text();
       if (text.trim()) {
-        rawBody = JSON.parse(text) as { folderId?: unknown };
+        rawBody = JSON.parse(text) as { folderId?: unknown; cursor?: unknown };
       }
     } catch {
       return c.json({ error: 'invalid_json' }, 400);
@@ -5534,10 +5678,16 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (rawBody.folderId !== undefined && rawBody.folderId !== null && typeof rawBody.folderId !== 'string') {
       return c.json({ error: 'invalid_folder_id' }, 400);
     }
+    if (rawBody.cursor !== undefined && rawBody.cursor !== null && typeof rawBody.cursor !== 'string') {
+      return c.json({ error: 'invalid_cursor' }, 400);
+    }
     const folderId = typeof rawBody.folderId === 'string' && rawBody.folderId.trim()
       ? rawBody.folderId.trim()
       : null;
-    return handleGenerateFolderSummaries(c, folderId);
+    const cursor = typeof rawBody.cursor === 'string' && rawBody.cursor.trim()
+      ? rawBody.cursor.trim()
+      : null;
+    return handleGenerateFolderSummaries(c, folderId, cursor);
   });
 
   routes.post(`/cloud-docs/folders/:id${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`, async (c): Promise<Response> => {
@@ -5545,7 +5695,22 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (!rawId) {
       return c.json({ error: 'invalid_folder_id' }, 400);
     }
-    return handleGenerateFolderSummaries(c, rawId === 'root' ? null : rawId);
+    let rawBody: { cursor?: unknown } = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim()) {
+        rawBody = JSON.parse(text) as { cursor?: unknown };
+      }
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    if (rawBody.cursor !== undefined && rawBody.cursor !== null && typeof rawBody.cursor !== 'string') {
+      return c.json({ error: 'invalid_cursor' }, 400);
+    }
+    const cursor = typeof rawBody.cursor === 'string' && rawBody.cursor.trim()
+      ? rawBody.cursor.trim()
+      : null;
+    return handleGenerateFolderSummaries(c, rawId === 'root' ? null : rawId, cursor);
   });
 
   routes.post(`/cloud-docs/:id${CLOUD_DOCS_GENERATE_SUMMARY_SUBPATH}`, async (c): Promise<Response> => {
@@ -5593,6 +5758,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       aiSummary?: unknown;
       summaryToken?: unknown;
     } | null = null;
+    let verifiedSummaryClaims: Record<string, unknown> | null = null;
 
     if (!userId) {
       // Explicit invalid machine authority, controlled nodes, or non-shared auth failures MUST fail closed.
@@ -5635,6 +5801,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           && claims.contentSha256 === shaStr
         ) {
           userId = outcome.auth.userId;
+          verifiedSummaryClaims = claims;
         }
       }
       if (!userId) {
@@ -5666,6 +5833,23 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     ) {
       return c.json({ error: 'invalid_body' }, 400);
     }
+    const shaStr = body.contentSha256.trim();
+    if (!verifiedSummaryClaims && c.env.JWT_SIGNING_KEY) {
+      const tokenStr = typeof body.summaryToken === 'string' ? body.summaryToken.trim() : '';
+      if (tokenStr) {
+        const claims = verifyJwt(tokenStr, c.env.JWT_SIGNING_KEY) as Record<string, unknown> | null;
+        if (
+          !claims
+          || claims.scope !== 'cloud_doc_auto_summary'
+          || claims.docId !== docId
+          || claims.sub !== userId
+          || claims.contentSha256 !== shaStr
+        ) {
+          return c.json({ error: 'forbidden' }, 403);
+        }
+        verifiedSummaryClaims = claims;
+      }
+    }
     if (body.aiSummary.length > 2_000) {
       return c.json({ error: 'invalid_body' }, 400);
     }
@@ -5674,13 +5858,27 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
       return c.json({ error: 'invalid_body' }, 400);
     }
 
-    const updated = await updateCloudDocAutoAiSummaryIfUnchanged(c.env.DB, {
+    const claimToken = typeof verifiedSummaryClaims?.claimToken === 'string' && verifiedSummaryClaims.claimToken.trim()
+      ? verifiedSummaryClaims.claimToken.trim()
+      : undefined;
+    const allowManualOverride = verifiedSummaryClaims?.overrideManual === true;
+    const updatedDoc = await applyCloudDocAutoAiSummaryIfUnchanged(c.env.DB, {
       docId,
       userId,
-      expectedContentSha256: body.contentSha256.trim(),
+      expectedContentSha256: shaStr,
       aiSummary: sanitized,
+      allowManualOverride,
+      ...(claimToken ? { claimToken } : {}),
     });
-    return c.json({ ok: true, updated });
+    if (updatedDoc) {
+      void globalTaskHub.notifyCloudDocUpdated(c.env.DB, {
+        docId: updatedDoc.id,
+        docVersion: parseCloudDocVersion(updatedDoc.doc_version) ?? 1,
+        saveSeq: Number(updatedDoc.save_seq ?? 0) || 0,
+        contentSha256: updatedDoc.content_sha256,
+      }).catch(() => {});
+    }
+    return c.json({ ok: true, updated: Boolean(updatedDoc) });
   });
 
   // ── Cloud Docs: Delete ──────────────────────────────────────────────────────

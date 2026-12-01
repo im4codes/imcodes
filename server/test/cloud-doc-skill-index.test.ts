@@ -202,15 +202,22 @@ function createSkillIndexTestDb() {
           params as [string, number, string, number, number, string, string, number];
         const row = docs.get(id);
         if (!row || row.user_id !== userId || Number(row.doc_version) !== expectedVersion) return null;
+        const prevSha = row.content_sha256;
         row.storage_key = storage_key;
         row.size_bytes = size_bytes;
         row.content_sha256 = content_sha256;
         row.doc_version = doc_version;
         row.updated_at = updated_at;
         const setPart = s.slice(s.indexOf('SET ') + 4, s.indexOf(' WHERE '));
-        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
-        if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto') {
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto'.*? THEN \$(\d+)/.exec(setPart);
+        const alreadyVerifiedSameSha = prevSha === content_sha256
+          && row.ai_summary_content_sha256 === content_sha256
+          && Boolean(row.ai_summary?.trim());
+        if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto' && !alreadyVerifiedSameSha) {
           row.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
+        }
+        if ((row.ai_summary_source ?? 'auto') === 'auto' && prevSha !== content_sha256) {
+          row.ai_summary_content_sha256 = null;
         }
         return { ...row } as unknown as T;
       }

@@ -6038,6 +6038,10 @@
       "doc_queued": "オンラインノードで AI 要約生成をキューに登録しました",
       "doc_empty": "要約可能なテキストがドキュメントにありません",
       "folder_result": "要約を更新: {{completed}} 件、変更なしスキップ: {{skipped}} 件、キュー登録: {{queued}} 件",
+      "folder_empty_suffix": "テキストなし: {{count}} 件",
+      "folder_failed_suffix": "失敗: {{count}} 件",
+      "folder_unavailable_suffix": "利用不可: {{count}} 件",
+      "folder_truncated_suffix": "残りのドキュメントがあります — もう一度クリックして続行",
       "folder_all_unchanged": "すべての {{count}} 件のドキュメント要約は最新です",
       "folder_none_eligible": "要約生成の対象となるドキュメントがありません",
       "model_unavailable": "圧縮モデルが未設定で、利用可能なオンラインノードもありません"

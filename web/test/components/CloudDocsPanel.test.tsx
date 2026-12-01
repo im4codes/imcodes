@@ -3069,42 +3069,45 @@ describe('CloudDocsPanel', () => {
       .mockImplementationOnce(async () => {
         currentDocs = [rootDoc, updatedChild];
         return {
-          folderId: 'fld-gen',
-          totalDocs: 2,
-          generated: 1,
+          total: 2,
+          completed: 1,
           queued: 0,
           skippedUnchanged: 1,
           skippedEmpty: 0,
           failed: 0,
-          unavailable: false,
+          unavailable: 0,
           truncated: false,
+          nextCursor: null,
+          queuedDocIds: [],
           updatedDocs: [updatedChild],
         };
       })
       .mockResolvedValueOnce({
-        folderId: 'fld-gen',
-        totalDocs: 2,
-        generated: 0,
+        total: 2,
+        completed: 0,
         queued: 0,
         skippedUnchanged: 2,
         skippedEmpty: 0,
         failed: 0,
-        unavailable: false,
+        unavailable: 0,
         truncated: false,
+        nextCursor: null,
+        queuedDocIds: [],
         updatedDocs: [],
       })
       .mockImplementationOnce(async () => {
         currentDocs = [updatedRoot, updatedChild];
         return {
-          folderId: null,
-          totalDocs: 2,
-          generated: 1,
+          total: 2,
+          completed: 1,
           queued: 0,
           skippedUnchanged: 1,
           skippedEmpty: 0,
           failed: 0,
-          unavailable: false,
+          unavailable: 0,
           truncated: false,
+          nextCursor: null,
+          queuedDocIds: [],
           updatedDocs: [updatedRoot],
         };
       });
@@ -3117,7 +3120,7 @@ describe('CloudDocsPanel', () => {
     fireEvent.click(screen.getByTestId('cloud-folder-more-fld-gen'));
     fireEvent.click(screen.getByTestId('generate-summaries-cloud-folder-fld-gen'));
     await waitFor(() => {
-      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenCalledWith('fld-gen');
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenCalledWith('fld-gen', null);
       expect(screen.getByTestId('cloud-docs-summary-notice')).toBeTruthy();
     });
 
@@ -3129,10 +3132,10 @@ describe('CloudDocsPanel', () => {
       expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/up-to-date|already up to date|均已是最新/i);
     });
 
-    // 3. Root toolbar button calls generateCloudDocFolderSummariesApi(null) and updates visible root doc subtitle live
+    // 3. Root toolbar button calls generateCloudDocFolderSummariesApi(null, null) and updates visible root doc subtitle live
     fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
     await waitFor(() => {
-      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(3, null);
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(3, null, null);
       expect(screen.getByTestId('cloud-doc-row-doc-root-1').textContent).toContain('Root overview summary.');
     });
 
@@ -3143,5 +3146,122 @@ describe('CloudDocsPanel', () => {
     fireEvent.contextMenu(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-1'), { clientX: 60, clientY: 80 });
     await screen.findByTestId('cloud-docs-context-menu');
     expect(screen.queryByTestId('cloud-docs-ctx-generate-summary')).toBeNull();
+  });
+
+  it('polls queued summaries past first refresh, preserves inline drafts on skipped_unchanged, and shows mixed/truncated folder results with cursor continuation', async () => {
+    const queuedDoc = makeDoc({ id: 'doc-poll-1', name: 'AsyncSpec.md', aiSummary: null });
+    const draftDoc = makeDoc({ id: 'doc-draft-1', name: 'DraftNotes.md', aiSummary: 'Existing server summary' });
+    let pollCalls = 0;
+
+    listCloudDocsApiMock.mockImplementation(async () => {
+      pollCalls += 1;
+      // Call 1: initial mount; Call 2: first queued poll (still pending on daemon); Call 3+: daemon completed!
+      const updatedQueued = pollCalls >= 3
+        ? { ...queuedDoc, aiSummary: 'Daemon summary arrived after first poll.', updatedAt: queuedDoc.updatedAt + 5000 }
+        : queuedDoc;
+      return {
+        folders: [],
+        docs: [updatedQueued, draftDoc],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+
+    generateCloudDocSummaryApiMock
+      .mockResolvedValueOnce({ status: 'skipped_unchanged', doc: draftDoc })
+      .mockResolvedValueOnce({ status: 'queued' });
+
+    generateCloudDocFolderSummariesApiMock
+      .mockResolvedValueOnce({
+        total: 105,
+        completed: 0,
+        queued: 0,
+        skippedUnchanged: 2,
+        skippedEmpty: 1,
+        failed: 1,
+        unavailable: 1,
+        truncated: true,
+        nextCursor: 'doc-100',
+        queuedDocIds: [],
+        updatedDocs: [],
+      })
+      .mockResolvedValueOnce({
+        total: 105,
+        completed: 1,
+        queued: 0,
+        skippedUnchanged: 104,
+        skippedEmpty: 0,
+        failed: 0,
+        unavailable: 0,
+        truncated: false,
+        nextCursor: null,
+        queuedDocIds: [],
+        updatedDocs: [],
+      });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-poll-1');
+
+    // 1. Open inline rename form, edit draft, trigger Generate returning skipped_unchanged -> draft MUST NOT be overwritten
+    fireEvent.click(screen.getByTestId('cloud-doc-more-doc-draft-1'));
+    fireEvent.click(screen.getByTestId('rename-cloud-doc-doc-draft-1'));
+    const summaryInput = (await screen.findByTestId('cloud-docs-ai-summary-input')) as HTMLInputElement;
+    fireEvent.input(summaryInput, { target: { value: 'My unsaved curated draft' } });
+    fireEvent.click(screen.getByTestId('cloud-docs-ai-summary-generate-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-draft-1');
+    });
+    expect((screen.getByTestId('cloud-docs-ai-summary-input') as HTMLInputElement).value).toBe('My unsaved curated draft');
+    fireEvent.click(screen.getByRole('button', { name: /Cancel/i }));
+
+    // 2. Mixed/truncated folder result shows actual failed/unavailable/empty/truncated notice (not "all up to date") & passes nextCursor on repeat click
+    fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(1, null, null);
+      const text = screen.getByTestId('cloud-docs-summary-notice').textContent ?? '';
+      expect(text).not.toMatch(/already have up-to-date|均已是最新/i);
+      expect(text).toMatch(/failed:\s*1/i);
+      expect(text).toMatch(/unavailable:\s*1/i);
+      expect(text).toMatch(/continue|继续/i);
+    });
+
+    fireEvent.click(screen.getByTestId('cloud-docs-generate-folder-summaries-btn'));
+    await waitFor(() => {
+      expect(generateCloudDocFolderSummariesApiMock).toHaveBeenNthCalledWith(2, null, 'doc-100');
+    });
+
+    // 3. Queued summary polling resolves AFTER first refresh misses, updates subtitle live, and stops polling cleanly
+    vi.useFakeTimers();
+    try {
+      const listCallsBeforeQueue = listCloudDocsApiMock.mock.calls.length;
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-poll-1'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-poll-1'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(generateCloudDocSummaryApiMock).toHaveBeenCalledWith('doc-poll-1');
+
+      // First poll at 2000ms still sees stale null summary
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(listCallsBeforeQueue + 1);
+      expect(screen.getByTestId('cloud-doc-row-doc-poll-1').textContent).not.toContain('Daemon summary arrived after first poll.');
+
+      // Second poll at +3000ms picks up daemon completion and updates subtitle live
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(listCallsBeforeQueue + 2);
+      expect(screen.getByTestId('cloud-doc-row-doc-poll-1').textContent).toContain('Daemon summary arrived after first poll.');
+
+      // Once resolved, no further polling timers fire
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(listCloudDocsApiMock.mock.calls.length).toBe(listCallsBeforeQueue + 2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

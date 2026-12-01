@@ -510,6 +510,112 @@ export async function deleteCloudDocFolderTree(
 
 // ── Cloud Docs ────────────────────────────────────────────────────────────────
 
+export interface CloudDocSummaryBatchPlan {
+  total: number;
+  skippedUnchanged: number;
+  candidates: CloudDocRow[];
+  truncated: boolean;
+  nextCursor: string | null;
+}
+
+export async function listCloudDocSummaryBatchPlan(
+  db: Database,
+  params: {
+    userId: string;
+    folderId: string | null;
+    cursor?: string | null;
+    limit: number;
+  },
+): Promise<CloudDocSummaryBatchPlan> {
+  const boundedLimit = Math.max(1, Math.min(500, Math.floor(params.limit)));
+  const cleanCursor = typeof params.cursor === 'string' && params.cursor.trim() ? params.cursor.trim() : null;
+  const fetchLimit = boundedLimit + 1;
+
+  if (params.folderId !== null) {
+    const counts = await db.queryOne<{ total: number; skipped_unchanged: number }>(
+      `WITH RECURSIVE subtree(id) AS (
+         SELECT id FROM cloud_doc_folders WHERE id = $2 AND user_id = $1
+         UNION
+         SELECT f.id FROM cloud_doc_folders f INNER JOIN subtree s ON f.parent_id = s.id WHERE f.user_id = $1
+       )
+       SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (
+                WHERE COALESCE(BTRIM(d.ai_summary), '') <> ''
+                  AND d.ai_summary_content_sha256 = d.content_sha256
+              )::int AS skipped_unchanged
+         FROM cloud_docs d
+        WHERE d.user_id = $1
+          AND d.folder_id IN (SELECT id FROM subtree)`,
+      [params.userId, params.folderId],
+    );
+    const rows = await db.query<CloudDocRow>(
+      `WITH RECURSIVE subtree(id) AS (
+         SELECT id FROM cloud_doc_folders WHERE id = $2 AND user_id = $1
+         UNION
+         SELECT f.id FROM cloud_doc_folders f INNER JOIN subtree s ON f.parent_id = s.id WHERE f.user_id = $1
+       )
+       SELECT d.id, d.user_id, d.folder_id, d.name, d.ext, d.mime_type, d.size_bytes, d.content_sha256,
+              d.storage_key, d.doc_version, d.ai_index_mode, d.ai_summary, d.ai_summary_source, d.ai_summary_content_sha256,
+              d.created_at, d.updated_at, d.last_opened_at
+         FROM cloud_docs d
+        WHERE d.user_id = $1
+          AND d.folder_id IN (SELECT id FROM subtree)
+          AND (
+            COALESCE(BTRIM(d.ai_summary), '') = ''
+            OR d.ai_summary_content_sha256 IS DISTINCT FROM d.content_sha256
+          )
+          AND ($3::text IS NULL OR d.id > $3)
+        ORDER BY d.id ASC
+        LIMIT $4`,
+      [params.userId, params.folderId, cleanCursor, fetchLimit],
+    );
+    const truncated = rows.length > boundedLimit;
+    const candidates = truncated ? rows.slice(0, boundedLimit) : rows;
+    return {
+      total: Number(counts?.total ?? 0),
+      skippedUnchanged: Number(counts?.skipped_unchanged ?? 0),
+      candidates,
+      truncated,
+      nextCursor: truncated ? candidates[candidates.length - 1]?.id ?? null : null,
+    };
+  }
+
+  const counts = await db.queryOne<{ total: number; skipped_unchanged: number }>(
+    `SELECT COUNT(*)::int AS total,
+            COUNT(*) FILTER (
+              WHERE COALESCE(BTRIM(d.ai_summary), '') <> ''
+                AND d.ai_summary_content_sha256 = d.content_sha256
+            )::int AS skipped_unchanged
+       FROM cloud_docs d
+      WHERE d.user_id = $1`,
+    [params.userId],
+  );
+  const rows = await db.query<CloudDocRow>(
+    `SELECT d.id, d.user_id, d.folder_id, d.name, d.ext, d.mime_type, d.size_bytes, d.content_sha256,
+            d.storage_key, d.doc_version, d.ai_index_mode, d.ai_summary, d.ai_summary_source, d.ai_summary_content_sha256,
+            d.created_at, d.updated_at, d.last_opened_at
+       FROM cloud_docs d
+      WHERE d.user_id = $1
+        AND (
+          COALESCE(BTRIM(d.ai_summary), '') = ''
+          OR d.ai_summary_content_sha256 IS DISTINCT FROM d.content_sha256
+        )
+        AND ($2::text IS NULL OR d.id > $2)
+      ORDER BY d.id ASC
+      LIMIT $3`,
+    [params.userId, cleanCursor, fetchLimit],
+  );
+  const truncated = rows.length > boundedLimit;
+  const candidates = truncated ? rows.slice(0, boundedLimit) : rows;
+  return {
+    total: Number(counts?.total ?? 0),
+    skippedUnchanged: Number(counts?.skipped_unchanged ?? 0),
+    candidates,
+    truncated,
+    nextCursor: truncated ? candidates[candidates.length - 1]?.id ?? null : null,
+  };
+}
+
 export async function listCloudDocRows(
   db: Database,
   userId: string,
@@ -721,6 +827,14 @@ export async function updateCloudDocMetadata(
       `ai_summary_content_sha256 = CASE WHEN $${summaryIdx} <> '' THEN content_sha256 ELSE NULL END`,
     );
   }
+  if (params.aiSummary !== undefined || params.aiSummarySource !== undefined) {
+    // Fence off any in-flight auto/on-demand summary claim so a concurrent completion cannot clobber user edits.
+    assignments.push(
+      'ai_summary_claimed_sha256 = NULL',
+      'ai_summary_claimed_at = 0',
+      'ai_summary_claim_token = NULL',
+    );
+  }
   pushSet('updated_at', now);
 
   values.push(params.docId);
@@ -741,6 +855,23 @@ export async function updateCloudDocMetadata(
      RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
        storage_key, doc_version, ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at`,
     values,
+  );
+}
+
+function appendCommitAutoAiSummaryAssignments(
+  assignments: string[],
+  values: unknown[],
+  autoAiSummary: string | undefined,
+): void {
+  if (autoAiSummary === undefined) return;
+  values.push(sanitizeCloudDocAutoAiSummary(autoAiSummary));
+  const summaryIdx = values.length;
+  // Preserve verified model summaries when content SHA ($3) is unchanged; refresh heuristic fallback only on content change or missing verified summary.
+  assignments.push(
+    `ai_summary = CASE WHEN ai_summary_source = 'auto' AND (content_sha256 IS DISTINCT FROM $3 OR ai_summary_content_sha256 IS DISTINCT FROM $3 OR COALESCE(BTRIM(ai_summary), '') = '') THEN $${summaryIdx} ELSE ai_summary END`,
+  );
+  assignments.push(
+    `ai_summary_content_sha256 = CASE WHEN ai_summary_source = 'auto' AND content_sha256 IS DISTINCT FROM $3 THEN NULL ELSE ai_summary_content_sha256 END`,
   );
 }
 
@@ -801,15 +932,7 @@ export async function commitCloudDocContent(
     values.push(params.folderId ?? null);
     assignments.push(`folder_id = $${values.length}`);
   }
-  if (params.autoAiSummary !== undefined) {
-    values.push(sanitizeCloudDocAutoAiSummary(params.autoAiSummary));
-    assignments.push(
-      `ai_summary = CASE WHEN ai_summary_source = 'auto' THEN $${values.length} ELSE ai_summary END`,
-    );
-    assignments.push(
-      `ai_summary_content_sha256 = CASE WHEN ai_summary_source = 'auto' AND content_sha256 IS DISTINCT FROM $3 THEN NULL ELSE ai_summary_content_sha256 END`,
-    );
-  }
+  appendCommitAutoAiSummaryAssignments(assignments, values, params.autoAiSummary);
 
   const row = await db.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
@@ -2262,15 +2385,7 @@ export async function commitCloudDocContentWithLeaseInTx(
     values.push(params.folderId ?? null);
     assignments.push(`folder_id = $${values.length}`);
   }
-  if (params.autoAiSummary !== undefined) {
-    values.push(sanitizeCloudDocAutoAiSummary(params.autoAiSummary));
-    assignments.push(
-      `ai_summary = CASE WHEN ai_summary_source = 'auto' THEN $${values.length} ELSE ai_summary END`,
-    );
-    assignments.push(
-      `ai_summary_content_sha256 = CASE WHEN ai_summary_source = 'auto' AND content_sha256 IS DISTINCT FROM $3 THEN NULL ELSE ai_summary_content_sha256 END`,
-    );
-  }
+  appendCommitAutoAiSummaryAssignments(assignments, values, params.autoAiSummary);
 
   const row = await tx.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
@@ -2290,27 +2405,6 @@ export async function commitCloudDocContentWithLeaseInTx(
   return { status: 'committed', doc: row };
 }
 
-export async function resetCloudDocSummarySourceForOnDemand(
-  db: Database,
-  params: {
-    docId: string;
-    userId: string;
-    contentSha256: string;
-  },
-): Promise<boolean> {
-  const row = await db.queryOne<{ id: string }>(
-    `UPDATE cloud_docs
-        SET ai_summary_source = 'auto'
-      WHERE id = $1
-        AND user_id = $2
-        AND content_sha256 = $3
-        AND ai_summary_source <> 'auto'
-      RETURNING id`,
-    [params.docId, params.userId, params.contentSha256],
-  );
-  return Boolean(row?.id);
-}
-
 export async function claimCloudDocAutoSummaryDispatch(
   db: Database,
   params: {
@@ -2325,26 +2419,7 @@ export async function claimCloudDocAutoSummaryDispatch(
 ): Promise<CloudDocRow | null> {
   const now = params.now ?? Date.now();
   const expireBefore = now - Math.max(1_000, params.leaseMs ?? 120_000);
-  if (params.allowManualOverride) {
-    return db.queryOne<CloudDocRow>(
-      `UPDATE cloud_docs
-          SET ai_summary_claimed_sha256 = $3,
-              ai_summary_claimed_at = $4,
-              ai_summary_claim_token = $6,
-              ai_summary_source = 'auto'
-        WHERE id = $1
-          AND user_id = $2
-          AND content_sha256 = $3
-          AND (
-            ai_summary_claimed_sha256 IS DISTINCT FROM $3
-            OR ai_summary_claimed_at < $5
-          )
-        RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
-          storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
-          ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at`,
-      [params.docId, params.userId, params.contentSha256, now, expireBefore, params.claimToken],
-    );
-  }
+  const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
   return db.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
         SET ai_summary_claimed_sha256 = $3,
@@ -2352,8 +2427,11 @@ export async function claimCloudDocAutoSummaryDispatch(
             ai_summary_claim_token = $6
       WHERE id = $1
         AND user_id = $2
-        AND ai_summary_source = 'auto'
-        AND content_sha256 = $3
+        AND content_sha256 = $3${sourceClause}
+        AND (
+          COALESCE(BTRIM(ai_summary), '') = ''
+          OR ai_summary_content_sha256 IS DISTINCT FROM $3
+        )
         AND (
           ai_summary_claimed_sha256 IS DISTINCT FROM $3
           OR ai_summary_claimed_at < $5
@@ -2374,17 +2452,22 @@ export async function refreshCloudDocAutoSummaryDispatchClaim(
     claimToken: string;
     leaseMs?: number;
     now?: number;
+    allowManualOverride?: boolean;
   },
 ): Promise<boolean> {
   const now = params.now ?? Date.now();
   const validSince = now - Math.max(1_000, params.leaseMs ?? 120_000);
+  const sourceClause = params.allowManualOverride ? '' : "\n        AND ai_summary_source = 'auto'";
   const row = await db.queryOne<{ id: string }>(
     `UPDATE cloud_docs
         SET ai_summary_claimed_at = $4
       WHERE id = $1
         AND user_id = $2
-        AND ai_summary_source = 'auto'
-        AND content_sha256 = $3
+        AND content_sha256 = $3${sourceClause}
+        AND (
+          COALESCE(BTRIM(ai_summary), '') = ''
+          OR ai_summary_content_sha256 IS DISTINCT FROM $3
+        )
         AND ai_summary_claimed_sha256 = $3
         AND ai_summary_claim_token = $5
         AND ai_summary_claimed_at >= $6
@@ -2424,23 +2507,37 @@ export async function applyCloudDocAutoAiSummaryIfUnchanged(
     expectedContentSha256: string;
     aiSummary: string;
     allowManualOverride?: boolean;
+    claimToken?: string;
   },
 ): Promise<CloudDocRow | null> {
   const normalized = sanitizeCloudDocAutoAiSummary(params.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
   if (!normalized) return null;
-  const sourceClause = params.allowManualOverride ? '' : " AND ai_summary_source = 'auto'";
+  const values: unknown[] = [normalized, params.docId, params.userId, params.expectedContentSha256];
+  const conditions = [
+    'id = $2',
+    'user_id = $3',
+    'content_sha256 = $4',
+  ];
+  if (!params.allowManualOverride) {
+    conditions.push("ai_summary_source = 'auto'");
+  }
+  if (params.claimToken) {
+    values.push(params.claimToken);
+    conditions.push('ai_summary_claimed_sha256 = $4', `ai_summary_claim_token = $${values.length}`);
+  }
   return db.queryOne<CloudDocRow>(
     `UPDATE cloud_docs
         SET ai_summary = $1,
             ai_summary_source = 'auto',
-            ai_summary_content_sha256 = content_sha256
-      WHERE id = $2
-        AND user_id = $3
-        AND content_sha256 = $4${sourceClause}
+            ai_summary_content_sha256 = content_sha256,
+            ai_summary_claimed_sha256 = NULL,
+            ai_summary_claimed_at = 0,
+            ai_summary_claim_token = NULL
+      WHERE ${conditions.join('\n        AND ')}
       RETURNING id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
         storage_key, doc_version, save_seq, write_lease_token, write_lease_epoch, write_lease_expires_at,
         ai_index_mode, ai_summary, ai_summary_source, ai_summary_content_sha256, created_at, updated_at, last_opened_at`,
-    [normalized, params.docId, params.userId, params.expectedContentSha256],
+    values,
   );
 }
 

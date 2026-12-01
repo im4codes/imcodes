@@ -6038,6 +6038,10 @@
       "doc_queued": "Генерация ИИ-сводки поставлена в очередь на онлайн-узле",
       "doc_empty": "В документе нет извлекаемого текста для сводки",
       "folder_result": "Обновлено сводок: {{completed}}, пропущено без изменений: {{skipped}}, в очереди: {{queued}}",
+      "folder_empty_suffix": "пустых: {{count}}",
+      "folder_failed_suffix": "ошибок: {{count}}",
+      "folder_unavailable_suffix": "недоступно: {{count}}",
+      "folder_truncated_suffix": "остались ещё документы — нажмите снова для продолжения",
       "folder_all_unchanged": "У всех {{count}} документов ИИ-сводки уже актуальны",
       "folder_none_eligible": "Нет документов, подходящих для генерации сводки",
       "model_unavailable": "Модель сжатия не настроена, а доступные онлайн-узлы отсутствуют"

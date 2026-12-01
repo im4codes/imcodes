@@ -6038,6 +6038,10 @@
       "doc_queued": "Queued AI summary generation on online node",
       "doc_empty": "Document has no extractable text to summarize",
       "folder_result": "Summaries updated: {{completed}}, unchanged skipped: {{skipped}}, queued: {{queued}}",
+      "folder_empty_suffix": "empty: {{count}}",
+      "folder_failed_suffix": "failed: {{count}}",
+      "folder_unavailable_suffix": "unavailable: {{count}}",
+      "folder_truncated_suffix": "more remaining — click again to continue",
       "folder_all_unchanged": "All {{count}} documents already have up-to-date AI summaries",
       "folder_none_eligible": "No documents eligible for summary generation",
       "model_unavailable": "No compression model configured and no online node available"

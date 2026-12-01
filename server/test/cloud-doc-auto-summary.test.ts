@@ -11,13 +11,16 @@ import {
   type CloudDocFolderRow,
   type CloudDocRow,
   updateCloudDocAutoAiSummaryIfUnchanged,
+  updateCloudDocMetadata,
 } from '../src/db/cloud-docs.js';
 import {
   createCloudDocsRoutes,
+  deliverCloudDocAutoSummaryLocally,
   registerCloudDocSummaryRuntimeDeps,
   scheduleCloudDocAutoSummary,
   signCloudDocAutoSummaryToken,
 } from '../src/routes/cloud-docs.js';
+import { globalTaskHub } from '../src/services/global-task-hub.js';
 import { LocalCloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import {
@@ -27,7 +30,11 @@ import {
 } from '../src/ws/daemon-pod-rebalance.js';
 import { signJwt, sha256Hex } from '../src/security/crypto.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../shared/auth-token-types.js';
-import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../shared/cloud-docs.js';
+import {
+  CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_WS,
+  buildCloudDocAutoSummaryPrompts,
+} from '../../shared/cloud-docs.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -52,12 +59,14 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = $3')) {
         const [id, userId, contentSha, now, expireBefore, claimToken] = params as [string, string, string, number, number, string];
         const doc = docs.get(id);
-        const allowManual = !s.includes("WHERE id = $1 AND user_id = $2 AND ai_summary_source = 'auto'");
+        const allowManual = !s.includes("AND ai_summary_source = 'auto'");
+        const alreadyVerified = Boolean(doc?.ai_summary?.trim()) && doc?.ai_summary_content_sha256 === contentSha;
         if (
           !doc
           || doc.user_id !== userId
           || (!allowManual && doc.ai_summary_source !== 'auto')
           || doc.content_sha256 !== contentSha
+          || alreadyVerified
           || (doc.ai_summary_claimed_sha256 === contentSha && (doc.ai_summary_claimed_at ?? 0) >= expireBefore)
         ) {
           return null;
@@ -65,26 +74,35 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         doc.ai_summary_claimed_sha256 = contentSha;
         doc.ai_summary_claimed_at = now;
         doc.ai_summary_claim_token = claimToken;
-        if (allowManual) doc.ai_summary_source = 'auto';
         return { ...doc } as unknown as T;
       }
-      if (s.startsWith("UPDATE cloud_docs SET ai_summary_source = 'auto' WHERE id = $1")) {
-        const [id, userId, contentSha] = params as [string, string, string];
-        const doc = docs.get(id);
-        if (!doc || doc.user_id !== userId || doc.content_sha256 !== contentSha || doc.ai_summary_source === 'auto') {
-          return null;
-        }
-        doc.ai_summary_source = 'auto';
-        return { id: doc.id } as unknown as T;
+      if (s.startsWith('UPDATE cloud_docs SET ai_summary = $1, ai_summary_source = $2')) {
+        // updateCloudDocMetadata mock for concurrent manual PATCH
+        const aiSummary = params[0] as string;
+        const aiSource = params[1] as 'auto' | 'manual';
+        const docId = params[params.length - 2] as string;
+        const userId = params[params.length - 1] as string;
+        const doc = docs.get(docId);
+        if (!doc || doc.user_id !== userId) return null;
+        doc.ai_summary = aiSummary;
+        doc.ai_summary_source = aiSource;
+        doc.ai_summary_content_sha256 = aiSummary.trim() ? doc.content_sha256 : null;
+        doc.ai_summary_claimed_sha256 = null;
+        doc.ai_summary_claimed_at = 0;
+        doc.ai_summary_claim_token = null;
+        return { ...doc } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_at = $4')) {
         const [id, userId, contentSha, now, claimToken, validSince] = params as [string, string, string, number, string, number];
         const doc = docs.get(id);
+        const allowManual = !s.includes("AND ai_summary_source = 'auto'");
+        const alreadyVerified = Boolean(doc?.ai_summary?.trim()) && doc?.ai_summary_content_sha256 === contentSha;
         if (
           !doc
           || doc.user_id !== userId
-          || doc.ai_summary_source !== 'auto'
+          || (!allowManual && doc.ai_summary_source !== 'auto')
           || doc.content_sha256 !== contentSha
+          || alreadyVerified
           || doc.ai_summary_claimed_sha256 !== contentSha
           || doc.ai_summary_claim_token !== claimToken
           || (doc.ai_summary_claimed_at ?? 0) < validSince
@@ -106,16 +124,53 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         return null;
       }
       if (s.startsWith("UPDATE cloud_docs SET ai_summary = $1, ai_summary_source = 'auto', ai_summary_content_sha256 = content_sha256")) {
-        const [aiSummary, id, userId, expectedSha] = params as [string, string, string, string];
+        const [aiSummary, id, userId, expectedSha, claimToken] = params as [string, string, string, string, string?];
         const doc = docs.get(id);
-        const requireAuto = s.includes("AND ai_summary_source = 'auto'");
-        if (!doc || doc.user_id !== userId || doc.content_sha256 !== expectedSha || (requireAuto && doc.ai_summary_source !== 'auto')) {
+        const wherePart = s.slice(s.indexOf(' WHERE ') + 7);
+        const requireAuto = wherePart.includes("ai_summary_source = 'auto'");
+        const requireClaimToken = wherePart.includes('ai_summary_claim_token = $5');
+        if (
+          !doc
+          || doc.user_id !== userId
+          || doc.content_sha256 !== expectedSha
+          || (requireAuto && doc.ai_summary_source !== 'auto')
+          || (requireClaimToken && (doc.ai_summary_claimed_sha256 !== expectedSha || doc.ai_summary_claim_token !== claimToken))
+        ) {
           return null;
         }
         doc.ai_summary = aiSummary;
         doc.ai_summary_source = 'auto';
         doc.ai_summary_content_sha256 = doc.content_sha256;
+        doc.ai_summary_claimed_sha256 = null;
+        doc.ai_summary_claimed_at = 0;
+        doc.ai_summary_claim_token = null;
         return { ...doc } as unknown as T;
+      }
+      if (s.includes('AS skipped_unchanged FROM cloud_docs d')) {
+        const userId = params[0] as string;
+        const rootFolderId = s.includes('d.folder_id IN (SELECT id FROM subtree)') ? (params[1] as string) : null;
+        const collectSubtree = (rootId: string): Set<string> => {
+          const visited = new Set<string>([rootId]);
+          const queue = [rootId];
+          while (queue.length > 0) {
+            const cur = queue.shift()!;
+            for (const f of folders.values()) {
+              if (f.user_id === userId && f.parent_id === cur && !visited.has(f.id)) {
+                visited.add(f.id);
+                queue.push(f.id);
+              }
+            }
+          }
+          return visited;
+        };
+        const subtree = rootFolderId ? collectSubtree(rootFolderId) : null;
+        const scoped = [...docs.values()].filter(
+          (d) => d.user_id === userId && (!subtree || (d.folder_id !== null && subtree.has(d.folder_id))),
+        );
+        const skipped_unchanged = scoped.filter(
+          (d) => Boolean(d.ai_summary?.trim()) && d.ai_summary_content_sha256 === d.content_sha256,
+        ).length;
+        return { total: scoped.length, skipped_unchanged } as unknown as T;
       }
       if (s.includes('FROM cloud_doc_folders WHERE id = $1 AND user_id = $2')) {
         const [fid, uid] = params as [string, string];
@@ -145,6 +200,40 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
     },
     async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('FROM cloud_docs d WHERE d.user_id = $1')) {
+        const userId = params[0] as string;
+        const hasSubtree = s.includes('d.folder_id IN (SELECT id FROM subtree)');
+        const rootFolderId = hasSubtree ? (params[1] as string) : null;
+        const cursor = (hasSubtree ? params[2] : params[1]) as string | null;
+        const limit = Number(hasSubtree ? params[3] : params[2]);
+        const collectSubtree = (rootId: string): Set<string> => {
+          const visited = new Set<string>([rootId]);
+          const queue = [rootId];
+          while (queue.length > 0) {
+            const cur = queue.shift()!;
+            for (const f of folders.values()) {
+              if (f.user_id === userId && f.parent_id === cur && !visited.has(f.id)) {
+                visited.add(f.id);
+                queue.push(f.id);
+              }
+            }
+          }
+          return visited;
+        };
+        const subtree = rootFolderId ? collectSubtree(rootFolderId) : null;
+        return [...docs.values()]
+          .filter((d) => {
+            if (d.user_id !== userId) return false;
+            if (subtree && (d.folder_id === null || !subtree.has(d.folder_id))) return false;
+            const upToDate = Boolean(d.ai_summary?.trim()) && d.ai_summary_content_sha256 === d.content_sha256;
+            if (upToDate) return false;
+            if (cursor && d.id <= cursor) return false;
+            return true;
+          })
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .slice(0, limit)
+          .map((r) => ({ ...r })) as unknown as T[];
+      }
       if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
         return [...folders.values()].filter((r) => r.user_id === params[0]).map((r) => ({ ...r })) as unknown as T[];
       }
@@ -797,7 +886,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     });
     expect(sendDaemonSpy).not.toHaveBeenCalled();
 
-    // 2. No plugin hook -> falls back to WsBridge.sendToOneOnlineUserDaemon
+    // 2. Verified same SHA skips background scheduling (0 WS dispatches), while new content SHA falls back to WsBridge
     __setLoadedEnterpriseServerPluginForTests(null);
     scheduleCloudDocAutoSummary({
       db: ctx.db,
@@ -807,6 +896,22 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       ext: '.md',
       contentSha256: 'sha_v1',
       bytes: Buffer.from('# Architecture\nDetailed rollout steps and health gates.', 'utf8'),
+      aiSummarySource: 'auto',
+      jwtSigningKey: SIGNING_KEY,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sendDaemonSpy).not.toHaveBeenCalled();
+
+    ctx.docs.get('cdoc_1')!.content_sha256 = 'sha_v2';
+    ctx.docs.get('cdoc_1')!.ai_summary_content_sha256 = null;
+    scheduleCloudDocAutoSummary({
+      db: ctx.db,
+      userId: 'owner-1',
+      docId: 'cdoc_1',
+      name: 'plan.md',
+      ext: '.md',
+      contentSha256: 'sha_v2',
+      bytes: Buffer.from('# Architecture V2\nDetailed rollout steps and health gates.', 'utf8'),
       aiSummarySource: 'auto',
       jwtSigningKey: SIGNING_KEY,
     });
@@ -821,7 +926,7 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
     expect(builtPayload).toMatchObject({
       docId: 'cdoc_1',
       name: 'plan.md',
-      contentSha256: 'sha_v1',
+      contentSha256: 'sha_v2',
     });
     expect(typeof builtPayload.summaryToken).toBe('string');
 
@@ -935,9 +1040,17 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(queuedRes.status).toBe(200);
       expect(await queuedRes.json()).toEqual({ status: 'queued' });
       expect(sendDaemonSpy).toHaveBeenCalledTimes(1);
-      expect(doc.ai_summary_source).toBe('auto');
+      // Until writeback commits, ai_summary_source stays 'manual' so failed/canceled dispatches never silently downgrade it!
+      expect(doc.ai_summary_source).toBe('manual');
 
       // 6. Daemon offline & no server compression model -> 409 compression_model_unavailable
+      // AND preserves prior ai_summary_source='manual' untouched!
+      doc.ai_summary = 'Curated manual note preserved across failure';
+      doc.ai_summary_source = 'manual';
+      doc.ai_summary_content_sha256 = 'older_sha';
+      doc.ai_summary_claimed_sha256 = null;
+      doc.ai_summary_claimed_at = 0;
+      doc.ai_summary_claim_token = null;
       sendDaemonSpy.mockResolvedValueOnce(null);
       ctx.servers.clear();
       const unavailableRes = await ctx.app.request('/api/cloud-docs/cdoc_1/generate-summary', {
@@ -946,6 +1059,8 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       });
       expect(unavailableRes.status).toBe(409);
       expect(await unavailableRes.json()).toEqual({ error: 'compression_model_unavailable' });
+      expect(doc.ai_summary_source).toBe('manual');
+      expect(doc.ai_summary).toBe('Curated manual note preserved across failure');
     } finally {
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     }
@@ -1035,6 +1150,349 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(secondRes.status).toBe(200);
       expect(await secondRes.json()).toMatchObject({ total: 3, completed: 0, skippedUnchanged: 3 });
       expect(runServerTextCompletion).toHaveBeenCalledTimes(2);
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tightens summary prompt as shortest direct phrase with hard ceiling', () => {
+    const prompts = buildCloudDocAutoSummaryPrompts('Runbook.md', 'Restart daemon on staging');
+    expect(prompts.systemPrompt).toContain(`<= ${CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS} characters`);
+    expect(prompts.systemPrompt.toLowerCase()).toContain('shortest, most direct');
+    expect(prompts.systemPrompt.toLowerCase()).toContain('hard ceiling, not a length target');
+    expect(prompts.systemPrompt.toLowerCase()).toContain('never pad');
+  });
+
+  it('deduplicates concurrent single + folder + auto generation via unified pre-model claim and receiver SHA check', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const v1 = await storage.write('owner-1/cdoc_race_v1', Buffer.from('# Race Spec\nEnsure single model run.', 'utf8'));
+      ctx.docs.set('cdoc_race', makeDocRow({
+        id: 'cdoc_race',
+        folder_id: null,
+        name: 'race.md',
+        content_sha256: v1.sha256,
+        size_bytes: v1.sizeBytes,
+        storage_key: 'owner-1/cdoc_race_v1',
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+
+      let modelEntered!: () => void;
+      const enteredPromise = new Promise<void>((r) => { modelEntered = r; });
+      let resolveModel!: (v: { text: string; model: string }) => void;
+      const modelGate = new Promise<{ text: string; model: string }>((r) => { resolveModel = r; });
+      const runServerTextCompletion = vi.fn().mockImplementation(async () => {
+        modelEntered();
+        return modelGate;
+      });
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion,
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      const singlePromise = ctx.app.request('/api/cloud-docs/cdoc_race/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      await enteredPromise;
+
+      // Overlapping folder batch + background schedule while single request holds pre-model claim
+      const batchRes = await ctx.app.request('/api/cloud-docs/generate-summaries', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(batchRes.status).toBe(200);
+      expect(await batchRes.json()).toMatchObject({ total: 1, completed: 0, queued: 1 });
+
+      scheduleCloudDocAutoSummary({
+        db: ctx.db,
+        userId: 'owner-1',
+        docId: 'cdoc_race',
+        name: 'race.md',
+        ext: '.md',
+        contentSha256: v1.sha256,
+        bytes: Buffer.from('# Race Spec\nEnsure single model run.', 'utf8'),
+        aiSummarySource: 'auto',
+        jwtSigningKey: SIGNING_KEY,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(runServerTextCompletion).toHaveBeenCalledTimes(1);
+
+      resolveModel({ text: 'Single execution winner summary.', model: 'm1' });
+      const singleRes = await singlePromise;
+      expect(singleRes.status).toBe(200);
+      expect(await singleRes.json()).toMatchObject({
+        status: 'completed',
+        doc: { id: 'cdoc_race', aiSummary: 'Single execution winner summary.' },
+      });
+
+      // Receiver deliverCloudDocAutoSummaryLocally rejects already-verified SHA cleanly
+      const bridgeFrames: string[] = [];
+      const delivered = await deliverCloudDocAutoSummaryLocally(
+        ctx.db,
+        storage,
+        SIGNING_KEY,
+        { docId: 'cdoc_race', userId: 'owner-1', contentSha256: v1.sha256, targetServerIds: ['srv-1'] },
+        () => ({ rebalanceDaemonConnection: () => false, isFullDaemonConnected: () => true, sendToDaemon: (m) => { bridgeFrames.push(m); return true; } }),
+      );
+      expect(delivered).toBeNull();
+      expect(bridgeFrames).toHaveLength(0);
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('protects concurrent manual PATCH and preserves manual source across failed WS dispatch, stale writeback, and emits CLOUD_DOC_UPDATED on commit', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const v1 = await storage.write('owner-1/cdoc_man_v1', Buffer.from('# Manual Guard\nContent v1.', 'utf8'));
+      ctx.docs.set('cdoc_man', makeDocRow({
+        id: 'cdoc_man',
+        name: 'manual.md',
+        content_sha256: v1.sha256,
+        size_bytes: v1.sizeBytes,
+        storage_key: 'owner-1/cdoc_man_v1',
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+
+      // 1. Concurrent manual PATCH while server completion is in flight prevents overwrite
+      let modelEntered!: () => void;
+      const enteredPromise = new Promise<void>((r) => { modelEntered = r; });
+      let resolveModel!: (v: { text: string; model: string }) => void;
+      const runServerTextCompletion = vi.fn().mockImplementation(async () => {
+        modelEntered();
+        return new Promise<{ text: string; model: string }>((r) => { resolveModel = r; });
+      });
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion,
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      const inFlightReq = ctx.app.request('/api/cloud-docs/cdoc_man/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      await enteredPromise;
+
+      await updateCloudDocMetadata(ctx.db, {
+        userId: 'owner-1',
+        docId: 'cdoc_man',
+        aiSummary: 'User handwritten summary during flight',
+      });
+
+      resolveModel({ text: 'Late server model summary', model: 'm1' });
+      const res1 = await inFlightReq;
+      expect(res1.status).toBe(200);
+      expect(await res1.json()).toMatchObject({
+        status: 'skipped_unchanged',
+        doc: { aiSummary: 'User handwritten summary during flight' },
+      });
+      expect(ctx.docs.get('cdoc_man')!.ai_summary_source).toBe('manual');
+
+      // 2. Definite WS failure on stale manual doc keeps ai_summary_source='manual'; subsequent valid WS commit emits CLOUD_DOC_UPDATED and rejects stale summaryToken
+      __setLoadedEnterpriseServerPluginForTests(null);
+      const v2 = await storage.write('owner-1/cdoc_man_v2', Buffer.from('# Manual Guard V2\nUpdated bytes.', 'utf8'));
+      const doc = ctx.docs.get('cdoc_man')!;
+      doc.content_sha256 = v2.sha256;
+      doc.storage_key = 'owner-1/cdoc_man_v2';
+      doc.ai_summary_source = 'manual';
+      doc.ai_summary_content_sha256 = v1.sha256;
+
+      const sendDaemonSpy = vi.spyOn(WsBridge, 'sendToOneOnlineUserDaemon').mockResolvedValueOnce(null);
+      const failRes = await ctx.app.request('/api/cloud-docs/cdoc_man/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(failRes.status).toBe(409);
+      expect(doc.ai_summary_source).toBe('manual');
+
+      let capturedToken = '';
+      sendDaemonSpy.mockImplementationOnce(async (_ids, _ev, payloadOrBuilder) => {
+        const built = typeof payloadOrBuilder === 'function' ? payloadOrBuilder('srv-1') : payloadOrBuilder;
+        capturedToken = String((built as { summaryToken?: string }).summaryToken ?? '');
+        return 'srv-1';
+      });
+      const queuedRes = await ctx.app.request('/api/cloud-docs/cdoc_man/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(queuedRes.status).toBe(200);
+      expect(capturedToken.length).toBeGreaterThan(10);
+      // Until writeback arrives, manual source remains intact!
+      expect(doc.ai_summary_source).toBe('manual');
+
+      const notifySpy = vi.spyOn(globalTaskHub, 'notifyCloudDocUpdated').mockResolvedValue(undefined);
+      const writebackRes = await ctx.app.request('/api/cloud-docs/cdoc_man/auto-summary', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${userBearer('owner-1')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contentSha256: v2.sha256,
+          aiSummary: 'Daemon generated summary v2',
+          summaryToken: capturedToken,
+        }),
+      });
+      expect(writebackRes.status).toBe(200);
+      expect(await writebackRes.json()).toEqual({ ok: true, updated: true });
+      expect(doc.ai_summary).toBe('Daemon generated summary v2');
+      expect(doc.ai_summary_source).toBe('auto');
+      expect(doc.ai_summary_content_sha256).toBe(v2.sha256);
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+
+      // Replaying stale summaryToken after commit or after manual PATCH is rejected!
+      const staleRes = await ctx.app.request('/api/cloud-docs/cdoc_man/auto-summary', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${userBearer('owner-1')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          contentSha256: v2.sha256,
+          aiSummary: 'Stale replay should fail',
+          summaryToken: capturedToken,
+        }),
+      });
+      expect(staleRes.status).toBe(200);
+      expect(await staleRes.json()).toEqual({ ok: true, updated: false });
+      expect(doc.ai_summary).toBe('Daemon generated summary v2');
+    } finally {
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles >100 docs with unchanged skip, empty prefix, cursor continuation to valid tail, concurrency peak 3, and strict 409 only when all processed are unavailable', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      // 3 unchanged docs + 100 empty docs + 5 valid docs (sorted IDs: d_001..d_108)
+      const emptyWrite = await storage.write('owner-1/empty_blob', Buffer.from('', 'utf8'));
+      const validWrite = await storage.write('owner-1/valid_blob', Buffer.from('# Tail Doc\nValid extractable content.', 'utf8'));
+      for (let i = 1; i <= 108; i += 1) {
+        const id = `d_${String(i).padStart(3, '0')}`;
+        if (i <= 3) {
+          ctx.docs.set(id, makeDocRow({
+            id,
+            name: `${id}.md`,
+            content_sha256: validWrite.sha256,
+            storage_key: 'owner-1/valid_blob',
+            ai_summary: 'Already verified',
+            ai_summary_content_sha256: validWrite.sha256,
+          }));
+        } else if (i <= 103) {
+          ctx.docs.set(id, makeDocRow({
+            id,
+            name: `${id}.md`,
+            content_sha256: emptyWrite.sha256,
+            size_bytes: 0,
+            storage_key: 'owner-1/empty_blob',
+            ai_summary: '',
+            ai_summary_content_sha256: null,
+          }));
+        } else {
+          ctx.docs.set(id, makeDocRow({
+            id,
+            name: `${id}.md`,
+            content_sha256: validWrite.sha256,
+            size_bytes: validWrite.sizeBytes,
+            storage_key: 'owner-1/valid_blob',
+            ai_summary: '',
+            ai_summary_content_sha256: null,
+          }));
+        }
+      }
+
+      let active = 0;
+      let peak = 0;
+      const runServerTextCompletion = vi.fn().mockImplementation(async (_db, input: { userPrompt: string }) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 15));
+        active -= 1;
+        const m = /d_\d{3}/.exec(input.userPrompt)?.[0] ?? 'doc';
+        return { text: `Summary for ${m}`, model: 'm1' };
+      });
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion,
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      // Page 1: skips 3 unchanged in SQL, hits 100 empty docs, returns nextCursor without calling model
+      const p1 = await ctx.app.request('/api/cloud-docs/generate-summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({ folderId: null }),
+      });
+      expect(p1.status).toBe(200);
+      const b1 = (await p1.json()) as {
+        total: number;
+        completed: number;
+        skippedUnchanged: number;
+        skippedEmpty: number;
+        truncated: boolean;
+        nextCursor: string | null;
+      };
+      expect(b1).toMatchObject({
+        total: 108,
+        completed: 0,
+        skippedUnchanged: 3,
+        skippedEmpty: 100,
+        truncated: true,
+        nextCursor: 'd_103',
+      });
+      expect(runServerTextCompletion).not.toHaveBeenCalled();
+
+      // Page 2 with cursor advances past empty prefix and summarizes the 5 tail docs with peak concurrency 3
+      const p2 = await ctx.app.request('/api/cloud-docs/generate-summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({ folderId: null, cursor: b1.nextCursor }),
+      });
+      expect(p2.status).toBe(200);
+      const b2 = (await p2.json()) as {
+        completed: number;
+        truncated: boolean;
+        nextCursor: string | null;
+        updatedDocs: Array<{ id: string }>;
+      };
+      expect(b2.completed).toBe(5);
+      expect(b2.truncated).toBe(false);
+      expect(b2.nextCursor).toBeNull();
+      expect(b2.updatedDocs.map((d) => d.id)).toEqual(['d_104', 'd_105', 'd_106', 'd_107', 'd_108']);
+      expect(peak).toBe(3);
+
+      // Mixed empty + unavailable when no model/daemon available returns 200 (not 409) when some processed docs were empty!
+      __setLoadedEnterpriseServerPluginForTests(null);
+      ctx.servers.clear();
+      ctx.docs.set('d_109_unavail', makeDocRow({
+        id: 'd_109_unavail',
+        name: 'd_109.md',
+        content_sha256: validWrite.sha256,
+        size_bytes: validWrite.sizeBytes,
+        storage_key: 'owner-1/valid_blob',
+        ai_summary: '',
+        ai_summary_content_sha256: null,
+      }));
+      const mixedUnavail = await ctx.app.request('/api/cloud-docs/generate-summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({ folderId: null, cursor: 'd_102' }),
+      });
+      expect(mixedUnavail.status).toBe(200);
+      expect(await mixedUnavail.json()).toMatchObject({ skippedEmpty: 1, unavailable: 1, truncated: false });
+
+      // When ALL processed candidates (cursor past empty docs -> only d_109_unavail) are unavailable -> 409!
+      const allUnavail = await ctx.app.request('/api/cloud-docs/generate-summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({ folderId: null, cursor: 'd_108' }),
+      });
+      expect(allUnavail.status).toBe(409);
+      expect(await allUnavail.json()).toMatchObject({ error: 'compression_model_unavailable', unavailable: 1 });
     } finally {
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     }

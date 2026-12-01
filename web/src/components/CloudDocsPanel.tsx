@@ -688,6 +688,9 @@ export function CloudDocsPanel({
   const previewTitleCancelledRef = useRef(false);
   const savedStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queuedSummaryRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSummaryDocsRef = useRef<Map<string, { baselineSummary: string; baselineUpdatedAt: number }>>(new Map());
+  const queuedSummaryPollAttemptRef = useRef(0);
+  const folderSummaryCursorRef = useRef<Map<string, string>>(new Map());
   const editGenCounterRef = useRef(0);
   const activePreviewRef = useRef<{ docId: string | null; previewSeq: number; editGen: number }>({
     docId: null,
@@ -719,6 +722,8 @@ export function CloudDocsPanel({
       shareTargetRef.current = null;
       if (savedStatusTimerRef.current) clearTimeout(savedStatusTimerRef.current);
       if (queuedSummaryRefreshTimerRef.current) clearTimeout(queuedSummaryRefreshTimerRef.current);
+      pendingSummaryDocsRef.current.clear();
+      folderSummaryCursorRef.current.clear();
     };
   }, []);
 
@@ -1394,14 +1399,59 @@ export function CloudDocsPanel({
     applyDocsProjection((prev) => prev.map((d) => byId.get(d.id) ?? d));
   }, [applyDocsProjection]);
 
-  const scheduleQueuedSummaryRefresh = useCallback(() => {
+  const QUEUED_SUMMARY_POLL_DELAYS_MS = [2_000, 3_000, 4_000, 5_000, 6_000, 8_000] as const;
+
+  const scheduleQueuedSummaryRefresh = useCallback((docIds: readonly string[]) => {
+    const byId = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
+    for (const id of docIds) {
+      const existing = byId.get(id);
+      pendingSummaryDocsRef.current.set(id, {
+        baselineSummary: existing?.aiSummary ?? '',
+        baselineUpdatedAt: existing?.updatedAt ?? 0,
+      });
+    }
+    queuedSummaryPollAttemptRef.current = 0;
     if (queuedSummaryRefreshTimerRef.current) clearTimeout(queuedSummaryRefreshTimerRef.current);
-    queuedSummaryRefreshTimerRef.current = setTimeout(() => {
-      queuedSummaryRefreshTimerRef.current = null;
-      if (mountedRef.current) {
-        void refreshData();
+
+    const scheduleNext = () => {
+      const idx = queuedSummaryPollAttemptRef.current;
+      if (idx >= QUEUED_SUMMARY_POLL_DELAYS_MS.length || pendingSummaryDocsRef.current.size === 0) {
+        pendingSummaryDocsRef.current.clear();
+        return;
       }
-    }, 3000);
+      const delayMs = QUEUED_SUMMARY_POLL_DELAYS_MS[idx]!;
+      queuedSummaryPollAttemptRef.current = idx + 1;
+      queuedSummaryRefreshTimerRef.current = setTimeout(() => {
+        queuedSummaryRefreshTimerRef.current = null;
+        if (!mountedRef.current) return;
+        void refreshData().then((freshDocs) => {
+          if (!mountedRef.current) return;
+          if (freshDocs) {
+            const freshById = new Map(freshDocs.map((d) => [d.id, d]));
+            for (const [pendingId, baseline] of [...pendingSummaryDocsRef.current.entries()]) {
+              const doc = freshById.get(pendingId);
+              if (!doc) continue;
+              const nextSummary = doc.aiSummary ?? '';
+              const hasUpdatedSummary = nextSummary.trim().length > 0
+                && (nextSummary !== baseline.baselineSummary || doc.updatedAt !== baseline.baselineUpdatedAt);
+              if (hasUpdatedSummary) {
+                pendingSummaryDocsRef.current.delete(pendingId);
+                setRenamingTarget((prev) => {
+                  if (!prev || prev.kind !== 'doc' || prev.id !== pendingId) return prev;
+                  if (prev.aiSummary !== prev.initialAiSummary) return prev;
+                  return { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary };
+                });
+              }
+            }
+          }
+          if (pendingSummaryDocsRef.current.size > 0) {
+            scheduleNext();
+          }
+        });
+      }, delayMs);
+    };
+
+    scheduleNext();
   }, [refreshData]);
 
   const handleSummaryActionError = useCallback((err: unknown) => {
@@ -1432,19 +1482,23 @@ export function CloudDocsPanel({
       if (!mountedRef.current) return;
       if (res.doc) {
         mergeUpdatedSummaryDocs([res.doc]);
-        const nextSummary = res.doc.aiSummary ?? '';
-        setRenamingTarget((prev) => (
-          prev && prev.kind === 'doc' && prev.id === docId
-            ? { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary }
-            : prev
-        ));
       }
       if (res.status === 'completed') {
+        pendingSummaryDocsRef.current.delete(docId);
+        if (res.doc) {
+          const nextSummary = res.doc.aiSummary ?? '';
+          setRenamingTarget((prev) => {
+            if (!prev || prev.kind !== 'doc' || prev.id !== docId) return prev;
+            if (prev.aiSummary !== prev.initialAiSummary) return prev;
+            return { ...prev, aiSummary: nextSummary, initialAiSummary: nextSummary };
+          });
+        }
         setSummaryNotice({
           kind: 'info',
           text: t('cloud_docs.ai_summary.doc_completed', 'AI summary updated'),
         });
       } else if (res.status === 'skipped_unchanged') {
+        pendingSummaryDocsRef.current.delete(docId);
         setSummaryNotice({
           kind: 'info',
           text: t('cloud_docs.ai_summary.doc_unchanged', 'Content unchanged — kept existing AI summary'),
@@ -1454,7 +1508,7 @@ export function CloudDocsPanel({
           kind: 'info',
           text: t('cloud_docs.ai_summary.doc_queued', 'Queued AI summary generation on online node'),
         });
-        scheduleQueuedSummaryRefresh();
+        scheduleQueuedSummaryRefresh([docId]);
       } else if (res.status === 'skipped_empty') {
         setSummaryNotice({
           kind: 'warn',
@@ -1482,36 +1536,86 @@ export function CloudDocsPanel({
     setError(null);
     setSummaryNotice(null);
     setGeneratingFolderId(folderId ?? 'root');
+    const cursorKey = folderId ?? '__root__';
     try {
-      const res = await generateCloudDocFolderSummariesApi(folderId);
+      const cursor = folderSummaryCursorRef.current.get(cursorKey) ?? null;
+      const res = await generateCloudDocFolderSummariesApi(folderId, cursor);
       if (!mountedRef.current) return;
+      if (res.truncated && res.nextCursor) {
+        folderSummaryCursorRef.current.set(cursorKey, res.nextCursor);
+      } else {
+        folderSummaryCursorRef.current.delete(cursorKey);
+      }
       if (res.updatedDocs?.length) {
         mergeUpdatedSummaryDocs(res.updatedDocs);
       }
-      if (res.completed > 0 || res.queued > 0) {
-        setSummaryNotice({
-          kind: 'info',
-          text: t(
-            'cloud_docs.ai_summary.folder_result',
-            'Summaries updated: {{completed}}, unchanged skipped: {{skipped}}, queued: {{queued}}',
-            { completed: res.completed, skipped: res.skippedUnchanged, queued: res.queued },
-          ),
-        });
-        if (res.queued > 0) scheduleQueuedSummaryRefresh();
-      } else if (res.skippedUnchanged > 0) {
+      const total = Number(res.total ?? 0);
+      const completed = Number(res.completed ?? 0);
+      const queued = Number(res.queued ?? 0);
+      const skippedUnchanged = Number(res.skippedUnchanged ?? 0);
+      const skippedEmpty = Number(res.skippedEmpty ?? 0);
+      const failed = Number(res.failed ?? 0);
+      const unavailable = Number(res.unavailable ?? 0);
+      const isPureAllUnchanged = completed === 0
+        && queued === 0
+        && failed === 0
+        && unavailable === 0
+        && skippedEmpty === 0
+        && !res.truncated
+        && skippedUnchanged > 0;
+      const isNoneEligible = total === 0
+        || (
+          completed === 0
+          && queued === 0
+          && skippedUnchanged === 0
+          && skippedEmpty === 0
+          && failed === 0
+          && unavailable === 0
+          && !res.truncated
+        );
+
+      if (isPureAllUnchanged) {
         setSummaryNotice({
           kind: 'info',
           text: t(
             'cloud_docs.ai_summary.folder_all_unchanged',
             'All {{count}} documents already have up-to-date AI summaries',
-            { count: res.skippedUnchanged },
+            { count: skippedUnchanged },
           ),
         });
-      } else {
+      } else if (isNoneEligible) {
         setSummaryNotice({
           kind: 'warn',
           text: t('cloud_docs.ai_summary.folder_none_eligible', 'No documents eligible for summary generation'),
         });
+      } else {
+        const parts: string[] = [
+          t(
+            'cloud_docs.ai_summary.folder_result',
+            'Summaries updated: {{completed}}, unchanged skipped: {{skipped}}, queued: {{queued}}',
+            { completed, skipped: skippedUnchanged, queued },
+          ),
+        ];
+        if (skippedEmpty > 0) {
+          parts.push(t('cloud_docs.ai_summary.folder_empty_suffix', 'empty: {{count}}', { count: skippedEmpty }));
+        }
+        if (failed > 0) {
+          parts.push(t('cloud_docs.ai_summary.folder_failed_suffix', 'failed: {{count}}', { count: failed }));
+        }
+        if (unavailable > 0) {
+          parts.push(t('cloud_docs.ai_summary.folder_unavailable_suffix', 'unavailable: {{count}}', { count: unavailable }));
+        }
+        if (res.truncated) {
+          parts.push(t('cloud_docs.ai_summary.folder_truncated_suffix', 'more remaining — click again to continue'));
+        }
+        const hasIssue = failed > 0 || unavailable > 0 || (completed === 0 && queued === 0);
+        setSummaryNotice({
+          kind: hasIssue ? 'warn' : 'info',
+          text: parts.join(' · '),
+        });
+        if (queued > 0) {
+          scheduleQueuedSummaryRefresh(res.queuedDocIds?.length ? res.queuedDocIds : ['__folder_batch__']);
+        }
       }
     } catch (err: unknown) {
       if (!mountedRef.current) return;

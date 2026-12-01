@@ -6038,6 +6038,10 @@
       "doc_queued": "Generación de resumen de IA en cola en un nodo en línea",
       "doc_empty": "El documento no contiene texto extraíble para resumir",
       "folder_result": "Resúmenes actualizados: {{completed}}, omitidos sin cambios: {{skipped}}, en cola: {{queued}}",
+      "folder_empty_suffix": "vacíos: {{count}}",
+      "folder_failed_suffix": "con error: {{count}}",
+      "folder_unavailable_suffix": "no disponibles: {{count}}",
+      "folder_truncated_suffix": "quedan más documentos; haz clic de nuevo para continuar",
       "folder_all_unchanged": "Los {{count}} documentos ya tienen su resumen de IA actualizado",
       "folder_none_eligible": "No hay documentos aptos para generar resúmenes",
       "model_unavailable": "No hay ningún modelo de compresión configurado ni nodos en línea disponibles"

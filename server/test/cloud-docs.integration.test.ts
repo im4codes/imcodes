@@ -893,4 +893,220 @@ describe('cloud-docs & migration 105 PostgreSQL integration', () => {
     expect(cleared?.ai_summary_content_sha256).toBeNull();
     expect(isCloudDocSummaryUpToDate((await getCloudDocById(db, row1.id))!)).toBe(false);
   });
+
+  it('preserves verified model summaries on same-byte normal & lease saves, fences claims & manual edits, and paginates recursive SQL subtrees in PG18', async () => {
+    const {
+      insertCloudDoc,
+      getCloudDocById,
+      updateCloudDocMetadata,
+      commitCloudDocContent,
+      acquireCloudDocWriteLeaseInTx,
+      commitCloudDocContentWithLeaseInTx,
+      claimCloudDocAutoSummaryDispatch,
+      releaseCloudDocAutoSummaryDispatchClaim,
+      applyCloudDocAutoAiSummaryIfUnchanged,
+      listCloudDocSummaryBatchPlan,
+      isCloudDocSummaryUpToDate,
+    } = await import('../src/db/cloud-docs.js');
+
+    // 1. Same-byte commitCloudDocContent AND commitCloudDocContentWithLeaseInTx preserve verified model summary & hash
+    await insertCloudDoc(db, {
+      id: 'cd-pg-samebyte',
+      userId: 'cd-owner',
+      folderId: null,
+      name: 'SameByte.docx',
+      ext: '.docx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      sizeBytes: 128,
+      contentSha256: 'sha-same-1',
+      storageKey: 'cd-owner/cd-pg-samebyte/v1',
+      aiSummary: 'Heuristic initial line',
+      aiSummarySource: 'auto',
+    });
+    const verified = await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-samebyte',
+      userId: 'cd-owner',
+      expectedContentSha256: 'sha-same-1',
+      aiSummary: 'Verified compression model summary.',
+    });
+    expect(verified?.ai_summary_content_sha256).toBe('sha-same-1');
+
+    const sameNormal = await commitCloudDocContent(db, {
+      docId: 'cd-pg-samebyte',
+      userId: 'cd-owner',
+      expectedVersion: 1,
+      bumpVersion: true,
+      newStorageKey: 'cd-owner/cd-pg-samebyte/v2',
+      sizeBytes: 128,
+      contentSha256: 'sha-same-1',
+      autoAiSummary: 'Heuristic must not overwrite same-byte verified summary',
+    });
+    expect(sameNormal.status).toBe('committed');
+    if (sameNormal.status === 'committed') {
+      expect(sameNormal.doc.ai_summary).toBe('Verified compression model summary.');
+      expect(sameNormal.doc.ai_summary_content_sha256).toBe('sha-same-1');
+      expect(isCloudDocSummaryUpToDate(sameNormal.doc)).toBe(true);
+    }
+
+    const now = Date.now();
+    await acquireCloudDocWriteLeaseInTx(db, {
+      docId: 'cd-pg-samebyte',
+      leaseToken: 'lease-tok-1',
+      nextLeaseEpoch: 1,
+      leaseExpiresAt: now + 60_000,
+    });
+    const sameLease = await commitCloudDocContentWithLeaseInTx(db, {
+      docId: 'cd-pg-samebyte',
+      userId: 'cd-owner',
+      expectedVersion: 2,
+      bumpVersion: true,
+      bumpSaveSeq: false,
+      currentSaveSeq: 0,
+      leaseToken: 'lease-tok-1',
+      leaseEpoch: 1,
+      now,
+      newStorageKey: 'cd-owner/cd-pg-samebyte/v3',
+      sizeBytes: 128,
+      contentSha256: 'sha-same-1',
+      autoAiSummary: 'Heuristic lease must not overwrite same-byte verified summary',
+    });
+    expect(sameLease.status).toBe('committed');
+    if (sameLease.status === 'committed') {
+      expect(sameLease.doc.ai_summary).toBe('Verified compression model summary.');
+      expect(sameLease.doc.ai_summary_content_sha256).toBe('sha-same-1');
+    }
+
+    // Verified same-SHA doc is rejected atomically by claimCloudDocAutoSummaryDispatch
+    expect(await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-samebyte',
+      userId: 'cd-owner',
+      contentSha256: 'sha-same-1',
+      claimToken: 'claim-should-fail',
+      now,
+      allowManualOverride: true,
+    })).toBeNull();
+
+    // 2. Manual source preservation + concurrent PATCH invalidating active claim token
+    await insertCloudDoc(db, {
+      id: 'cd-pg-manual-fence',
+      userId: 'cd-owner',
+      folderId: null,
+      name: 'ManualFence.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 64,
+      contentSha256: 'sha-man-v2',
+      storageKey: 'cd-owner/cd-pg-manual-fence/v2',
+      aiSummary: 'Older curated manual summary',
+      aiSummarySource: 'manual',
+      aiSummaryContentSha256: 'sha-man-v1',
+    });
+    const claimedManual = await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-manual-fence',
+      userId: 'cd-owner',
+      contentSha256: 'sha-man-v2',
+      claimToken: 'claim-manual-1',
+      now,
+      allowManualOverride: true,
+    });
+    expect(claimedManual?.ai_summary_source).toBe('manual');
+
+    // Concurrent manual PATCH clears active claim token
+    const patchedManual = await updateCloudDocMetadata(db, {
+      userId: 'cd-owner',
+      docId: 'cd-pg-manual-fence',
+      aiSummary: 'Freshly saved manual summary',
+    });
+    expect(patchedManual?.ai_summary_source).toBe('manual');
+    expect(patchedManual?.ai_summary_content_sha256).toBe('sha-man-v2');
+
+    // Old in-flight completion with stale claimToken is rejected atomically
+    expect(await applyCloudDocAutoAiSummaryIfUnchanged(db, {
+      docId: 'cd-pg-manual-fence',
+      userId: 'cd-owner',
+      expectedContentSha256: 'sha-man-v2',
+      aiSummary: 'Stale model completion',
+      allowManualOverride: true,
+      claimToken: 'claim-manual-1',
+    })).toBeNull();
+    expect((await getCloudDocById(db, 'cd-pg-manual-fence', 'cd-owner'))?.ai_summary).toBe('Freshly saved manual summary');
+
+    // Releasing an override claim keeps ai_summary_source = 'manual'
+    await insertCloudDoc(db, {
+      id: 'cd-pg-manual-rel',
+      userId: 'cd-owner',
+      folderId: null,
+      name: 'ManualRelease.md',
+      ext: '.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 64,
+      contentSha256: 'sha-rel-v2',
+      storageKey: 'cd-owner/cd-pg-manual-rel/v2',
+      aiSummary: 'Manual summary v1',
+      aiSummarySource: 'manual',
+      aiSummaryContentSha256: 'sha-rel-v1',
+    });
+    expect(await claimCloudDocAutoSummaryDispatch(db, {
+      docId: 'cd-pg-manual-rel',
+      userId: 'cd-owner',
+      contentSha256: 'sha-rel-v2',
+      claimToken: 'claim-rel-1',
+      now,
+      allowManualOverride: true,
+    })).not.toBeNull();
+    expect(await releaseCloudDocAutoSummaryDispatchClaim(db, {
+      docId: 'cd-pg-manual-rel',
+      contentSha256: 'sha-rel-v2',
+      claimToken: 'claim-rel-1',
+    })).toBe(true);
+    expect((await getCloudDocById(db, 'cd-pg-manual-rel', 'cd-owner'))?.ai_summary_source).toBe('manual');
+
+    // 3. PG18 cyclic recursive CTE + >100 candidate cursor pagination
+    const parentFld = await createCloudDocFolder(db, { userId: 'cd-owner', name: 'BatchRoot' });
+    const childFld = await createCloudDocFolder(db, { userId: 'cd-owner', name: 'BatchChild', parentId: parentFld.id });
+    const cycleFld = await createCloudDocFolder(db, { userId: 'cd-owner', name: 'BatchCycle', parentId: childFld.id });
+    await db.execute('UPDATE cloud_doc_folders SET parent_id = $1 WHERE id = $2', [cycleFld.id, parentFld.id]);
+
+    for (let i = 1; i <= 107; i += 1) {
+      const id = `cd-pg-batch-${String(i).padStart(3, '0')}`;
+      const isUnchanged = i <= 5;
+      await insertCloudDoc(db, {
+        id,
+        userId: 'cd-owner',
+        folderId: i % 2 === 0 ? childFld.id : cycleFld.id,
+        name: `Doc${i}.md`,
+        ext: '.md',
+        mimeType: 'text/markdown',
+        sizeBytes: 10,
+        contentSha256: `sha-${i}`,
+        storageKey: `cd-owner/${id}/v1`,
+        aiSummary: isUnchanged ? 'Up-to-date summary' : '',
+        aiSummarySource: 'auto',
+        ...(isUnchanged ? { aiSummaryContentSha256: `sha-${i}` } : {}),
+      });
+    }
+
+    const page1 = await listCloudDocSummaryBatchPlan(db, {
+      userId: 'cd-owner',
+      folderId: parentFld.id,
+      limit: 100,
+    });
+    expect(page1.total).toBe(107);
+    expect(page1.skippedUnchanged).toBe(5);
+    expect(page1.candidates).toHaveLength(100);
+    expect(page1.truncated).toBe(true);
+    expect(page1.nextCursor).toBe('cd-pg-batch-105');
+
+    const page2 = await listCloudDocSummaryBatchPlan(db, {
+      userId: 'cd-owner',
+      folderId: parentFld.id,
+      cursor: page1.nextCursor,
+      limit: 100,
+    });
+    expect(page2.total).toBe(107);
+    expect(page2.skippedUnchanged).toBe(5);
+    expect(page2.candidates.map((c) => c.id)).toEqual(['cd-pg-batch-106', 'cd-pg-batch-107']);
+    expect(page2.truncated).toBe(false);
+    expect(page2.nextCursor).toBeNull();
+  });
 });

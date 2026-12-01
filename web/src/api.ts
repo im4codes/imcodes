@@ -5147,13 +5147,18 @@ export async function generateCloudDocSummaryApi(
 
 export async function generateCloudDocFolderSummariesApi(
   folderId: string | null,
+  cursor?: string | null,
 ): Promise<CloudDocFolderGenerateSummariesResponse> {
   const path = folderId
     ? `${CLOUD_DOCS_API_PATH}/folders/${encodeURIComponent(folderId)}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`
     : `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_FOLDER_GENERATE_SUMMARIES_SUBPATH}`;
+  const cleanCursor = typeof cursor === 'string' && cursor.trim() ? cursor.trim() : null;
+  const payload = folderId
+    ? (cleanCursor ? { cursor: cleanCursor } : null)
+    : { folderId: null, ...(cleanCursor ? { cursor: cleanCursor } : {}) };
   return apiFetch<CloudDocFolderGenerateSummariesResponse>(path, {
     method: 'POST',
-    ...(folderId ? {} : { body: JSON.stringify({ folderId: null }) }),
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
   });
 }
 

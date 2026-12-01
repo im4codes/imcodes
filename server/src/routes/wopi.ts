@@ -838,6 +838,8 @@ export function createWopiRoutes(
               contentSha256: writeResult.sha256,
               bytes: nextBytes,
               aiSummarySource: committedDoc.ai_summary_source,
+              aiSummary: committedDoc.ai_summary,
+              aiSummaryContentSha256: committedDoc.ai_summary_content_sha256,
               jwtSigningKey: c.env.JWT_SIGNING_KEY,
             });
           }

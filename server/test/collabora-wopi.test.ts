@@ -282,12 +282,20 @@ function createWopiTestDb() {
         const shaMatch = /\bcontent_sha256 = \$(\d+)/.exec(wherePart);
         if (shaMatch && row.content_sha256 !== params[Number(shaMatch[1]) - 1]) return null;
         if (wherePart.includes("ai_summary_source = 'auto'") && row.ai_summary_source !== 'auto') return null;
+        const prevSha = row.content_sha256;
+        const nextSha = typeof params[2] === 'string' ? params[2] : prevSha;
         for (const m of setPart.matchAll(/(\w+) = \$(\d+)/g)) {
           (row as unknown as Record<string, unknown>)[m[1]!] = params[Number(m[2]) - 1];
         }
-        const caseAutoMatch = /ai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
-        if (caseAutoMatch && row.ai_summary_source === 'auto') {
+        const caseAutoMatch = /ai_summary = CASE WHEN ai_summary_source = 'auto'.*? THEN \$(\d+)/.exec(setPart);
+        const alreadyVerifiedSameSha = prevSha === nextSha
+          && row.ai_summary_content_sha256 === nextSha
+          && Boolean(row.ai_summary?.trim());
+        if (caseAutoMatch && row.ai_summary_source === 'auto' && !alreadyVerifiedSameSha) {
           row.ai_summary = params[Number(caseAutoMatch[1]) - 1] as string;
+        }
+        if (row.ai_summary_source === 'auto' && prevSha !== nextSha && setPart.includes('ai_summary_content_sha256 = CASE')) {
+          row.ai_summary_content_sha256 = null;
         }
         if (setPart.includes('write_lease_token = NULL')) {
           row.write_lease_token = null;

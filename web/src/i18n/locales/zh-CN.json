@@ -6038,6 +6038,10 @@
       "doc_queued": "已派发至在线节点后台生成 AI 摘要",
       "doc_empty": "文档没有可提取的文本内容",
       "folder_result": "已更新 {{completed}} 篇摘要，跳过未变化 {{skipped}} 篇，后台生成中 {{queued}} 篇",
+      "folder_empty_suffix": "无文本 {{count}} 篇",
+      "folder_failed_suffix": "失败 {{count}} 篇",
+      "folder_unavailable_suffix": "不可用 {{count}} 篇",
+      "folder_truncated_suffix": "仍有剩余文档，再次点击可继续",
       "folder_all_unchanged": "全部 {{count}} 篇文档摘要均已是最新，无需重复生成",
       "folder_none_eligible": "没有可生成摘要的文档",
       "model_unavailable": "未配置压缩模型且没有可用的在线节点"

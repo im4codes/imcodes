@@ -578,7 +578,7 @@ function createInMemoryCloudDocsDb() {
         if (mimeMatch) row.mime_type = params[Number(mimeMatch[1]) - 1] as string;
         const folderMatch = /\bfolder_id = \$(\d+)/.exec(setPart);
         if (folderMatch) row.folder_id = params[Number(folderMatch[1]) - 1] as string | null;
-        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto' THEN \$(\d+)/.exec(setPart);
+        const autoSummaryMatch = /\bai_summary = CASE WHEN ai_summary_source = 'auto'.*? THEN \$(\d+)/.exec(setPart);
         if (autoSummaryMatch && (row.ai_summary_source ?? 'auto') === 'auto') {
           row.ai_summary = params[Number(autoSummaryMatch[1]) - 1] as string;
         }

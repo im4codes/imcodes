@@ -6038,6 +6038,10 @@
       "doc_queued": "온라인 노드에서 AI 요약 생성을 대기열에 추가했습니다",
       "doc_empty": "문서에 요약할 수 있는 텍스트가 없습니다",
       "folder_result": "요약 업데이트: {{completed}}개, 변경 없음 건너뜀: {{skipped}}개, 대기열: {{queued}}개",
+      "folder_empty_suffix": "텍스트 없음: {{count}}개",
+      "folder_failed_suffix": "실패: {{count}}개",
+      "folder_unavailable_suffix": "사용 불가: {{count}}개",
+      "folder_truncated_suffix": "남은 문서가 있습니다 — 계속하려면 다시 클릭하세요",
       "folder_all_unchanged": "모든 {{count}}개 문서의 AI 요약이 이미 최신입니다",
       "folder_none_eligible": "요약을 생성할 수 있는 문서가 없습니다",
       "model_unavailable": "압축 모델이 설정되지 않았고 사용 가능한 온라인 노드도 없습니다"
