@@ -41,7 +41,11 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
         import { render } from 'preact';
         import i18n from ${JSON.stringify(resolve(webDir, 'src/i18n/index.ts'))};
         import { SessionControls } from ${JSON.stringify(resolve(webDir, 'src/components/SessionControls.tsx'))};
-        import { setServerR2RelayEnabled } from ${JSON.stringify(resolve(webDir, 'src/r2-relay-preference.ts'))};
+        import {
+          saveServerDefaultUploadTransport,
+          setFileRelayUser,
+          setServerR2RelayEnabled,
+        } from ${JSON.stringify(resolve(webDir, 'src/r2-relay-preference.ts'))};
         import { applyUiScale, UI_SCALE_EVENT } from ${JSON.stringify(resolve(webDir, 'src/ui-scale.ts'))};
 
         window.__BUILD_TIME__ = new Date(2026, 10, 30, 1, 0, 0).toISOString();
@@ -64,9 +68,11 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           ...overrides,
         });
 
-        window.__mountScenario = async ({ lang, mode, zoomScale }) => {
+        window.__mountScenario = async ({ lang, mode, zoomScale, defaultTransport = null }) => {
           await i18n.changeLanguage(lang || 'es');
           setServerR2RelayEnabled(true);
+          setFileRelayUser('user-browser');
+          saveServerDefaultUploadTransport('user-browser', 'srv-browser', defaultTransport);
           applyUiScale(zoomScale ?? 100);
           window.dispatchEvent(new CustomEvent(UI_SCALE_EVENT, { detail: { scale: zoomScale ?? 100 } }));
 
@@ -75,6 +81,7 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           root.innerHTML = '';
 
           const container = document.createElement('div');
+          let compact = false;
           if (mode === 'mobile') {
             container.style.cssText = 'position:fixed;left:0;right:0;bottom:0;background:#0f172a;';
           } else if (mode === 'desktop-pane') {
@@ -83,6 +90,10 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           } else if (mode === 'subsession-float') {
             container.className = 'subsession-window';
             container.style.cssText = 'position:fixed;left:950px;top:12px;width:320px;height:250px;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end;background:#0f172a;';
+          } else if (mode === 'subcard-compact') {
+            compact = true;
+            container.className = 'subcard subcard-input-area';
+            container.style.cssText = 'position:fixed;left:40px;top:40px;width:300px;overflow:hidden;background:#0f172a;';
           }
           root.appendChild(container);
 
@@ -90,7 +101,8 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
             <SessionControls
               ws={makeWs()}
               serverId="srv-browser"
-              activeSession={makeSession({ runtimeType: mode === 'subsession-float' ? 'transport' : 'process' })}
+              compact={compact}
+              activeSession={makeSession({ runtimeType: mode === 'desktop-pane' ? 'process' : 'transport' })}
               quickData={{
                 data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
                 loaded: true,
@@ -201,45 +213,98 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           await menu.waitFor({ state: 'hidden' });
         }
 
-        // Desktop 1280x800: .session-pane left clip and dragged top-right floating .subsession-window clip.
+        // Desktop 1280x800: split buttons in .session-pane, dragged .subsession-window (320px), and narrow compact subcard (300px).
         await page.setViewportSize({ width: 1280, height: 800 });
-        for (const mode of ['desktop-pane', 'subsession-float'] as const) {
+        for (const mode of ['desktop-pane', 'subsession-float', 'subcard-compact'] as const) {
           await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
             lang: 'en',
             mode,
             zoomScale: 100,
+            defaultTransport: 'r2_relay',
           });
-          await page.getByTestId('composer-upload-menu-btn').click();
-          const menu = page.getByTestId('composer-upload-menu');
-          await menu.waitFor({ state: 'visible' });
+          expect(await page.getByTestId('composer-upload-menu-btn').count()).toBe(0);
+          const directBtn = page.getByTestId('composer-upload-direct-btn');
+          const relayBtn = page.getByTestId('composer-r2-upload-btn');
+          await directBtn.waitFor({ state: 'visible' });
+          await relayBtn.waitFor({ state: 'visible' });
 
-          const info = await page.evaluate((containerMode) => {
-            const clipSelector = containerMode === 'desktop-pane' ? '.session-pane' : '.subsession-window';
+          const rowMetrics = await page.evaluate((containerMode) => {
+            const clipSelector = containerMode === 'desktop-pane'
+              ? '.session-pane'
+              : containerMode === 'subsession-float'
+                ? '.subsession-window'
+                : '.subcard';
             const clipEl = document.querySelector(clipSelector) as HTMLElement;
-            const menuEl = document.querySelector('[data-testid="composer-upload-menu"]') as HTMLElement;
-            const items = Array.from(menuEl.querySelectorAll('[role="menuitem"]')) as HTMLElement[];
+            const controlsEl = clipEl.querySelector('.controls') as HTMLElement;
+            const composerEl = clipEl.querySelector('.controls-composer') as HTMLElement;
+            const directEl = clipEl.querySelector('[data-testid="composer-upload-direct-btn"]') as HTMLElement;
+            const relayEl = clipEl.querySelector('[data-testid="composer-r2-upload-btn"]') as HTMLElement;
+            const sendEl = clipEl.querySelector('.btn-primary') as HTMLElement;
+            const dotEl = relayEl.querySelector('.composer-upload-default-dot.is-relay') as HTMLElement | null;
             return {
               clip: clipEl.getBoundingClientRect().toJSON(),
-              menu: menuEl.getBoundingClientRect().toJSON(),
-              items: items.map((el) => el.getBoundingClientRect().toJSON()),
+              controlsScrollWidth: controlsEl.scrollWidth,
+              controlsClientWidth: controlsEl.clientWidth,
+              composer: composerEl.getBoundingClientRect().toJSON(),
+              direct: directEl.getBoundingClientRect().toJSON(),
+              relay: relayEl.getBoundingClientRect().toJSON(),
+              send: sendEl.getBoundingClientRect().toJSON(),
+              hasRelayDot: Boolean(dotEl),
             };
           }, mode);
 
-          expect(info.menu.left).toBeGreaterThanOrEqual(info.clip.left);
-          expect(info.menu.right).toBeLessThanOrEqual(info.clip.right);
-          expect(info.menu.top).toBeGreaterThanOrEqual(info.clip.top);
-          expect(info.menu.bottom).toBeLessThanOrEqual(info.clip.bottom);
-          for (const rect of info.items) {
-            expect(rect.left).toBeGreaterThanOrEqual(info.clip.left);
-            expect(rect.right).toBeLessThanOrEqual(info.clip.right);
+          expect(rowMetrics.controlsScrollWidth).toBeLessThanOrEqual(rowMetrics.controlsClientWidth + 1);
+          expect(rowMetrics.composer.width).toBeGreaterThanOrEqual(200);
+          expect(rowMetrics.direct.top).toBeGreaterThanOrEqual(rowMetrics.composer.bottom);
+          expect(rowMetrics.direct.width).toBeGreaterThanOrEqual(24);
+          expect(rowMetrics.relay.width).toBeGreaterThanOrEqual(24);
+          expect(Math.abs(rowMetrics.direct.top - rowMetrics.relay.top)).toBeLessThanOrEqual(2);
+          expect(Math.abs(rowMetrics.direct.height - rowMetrics.relay.height)).toBeLessThanOrEqual(2);
+          expect(rowMetrics.relay.left).toBeGreaterThanOrEqual(rowMetrics.direct.right);
+          expect(rowMetrics.send.left).toBeGreaterThanOrEqual(rowMetrics.relay.right);
+          expect(rowMetrics.send.right).toBeLessThanOrEqual(rowMetrics.clip.right);
+          expect(rowMetrics.hasRelayDot).toBe(true);
+
+          if (mode !== 'subcard-compact') {
+            await relayBtn.click({ button: 'right' });
+            const menu = page.getByTestId('composer-upload-menu');
+            await menu.waitFor({ state: 'visible' });
+
+            const info = await page.evaluate((containerMode) => {
+              const clipSelector = containerMode === 'desktop-pane' ? '.session-pane' : '.subsession-window';
+              const clipEl = document.querySelector(clipSelector) as HTMLElement;
+              const menuEl = document.querySelector('[data-testid="composer-upload-menu"]') as HTMLElement;
+              const items = Array.from(menuEl.querySelectorAll('button')) as HTMLElement[];
+              return {
+                clip: clipEl.getBoundingClientRect().toJSON(),
+                menu: menuEl.getBoundingClientRect().toJSON(),
+                items: items.map((el) => ({
+                  testId: el.getAttribute('data-testid'),
+                  rect: el.getBoundingClientRect().toJSON(),
+                })),
+              };
+            }, mode);
+
+            expect(info.items.map((item) => item.testId)).toEqual(['composer-upload-default-toggle']);
+            expect(info.menu.left).toBeGreaterThanOrEqual(info.clip.left);
+            expect(info.menu.right).toBeLessThanOrEqual(info.clip.right);
+            expect(info.menu.top).toBeGreaterThanOrEqual(info.clip.top);
+            expect(info.menu.bottom).toBeLessThanOrEqual(info.clip.bottom);
+            for (const item of info.items) {
+              expect(item.rect.left).toBeGreaterThanOrEqual(info.clip.left);
+              expect(item.rect.right).toBeLessThanOrEqual(info.clip.right);
+            }
+            await page.getByTestId('composer-upload-default-toggle').click();
+            await menu.waitFor({ state: 'hidden' });
           }
+
           await page.evaluate(() => {
             document.querySelectorAll('input[type="file"]').forEach((inp) => {
               inp.addEventListener('click', (ev) => ev.preventDefault(), { capture: true });
             });
           });
-          await page.getByTestId('composer-r2-upload-btn').click();
-          await menu.waitFor({ state: 'hidden' });
+          await directBtn.click();
+          await relayBtn.click();
         }
       } finally {
         await browser.close();

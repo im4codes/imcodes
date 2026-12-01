@@ -512,36 +512,53 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       preferRelay: true,
     });
 
-    // 4) Left-click on upload button triggers relay file input immediately (no menu open), while right-click opens menu with checked default checkbox
-    const menuBtn = screen.getByTestId('composer-upload-menu-btn');
-    expect(menuBtn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+    // 4) On desktop split buttons, left-clicking either button always uses its own transport (ignoring machine default),
+    // while the default button shows the dot and right-clicking any upload button opens the 1-item clear-default menu.
+    expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+    const directBtn = screen.getByTestId('composer-upload-direct-btn');
+    const r2Btn = screen.getByTestId('composer-r2-upload-btn');
+    expect(r2Btn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+    expect(r2Btn.querySelector('.composer-upload-default-dot.is-relay')).toBeTruthy();
+    expect(directBtn.getAttribute('data-default-transport')).toBeNull();
+    expect(directBtn.querySelector('.composer-upload-default-dot')).toBeNull();
+
     const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
     const r2ClickSpy = vi.spyOn(r2Input, 'click');
-    fireEvent.click(menuBtn);
+    fireEvent.click(r2Btn);
     expect(r2ClickSpy).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
+    const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
+    const normalClickSpy = vi.spyOn(normalInput, 'click');
+    fireEvent.click(directBtn);
+    expect(normalClickSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
     const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
-    menuBtn.dispatchEvent(ctxEvent);
+    directBtn.dispatchEvent(ctxEvent);
     expect(ctxEvent.defaultPrevented).toBe(true);
     await screen.findByTestId('composer-upload-menu');
+    expect(screen.getAllByTestId('composer-upload-direct-btn')).toHaveLength(1);
+    expect(screen.getAllByTestId('composer-r2-upload-btn')).toHaveLength(1);
     const toggleItem = screen.getByTestId('composer-upload-default-toggle');
     expect(toggleItem.getAttribute('role')).toBe('menuitemcheckbox');
     expect(toggleItem.getAttribute('aria-checked')).toBe('true');
     expect(toggleItem.textContent).toContain('Default: Relay upload');
 
-    // 5) Clicking the checkbox item clears the machine default and restores choice modal & left-click menu
+    // 5) Clicking the checkbox item clears the machine default, closes the 1-item menu, removes dots, and subsequent right-clicks do not open a menu
     fireEvent.click(toggleItem);
     await waitFor(() => expect(getCurrentServerDefaultUploadTransport('srv-1')).toBeNull());
     expect(screen.queryByTestId('composer-upload-default-toggle')).toBeNull();
-    // Dismiss open menu via Escape, then verify left-click toggles menu again
-    fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
-    fireEvent.click(menuBtn);
-    expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
-    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(r2Btn.getAttribute('data-default-transport')).toBeNull();
+    expect(r2Btn.querySelector('.composer-upload-default-dot')).toBeNull();
 
-    // 6) Verify Direct default workflow & left-click direct picker
+    const noDefaultCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    r2Btn.dispatchEvent(noDefaultCtx);
+    expect(noDefaultCtx.defaultPrevented).toBe(false);
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+    // 6) Verify Direct default workflow & desktop direct dot + direct/relay independent clicks
     directMocks.uploadFileWithDirectFallback.mockClear();
     const directSeedFile = new File(['dir'], 'seed-direct.txt', { type: 'text/plain' });
     fireEvent.paste(input, { clipboardData: { files: [directSeedFile], getData: () => '' } });
@@ -552,10 +569,15 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
     expect(getCurrentServerDefaultUploadTransport('srv-1')).toBe(FILE_RELAY_MODE.DIRECT);
 
-    const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
-    const normalClickSpy = vi.spyOn(normalInput, 'click');
-    fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+    expect(directBtn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.DIRECT);
+    expect(directBtn.querySelector('.composer-upload-default-dot.is-direct')).toBeTruthy();
+    expect(r2Btn.getAttribute('data-default-transport')).toBeNull();
+    normalClickSpy.mockClear();
+    r2ClickSpy.mockClear();
+    fireEvent.click(directBtn);
     expect(normalClickSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(r2Btn);
+    expect(r2ClickSpy).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
     // 7) Machine-level isolation: srv-2 must still prompt independently
@@ -607,10 +629,10 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
 
     const ws = makeWs();
-    const r2ClickCalls: number[] = [];
-    const directClickCalls: number[] = [];
     let triggeredFirstFrameCheck = false;
-    let firstFrameBtnDefaultAttr: string | null = 'unset';
+    let firstFrameDirectDefaultAttr: string | null = 'unset';
+    let firstFrameRelayDefaultAttr: string | null = 'unset';
+    let firstFrameCtxPrevented: boolean | null = null;
 
     function MachineSwitchHarness({ serverId }: { serverId: string }) {
       const checkedRef = useRef(false);
@@ -618,15 +640,13 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         if (serverId !== 'srv-2' || checkedRef.current) return;
         checkedRef.current = true;
         triggeredFirstFrameCheck = true;
-        const r2Input = document.querySelector('[data-testid="composer-r2-upload-input"]') as HTMLInputElement | null;
-        const directInput = document.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement | null;
-        const r2Spy = r2Input ? vi.spyOn(r2Input, 'click') : null;
-        const directSpy = directInput ? vi.spyOn(directInput, 'click') : null;
-        const btn = document.querySelector('[data-testid="composer-upload-menu-btn"]') as HTMLButtonElement | null;
-        firstFrameBtnDefaultAttr = btn?.getAttribute('data-default-transport') ?? null;
-        btn?.click();
-        r2ClickCalls.push(r2Spy?.mock.calls.length ?? 0);
-        directClickCalls.push(directSpy?.mock.calls.length ?? 0);
+        const directBtn = document.querySelector('[data-testid="composer-upload-direct-btn"]') as HTMLButtonElement | null;
+        const relayBtn = document.querySelector('[data-testid="composer-r2-upload-btn"]') as HTMLButtonElement | null;
+        firstFrameDirectDefaultAttr = directBtn?.getAttribute('data-default-transport') ?? null;
+        firstFrameRelayDefaultAttr = relayBtn?.getAttribute('data-default-transport') ?? null;
+        const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+        relayBtn?.dispatchEvent(ctxEvent);
+        firstFrameCtxPrevented = ctxEvent.defaultPrevented;
       }, [serverId]);
 
       return (
@@ -641,14 +661,15 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     }
 
     const { rerender } = render(<MachineSwitchHarness serverId="srv-1" />);
-    expect(screen.getByTestId('composer-upload-menu-btn').getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+    expect(screen.getByTestId('composer-r2-upload-btn').getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+    expect(screen.getByTestId('composer-upload-direct-btn').getAttribute('data-default-transport')).toBeNull();
 
     rerender(<MachineSwitchHarness serverId="srv-2" />);
     expect(triggeredFirstFrameCheck).toBe(true);
-    expect(firstFrameBtnDefaultAttr).toBeNull();
-    expect(r2ClickCalls).toEqual([0]);
-    expect(directClickCalls).toEqual([0]);
-    await screen.findByTestId('composer-upload-menu');
+    expect(firstFrameDirectDefaultAttr).toBeNull();
+    expect(firstFrameRelayDefaultAttr).toBeNull();
+    expect(firstFrameCtxPrevented).toBe(false);
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
     // Pasting immediately on srv-2 must open the choice dialog rather than auto-uploading with srv-1's relay default
     fireEvent.paste(screen.getByRole('textbox'), {
@@ -706,8 +727,8 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       />,
     );
 
-    const menuBtn = screen.getByTestId('composer-upload-menu-btn');
-    menuBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const r2BtnA = screen.getByTestId('composer-r2-upload-btn');
+    r2BtnA.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     await screen.findByTestId('composer-upload-menu');
     const staleToggleBtn = screen.getByTestId('composer-upload-default-toggle');
     expect(staleToggleBtn.textContent).toContain('Default: Relay upload');
@@ -720,16 +741,85 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(readServerDefaultUploadTransport('user-b', 'srv-1')).toBe(FILE_RELAY_MODE.DIRECT);
     expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.R2);
 
-    // Account B opens a fresh right-click menu and clears only B's default
-    const menuBtnB = screen.getByTestId('composer-upload-menu-btn');
-    expect(menuBtnB.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.DIRECT);
-    menuBtnB.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    // Account B opens a fresh right-click menu on the active direct button and clears only B's default
+    const directBtnB = screen.getByTestId('composer-upload-direct-btn');
+    expect(directBtnB.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.DIRECT);
+    expect(screen.getByTestId('composer-r2-upload-btn').getAttribute('data-default-transport')).toBeNull();
+    directBtnB.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     await screen.findByTestId('composer-upload-menu');
     const toggleBtnB = screen.getByTestId('composer-upload-default-toggle');
     expect(toggleBtnB.textContent).toContain('Default: Direct upload');
     fireEvent.click(toggleBtnB);
 
     await waitFor(() => expect(readServerDefaultUploadTransport('user-b', 'srv-1')).toBeNull());
+    expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
     expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.R2);
+  });
+
+  it('preserves the unified mobile + upload trigger default click, right-click clear, and uploading disabled states on split desktop buttons', async () => {
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+    const ws = makeWs();
+    const prevInnerWidth = window.innerWidth;
+
+    try {
+      // Mobile still uses single + menu trigger with default click & right-click clear
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      const { rerender } = render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('mobile-default')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      const mobileMenuBtn = screen.getByTestId('composer-upload-menu-btn');
+      expect(mobileMenuBtn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const r2ClickSpy = vi.spyOn(r2Input, 'click');
+      fireEvent.click(mobileMenuBtn);
+      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+      mobileMenuBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      await screen.findByTestId('composer-upload-menu');
+      expect(screen.getByTestId('composer-upload-default-toggle').textContent).toContain('Default: Relay upload');
+
+      // Desktop split buttons both disable and show uploading glyph while a transfer is active
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      let resolveUpload: ((v: unknown) => void) | undefined;
+      directMocks.uploadFileWithDirectFallback.mockImplementation(() => new Promise((resolve) => {
+        resolveUpload = resolve;
+      }));
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('desktop-uploading')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      const r2DesktopInput = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      Object.defineProperty(r2DesktopInput, 'files', { configurable: true, value: [new File(['up'], 'up.txt')] });
+      await act(async () => {
+        fireEvent(r2DesktopInput, new Event('change', { bubbles: true }));
+      });
+      const directBtn = screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement;
+      const r2Btn = screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement;
+      await waitFor(() => {
+        expect(directBtn.disabled).toBe(true);
+        expect(r2Btn.disabled).toBe(true);
+        expect(resolveUpload).toBeTypeOf('function');
+      });
+      expect(directBtn.textContent).toBe('...');
+      expect(r2Btn.textContent).toBe('...');
+      await act(async () => {
+        resolveUpload!({ ok: true, attachment: { id: 'att-done', serverId: 'srv-1', daemonPath: '/tmp/up.txt' } });
+      });
+      await waitFor(() => expect(directBtn.disabled).toBe(false));
+      expect(r2Btn.disabled).toBe(false);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
+    }
   });
 });

@@ -1567,6 +1567,14 @@ html.native-ios-mac .chat-dl-btn {
   align-items: stretch;
   flex: 0 0 auto;
 }
+.composer-upload-menu-anchor.composer-upload-split {
+  gap: 6px;
+}
+.composer-upload-menu-anchor.composer-upload-split > .btn-voice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .composer-upload-plus-icon {
   width: 17px;
   height: 17px;

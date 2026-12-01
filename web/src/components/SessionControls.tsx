@@ -1076,6 +1076,7 @@ function ComposerRelayUploadIcon() {
 }
 
 interface ComposerUploadActionProps {
+  layout?: 'menu' | 'split';
   buttonClass: string;
   r2RelayAvailable: boolean;
   uploadMenuOpen: boolean;
@@ -1108,6 +1109,7 @@ interface UploadMenuPlacement {
 }
 
 function ComposerUploadAction({
+  layout = 'menu',
   buttonClass,
   r2RelayAvailable,
   uploadMenuOpen,
@@ -1136,8 +1138,11 @@ function ComposerUploadAction({
   const menuElRef = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<UploadMenuPlacement | null>(null);
 
+  const isSplit = layout === 'split';
+  const showMenuInCurrentLayout = uploadMenuOpen && !disabled && (!isSplit || Boolean(defaultTransport));
+
   useLayoutEffect(() => {
-    if (!uploadMenuOpen || disabled || !r2RelayAvailable) {
+    if (!showMenuInCurrentLayout || !r2RelayAvailable) {
       setPlacement(null);
       return;
     }
@@ -1207,7 +1212,7 @@ function ComposerUploadAction({
       window.removeEventListener('resize', updatePlacement);
       window.removeEventListener(UI_SCALE_EVENT, updatePlacement);
     };
-  }, [uploadMenuOpen, disabled, r2RelayAvailable, preferAlignRight, preferOpenDown, menuRef]);
+  }, [showMenuInCurrentLayout, r2RelayAvailable, preferAlignRight, preferOpenDown, menuRef]);
 
   if (!r2RelayAvailable) {
     return (
@@ -1232,6 +1237,83 @@ function ComposerUploadAction({
         ...(placement.maxWidth < 168 ? { minWidth: '0px' } : {}),
       }
     : undefined;
+  if (isSplit) {
+    const isDirectDefault = defaultTransport === FILE_RELAY_MODE.DIRECT;
+    const isRelayDefault = defaultTransport === FILE_RELAY_MODE.R2;
+    const handleSplitContextMenu = (e: { preventDefault(): void; stopPropagation(): void }) => {
+      if (disabled) return;
+      const activeDefault = resolveDefaultTransport ? resolveDefaultTransport() : defaultTransport;
+      if (!activeDefault) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onOpenMenu();
+    };
+    return (
+      <div ref={menuRef} class="composer-upload-menu-anchor composer-upload-split">
+        <button
+          type="button"
+          class={`${buttonClass}${isDirectDefault ? ' composer-upload-trigger has-default-transport' : ''}`}
+          data-testid="composer-upload-direct-btn"
+          data-default-transport={isDirectDefault ? FILE_RELAY_MODE.DIRECT : undefined}
+          aria-haspopup={defaultTransport ? 'menu' : undefined}
+          aria-expanded={defaultTransport ? showMenuInCurrentLayout : undefined}
+          onPointerDown={preventFocusLoss}
+          onClick={onDirectUpload}
+          onContextMenu={handleSplitContextMenu}
+          disabled={disabled}
+          title={uploading ? uploadingText : directLabel}
+          aria-label={uploading ? uploadingText : directLabel}
+        >
+          {uploading ? uploadingGlyph : '\u{1F4CE}'}
+          {isDirectDefault && !uploading && (
+            <span class="composer-upload-default-dot is-direct" aria-hidden="true" />
+          )}
+        </button>
+        <button
+          type="button"
+          class={`${buttonClass}${isRelayDefault ? ' composer-upload-trigger has-default-transport' : ''}`}
+          data-testid="composer-r2-upload-btn"
+          data-default-transport={isRelayDefault ? FILE_RELAY_MODE.R2 : undefined}
+          aria-haspopup={defaultTransport ? 'menu' : undefined}
+          aria-expanded={defaultTransport ? showMenuInCurrentLayout : undefined}
+          onPointerDown={preventFocusLoss}
+          onClick={onRelayUpload}
+          onContextMenu={handleSplitContextMenu}
+          disabled={disabled}
+          title={uploading ? uploadingText : relayLabel}
+          aria-label={uploading ? uploadingText : relayLabel}
+        >
+          {uploading ? uploadingGlyph : <ComposerRelayUploadIcon />}
+          {isRelayDefault && !uploading && (
+            <span class="composer-upload-default-dot is-relay" aria-hidden="true" />
+          )}
+        </button>
+        {showMenuInCurrentLayout && (
+          <div
+            ref={menuElRef}
+            class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+            style={menuStyle}
+            role="menu"
+            data-testid="composer-upload-menu"
+            aria-label={menuLabel}
+          >
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked="true"
+              class="composer-upload-menu-item composer-upload-menu-checkbox"
+              data-testid="composer-upload-default-toggle"
+              onPointerDown={preventFocusLoss}
+              onClick={() => onClearDefaultTransport?.()}
+            >
+              <span class="composer-upload-menu-check" aria-hidden="true">{'\u2713'}</span>
+              <span class="composer-upload-menu-label">{defaultCheckedLabel}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
   const resolvedMenuTitle = uploading ? uploadingText : (buttonTitle || menuLabel);
   return (
     <div ref={menuRef} class="composer-upload-menu-anchor">
@@ -10133,10 +10215,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     clearPendingUploadChoice();
   }, [serverId, activeSession?.name, currentRelayUserId, closeUploadMenu, clearPendingUploadChoice]);
   useEffect(() => {
-    if (!r2RelayAvailable || uploadDisabled || !serverId) {
+    if (!r2RelayAvailable || uploadDisabled || !serverId || (!isMobileLayout && !effectiveDefaultUploadTransport)) {
       closeUploadMenu();
     }
-  }, [r2RelayAvailable, uploadDisabled, serverId, closeUploadMenu]);
+  }, [r2RelayAvailable, uploadDisabled, serverId, isMobileLayout, effectiveDefaultUploadTransport, closeUploadMenu]);
   useEffect(() => {
     if (!r2RelayAvailable || inputDisabled || !serverId) {
       clearPendingUploadChoice();
@@ -12935,6 +13017,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
             {!isMobileLayout && (
               <ComposerUploadAction
+                layout="split"
                 buttonClass="btn btn-voice"
                 {...sharedUploadActionProps}
                 uploadingGlyph="..."

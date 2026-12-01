@@ -12643,7 +12643,7 @@ afterEach(() => {
     expect(document.querySelectorAll('.quote-badge')).toHaveLength(1);
   });
 
-  it('merges normal and relay upload into a single + menu when r2RelayAvailable is true and preserves preferRelay=true vs direct upload', async () => {
+  it('renders two independent desktop upload buttons when r2RelayAvailable is true and preserves preferRelay=true vs direct upload', async () => {
     const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
     directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
     directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
@@ -12653,7 +12653,7 @@ afterEach(() => {
 
     try {
       setServerR2RelayEnabled(false);
-      const { container } = render(
+      const { container, rerender } = render(
         <SessionControls
           ws={makeWs() as any}
           serverId="srv-r2"
@@ -12676,35 +12676,32 @@ afterEach(() => {
         setServerR2RelayEnabled(true);
       });
 
-      const menuBtn = screen.getByTestId('composer-upload-menu-btn');
-      expect(menuBtn.querySelector('svg.composer-upload-plus-icon')).toBeTruthy();
-      expect(menuBtn.textContent ?? '').not.toMatch(/R2/i);
+      // Desktop layout splits into two direct trigger buttons with no + menu trigger.
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
       expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
-      expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
-
-      // Escape closes an open menu cleanly.
-      fireEvent.click(menuBtn);
-      const menu = screen.getByTestId('composer-upload-menu');
-      expect(menu.textContent ?? '').not.toMatch(/R2/i);
-      fireEvent.keyDown(document, { key: 'Escape' });
-      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
-
-      // Outside click closes an open menu cleanly.
-      fireEvent.click(menuBtn);
-      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
-      fireEvent.mouseDown(document.body);
-      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
-
-      fireEvent.click(menuBtn);
-      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
-      fireEvent(document.body, new MouseEvent('pointerdown', { bubbles: true }));
-      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
-
-      // Relay upload option shows SVG relay icon without "R2" text, closes menu, and sends preferRelay=true.
-      fireEvent.click(menuBtn);
-      const r2Btn = screen.getByTestId('composer-r2-upload-btn');
+      const splitWrap = container.querySelector('.composer-upload-menu-anchor.composer-upload-split');
+      expect(splitWrap).toBeTruthy();
+      const directBtn = screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement;
+      const r2Btn = screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement;
+      expect(directBtn.textContent).toContain('📎');
+      expect(directBtn.getAttribute('aria-label')).toBe('upload_file');
+      expect(directBtn.getAttribute('title')).toBe('upload_file');
       expect(r2Btn.querySelector('svg.composer-upload-relay-icon')).toBeTruthy();
       expect(r2Btn.textContent ?? '').not.toMatch(/R2/i);
+      expect(r2Btn.getAttribute('aria-label')).toBeTruthy();
+      expect(r2Btn.getAttribute('title')).toBe(r2Btn.getAttribute('aria-label'));
+
+      // Right-clicking either button without an active default must not open a custom menu or block contextmenu.
+      const noDefaultCtxDirect = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      directBtn.dispatchEvent(noDefaultCtxDirect);
+      expect(noDefaultCtxDirect.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      const noDefaultCtxRelay = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      r2Btn.dispatchEvent(noDefaultCtxRelay);
+      expect(noDefaultCtxRelay.defaultPrevented).toBe(false);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Clicking Relay button opens relay file picker directly and sends preferRelay=true.
       const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
       const r2ClickSpy = vi.spyOn(r2Input, 'click');
       fireEvent.click(r2Btn);
@@ -12725,10 +12722,8 @@ afterEach(() => {
         }));
       });
 
-      // Re-open menu and trigger normal upload option -> closes menu and omits preferRelay.
+      // Clicking Direct button opens direct file picker directly and omits preferRelay.
       directFileTransferMocks.uploadFileWithDirectFallback.mockClear();
-      fireEvent.click(menuBtn);
-      const directBtn = screen.getByTestId('composer-upload-direct-btn');
       const normalInput = container.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement;
       const normalClickSpy = vi.spyOn(normalInput, 'click');
       fireEvent.click(directBtn);
@@ -12745,6 +12740,33 @@ afterEach(() => {
         expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
       });
       expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[0]![0]).not.toHaveProperty('preferRelay', true);
+
+      // Compact mode keeps both split buttons enabled when session is writable, and inputDisabled disables both buttons.
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          connected={true}
+          serverId="srv-r2"
+          activeSession={makeSession({ name: 'r2-session' })}
+          quickData={makeQuickData() as any}
+          compact
+        />,
+      );
+      expect((screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement).disabled).toBe(false);
+
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          connected={true}
+          serverId="srv-r2"
+          activeSession={null}
+          quickData={makeQuickData() as any}
+          compact
+        />,
+      );
+      expect((screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement).disabled).toBe(true);
     } finally {
       directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
       setServerR2RelayEnabled(false);
@@ -12805,8 +12827,9 @@ afterEach(() => {
     }
   });
 
-  it('closes the open + upload menu when switching activeSession or serverId across upload-capable scopes and reopens on the new scope', async () => {
-    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+  it('closes the open upload menu when switching activeSession or serverId across upload-capable scopes (mobile + menu and desktop default menu)', async () => {
+    const { setServerR2RelayEnabled, setFileRelayUser, saveServerDefaultUploadTransport } = await import('../../src/r2-relay-preference.js');
+    const prevInnerWidth = window.innerWidth;
     directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
     directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
       ok: true,
@@ -12814,6 +12837,8 @@ afterEach(() => {
     });
 
     try {
+      // Mobile + menu closes on session/server switches and reopens cleanly on the new scope.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
       setServerR2RelayEnabled(true);
       const { rerender } = render(
         <SessionControls
@@ -12827,7 +12852,6 @@ afterEach(() => {
       fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
       expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
 
-      // Switch session within the same upload-capable server -> menu must close unconditionally.
       rerender(
         <SessionControls
           ws={makeWs() as any}
@@ -12838,11 +12862,9 @@ afterEach(() => {
       );
       expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
-      // Re-opening works on the switched session.
       fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
       expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
 
-      // Switch serverId with identical session name -> menu must also close unconditionally.
       rerender(
         <SessionControls
           ws={makeWs() as any}
@@ -12853,7 +12875,6 @@ afterEach(() => {
       );
       expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
-      // Re-open on srv-b and verify relay upload targets srv-b cleanly.
       fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
       fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
       expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
@@ -12871,21 +12892,52 @@ afterEach(() => {
           preferRelay: true,
         }));
       });
+
+      // Desktop split default context menu also closes on scope switch and updates default dots synchronously.
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      setFileRelayUser('user-switch');
+      saveServerDefaultUploadTransport('user-switch', 'srv-a', 'r2_relay');
+      saveServerDefaultUploadTransport('user-switch', 'srv-b', null);
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      const relayBtnA = screen.getByTestId('composer-r2-upload-btn');
+      expect(relayBtnA.getAttribute('data-default-transport')).toBe('r2_relay');
+      fireEvent.contextMenu(relayBtnA);
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-b"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      expect(screen.getByTestId('composer-r2-upload-btn').getAttribute('data-default-transport')).toBeNull();
+      expect(screen.getByTestId('composer-upload-direct-btn').getAttribute('data-default-transport')).toBeNull();
     } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
       directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
       setServerR2RelayEnabled(false);
     }
   });
 
-  it('keeps the + upload menu inside desktop .session-pane and dragged .subsession-window clip bounds', async () => {
-    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+  it('keeps the upload menu inside desktop .session-pane and dragged .subsession-window clip bounds', async () => {
+    const { setServerR2RelayEnabled, setFileRelayUser, saveServerDefaultUploadTransport } = await import('../../src/r2-relay-preference.js');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
 
     const originalGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
     let clipRect = { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 };
     let anchorRect = { left: 61, top: 750, right: 93, bottom: 782, width: 32, height: 32 };
-    const menuSize = { width: 168, height: 84 };
+    const menuSize = { width: 168, height: 48 };
 
     const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains('session-pane') || this.classList.contains('subsession-window')) {
@@ -12914,8 +12966,10 @@ afterEach(() => {
 
     try {
       setServerR2RelayEnabled(true);
+      setFileRelayUser('user-clip');
+      saveServerDefaultUploadTransport('user-clip', 'srv-clip', 'r2_relay');
 
-      // 1) Desktop left-edge process composer (anchor x=61..93): expands rightward (x=61..229), never x=-75!
+      // 1) Desktop left-edge process composer (anchor x=61..93): right-click menu expands rightward, never x=-75!
       const paneHost = document.createElement('div');
       paneHost.className = 'session-pane';
       paneHost.style.overflow = 'hidden';
@@ -12931,7 +12985,7 @@ afterEach(() => {
         { container: paneHost },
       );
 
-      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      fireEvent.contextMenu(screen.getByTestId('composer-r2-upload-btn'));
       const leftMenu = screen.getByTestId('composer-upload-menu');
       expect(leftMenu.classList.contains('is-align-left')).toBe(true);
       expect(leftMenu.classList.contains('is-open-up')).toBe(true);
@@ -12942,7 +12996,7 @@ afterEach(() => {
       unmount();
       paneHost.remove();
 
-      // 2) Dragged floating SubSessionWindow near top-right boundary: flips leftward and downward cleanly!
+      // 2) Dragged floating SubSessionWindow near top-right boundary: right-click menu flips leftward and downward cleanly!
       clipRect = { left: 960, top: 8, right: 1272, bottom: 260, width: 312, height: 252 };
       anchorRect = { left: 1220, top: 38, right: 1252, bottom: 70, width: 32, height: 32 };
       const winHost = document.createElement('div');
@@ -12960,7 +13014,7 @@ afterEach(() => {
         { container: winHost },
       );
 
-      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      fireEvent.contextMenu(screen.getByTestId('composer-upload-direct-btn'));
       const draggedMenu = screen.getByTestId('composer-upload-menu');
       expect(draggedMenu.classList.contains('is-align-right')).toBe(true);
       expect(draggedMenu.classList.contains('is-open-down')).toBe(true);
@@ -12971,6 +13025,7 @@ afterEach(() => {
       expect(draggedRect.bottom).toBeLessThanOrEqual(clipRect.bottom);
       winHost.remove();
     } finally {
+      saveServerDefaultUploadTransport('user-clip', 'srv-clip', null);
       rectSpy.mockRestore();
       setServerR2RelayEnabled(false);
     }
