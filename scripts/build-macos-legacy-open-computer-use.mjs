@@ -10,7 +10,7 @@
  * weak-linked `ScreenCaptureKit`, and without macOS 14+ AppKit symbols.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,6 +61,120 @@ export function compareMacosVersions(a, b) {
     if (da !== db) return da < db ? -1 : 1;
   }
   return 0;
+}
+
+export function parseSwiftToolsVersion(packageSwiftContent) {
+  const clean = String(packageSwiftContent ?? '').replace(/^\uFEFF/, '');
+  const match = /^\s*\/\/\s*swift-tools-version:\s*(\d+(?:\.\d+)+)/mu.exec(clean);
+  return match ? match[1] : null;
+}
+
+export function parseSwiftCompilerVersion(versionOutput) {
+  const match = /\bSwift version\s+(\d+(?:\.\d+)+)\b/iu.exec(String(versionOutput ?? ''));
+  return match ? match[1] : null;
+}
+
+export function resolveSwiftDeveloperDir({
+  requiredVersion,
+  currentEnv = process.env,
+  applicationsDir = '/Applications',
+  runTool = defaultRunTool,
+}) {
+  if (!requiredVersion) return undefined;
+
+  let activeVersion = null;
+  let activeError = null;
+  try {
+    const output = runTool('swift', ['--version'], { env: currentEnv });
+    activeVersion = parseSwiftCompilerVersion(output);
+    if (activeVersion && compareMacosVersions(activeVersion, requiredVersion) >= 0) {
+      return undefined;
+    }
+  } catch (err) {
+    activeError = err instanceof Error ? err.message : String(err);
+  }
+
+  const explicitDeveloperDir = typeof currentEnv?.DEVELOPER_DIR === 'string'
+    ? currentEnv.DEVELOPER_DIR.trim()
+    : '';
+  if (explicitDeveloperDir) {
+    throw new Error(
+      `Explicit DEVELOPER_DIR=${explicitDeveloperDir} provides Swift ${activeVersion ?? 'unknown'}`
+      + `${activeError ? ` (${activeError})` : ''}, which does not satisfy required swift-tools-version ${requiredVersion}`,
+    );
+  }
+
+  const candidates = [];
+  if (applicationsDir && existsSync(applicationsDir)) {
+    for (const entry of readdirSync(applicationsDir)) {
+      const match = /^Xcode(?:_(\d+(?:\.\d+)*))?\.app$/u.exec(entry);
+      if (!match) continue;
+      const appPath = join(applicationsDir, entry);
+      const developerDir = join(appPath, 'Contents', 'Developer');
+      if (!existsSync(developerDir)) continue;
+      let isSymlink = false;
+      try {
+        isSymlink = lstatSync(appPath).isSymbolicLink();
+      } catch {
+        isSymlink = false;
+      }
+      let canonicalDir = developerDir;
+      try {
+        canonicalDir = realpathSync(developerDir);
+      } catch {
+        canonicalDir = resolve(developerDir);
+      }
+      candidates.push({
+        entry,
+        version: match[1] ?? null,
+        isSymlink,
+        developerDir,
+        canonicalDir,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.version && b.version) {
+      const cmp = compareMacosVersions(b.version, a.version);
+      if (cmp !== 0) return cmp;
+    } else if (a.version !== b.version) {
+      return a.version ? -1 : 1;
+    }
+    if (a.isSymlink !== b.isSymlink) {
+      return a.isSymlink ? 1 : -1;
+    }
+    return a.entry.length - b.entry.length || a.entry.localeCompare(b.entry);
+  });
+
+  const seenCanonical = new Set();
+  const probedPaths = [];
+  for (const candidate of candidates) {
+    if (seenCanonical.has(candidate.canonicalDir)) continue;
+    seenCanonical.add(candidate.canonicalDir);
+    probedPaths.push(candidate.developerDir);
+    try {
+      const output = runTool('swift', ['--version'], {
+        env: { ...currentEnv, DEVELOPER_DIR: candidate.developerDir },
+      });
+      const candidateVersion = parseSwiftCompilerVersion(output);
+      if (candidateVersion && compareMacosVersions(candidateVersion, requiredVersion) >= 0) {
+        process.stderr.write(
+          `[build-macos-legacy-ocu] Active Swift ${activeVersion ?? 'unknown'} < ${requiredVersion}; `
+          + `using DEVELOPER_DIR=${candidate.developerDir} (Swift ${candidateVersion})\n`,
+        );
+        return candidate.developerDir;
+      }
+    } catch {
+      /* ignore broken or unreadable Xcode developer dirs and probe next candidate */
+    }
+  }
+
+  throw new Error(
+    `No Swift toolchain satisfies swift-tools-version ${requiredVersion} `
+    + `(active Swift: ${activeVersion ?? 'unknown'}${activeError ? ` [${activeError}]` : ''}; `
+    + `probed DEVELOPER_DIR paths: ${probedPaths.length > 0 ? probedPaths.join(', ') : 'none'})`,
+  );
 }
 
 export function parseMachoMinOsVersions(otoolOutput) {
@@ -172,6 +286,18 @@ export function buildLegacyOpenComputerUseBinary({
     runTool('/usr/bin/git', ['-C', checkoutDir, 'apply', '--check', patchPath], { stdio: 'inherit' });
     runTool('/usr/bin/git', ['-C', checkoutDir, 'apply', patchPath], { stdio: 'inherit' });
 
+    const packageSwiftPath = join(checkoutDir, 'Package.swift');
+    const requiredSwiftVersion = existsSync(packageSwiftPath)
+      ? parseSwiftToolsVersion(readFileSync(packageSwiftPath, 'utf8'))
+      : null;
+    const swiftDeveloperDir = resolveSwiftDeveloperDir({
+      requiredVersion: requiredSwiftVersion,
+      runTool,
+    });
+    const swiftBuildOpts = swiftDeveloperDir
+      ? { cwd: checkoutDir, stdio: 'inherit', env: { ...process.env, DEVELOPER_DIR: swiftDeveloperDir } }
+      : { cwd: checkoutDir, stdio: 'inherit' };
+
     const sliceBins = [];
     for (const arch of LEGACY_OCU_ARCHITECTURES) {
       const triple = `${arch}-apple-macosx${lock.minMacosVersion}`;
@@ -182,7 +308,7 @@ export function buildLegacyOpenComputerUseBinary({
         '--product', 'OpenComputerUse',
         '--triple', triple,
         '--scratch-path', scratchDir,
-      ], { cwd: checkoutDir, stdio: 'inherit' });
+      ], swiftBuildOpts);
       const binPath = join(scratchDir, 'release', 'OpenComputerUse');
       if (!existsSync(binPath)) {
         throw new Error(`built OpenComputerUse slice missing at ${binPath}`);

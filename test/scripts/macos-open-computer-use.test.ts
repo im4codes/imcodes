@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -11,6 +11,9 @@ import {
   LEGACY_OCU_PATCH_PATH,
   loadUpstreamLock,
   parseMachoMinOsVersions,
+  parseSwiftCompilerVersion,
+  parseSwiftToolsVersion,
+  resolveSwiftDeveloperDir,
 } from '../../scripts/build-macos-legacy-open-computer-use.mjs';
 
 const ROOT = resolve(__dirname, '..', '..');
@@ -165,5 +168,125 @@ Load command 9
     expect(onboardingMm).toContain('SelectComputerUseHelperNameForDarwinRelease');
     expect(onboardingMm).toContain('::uname(&system_info)');
     expect(onboardingMm).toContain('major >= 21 && major < 23');
+  });
+
+  it('parses Swift tools version headers and Swift compiler --version output', () => {
+    expect(parseSwiftToolsVersion('// swift-tools-version: 6.2\nimport PackageDescription\n')).toBe('6.2');
+    expect(parseSwiftToolsVersion('\uFEFF  //swift-tools-version:6.2.0\n')).toBe('6.2.0');
+    expect(parseSwiftToolsVersion('import PackageDescription\n')).toBeNull();
+
+    expect(parseSwiftCompilerVersion('Apple Swift version 6.2 (swiftlang-6.2.0)\nTarget: x86_64-apple-macosx')).toBe('6.2');
+    expect(
+      parseSwiftCompilerVersion(
+        'swift-driver version: 1.120.5 Apple Swift version 6.1.0 (swiftlang-6.1.0.110.21 clang-1700.0.13.3)',
+      ),
+    ).toBe('6.1.0');
+    expect(parseSwiftCompilerVersion('no compiler version here')).toBeNull();
+  });
+
+  it('resolves a compatible DEVELOPER_DIR when active Swift is older than swift-tools-version', () => {
+    const fakeApps = mkdtempSync(join(tmpdir(), 'imcodes-fake-apps-'));
+    tempDirs.push(fakeApps);
+
+    const makeXcode = (name: string) => {
+      const devDir = join(fakeApps, name, 'Contents', 'Developer');
+      mkdirSync(devDir, { recursive: true });
+      return devDir;
+    };
+
+    const dev164 = makeXcode('Xcode_16.4.app');
+    const dev261 = makeXcode('Xcode_26.1.1.app');
+    const dev263 = makeXcode('Xcode_26.3.app');
+    const devUnversioned = makeXcode('Xcode.app');
+    symlinkSync(join(fakeApps, 'Xcode_26.3.app'), join(fakeApps, 'Xcode_26.3.0.app'));
+
+    // 1. Null/absent requiredVersion or active Swift >= required skips scanning completely
+    expect(resolveSwiftDeveloperDir({
+      requiredVersion: null,
+      applicationsDir: fakeApps,
+      runTool: () => {
+        throw new Error('should not invoke swift');
+      },
+    })).toBeUndefined();
+
+    const activeCalls: string[] = [];
+    expect(resolveSwiftDeveloperDir({
+      requiredVersion: '6.2',
+      currentEnv: { PATH: '/usr/bin' },
+      applicationsDir: join(fakeApps, 'nonexistent'),
+      runTool: (file, args) => {
+        activeCalls.push(`${file} ${args.join(' ')}`);
+        return 'Apple Swift version 6.2.1 (swiftlang-6.2.1)';
+      },
+    })).toBeUndefined();
+    expect(activeCalls).toEqual(['swift --version']);
+
+    // 2. Active Swift 6.1.0 < 6.2 selects highest compatible Xcode (deduplicating Xcode_26.3.0.app symlink)
+    const probed: Array<string | undefined> = [];
+    const selected = resolveSwiftDeveloperDir({
+      requiredVersion: '6.2',
+      currentEnv: { PATH: '/usr/bin' },
+      applicationsDir: fakeApps,
+      runTool: (_file, _args, opts) => {
+        const devDir = (opts?.env as Record<string, string | undefined> | undefined)?.DEVELOPER_DIR;
+        probed.push(devDir);
+        if (!devDir) return 'swift-driver version: 1.120.5 Apple Swift version 6.1.0';
+        if (devDir === dev263) return 'Apple Swift version 6.2.4';
+        if (devDir === dev261) return 'Apple Swift version 6.2.0';
+        if (devDir === dev164 || devDir === devUnversioned) return 'Apple Swift version 6.1.0';
+        throw new Error(`unexpected bundle probe: ${devDir}`);
+      },
+    });
+    expect(selected).toBe(dev263);
+    expect(probed).toEqual([undefined, dev263]);
+
+    // 3. Broken highest candidate does not abort probing next compatible Xcode
+    const fallbackSelected = resolveSwiftDeveloperDir({
+      requiredVersion: '6.2',
+      currentEnv: {},
+      applicationsDir: fakeApps,
+      runTool: (_file, _args, opts) => {
+        const devDir = (opts?.env as Record<string, string | undefined> | undefined)?.DEVELOPER_DIR;
+        if (!devDir) return 'Apple Swift version 6.1.0';
+        if (devDir === dev263) throw new Error('corrupt bundle');
+        if (devDir === dev261) return 'Apple Swift version 6.2.0';
+        return 'Apple Swift version 6.1.0';
+      },
+    });
+    expect(fallbackSelected).toBe(dev261);
+
+    // 4. Explicit incompatible DEVELOPER_DIR throws cleanly without falling back to /Applications
+    expect(() => resolveSwiftDeveloperDir({
+      requiredVersion: '6.2',
+      currentEnv: { DEVELOPER_DIR: dev164 },
+      applicationsDir: fakeApps,
+      runTool: (_file, _args, opts) => {
+        const devDir = (opts?.env as Record<string, string | undefined> | undefined)?.DEVELOPER_DIR;
+        expect(devDir).toBe(dev164);
+        return 'Apple Swift version 6.1.0';
+      },
+    })).toThrow(/Explicit DEVELOPER_DIR=.*Swift 6\.1\.0.*6\.2/u);
+
+    // 5. No compatible Xcode installed throws clear diagnostic listing probed paths and handles missing dir
+    const probedFail: Array<string | undefined> = [];
+    expect(() => resolveSwiftDeveloperDir({
+      requiredVersion: '6.2',
+      currentEnv: {},
+      applicationsDir: fakeApps,
+      runTool: (_file, _args, opts) => {
+        const devDir = (opts?.env as Record<string, string | undefined> | undefined)?.DEVELOPER_DIR;
+        probedFail.push(devDir);
+        return 'Apple Swift version 6.1.0';
+      },
+    })).toThrow(/No Swift toolchain satisfies swift-tools-version 6\.2.*Xcode_26\.3\.app.*Xcode\.app/su);
+    // Notice symlink Xcode_26.3.0.app was deduplicated, so only 4 unique bundles were probed
+    expect(probedFail).toEqual([undefined, dev263, dev261, dev164, devUnversioned]);
+
+    expect(() => resolveSwiftDeveloperDir({
+      requiredVersion: '6.2',
+      currentEnv: {},
+      applicationsDir: join(fakeApps, 'missing-dir'),
+      runTool: () => 'Apple Swift version 6.1.0',
+    })).toThrow(/probed DEVELOPER_DIR paths: none/u);
   });
 });
