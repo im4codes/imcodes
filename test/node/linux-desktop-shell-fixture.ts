@@ -492,7 +492,7 @@ xdpyinfo() {
           PATH: join(root, 'bin'), HOME: join(root, 'home'),
           TMPDIR: join(root, 'tmp'),
           XDG_DATA_HOME: options.xdgDataHome
-            ? (options.xdgDataHome.startsWith('/') ? options.xdgDataHome : join(root, options.xdgDataHome))
+            ? (options.xdgDataHome.startsWith('/') ? options.xdgDataHome : `${root}/${options.xdgDataHome}`)
             : join(root, 'home/.local/share'),
           XDG_DATA_DIRS: `${join(root, 'usr/local/share')}:${join(root, 'usr/share')}`,
           IMCODES_HOME: join(root, 'home/.imcodes'), CODEX_HOME: join(root, 'home/.codex'),

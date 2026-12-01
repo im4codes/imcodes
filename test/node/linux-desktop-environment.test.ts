@@ -602,7 +602,24 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect(resolvedCustom.id).toBe('google-chrome');
     expect(await readFile(join(customXdg.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://custom-xdg.example');
 
-    // 2. XDG_DATA_HOME outside $TARGET_HOME with no visible system helper skips writing outside and keeps existing helpers.rc.
+    // 2. XDG_DATA_HOME with duplicate slashes ($TARGET_HOME/cache//data/) normalizes cleanly, binds helpers.rc, and launches.
+    const dupSlashXdg = await desktopShellFixture(dirs, {
+      chromeDownloadOk: true,
+      curlOk: false,
+      xdgDataHome: 'home/cache//data/',
+    });
+    expect((await dupSlashXdg.run(script, ['--user', 'ai', '--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(dupSlashXdg.root, 'home/cache/data/xfce4/helpers/google-chrome.desktop'))).toBe(true);
+    expect(await readFile(join(dupSlashXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=google-chrome\n');
+    const resolvedDup = await resolveAndLaunchXfceHelper(
+      dupSlashXdg.root,
+      'https://dup-slash-xdg.example',
+      join(dupSlashXdg.root, 'home/cache/data'),
+    );
+    expect(resolvedDup.id).toBe('google-chrome');
+    expect(await readFile(join(dupSlashXdg.root, 'launched-browsers'), 'utf8')).toContain('launched google-chrome-stable https://dup-slash-xdg.example');
+
+    // 3. XDG_DATA_HOME outside $TARGET_HOME with no visible system helper skips writing outside and keeps existing helpers.rc.
     const outsideXdg = await desktopShellFixture(dirs, {
       snapFirefox: true,
       chromeDownloadOk: true,

@@ -784,11 +784,18 @@ if has_non_snap_chrome || command -v firefox >/dev/null 2>&1 || command -v firef
     XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
     bash -s -- "$TARGET_HOME" <<'XFCE_HELPER_SETUP' || true
 set -euo pipefail
-TARGET_HOME="$1"
-XDG_DATA_HOME="${XDG_DATA_HOME:-$TARGET_HOME/.local/share}"
-while [[ "$XDG_DATA_HOME" == */ && "$XDG_DATA_HOME" != "/" ]]; do
-  XDG_DATA_HOME="${XDG_DATA_HOME%/}"
-done
+normalize_posix_path() {
+  local p="$1"
+  while [[ "$p" == *"//"* ]]; do
+    p="${p//\/\///}"
+  done
+  while [[ "$p" == */ && "$p" != "/" ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+TARGET_HOME="$(normalize_posix_path "$1")"
+XDG_DATA_HOME="$(normalize_posix_path "${XDG_DATA_HOME:-$TARGET_HOME/.local/share}")"
 XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
 bin_is_snap_wrapper() {
@@ -884,18 +891,18 @@ find_helper_desktop() {
     printf '%s\n' "$candidate"
     return 0
   fi
-  local old_ifs="$IFS" dir=""
-  IFS=':'
-  for dir in $XDG_DATA_DIRS; do
+  local dir=""
+  local -a data_dirs=()
+  IFS=':' read -r -a data_dirs <<< "$XDG_DATA_DIRS"
+  for dir in "${data_dirs[@]+"${data_dirs[@]}"}"; do
     [[ -n "$dir" ]] || continue
+    dir="$(normalize_posix_path "$dir")"
     candidate="$dir/xfce4/helpers/$id.desktop"
     if [[ -e "$candidate" ]]; then
-      IFS="$old_ifs"
       printf '%s\n' "$candidate"
       return 0
     fi
   done
-  IFS="$old_ifs"
   return 1
 }
 
@@ -986,65 +993,35 @@ filter_non_snap_binaries() {
   printf '%s\n' "$out"
 }
 
-resolve_safe_user_helpers_dir() {
-  local target_norm="$TARGET_HOME"
-  while [[ "$target_norm" == */ && "$target_norm" != "/" ]]; do
-    target_norm="${target_norm%/}"
-  done
-  local data_norm="$XDG_DATA_HOME"
-  [[ -n "$target_norm" && -n "$data_norm" ]] || return 1
-  if [[ "$data_norm" == "$target_norm" ]]; then
-    printf '%s\n' "$target_norm/xfce4/helpers"
-    return 0
+USER_HELPERS_DIR=""
+USER_HELPERS_SAFE=0
+declare -a USER_HELPER_PARTS=()
+if [[ -n "$TARGET_HOME" && -n "$XDG_DATA_HOME" ]]; then
+  if [[ "$XDG_DATA_HOME" == "$TARGET_HOME" ]]; then
+    USER_HELPER_PARTS=(xfce4 helpers)
+    USER_HELPERS_DIR="$TARGET_HOME/xfce4/helpers"
+    USER_HELPERS_SAFE=1
+  elif [[ "$XDG_DATA_HOME" == "$TARGET_HOME/"* ]]; then
+    rel_data="${XDG_DATA_HOME#"$TARGET_HOME/"}"
+    parts_ok=1
+    if [[ -n "$rel_data" ]]; then
+      IFS='/' read -r -a raw_parts <<< "$rel_data"
+      for seg in "${raw_parts[@]+"${raw_parts[@]}"}"; do
+        [[ -n "$seg" ]] || continue
+        if [[ "$seg" == "." || "$seg" == ".." ]]; then
+          parts_ok=0
+          break
+        fi
+        USER_HELPER_PARTS+=("$seg")
+      done
+    fi
+    if [[ "$parts_ok" -eq 1 ]]; then
+      USER_HELPER_PARTS+=(xfce4 helpers)
+      USER_HELPERS_DIR="$XDG_DATA_HOME/xfce4/helpers"
+      USER_HELPERS_SAFE=1
+    fi
   fi
-  if [[ "$data_norm" == "$target_norm/"* ]]; then
-    local rel="${data_norm#"$target_norm/"}"
-    local old_ifs="$IFS" seg="" joined=""
-    IFS='/'
-    for seg in $rel; do
-      [[ -n "$seg" ]] || continue
-      if [[ "$seg" == "." || "$seg" == ".." ]]; then
-        IFS="$old_ifs"
-        return 1
-      fi
-      joined+="/$seg"
-    done
-    IFS="$old_ifs"
-    printf '%s\n' "${target_norm}${joined}/xfce4/helpers"
-    return 0
-  fi
-  return 1
-}
-
-ensure_user_helper_dirs() {
-  local target_norm="$TARGET_HOME"
-  while [[ "$target_norm" == */ && "$target_norm" != "/" ]]; do
-    target_norm="${target_norm%/}"
-  done
-  local data_norm="$XDG_DATA_HOME"
-  [[ -n "$target_norm" && -n "$data_norm" ]] || return 1
-  local -a parts=()
-  if [[ "$data_norm" == "$target_norm" ]]; then
-    parts=(xfce4 helpers)
-  elif [[ "$data_norm" == "$target_norm/"* ]]; then
-    local rel="${data_norm#"$target_norm/"}"
-    local old_ifs="$IFS" seg=""
-    IFS='/'
-    for seg in $rel; do
-      [[ -n "$seg" ]] || continue
-      if [[ "$seg" == "." || "$seg" == ".." ]]; then
-        IFS="$old_ifs"
-        return 1
-      fi
-      parts+=("$seg")
-    done
-    IFS="$old_ifs"
-    parts+=(xfce4 helpers)
-  else
-    return 1
-  fi
-  safe_ensure_dir_under "$target_norm" "${parts[@]}"
-}
+fi
 
 ensure_user_helper_desktop() {
   local id="$1"
@@ -1052,16 +1029,14 @@ ensure_user_helper_desktop() {
   local name="$3"
   local binaries="$4"
   local allow_snap="${5:-0}"
-  [[ -n "$binaries" ]] || return 1
-  local user_helpers_dir=""
-  user_helpers_dir="$(resolve_safe_user_helpers_dir)" || return 1
-  ensure_user_helper_dirs || return 1
+  [[ -n "$binaries" && "$USER_HELPERS_SAFE" -eq 1 && -n "$USER_HELPERS_DIR" ]] || return 1
+  safe_ensure_dir_under "$TARGET_HOME" "${USER_HELPER_PARTS[@]}" || return 1
   local content=""
   content=$'[Desktop Entry]\nVersion=1.0\nEncoding=UTF-8\nType=X-XFCE-Helper\nIcon='"${icon}"$'\nName='"${name}"$'\nStartupNotify=true\nX-XFCE-Category=WebBrowser\nX-XFCE-Binaries='"${binaries}"$'\nX-XFCE-Commands=%B;\nX-XFCE-CommandsWithParameter=%B "%s";\n'
-  if safe_write_regular_file "$user_helpers_dir/$id.desktop" "$content"; then
+  if safe_write_regular_file "$USER_HELPERS_DIR/$id.desktop" "$content"; then
     local resolved_helper=""
     resolved_helper="$(find_helper_desktop "$id" 2>/dev/null || true)"
-    if [[ "$resolved_helper" == "$user_helpers_dir/$id.desktop" ]] && helper_valid_for_web "$resolved_helper" "$allow_snap"; then
+    if [[ "$resolved_helper" == "$USER_HELPERS_DIR/$id.desktop" ]] && helper_valid_for_web "$resolved_helper" "$allow_snap"; then
       return 0
     fi
   fi
