@@ -4372,7 +4372,8 @@
     "auth_revoke": "해제",
     "auth_needed_to_claim": "사용하려면 위에서 키체인 접근을 허용하세요.",
     "error_unauthorized": "머신 소유자만 AGY 초기화를 사용할 수 있습니다.",
-    "error_project_missing": "AGY 프로젝트 ID가 아직 캐시되지 않았습니다. AGY를 한 번 실행한 후 새로고침하세요."
+    "error_project_missing": "AGY 프로젝트 ID가 아직 캐시되지 않았습니다. AGY를 한 번 실행한 후 새로고침하세요.",
+    "error_claim_uncertain": "요청 전송 후 취소되거나 시간 초과되어 상태를 확인할 수 없습니다. 재시도 시 동일한 요청 ID를 사용합니다."
   },
   "codex_credit_balance": {
     "title": "Codex 크레딧 잔액: {{balance}} 크레딧",

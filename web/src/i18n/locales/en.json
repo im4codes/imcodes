@@ -4372,7 +4372,8 @@
     "auth_revoke": "Revoke",
     "auth_needed_to_claim": "Authorize Keychain access above to claim.",
     "error_unauthorized": "Only the machine owner can access AGY resets.",
-    "error_project_missing": "AGY project ID not cached yet. Run Refresh after opening AGY once."
+    "error_project_missing": "AGY project ID not cached yet. Run Refresh after opening AGY once.",
+    "error_claim_uncertain": "Claim request was sent before cancellation or timeout. Retry uses the same request ID."
   },
   "codex_credit_balance": {
     "title": "Codex credits balance: {{balance}} credits",

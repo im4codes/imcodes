@@ -53,6 +53,33 @@ export interface FetchAgyUsageQuotaOptions {
   isInteracting?: boolean;
   lastActivityAt?: number;
   ttlMs?: number;
+  timeoutMs?: number;
+}
+
+/** Classify errors using fixed categories and safe alphanumeric codes (never logging raw messages/paths/stdout/stderr). */
+export function classifyAgyErrorForLog(err: unknown): { category: string; code?: string } {
+  if (!err || typeof err !== 'object') return { category: 'unknown' };
+  const record = err as { name?: unknown; code?: unknown; cause?: unknown };
+  const name = typeof record.name === 'string' ? record.name : '';
+  const rawCode = typeof record.code === 'string'
+    ? record.code
+    : (record.cause && typeof record.cause === 'object' && typeof (record.cause as { code?: unknown }).code === 'string')
+      ? (record.cause as { code: string }).code
+      : '';
+  const safeCode = /^[A-Z0-9_]{1,40}$/u.test(rawCode) ? rawCode : undefined;
+  let category = 'unknown';
+  if (name === 'TimeoutError' || safeCode === 'ETIMEDOUT' || safeCode === 'ABORT_ERR') {
+    category = 'timeout';
+  } else if (name === 'AbortError') {
+    category = 'aborted';
+  } else if (name === 'SyntaxError') {
+    category = 'invalid_json';
+  } else if (name === 'TypeError') {
+    category = 'request_type_error';
+  } else if (safeCode) {
+    category = 'process_or_network';
+  }
+  return safeCode ? { category, code: safeCode } : { category };
 }
 
 function slugify(raw: string): string {
@@ -457,7 +484,7 @@ function persistCache(entry: { at: number; value: AgyUsageQuota | null }): void 
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(cachePath, JSON.stringify(entry), 'utf8');
   } catch (err) {
-    logger.debug({ err }, 'agy usage quota cache persist failed');
+    logger.debug(classifyAgyErrorForLog(err), 'agy usage quota cache persist failed');
   }
 }
 
@@ -469,7 +496,7 @@ function deletePersistedCache(): void {
   }
 }
 
-async function executeProbe(execFn?: AgyUsageExecFn, binaryPath?: string): Promise<string> {
+async function executeProbe(execFn?: AgyUsageExecFn, binaryPath?: string, timeoutMs?: number): Promise<string> {
   const explicitBinaryPath = binaryPath?.trim();
   const envBinaryPath = process.env[AGY_CLI_PATH_ENV]?.trim();
   if (process.env.VITEST && !execFn && !customExecFn && !explicitBinaryPath && !envBinaryPath) {
@@ -480,7 +507,10 @@ async function executeProbe(execFn?: AgyUsageExecFn, binaryPath?: string): Promi
   const args = [...prependArgs, ...AGY_USAGE_CLI_ARGS];
   const stateDir = imcodesStateDir();
   const cwd = existsSync(stateDir) ? stateDir : tmpdir();
-  const { stdout } = await runner(executable, args, { timeout: AGY_USAGE_TIMEOUT_MS, cwd });
+  const effectiveTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(AGY_USAGE_TIMEOUT_MS, Math.floor(timeoutMs))
+    : AGY_USAGE_TIMEOUT_MS;
+  const { stdout } = await runner(executable, args, { timeout: effectiveTimeout, cwd });
   return stdout;
 }
 
@@ -502,6 +532,7 @@ export async function fetchAgyUsageQuota(
   const force = typeof optsOrForce === 'boolean' ? optsOrForce : !!optsOrForce?.forceRefresh;
   const execFn = typeof optsOrForce === 'object' && optsOrForce ? optsOrForce.execFn : undefined;
   const binaryPath = typeof optsOrForce === 'object' && optsOrForce ? optsOrForce.binaryPath : undefined;
+  const timeoutMs = typeof optsOrForce === 'object' && optsOrForce ? optsOrForce.timeoutMs : undefined;
   const optionsObj = typeof optsOrForce === 'object' && optsOrForce ? optsOrForce : undefined;
 
   loadPersistedCacheOnce();
@@ -528,7 +559,7 @@ export async function fetchAgyUsageQuota(
 
   inflight = (async () => {
     try {
-      const stdout = await executeProbe(execFn, binaryPath);
+      const stdout = await executeProbe(execFn, binaryPath, timeoutMs);
       const quotaMeta = parseAgyUsageOutput(stdout);
       const bankedResets = parseAgyUsageBankedResetsJson(stdout);
       if (quotaMeta) {
@@ -546,7 +577,7 @@ export async function fetchAgyUsageQuota(
       lastFailureAt = Date.now();
       return cache?.value ?? null;
     } catch (err) {
-      logger.debug({ err }, 'agy usage quota fetch failed');
+      logger.debug(classifyAgyErrorForLog(err), 'agy usage quota fetch failed');
       lastFailureAt = Date.now();
       return cache?.value ?? null;
     }

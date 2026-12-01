@@ -16,6 +16,7 @@ import {
   getLastAgyQuotaActivityAt,
   type AgyUsageQuota,
 } from '../../src/agent/agy-usage-quota.js';
+import logger from '../../src/util/logger.js';
 import {
   AGY_USAGE_CACHE_FILE_NAME,
   AGY_USAGE_CACHE_TTL_MS,
@@ -677,5 +678,30 @@ process.stdout.write(${JSON.stringify(SAMPLE_JSON)});
       remainingCount: 1,
       bucketIds: ['gemini-weekly'],
     }]);
+  });
+
+  it('does not log raw error messages, binary paths, stdout/stderr, or credential strings when fetchAgyUsageQuota fails', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => undefined as never);
+    try {
+      const result = await fetchAgyUsageQuota({
+        forceRefresh: true,
+        execFn: vi.fn(async () => {
+          throw Object.assign(new Error('exec failed /Users/dev/secret ya29.fake_token_in_message'), {
+            code: 'ENOENT',
+            path: '/Users/dev/bin/agy',
+            stdout: 'ya29.fake_token_in_stdout',
+            stderr: 'stderr leak ya29.fake_token_in_stderr',
+          });
+        }),
+      });
+      expect(result).toBeNull();
+      const logged = JSON.stringify(debugSpy.mock.calls);
+      expect(logged).toContain('process_or_network');
+      expect(logged).not.toContain('/Users/dev');
+      expect(logged).not.toContain('ya29.');
+      expect(logged).not.toContain('stderr leak');
+    } finally {
+      debugSpy.mockRestore();
+    }
   });
 });

@@ -4372,7 +4372,8 @@
     "auth_revoke": "Revocar",
     "auth_needed_to_claim": "Autoriza el llavero arriba para poder canjear.",
     "error_unauthorized": "Solo el propietario de la máquina puede acceder a los reinicios de AGY.",
-    "error_project_missing": "El ID de proyecto de AGY aún no está en caché. Usa AGY una vez y pulsa Actualizar."
+    "error_project_missing": "El ID de proyecto de AGY aún no está en caché. Usa AGY una vez y pulsa Actualizar.",
+    "error_claim_uncertain": "La solicitud se envió antes de cancelar o agotar el tiempo. Al reintentar se usará el mismo ID."
   },
   "codex_credit_balance": {
     "title": "Saldo de créditos de Codex: {{balance}} créditos",

@@ -4,7 +4,14 @@
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
-import { AGY_BANKED_RESETS_MSG, AGY_BANKED_RESETS_PREF_KEY } from '@shared/agy-banked-resets.js';
+import {
+  AGY_BANKED_RESETS_DAEMON_DEADLINE_MS,
+  AGY_BANKED_RESETS_ERROR,
+  AGY_BANKED_RESETS_MSG,
+  AGY_BANKED_RESETS_PREF_KEY,
+  AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS,
+  AGY_BANKED_RESETS_WEB_TIMEOUT_MS,
+} from '@shared/agy-banked-resets.js';
 
 const prefState = new Map<string, string | null>();
 const prefSaveMocks = new Map<string, ReturnType<typeof vi.fn>>();
@@ -365,5 +372,73 @@ describe('AgyResetCredits & UsageFooter integration', () => {
     // Reopen popover: consuming is unlocked and background outcome_reset is visible!
     fireEvent.click(view.container.querySelector('.codex-credits-trigger')!);
     await waitFor(() => expect(view.container.textContent).toContain('agy_credits.outcome_reset'));
+  });
+
+  it('synchronizes layer budgets and handles slow 20s list / 37s consume without premature UI timeout, plus CLAIM_UNCERTAIN key reuse', async () => {
+    expect(AGY_BANKED_RESETS_DAEMON_DEADLINE_MS).toBeLessThan(AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS);
+    expect(AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS).toBeLessThan(AGY_BANKED_RESETS_WEB_TIMEOUT_MS);
+    expect(AGY_LIST_REQUEST_TIMEOUT_MS).toBe(AGY_BANKED_RESETS_WEB_TIMEOUT_MS);
+    expect(AGY_CONSUME_REQUEST_TIMEOUT_MS).toBe(AGY_BANKED_RESETS_WEB_TIMEOUT_MS);
+
+    vi.useFakeTimers();
+    prefState.set(AGY_BANKED_RESETS_PREF_KEY, 'true');
+    let handler: ((msg: ServerMessage) => void) | null = null;
+    const listAgyBankedResets = vi.fn();
+    const consumeAgyBankedReset = vi.fn();
+    const wsClient = {
+      listAgyBankedResets,
+      consumeAgyBankedReset,
+      setAgyBankedResetsOptIn: vi.fn(),
+      onMessage: vi.fn((next: (msg: ServerMessage) => void) => {
+        handler = next;
+        return () => { handler = null; };
+      }),
+    } as unknown as WsClient;
+
+    try {
+      const view = render(<AgyResetCredits wsClient={wsClient} connected />);
+      fireEvent.click(view.container.querySelector('.codex-credits-trigger')!);
+      const listReq1 = listAgyBankedResets.mock.calls[0]![0] as string;
+
+      // 20s slow probe+HTTP list must NOT time out in browser UI.
+      await act(async () => {
+        vi.advanceTimersByTime(20_000);
+        handler?.({
+          type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+          requestId: listReq1,
+          ok: true,
+          optedIn: true,
+          availableCount: 1,
+          resets: [{ resetId: 'rst_slow', displayLabel: 'Slow Reset', claimable: true, remainingCount: 1, bucketIds: [] }],
+        } as ServerMessage);
+      });
+      expect(view.container.textContent).not.toContain('agy_credits.error_timeout');
+
+      const findBtn = (label: string) =>
+        Array.from(view.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === label)!;
+      fireEvent.click(findBtn('agy_credits.reset_now'));
+      fireEvent.click(findBtn('agy_credits.confirm_yes'));
+      const [consumeReq1, , idem1] = consumeAgyBankedReset.mock.calls[0]!;
+
+      // 37s slow probe+claim settles cleanly as CLAIM_UNCERTAIN if revoked in flight, and keeps idempotencyKey.
+      await act(async () => {
+        vi.advanceTimersByTime(37_000);
+        handler?.({
+          type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE,
+          requestId: consumeReq1,
+          ok: false,
+          error: AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN,
+        } as ServerMessage);
+      });
+      expect(view.container.textContent).toContain('agy_credits.error_claim_uncertain');
+      expect(view.container.textContent).not.toContain('agy_credits.error_timeout');
+
+      fireEvent.click(findBtn('agy_credits.reset_now'));
+      fireEvent.click(findBtn('agy_credits.confirm_yes'));
+      const [, , idem2] = consumeAgyBankedReset.mock.calls[1]!;
+      expect(idem2).toBe(idem1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

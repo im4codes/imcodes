@@ -20,6 +20,7 @@ import { join } from 'node:path';
 import { execFileOffMain } from '../util/exec-helper.js';
 import logger from '../util/logger.js';
 import {
+  AGY_BANKED_RESETS_DAEMON_DEADLINE_MS,
   AGY_BANKED_RESETS_ERROR,
   countAvailableAgyBankedResets,
   normalizeAgyBankedResets,
@@ -28,8 +29,9 @@ import {
   type AgyBankedResetsList,
   type AgyClaimOutcome,
 } from '../../shared/agy-banked-resets.js';
-import { parseAgyBankedResetsFromPayload } from '../../shared/agy-usage.js';
+import { AGY_USAGE_TIMEOUT_MS, parseAgyBankedResetsFromPayload } from '../../shared/agy-usage.js';
 import {
+  classifyAgyErrorForLog,
   fetchAgyUsageQuota,
   peekAgyUsageQuotaCached,
   refreshAgyQuotaMetadata,
@@ -81,15 +83,17 @@ export interface AgyBankedResetsDeps {
   ) => Promise<{ stdout: string; stderr: string }>;
   readTextFile?: (path: string) => Promise<string>;
   fetchFn?: typeof fetch;
-  probeUsage?: (forceRefresh: boolean) => Promise<AgyUsageQuota | null>;
+  probeUsage?: (forceRefresh: boolean, timeoutMs?: number) => Promise<AgyUsageQuota | null>;
   refreshQuota?: () => Promise<unknown>;
   peekCachedUsage?: () => AgyUsageQuota | null;
   appDataDir?: string;
   env?: NodeJS.ProcessEnv;
+  deadlineMs?: number;
 }
 
 interface ProbeBudget {
   used: boolean;
+  timedOut: boolean;
   quota: AgyUsageQuota | null;
 }
 
@@ -128,31 +132,6 @@ export function __resetAgyBankedResetsState(): void {
   optInAbortController = null;
   cachedProjectId = null;
   inflightList = null;
-}
-
-function classifyErrorForLog(err: unknown): { category: string; code?: string } {
-  if (!err || typeof err !== 'object') return { category: 'unknown' };
-  const record = err as { name?: unknown; code?: unknown; cause?: unknown };
-  const name = typeof record.name === 'string' ? record.name : '';
-  const rawCode = typeof record.code === 'string'
-    ? record.code
-    : (record.cause && typeof record.cause === 'object' && typeof (record.cause as { code?: unknown }).code === 'string')
-      ? (record.cause as { code: string }).code
-      : '';
-  const safeCode = /^[A-Z0-9_]{1,40}$/u.test(rawCode) ? rawCode : undefined;
-  let category = 'unknown';
-  if (name === 'TimeoutError' || safeCode === 'ETIMEDOUT' || safeCode === 'ABORT_ERR') {
-    category = 'timeout';
-  } else if (name === 'AbortError') {
-    category = 'aborted';
-  } else if (name === 'SyntaxError') {
-    category = 'invalid_json';
-  } else if (name === 'TypeError') {
-    category = 'request_type_error';
-  } else if (safeCode) {
-    category = 'network';
-  }
-  return safeCode ? { category, code: safeCode } : { category };
 }
 
 function isSafeHeaderToken(token: string): boolean {
@@ -398,36 +377,62 @@ async function readAgyProjectId(
   return undefined;
 }
 
-function defaultProbeUsage(forceRefresh: boolean): Promise<AgyUsageQuota | null> {
-  return fetchAgyUsageQuota({ forceRefresh });
+function remainingBudgetMs(deadlineAt: number): number {
+  return deadlineAt - Date.now();
+}
+
+function defaultProbeUsage(forceRefresh: boolean, timeoutMs?: number): Promise<AgyUsageQuota | null> {
+  return fetchAgyUsageQuota({ forceRefresh, ...(timeoutMs ? { timeoutMs } : {}) });
 }
 
 async function runSingleProbe(
   deps: AgyBankedResetsDeps | undefined,
   budget: ProbeBudget,
   startEpoch: number,
+  deadlineAt: number,
 ): Promise<AgyUsageQuota | null> {
   if (budget.used || !isEpochActive(startEpoch)) return null;
+  const rem = remainingBudgetMs(deadlineAt);
+  if (rem <= 0) {
+    budget.timedOut = true;
+    return null;
+  }
   budget.used = true;
+  const probeTimeout = Math.min(AGY_USAGE_TIMEOUT_MS, rem);
   const probeUsage = deps?.probeUsage ?? defaultProbeUsage;
-  const quota = await probeUsage(true).catch(() => null);
-  if (!isEpochActive(startEpoch)) return null;
-  if (quota) budget.quota = quota;
-  return budget.quota;
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const quota = await Promise.race([
+      probeUsage(true, probeTimeout).catch(() => null),
+      new Promise<null>((resolve) => {
+        timeoutTimer = setTimeout(() => {
+          budget.timedOut = true;
+          resolve(null);
+        }, probeTimeout);
+        timeoutTimer.unref?.();
+      }),
+    ]);
+    if (!isEpochActive(startEpoch)) return null;
+    if (quota) budget.quota = quota;
+    return budget.quota;
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
 }
 
 async function acquireUsableToken(
   deps: AgyBankedResetsDeps | undefined,
   budget: ProbeBudget,
   startEpoch: number,
+  deadlineAt: number,
 ): Promise<string | undefined> {
   if (!isEpochActive(startEpoch)) return undefined;
   const first = await readAgyAccessToken(deps, startEpoch);
   if (!isEpochActive(startEpoch)) return undefined;
   if (first && !first.expired) return first.accessToken;
 
-  await runSingleProbe(deps, budget, startEpoch);
-  if (!isEpochActive(startEpoch)) return undefined;
+  await runSingleProbe(deps, budget, startEpoch, deadlineAt);
+  if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
 
   const afterProbe = await readAgyAccessToken(deps, startEpoch);
   if (!isEpochActive(startEpoch)) return undefined;
@@ -439,6 +444,7 @@ async function acquireProjectId(
   deps: AgyBankedResetsDeps | undefined,
   budget: ProbeBudget,
   startEpoch: number,
+  deadlineAt: number,
 ): Promise<string | undefined> {
   if (!isEpochActive(startEpoch)) return undefined;
   const first = await readAgyProjectId(deps, startEpoch);
@@ -446,8 +452,8 @@ async function acquireProjectId(
   if (first) return first;
 
   if (!budget.used) {
-    await runSingleProbe(deps, budget, startEpoch);
-    if (!isEpochActive(startEpoch)) return undefined;
+    await runSingleProbe(deps, budget, startEpoch, deadlineAt);
+    if (!isEpochActive(startEpoch) || budget.timedOut) return undefined;
     return readAgyProjectId(deps, startEpoch);
   }
   return undefined;
@@ -464,16 +470,25 @@ function isTimeoutError(err: unknown): boolean {
     || /\btimed?\s*out\b/i.test(msg);
 }
 
-function buildCombinedSignal(epochSignal: AbortSignal | undefined): {
+function buildCombinedSignal(epochSignal: AbortSignal | undefined, deadlineAt: number): {
+  timedOut: boolean;
   signal: AbortSignal;
   cleanup: () => void;
 } {
-  const timeoutSignal = AbortSignal.timeout(HTTP_TIMEOUT_MS);
+  const rem = remainingBudgetMs(deadlineAt);
+  if (rem <= 0) {
+    const expired = new AbortController();
+    const err = new Error('Operation deadline exceeded');
+    err.name = 'TimeoutError';
+    expired.abort(err);
+    return { timedOut: true, signal: expired.signal, cleanup: () => {} };
+  }
+  const timeoutSignal = AbortSignal.timeout(Math.min(HTTP_TIMEOUT_MS, rem));
   if (!epochSignal) {
-    return { signal: timeoutSignal, cleanup: () => {} };
+    return { timedOut: false, signal: timeoutSignal, cleanup: () => {} };
   }
   if (typeof AbortSignal.any === 'function') {
-    return { signal: AbortSignal.any([timeoutSignal, epochSignal]), cleanup: () => {} };
+    return { timedOut: false, signal: AbortSignal.any([timeoutSignal, epochSignal]), cleanup: () => {} };
   }
   const combined = new AbortController();
   const abortWith = (reason: unknown) => {
@@ -481,13 +496,14 @@ function buildCombinedSignal(epochSignal: AbortSignal | undefined): {
   };
   if (epochSignal.aborted) {
     abortWith(epochSignal.reason);
-    return { signal: combined.signal, cleanup: () => {} };
+    return { timedOut: false, signal: combined.signal, cleanup: () => {} };
   }
   const onTimeout = () => abortWith(timeoutSignal.reason);
   const onEpoch = () => abortWith(epochSignal.reason);
   timeoutSignal.addEventListener('abort', onTimeout, { once: true });
   epochSignal.addEventListener('abort', onEpoch, { once: true });
   return {
+    timedOut: false,
     signal: combined.signal,
     cleanup: () => {
       timeoutSignal.removeEventListener('abort', onTimeout);
@@ -553,11 +569,15 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
   }
 
   const epochSignal = optInAbortController?.signal;
-  const budget: ProbeBudget = { used: false, quota: null };
+  const deadlineAt = Date.now() + (deps?.deadlineMs ?? AGY_BANKED_RESETS_DAEMON_DEADLINE_MS);
+  const budget: ProbeBudget = { used: false, timedOut: false, quota: null };
 
-  const token = await acquireUsableToken(deps, budget, startEpoch);
+  const token = await acquireUsableToken(deps, budget, startEpoch, deadlineAt);
   if (!isEpochActive(startEpoch)) {
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+  }
+  if (budget.timedOut) {
+    return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
   }
   if (!token) {
     const fallback = resolveUsageFallbackResets(deps, budget);
@@ -575,9 +595,12 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.NO_AUTH };
   }
 
-  const projectId = await acquireProjectId(deps, budget, startEpoch);
+  const projectId = await acquireProjectId(deps, budget, startEpoch, deadlineAt);
   if (!isEpochActive(startEpoch)) {
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+  }
+  if (budget.timedOut) {
+    return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
   }
   if (!projectId) {
     const fallback = resolveUsageFallbackResets(deps, budget);
@@ -603,8 +626,13 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
   const requestBody = JSON.stringify({ project: projectId });
 
   const doFetch = async (bearer: string): Promise<Response> => {
-    const { signal, cleanup } = buildCombinedSignal(epochSignal);
+    const { timedOut, signal, cleanup } = buildCombinedSignal(epochSignal, deadlineAt);
     try {
+      if (timedOut) {
+        const err = new Error('Operation deadline exceeded');
+        err.name = 'TimeoutError';
+        throw err;
+      }
       return await fetchFn(AGY_RETRIEVE_QUOTA_SUMMARY_URL, {
         method: 'POST',
         headers: {
@@ -626,9 +654,12 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
       return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
     }
     if ((res.status === 401 || res.status === 403) && !budget.used) {
-      await runSingleProbe(deps, budget, startEpoch);
+      await runSingleProbe(deps, budget, startEpoch, deadlineAt);
       if (!isEpochActive(startEpoch)) {
         return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+      }
+      if (budget.timedOut) {
+        return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
       }
       const refreshed = await readAgyAccessToken(deps, startEpoch);
       if (!isEpochActive(startEpoch)) {
@@ -691,7 +722,7 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
     if (!isEpochActive(startEpoch)) {
       return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
     }
-    logger.warn(classifyErrorForLog(err), 'agy banked-resets: retrieveUserQuotaSummary error');
+    logger.warn(classifyAgyErrorForLog(err), 'agy banked-resets: retrieveUserQuotaSummary error');
     const fallback = resolveUsageFallbackResets(deps, budget);
     if (fallback !== undefined && !isTimeoutError(err)) {
       return {
@@ -767,19 +798,26 @@ export async function claimAgyBankedReset(
   }
 
   const epochSignal = optInAbortController?.signal;
-  const budget: ProbeBudget = { used: false, quota: null };
+  const deadlineAt = Date.now() + (deps?.deadlineMs ?? AGY_BANKED_RESETS_DAEMON_DEADLINE_MS);
+  const budget: ProbeBudget = { used: false, timedOut: false, quota: null };
 
-  const token = await acquireUsableToken(deps, budget, startEpoch);
+  const token = await acquireUsableToken(deps, budget, startEpoch, deadlineAt);
   if (!isEpochActive(startEpoch)) {
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+  }
+  if (budget.timedOut) {
+    return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
   }
   if (!token || !isSafeHeaderToken(token)) {
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.NO_AUTH };
   }
 
-  const projectId = await acquireProjectId(deps, budget, startEpoch);
+  const projectId = await acquireProjectId(deps, budget, startEpoch, deadlineAt);
   if (!isEpochActive(startEpoch)) {
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+  }
+  if (budget.timedOut) {
+    return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
   }
   if (!projectId) {
     return { ok: false, error: AGY_BANKED_RESETS_ERROR.PROJECT_MISSING };
@@ -793,9 +831,16 @@ export async function claimAgyBankedReset(
     request_id: idempotencyKey,
   });
 
+  let claimHttpDispatched = false;
   const doClaim = async (bearer: string): Promise<Response> => {
-    const { signal, cleanup } = buildCombinedSignal(epochSignal);
+    const { timedOut, signal, cleanup } = buildCombinedSignal(epochSignal, deadlineAt);
     try {
+      if (timedOut) {
+        const err = new Error('Operation deadline exceeded');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      claimHttpDispatched = true;
       return await fetchFn(AGY_CLAIM_BANKED_RESET_URL, {
         method: 'POST',
         headers: {
@@ -814,13 +859,18 @@ export async function claimAgyBankedReset(
   try {
     let res = await doClaim(token);
     if (res.status === 401 || res.status === 403) {
+      // Auth rejection guarantees the claim was NOT executed on the server.
+      claimHttpDispatched = false;
       if (!isEpochActive(startEpoch)) {
         return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
       }
       if (!budget.used) {
-        await runSingleProbe(deps, budget, startEpoch);
+        await runSingleProbe(deps, budget, startEpoch, deadlineAt);
         if (!isEpochActive(startEpoch)) {
           return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+        }
+        if (budget.timedOut) {
+          return { ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT };
         }
         const refreshed = await readAgyAccessToken(deps, startEpoch);
         if (!isEpochActive(startEpoch)) {
@@ -828,17 +878,26 @@ export async function claimAgyBankedReset(
         }
         if (refreshed?.accessToken && isSafeHeaderToken(refreshed.accessToken)) {
           res = await doClaim(refreshed.accessToken);
+          if (res.status === 401 || res.status === 403) {
+            claimHttpDispatched = false;
+          }
         }
       }
     }
 
     if (!res.ok) {
       if (!isEpochActive(startEpoch)) {
-        return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+        return {
+          ok: false,
+          error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
+        };
       }
       const errBody = await res.text().catch(() => '');
       if (!isEpochActive(startEpoch)) {
-        return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+        return {
+          ok: false,
+          error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
+        };
       }
       const mappedOutcome = mapClaimErrorStatus(res.status, errBody);
       if (mappedOutcome) {
@@ -858,7 +917,10 @@ export async function claimAgyBankedReset(
     const parsed = await readResponseJson(res, true);
     if (!parsed.ok || parsed.body.error !== undefined) {
       if (!isEpochActive(startEpoch)) {
-        return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+        return {
+          ok: false,
+          error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
+        };
       }
       logger.warn({ category: 'invalid_json' }, 'agy banked-resets: claimBankedQuotaReset invalid response body');
       return { ok: false, error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED };
@@ -867,15 +929,18 @@ export async function claimAgyBankedReset(
     const outcome = rawOutcome !== undefined ? normalizeAgyClaimOutcome(rawOutcome) : 'reset';
     if (outcome === 'reset' && isEpochActive(startEpoch)) {
       void Promise.resolve(refreshQuota()).catch((err) => {
-        logger.debug(classifyErrorForLog(err), 'agy banked-resets: quota refresh after claim failed');
+        logger.debug(classifyAgyErrorForLog(err), 'agy banked-resets: quota refresh after claim failed');
       });
     }
     return { ok: true, outcome };
   } catch (err) {
     if (!isEpochActive(startEpoch)) {
-      return { ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED };
+      return {
+        ok: false,
+        error: claimHttpDispatched ? AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN : AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,
+      };
     }
-    logger.warn(classifyErrorForLog(err), 'agy banked-resets: claimBankedQuotaReset error');
+    logger.warn(classifyAgyErrorForLog(err), 'agy banked-resets: claimBankedQuotaReset error');
     return {
       ok: false,
       error: isTimeoutError(err) ? AGY_BANKED_RESETS_ERROR.TIMEOUT : AGY_BANKED_RESETS_ERROR.REQUEST_FAILED,

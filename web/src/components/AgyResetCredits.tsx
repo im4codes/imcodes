@@ -10,14 +10,15 @@ import {
   AGY_BANKED_RESETS_ERROR,
   AGY_BANKED_RESETS_MSG,
   AGY_BANKED_RESETS_PREF_KEY,
+  AGY_BANKED_RESETS_WEB_TIMEOUT_MS,
   agyBankedResetToCreditItem,
   type AgyClaimOutcome,
 } from '@shared/agy-banked-resets.js';
 import type { ResetCreditItem } from '@shared/reset-credits.js';
 import { ResetCreditsPopover } from './ResetCreditsPopover.js';
 
-export const AGY_LIST_REQUEST_TIMEOUT_MS = 12_000;
-export const AGY_CONSUME_REQUEST_TIMEOUT_MS = 15_000;
+export const AGY_LIST_REQUEST_TIMEOUT_MS = AGY_BANKED_RESETS_WEB_TIMEOUT_MS;
+export const AGY_CONSUME_REQUEST_TIMEOUT_MS = AGY_BANKED_RESETS_WEB_TIMEOUT_MS;
 
 const DEFINITIVE_CONSUME_ERRORS = new Set<string>([
   AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED,

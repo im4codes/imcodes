@@ -1,5 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AGY_BANKED_RESETS_MSG } from '../../shared/agy-banked-resets.js';
+import { AGY_BANKED_RESETS_DAEMON_MSG, AGY_BANKED_RESETS_MSG } from '../../shared/agy-banked-resets.js';
 
 const agyResetsMock = vi.hoisted(() => ({
   setAgyBankedResetsOptIn: vi.fn(),
@@ -30,11 +30,11 @@ describe('handleWebCommand AGY banked resets roundtrip', () => {
     agyResetsMock.claimAgyBankedReset.mockReset();
   });
 
-  it('forwards SET_OPT_IN, LIST, and CONSUME commands and replies over serverLink', async () => {
+  it('handles server-translated daemon SET_OPT_IN, LIST, and CONSUME commands and replies over serverLink', async () => {
     const send = vi.fn();
     const serverLink = { send } as never;
 
-    handleWebCommand({ type: AGY_BANKED_RESETS_MSG.SET_OPT_IN, enabled: true }, serverLink);
+    handleWebCommand({ type: AGY_BANKED_RESETS_DAEMON_MSG.SET_OPT_IN, enabled: true }, serverLink);
     expect(agyResetsMock.setAgyBankedResetsOptIn).toHaveBeenCalledWith(true);
 
     agyResetsMock.listAgyBankedResets.mockResolvedValue({
@@ -46,7 +46,7 @@ describe('handleWebCommand AGY banked resets roundtrip', () => {
         resets: [{ resetId: 'rst_1', displayLabel: 'Reset Card', claimable: true, remainingCount: 2, bucketIds: ['gemini-weekly'] }],
       },
     });
-    handleWebCommand({ type: AGY_BANKED_RESETS_MSG.LIST, requestId: 'req-list-1' }, serverLink);
+    handleWebCommand({ type: AGY_BANKED_RESETS_DAEMON_MSG.LIST, requestId: 'req-list-1' }, serverLink);
     await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     expect(send).toHaveBeenCalledWith({
       type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
@@ -60,7 +60,7 @@ describe('handleWebCommand AGY banked resets roundtrip', () => {
 
     agyResetsMock.claimAgyBankedReset.mockResolvedValue({ ok: true, outcome: 'reset' });
     handleWebCommand({
-      type: AGY_BANKED_RESETS_MSG.CONSUME,
+      type: AGY_BANKED_RESETS_DAEMON_MSG.CONSUME,
       requestId: 'req-claim-1',
       creditId: 'rst_1',
       idempotencyKey: 'idem-1',
@@ -73,5 +73,25 @@ describe('handleWebCommand AGY banked resets roundtrip', () => {
       ok: true,
       outcome: 'reset',
     });
+  });
+
+  it('ignores raw browser agy.banked_resets.* frames passed through by an older server without triggering credential reads or claims', async () => {
+    const send = vi.fn();
+    const serverLink = { send } as never;
+
+    handleWebCommand({ type: AGY_BANKED_RESETS_MSG.SET_OPT_IN, enabled: true }, serverLink);
+    handleWebCommand({ type: AGY_BANKED_RESETS_MSG.LIST, requestId: 'old-srv-list' }, serverLink);
+    handleWebCommand({
+      type: AGY_BANKED_RESETS_MSG.CONSUME,
+      requestId: 'old-srv-claim',
+      creditId: 'rst_1',
+      idempotencyKey: 'idem-old-srv',
+    }, serverLink);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(agyResetsMock.setAgyBankedResetsOptIn).not.toHaveBeenCalled();
+    expect(agyResetsMock.listAgyBankedResets).not.toHaveBeenCalled();
+    expect(agyResetsMock.claimAgyBankedReset).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
   });
 });

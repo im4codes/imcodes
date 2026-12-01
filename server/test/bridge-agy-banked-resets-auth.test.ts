@@ -19,8 +19,10 @@ import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WsBridge } from '../src/ws/bridge.js';
 import {
+  AGY_BANKED_RESETS_DAEMON_MSG,
   AGY_BANKED_RESETS_ERROR,
   AGY_BANKED_RESETS_MSG,
+  AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS,
 } from '../../shared/agy-banked-resets.js';
 
 vi.mock('../src/security/crypto.js', () => ({
@@ -143,9 +145,12 @@ describe('WsBridge AGY banked resets owner authorization & unicast routing', () 
     })));
     await flushAsync();
 
-    expect(daemon.sent.some((s) => s.includes(AGY_BANKED_RESETS_MSG.SET_OPT_IN))).toBe(true);
-    expect(daemon.sent.some((s) => s.includes('req-list-1'))).toBe(true);
-    expect(daemon.sent.some((s) => s.includes('req-consume-1'))).toBe(true);
+    expect(daemon.sent.some((s) => s.includes(AGY_BANKED_RESETS_DAEMON_MSG.SET_OPT_IN))).toBe(true);
+    expect(daemon.sent.some((s) => s.includes(AGY_BANKED_RESETS_DAEMON_MSG.LIST) && s.includes('req-list-1'))).toBe(true);
+    expect(daemon.sent.some((s) => s.includes(AGY_BANKED_RESETS_DAEMON_MSG.CONSUME) && s.includes('req-consume-1'))).toBe(true);
+    expect(daemon.sent.some((s) => s.includes(`"${AGY_BANKED_RESETS_MSG.SET_OPT_IN}"`))).toBe(false);
+    expect(daemon.sent.some((s) => s.includes(`"${AGY_BANKED_RESETS_MSG.LIST}"`))).toBe(false);
+    expect(daemon.sent.some((s) => s.includes(`"${AGY_BANKED_RESETS_MSG.CONSUME}"`))).toBe(false);
 
     daemon.emit('message', Buffer.from(JSON.stringify({
       type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
@@ -290,5 +295,57 @@ describe('WsBridge AGY banked resets owner authorization & unicast routing', () 
 
     expect(owner.parsedSent().some((m) => m.requestId === 'gen-list-1' && m.ok === true)).toBe(false);
     expect(otherTab.parsedSent().some((m) => m.type === AGY_BANKED_RESETS_MSG.LIST_RESPONSE || m.type === AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE)).toBe(false);
+  });
+
+  it('rejects browser-sent daemon.agy_banked_resets.* spoofing and keeps valid slow routes open across daemon budget until TTL expiry', async () => {
+    const { bridge, daemon } = await setupAuthedDaemon();
+    const db = makeDb();
+    const owner = new MockWs();
+    bridge.handleBrowserConnection(owner as never, 'owner-1', db);
+
+    owner.emit('message', Buffer.from(JSON.stringify({
+      type: AGY_BANKED_RESETS_DAEMON_MSG.LIST,
+      requestId: 'spoof-1',
+    })));
+    await flushAsync();
+    expect(owner.parsedSent().some((m) => m.type === 'error' && m.code === 'server_only_command')).toBe(true);
+    expect(daemon.sent.some((s) => s.includes('spoof-1'))).toBe(false);
+
+    vi.useFakeTimers();
+    try {
+      owner.sent = [];
+      owner.emit('message', Buffer.from(JSON.stringify({
+        type: AGY_BANKED_RESETS_MSG.CONSUME,
+        requestId: 'slow-consume-1',
+        creditId: 'rst_slow',
+        idempotencyKey: 'idem-slow',
+      })));
+      owner.emit('message', Buffer.from(JSON.stringify({
+        type: AGY_BANKED_RESETS_MSG.LIST,
+        requestId: 'expired-list-1',
+      })));
+
+      // Slow operation finishes at 37s (< AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS = 50s): route must still be live!
+      vi.advanceTimersByTime(37_000);
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE,
+        requestId: 'slow-consume-1',
+        ok: true,
+        outcome: 'reset',
+      })));
+      expect(owner.parsedSent().some((m) => m.requestId === 'slow-consume-1' && m.ok === true)).toBe(true);
+
+      // Past server TTL (50s), expired route must be evicted and late reply dropped.
+      vi.advanceTimersByTime(AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS - 37_000 + 500);
+      daemon.emit('message', Buffer.from(JSON.stringify({
+        type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+        requestId: 'expired-list-1',
+        ok: true,
+        resets: [],
+      })));
+      expect(owner.parsedSent().some((m) => m.requestId === 'expired-list-1')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

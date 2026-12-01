@@ -659,4 +659,95 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     expect(serializedWarnings).not.toContain(personalPath);
     expect(serializedWarnings).not.toContain(FAKE_ACCESS_CRED);
   });
+
+  it('enforces an active overall deadline across probe and HTTP and returns CLAIM_UNCERTAIN if revoked after HTTP dispatch', async () => {
+    setAgyBankedResetsOptIn(true);
+    const hungProbeResult = await listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => {
+        throw new Error('no keychain');
+      }),
+      readTextFile: vi.fn(async () => 'proj-1'),
+      probeUsage: vi.fn(() => new Promise(() => {})),
+      fetchFn: vi.fn() as unknown as typeof fetch,
+      deadlineMs: 30,
+    });
+    expect(hungProbeResult).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
+
+    // Within budget: probe + HTTP complete successfully even when probe takes a moment.
+    const withinBudget = await listAgyBankedResets({
+      platform: 'darwin',
+      execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+      readTextFile: vi.fn(async () => 'proj-1'),
+      probeUsage: vi.fn(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return null;
+      }),
+      fetchFn: vi.fn(async () => new Response(JSON.stringify({
+        bankedResets: [{ resetId: 'rst_ok', displayLabel: 'Reset OK', claimable: true, remainingCount: 1, bucketIds: [] }],
+      }), { status: 200 })) as unknown as typeof fetch,
+      deadlineMs: 500,
+    });
+    expect(withinBudget.ok).toBe(true);
+
+    // Revocation WHILE HTTP claim request is in flight (aborting fetch signal after dispatch) must return CLAIM_UNCERTAIN instead of AUTH_REQUIRED.
+    let fetchStarted!: () => void;
+    const fetchStartedPromise = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+    const inflightPromise = claimAgyBankedReset(
+      { creditId: 'rst_inflight', idempotencyKey: 'idem-inflight' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async () => 'proj-1'),
+        probeUsage: vi.fn(async () => null),
+        fetchFn: vi.fn((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+          fetchStarted();
+          const onAbort = () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+        })) as unknown as typeof fetch,
+      },
+    );
+    await fetchStartedPromise;
+    setAgyBankedResetsOptIn(false);
+    expect(await inflightPromise).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.CLAIM_UNCERTAIN });
+
+    // Definitive 401 while still opted in returns NO_AUTH; 401 + revocation returns AUTH_REQUIRED (never CLAIM_UNCERTAIN).
+    setAgyBankedResetsOptIn(true);
+    const authRejected = await claimAgyBankedReset(
+      { creditId: 'rst_401', idempotencyKey: 'idem-401' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async () => 'proj-1'),
+        probeUsage: vi.fn(async () => null),
+        fetchFn: vi.fn(async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })) as unknown as typeof fetch,
+      },
+    );
+    expect(authRejected).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.NO_AUTH });
+
+    const authRejectedThenRevoked = await claimAgyBankedReset(
+      { creditId: 'rst_401_revoked', idempotencyKey: 'idem-401-revoked' },
+      {
+        platform: 'darwin',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async () => 'proj-1'),
+        probeUsage: vi.fn(async () => {
+          setAgyBankedResetsOptIn(false);
+          return null;
+        }),
+        fetchFn: vi.fn(async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 })) as unknown as typeof fetch,
+      },
+    );
+    expect(authRejectedThenRevoked).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
+  });
 });

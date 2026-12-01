@@ -4372,7 +4372,8 @@
     "auth_revoke": "撤銷授權",
     "auth_needed_to_claim": "請先於上方授權鑰匙圈後再使用。",
     "error_unauthorized": "僅機器擁有者可操作 AGY 重置卡。",
-    "error_project_missing": "尚未快取 AGY 專案 ID，請先使用一次 AGY 後點擊重新整理。"
+    "error_project_missing": "尚未快取 AGY 專案 ID，請先使用一次 AGY 後點擊重新整理。",
+    "error_claim_uncertain": "領取請求已發出後被中斷或撤銷，狀態未明；重試將沿用同一請求 ID。"
   },
   "codex_credit_balance": {
     "title": "Codex 點數餘額：{{balance}} 點數",

@@ -141,10 +141,12 @@ import { RESOURCE_EVENT_MSG, type ResourceTopic } from '../../../shared/resource
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { PEER_AUDIT_COMMAND_ERRORS, PEER_AUDIT_MESSAGES } from '../../../shared/peer-audit.js';
 import {
+  AGY_BANKED_RESETS_DAEMON_MSG,
   AGY_BANKED_RESETS_ERROR,
   AGY_BANKED_RESETS_MSG,
   AGY_BANKED_RESETS_REQUEST_TYPES,
   AGY_BANKED_RESETS_RESPONSE_TYPES,
+  AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS,
 } from '../../../shared/agy-banked-resets.js';
 import { PeerAuditUnicastRouter } from './peer-audit-unicast-router.js';
 import { DirectFileTransferRouter } from './direct-file-transfer-router.js';
@@ -8057,7 +8059,7 @@ export class WsBridge {
       }
 
       if (AGY_BANKED_RESETS_REQUEST_TYPES.has(browserMessageType)) {
-        this.handleAgyBankedResetsBrowserMessage(ws, userId, msg, raw);
+        this.handleAgyBankedResetsBrowserMessage(ws, userId, msg);
         return;
       }
 
@@ -12262,7 +12264,6 @@ export class WsBridge {
     ws: WebSocket,
     userId: string,
     msg: Record<string, unknown>,
-    raw: string,
   ): void {
     const reqType = typeof msg.type === 'string' ? msg.type : '';
     const responseType = reqType === AGY_BANKED_RESETS_MSG.LIST
@@ -12313,7 +12314,7 @@ export class WsBridge {
         return;
       }
       try {
-        this.daemonWs.send(raw);
+        this.daemonWs.send(JSON.stringify({ ...msg, type: AGY_BANKED_RESETS_DAEMON_MSG.SET_OPT_IN }));
       } catch {
         sendUnicastReject(AGY_BANKED_RESETS_ERROR.OFFLINE);
       }
@@ -12354,7 +12355,7 @@ export class WsBridge {
         this.pendingAgyBankedResetsRequests.delete(key);
         incrementCounter('agy_resets.bridge.route_expired', { type: responseType });
       }
-    }, 35_000);
+    }, AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS);
     timer.unref?.();
 
     this.pendingAgyBankedResetsRequests.set(key, {
@@ -12365,8 +12366,11 @@ export class WsBridge {
       timer,
     });
 
+    const daemonType = reqType === AGY_BANKED_RESETS_MSG.LIST
+      ? AGY_BANKED_RESETS_DAEMON_MSG.LIST
+      : AGY_BANKED_RESETS_DAEMON_MSG.CONSUME;
     try {
-      this.daemonWs.send(raw);
+      this.daemonWs.send(JSON.stringify({ ...msg, type: daemonType }));
     } catch {
       const pending = this.pendingAgyBankedResetsRequests.get(key);
       if (pending) {

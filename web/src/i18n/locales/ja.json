@@ -4372,7 +4372,8 @@
     "auth_revoke": "取り消す",
     "auth_needed_to_claim": "使用するには上のボタンから許可してください。",
     "error_unauthorized": "マシンの所有者のみが AGY リセットを操作できます。",
-    "error_project_missing": "AGY プロジェクト ID がまだキャッシュされていません。AGY を一度使用してから更新してください。"
+    "error_project_missing": "AGY プロジェクト ID がまだキャッシュされていません。AGY を一度使用してから更新してください。",
+    "error_claim_uncertain": "リクエスト送信後に中断または取り消されました。再試行では同じリクエスト ID を使用します。"
   },
   "codex_credit_balance": {
     "title": "Codex クレジット残高：{{balance}} クレジット",

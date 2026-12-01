@@ -227,7 +227,7 @@ import { getLastAgyQuotaActivityAt, recordAgyQuotaActivity, refreshAgyQuotaMetad
 import { getLastGrokQuotaActivityAt, recordGrokQuotaActivity, refreshGrokQuotaMetadata } from '../agent/grok-usage-quota.js';
 import { getLastMuseQuotaActivityAt, recordMuseQuotaActivity, refreshMuseQuotaMetadata } from '../agent/muse-usage-quota.js';
 import { CLAUDE_QUOTA_MSG } from '../../shared/claude-quota.js';
-import { AGY_BANKED_RESETS_MSG } from '../../shared/agy-banked-resets.js';
+import { AGY_BANKED_RESETS_DAEMON_MSG, AGY_BANKED_RESETS_MSG } from '../../shared/agy-banked-resets.js';
 import { CODEX_RESET_CREDITS_MSG } from '../../shared/codex-reset-credits.js';
 import { CODEX_CREDIT_HISTORY_MSG, type CodexCreditSnapshot } from '../../shared/codex-credit-history.js';
 import { buildHermesRuntimeFactsPrompt, HERMES_AGENT_PROVIDER_ID, type HermesPresetRouteSnapshot } from '../../shared/hermes-agent.js';
@@ -2629,17 +2629,19 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       // weekly (7d) quota. Off by default; gates the /api/oauth/usage pull.
       setClaudeUsageQuotaOptIn(cmd.enabled === true);
       break;
-    case AGY_BANKED_RESETS_MSG.SET_OPT_IN:
+    case AGY_BANKED_RESETS_DAEMON_MSG.SET_OPT_IN:
       // User authorized (or revoked) reading local AGY OS keyring/credentials
       // for listing & claiming banked quota resets. Off by default.
+      // Only accepted from the server-privileged `daemon.*` namespace so older
+      // servers forwarding raw browser frames cannot authorize or trigger reads.
       if (typeof cmd.enabled === 'boolean') {
         setAgyBankedResetsOptIn(cmd.enabled);
       }
       break;
-    case AGY_BANKED_RESETS_MSG.LIST:
+    case AGY_BANKED_RESETS_DAEMON_MSG.LIST:
       void handleAgyBankedResetsList(cmd, serverLink);
       break;
-    case AGY_BANKED_RESETS_MSG.CONSUME:
+    case AGY_BANKED_RESETS_DAEMON_MSG.CONSUME:
       void handleAgyBankedResetsConsume(cmd, serverLink);
       break;
     case CODEX_RESET_CREDITS_MSG.LIST:

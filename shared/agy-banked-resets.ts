@@ -13,13 +13,24 @@ import type { ResetCreditConsumeOutcome, ResetCreditItem } from './reset-credits
 /** Per-user preference key gating AGY OS Keychain/credential reads (user_preferences). */
 export const AGY_BANKED_RESETS_PREF_KEY = 'agy_banked_resets_auth';
 
-/** Web ↔ daemon WS messages for AGY banked quota resets. */
+/** Web ↔ server WS messages for AGY banked quota resets. */
 export const AGY_BANKED_RESETS_MSG = {
   LIST: 'agy.banked_resets.list',
   LIST_RESPONSE: 'agy.banked_resets.list_response',
   CONSUME: 'agy.banked_resets.consume',
   CONSUME_RESPONSE: 'agy.banked_resets.consume_response',
   SET_OPT_IN: 'agy.banked_resets.set_opt_in',
+} as const;
+
+/**
+ * Server → daemon internal WS messages. Browsers are forbidden from sending any
+ * `daemon.*` frame (`isBrowserForbiddenDaemonCommandType`), and the daemon only
+ * executes this namespace, blocking spoofing through older servers.
+ */
+export const AGY_BANKED_RESETS_DAEMON_MSG = {
+  LIST: 'daemon.agy_banked_resets.list',
+  CONSUME: 'daemon.agy_banked_resets.consume',
+  SET_OPT_IN: 'daemon.agy_banked_resets.set_opt_in',
 } as const;
 
 export type AgyBankedResetsMsgType =
@@ -36,10 +47,20 @@ export const AGY_BANKED_RESETS_ERROR = {
   UNAUTHORIZED: 'unauthorized',
   OFFLINE: 'offline',
   PROJECT_MISSING: 'project_missing',
+  CLAIM_UNCERTAIN: 'claim_uncertain',
   REQUEST_FAILED: 'request_failed',
   TIMEOUT: 'timeout',
   INVALID_PARAMS: 'invalid_params',
 } as const;
+
+/**
+ * Synchronized end-to-end deadline budget across layers:
+ * daemon total budget (45s: covers 30s CLI probe + HTTP attempt/retry + keyring)
+ * < server unicast route TTL (50s) < web UI request timeout (55s).
+ */
+export const AGY_BANKED_RESETS_DAEMON_DEADLINE_MS = 45_000;
+export const AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS = AGY_BANKED_RESETS_DAEMON_DEADLINE_MS + 5_000;
+export const AGY_BANKED_RESETS_WEB_TIMEOUT_MS = AGY_BANKED_RESETS_SERVER_ROUTE_TTL_MS + 5_000;
 
 export const AGY_BANKED_RESETS_REQUEST_TYPES = new Set<string>([
   AGY_BANKED_RESETS_MSG.LIST,
