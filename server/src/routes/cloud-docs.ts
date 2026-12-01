@@ -1139,7 +1139,8 @@ async function dispatchCloudDocAutoSummaryToDaemon(params: {
         },
         params.remoteAckTimeoutMs ?? 1_500,
       );
-      if (published && (ack?.status === 'accepted' || ack?.status === 'uncertain')) {
+      // Preserve claim intact across uncertain cross-pod delivery (published=true, ack timed out) until terminal reject or lease timeout.
+      if (published && (ack?.status === 'accepted' || ack?.status === 'uncertain' || ack === null)) {
         return 'queued';
       }
       await releaseClaim(heldClaimToken, true);
@@ -6221,10 +6222,71 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     return c.json({ ok: true, results });
   });
 
+  const commitAutoSummaryWriteback = async (
+    c: RouteContext,
+    docId: string,
+    resolved: {
+      userId: string;
+      shaStr: string;
+      body: Record<string, unknown>;
+      verifiedSummaryClaims: Record<string, unknown> | null;
+    },
+    options?: { requireClaimToken?: boolean },
+  ): Promise<Response> => {
+    const { userId, shaStr, body, verifiedSummaryClaims } = resolved;
+    if (typeof body.aiSummary !== 'string' || body.aiSummary.length > 2_000) {
+      return c.json({ error: 'invalid_body' }, 400);
+    }
+    const sanitized = sanitizeCloudDocAutoAiSummary(body.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
+    if (!sanitized) {
+      return c.json({ error: 'invalid_body' }, 400);
+    }
+
+    if (verifiedSummaryClaims?.tokenUse === 'dispatch') {
+      const issuedAtSec = Number(verifiedSummaryClaims.iat ?? 0);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (Number.isFinite(issuedAtSec) && nowSec - issuedAtSec > CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS) {
+        return c.json({ error: 'summary_token_expired' }, 403);
+      }
+    }
+
+    const claimToken = typeof verifiedSummaryClaims?.claimToken === 'string' && verifiedSummaryClaims.claimToken.trim()
+      ? verifiedSummaryClaims.claimToken.trim()
+      : undefined;
+    if (options?.requireClaimToken && !claimToken) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const allowManualOverride = verifiedSummaryClaims?.overrideManual === true;
+    const hasLegacySignedSummaryToken = Boolean(verifiedSummaryClaims && !claimToken);
+    const updatedDoc = await applyCloudDocAutoAiSummaryIfUnchanged(c.env.DB, {
+      docId,
+      userId,
+      expectedContentSha256: shaStr,
+      aiSummary: sanitized,
+      allowManualOverride,
+      ...(claimToken ? { claimToken } : {}),
+      ...(hasLegacySignedSummaryToken ? { hasLegacySignedSummaryToken: true } : {}),
+    });
+    if (updatedDoc) {
+      void globalTaskHub.notifyCloudDocUpdated(c.env.DB, {
+        docId: updatedDoc.id,
+        docVersion: parseCloudDocVersion(updatedDoc.doc_version) ?? 1,
+        saveSeq: Number(updatedDoc.save_seq ?? 0) || 0,
+        contentSha256: updatedDoc.content_sha256,
+      }).catch(() => {});
+    }
+    c.header(CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER, String(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL));
+    return c.json({ ok: true, updated: Boolean(updatedDoc) });
+  };
+
   routes.post(`/cloud-docs/:id${CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH}`, async (c): Promise<Response> => {
     const docId = c.req.param('id') ?? '';
     const resolved = await resolveAutoSummaryDaemonDocRequest(c, docId);
     if (!resolved.ok) return resolved.response;
+
+    if (resolved.body.aiSummary !== undefined) {
+      return commitAutoSummaryWriteback(c, docId, resolved, { requireClaimToken: true });
+    }
 
     const claims = resolved.verifiedSummaryClaims;
     const claimToken = typeof claims?.claimToken === 'string' && claims.claimToken.trim()
@@ -6290,48 +6352,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     const docId = c.req.param('id') ?? '';
     const resolved = await resolveAutoSummaryDaemonDocRequest(c, docId);
     if (!resolved.ok) return resolved.response;
-
-    const { userId, shaStr, body, verifiedSummaryClaims } = resolved;
-    if (typeof body.aiSummary !== 'string' || body.aiSummary.length > 2_000) {
-      return c.json({ error: 'invalid_body' }, 400);
-    }
-    const sanitized = sanitizeCloudDocAutoAiSummary(body.aiSummary, CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS);
-    if (!sanitized) {
-      return c.json({ error: 'invalid_body' }, 400);
-    }
-
-    if (verifiedSummaryClaims?.tokenUse === 'dispatch') {
-      const issuedAtSec = Number(verifiedSummaryClaims.iat ?? 0);
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (Number.isFinite(issuedAtSec) && nowSec - issuedAtSec > CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS) {
-        return c.json({ error: 'summary_token_expired' }, 403);
-      }
-    }
-
-    const claimToken = typeof verifiedSummaryClaims?.claimToken === 'string' && verifiedSummaryClaims.claimToken.trim()
-      ? verifiedSummaryClaims.claimToken.trim()
-      : undefined;
-    const allowManualOverride = verifiedSummaryClaims?.overrideManual === true;
-    const hasLegacySignedSummaryToken = Boolean(verifiedSummaryClaims && !claimToken);
-    const updatedDoc = await applyCloudDocAutoAiSummaryIfUnchanged(c.env.DB, {
-      docId,
-      userId,
-      expectedContentSha256: shaStr,
-      aiSummary: sanitized,
-      allowManualOverride,
-      ...(claimToken ? { claimToken } : {}),
-      ...(hasLegacySignedSummaryToken ? { hasLegacySignedSummaryToken: true } : {}),
-    });
-    if (updatedDoc) {
-      void globalTaskHub.notifyCloudDocUpdated(c.env.DB, {
-        docId: updatedDoc.id,
-        docVersion: parseCloudDocVersion(updatedDoc.doc_version) ?? 1,
-        saveSeq: Number(updatedDoc.save_seq ?? 0) || 0,
-        contentSha256: updatedDoc.content_sha256,
-      }).catch(() => {});
-    }
-    c.header(CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER, String(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL));
-    return c.json({ ok: true, updated: Boolean(updatedDoc) });
+    return commitAutoSummaryWriteback(c, docId, resolved);
   });
 
   // ── Cloud Docs: Delete ──────────────────────────────────────────────────────

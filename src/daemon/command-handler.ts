@@ -17515,37 +17515,31 @@ async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> 
     return false;
   }
 
-  let confirmedV2Writeback = false;
-  for (let writeAttempt = 0; writeAttempt < 2; writeAttempt += 1) {
-    const res = await postCloudDocSummaryJson(
-      job.deps,
-      `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}/auto-summary`,
-      creds,
-      {
-        contentSha256: job.contentSha256,
-        aiSummary: boundedSummary,
-        summaryToken: activeSummaryToken,
-      },
-    );
-    if (!res?.ok) {
-      break;
-    }
-    const hdrProto = res.headers?.get?.(CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER);
-    if (hdrProto === String(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL)) {
-      confirmedV2Writeback = true;
-      break;
-    }
-    const writeData = await res.json().catch(() => null) as { protocolVersion?: unknown } | null;
-    if (writeData?.protocolVersion === CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL) {
-      confirmedV2Writeback = true;
-      break;
-    }
-  }
-  if (!confirmedV2Writeback) {
+  // v2 completion MUST target the v2 /auto-summary/start endpoint so legacy pods (7699a5fe5) reject instead of writing unhashed ai_summary on /auto-summary.
+  const writeRes = await postCloudDocSummaryJson(
+    job.deps,
+    `${baseUrl}/api/cloud-docs/${encodeURIComponent(job.docId)}${CLOUD_DOCS_AUTO_SUMMARY_START_SUBPATH}`,
+    creds,
+    {
+      contentSha256: job.contentSha256,
+      aiSummary: boundedSummary,
+      summaryToken: activeSummaryToken,
+    },
+  );
+  if (!writeRes?.ok) {
     await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
     return false;
   }
-  return true;
+  const hdrProto = writeRes.headers?.get?.(CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER);
+  if (hdrProto === String(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL)) {
+    return true;
+  }
+  const writeData = await writeRes.json().catch(() => null) as { protocolVersion?: unknown } | null;
+  if (writeData?.protocolVersion === CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL) {
+    return true;
+  }
+  await reportCloudDocSummaryFailure(job, creds, activeSummaryToken, 'failed');
+  return false;
 }
 
 function drainNextQueuedCloudDocSummary(): void {

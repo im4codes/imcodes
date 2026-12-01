@@ -70,17 +70,21 @@ describe('command-handler cloud_doc.summary_request', () => {
       serverId: 'srv-1',
       token: 'daemon-tok',
     });
-    const fetchImpl = vi.fn().mockImplementation(async (url: string) => {
+    const fetchImpl = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (url.endsWith('/auto-summary/start')) {
+        if (typeof body.aiSummary === 'string') {
+          return new Response(
+            JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }),
+            { status: 200 },
+          );
+        }
         return new Response(
           JSON.stringify({ ok: true, proceed: true, summaryToken: 'exec-tok-main' }),
           { status: 200 },
         );
       }
-      return new Response(
-        JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }),
-        { status: 200 },
-      );
+      return new Response(JSON.stringify({ ok: true, updated: true }), { status: 200 });
     });
 
     const ok = await handleCloudDocSummaryRequest(
@@ -102,7 +106,7 @@ describe('command-handler cloud_doc.summary_request', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect((fetchImpl.mock.calls[0] as [string, RequestInit])[0]).toBe('https://cloud.example.invalid/api/cloud-docs/cdoc_123/auto-summary/start');
     const [url, init] = fetchImpl.mock.calls[1] as [string, RequestInit];
-    expect(url).toBe('https://cloud.example.invalid/api/cloud-docs/cdoc_123/auto-summary');
+    expect(url).toBe('https://cloud.example.invalid/api/cloud-docs/cdoc_123/auto-summary/start');
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer daemon-tok');
     expect((init.headers as Record<string, string>)[SERVER_ID_HEADER]).toBe('srv-1');
@@ -242,6 +246,12 @@ describe('command-handler cloud_doc.summary_request', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       fetchCalls.push({ url, body });
       if (url.endsWith('/auto-summary/start')) {
+        if (typeof body.aiSummary === 'string') {
+          return new Response(
+            JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }),
+            { status: 200 },
+          );
+        }
         if (url.includes('cdoc_abort')) {
           return new Response(JSON.stringify({ ok: true, proceed: false, reason: 'stale_or_completed' }), { status: 200 });
         }
@@ -305,7 +315,7 @@ describe('command-handler cloud_doc.summary_request', () => {
     // Neither cdoc_abort (proceed=false) nor cdoc_expired (queue deadline expired) invoked summarize!
     expect(summarize).not.toHaveBeenCalled();
     // Active job upgraded summaryToken to exec-tok-1 from /auto-summary/start
-    expect(fetchCalls.some((c) => c.url.endsWith('/cdoc_first/auto-summary') && c.body.summaryToken === 'exec-tok-1')).toBe(true);
+    expect(fetchCalls.some((c) => c.url.endsWith('/cdoc_first/auto-summary/start') && typeof c.body.aiSummary === 'string' && c.body.summaryToken === 'exec-tok-1')).toBe(true);
     expect(fetchCalls.some((c) => c.url.endsWith('/cdoc_expired/auto-summary/fail') && c.body.reason === 'timeout')).toBe(true);
   });
 
@@ -316,8 +326,15 @@ describe('command-handler cloud_doc.summary_request', () => {
       serverId: 'srv-1',
       token: 'daemon-tok',
     });
-    const fetchImpl = vi.fn(async (url: string) => {
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (url.endsWith('/auto-summary/start')) {
+        if (typeof body.aiSummary === 'string') {
+          return new Response(
+            JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }),
+            { status: 200 },
+          );
+        }
         return new Response(JSON.stringify({ ok: true, proceed: true, summaryToken: 'exec-b' }), { status: 200 });
       }
       return new Response(
@@ -452,8 +469,15 @@ describe('command-handler cloud_doc.summary_request', () => {
 
     // 2. Transient 503 retries boundedly and succeeds on attempt 3
     let startAttempt = 0;
-    const fetchRetryOk = vi.fn(async (url: string) => {
+    const fetchRetryOk = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (url.endsWith('/auto-summary/start')) {
+        if (typeof body.aiSummary === 'string') {
+          return new Response(
+            JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }),
+            { status: 200 },
+          );
+        }
         startAttempt += 1;
         if (startAttempt < 3) return new Response('unavailable', { status: 503 });
         return new Response(JSON.stringify({ ok: true, proceed: true, summaryToken: 'exec-retry' }), { status: 200 });
@@ -579,15 +603,25 @@ describe('command-handler cloud_doc.summary_request', () => {
     expect(legacyOk).toBe(true);
     expect(oldUrls).toEqual(['https://cloud.example.invalid/api/cloud-docs/cdoc_legacy/auto-summary']);
 
-    // 2. V2 request whose /auto-summary hits Old Pod (200 lacking protocolVersion: 2) -> reports failure instead of lying success
+    // 2. Round 5 P0#1: Single-hop v2 completion hitting Old Pod (where /auto-summary WOULD mutate ai_summary without SHA!)
+    // Daemon MUST post completion to /auto-summary/start so Old Pod returns 403 and NEVER runs /auto-summary writer!
+    const oldPodRow = { ai_summary: '', ai_summary_content_sha256: null as string | null };
+    let oldAutoSummaryCalls = 0;
     const v2OldCallbackUrls: string[] = [];
-    const v2OldCallbackFetch = vi.fn(async (url: string) => {
+    const v2OldCallbackFetch = vi.fn(async (url: string, init?: RequestInit) => {
       v2OldCallbackUrls.push(url);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (url.endsWith('/auto-summary/start')) {
+        if (typeof body.aiSummary === 'string') {
+          // Completion hits Old Pod 7699a5fe5 (403 route not allowed, zero DB mutation!)
+          return new Response(JSON.stringify({ error: 'forbidden', reason: 'daemon_token_route_not_allowed' }), { status: 403 });
+        }
         return new Response(JSON.stringify({ ok: true, proceed: true, summaryToken: 'exec-old-cb' }), { status: 200 });
       }
       if (url.endsWith('/auto-summary')) {
-        return new Response(JSON.stringify({ ok: true, updated: false }), { status: 200 });
+        oldAutoSummaryCalls += 1;
+        oldPodRow.ai_summary = String(body.aiSummary ?? '');
+        return new Response(JSON.stringify({ ok: true, updated: true }), { status: 200 });
       }
       return new Response(JSON.stringify({ ok: true, cleared: true }), { status: 200 });
     });
@@ -604,6 +638,42 @@ describe('command-handler cloud_doc.summary_request', () => {
       { summarize: summarize as never, loadCreds, fetchImpl: v2OldCallbackFetch as unknown as typeof fetch },
     );
     expect(v2FailOk).toBe(false);
+    expect(oldAutoSummaryCalls).toBe(0);
+    expect(oldPodRow.ai_summary).toBe('');
+    expect(oldPodRow.ai_summary_content_sha256).toBeNull();
     expect(v2OldCallbackUrls.some((u) => u.endsWith('/auto-summary/fail'))).toBe(true);
+
+    // 3. Same v2 completion hitting New Pod (/auto-summary/start with aiSummary) atomically commits summary + content SHA
+    const newPodRow = { ai_summary: '', ai_summary_content_sha256: null as string | null };
+    const v2NewFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (url.endsWith('/auto-summary/start')) {
+        if (typeof body.aiSummary === 'string') {
+          newPodRow.ai_summary = body.aiSummary;
+          newPodRow.ai_summary_content_sha256 = String(body.contentSha256);
+          return new Response(
+            JSON.stringify({ ok: true, updated: true, protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, proceed: true, summaryToken: 'exec-new-cb' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false }), { status: 500 });
+    });
+    const v2NewOk = await handleCloudDocSummaryRequest(
+      {
+        protocolVersion: CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL,
+        claimGeneration: 'v2:newcb:0',
+        docId: 'cdoc_new_cb',
+        name: 'newcb.md',
+        contentSha256: 'sha_ncb',
+        excerpt: 'Body',
+        summaryToken: 'disp-ncb',
+      },
+      { summarize: summarize as never, loadCreds, fetchImpl: v2NewFetch as unknown as typeof fetch },
+    );
+    expect(v2NewOk).toBe(true);
+    expect(newPodRow.ai_summary).toBe('Compat summary');
+    expect(newPodRow.ai_summary_content_sha256).toBe('sha_ncb');
   });
 });

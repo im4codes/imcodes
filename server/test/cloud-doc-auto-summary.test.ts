@@ -30,6 +30,7 @@ import {
   CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
   CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
   DaemonPodRebalancer,
+  daemonPodRebalancer,
   type RebalanceBridgeTarget,
 } from '../src/ws/daemon-pod-rebalance.js';
 import { signJwt, sha256Hex } from '../src/security/crypto.js';
@@ -2963,6 +2964,205 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(newFrames).toHaveLength(1);
       expect(JSON.parse(newFrames[0]!).protocolVersion).toBe(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL);
     } finally {
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 5 P0#1 & P0#2 (E2E): preserves claim when cross-pod 1.5s ACK wait times out after remote start, blocks duplicate click, and commits via v2 /auto-summary/start', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    let releaseJob: (() => void) | undefined;
+    const daemonPromises: Promise<boolean>[] = [];
+    let podARebalancer: DaemonPodRebalancer | undefined;
+    let podBRebalancer: DaemonPodRebalancer | undefined;
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const w = await storage.write('owner-1/r5_uncert', Buffer.from('# R5 Late ACK\nDelayed >1.5s ACK.', 'utf8'));
+      ctx.docs.set('cdoc_r5_uncert', makeDocRow({
+        id: 'cdoc_r5_uncert',
+        name: 'r5-late-ack.md',
+        storage_key: 'owner-1/r5_uncert',
+        content_sha256: w.sha256,
+        size_bytes: w.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      const loadCreds = vi.fn().mockResolvedValue({
+        workerUrl: 'https://cloud.example.invalid',
+        serverId: 'srv-2',
+        token: DAEMON_TOKEN,
+      });
+      const fetchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+      const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        fetchCalls.push({ url: parsed.pathname, body });
+        return ctx.app.request(parsed.pathname, { method: init?.method, headers: init?.headers, body: init?.body });
+      });
+
+      let jobEntered!: () => void;
+      const jobEnteredPromise = new Promise<void>((r) => { jobEntered = r; });
+      const summarize = vi.fn().mockImplementation(async () => {
+        jobEntered();
+        await new Promise<void>((r) => { releaseJob = r; });
+        return { summary: 'R5 late-ACK atomic summary', model: 'haiku', backend: 'claude-code-sdk' };
+      });
+
+      WsBridge.disposeAll();
+      const b2 = WsBridge.get('srv-2');
+      (b2 as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
+      (b2 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (b2 as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      const b2Internal = b2 as unknown as {
+        daemonWs: unknown;
+        cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean };
+      };
+      const serverLink = {
+        send: (msg: Record<string, unknown>) => {
+          if (msg.type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK && typeof msg.requestId === 'string') {
+            b2Internal.cloudDocSummaryAckRequests.resolve(msg.requestId, msg);
+          }
+        },
+      };
+      b2Internal.daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+          const frame = JSON.parse(msg) as Record<string, unknown>;
+          if (frame.type === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST) {
+            daemonPromises.push(
+              handleCloudDocSummaryRequest(frame, {
+                summarize: summarize as never,
+                loadCreds,
+                fetchImpl: fetchImpl as unknown as typeof fetch,
+                serverLink,
+              }),
+            );
+          }
+        },
+      };
+
+      // Configure srv-2 on Pod B (not locally on Pod A's WsBridge lookup via server list -> srv-2 only!)
+      ctx.servers.clear();
+      ctx.servers.set('srv-2', {
+        id: 'srv-2',
+        name: 'Node 2',
+        user_id: 'owner-1',
+        team_id: null,
+        token_hash: sha256Hex(DAEMON_TOKEN),
+        node_role: NODE_ROLE.FULL,
+        revoked_at: null,
+        status: 'online',
+      });
+
+      const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+      const makePgClient = () => {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        const client = {
+          connect: async () => {},
+          query: async () => ({ rows: [] }),
+          end: async () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          },
+          emitNotification: (channel: string, payload: string) => {
+            for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+          },
+        };
+        fakePgClients.push(client);
+        return client;
+      };
+      const clusterDb = {
+        queryOne: ctx.db.queryOne.bind(ctx.db),
+        query: async (sql: string, queryParams: unknown[] = []) => {
+          if (sql.includes('SELECT pg_notify')) {
+            const ch = String(queryParams[0]);
+            const payload = String(queryParams[1]);
+            // Delay Pod B's ACK past 1.5s ACK timeout so source Pod A sees published=true, ack=null!
+            if (ch === CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL) {
+              return [];
+            }
+            queueMicrotask(() => {
+              for (const c of fakePgClients) c.emitNotification(ch, payload);
+            });
+            return [];
+          }
+          return ctx.db.query(sql, queryParams);
+        },
+        execute: ctx.db.execute.bind(ctx.db),
+        exec: ctx.db.exec.bind(ctx.db),
+      } as unknown as Database;
+      registerCloudDocSummaryRuntimeDeps(clusterDb, { storage, jwtSigningKey: SIGNING_KEY });
+
+      podARebalancer = new DaemonPodRebalancer({ podId: () => 'pod-a', pgClientFactory: makePgClient });
+      podBRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-b',
+        findBridge: (id) => (id === 'srv-2' ? (b2 as unknown as RebalanceBridgeTarget) : undefined),
+        pgClientFactory: makePgClient,
+      });
+      await podARebalancer.start('postgres://pod-a.local/imcodes', clusterDb);
+      await podBRebalancer.start('postgres://pod-b.local/imcodes', clusterDb);
+
+      // Source Pod A app has NO local srv-2 (only Pod B has srv-2!), and routes cross-pod through podARebalancer
+      vi.spyOn(WsBridge, 'find').mockReturnValue(undefined);
+      vi.spyOn(daemonPodRebalancer, 'isPgListening').mockReturnValue(true);
+      vi.spyOn(daemonPodRebalancer, 'publishAndAwaitCloudDocAutoSummaryDispatch').mockImplementation(
+        async (_dbArg, input, timeoutMs) =>
+          podARebalancer!.publishAndAwaitCloudDocAutoSummaryDispatch(clusterDb, input, timeoutMs),
+      );
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const reqPromise = ctx.app.request('/api/cloud-docs/cdoc_r5_uncert/generate-summary', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+        });
+        await jobEnteredPromise;
+
+        // Advance source Pod A past the 1,500ms ACK wait timeout AFTER Pod B rotated claim & started model!
+        await vi.advanceTimersByTimeAsync(1_600);
+        const firstRes = await reqPromise;
+        expect(firstRes.status).toBe(200);
+        expect(await firstRes.json()).toMatchObject({ status: 'queued' });
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Rotated claim on Pod B is PRESERVED cleanly (not wiped by 1.5s ACK timeout)!
+      const activeClaimAfterTimeout = ctx.docs.get('cdoc_r5_uncert')!.ai_summary_claim_token;
+      expect(typeof activeClaimAfterTimeout).toBe('string');
+      expect(activeClaimAfterTimeout).toMatch(/^v2:/);
+
+      // Duplicate user click sees active rotated claim, returns queued, triggers ZERO extra model calls or WS dispatches!
+      const dupClick = await ctx.app.request('/api/cloud-docs/cdoc_r5_uncert/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(dupClick.status).toBe(200);
+      expect(await dupClick.json()).toMatchObject({ status: 'queued' });
+      expect(summarize).toHaveBeenCalledTimes(1);
+      expect(daemonPromises).toHaveLength(1);
+
+      // First daemon completes cleanly via v2 /auto-summary/start, committing BOTH ai_summary AND ai_summary_content_sha256!
+      releaseJob?.();
+      expect(await Promise.all(daemonPromises)).toEqual([true]);
+      expect(ctx.docs.get('cdoc_r5_uncert')!.ai_summary).toBe('R5 late-ACK atomic summary');
+      expect(ctx.docs.get('cdoc_r5_uncert')!.ai_summary_content_sha256).toBe(w.sha256);
+      expect(ctx.docs.get('cdoc_r5_uncert')!.ai_summary_claim_token).toBeNull();
+      expect(fetchCalls.some((c) => c.url === '/api/cloud-docs/cdoc_r5_uncert/auto-summary/start' && typeof c.body.aiSummary === 'string')).toBe(true);
+      expect(fetchCalls.some((c) => c.url === '/api/cloud-docs/cdoc_r5_uncert/auto-summary')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      releaseJob?.();
+      await Promise.allSettled(daemonPromises);
+      await podARebalancer?.stop();
+      await podBRebalancer?.stop();
       WsBridge.disposeAll();
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });
     }
