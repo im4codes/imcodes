@@ -809,6 +809,9 @@ let daemonPortForwardServerLink: ServerLink | null = null;
 let lastQuotaPushServerLink: ServerLink | null = null;
 const pendingBackgroundQuotaPushKeys = new Set<BackgroundQuotaProviderKey>();
 let backgroundQuotaPushTimer: ReturnType<typeof setTimeout> | null = null;
+const inFlightCloudDocSummaries = new Set<string>();
+let cloudDocSummaryActive = false;
+const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 
 function inFlightSessionSendKey(sessionName: string, clientMessageId: string): string {
   return `${sessionName}\u0000${clientMessageId}`;
@@ -17149,10 +17152,6 @@ async function prependLocalMemory(
     }; // non-fatal
   }
 }
-
-const inFlightCloudDocSummaries = new Set<string>();
-let cloudDocSummaryActive = false;
-const DEFAULT_CLOUD_DOC_SUMMARY_WRITEBACK_TIMEOUT_MS = 15_000;
 
 export async function handleCloudDocSummaryRequest(
   cmd: Record<string, unknown>,
