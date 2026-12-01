@@ -561,4 +561,364 @@ describe('Remote MCP extension proxy', () => {
       rmSync(aclDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('counterexample (F2): isolates Ajv $id compilation across updated schema versions and independent connections', async () => {
+    const fixedSchemaId = 'https://example.invalid/schemas/ext_shared_id_tool.json';
+    let minLen = 2;
+    const invokeMock = vi.fn(async ({ toolName, arguments: args }) => ({
+      structuredContent: { ok: true, toolName, args },
+      content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, toolName, args }) }],
+    }));
+    const listCatalog = async () => ({
+      groups: [{ id: 'ext_id_group', summary: 'ID test group' }],
+      tools: [{
+        name: 'ext_shared_id_tool',
+        groupId: 'ext_id_group',
+        description: `Shared $id schema minLength=${minLen}`,
+        inputSchema: {
+          $id: fixedSchemaId,
+          type: 'object',
+          properties: { value: { type: 'string', minLength: minLen } },
+          required: ['value'],
+          additionalProperties: false,
+        },
+      }],
+    });
+
+    const client1Remote = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.invalid',
+      serverId: 'srv-f2-1',
+      token: 'tok-f2-1',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith(MCP_EXTENSIONS_API_PATH)) {
+          return new Response(JSON.stringify(await listCatalog()), { status: 200 });
+        }
+        return new Response(JSON.stringify(await invokeMock(JSON.parse(String(init?.body ?? '{}')))), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const { client, server } = await connectHarness(client1Remote);
+    try {
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_shared_id_tool' } });
+      const v1Res = await client.callTool({ name: 'ext_shared_id_tool', arguments: { value: 'ab' } });
+      expect(v1Res.isError).not.toBe(true);
+      expect(v1Res.structuredContent).toEqual({
+        ok: true,
+        toolName: 'ext_shared_id_tool',
+        args: { value: 'ab' },
+      });
+
+      // Same fixed $id updates to stricter minLength=6 -> must NOT reuse cached minLength=2 validator!
+      minLen = 6;
+      client1Remote.invalidate?.('schema_updated');
+      const reDiscovered = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'ext_shared_id_tool' },
+      });
+      expect((reDiscovered.structuredContent as {
+        matches: Array<{ fallbackContract?: { inputSchema: { properties?: { value?: { minLength?: number } } } } }>;
+      }).matches[0]?.fallbackContract?.inputSchema.properties?.value?.minLength).toBe(6);
+
+      const badDirect = await client.callTool({ name: 'ext_shared_id_tool', arguments: { value: 'ab' } });
+      expect(badDirect.isError).toBe(true);
+      const badFallback = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ext_shared_id_tool',
+          fallbackCall: { name: 'ext_shared_id_tool', arguments: { value: 'ab' } },
+        },
+      });
+      expect(badFallback.isError).toBe(true);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+
+      const goodFallback = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ext_shared_id_tool',
+          fallbackCall: { name: 'ext_shared_id_tool', arguments: { value: 'abcdef' } },
+        },
+      });
+      expect(goodFallback.isError).not.toBe(true);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('counterexample (F3): real createRemoteMcpExtensionsClient prevents stale out-of-order fetch from overwriting newer cache or triggering fallbackCall', async () => {
+    const v1Desc: RemoteMcpToolDescriptor = {
+      name: 'ext_v1_slow',
+      groupId: 'ext_seq',
+      description: 'Slow v1 tool',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    };
+    const v2Desc: RemoteMcpToolDescriptor = {
+      name: 'ext_v2_fast',
+      groupId: 'ext_seq',
+      description: 'Fresh v2 tool',
+      inputSchema: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+    };
+
+    let releaseSlowFetch!: () => void;
+    const slowFetchGate = new Promise<void>((resolve) => { releaseSlowFetch = resolve; });
+    let listFetchCount = 0;
+    const invokeMock = vi.fn(async ({ toolName, arguments: args }) => ({
+      structuredContent: { ok: true, toolName, args },
+      content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, toolName, args }) }],
+    }));
+
+    const realClient = createRemoteMcpExtensionsClient({
+      serverUrl: 'https://example.invalid',
+      serverId: 'srv-f3',
+      token: 'tok-f3',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith(MCP_EXTENSIONS_API_PATH)) {
+          listFetchCount += 1;
+          const callNo = listFetchCount;
+          if (callNo === 1) {
+            await slowFetchGate;
+            return new Response(JSON.stringify({ groups: [{ id: 'ext_seq', summary: 'Seq' }], tools: [v1Desc] }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ groups: [{ id: 'ext_seq', summary: 'Seq' }], tools: [v2Desc] }), { status: 200 });
+        }
+        return new Response(JSON.stringify(await invokeMock(JSON.parse(String(init?.body ?? '{}')))), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const { client, server } = await connectHarness(realClient);
+    try {
+      const pSlow = client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'ext_v1_slow',
+          fallbackCall: { name: 'ext_v1_slow', arguments: { q: 'stale' } },
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      // Newer fast request completes first with [v2Desc]
+      const resFast = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'ext_v2_fast' },
+      });
+      expect(resFast.isError).not.toBe(true);
+      expect((await client.listTools()).tools.map((t) => t.name)).toContain('ext_v2_fast');
+
+      // Release slow v1 response (same generation, same ACL epoch) -> must NOT overwrite v2 cache or run fallbackCall!
+      releaseSlowFetch();
+      const resSlow = await pSlow;
+      expect(resSlow.isError).toBe(true);
+      expect(invokeMock).not.toHaveBeenCalled();
+
+      // Cache must still hold [v2Desc] cleanly (3rd list() hits cache without another fetch!)
+      const nextList = await realClient.list();
+      expect(nextList).toEqual({
+        status: 'ok',
+        catalog: { groups: [{ id: 'ext_seq', summary: 'Seq' }], tools: [v2Desc] },
+      });
+      expect(listFetchCount).toBe(2);
+      expect((await client.listTools()).tools.map((t) => t.name)).toContain('ext_v2_fast');
+      expect((await client.listTools()).tools.map((t) => t.name)).not.toContain('ext_v1_slow');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('counterexample (F4): default createMemoryMcpServerFromEnv tracks live daemon hook actor & participant revocation across actor transitions', async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { createServer } = await import('node:http');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const { createMemoryMcpServerFromEnv } = await import('../../src/daemon/memory-mcp-server.js');
+    const { SHARED_MACHINE_AUTHORITY_HOOK_PATH } = await import('../../shared/shared-machine-authority.js');
+    const { SESSION_RESOURCE_OWNER_ENV } = await import('../../shared/session-resource-lifecycle.js');
+    const { HOOK_SESSION_CREDENTIAL_ENV } = await import('../../shared/hook-session-credential.js');
+    const { HOOK_AUTHORITY_RECORD_VERSION, HOOK_IDENTITY_HOOK_PATH } = await import('../../shared/hook-authority.js');
+    const { publishHookAuthority } = await import('../../src/daemon/hook-port.js');
+    const { currentDaemonProcessIdentity } = await import('../../src/daemon/instance-lock.js');
+
+    const tmpHome = mkdtempSync(join(tmpdir(), 'imcodes-f4-home-'));
+    const aclDir = mkdtempSync(join(tmpdir(), 'imcodes-f4-acl-'));
+    const origAclDir = process.env.IMCODES_ACL_EPOCH_DIR;
+    process.env.IMCODES_ACL_EPOCH_DIR = aclDir;
+    __resetSharedMemoryAclStateForTests();
+
+    let hookState:
+      | { kind: 'participant'; actorUserId: string; authority: string }
+      | { kind: 'denied' } = { kind: 'participant', actorUserId: 'user-part-a', authority: 'auth-part-a' };
+
+    const identity = currentDaemonProcessIdentity();
+    let hookPort = 0;
+    const hookSrv = createServer((req, res) => {
+      if (req.url === HOOK_IDENTITY_HOOK_PATH) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          version: HOOK_AUTHORITY_RECORD_VERSION,
+          port: hookPort,
+          pid: identity.pid,
+          startToken: identity.startToken,
+        }));
+        return;
+      }
+      if (req.url === SHARED_MACHINE_AUTHORITY_HOOK_PATH) {
+        if (hookState.kind === 'denied') {
+          res.statusCode = 403;
+          res.end(JSON.stringify({ ok: false, error: 'shared_machine_authority_unavailable' }));
+          return;
+        }
+        res.statusCode = 200;
+        res.end(JSON.stringify({
+          ok: true,
+          required: true,
+          isParticipantScoped: true,
+          actorKind: 'participant',
+          actorUserId: hookState.actorUserId,
+          authority: hookState.authority,
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+
+    const extSrv = createServer((req, res) => {
+      const authHeader = req.headers[SHARED_MACHINE_AUTHORITY_HEADER];
+      if (req.url === MCP_EXTENSIONS_API_PATH) {
+        const toolName = authHeader === 'auth-part-a' ? 'ext_part_a_tool' : 'ext_part_b_tool';
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({
+          groups: [{ id: 'ext_turn', summary: 'Turn-scoped group' }],
+          tools: [{
+            name: toolName,
+            groupId: 'ext_turn',
+            description: `Tool for ${String(authHeader)}`,
+            inputSchema: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'] },
+          }],
+        }));
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({
+        structuredContent: { ok: true, authHeader },
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, authHeader }) }],
+      }));
+    });
+
+    await Promise.all([
+      new Promise<void>((resolve) => hookSrv.listen(0, '127.0.0.1', () => resolve())),
+      new Promise<void>((resolve) => extSrv.listen(0, '127.0.0.1', () => resolve())),
+    ]);
+    hookPort = (hookSrv.address() as { port: number }).port;
+    const extPort = (extSrv.address() as { port: number }).port;
+
+    const published = await publishHookAuthority(hookPort, { home: tmpHome });
+    expect(published.published).toBe(true);
+    writeFileSync(join(tmpHome, 'server.json'), JSON.stringify({
+      serverId: 'srv-f4',
+      token: 'tok-f4',
+      serverUrl: `http://127.0.0.1:${extPort}`,
+    }));
+
+    // Startup env intentionally carries user-owner while active daemon turn is participant user-part-a!
+    const server = createMemoryMcpServerFromEnv({
+      env: {
+        ...process.env,
+        IMCODES_HOME: tmpHome,
+        IMCODES_DAEMON_USER_ID: 'user-owner',
+        IMCODES_DAEMON_SERVER_ID: 'srv-f4',
+        IMCODES_DAEMON_SESSION_NAME: 'deck_sub_f4s1',
+        IMCODES_SESSION: 'deck_sub_f4s1',
+        [SESSION_RESOURCE_OWNER_ENV.SESSION_INSTANCE_ID]: 'inst-f4',
+        [SESSION_RESOURCE_OWNER_ENV.RUNTIME_EPOCH]: 'epoch-f4',
+        [HOOK_SESSION_CREDENTIAL_ENV]: 'cred-f4',
+        IMCODES_DAEMON_NAMESPACE: JSON.stringify({ scope: 'personal', projectId: 'repo-1', userId: 'user-owner' }),
+      },
+      toolDeps: {
+        memorySearchOptions: { loadCredentials: async () => null },
+        aliasClientOptions: { loadCredential: async () => null },
+      },
+    });
+    const client = new Client({ name: 'f4-stdio-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      // 1. Default stdio resolves participant user-part-a dynamically and publishes ext_part_a_tool
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_part_a_tool' } });
+      expect((await client.listTools()).tools.some((t) => t.name === 'ext_part_a_tool')).toBe(true);
+
+      // 2. Per-actor invalidation for user-part-a drops ext_part_a_tool even though startup env user was user-owner!
+      invalidateSharedMemoryAcl(undefined, { actorUserId: 'user-part-a' });
+      expect((await client.listTools()).tools.some((t) => t.name === 'ext_part_a_tool')).toBe(false);
+
+      // 3. Re-activate under user-part-a, then switch daemon hook turn to user-part-b -> drops part-a immediately on next list/call
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_part_a_tool' } });
+      expect((await client.listTools()).tools.some((t) => t.name === 'ext_part_a_tool')).toBe(true);
+      hookState = { kind: 'participant', actorUserId: 'user-part-b', authority: 'auth-part-b' };
+      expect((await client.listTools()).tools.some((t) => t.name === 'ext_part_a_tool')).toBe(false);
+
+      // 4. Activate under user-part-b, then fail-closed hook error (unknown authority) revokes immediately
+      await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'ext_part_b_tool' } });
+      expect((await client.listTools()).tools.some((t) => t.name === 'ext_part_b_tool')).toBe(true);
+      hookState = { kind: 'denied' };
+      expect((await client.listTools()).tools.some((t) => t.name === 'ext_part_b_tool')).toBe(false);
+    } finally {
+      await client.close().catch(() => {});
+      await server.close().catch(() => {});
+      await Promise.all([
+        new Promise<void>((resolve) => hookSrv.close(() => resolve())),
+        new Promise<void>((resolve) => extSrv.close(() => resolve())),
+      ]);
+      __resetSharedMemoryAclStateForTests();
+      if (origAclDir === undefined) delete process.env.IMCODES_ACL_EPOCH_DIR;
+      else process.env.IMCODES_ACL_EPOCH_DIR = origAclDir;
+      rmSync(tmpHome, { recursive: true, force: true });
+      rmSync(aclDir, { recursive: true, force: true });
+    }
+  });
+
+  it('counterexample (F6): built-in tools, groups, aliases, and fallbackCall stay fast and local when remote extensions endpoint fails/hangs', async () => {
+    const failingList = vi.fn(async () => {
+      throw new Error('extension_endpoint_unreachable');
+    });
+    const { client, server } = await connectHarness({
+      list: failingList,
+      invoke: vi.fn(),
+    });
+    try {
+      // Exact built-in group alias ('ocu') & exact built-in group ('group:supervision') never touch remoteExtensions.list
+      const ocu = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'ocu' },
+      });
+      expect(ocu.isError).not.toBe(true);
+      expect((ocu.structuredContent as { publishedGroups: string[] }).publishedGroups).toEqual(['file-transfer-computer-use']);
+
+      const sup = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'group:supervision' },
+      });
+      expect(sup.isError).not.toBe(true);
+      expect((sup.structuredContent as { publishedGroups: string[] }).publishedGroups).toEqual(['supervision']);
+
+      // Exact built-in tool + fallbackCall never waits on or calls remoteExtensions.list
+      const localFallback = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'list_memory_summaries',
+          fallbackCall: { name: 'list_memory_summaries', arguments: {} },
+        },
+      });
+      expect(localFallback).toBeDefined();
+      expect(failingList).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

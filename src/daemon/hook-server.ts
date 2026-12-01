@@ -1510,10 +1510,23 @@ export async function startHookServer(
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(
           resolved.required
-            ? { ok: true, required: true, authority: resolved.authority }
+            ? {
+                ok: true,
+                required: true,
+                isParticipantScoped: true,
+                ...(resolved.actorKind ? { actorKind: resolved.actorKind } : {}),
+                ...(resolved.actorUserId ? { actorUserId: resolved.actorUserId } : {}),
+                authority: resolved.authority,
+              }
             : resolved.authority
-              ? { ok: true, required: false, actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER, authority: resolved.authority }
-              : { ok: true, required: false, authority: null },
+              ? {
+                  ok: true,
+                  required: false,
+                  isParticipantScoped: false,
+                  actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
+                  authority: resolved.authority,
+                }
+              : { ok: true, required: false, isParticipantScoped: false, authority: null },
         ));
       } catch {
         res.writeHead(400, { 'Content-Type': 'application/json' });

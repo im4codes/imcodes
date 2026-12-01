@@ -766,4 +766,48 @@ describe('memory MCP lightweight bootstrap', () => {
     expect(replaySearches).toEqual([{ name: 'mcp_tool_search', arguments: { query: 'fixture_other', activate: true } }]);
     expect(calls.filter((c) => (c.arguments as { fallbackCall?: unknown }).fallbackCall)).toHaveLength(2);
   }, 25_000);
+
+  it('counterexample (F5): strips published remote extension tools from bootstrap cachedTools on disconnect/reap and skips remote replay on reconnect while keeping local restore', async () => {
+    const home = isolatedImcodesHome();
+    const dir = await mkdtemp(join(tmpdir(), 'memory-mcp-bootstrap-remote-clear-'));
+    const startLog = join(dir, 'starts.log');
+    const callLog = join(dir, 'calls.log');
+    const { client, transport } = connect({
+      HOME: home,
+      IMCODES_HOME: home,
+      IMCODES_MCP_TOOL_CATALOG_MODE: 'dynamic',
+      IMCODES_MEMORY_MCP_TEST_DYNAMIC_CATALOG: '1',
+      IMCODES_MEMORY_MCP_TEST_START_LOG: startLog,
+      IMCODES_MEMORY_MCP_TEST_CALL_LOG: callLog,
+      IMCODES_MEMORY_MCP_TEST_BACKEND_IDLE_MS: '200',
+    });
+    await client.connect(transport);
+
+    // 1. Activate remote fixture tool (fixture emits imcodesPublishedRemoteTools: ['fixture_remote_ext'])
+    const searchRemote = await client.callTool({
+      name: 'mcp_tool_search',
+      arguments: { query: 'fixture_remote_ext' },
+    });
+    expect(searchRemote).toMatchObject({ structuredContent: { published: ['fixture_remote_ext'] } });
+    await waitFor(async () => (
+      (await client.listTools()).tools.some((t) => t.name === 'fixture_remote_ext') ? true : undefined
+    ), 5_000);
+
+    // 2. Wait for idle reap (backend exits) -> cachedTools during disconnect MUST NOT leak fixture_remote_ext
+    await waitFor(async () => ((await readFile(join(home, 'logs', 'mcp-lifecycle.log'), 'utf8').catch(() => '')).includes('"idle_timeout"') ? true : undefined), 8_000);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+    const disconnectedTools = (await client.listTools()).tools.map((t) => t.name);
+    expect(disconnectedTools).not.toContain('fixture_remote_ext');
+
+    // 3. Calling another tool wakes generation 2 -> remote selection is NEVER replayed, and fixture_remote_ext stays gone!
+    await client.callTool({ name: 'mcp_tool_search', arguments: { query: 'fixture_echo' } });
+    expect(await waitForStarts(startLog, 2)).toHaveLength(2);
+    const afterReconnectTools = (await client.listTools()).tools.map((t) => t.name);
+    expect(afterReconnectTools).not.toContain('fixture_remote_ext');
+    expect(afterReconnectTools).toContain('fixture_echo');
+
+    const calls = (await readFile(callLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { name: string; arguments: Record<string, unknown> });
+    expect(calls.some((c) => c.name === 'mcp_tool_search' && c.arguments.query === 'fixture_remote_ext' && c.arguments.activate === true && !('fallbackCall' in c.arguments) && calls.indexOf(c) > 0)).toBe(false);
+    await expect(client.callTool({ name: 'fixture_remote_ext', arguments: { value: 'stale' } })).rejects.toThrow();
+  }, 20_000);
 });

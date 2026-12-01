@@ -177,6 +177,39 @@ export function matchDeclaredDaemonTokenRoute(
     && pattern.every((segment, i) => segment.startsWith(':') ? Boolean(segments[i]) : segment === segments[i]))?.route;
 }
 
+/** Strict literal-path predicate for plugin-declared FULL daemon routes (no params/wildcards/queries). */
+export function isLiteralPluginDaemonTokenPath(path: string): boolean {
+  return (
+    typeof path === 'string'
+    && path.startsWith('/api/')
+    && path.length > 5
+    && !path.endsWith('/')
+    && !path.includes('//')
+    && !path.includes('*')
+    && !path.includes('?')
+    && !/\s/.test(path)
+    && !path.includes(':')
+    && !path.includes('{')
+    && !path.includes('}')
+  );
+}
+
+/** Match strictly by literal HTTP method, literal path, and role (no :param expansion). */
+export function matchLiteralDaemonTokenRoute(
+  routes: readonly DaemonTokenRoute[],
+  method: string,
+  path: string,
+  role: NodeRole,
+): DaemonTokenRoute | undefined {
+  const rawPath = path.split('?')[0]!;
+  if (!isLiteralPluginDaemonTokenPath(rawPath)) return undefined;
+  return routes.find((route) =>
+    route.method === method
+    && route.roles.includes(role)
+    && isLiteralPluginDaemonTokenPath(route.path)
+    && route.path === rawPath);
+}
+
 /** Match the raw URL path, as Hono does: encoded identifiers stay one segment. */
 export function matchDaemonTokenRoute(method: string, path: string, role: NodeRole): DaemonTokenRoute | undefined {
   return matchDeclaredDaemonTokenRoute(DAEMON_TOKEN_ROUTES, method, path, role);

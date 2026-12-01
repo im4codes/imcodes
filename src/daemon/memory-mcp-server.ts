@@ -18,6 +18,7 @@ import {
   createResourceOwnerHookWithEpochRefresh,
   createSessionCronAuthorityLoader,
   createSessionSharedMachineAuthorityLoader,
+  createSessionTurnAuthorityStateLoader,
   postHookSend,
   sharedMachineAuthorityFromHookResponse,
 } from './shared-machine-authority.js';
@@ -1079,19 +1080,28 @@ export function createMemoryMcpServerFromEnv(options: MemoryMcpServerOptions = {
   const caller = parseMcpRuntimeCallerFromEnv(env, 'stdio');
   const admissionOwner = sessionResourceOwnerFromEnv(env as NodeJS.ProcessEnv);
   const mergedDeps = mergeDefaultToolDeps(caller, options.toolDeps ?? {}, admissionOwner, { env: env as NodeJS.ProcessEnv });
+  const explicitLoadSharedAuthority = options.toolDeps?.cronOptions?.loadSharedMachineAuthority;
+  const loadTurnAuthorityState = !explicitLoadSharedAuthority
+    ? createSessionTurnAuthorityStateLoader({
+        callerSessionName: caller.sessionName,
+        resourceOwner: admissionOwner,
+        env: env as NodeJS.ProcessEnv,
+      })
+    : undefined;
   const remoteMcpExtensions = options.remoteMcpExtensions
     ?? (caller.serverId
       ? createRemoteMcpExtensionsClient({
           env,
           actorUserId: caller.userId,
-          loadSharedMachineAuthority: mergedDeps.cronOptions?.loadSharedMachineAuthority,
+          ...(loadTurnAuthorityState
+            ? { loadTurnAuthorityState }
+            : { loadSharedMachineAuthority: explicitLoadSharedAuthority }),
           resolveCallerPartitionKey: () => [
             caller.transport,
             caller.serverId ?? '',
             caller.sessionName ?? '',
             admissionOwner?.sessionInstanceId ?? '',
             caller.userId ?? '',
-            caller.isParticipantTurn ? 'participant' : 'owner',
           ].join('|'),
         })
       : undefined);

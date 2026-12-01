@@ -32,6 +32,11 @@ const otherTool = {
   description: 'Second dynamic fixture tool.',
   inputSchema: { type: 'object', properties: { value: { type: 'string' } } },
 };
+const remoteExtTool = {
+  name: 'fixture_remote_ext',
+  description: 'Remote dynamic fixture extension tool.',
+  inputSchema: { type: 'object', properties: { value: { type: 'string' } } },
+};
 const baseTools = [echoTool];
 const searchTool = {
   name: 'mcp_tool_search',
@@ -78,7 +83,9 @@ lines.on('line', (line) => {
           ? [searchTool, echoTool]
           : dynamicPublishedTool === 'fixture_other'
             ? [searchTool, otherTool]
-            : [searchTool])
+            : dynamicPublishedTool === 'fixture_remote_ext'
+              ? [searchTool, remoteExtTool]
+              : [searchTool])
       : baseTools;
     process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools } })}\n`);
     if (!readyCrashScheduled && Number.isSafeInteger(crashAfterReadyMs) && crashAfterReadyMs > 0) {
@@ -96,7 +103,7 @@ lines.on('line', (line) => {
       const activate = message.params?.arguments?.activate !== false;
       const fallbackCall = message.params?.arguments?.fallbackCall;
       if (activate) {
-        dynamicPublishedTool = (query === 'fixture_echo' || query === 'fixture_other') ? query : null;
+        dynamicPublishedTool = (query === 'fixture_echo' || query === 'fixture_other' || query === 'fixture_remote_ext') ? query : null;
         dynamicPublicationSeq += 1;
         if (dynamicPublishedTool) {
           process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n`);
@@ -104,6 +111,7 @@ lines.on('line', (line) => {
       }
       const committedTool = dynamicPublishedTool;
       const committedSeq = dynamicPublicationSeq;
+      const remoteTools = committedTool === 'fixture_remote_ext' ? ['fixture_remote_ext'] : [];
       const sendSearchReply = () => {
         process.stdout.write(`${JSON.stringify({
           jsonrpc: '2.0',
@@ -111,7 +119,7 @@ lines.on('line', (line) => {
           result: {
             content: [{ type: 'text', text: JSON.stringify({ published: committedTool ? [committedTool] : [], fallbackExecuted: Boolean(fallbackCall) }) }],
             structuredContent: { published: committedTool ? [committedTool] : [], fallbackExecuted: Boolean(fallbackCall) },
-            ...(activate ? { _meta: { imcodesPublishedQuery: committedTool, imcodesPublishedSeq: committedSeq } } : {}),
+            ...(activate ? { _meta: { imcodesPublishedQuery: committedTool, imcodesPublishedSeq: committedSeq, imcodesPublishedRemoteTools: remoteTools } } : {}),
           },
         })}\n`);
       };
@@ -120,7 +128,13 @@ lines.on('line', (line) => {
       else sendSearchReply();
       return;
     }
-    if (dynamicCatalog && (message.params?.name === 'fixture_echo' || message.params?.name === 'fixture_other') && dynamicPublishedTool !== message.params?.name) {
+    if (
+      dynamicCatalog
+      && (message.params?.name === 'fixture_echo'
+        || message.params?.name === 'fixture_other'
+        || message.params?.name === 'fixture_remote_ext')
+      && dynamicPublishedTool !== message.params?.name
+    ) {
       process.stdout.write(`${JSON.stringify({
         jsonrpc: '2.0',
         id: message.id,

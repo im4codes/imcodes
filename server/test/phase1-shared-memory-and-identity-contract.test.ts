@@ -455,6 +455,23 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
       matchedRoutes: [],
     } as never, 'srv-1', NODE_ROLE.FULL)).toThrow();
 
+    // Non-literal plugin route declared directly via test hook must NOT expand :id parameters,
+    // while existing built-in parameterized public routes preserve parameter semantics.
+    __setLoadedEnterpriseServerPluginForTests(makeStubPlugin({
+      daemonTokenRoutes: [{ method: 'POST', path: '/api/ext/:id/custom', roles: [NODE_ROLE.FULL] }],
+    }));
+    expect(() => enforceDaemonTokenRoute({
+      method: 'POST',
+      path: '/api/ext/abc/custom',
+      matchedRoutes: [],
+    } as never, 'srv-1', NODE_ROLE.FULL)).toThrow();
+    expect(() => enforceDaemonTokenRoute({
+      method: 'DELETE',
+      path: '/api/server/srv-1/sessions/sess-1',
+      matchedRoutes: [],
+    } as never, 'srv-1', NODE_ROLE.FULL)).not.toThrow();
+    __setLoadedEnterpriseServerPluginForTests(goodPlugin);
+
     const listRes = await app.request('/api/mcp/extensions', { method: 'GET' });
     expect(listRes.status).toBe(200);
     expect(await listRes.json()).toMatchObject({
@@ -514,6 +531,21 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
         }
       `);
       await expect(loadEnterpriseServerPlugin(controlledPlugin)).rejects.toThrow('invalid "daemonTokenRoutes" entry');
+
+      for (const badPath of ['/api/ext/:id/custom', '/api/ext/{id}/custom', '/api/ext/custom/']) {
+        const paramPlugin = join(tmpPluginDir, `param-${Buffer.from(badPath).toString('hex')}.mjs`);
+        writeFileSync(paramPlugin, `
+          export function createEnterprisePlugin() {
+            return {
+              name: 'bad-param',
+              schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+              daemonTokenRoutes: [{ method: 'POST', path: ${JSON.stringify(badPath)}, roles: ['full'] }],
+              registerRoutes() {},
+            };
+          }
+        `);
+        await expect(loadEnterpriseServerPlugin(paramPlugin)).rejects.toThrow('invalid "daemonTokenRoutes" entry');
+      }
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
       rmSync(tmpPluginDir, { recursive: true, force: true });

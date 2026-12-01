@@ -13,15 +13,123 @@ import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { loadCloudDocsDaemonCredential } from './cloud-docs-mcp-deps.js';
 import type { DaemonCredential } from './machine-mcp-deps.js';
+import type { TurnAuthorityState } from './shared-machine-authority.js';
 import { isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import {
+  type AclEpochSelector,
   createSharedMemoryAclSignal,
   getCrossProcessAclEpochToken,
-  getSharedMemoryAclEpoch,
   onCrossProcessAclEpochChanged,
   onSharedMemoryAclInvalidated,
 } from './shared-context-acl-state.js';
+
+export function extractExternalAclToken(fullToken: string): string {
+  const parts = fullToken.split(':');
+  return parts.length >= 3 ? parts.slice(2).join(':') : fullToken;
+}
+
+export interface AclEpochSnapshot {
+  inProcessEpoch: number;
+  diskToken: string;
+  actorKey: string;
+}
+
+export interface CrossProcessAclTracker {
+  snapshot: () => AclEpochSnapshot;
+  hasChangedSince: (snap: AclEpochSnapshot) => boolean;
+  onActorSelected: (sel?: AclEpochSelector) => void;
+  checkDiskChange: () => boolean;
+  dispose: () => void;
+}
+
+export function createCrossProcessAclTracker(
+  resolveSelector: () => AclEpochSelector | undefined,
+  onInvalidated: (reason: 'acl_invalidated' | 'cross_process_acl_invalidated', selector?: AclEpochSelector) => void,
+): CrossProcessAclTracker {
+  let inProcessEpoch = 0;
+  const seenDiskTokens = new Map<string, string>();
+  const actorKeyOf = (sel?: AclEpochSelector): string => sel?.actorUserId?.trim() || '';
+  const readDiskToken = (sel?: AclEpochSelector): string => extractExternalAclToken(getCrossProcessAclEpochToken(sel));
+
+  let activeActorKey = actorKeyOf(resolveSelector());
+  seenDiskTokens.set(activeActorKey, readDiskToken(resolveSelector()));
+
+  const onActorSelected = (sel?: AclEpochSelector): void => {
+    const key = actorKeyOf(sel);
+    if (key !== activeActorKey || !seenDiskTokens.has(key)) {
+      activeActorKey = key;
+      seenDiskTokens.set(key, readDiskToken(sel));
+    }
+  };
+
+  const checkDiskChange = (): boolean => {
+    const sel = resolveSelector();
+    const key = actorKeyOf(sel);
+    const nextToken = readDiskToken(sel);
+    if (key !== activeActorKey) {
+      activeActorKey = key;
+      seenDiskTokens.set(key, nextToken);
+      return false;
+    }
+    const prevToken = seenDiskTokens.get(key);
+    if (prevToken !== undefined && nextToken === prevToken) {
+      return false;
+    }
+    seenDiskTokens.set(key, nextToken);
+    return true;
+  };
+
+  const unsubInProc = onSharedMemoryAclInvalidated((_epoch, selector) => {
+    const currentSel = resolveSelector();
+    const currentActor = actorKeyOf(currentSel);
+    const targetActor = actorKeyOf(selector);
+    if (selector) {
+      seenDiskTokens.set(targetActor, readDiskToken(selector));
+    }
+    if (!targetActor || !currentActor || targetActor === currentActor) {
+      inProcessEpoch += 1;
+      activeActorKey = currentActor;
+      seenDiskTokens.set(currentActor, readDiskToken(currentSel));
+      onInvalidated('acl_invalidated', selector);
+    }
+  });
+
+  const unsubCrossProc = onCrossProcessAclEpochChanged(() => {
+    if (checkDiskChange()) {
+      onInvalidated('cross_process_acl_invalidated', resolveSelector());
+    }
+  }, resolveSelector);
+
+  return {
+    snapshot: () => {
+      const sel = resolveSelector();
+      const key = actorKeyOf(sel);
+      if (!seenDiskTokens.has(key)) {
+        seenDiskTokens.set(key, readDiskToken(sel));
+      }
+      return {
+        inProcessEpoch,
+        diskToken: readDiskToken(sel),
+        actorKey: key,
+      };
+    },
+    hasChangedSince: (snap) => {
+      const sel = resolveSelector();
+      return (
+        inProcessEpoch !== snap.inProcessEpoch
+        || actorKeyOf(sel) !== snap.actorKey
+        || readDiskToken(sel) !== snap.diskToken
+      );
+    },
+    onActorSelected,
+    checkDiskChange,
+    dispose: () => {
+      unsubInProc();
+      unsubCrossProc();
+    },
+  };
+}
 
 export type RemoteMcpExtensionListOutcome =
   | { status: 'ok'; catalog: RemoteMcpExtensionCatalogResponse }
@@ -31,6 +139,8 @@ export type RemoteMcpExtensionListOutcome =
 export interface RemoteMcpExtensionsClient {
   list: () => Promise<RemoteMcpExtensionListOutcome | RemoteMcpExtensionCatalogResponse | null>;
   invoke: (req: RemoteMcpExtensionInvokeRequest) => Promise<RemoteMcpExtensionInvokeResponse>;
+  getEffectiveActorUserId?: () => string | undefined;
+  refreshTurnActor?: () => Promise<boolean>;
   invalidate?: (reason?: string) => void;
   onInvalidated?: (listener: (reason?: string) => void) => () => void;
   dispose?: () => void;
@@ -44,6 +154,7 @@ export interface RemoteMcpExtensionsClientOptions {
   token?: string;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
+  loadTurnAuthorityState?: () => Promise<TurnAuthorityState>;
   resolveCallerPartitionKey?: () => string;
   actorUserId?: string;
   resolveActorUserId?: () => string | undefined;
@@ -67,9 +178,14 @@ export function createRemoteMcpExtensionsClient(
   const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_MCP_TIMEOUT_MS;
 
   let clientGeneration = 0;
+  let manualOrAclInvalidationSeq = 0;
+  let lastEffectiveActorUserId: string | undefined = options.resolveActorUserId?.()?.trim()
+    || options.actorUserId?.trim()
+    || undefined;
+  let actorStateUnknown = false;
+  const listSeqByPartition = new Map<string, number>();
   const cache = new Map<string, {
-    aclEpoch: number;
-    aclEpochToken: string;
+    aclSnapshot: AclEpochSnapshot;
     clientGeneration: number;
     catalog: RemoteMcpExtensionCatalogResponse;
   }>();
@@ -78,6 +194,9 @@ export function createRemoteMcpExtensionsClient(
 
   const invalidate = (reason = 'manual'): void => {
     clientGeneration += 1;
+    if (reason !== 'actor_changed') {
+      manualOrAclInvalidationSeq += 1;
+    }
     cache.clear();
     for (const controller of inflightControllers) {
       try {
@@ -96,32 +215,35 @@ export function createRemoteMcpExtensionsClient(
     }
   };
 
+  const resolveStaticActorUserId = (): string | undefined => (
+    options.resolveActorUserId?.()?.trim() || options.actorUserId?.trim() || undefined
+  );
+
+  const resolveEffectiveActorUserId = (): string | undefined => {
+    if (actorStateUnknown) return undefined;
+    return options.loadTurnAuthorityState
+      ? lastEffectiveActorUserId
+      : (resolveStaticActorUserId() ?? lastEffectiveActorUserId);
+  };
+
   const resolveActorSelector = () => {
-    const actor = options.resolveActorUserId?.()?.trim() || options.actorUserId?.trim();
+    const actor = resolveEffectiveActorUserId();
     return actor ? { actorUserId: actor } : undefined;
   };
 
-  const unsubscribeAcl = onSharedMemoryAclInvalidated((_epoch, selector) => {
-    const currentActor = resolveActorSelector()?.actorUserId;
-    if (!selector?.actorUserId || !currentActor || selector.actorUserId === currentActor) {
-      invalidate('acl_invalidated');
-    }
+  const aclTracker = createCrossProcessAclTracker(resolveActorSelector, (reason) => {
+    invalidate(reason);
   });
-  const unsubscribeCrossProcessAcl = onCrossProcessAclEpochChanged(() => {
-    invalidate('cross_process_acl_invalidated');
-  }, resolveActorSelector);
 
   const isStaleGeneration = (
     startGeneration: number,
-    startAclEpoch: number,
-    startAclToken: string,
-    actorSel: { actorUserId: string } | undefined,
+    startAclSnapshot: AclEpochSnapshot,
     aclSignal?: AbortSignal,
   ): boolean => (
     Boolean(aclSignal?.aborted)
+    || actorStateUnknown
     || clientGeneration !== startGeneration
-    || getSharedMemoryAclEpoch(actorSel) !== startAclEpoch
-    || getCrossProcessAclEpochToken(actorSel) !== startAclToken
+    || aclTracker.hasChangedSince(startAclSnapshot)
   );
 
   const resolveCreds = async (): Promise<DaemonCredential | null> => {
@@ -147,12 +269,73 @@ export function createRemoteMcpExtensionsClient(
     return { serverUrl, serverId, token };
   };
 
-  const resolveAuthority = async (): Promise<{ ok: true; authority: string | null } | { ok: false }> => {
-    if (!options.loadSharedMachineAuthority) return { ok: true, authority: null };
+  const resolveAuthority = async (): Promise<
+    { ok: true; authority: string | null; actorUserId?: string; isParticipantScoped: boolean; actorChanged: boolean }
+    | { ok: false }
+  > => {
+    if (options.loadTurnAuthorityState) {
+      try {
+        const state = await options.loadTurnAuthorityState();
+        const isParticipantScoped = state.isParticipantScoped || state.actorKind === 'participant';
+        const nextActor = isParticipantScoped
+          ? (state.actorUserId?.trim() || undefined)
+          : resolveStaticActorUserId();
+        if (isParticipantScoped && !nextActor) {
+          actorStateUnknown = true;
+          lastEffectiveActorUserId = undefined;
+          invalidate('participant_actor_unknown');
+          return { ok: false };
+        }
+        const actorChanged = actorStateUnknown || lastEffectiveActorUserId !== nextActor;
+        actorStateUnknown = false;
+        lastEffectiveActorUserId = nextActor;
+        aclTracker.onActorSelected(nextActor ? { actorUserId: nextActor } : undefined);
+        if (actorChanged) {
+          invalidate('actor_changed');
+        }
+        return {
+          ok: true,
+          authority: state.authority ?? null,
+          ...(nextActor ? { actorUserId: nextActor } : {}),
+          isParticipantScoped,
+          actorChanged,
+        };
+      } catch {
+        actorStateUnknown = true;
+        lastEffectiveActorUserId = undefined;
+        invalidate('authority_unavailable');
+        return { ok: false };
+      }
+    }
+    const staticActor = resolveStaticActorUserId();
+    const actorChanged = actorStateUnknown || lastEffectiveActorUserId !== staticActor;
+    actorStateUnknown = false;
+    lastEffectiveActorUserId = staticActor;
+    aclTracker.onActorSelected(staticActor ? { actorUserId: staticActor } : undefined);
+    if (!options.loadSharedMachineAuthority) {
+      if (actorChanged) invalidate('actor_changed');
+      return {
+        ok: true,
+        authority: null,
+        ...(staticActor ? { actorUserId: staticActor } : {}),
+        isParticipantScoped: false,
+        actorChanged,
+      };
+    }
     try {
       const authority = await options.loadSharedMachineAuthority();
-      return { ok: true, authority: authority ?? null };
+      if (actorChanged) invalidate('actor_changed');
+      return {
+        ok: true,
+        authority: authority ?? null,
+        ...(staticActor ? { actorUserId: staticActor } : {}),
+        isParticipantScoped: false,
+        actorChanged,
+      };
     } catch {
+      actorStateUnknown = true;
+      lastEffectiveActorUserId = undefined;
+      invalidate('authority_unavailable');
       return { ok: false };
     }
   };
@@ -163,14 +346,27 @@ export function createRemoteMcpExtensionsClient(
     ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
   });
 
-  const buildPartitionKey = (creds: DaemonCredential, authority: string | null): string => JSON.stringify([
+  const buildPartitionKey = (
+    creds: DaemonCredential,
+    auth: { authority: string | null; actorUserId?: string; isParticipantScoped: boolean },
+  ): string => JSON.stringify([
     creds.serverUrl,
     creds.serverId,
     options.resolveCallerPartitionKey?.() ?? '',
-    digestAuthority(authority),
+    auth.actorUserId ?? 'unknown',
+    auth.isParticipantScoped ? 'participant' : 'owner',
+    digestAuthority(auth.authority),
   ]);
 
   return {
+    getEffectiveActorUserId: () => resolveEffectiveActorUserId(),
+    refreshTurnActor: async () => {
+      if (!options.loadTurnAuthorityState && !options.loadSharedMachineAuthority && !options.resolveActorUserId) {
+        return !actorStateUnknown;
+      }
+      const res = await resolveAuthority();
+      return res.ok;
+    },
     invalidate,
     onInvalidated: (listener) => {
       invalidationListeners.add(listener);
@@ -180,15 +376,11 @@ export function createRemoteMcpExtensionsClient(
     },
     dispose: () => {
       invalidate('disposed');
-      unsubscribeAcl();
-      unsubscribeCrossProcessAcl();
+      aclTracker.dispose();
       invalidationListeners.clear();
     },
     list: async () => {
-      const startGeneration = clientGeneration;
-      const actorSel = resolveActorSelector();
-      const startAclEpoch = getSharedMemoryAclEpoch(actorSel);
-      const startAclToken = getCrossProcessAclEpochToken(actorSel);
+      const startInvalidationSeq = manualOrAclInvalidationSeq;
       const creds = await resolveCreds();
       if (!creds) {
         cache.clear();
@@ -199,20 +391,30 @@ export function createRemoteMcpExtensionsClient(
         cache.clear();
         return { status: 'error', error: 'remote_mcp_extensions_authority_unavailable' };
       }
-      if (isStaleGeneration(startGeneration, startAclEpoch, startAclToken, actorSel)) {
-        cache.clear();
+      if (manualOrAclInvalidationSeq !== startInvalidationSeq) {
         return { status: 'error', error: 'stale_catalog_discarded' };
       }
-      const partitionKey = buildPartitionKey(creds, auth.authority);
+
+      // Capture generation, live actor, and ACL snapshot AFTER authoritative turn resolution so
+      // actor transitions never cause this request to abort or stale-discard itself.
+      const startGeneration = clientGeneration;
+      const actorSel = resolveActorSelector();
+      aclTracker.onActorSelected(actorSel);
+      const startAclSnap = aclTracker.snapshot();
+      const partitionKey = buildPartitionKey(creds, auth);
+
       const cached = cache.get(partitionKey);
       if (
         cached
-        && cached.aclEpoch === startAclEpoch
-        && cached.aclEpochToken === startAclToken
+        && !aclTracker.hasChangedSince(cached.aclSnapshot)
         && cached.clientGeneration === startGeneration
       ) {
         return { status: 'ok', catalog: cached.catalog };
       }
+
+      const reqListSeq = (listSeqByPartition.get(partitionKey) ?? 0) + 1;
+      listSeqByPartition.set(partitionKey, reqListSeq);
+      const isCurrentForPartition = (): boolean => listSeqByPartition.get(partitionKey) === reqListSeq;
 
       const timeoutController = new AbortController();
       inflightControllers.add(timeoutController);
@@ -220,21 +422,28 @@ export function createRemoteMcpExtensionsClient(
       const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
       timer.unref?.();
       try {
+        if (
+          !isCurrentForPartition()
+          || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+        ) {
+          return { status: 'error', error: 'stale_catalog_discarded' };
+        }
         const url = daemonApiUrl(creds.serverUrl, 'GET', MCP_EXTENSIONS_API_PATH);
         const res = await fetchImpl(url, {
           method: 'GET',
           headers: buildHeaders(creds, auth.authority, false),
           signal: aclSignal.signal,
         });
-        if (isStaleGeneration(startGeneration, startAclEpoch, startAclToken, actorSel, aclSignal.signal)) {
-          cache.clear();
+        if (
+          !isCurrentForPartition()
+          || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+        ) {
           return { status: 'error', error: 'stale_catalog_discarded' };
         }
         // Version skew: older server without /api/mcp/extensions returns 404 -> treat as empty catalog.
         if (res.status === 404) {
           cache.set(partitionKey, {
-            aclEpoch: startAclEpoch,
-            aclEpochToken: startAclToken,
+            aclSnapshot: startAclSnap,
             clientGeneration: startGeneration,
             catalog: EMPTY_CATALOG,
           });
@@ -249,8 +458,10 @@ export function createRemoteMcpExtensionsClient(
           return { status: 'error', httpStatus: res.status, error: `remote_mcp_extension_http_${res.status}` };
         }
         const parsed = (await res.json()) as Partial<RemoteMcpExtensionCatalogResponse> | null;
-        if (isStaleGeneration(startGeneration, startAclEpoch, startAclToken, actorSel, aclSignal.signal)) {
-          cache.clear();
+        if (
+          !isCurrentForPartition()
+          || isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)
+        ) {
           return { status: 'error', error: 'stale_catalog_discarded' };
         }
         const catalog: RemoteMcpExtensionCatalogResponse = {
@@ -258,14 +469,18 @@ export function createRemoteMcpExtensionsClient(
           tools: Array.isArray(parsed?.tools) ? parsed.tools : [],
         };
         cache.set(partitionKey, {
-          aclEpoch: startAclEpoch,
-          aclEpochToken: startAclToken,
+          aclSnapshot: startAclSnap,
           clientGeneration: startGeneration,
           catalog,
         });
         return { status: 'ok', catalog };
       } catch (err) {
-        cache.delete(partitionKey);
+        if (isCurrentForPartition() && clientGeneration === startGeneration) {
+          cache.delete(partitionKey);
+        }
+        if (!isCurrentForPartition()) {
+          return { status: 'error', error: 'stale_catalog_discarded' };
+        }
         return { status: 'error', error: err instanceof Error ? err.message : String(err) };
       } finally {
         clearTimeout(timer);
@@ -274,10 +489,7 @@ export function createRemoteMcpExtensionsClient(
       }
     },
     invoke: async (req: RemoteMcpExtensionInvokeRequest) => {
-      const startGeneration = clientGeneration;
-      const actorSel = resolveActorSelector();
-      const startAclEpoch = getSharedMemoryAclEpoch(actorSel);
-      const startAclToken = getCrossProcessAclEpochToken(actorSel);
+      const startInvalidationSeq = manualOrAclInvalidationSeq;
       const creds = await resolveCreds();
       if (!creds) {
         return {
@@ -292,7 +504,19 @@ export function createRemoteMcpExtensionsClient(
           content: [{ type: 'text', text: JSON.stringify({ status: 'error', error: 'remote_mcp_extensions_authority_unavailable' }) }],
         };
       }
-      if (isStaleGeneration(startGeneration, startAclEpoch, startAclToken, actorSel)) {
+      if (manualOrAclInvalidationSeq !== startInvalidationSeq) {
+        return {
+          isError: true,
+          structuredContent: { status: 'error', error: 'acl_invalidated_during_invoke' },
+          content: [{ type: 'text', text: JSON.stringify({ status: 'error', error: 'acl_invalidated_during_invoke' }) }],
+        };
+      }
+      const startGeneration = clientGeneration;
+      const actorSel = resolveActorSelector();
+      aclTracker.onActorSelected(actorSel);
+      const startAclSnap = aclTracker.snapshot();
+
+      if (isStaleGeneration(startGeneration, startAclSnap)) {
         return {
           isError: true,
           structuredContent: { status: 'error', error: 'acl_invalidated_during_invoke' },
@@ -313,7 +537,7 @@ export function createRemoteMcpExtensionsClient(
           signal: aclSignal.signal,
         });
         const payload = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-        if (isStaleGeneration(startGeneration, startAclEpoch, startAclToken, actorSel, aclSignal.signal)) {
+        if (isStaleGeneration(startGeneration, startAclSnap, aclSignal.signal)) {
           return {
             isError: true,
             structuredContent: { status: 'error', error: 'acl_invalidated_during_invoke' },

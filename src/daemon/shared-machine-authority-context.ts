@@ -1406,7 +1406,13 @@ export function resolveSessionEffectiveSharedMachineAuthority(input: {
   sessionRunning?: boolean;
   now?: number;
   runtime?: CanonicalRuntimeAuthorityAdapter | null;
-}): { required: boolean; actorKind?: SharedMachineAuthorityActorKind; authority: string | null } {
+}): {
+  required: boolean;
+  isParticipantScoped?: boolean;
+  actorKind?: SharedMachineAuthorityActorKind;
+  actorUserId?: string | null;
+  authority: string | null;
+} {
   const resolved = resolveCanonicalTurnAuthority({
     sessionName: input.sessionName,
     identity: input.identity,
@@ -1416,7 +1422,9 @@ export function resolveSessionEffectiveSharedMachineAuthority(input: {
   });
   return {
     required: resolved.required,
+    isParticipantScoped: resolved.isParticipantScoped,
     ...(resolved.actorKind ? { actorKind: resolved.actorKind } : {}),
+    ...(resolved.actorUserId ? { actorUserId: resolved.actorUserId } : {}),
     authority: resolved.authority,
   };
 }

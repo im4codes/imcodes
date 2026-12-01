@@ -28,19 +28,16 @@ import {
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
 import type { RemoteMcpExtensionCatalogResponse, RemoteMcpToolDescriptor } from '../../shared/mcp-extensions.js';
-import type { RemoteMcpExtensionListOutcome, RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import {
-  getCrossProcessAclEpochToken,
-  getSharedMemoryAclEpoch,
-  onCrossProcessAclEpochChanged,
-  onSharedMemoryAclInvalidated,
-} from './shared-context-acl-state.js';
+  createCrossProcessAclTracker,
+  type RemoteMcpExtensionListOutcome,
+  type RemoteMcpExtensionsClient,
+} from './mcp-extensions-client.js';
 import logger from '../util/logger.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
 
 export type RegisteredMcpToolCatalog = Map<string, RegisteredTool>;
 
-const ajvProvider = new AjvJsonSchemaValidator();
 const EMPTY_OBJECT_JSON_SCHEMA = { type: 'object', properties: {} } as const;
 
 const searchInput = z.strictObject({
@@ -153,28 +150,28 @@ export function registerMcpToolDiscovery(
 ): RegisteredTool {
   const staticFullCatalog = options.catalogMode === MCP_TOOL_CATALOG_MODES.STATIC_FULL;
   const builtinToolNames = new Set(tools.keys());
+  const builtinGroupIds = new Set(MCP_TOOL_GROUPS.map((group) => group.id));
   const remoteTools = new Map<string, RegisteredTool>();
   const remoteToolFingerprints = new Map<string, string>();
   const remoteRawSchemas = new Map<string, Record<string, unknown>>();
+  // Validator per (connection, descriptorFingerprint) using an isolated AJV instance
+  // so identical `$id` values across callers or catalog revisions never shadow constraints.
   const remoteValidators = new Map<string, ReturnType<AjvJsonSchemaValidator['getValidator']>>();
 
   const resolveAclSelector = () => {
-    const actor = options.resolveActorUserId?.()?.trim() || options.actorUserId?.trim();
+    const actor = options.remoteExtensions?.getEffectiveActorUserId?.()?.trim()
+      || options.resolveActorUserId?.()?.trim()
+      || options.actorUserId?.trim();
     return actor ? { actorUserId: actor } : undefined;
   };
 
   for (const [name, tool] of tools) tool.enabled = staticFullCatalog || isDefaultActiveMcpTool(name);
 
-  // Single authoritative generation state shared across catalog refreshes, revocations,
-  // actor switches, ListTools, CallTool, and mcp_tool_search fallback invocations.
   let catalogGeneration = 1;
   let publicationSeq = 0;
   let latestRemoteListSeq = 0;
   let aclGeneration = 0;
   let lastObservedActorKey = resolveAclSelector()?.actorUserId ?? '';
-  let lastPublishedAclEpochToken = options.remoteExtensions
-    ? getCrossProcessAclEpochToken(resolveAclSelector())
-    : '';
   const latestRemoteDescriptors = new Map<string, RemoteMcpToolDescriptor>();
   const latestRemoteGroupsById = new Map<string, { id: string; summary: string; aliases: string[]; tools: string[] }>();
 
@@ -199,15 +196,14 @@ export function registerMcpToolDiscovery(
     return wasEnabled;
   };
 
-  const revokeAllRemoteTools = (notifyHost = true): boolean => {
-    latestRemoteListSeq += 1;
+  const revokeAllRemoteTools = (notifyHost = true, bumpListSeq = true): boolean => {
+    if (bumpListSeq) {
+      latestRemoteListSeq += 1;
+    }
     aclGeneration += 1;
     latestRemoteDescriptors.clear();
     latestRemoteGroupsById.clear();
     lastObservedActorKey = resolveAclSelector()?.actorUserId ?? '';
-    lastPublishedAclEpochToken = options.remoteExtensions
-      ? getCrossProcessAclEpochToken(resolveAclSelector())
-      : '';
     let hadPublished = false;
     for (const [existingName, existingTool] of [...remoteTools.entries()]) {
       if (removeRemoteToolRegistration(existingName, existingTool)) {
@@ -223,36 +219,46 @@ export function registerMcpToolDiscovery(
     return hadPublished;
   };
 
+  const aclTracker = createCrossProcessAclTracker(
+    resolveAclSelector,
+    () => {
+      revokeAllRemoteTools(true);
+    },
+  );
+
   const syncRemoteStateBeforeRequest = (): boolean => {
     if (!options.remoteExtensions) return false;
     const aclSel = resolveAclSelector();
     const currentActorKey = aclSel?.actorUserId ?? '';
-    const currentToken = getCrossProcessAclEpochToken(aclSel);
-    if (currentActorKey === lastObservedActorKey && currentToken === lastPublishedAclEpochToken) {
-      return false;
+    if (currentActorKey !== lastObservedActorKey) {
+      aclTracker.onActorSelected(aclSel);
+      const revoked = revokeAllRemoteTools(false, false);
+      options.remoteExtensions.invalidate?.('actor_changed');
+      return revoked;
     }
-    const reason = currentActorKey !== lastObservedActorKey
-      ? 'actor_changed'
-      : 'cross_process_acl_invalidated';
-    const revoked = revokeAllRemoteTools(false);
-    options.remoteExtensions.invalidate?.(reason);
-    return revoked;
+    if (aclTracker.checkDiskChange()) {
+      const revoked = revokeAllRemoteTools(false);
+      options.remoteExtensions.invalidate?.('cross_process_acl_invalidated');
+      return revoked;
+    }
+    return false;
   };
 
-  const unsubscribeRemoteInvalidation = options.remoteExtensions?.onInvalidated?.(() => {
-    revokeAllRemoteTools(true);
-  });
-  const unsubscribeAclInvalidation = onSharedMemoryAclInvalidated((_epoch, selector) => {
-    const currentActor = resolveAclSelector()?.actorUserId;
-    if (!selector?.actorUserId || !currentActor || selector.actorUserId === currentActor) {
-      revokeAllRemoteTools(true);
+  const verifyPublishedRemoteActorAndAcl = async (): Promise<void> => {
+    if (!options.remoteExtensions) return;
+    if (remoteTools.size > 0 && options.remoteExtensions.refreshTurnActor) {
+      const ok = await options.remoteExtensions.refreshTurnActor();
+      if (!ok) {
+        revokeAllRemoteTools(false);
+        return;
+      }
     }
+    syncRemoteStateBeforeRequest();
+  };
+
+  const unsubscribeRemoteInvalidation = options.remoteExtensions?.onInvalidated?.((reason) => {
+    revokeAllRemoteTools(true, reason !== 'actor_changed');
   });
-  const unsubscribeCrossProcessAclInvalidation = options.remoteExtensions
-    ? onCrossProcessAclEpochChanged(() => {
-        revokeAllRemoteTools(true);
-      }, resolveAclSelector)
-    : undefined;
 
   const lowLevelServer = (server as unknown as {
     server?: {
@@ -264,8 +270,7 @@ export function registerMcpToolDiscovery(
     const prevOnClose = lowLevelServer.onclose;
     lowLevelServer.onclose = () => {
       unsubscribeRemoteInvalidation?.();
-      unsubscribeAclInvalidation();
-      unsubscribeCrossProcessAclInvalidation?.();
+      aclTracker.dispose();
       options.remoteExtensions?.dispose?.();
       prevOnClose?.();
     };
@@ -373,34 +378,56 @@ export function registerMcpToolDiscovery(
       return discoveryError(RETIRED_SUPERVISION_MCP_MESSAGE);
     }
 
+    const explicitGroupId = normalizedQuery.startsWith(MCP_TOOL_GROUP_QUERY_PREFIX)
+      ? normalizedQuery.slice(MCP_TOOL_GROUP_QUERY_PREFIX.length)
+      : null;
+    const normalizedGroupAlias = normalizeGroupAlias(normalizedQuery);
+    const builtinAliasedGroup = explicitGroupId === null
+      ? MCP_TOOL_GROUPS.find((group) => group.aliases?.some(
+          (alias) => normalizeGroupAlias(alias) === normalizedGroupAlias,
+        )) ?? null
+      : null;
+
+    // Exact built-in tools, built-in groups, and built-in aliases MUST remain
+    // local-first and zero-dependency so offline/unavailable extension endpoints
+    // never block or delay ordinary built-in discovery or fallbackCall.
+    const isBuiltinExactTool = builtinToolNames.has(normalizedQuery);
+    const isBuiltinExplicitGroup = explicitGroupId !== null && builtinGroupIds.has(explicitGroupId);
+    const requiresRemoteCatalog = Boolean(options.remoteExtensions)
+      && !isBuiltinExactTool
+      && !isBuiltinExplicitGroup
+      && !builtinAliasedGroup;
+
     const remoteDescriptors = new Map<string, RemoteMcpToolDescriptor>();
     const remoteGroupsById = new Map<string, { id: string; summary: string; aliases: string[]; tools: string[] }>();
-    const builtinGroupIds = new Set(MCP_TOOL_GROUPS.map((group) => group.id));
     let revokedByCatalogFailure = false;
     let discoverySuperseded = false;
     let discoveryAclAborted = false;
 
-    if (options.remoteExtensions) {
+    if (requiresRemoteCatalog && options.remoteExtensions) {
+      const reqSeq = ++latestRemoteListSeq;
+      let turnActorOk = true;
+      if (options.remoteExtensions.refreshTurnActor) {
+        turnActorOk = await options.remoteExtensions.refreshTurnActor().catch(() => false);
+      }
       if (syncRemoteStateBeforeRequest()) {
         revokedByCatalogFailure = true;
       }
-      const aclSel = resolveAclSelector();
-      const reqSeq = ++latestRemoteListSeq;
-      const reqAclGen = aclGeneration;
-      const reqAclEpoch = getSharedMemoryAclEpoch(aclSel);
-      const reqAclToken = getCrossProcessAclEpochToken(aclSel);
-      const reqActorKey = aclSel?.actorUserId ?? '';
-      const rawCatalog = await options.remoteExtensions.list().catch(() => null);
+      const startAclGen = aclGeneration;
+      const startAclSel = resolveAclSelector();
+      aclTracker.onActorSelected(startAclSel);
+      const startAclSnap = aclTracker.snapshot();
+
+      const rawCatalog = turnActorOk
+        ? await options.remoteExtensions.list().catch(() => null)
+        : null;
       const latestAclSel = resolveAclSelector();
-      const latestActorKey = latestAclSel?.actorUserId ?? '';
 
       if (
-        latestActorKey !== reqActorKey
-        || aclGeneration !== reqAclGen
-        || getSharedMemoryAclEpoch(latestAclSel) !== reqAclEpoch
-        || getCrossProcessAclEpochToken(latestAclSel) !== reqAclToken
+        aclGeneration !== startAclGen
+        || aclTracker.hasChangedSince(startAclSnap)
       ) {
-        // Real ACL / disconnect / actor change occurred mid-flight: revoke any remote tools and discard response.
+        // Real ACL / disconnect invalidation occurred mid-flight: revoke any remote tools and discard response.
         discoveryAclAborted = true;
         if (revokeAllRemoteTools(false)) {
           revokedByCatalogFailure = true;
@@ -419,8 +446,7 @@ export function registerMcpToolDiscovery(
             revokedByCatalogFailure = true;
           }
         } else {
-          lastObservedActorKey = latestActorKey;
-          lastPublishedAclEpochToken = getCrossProcessAclEpochToken(latestAclSel);
+          lastObservedActorKey = latestAclSel?.actorUserId ?? '';
           const groupMetaMap = new Map(
             (remoteCatalog.groups ?? []).map((group) => [group.id, group]),
           );
@@ -470,6 +496,17 @@ export function registerMcpToolDiscovery(
           }
         }
       }
+    } else if (options.remoteExtensions) {
+      if (syncRemoteStateBeforeRequest()) {
+        revokedByCatalogFailure = true;
+      }
+      if (activate === false) {
+        // Previewing a built-in target does not clear previously cached remote metadata.
+        for (const [name, desc] of latestRemoteDescriptors) remoteDescriptors.set(name, desc);
+        for (const [gid, grp] of latestRemoteGroupsById) {
+          remoteGroupsById.set(gid, { ...grp, aliases: [...grp.aliases], tools: [...grp.tools] });
+        }
+      }
     }
 
     let sentRevokedNotification = false;
@@ -486,9 +523,6 @@ export function registerMcpToolDiscovery(
       ...remoteGroupsById.values(),
     ];
 
-    const explicitGroupId = normalizedQuery.startsWith(MCP_TOOL_GROUP_QUERY_PREFIX)
-      ? normalizedQuery.slice(MCP_TOOL_GROUP_QUERY_PREFIX.length)
-      : null;
     if (explicitGroupId !== null && !allGroups.some((group) => group.id === explicitGroupId)) {
       notifyRevokedOnce();
       const result = {
@@ -498,11 +532,10 @@ export function registerMcpToolDiscovery(
       };
       return { structuredContent: result, content: [{ type: 'text' as const, text: JSON.stringify(result) }], isError: true };
     }
-    const normalizedGroupAlias = normalizeGroupAlias(normalizedQuery);
     const aliasedGroup = explicitGroupId === null
-      ? allGroups.find((group) => group.aliases?.some(
+      ? (builtinAliasedGroup ?? allGroups.find((group) => group.aliases?.some(
           (alias) => normalizeGroupAlias(alias) === normalizedGroupAlias,
-        )) ?? null
+        )) ?? null)
       : null;
 
     const previewCatalog = new Map<string, { description: string }>();
@@ -566,7 +599,7 @@ export function registerMcpToolDiscovery(
       const rawSchema = desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
         ? desc.inputSchema
         : { type: 'object', properties: {} };
-      const validator = ajvProvider.getValidator(rawSchema);
+      const validator = new AjvJsonSchemaValidator().getValidator(rawSchema);
       const registerDynamic = server.registerTool.bind(server) as unknown as (
         name: string,
         config: { description?: string; inputSchema?: z.ZodTypeAny },
@@ -618,6 +651,9 @@ export function registerMcpToolDiscovery(
       notifyRevokedOnce();
     }
 
+    const publishedRemoteNames = shouldPublish
+      ? publishedNames.filter((name) => remoteTools.has(name))
+      : [];
     const publishedSelectionQuery = exactGroup && publishedNames.length > 0
       ? `${MCP_TOOL_GROUP_QUERY_PREFIX}${exactGroup.id}`
       : (exactToolName ?? null);
@@ -635,6 +671,7 @@ export function registerMcpToolDiscovery(
           ...existingMeta,
           imcodesPublishedQuery: publishedSelectionQuery,
           imcodesPublishedSeq: committedPublicationSeq,
+          imcodesPublishedRemoteTools: publishedRemoteNames,
         },
       };
     };
@@ -729,8 +766,8 @@ export function registerMcpToolDiscovery(
     return [...tools.entries(), [MCP_TOOL_DISCOVERY_NAME, discoveryTool]];
   };
 
-  lowLevelServer?.setRequestHandler?.(ListToolsRequestSchema, () => {
-    syncRemoteStateBeforeRequest();
+  lowLevelServer?.setRequestHandler?.(ListToolsRequestSchema, async () => {
+    await verifyPublishedRemoteActorAndAcl();
     return {
       tools: allToolsSnapshot()
         .filter(([, tool]) => tool.enabled)
@@ -767,7 +804,7 @@ export function registerMcpToolDiscovery(
   lowLevelServer?.setRequestHandler?.(CallToolRequestSchema, async (request, extra) => {
     try {
       const toolName = request.params.name;
-      syncRemoteStateBeforeRequest();
+      await verifyPublishedRemoteActorAndAcl();
       const registeredMap = registeredToolsRecord();
       const tool = registeredMap?.[toolName] ?? (toolName === MCP_TOOL_DISCOVERY_NAME ? discoveryTool : tools.get(toolName));
       if (!tool) {

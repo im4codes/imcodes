@@ -7,6 +7,7 @@ import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 import {
   SHARED_MACHINE_AUTHORITY_ACTOR_KIND,
+  type SharedMachineAuthorityActorKind,
   SHARED_MACHINE_AUTHORITY_CRON_PURPOSE,
   SHARED_MACHINE_AUTHORITY_EXTERNAL_CLI_ACTOR_KIND,
   SHARED_MACHINE_AUTHORITY_HOOK_PATH,
@@ -211,6 +212,33 @@ export interface CronAuthorityResolution {
   restrictedExternalCli: boolean;
 }
 
+export interface TurnAuthorityState {
+  authority: string | null;
+  actorKind?: SharedMachineAuthorityActorKind;
+  actorUserId?: string;
+  isParticipantScoped: boolean;
+}
+
+export function turnAuthorityStateFromHookResponse(answer: Record<string, unknown>): TurnAuthorityState {
+  const authority = sharedMachineAuthorityFromHookResponse(answer);
+  const rawActorKind = answer.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER
+    || answer.actorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT
+    ? answer.actorKind
+    : undefined;
+  const isParticipantScoped = answer.required === true
+    || answer.isParticipantScoped === true
+    || rawActorKind === SHARED_MACHINE_AUTHORITY_ACTOR_KIND.PARTICIPANT;
+  const actorUserId = typeof answer.actorUserId === 'string' && answer.actorUserId.trim()
+    ? answer.actorUserId.trim()
+    : undefined;
+  return {
+    authority,
+    ...(rawActorKind ? { actorKind: rawActorKind } : {}),
+    ...(actorUserId ? { actorUserId } : {}),
+    isParticipantScoped,
+  };
+}
+
 export function cronAuthorityFromHookResponse(answer: Record<string, unknown>): CronAuthorityResolution {
   if (
     answer.ok === true
@@ -311,4 +339,22 @@ export function createSessionCronAuthorityLoader(
     };
   }
   return async () => cronAuthorityFromHookResponse(await postHook({ purpose: SHARED_MACHINE_AUTHORITY_CRON_PURPOSE }));
+}
+
+/**
+ * Authoritative live turn actor + authority loader for daemon-hosted MCP proxies.
+ * Resolves both delegation token and current turn actorUserId from the daemon hook
+ * so long-lived stdio backends follow turn transitions rather than startup env.
+ */
+export function createSessionTurnAuthorityStateLoader(
+  options: SessionAuthorityLoaderOptions = {},
+): () => Promise<TurnAuthorityState> {
+  const postHook = resolveSessionAuthorityPostHook(options);
+  if (postHook === 'outside') return async () => ({ authority: null, isParticipantScoped: false });
+  if (postHook === 'incomplete') {
+    return async () => {
+      throw new Error('shared_machine_authority_incomplete_session_context');
+    };
+  }
+  return async () => turnAuthorityStateFromHookResponse(await postHook());
 }

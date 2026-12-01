@@ -9,6 +9,7 @@ import {
 } from './db/migrate.js';
 import type { CreateEnterprisePlugin, EnterpriseServerPlugin } from './enterprise-contract.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { isLiteralPluginDaemonTokenPath } from '../../shared/daemon-token-routes.js';
 
 const VALID_PLUGIN_DAEMON_TOKEN_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -122,13 +123,7 @@ function validateEnterpriseServerPlugin(candidate: unknown, source: string): Ent
         !route
         || typeof route !== 'object'
         || !VALID_PLUGIN_DAEMON_TOKEN_METHODS.has(route.method)
-        || typeof route.path !== 'string'
-        || !route.path.startsWith('/api/')
-        || route.path.length <= 5
-        || route.path.includes('//')
-        || route.path.includes('*')
-        || route.path.includes('?')
-        || /\s/.test(route.path)
+        || !isLiteralPluginDaemonTokenPath(route.path)
         || !Array.isArray(route.roles)
         || route.roles.length === 0
         || route.roles.some((role: unknown) => role !== NODE_ROLE.FULL)

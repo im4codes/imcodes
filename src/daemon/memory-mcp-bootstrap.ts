@@ -155,6 +155,8 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
   let shuttingDown = false;
   let clientInitialized = false;
   let lastPublishedDiscoveryQuery: string | null = null;
+  let lastPublishedSelectionHasRemote = false;
+  let publishedRemoteToolNames = new Set<string>();
   let lastAppliedPublishedSeq = 0;
   let generationDiscoverySeq = 0;
   const queued: QueuedMessage[] = [];
@@ -246,6 +248,21 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     force.unref?.();
   };
 
+  const clearRemoteSelectionOnDisconnect = () => {
+    const hadRemote = lastPublishedSelectionHasRemote || publishedRemoteToolNames.size > 0;
+    if (!hadRemote) return;
+    if (publishedRemoteToolNames.size > 0) {
+      const before = cachedTools.length;
+      cachedTools = cachedTools.filter((tool) => typeof tool.name !== 'string' || !publishedRemoteToolNames.has(tool.name));
+      if (clientInitialized && cachedTools.length !== before) {
+        writeMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      }
+    }
+    lastPublishedDiscoveryQuery = null;
+    lastPublishedSelectionHasRemote = false;
+    publishedRemoteToolNames.clear();
+  };
+
   const armIdleTimerIfIdle = () => {
     clearIdleTimer();
     if (shuttingDown || !backend || !backendReady || inFlight.size > 0 || queued.length > 0) return;
@@ -256,6 +273,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       idleTerminatingChildren.add(child);
       backend = null;
       backendReady = false;
+      clearRemoteSelectionOnDisconnect();
       restartAttempt = 0;
       if (startupTimer) {
         clearTimeout(startupTimer);
@@ -424,6 +442,14 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
     const completeCatalogReady = (next: Tool[]) => {
       const changed = JSON.stringify(next) !== JSON.stringify(cachedTools);
       cachedTools = next;
+      if (lastPublishedSelectionHasRemote && publishedRemoteToolNames.size > 0) {
+        const nextNames = new Set(next.map((t) => t.name).filter((n): n is string => typeof n === 'string'));
+        if (![...publishedRemoteToolNames].some((name) => nextNames.has(name))) {
+          lastPublishedDiscoveryQuery = null;
+          lastPublishedSelectionHasRemote = false;
+          publishedRemoteToolNames.clear();
+        }
+      }
       backendReady = true;
       if (stableBackendTimer) clearTimeout(stableBackendTimer);
       stableBackendTimer = setTimeout(() => {
@@ -505,15 +531,22 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
           if (hasAuthoritativeMeta && meta) {
             const rawPublished = meta.imcodesPublishedQuery;
             const rawSeq = meta.imcodesPublishedSeq;
+            const rawRemoteNames = meta.imcodesPublishedRemoteTools;
             const seq = typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) ? rawSeq : discovery?.seq;
             if (seq === undefined || seq > lastAppliedPublishedSeq) {
+              const nextRemoteNames = Array.isArray(rawRemoteNames)
+                ? rawRemoteNames.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+                : [];
               lastPublishedDiscoveryQuery = typeof rawPublished === 'string' && rawPublished.trim().length > 0
                 ? rawPublished.trim()
                 : null;
+              lastPublishedSelectionHasRemote = nextRemoteNames.length > 0;
+              publishedRemoteToolNames = new Set(nextRemoteNames);
               if (seq !== undefined) lastAppliedPublishedSeq = seq;
             }
             delete meta.imcodesPublishedQuery;
             delete meta.imcodesPublishedSeq;
+            delete meta.imcodesPublishedRemoteTools;
             if (Object.keys(meta).length === 0) {
               delete resultObj._meta;
             }
@@ -539,6 +572,8 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
                 // Target tool ran after query publication (including business-error results).
                 lastPublishedDiscoveryQuery = discovery.query;
               }
+              lastPublishedSelectionHasRemote = false;
+              publishedRemoteToolNames.clear();
               if (seq !== undefined) lastAppliedPublishedSeq = seq;
             }
           }
@@ -580,6 +615,7 @@ export async function runMemoryMcpBootstrap(): Promise<void> {
       clearIdleTimer();
       backend = null;
       backendReady = false;
+      clearRemoteSelectionOnDisconnect();
       if (deterministicFailure) {
         backendFatalError = `memory_mcp_backend_caller_rejected: ${childCallerEnvError ?? 'caller environment rejected'}`;
         notifyWarning(`backend rejected caller environment; automatic restart disabled: ${childCallerEnvError ?? 'caller environment rejected'}`);
