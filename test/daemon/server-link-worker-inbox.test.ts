@@ -463,4 +463,61 @@ describe('server-link-worker durable inbound inbox & authority hygiene', () => {
     await loadWorker(['deck_a']);
     expect(h.posted.filter((e) => e.event === 'message')).toHaveLength(0);
   });
+
+  it('enforces expectedSocketGen at final worker write boundary, delivering on matching socket, dropping across reconnect, and reclaiming drained bytes', async () => {
+    vi.useFakeTimers();
+    try {
+      await loadWorker(['deck_a']);
+      const socket1 = current();
+      socket1.emit('open');
+
+      const open1 = h.posted.find((e) => e.event === 'open');
+      expect(typeof open1?.socketGen).toBe('number');
+      const gen1 = open1!.socketGen as number;
+
+      // Matching connection writes the AGY response onto socket1.
+      const okPayload = JSON.stringify({ type: 'agy.banked_resets.list_response', requestId: 'req-same', ok: true });
+      h.onParentMessage?.({ type: 'send', payload: okPayload, expectedSocketGen: gen1 });
+      expect(socket1.sent).toContain(okPayload);
+
+      // Reconnect: socket1 closes -> worker reconnects -> socket2 opens with gen2 > gen1.
+      socket1.emit('close', 1006, Buffer.from('reconnect'));
+
+      // Even while disconnected (mid-reconnect), stale gen1 drop emits drained bytes without erroring.
+      const closedDropPayload = JSON.stringify({ type: 'agy.banked_resets.consume_response', requestId: 'req-closed', ok: true });
+      const beforeClosedDrop = h.posted.length;
+      h.onParentMessage?.({ type: 'send', payload: closedDropPayload, expectedSocketGen: gen1 });
+      expect(h.posted.slice(beforeClosedDrop)).toContainEqual({
+        event: 'drained',
+        bytes: Buffer.byteLength(closedDropPayload),
+      });
+      expect(h.posted.slice(beforeClosedDrop).some((e) => e.event === 'error')).toBe(false);
+
+      vi.advanceTimersByTime(300);
+      const socket2 = current();
+      expect(socket2).not.toBe(socket1);
+      socket2.emit('open');
+      const open2 = [...h.posted].reverse().find((e) => e.event === 'open');
+      const gen2 = open2!.socketGen as number;
+      expect(gen2).toBeGreaterThan(gen1);
+
+      // Stale gen1 AGY response arriving after socket2 opened MUST be dropped (not sent on socket2) and return drained bytes.
+      const stalePayload = JSON.stringify({ type: 'agy.banked_resets.list_response', requestId: 'req-stale', ok: true });
+      const beforeStaleDrop = h.posted.length;
+      h.onParentMessage?.({ type: 'send', payload: stalePayload, expectedSocketGen: gen1 });
+      expect(socket2.sent).not.toContain(stalePayload);
+      expect(h.posted.slice(beforeStaleDrop)).toContainEqual({
+        event: 'drained',
+        bytes: Buffer.byteLength(stalePayload),
+      });
+      expect(h.posted.slice(beforeStaleDrop).some((e) => e.event === 'error')).toBe(false);
+
+      // Matching gen2 response still delivers on socket2.
+      const freshPayload = JSON.stringify({ type: 'agy.banked_resets.consume_response', requestId: 'req-fresh', ok: true });
+      h.onParentMessage?.({ type: 'send', payload: freshPayload, expectedSocketGen: gen2 });
+      expect(socket2.sent).toContain(freshPayload);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

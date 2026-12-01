@@ -5,6 +5,10 @@ import { join } from 'node:path';
 type Kind = 'open' | 'message' | 'error' | 'close';
 type Listener = (event: Event & { data?: unknown; message?: string; code?: number; reason?: string }) => void;
 export type CoreLanePriority = 'priority' | 'normal';
+export type CoreLaneConnectionToken = {
+  worker: Worker;
+  socketGen: number;
+};
 export type CoreLaneDiagnostic = {
   code: string;
   detail?: string;
@@ -47,6 +51,7 @@ export class CoreLaneSocket {
   private respawnTimer?: ReturnType<typeof setTimeout>;
   private respawnAttempt = 0;
   private workerFailureHandled = false;
+  private activeSocketGen = 0;
   /**
    * Commit requests must survive a worker generation change.  The worker
    * owns the durable inbox, so a commit posted just as that worker exits can
@@ -77,6 +82,7 @@ export class CoreLaneSocket {
     this.worker = worker;
     this.workerFailureHandled = false;
     this.readyState = 0;
+    this.activeSocketGen = 0;
     worker.on('message', (message: {
       event: Kind | 'drained' | 'reconnecting' | 'liveness_timeout' | 'inbound_committed' | 'worker_diagnostic';
       data?: unknown;
@@ -87,6 +93,7 @@ export class CoreLaneSocket {
       bytes?: number;
       inboundId?: string;
       detail?: string;
+      socketGen?: number;
     }) => {
       if (worker !== this.worker) return;
       if (message.event === 'worker_diagnostic') {
@@ -99,9 +106,15 @@ export class CoreLaneSocket {
       if (message.event === 'open') {
         this.readyState = CoreLaneSocket.OPEN;
         this.respawnAttempt = 0;
+        this.activeSocketGen = typeof message.socketGen === 'number' && message.socketGen > 0
+          ? message.socketGen
+          : this.activeSocketGen + 1;
         this.flushPending();
       }
-      if (message.event === 'close') this.readyState = CoreLaneSocket.CLOSED;
+      if (message.event === 'close') {
+        this.readyState = CoreLaneSocket.CLOSED;
+        this.activeSocketGen = 0;
+      }
       if (message.event === 'drained') {
         this.bufferedAmount = Math.max(0, this.bufferedAmount - Number(message.bytes ?? 0));
         return;
@@ -152,6 +165,7 @@ export class CoreLaneSocket {
     if (this.workerFailureHandled || this.stopping || worker !== this.worker) return;
     this.workerFailureHandled = true;
     this.readyState = CoreLaneSocket.CLOSED;
+    this.activeSocketGen = 0;
     const closeEvent = Object.assign(new Event('close'), { code, reason });
     for (const listener of this.listeners.get('close') ?? []) listener(closeEvent);
     if (this.respawnTimer) return;
@@ -181,6 +195,35 @@ export class CoreLaneSocket {
     listeners.add(listener);
   }
 
+  getConnectionToken(): CoreLaneConnectionToken | null {
+    if (this.stopping || this.readyState !== CoreLaneSocket.OPEN || this.activeSocketGen <= 0 || !this.worker) {
+      return null;
+    }
+    return { worker: this.worker, socketGen: this.activeSocketGen };
+  }
+
+  private postOpenSend(payload: string | Uint8Array, priority: CoreLanePriority, expectedSocketGen?: number): void {
+    const bytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.byteLength;
+    const normalLimit = this.maxQueueBytes - this.priorityReserveBytes;
+    const normalCapExceeded = priority === 'normal' && this.bufferedAmount + bytes > normalLimit;
+    if (normalCapExceeded || this.bufferedAmount + bytes > this.maxQueueBytes) {
+      throw new Error(`core lane ${priority} queue is full`);
+    }
+    this.bufferedAmount += bytes;
+    const msg = expectedSocketGen !== undefined
+      ? { type: 'send', payload, expectedSocketGen }
+      : { type: 'send', payload };
+    if (typeof payload === 'string') this.worker.postMessage(msg);
+    else this.worker.postMessage(msg, [payload.buffer as ArrayBuffer]);
+  }
+
+  sendIfSameConnection(token: CoreLaneConnectionToken, payload: string | Uint8Array, priority: CoreLanePriority = 'normal'): boolean {
+    if (this.stopping || this.readyState !== CoreLaneSocket.OPEN) return false;
+    if (this.worker !== token.worker || this.activeSocketGen !== token.socketGen) return false;
+    this.postOpenSend(payload, priority, token.socketGen);
+    return true;
+  }
+
   send(payload: string | Uint8Array, priority: CoreLanePriority = 'normal'): void {
     const bytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.byteLength;
     if (typeof payload !== 'string' && this.readyState !== CoreLaneSocket.OPEN) {
@@ -199,13 +242,7 @@ export class CoreLaneSocket {
       }
       return;
     }
-    const normalCapExceeded = priority === 'normal' && this.bufferedAmount + bytes > normalLimit;
-    if (normalCapExceeded || this.bufferedAmount + bytes > this.maxQueueBytes) {
-      throw new Error(`core lane ${priority} queue is full`);
-    }
-    this.bufferedAmount += bytes;
-    if (typeof payload === 'string') this.worker.postMessage({ type: 'send', payload });
-    else this.worker.postMessage({ type: 'send', payload }, [payload.buffer as ArrayBuffer]);
+    this.postOpenSend(payload, priority);
   }
 
   updateAuthorizedSessions(sessions: readonly string[]): void {

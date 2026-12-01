@@ -79,7 +79,7 @@ import { getDaemonBuildInfo } from './build-info.js';
 import { CLOCK_SYNC_FIELD } from '../../shared/clock-sync.js';
 import { daemonRemoteDesktopCapabilities, refreshDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { incrementCounter } from '../util/metrics.js';
-import { CoreLaneSocket, coreLaneWorkerEnabled } from './core-lane-socket.js';
+import { CoreLaneSocket, coreLaneWorkerEnabled, type CoreLaneConnectionToken } from './core-lane-socket.js';
 import { CORE_LANE_STALL_RESTART_DEFAULT_MS } from '../../shared/core-lane-liveness.js';
 import {
   TIMELINE_DELIVERY_METRICS,
@@ -230,6 +230,7 @@ type DataPlaneSendQueueItem = {
   msgType?: string;
   requestId?: string;
   connectionGeneration?: number;
+  coreLaneToken?: CoreLaneConnectionToken;
   enqueuedAt: number;
   deadlineAt: number;
   estimatedBytes: number;
@@ -614,6 +615,7 @@ export class ServerLink {
   private lastRuntimeLinkStatusWriteAt = 0;
   private connectionGeneration = 0;
   private lastOpenGeneration = 0;
+  private coreLaneConnectionSnapshot: { generation: number; token: CoreLaneConnectionToken } | null = null;
 
   getConnectionGeneration(): number {
     return this.connectionGeneration;
@@ -642,6 +644,7 @@ export class ServerLink {
   connect(): void {
     this.incognitoServerReady = false;
     this.connectionGeneration += 1;
+    this.coreLaneConnectionSnapshot = null;
     this.dropExpiredDataPlaneSendItems(performance.now(), 'connect_replacement');
     // A new authentication attempt replaces all authority learned over the
     // prior socket, even if that socket never delivers a close event.
@@ -742,6 +745,14 @@ export class ServerLink {
         this.dropExpiredDataPlaneSendItems(performance.now(), 'open_generation_advance');
       }
       this.lastOpenGeneration = this.connectionGeneration;
+      if (ws instanceof CoreLaneSocket) {
+        const token = ws.getConnectionToken();
+        this.coreLaneConnectionSnapshot = token
+          ? { generation: this.connectionGeneration, token }
+          : null;
+      } else {
+        this.coreLaneConnectionSnapshot = null;
+      }
       clearConnectTimeout();
       logger.info('ServerLink: connected');
       this.diagnostics.record(STARTUP_DIAGNOSTIC_EVENT.WS_CONNECT_ESTABLISHED, {});
@@ -874,6 +885,7 @@ export class ServerLink {
     eventSocket.addEventListener('error', (event) => {
       if (this.ws !== ws) return; // stale socket — a newer connection already took over
       this.connectionGeneration += 1;
+      this.coreLaneConnectionSnapshot = null;
       this.dropExpiredDataPlaneSendItems(performance.now(), 'socket_error_generation_advance');
       clearConnectTimeout();
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
@@ -971,6 +983,7 @@ export class ServerLink {
       if (this.ws !== ws) return;
       this.incognitoServerReady = false;
       this.connectionGeneration += 1;
+      this.coreLaneConnectionSnapshot = null;
       this.dropExpiredDataPlaneSendItems(performance.now(), 'socket_close_generation_advance');
       clearConnectTimeout();
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
@@ -1009,15 +1022,25 @@ export class ServerLink {
   sendIfSameConnection(expectedGeneration: number, msg: unknown): boolean {
     if (this.connectionGeneration !== expectedGeneration) return false;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    let coreLaneToken: CoreLaneConnectionToken | undefined;
+    if (this.ws instanceof CoreLaneSocket) {
+      if (!this.coreLaneConnectionSnapshot || this.coreLaneConnectionSnapshot.generation !== expectedGeneration) {
+        return false;
+      }
+      coreLaneToken = this.coreLaneConnectionSnapshot.token;
+    }
     if (this.shouldDeferDataPlaneSend(msg)) {
-      if (this.enqueueDataPlaneSend(msg, expectedGeneration)) this.scheduleDataPlaneFlush();
+      if (this.enqueueDataPlaneSend(msg, expectedGeneration, coreLaneToken)) this.scheduleDataPlaneFlush();
       return true;
     }
-    return this.trySend(msg);
+    return this.trySend(msg, coreLaneToken);
   }
 
-  trySend(msg: unknown): boolean {
+  trySend(msg: unknown, expectedCoreLaneToken?: CoreLaneConnectionToken): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (expectedCoreLaneToken !== undefined) {
+        return false;
+      }
       // The worker-owned socket retains a bounded control queue while it is
       // reconnecting. This is the core-lane exception to the historical
       // best-effort drop rule: chat/control receipts must not disappear just
@@ -1064,7 +1087,14 @@ export class ServerLink {
       const outboundQueueBytes = this.dataPlaneSendQueueBytes;
       const outboundQueueAgeMs = this.dataPlaneQueueStartedAt === null ? 0 : sendStart - this.dataPlaneQueueStartedAt;
       if (this.ws instanceof CoreLaneSocket) {
-        this.ws.send(serialized.payload, this.shouldDeferDataPlaneSend(msg) ? 'normal' : 'priority');
+        const priority = this.shouldDeferDataPlaneSend(msg) ? 'normal' : 'priority';
+        if (expectedCoreLaneToken !== undefined) {
+          if (!this.ws.sendIfSameConnection(expectedCoreLaneToken, serialized.payload, priority)) {
+            return false;
+          }
+        } else {
+          this.ws.send(serialized.payload, priority);
+        }
       } else {
         this.ws.send(serialized.payload);
       }
@@ -1174,7 +1204,11 @@ export class ServerLink {
     return classifyServerSendPlane(msgType) === 'data';
   }
 
-  private enqueueDataPlaneSend(msg: unknown, connectionGeneration?: number): boolean {
+  private enqueueDataPlaneSend(
+    msg: unknown,
+    connectionGeneration?: number,
+    coreLaneToken?: CoreLaneConnectionToken,
+  ): boolean {
     const now = performance.now();
     const msgType = messageTypeOf(msg);
     const requestId = requestIdOf(msg);
@@ -1259,6 +1293,7 @@ export class ServerLink {
       msgType,
       requestId,
       ...(connectionGeneration !== undefined ? { connectionGeneration } : {}),
+      ...(coreLaneToken !== undefined ? { coreLaneToken } : {}),
       enqueuedAt: now,
       deadlineAt: now + dataPlaneSendStaleMs,
       estimatedBytes,
@@ -1564,7 +1599,7 @@ export class ServerLink {
         this.scheduleDataPlaneWatermarkRecheck();
         return;
       } else {
-        const ok = this.trySend(item.msg);
+        const ok = this.trySend(item.msg, item.coreLaneToken);
         if (!ok) {
           // trySend failed despite the readyState check (race with close, or
           // a synchronous throw from `ws.send`). Keep the item and back off

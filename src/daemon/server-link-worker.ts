@@ -34,6 +34,8 @@ let reconnectAttempt = 0;
 let mainLagMs = 0;
 let opened = false;
 let closing = false;
+let socketGenSeq = 0;
+let currentOpenSocketGen = 0;
 
 const HEARTBEAT_MS = Math.max(1_000, config.heartbeatMs ?? 5_000);
 const CONNECT_TIMEOUT_MS = Math.max(1_000, config.connectTimeoutMs ?? 15_000);
@@ -235,6 +237,7 @@ function connect(): void {
     if (socket !== current) return;
     clearTimeout(connectTimeout);
     socket = null;
+    currentOpenSocketGen = 0;
     stopSocketTimers();
     const wasOpen = opened;
     opened = false;
@@ -242,9 +245,12 @@ function connect(): void {
     if (!stopping && !closing && (wasOpen || !stopping)) scheduleReconnect(code, reason);
   };
   current.on('open', () => {
+    if (socket !== current) return;
     openedForAttempt = true;
     clearTimeout(connectTimeout);
     opened = true;
+    socketGenSeq += 1;
+    currentOpenSocketGen = socketGenSeq;
     pendingHeartbeats = [];
     lastInboundAt = Date.now();
     lastMainLagSampleAt = lastInboundAt;
@@ -255,7 +261,7 @@ function connect(): void {
       emit({ event: 'error', message: error instanceof Error ? error.message : String(error) });
     }
     heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_MS);
-    emit({ event: 'open' });
+    emit({ event: 'open', socketGen: currentOpenSocketGen });
     // Re-emit after the worker has re-authenticated as well as at startup.
     // This covers a crash after the receipt left the socket but before the
     // parent committed the handoff. Duplicate commandIds are idempotent.
@@ -356,13 +362,21 @@ function connect(): void {
 
 connect();
 
-port.on('message', (command: { type: string; payload?: string | Uint8Array; code?: number; reason?: string; lagMs?: number; bytes?: number; inboundId?: string; sessions?: string[] }) => {
+port.on('message', (command: { type: string; payload?: string | Uint8Array; expectedSocketGen?: number; code?: number; reason?: string; lagMs?: number; bytes?: number; inboundId?: string; sessions?: string[] }) => {
   try {
     if (command.type === 'send') {
       const current = socket;
-      if (!current || current.readyState !== WebSocket.OPEN) throw new Error('core lane socket is not open');
       const payload = typeof command.payload === 'string' ? command.payload : Buffer.from(command.payload ?? []);
       const bytes = typeof payload === 'string' ? Buffer.byteLength(payload) : payload.byteLength;
+      if (typeof command.expectedSocketGen === 'number') {
+        if (command.expectedSocketGen !== currentOpenSocketGen || !current || current.readyState !== WebSocket.OPEN) {
+          // Stale connection generation at the worker's final write boundary: drop
+          // without writing and return drained so CoreLaneSocket reclaims bufferedAmount.
+          emit({ event: 'drained', bytes });
+          return;
+        }
+      }
+      if (!current || current.readyState !== WebSocket.OPEN) throw new Error('core lane socket is not open');
       current.send(payload, () => emit({ event: 'drained', bytes }));
       const now = Date.now();
       if (current.bufferedAmount > SEND_QUEUE_HIGH_WATER_BYTES) sendQueueBlockedAt ??= now;

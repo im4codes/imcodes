@@ -147,4 +147,48 @@ describe('CoreLaneSocket', () => {
     expect(onError).toHaveBeenCalledTimes(1);
     socket.terminate();
   });
+
+  it('binds sendIfSameConnection to worker socketGen, rejects stale/closed sockets without offline queueing, and reclaims bufferedAmount on drain', () => {
+    const socket = new CoreLaneSocket('ws://test');
+    expect(socket.getConnectionToken()).toBeNull();
+
+    (workers[0] as unknown as { emit: (n: string, v: unknown) => void }).emit('message', { event: 'open', socketGen: 1 });
+    const token1 = socket.getConnectionToken();
+    expect(token1).not.toBeNull();
+
+    const agyPayload = JSON.stringify({ type: 'agy.banked_resets.list_response', requestId: 'r-1', ok: true });
+    expect(socket.sendIfSameConnection(token1!, agyPayload, 'priority')).toBe(true);
+    expect(socket.bufferedAmount).toBe(Buffer.byteLength(agyPayload));
+    expect(workers[0].messages).toContainEqual({
+      type: 'send',
+      payload: agyPayload,
+      expectedSocketGen: 1,
+    });
+
+    // Worker write-boundary drain (normal or stale-gen drop) returns bufferedAmount to 0.
+    workers[0].emit('message', { event: 'drained', bytes: Buffer.byteLength(agyPayload) });
+    expect(socket.bufferedAmount).toBe(0);
+
+    // Close invalidates token1 without buffering bound replies into offline pending queues.
+    workers[0].emit('message', { event: 'close', code: 1006, reason: 'reconnect' } as unknown as { event: string });
+    expect(socket.getConnectionToken()).toBeNull();
+    expect(socket.sendIfSameConnection(token1!, agyPayload, 'priority')).toBe(false);
+    expect(socket.bufferedAmount).toBe(0);
+
+    // Reopen on socketGen=2: old token1 MUST still be rejected while new token2 works.
+    (workers[0] as unknown as { emit: (n: string, v: unknown) => void }).emit('message', { event: 'open', socketGen: 2 });
+    const beforeReopenCount = workers[0].messages.length;
+    expect(socket.sendIfSameConnection(token1!, agyPayload, 'priority')).toBe(false);
+    expect(workers[0].messages).toHaveLength(beforeReopenCount);
+
+    const token2 = socket.getConnectionToken();
+    expect(token2?.socketGen).toBe(2);
+    expect(socket.sendIfSameConnection(token2!, agyPayload, 'priority')).toBe(true);
+    expect(workers[0].messages[workers[0].messages.length - 1]).toEqual({
+      type: 'send',
+      payload: agyPayload,
+      expectedSocketGen: 2,
+    });
+    socket.terminate();
+  });
 });
