@@ -18,6 +18,7 @@ import {
   captureBrowserViewportForTest,
   evaluateBrowserExpressionForTest,
   isFastWindowsCoordinatePointerActionForTest,
+  isLinuxSnapBrowserWrapperForTest,
   normalizeBrowserUserAgent,
   normalizeComputerUseErrorForTest,
   normalizeOpenComputerUseParsedResult,
@@ -537,6 +538,40 @@ describe('computer use runner open-computer-use CLI', () => {
       const snapSymlink = join(sysBinDir, 'chromium-snap-link');
       symlinkSync('/usr/bin/snap', snapSymlink);
 
+      // Hermetic in-sandbox executable Snap fixtures that run on both macOS and Linux:
+      // 1) single-hop symlink to an executable named `snap` (even without script markers),
+      // 2) multi-hop relative symlink passing through `snap` to a final binary whose basename is NOT `snap`.
+      const snapBinDir = join(sandbox, 'snap-bin');
+      const realSnapdDir = join(sandbox, 'real-bin');
+      mkdirSync(snapBinDir, { recursive: true });
+      mkdirSync(realSnapdDir, { recursive: true });
+      const standaloneSnapExe = join(realSnapdDir, 'snap');
+      writeFileSync(standaloneSnapExe, Buffer.alloc(40 * 1024, 0x41));
+      chmodSync(standaloneSnapExe, 0o755);
+      const singleHopSnapLink = join(sysBinDir, 'chromium-sandbox-snap-link');
+      symlinkSync(standaloneSnapExe, singleHopSnapLink);
+
+      const renamedSnapdTarget = join(realSnapdDir, 'renamed-snapd-bin');
+      writeFileSync(renamedSnapdTarget, Buffer.alloc(40 * 1024, 0x42));
+      chmodSync(renamedSnapdTarget, 0o755);
+      const intermediateSnapHop = join(snapBinDir, 'snap');
+      symlinkSync('../real-bin/renamed-snapd-bin', intermediateSnapHop);
+      const chainedSnapLink = join(sysBinDir, 'chromium-chained-snap-link');
+      symlinkSync('../snap-bin/snap', chainedSnapLink);
+
+      // Non-Snap browser reached via symlink (`opt/google/chrome/chrome`) must remain usable.
+      const realChromeDir = join(sandbox, 'opt', 'google', 'chrome');
+      mkdirSync(realChromeDir, { recursive: true });
+      const realChromeExe = join(realChromeDir, 'chrome');
+      writeFileSync(realChromeExe, '#!/bin/sh\nexit 0\n');
+      chmodSync(realChromeExe, 0o755);
+      const symlinkedRealChrome = join(sysBinDir, 'google-chrome-link');
+      symlinkSync('../opt/google/chrome/chrome', symlinkedRealChrome);
+
+      // Dangling symlink must be rejected cleanly without blocking fallback.
+      const danglingChrome = join(sysBinDir, 'dangling-chrome');
+      symlinkSync(join(sandbox, 'missing-chrome'), danglingChrome);
+
       const noSystem = {
         platform: 'linux' as const,
         homeDir: join(sandbox, 'dev-home'),
@@ -646,7 +681,9 @@ describe('computer use runner open-computer-use CLI', () => {
         env: { XDG_CACHE_HOME: './rel-xdg' },
       })).resolves.toBe(realpathSync(rev1243Legacy));
 
-      // 3. Invalid system browser candidates (Snap wrapper, snap symlink, non-executable, directory) must NOT block Playwright fallback.
+      // 3. Invalid system browser candidates (Snap wrapper, host/sandbox snap symlinks, chained snap symlink, non-executable, directory, dangling) must NOT block Playwright fallback.
+      await expect(isLinuxSnapBrowserWrapperForTest(singleHopSnapLink)).resolves.toBe(true);
+      await expect(isLinuxSnapBrowserWrapperForTest(chainedSnapLink)).resolves.toBe(true);
       await expect(firstExistingBrowserForTest({}, {
         ...noSystem,
         whichCommand: async (cmd) => {
@@ -654,11 +691,19 @@ describe('computer use runner open-computer-use CLI', () => {
           if (cmd === 'google-chrome-stable') return dirAsBrowser;
           if (cmd === 'chromium-browser') return snapWrapper;
           if (cmd === 'chromium') return snapSymlink;
+          if (cmd === 'microsoft-edge') return chainedSnapLink;
+          if (cmd === 'microsoft-edge-stable') return danglingChrome;
           return null;
         },
       })).resolves.toBe(realpathSync(rev1243Legacy));
 
-      // 4. Real non-Snap native system browser wins over Playwright fallback.
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'chromium' ? singleHopSnapLink : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      // 4. Real non-Snap native system browser (direct or symlinked) wins over Playwright fallback.
+      await expect(isLinuxSnapBrowserWrapperForTest(symlinkedRealChrome)).resolves.toBe(false);
       await expect(firstExistingBrowserForTest({}, {
         ...noSystem,
         whichCommand: async (cmd) => {
@@ -667,6 +712,45 @@ describe('computer use runner open-computer-use CLI', () => {
           return null;
         },
       })).resolves.toBe(validNativeChrome);
+
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => {
+          if (cmd === 'chromium-browser') return chainedSnapLink;
+          if (cmd === 'google-chrome') return symlinkedRealChrome;
+          return null;
+        },
+      })).resolves.toBe(symlinkedRealChrome);
+
+      // 5. Boundary checks for Snap symlink detector: loops, deep chains (>16 hops), and non-Snap names terminate cleanly.
+      const loopA = join(sysBinDir, 'loop-a');
+      const loopB = join(sysBinDir, 'loop-b');
+      symlinkSync('loop-b', loopA);
+      symlinkSync('loop-a', loopB);
+      await expect(isLinuxSnapBrowserWrapperForTest(loopA)).resolves.toBe(false);
+      await expect(firstExistingBrowserForTest({}, {
+        ...noSystem,
+        whichCommand: async (cmd) => (cmd === 'google-chrome' ? loopA : null),
+      })).resolves.toBe(realpathSync(rev1243Legacy));
+
+      const chainDir = join(sandbox, 'deep-chain');
+      mkdirSync(chainDir, { recursive: true });
+      let prevTarget = realChromeExe;
+      for (let i = 18; i >= 1; i -= 1) {
+        const hop = join(chainDir, `hop-${i}`);
+        symlinkSync(prevTarget, hop);
+        prevTarget = hop;
+      }
+      await expect(isLinuxSnapBrowserWrapperForTest(prevTarget)).resolves.toBe(false);
+
+      for (const nonSnapName of ['chrome', 'google-chrome', 'chromium', 'msedge']) {
+        const aliasPath = join(sysBinDir, `alias-${nonSnapName}`);
+        const targetPath = join(realChromeDir, nonSnapName);
+        writeFileSync(targetPath, '#!/bin/sh\nexit 0\n');
+        chmodSync(targetPath, 0o755);
+        symlinkSync(targetPath, aliasPath);
+        await expect(isLinuxSnapBrowserWrapperForTest(aliasPath)).resolves.toBe(false);
+      }
 
       // 5. Explicit executablePath / IMCODES_BROWSER_EXE and channel filtering stay preserved.
       await expect(firstExistingBrowserForTest({ executablePath: '/opt/custom/chrome' }, {

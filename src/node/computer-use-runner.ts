@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { constants as fsConstants, realpathSync } from 'node:fs';
-import { access, lstat, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
+import { access, lstat, mkdtemp, open, readdir, readlink, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 as pathWin32 } from 'node:path';
@@ -1567,6 +1567,10 @@ export async function firstExistingBrowserForTest(args: Record<string, unknown>,
   return firstExistingBrowser(args, deps);
 }
 
+export async function isLinuxSnapBrowserWrapperForTest(candidate: string): Promise<boolean> {
+  return isLinuxSnapBrowserWrapper(candidate);
+}
+
 function browserExecutableCandidates(
   args: Record<string, unknown>,
   platform: BrowserPlatform = process.platform,
@@ -1623,25 +1627,49 @@ const SNAP_WRAPPER_MARKERS = [
   'transitional package',
 ] as const;
 
+const MAX_SNAP_SYMLINK_HOPS = 16;
+
+function matchesSnapPath(candidatePath: string): boolean {
+  return (
+    candidatePath.startsWith('/snap/')
+    || candidatePath.startsWith('/var/lib/snapd/snap/')
+    || candidatePath === '/usr/bin/snap'
+    || basename(candidatePath) === 'snap'
+  );
+}
+
 async function isLinuxSnapBrowserWrapper(candidate: string): Promise<boolean> {
   const normalized = candidate.trim();
   if (!normalized) return true;
-  if (
-    normalized.startsWith('/snap/')
-    || normalized.startsWith('/var/lib/snapd/snap/')
-    || normalized === '/usr/bin/snap'
-  ) {
-    return true;
+  if (matchesSnapPath(normalized)) return true;
+
+  let current = resolve(normalized);
+  const visited = new Set<string>([current]);
+  for (let hop = 0; hop < MAX_SNAP_SYMLINK_HOPS; hop += 1) {
+    if (matchesSnapPath(current)) return true;
+    let linkInfo;
+    try {
+      linkInfo = await lstat(current);
+    } catch {
+      break;
+    }
+    if (!linkInfo.isSymbolicLink()) break;
+    let rawTarget: string;
+    try {
+      rawTarget = await readlink(current);
+    } catch {
+      break;
+    }
+    const next = resolve(dirname(current), rawTarget);
+    if (matchesSnapPath(next)) return true;
+    if (visited.has(next)) break;
+    visited.add(next);
+    current = next;
   }
-  const resolved = await realpath(normalized).catch(() => normalized);
-  if (
-    resolved.startsWith('/snap/')
-    || resolved.startsWith('/var/lib/snapd/snap/')
-    || resolved === '/usr/bin/snap'
-    || basename(resolved) === 'snap'
-  ) {
-    return true;
-  }
+
+  const resolved = await realpath(normalized).catch(() => current);
+  if (matchesSnapPath(resolved)) return true;
+
   try {
     const info = await stat(normalized);
     if (!info.isFile() || info.size > 32 * 1024) return false;
