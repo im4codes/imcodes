@@ -1639,7 +1639,14 @@ describe('task mode open-state persistence', () => {
         { id: 'srv-2', name: 'Host 2', online: true },
       ],
       brains: [makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' })],
-      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_initial_filtered' })],
+      tasks: [
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_initial_filtered',
+          scheduling: { dependsOn: ['tsk_dep_same'], dependencyTitles: { tsk_dep_same: 'Same ACL Dep' } },
+        }),
+      ],
       stats: {
         h24: { completedCount: 4, avgDurationMs: 10_000 },
         h48: { completedCount: 4, avgDurationMs: 10_000 },
@@ -1686,11 +1693,15 @@ describe('task mode open-state persistence', () => {
       },
     });
 
-    // Unconfirmed same-ACL initial WS snapshot preserves HTTP fallback and does NOT replace filtered stats!
+    // Unconfirmed same-ACL initial WS snapshot preserves HTTP fallback, scheduling, and filtered stats!
     expect(aborted[0]).toBe(false);
     expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-2']);
     expect(store.getState().stats?.h24.completedCount).toBe(4);
     expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_initial_filtered']);
+    expect(store.getState().tasks[0]?.scheduling).toEqual({
+      dependsOn: ['tsk_dep_same'],
+      dependencyTitles: { tsk_dep_same: 'Same ACL Dep' },
+    });
 
     // HTTP fallback arrives AFTER initial WS snapshot -> delivers authoritative filtered tasks, servers, and stats!
     resolvers[0]!(new Response(JSON.stringify({
@@ -1775,7 +1786,29 @@ describe('task mode open-state persistence', () => {
         makeBrain({ serverId: 'srv-2', sessionName: 'deck_b', accessScope: 'server_share', shareRole: 'participant' }),
       ],
       tasks: [
-        makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' }),
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_kept',
+          scheduling: {
+            dependsOn: ['tsk_dep_a', 'tsk_dep_b'],
+            dependencyTitles: { tsk_dep_a: 'Alpha Dep', tsk_dep_b: 'Beta Secret Dep' },
+            completedDepIds: ['tsk_dep_b'],
+            note: 'Waiting on deps',
+          },
+        }),
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_omitted_from_acl_snap',
+          scheduling: {
+            manual: true,
+            dependsOn: ['tsk_dep_b'],
+            dependencyTitles: { tsk_dep_b: 'Beta Secret Dep' },
+            completedDepIds: ['tsk_dep_b'],
+            note: 'Manual wait preserved',
+          },
+        }),
         makeTask({ serverId: 'srv-2', brainSession: 'deck_b', taskId: 'tsk_srv2_revoked', accessScope: 'server_share', shareRole: 'participant' }),
       ],
       stats: {
@@ -1821,7 +1854,19 @@ describe('task mode open-state persistence', () => {
         makeBrain({ serverId: 'srv-1', sessionName: 'deck_a' }),
         makeBrain({ serverId: 'srv-muted-proj', sessionName: 'deck_allowed', accessScope: 'session_share', shareRole: 'participant' }),
       ],
-      tasks: [makeTask({ serverId: 'srv-1', brainSession: 'deck_a', taskId: 'tsk_kept' })],
+      tasks: [
+        makeTask({
+          serverId: 'srv-1',
+          brainSession: 'deck_a',
+          taskId: 'tsk_kept',
+          scheduling: {
+            dependsOn: ['tsk_dep_a'],
+            dependencyTitles: { tsk_dep_a: 'Alpha Dep' },
+            hiddenDependencyCount: 1,
+            note: 'Waiting on deps',
+          },
+        }),
+      ],
       stats: {
         h24: { completedCount: 77, avgDurationMs: 77_000 },
         h48: { completedCount: 77, avgDurationMs: 77_000 },
@@ -1830,11 +1875,24 @@ describe('task mode open-state persistence', () => {
       },
     });
 
-    // Substantive ACL change resets stale stats to null, revokes srv-2 + task, aborts pre-revocation HTTP, and triggers fresh HTTP refetch!
+    // Substantive ACL change resets stale stats to null, revokes srv-2 + task, aborts pre-revocation HTTP,
+    // replaces still-visible task scheduling with projected deps (or sanitizes omitted task scheduling),
+    // and triggers fresh HTTP refetch!
     expect(aborted[1]).toBe(true);
     expect(store.getState().stats).toBeNull();
     expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-muted-proj']);
-    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_kept']);
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_kept', 'tsk_omitted_from_acl_snap']);
+    expect(store.getState().tasks.find((t) => t.taskId === 'tsk_kept')?.scheduling).toEqual({
+      dependsOn: ['tsk_dep_a'],
+      dependencyTitles: { tsk_dep_a: 'Alpha Dep' },
+      hiddenDependencyCount: 1,
+      note: 'Waiting on deps',
+    });
+    expect(store.getState().tasks.find((t) => t.taskId === 'tsk_omitted_from_acl_snap')?.scheduling).toEqual({
+      manual: true,
+      hiddenDependencyCount: 1,
+      note: 'Manual wait preserved',
+    });
     await vi.waitFor(() => expect(httpUrls.length).toBe(3));
 
     // Stale pre-revocation HTTP #1 arrives late with srv-2, tsk_srv2_revoked, and stats=10 -> MUST NOT restore!
@@ -1862,7 +1920,8 @@ describe('task mode open-state persistence', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(store.getState().stats).toBeNull();
     expect(store.getState().servers.map((s) => s.id)).toEqual(['srv-1', 'srv-muted-proj']);
-    expect(store.getState().tasks.map((t) => t.taskId)).toEqual(['tsk_kept']);
+    expect(store.getState().tasks.map((t) => t.taskId).sort()).toEqual(['tsk_kept', 'tsk_omitted_from_acl_snap']);
+    expect(store.getState().tasks.find((t) => t.taskId === 'tsk_kept')?.scheduling?.dependencyTitles).toEqual({ tsk_dep_a: 'Alpha Dep' });
 
     // Authoritative refetched HTTP #2 resolves -> applies clean narrowed stats & mute-independent allowedBrainSessions
     resolvers[2]!(new Response(JSON.stringify({

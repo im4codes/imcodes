@@ -14,6 +14,7 @@ import {
   type GlobalTaskBrainTextEvent,
   type GlobalTaskCompletionStats,
   type GlobalTaskNotificationEvent,
+  type GlobalTaskSchedulingSummary,
   type GlobalTaskServerFrame,
   type GlobalTaskServerSummary,
   type GlobalTaskShareRole,
@@ -415,6 +416,26 @@ function buildSnapshotAclSignature(
     );
   }
   return parts.join('||');
+}
+
+function sanitizeSchedulingOnAclNarrowing(
+  orig: GlobalTaskSchedulingSummary | undefined,
+): GlobalTaskSchedulingSummary | undefined {
+  if (!orig) return undefined;
+  const hiddenCount = Math.max(
+    orig.hiddenDependencyCount ?? 0,
+    orig.dependsOn?.length ?? 0,
+    Object.keys(orig.dependencyTitles ?? {}).length,
+  );
+  const sanitized: GlobalTaskSchedulingSummary = {
+    ...(orig.manual !== undefined ? { manual: orig.manual } : {}),
+    ...(hiddenCount > 0 ? { hiddenDependencyCount: hiddenCount } : {}),
+    ...(orig.note ? { note: orig.note } : {}),
+  };
+  if (!sanitized.manual && !sanitized.hiddenDependencyCount && !sanitized.note) {
+    return undefined;
+  }
+  return sanitized;
 }
 
 export interface GlobalTaskJumpContext {
@@ -1797,6 +1818,16 @@ export class GlobalTaskModeStore {
       return true;
     };
 
+    const incomingAclSig = buildSnapshotAclSignature(snapshot, mutedSet);
+    const aclChanged = this.lastAcceptedAclSignature !== null && incomingAclSig !== this.lastAcceptedAclSignature;
+
+    const snapshotTaskByKey = new Map<string, GlobalTaskSummaryRow>();
+    if (aclChanged) {
+      for (const st of snapshot.tasks ?? []) {
+        snapshotTaskByKey.set(taskKey(st.serverId, st.taskId), st);
+      }
+    }
+
     const nextBrains = this.state.brains
       .filter((b) => isAllowedExistingSession(b.serverId, b.sessionName))
       .map((b) => {
@@ -1817,15 +1848,31 @@ export class GlobalTaskModeStore {
     const nextTasks = this.state.tasks
       .filter((t) => isAllowedExistingSession(t.serverId, t.brainSession))
       .map((t) => {
+        const snapTask = aclChanged ? snapshotTaskByKey.get(taskKey(t.serverId, t.taskId)) : undefined;
         const snapBrain = snapshotBrainsByKey.get(brainKey(t.serverId, t.brainSession));
         const srv = allowedServerById.get(t.serverId)!;
-        const effectiveRole = snapBrain?.shareRole ?? srv.sessionRoles?.[t.brainSession] ?? srv.shareRole;
+        const effectiveRole = snapTask?.shareRole ?? snapBrain?.shareRole ?? srv.sessionRoles?.[t.brainSession] ?? srv.shareRole;
+        const effectiveScope = snapTask?.accessScope ?? snapBrain?.accessScope ?? srv.accessScope;
+        if (!aclChanged) {
+          return {
+            ...t,
+            serverName: srv.name,
+            serverOnline: srv.online,
+            ...(effectiveRole ? { shareRole: effectiveRole } : {}),
+            ...(effectiveScope ? { accessScope: effectiveScope } : {}),
+          };
+        }
+        const { scheduling: _oldScheduling, ...restTask } = t;
+        const nextScheduling = snapTask
+          ? snapTask.scheduling
+          : sanitizeSchedulingOnAclNarrowing(t.scheduling);
         return {
-          ...t,
+          ...restTask,
           serverName: srv.name,
           serverOnline: srv.online,
           ...(effectiveRole ? { shareRole: effectiveRole } : {}),
-          ...(snapBrain?.accessScope ? { accessScope: snapBrain.accessScope } : srv.accessScope ? { accessScope: srv.accessScope } : {}),
+          ...(effectiveScope ? { accessScope: effectiveScope } : {}),
+          ...(nextScheduling ? { scheduling: nextScheduling } : {}),
         };
       });
 
@@ -1850,8 +1897,6 @@ export class GlobalTaskModeStore {
     }
     this.brainTextOrder = nextBrainTextOrder;
 
-    const incomingAclSig = buildSnapshotAclSignature(snapshot, mutedSet);
-    const aclChanged = this.lastAcceptedAclSignature !== null && incomingAclSig !== this.lastAcceptedAclSignature;
     this.lastAcceptedAclSignature = incomingAclSig;
     if (aclChanged) {
       this.aclRevision += 1;
