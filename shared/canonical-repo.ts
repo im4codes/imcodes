@@ -28,20 +28,22 @@ const DEFAULT_PROTOCOL_PORTS: Record<'http' | 'https' | 'ssh', string> = {
   ssh: '22',
 };
 
-const CANONICAL_HOST_PATTERN = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+const CANONICAL_HOST_PATTERN = /^(?:\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 const KNOWN_PUBLIC_GIT_HOSTS = new Set(['github.com', 'gitlab.com']);
 
 function stripGitSuffix(value: string): string {
   return value.toLowerCase().endsWith('.git') ? value.slice(0, -4) : value;
 }
 
-function isValidBracketedIpv6Host(host: string): boolean {
-  if (!host.startsWith('[') || !host.endsWith(']')) return false;
+function canonicalizeBracketedIpv6Host(host: string): string | null {
+  if (!host.startsWith('[') || !host.endsWith(']')) return null;
   try {
     const parsed = new URL(`http://${host}`);
-    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')
+      ? parsed.hostname.toLowerCase()
+      : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -143,7 +145,7 @@ export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
   }
 
   // SCP-style SSH remote: [user@]host:owner[/subgroup]/repo[.git]
-  const bracketScpMatch = value.match(/^(?:([^@/\s]+)@)?(\[[0-9a-fA-F:]+\]):([^\s]+?)$/);
+  const bracketScpMatch = value.match(/^(?:([^@/\s]+)@)?(\[[0-9a-fA-F:.]+\]):([^\s]+?)$/);
   const plainUserScpMatch = !bracketScpMatch
     ? value.match(/^([^@/\s]+)@([^:/\s]+):([^\s]+?)$/)
     : null;
@@ -157,7 +159,7 @@ export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
     : plainUserScpMatch
       ? plainUserScpMatch[1]!.trim()
       : undefined;
-  const hostname = (bracketScpMatch
+  const rawHostname = (bracketScpMatch
     ? bracketScpMatch[2]
     : plainUserScpMatch
       ? plainUserScpMatch[2]
@@ -170,13 +172,16 @@ export function parseRemoteTarget(url: string): ParsedRemoteTarget | null {
   if (rawPath.startsWith('/')) return null;
   // Do not misclassify canonical keys with explicit ports (e.g. git.corp.com:8443/team/repo or [::1]:2224/team/repo)
   // as userless SCP aliases.
-  if (!username && /^\d{1,5}\//.test(rawPath)) return null;
-  if (bracketScpMatch && !isValidBracketedIpv6Host(hostname)) return null;
+  if (!username && /^\d+\//.test(rawPath)) return null;
+  const hostname = bracketScpMatch
+    ? canonicalizeBracketedIpv6Host(rawHostname)
+    : rawHostname;
+  if (!hostname) return null;
   const parts = rawPath.split('/').filter(Boolean);
   if (parts.length < 2) return null;
   const owner = parts.slice(0, -1).join('/');
   const repo = stripGitSuffix(parts[parts.length - 1]!);
-  if (!hostname || !owner || !repo) return null;
+  if (!owner || !repo) return null;
   return {
     kind: 'scp',
     protocol: 'ssh',
@@ -200,21 +205,27 @@ export function parseCanonicalRepositoryKey(key: string): CanonicalParts | null 
   const trimmed = key.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
   // Never misclassify raw scheme URLs or SCP remotes (e.g. git@host:org/sub/repo or git@[::1]:org/repo) as canonical keys.
-  if (trimmed.includes('://') || /^[^/\s]+@(?:\[[0-9a-fA-F:]+\]|[^:/\s]+):/.test(trimmed)) return null;
+  if (trimmed.includes('://') || /^[^/\s]+@(?:\[[0-9a-fA-F:.]+\]|[^:/\s]+):/.test(trimmed)) return null;
   const segments = trimmed.split('/');
   if (segments.length < 3 || segments.some((segment) => segment.length === 0)) return null;
   const rawHost = segments[0]!;
   if (!CANONICAL_HOST_PATTERN.test(rawHost)) return null;
-  if (rawHost.startsWith('[') && !isValidBracketedIpv6Host(stripHostPort(rawHost))) return null;
   const hostPortIdx = rawHost.startsWith('[')
     ? (rawHost.indexOf(']:') !== -1 ? rawHost.indexOf(']:') + 1 : -1)
     : rawHost.lastIndexOf(':');
-  if (hostPortIdx !== -1 && !isValidNetworkPort(rawHost.slice(hostPortIdx + 1))) return null;
+  const explicitPort = hostPortIdx !== -1 ? rawHost.slice(hostPortIdx + 1).trim() : '';
+  if (hostPortIdx !== -1 && !isValidNetworkPort(explicitPort)) return null;
+  let normalizedHost = rawHost.trim().toLowerCase();
+  if (rawHost.startsWith('[')) {
+    const canonicalIpv6 = canonicalizeBracketedIpv6Host(stripHostPort(rawHost));
+    if (!canonicalIpv6) return null;
+    normalizedHost = explicitPort ? `${canonicalIpv6}:${explicitPort}` : canonicalIpv6;
+  }
   const repoSegment = segments[segments.length - 1]!;
   if (repoSegment.toLowerCase().endsWith('.git') || repoSegment.includes('@') || repoSegment.includes(':')) return null;
   if (segments.slice(1, -1).some((seg) => seg.includes('@') || seg.includes(':'))) return null;
   return {
-    host: rawHost.trim().toLowerCase(),
+    host: normalizedHost,
     owner: segments.slice(1, -1).join('/').trim().toLowerCase(),
     repo: repoSegment.trim().toLowerCase(),
   };
@@ -226,11 +237,8 @@ export function formatCanonicalRepositoryKey(parts: CanonicalParts): string {
 
 function parseKnownCanonicalRepositoryParts(trimmed: string): CanonicalParts | null {
   const remote = parseRemoteTarget(trimmed);
-  const parts = remote ?? parseCanonicalRepositoryKey(stripGitSuffix(trimmed));
-  if (!parts) return null;
-  // Verify the formatted key against parseCanonicalRepositoryKey so invalid hosts/colons/@
-  // inside parsed remote segments are rejected consistently and every result round-trips to itself.
-  return parseCanonicalRepositoryKey(formatCanonicalRepositoryKey(parts));
+  if (remote) return remote;
+  return parseCanonicalRepositoryKey(stripGitSuffix(trimmed));
 }
 
 /**
@@ -241,16 +249,20 @@ export function parseAndNormalizeCanonicalRepoId(raw: string): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) return null;
-  const verified = parseKnownCanonicalRepositoryParts(trimmed);
+  const parts = parseKnownCanonicalRepositoryParts(trimmed);
+  if (!parts) return null;
+  // Enforce strict canonical key validity only here so normalizeCanonicalRepoId preserves
+  // baseline remote-first formatting for any legacy callers.
+  const verified = parseCanonicalRepositoryKey(formatCanonicalRepositoryKey(parts));
   return verified ? formatCanonicalRepositoryKey(verified) : null;
 }
 
 export function normalizeCanonicalRepoId(raw: string | undefined): string | undefined {
   const value = raw?.trim();
   if (!value) return undefined;
-  const parsed = parseKnownCanonicalRepositoryParts(value);
-  if (parsed) {
-    return formatCanonicalRepositoryKey(parsed);
+  const parts = parseKnownCanonicalRepositoryParts(value);
+  if (parts) {
+    return formatCanonicalRepositoryKey(parts);
   }
   return stripGitSuffix(value.toLowerCase()).replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
 }

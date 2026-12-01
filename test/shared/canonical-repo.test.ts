@@ -23,8 +23,17 @@ describe('canonical repository ID parsing and normalization', () => {
       ['https://gitlab.corp.com/org/team/sub/repo.git', 'gitlab.corp.com/org/team/sub/repo'],
       ['git@gitlab.corp.com:org/team/sub/repo.git', 'gitlab.corp.com/org/team/sub/repo'],
       ['https://[::1]/acme/repo.git', '[::1]/acme/repo'],
+      ['ssh://git@[2001:0db8::1]:22/acme/repo.git', '[2001:db8::1]/acme/repo'],
+      ['git@[2001:0db8::1]:acme/repo.git', '[2001:db8::1]/acme/repo'],
+      ['[2001:0db8::1]:acme/repo.git', '[2001:db8::1]/acme/repo'],
+      ['[2001:0db8::1]/acme/repo', '[2001:db8::1]/acme/repo'],
       ['ssh://git@[2001:db8::1]:2224/acme/repo.git', '[2001:db8::1]:2224/acme/repo'],
       ['[2001:db8::1]:2224/acme/repo', '[2001:db8::1]:2224/acme/repo'],
+      ['ssh://git@[::ffff:192.0.2.1]:22/acme/repo.git', '[::ffff:c000:201]/acme/repo'],
+      ['git@[::ffff:192.0.2.1]:acme/repo.git', '[::ffff:c000:201]/acme/repo'],
+      ['[::ffff:192.0.2.1]/acme/repo', '[::ffff:c000:201]/acme/repo'],
+      ['ssh://git@[::ffff:192.0.2.1]:2224/acme/repo.git', '[::ffff:c000:201]:2224/acme/repo'],
+      ['[::ffff:192.0.2.1]:2224/acme/repo', '[::ffff:c000:201]:2224/acme/repo'],
       ['git@[2001:db8::1]:acme/repo.git', '[2001:db8::1]/acme/repo'],
       ['[2001:db8::1]:org/repo.git', '[2001:db8::1]/org/repo'],
       ['[2001:db8::1]:Org/Repo.GIT', '[2001:db8::1]/org/repo'],
@@ -66,6 +75,9 @@ describe('canonical repository ID parsing and normalization', () => {
       '[2001:db8::1]:99999/org/repo',
       'git@example.com:org/repo:extra',
       'https://example.com/org/repo:extra',
+      'https://git.example.org/company/api.git.git',
+      'git@[::ffff:999.0.2.1]:acme/repo.git',
+      '[::ffff:999.0.2.1]/acme/repo',
     ]) {
       expect(parseAndNormalizeCanonicalRepoId(invalid)).toBeNull();
     }
@@ -73,9 +85,13 @@ describe('canonical repository ID parsing and normalization', () => {
     expect(parseAndNormalizeCanonicalRepoId(undefined as unknown as string)).toBeNull();
   });
 
-  it('preserves normalizeCanonicalRepoId legacy fallback while sharing strict parsing', () => {
+  it('preserves normalizeCanonicalRepoId baseline remote formatting and fallback while sharing IPv6 canonicalization', () => {
     expect(normalizeCanonicalRepoId('https://github.com/Acme/Api.git')).toBe('github.com/acme/api');
+    expect(normalizeCanonicalRepoId('https://git.example.org/company/api.git.git')).toBe('git.example.org/company/api.git');
     expect(normalizeCanonicalRepoId('[2001:db8::1]:org/repo.git')).toBe('[2001:db8::1]/org/repo');
+    expect(normalizeCanonicalRepoId('git@[2001:0db8::1]:acme/repo.git')).toBe('[2001:db8::1]/acme/repo');
+    expect(normalizeCanonicalRepoId('git@[::ffff:192.0.2.1]:acme/repo.git')).toBe('[::ffff:c000:201]/acme/repo');
+    expect(normalizeCanonicalRepoId('[::ffff:192.0.2.1]/acme/repo')).toBe('[::ffff:c000:201]/acme/repo');
     expect(normalizeCanonicalRepoId('custom-local-project')).toBe('custom-local-project');
     expect(normalizeCanonicalRepoId('   ')).toBeUndefined();
   });
