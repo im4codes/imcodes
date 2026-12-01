@@ -2737,6 +2737,38 @@ describe('WsClient', () => {
     });
   });
 
+  describe('agy banked resets', () => {
+    it('sends agy.banked_resets.list, consume, and set_opt_in messages', async () => {
+      const client = await connectClient();
+      lastWs!.send.mockClear();
+
+      client.setAgyBankedResetsOptIn(true);
+      expect(JSON.parse(lastWs!.send.mock.calls[0]![0] as string)).toEqual({
+        type: 'agy.banked_resets.set_opt_in',
+        enabled: true,
+      });
+
+      client.listAgyBankedResets('agy-req-1');
+      expect(JSON.parse(lastWs!.send.mock.calls[1]![0] as string)).toEqual({
+        type: 'agy.banked_resets.list',
+        requestId: 'agy-req-1',
+      });
+
+      client.consumeAgyBankedReset('agy-req-2', 'rst_1', 'idem-agy-1');
+      expect(JSON.parse(lastWs!.send.mock.calls[2]![0] as string)).toEqual({
+        type: 'agy.banked_resets.consume',
+        requestId: 'agy-req-2',
+        creditId: 'rst_1',
+        idempotencyKey: 'idem-agy-1',
+      });
+
+      lastWs!.send.mockClear();
+      client.consumeAgyBankedReset('agy-req-3', '', 'idem-x');
+      client.consumeAgyBankedReset('agy-req-4', 'rst_1', '');
+      expect(lastWs!.send).not.toHaveBeenCalled();
+    });
+  });
+
   describe('beginOwnedDataRequest disconnect resilience', () => {
     it('does not poison ownedDataRequests when called while disconnected before socket open', async () => {
       vi.useFakeTimers();

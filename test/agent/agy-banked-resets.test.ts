@@ -1,0 +1,380 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AGY_BANKED_RESETS_ERROR,
+  AGY_BANKED_RESETS_INELIGIBLE_REASON,
+  agyBankedResetToCreditItem,
+  normalizeAgyBankedResets,
+} from '../../shared/agy-banked-resets.js';
+import { parseAgyBankedResetsFromPayload, parseAgyUsageBankedResetsJson } from '../../shared/agy-usage.js';
+import {
+  __resetAgyBankedResetsState,
+  AGY_CLAIM_BANKED_RESET_URL,
+  AGY_RETRIEVE_QUOTA_SUMMARY_URL,
+  claimAgyBankedReset,
+  isAgyBankedResetsOptedIn,
+  listAgyBankedResets,
+  parseAgyCredentialBlob,
+  readAgyAccessToken,
+  setAgyBankedResetsOptIn,
+  type AgyBankedResetsDeps,
+} from '../../src/agent/agy-banked-resets.js';
+import logger from '../../src/util/logger.js';
+
+const FAKE_ACCESS_CRED = 'ya29.fake_secret_token_never_leak';
+const FAKE_FRESH_CRED = 'ya29.fake_fresh_token_after_probe';
+const ENCODED_B64_JSON = `go-keyring-base64:${Buffer.from(
+  JSON.stringify({ access_token: FAKE_ACCESS_CRED, expiry: new Date(Date.now() + 3600_000).toISOString() }),
+  'utf8',
+).toString('base64')}`;
+
+describe('shared banked_resets parsers', () => {
+  it('parses both snake_case and camelCase RetrieveUserQuotaSummary / /usage banked_resets', () => {
+    const rawSnake = JSON.stringify({
+      command: {
+        name: 'usage',
+        data: {
+          banked_resets: [
+            {
+              reset_id: 'rst_1',
+              display_label: 'Gemini Weekly Reset',
+              expire_time: '2026-12-15T00:00:00Z',
+              claimable: true,
+              ineligible_reason: 'BANKED_QUOTA_RESET_INELIGIBLE_REASON_UNSPECIFIED',
+              remaining_count: 2,
+              bucket_ids: ['gemini-weekly', 'gemini-weekly', 'gemini-5h'],
+            },
+            {
+              reset_id: 'rst_2',
+              display_label: 'Below Threshold Card',
+              expire_time: '2026-12-20T00:00:00Z',
+              claimable: false,
+              ineligible_reason: 'USAGE_BELOW_THRESHOLD',
+              remaining_count: 1,
+              bucket_ids: ['3p-weekly'],
+            },
+          ],
+        },
+      },
+    });
+
+    const parsedSnake = parseAgyUsageBankedResetsJson(`noisy debug line\n${rawSnake}`);
+    expect(parsedSnake).toEqual([
+      {
+        resetId: 'rst_1',
+        displayLabel: 'Gemini Weekly Reset',
+        expireTime: '2026-12-15T00:00:00Z',
+        claimable: true,
+        remainingCount: 2,
+        bucketIds: ['gemini-weekly', 'gemini-5h'],
+      },
+      {
+        resetId: 'rst_2',
+        displayLabel: 'Below Threshold Card',
+        expireTime: '2026-12-20T00:00:00Z',
+        claimable: false,
+        ineligibleReason: AGY_BANKED_RESETS_INELIGIBLE_REASON.USAGE_BELOW_THRESHOLD,
+        remainingCount: 1,
+        bucketIds: ['3p-weekly'],
+      },
+    ]);
+
+    const camel = parseAgyBankedResetsFromPayload({
+      bankedResets: [
+        {
+          resetId: 'rst_camel',
+          displayLabel: 'Camel Case Card',
+          expireTime: { seconds: '1798000000' },
+          claimable: false,
+          ineligibleReason: 'FUTURE_UNKNOWN_REASON',
+          remainingCount: 3,
+          bucketIds: [],
+        },
+      ],
+    });
+    expect(camel).toEqual([
+      {
+        resetId: 'rst_camel',
+        displayLabel: 'Camel Case Card',
+        expireTime: '1798000000',
+        claimable: false,
+        ineligibleReason: 'FUTURE_UNKNOWN_REASON',
+        remainingCount: 3,
+        bucketIds: [],
+      },
+    ]);
+
+    expect(parseAgyUsageBankedResetsJson(JSON.stringify({ command: { data: { groups: [] } } }))).toBeUndefined();
+    expect(parseAgyUsageBankedResetsJson(JSON.stringify({ command: { data: { banked_resets: [] } } }))).toEqual([]);
+    expect(normalizeAgyBankedResets([{ display_label: 'Missing ID' }])).toEqual([]);
+    expect(agyBankedResetToCreditItem(camel![0]!)).toMatchObject({
+      id: 'rst_camel',
+      status: 'ineligible',
+      remainingCount: 3,
+      claimable: false,
+      ineligibleReason: 'FUTURE_UNKNOWN_REASON',
+    });
+  });
+});
+
+describe('parseAgyCredentialBlob', () => {
+  it('decodes go-keyring-base64 JSON, plain JSON, raw tokens, and Go zero-expiry timestamps', () => {
+    expect(parseAgyCredentialBlob(ENCODED_B64_JSON)).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+    expect(parseAgyCredentialBlob(JSON.stringify({ accessToken: FAKE_ACCESS_CRED, expiresAt: '0001-01-01T00:00:00Z' }))).toEqual({
+      accessToken: FAKE_ACCESS_CRED,
+      expired: false,
+    });
+    expect(parseAgyCredentialBlob(JSON.stringify({ access_token: FAKE_ACCESS_CRED, expiry: new Date(Date.now() - 60_000).toISOString() }))).toEqual({
+      accessToken: FAKE_ACCESS_CRED,
+      expired: true,
+    });
+    expect(parseAgyCredentialBlob(FAKE_ACCESS_CRED)).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+    expect(parseAgyCredentialBlob('short')).toBeNull();
+  });
+});
+
+describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & claim', () => {
+  beforeEach(() => {
+    __resetAgyBankedResetsState();
+    vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    __resetAgyBankedResetsState();
+  });
+
+  it('never touches OS keyring or credential files when optedIn !== true (darwin/linux/win32)', async () => {
+    const execFile = vi.fn();
+    const readTextFile = vi.fn();
+    const fetchFn = vi.fn();
+
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      const token = await readAgyAccessToken({ platform, execFile, readTextFile, appDataDir: '/home/dev/.gemini/antigravity-cli' });
+      expect(token).toBeUndefined();
+      const claimRes = await claimAgyBankedReset(
+        { creditId: 'rst_1', idempotencyKey: 'idem-1' },
+        { platform, execFile, readTextFile, fetchFn: fetchFn as unknown as typeof fetch },
+      );
+      expect(claimRes).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
+    }
+    expect(execFile).not.toHaveBeenCalled();
+    expect(readTextFile).not.toHaveBeenCalled();
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('returns /usage banked_resets with authRequired=true while opted out without hitting Keychain', async () => {
+    const execFile = vi.fn();
+    const list = await listAgyBankedResets({
+      execFile,
+      peekCachedUsage: () => ({
+        quotaMeta: { groups: [] },
+        bankedResets: [{
+          resetId: 'rst_cached',
+          displayLabel: 'Cached Reset',
+          claimable: true,
+          remainingCount: 2,
+          bucketIds: ['gemini-weekly'],
+        }],
+      }),
+    });
+    expect(execFile).not.toHaveBeenCalled();
+    expect(list).toEqual({
+      ok: true,
+      list: {
+        optedIn: false,
+        authRequired: true,
+        availableCount: 2,
+        resets: [{
+          resetId: 'rst_cached',
+          displayLabel: 'Cached Reset',
+          claimable: true,
+          remainingCount: 2,
+          bucketIds: ['gemini-weekly'],
+        }],
+      },
+    });
+  });
+
+  it('reads OS keyring across darwin, linux (+ file fallback), and win32 when opted in', async () => {
+    setAgyBankedResetsOptIn(true);
+
+    const darwinExec = vi.fn(async () => ({ stdout: `${ENCODED_B64_JSON}\n`, stderr: '' }));
+    expect(await readAgyAccessToken({ platform: 'darwin', execFile: darwinExec })).toEqual({
+      accessToken: FAKE_ACCESS_CRED,
+      expired: false,
+    });
+    expect(darwinExec).toHaveBeenCalledWith(
+      'security',
+      ['find-generic-password', '-s', 'gemini', '-a', 'antigravity', '-w'],
+      expect.objectContaining({ timeout: 3000 }),
+    );
+
+    const linuxExecMissing = vi.fn(async () => { throw new Error('secret-tool not found'); });
+    const readTextFile = vi.fn(async (p: string) => {
+      if (p === '/home/dev/.gemini/antigravity-cli/oauth_creds.json') {
+        return JSON.stringify({ access_token: FAKE_ACCESS_CRED });
+      }
+      throw new Error('ENOENT');
+    });
+    expect(await readAgyAccessToken({
+      platform: 'linux',
+      execFile: linuxExecMissing,
+      readTextFile,
+      appDataDir: '/home/dev/.gemini/antigravity-cli',
+    })).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+    expect(linuxExecMissing).toHaveBeenCalledWith(
+      'secret-tool',
+      ['lookup', 'service', 'gemini', 'account', 'antigravity'],
+      expect.objectContaining({ timeout: 3000 }),
+    );
+
+    const winExec = vi.fn(async () => ({ stdout: `${ENCODED_B64_JSON}\r\n`, stderr: '' }));
+    expect(await readAgyAccessToken({ platform: 'win32', execFile: winExec })).toEqual({
+      accessToken: FAKE_ACCESS_CRED,
+      expired: false,
+    });
+    expect(winExec).toHaveBeenCalledWith(
+      'powershell.exe',
+      expect.arrayContaining(['-NoProfile', '-NonInteractive', '-EncodedCommand']),
+      expect.objectContaining({ timeout: 4000, windowsHide: true }),
+    );
+
+    setAgyBankedResetsOptIn(false);
+    expect(isAgyBankedResetsOptedIn()).toBe(false);
+  });
+
+  it('retries retrieveUserQuotaSummary & claimBankedQuotaReset once via /usage probe on 401 keeping request_id and never leaks secrets', async () => {
+    setAgyBankedResetsOptIn(true);
+    let currentToken = FAKE_ACCESS_CRED;
+    const execFile = vi.fn(async () => ({
+      stdout: JSON.stringify({ access_token: currentToken, expiry: new Date(Date.now() + 3600_000).toISOString() }),
+      stderr: '',
+    }));
+    const readTextFile = vi.fn(async (p: string) => {
+      if (p.endsWith('default_project_id.txt')) return 'proj-test-123\n';
+      throw new Error('ENOENT');
+    });
+    const probeUsage = vi.fn(async () => {
+      currentToken = FAKE_FRESH_CRED;
+      return null;
+    });
+    const refreshQuota = vi.fn(async () => null);
+    const fetchFn = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (String(url) === AGY_CLAIM_BANKED_RESET_URL) {
+        if (headers.Authorization === `Bearer ${FAKE_ACCESS_CRED}`) {
+          return { ok: false, status: 401, text: async () => 'unauthorized' } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }
+      if (String(url) === AGY_RETRIEVE_QUOTA_SUMMARY_URL) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            banked_resets: [{ reset_id: 'rst_live', display_label: 'Live Reset', claimable: true, remaining_count: 1, bucket_ids: ['gemini-weekly'] }],
+          }),
+        } as Response;
+      }
+      throw new Error(`unexpected url ${String(url)}`);
+    });
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+    const deps: AgyBankedResetsDeps = {
+      platform: 'darwin',
+      execFile,
+      readTextFile,
+      probeUsage,
+      refreshQuota,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      appDataDir: '/Users/dev/.gemini/antigravity-cli',
+      env: {},
+    };
+
+    const listRes = await listAgyBankedResets(deps);
+    expect(listRes).toEqual({
+      ok: true,
+      list: {
+        optedIn: true,
+        authRequired: false,
+        availableCount: 1,
+        resets: [{
+          resetId: 'rst_live',
+          displayLabel: 'Live Reset',
+          claimable: true,
+          remainingCount: 1,
+          bucketIds: ['gemini-weekly'],
+        }],
+      },
+    });
+    expect(JSON.stringify(listRes)).not.toContain(FAKE_ACCESS_CRED);
+
+    const claimRes = await claimAgyBankedReset({ creditId: 'rst_live', idempotencyKey: 'idem-keep-same' }, deps);
+    expect(claimRes).toEqual({ ok: true, outcome: 'reset' });
+    expect(probeUsage).toHaveBeenCalledTimes(1);
+    expect(refreshQuota).toHaveBeenCalledTimes(1);
+
+    const claimCalls = fetchFn.mock.calls.filter(([u]) => String(u) === AGY_CLAIM_BANKED_RESET_URL);
+    expect(claimCalls).toHaveLength(2);
+    expect(JSON.parse(claimCalls[0]![1]!.body as string)).toEqual({
+      project: 'proj-test-123',
+      reset_id: 'rst_live',
+      request_id: 'idem-keep-same',
+    });
+    expect(JSON.parse(claimCalls[1]![1]!.body as string)).toEqual({
+      project: 'proj-test-123',
+      reset_id: 'rst_live',
+      request_id: 'idem-keep-same',
+    });
+    expect((claimCalls[1]![1]!.headers as Record<string, string>).Authorization).toBe(`Bearer ${FAKE_FRESH_CRED}`);
+
+    for (const call of warnSpy.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain(FAKE_ACCESS_CRED);
+      expect(JSON.stringify(call)).not.toContain(FAKE_FRESH_CRED);
+    }
+  });
+
+  it('maps claim outcomes (already_redeemed, ineligible, timeout) and sanitizes errors', async () => {
+    setAgyBankedResetsOptIn(true);
+    const depsBase: AgyBankedResetsDeps = {
+      platform: 'darwin',
+      execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+      readTextFile: vi.fn(async () => 'proj-1'),
+      probeUsage: vi.fn(async () => null),
+      refreshQuota: vi.fn(async () => null),
+      appDataDir: '/Users/dev/.gemini/antigravity-cli',
+      env: {},
+    };
+
+    expect(await claimAgyBankedReset({ creditId: '', idempotencyKey: 'x' }, depsBase)).toEqual({
+      ok: false,
+      error: AGY_BANKED_RESETS_ERROR.INVALID_PARAMS,
+    });
+
+    const res409 = await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-1' },
+      { ...depsBase, fetchFn: vi.fn(async () => ({ ok: false, status: 409, text: async () => 'ALREADY_EXISTS' })) as unknown as typeof fetch },
+    );
+    expect(res409).toEqual({ ok: true, outcome: 'already_redeemed' });
+
+    const resIneligible = await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-2' },
+      { ...depsBase, fetchFn: vi.fn(async () => ({ ok: false, status: 400, text: async () => 'USAGE_BELOW_THRESHOLD' })) as unknown as typeof fetch },
+    );
+    expect(resIneligible).toEqual({ ok: true, outcome: 'ineligible' });
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined as never);
+    const resTimeout = await claimAgyBankedReset(
+      { creditId: 'rst_1', idempotencyKey: 'idem-3' },
+      {
+        ...depsBase,
+        fetchFn: vi.fn(async () => {
+          const e = new Error(`Bearer ${FAKE_ACCESS_CRED} timed out`);
+          e.name = 'TimeoutError';
+          throw e;
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(resTimeout).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.TIMEOUT });
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(FAKE_ACCESS_CRED);
+  });
+});

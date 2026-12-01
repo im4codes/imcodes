@@ -16,7 +16,9 @@ import { CAPACITY_RETRY_ACTIVITY_DETAIL_PREFIX } from '@shared/capacity-retry.js
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
 import { PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
+import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CodexResetCredits } from './CodexResetCredits.js';
+import { AgyResetCredits } from './AgyResetCredits.js';
 import { CodexCreditBalance } from './CodexCreditBalance.js';
 import type { WsClient } from '../ws-client.js';
 import type { ExecutionCloneLaunchState } from '../hooks/useExecutionCloneLaunch.js';
@@ -260,8 +262,9 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   const providerQuotaTitle = isGroupedQuota
     ? formatProviderQuotaTitle(quotaMeta, now)
     : undefined;
-  // Reset credits are a codex-account feature (accrued via ChatGPT auth).
+  // Reset credits are a codex-account or AGY-account feature.
   const isCodexSession = agentType === 'codex' || agentType === 'codex-sdk';
+  const isAgySession = agentType === AGY_SDK_PROVIDER_ID || agentType === 'agy';
   const executionCloneFeedbackText = useMemo(() => {
     const feedback = runExecutionClonesFeedback;
     if (!feedback || feedback.phase === 'idle') return null;
@@ -306,10 +309,13 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
           )}
         </div>
       )}
-      {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession) && (
+      {(providerQuotaText || showWeeklyAuthPrompt || isCodexSession || isAgySession) && (
         <div class="session-usage-codex-row">
           {isCodexSession && wsClient && (
             <CodexResetCredits wsClient={wsClient} connected={connected !== false} />
+          )}
+          {isAgySession && wsClient && (
+            <AgyResetCredits wsClient={wsClient} connected={connected !== false} />
           )}
           {isCodexSession && wsClient && codexCreditsBalance != null && (
             <CodexCreditBalance

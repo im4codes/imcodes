@@ -12,6 +12,8 @@
  * the same pool.
  */
 
+import type { ResetCreditItem } from './reset-credits.js';
+
 /** Web ↔ daemon messages for listing / consuming codex reset credits. */
 export const CODEX_RESET_CREDITS_MSG = {
   /** Web → daemon: request the current reset-credit list. */
@@ -28,16 +30,7 @@ export type CodexResetCreditsMsgType =
   typeof CODEX_RESET_CREDITS_MSG[keyof typeof CODEX_RESET_CREDITS_MSG];
 
 /** One available (or historical) reset credit. Non-secret — safe to send to web. */
-export interface CodexResetCredit {
-  id: string;
-  /** e.g. 'available' | 'redeemed' | 'expired'. */
-  status: string;
-  /** ISO-8601 timestamps as reported by the backend (may be undefined). */
-  grantedAt?: string;
-  expiresAt?: string;
-  title?: string;
-  description?: string;
-}
+export type CodexResetCredit = ResetCreditItem;
 
 export interface CodexResetCreditsList {
   credits: CodexResetCredit[];

@@ -389,6 +389,7 @@ import { useSyncedPreference } from './hooks/useSyncedPreference.js';
 import { appendMissingServerOrder, normalizePinnedServers, sameOrderIds, toggleServerPin, sortServersByPreference } from './server-order.js';
 import { parseString, parseBooleanish, usePref } from './hooks/usePref.js';
 import { CLAUDE_WEEKLY_QUOTA_PREF_KEY } from '@shared/claude-quota.js';
+import { AGY_BANKED_RESETS_PREF_KEY } from '@shared/agy-banked-resets.js';
 import type { SharedActorEnvelope } from '@shared/tab-sharing.js';
 import { isP2pMemberEligibleSession } from '@shared/p2p-modes.js';
 import { PREF_KEY_DEFAULT_SHELL, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from './constants/prefs.js';
@@ -6668,6 +6669,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!connected || !weeklyQuotaOptIn.loaded) return;
     wsRef.current?.setClaudeWeeklyQuotaOptIn(weeklyQuotaOptIn.value === true);
   }, [connected, weeklyQuotaOptIn.loaded, weeklyQuotaOptIn.value, selectedServerId]);
+
+  // AGY banked quota resets Keychain/credential opt-in (per-user pref → all servers).
+  const agyBankedResetsOptIn = usePref<boolean>(AGY_BANKED_RESETS_PREF_KEY, { parse: parseBooleanish });
+  useEffect(() => {
+    if (!connected || !agyBankedResetsOptIn.loaded) return;
+    wsRef.current?.setAgyBankedResetsOptIn?.(agyBankedResetsOptIn.value === true);
+  }, [connected, agyBankedResetsOptIn.loaded, agyBankedResetsOptIn.value, selectedServerId]);
   const subSessionParentSignature = useMemo(
     () => p2pSubSessionParentSignature(subSessions),
     [subSessions],

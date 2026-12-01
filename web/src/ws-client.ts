@@ -30,6 +30,7 @@ import { FS_GENERIC_ERROR_CODES } from '@shared/fs-error-codes.js';
 import { FS_WRITE_MAX_BYTES, FS_WRITE_OUTBOUND_WS_MAX_BYTES } from '@shared/fs-write-limits.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { CLAUDE_QUOTA_MSG } from '@shared/claude-quota.js';
+import { AGY_BANKED_RESETS_MSG, type AgyBankedReset, type AgyClaimOutcome } from '@shared/agy-banked-resets.js';
 import { CODEX_RESET_CREDITS_MSG, type CodexResetCredit, type CodexConsumeOutcome } from '@shared/codex-reset-credits.js';
 import { CODEX_CREDIT_HISTORY_MSG, type CodexCreditSnapshot } from '@shared/codex-credit-history.js';
 import type {
@@ -303,6 +304,8 @@ export type ServerMessage =
   | { type: typeof CC_PRESET_MSG.DISCOVER_MODELS_RESPONSE; requestId?: string; presetName: string; ok: boolean; preset?: CcPreset; presets?: CcPreset[]; version?: string; models?: CcPresetModelInfo[]; endpoint?: string; error?: string }
   | { type: typeof CODEX_RESET_CREDITS_MSG.LIST_RESPONSE; requestId?: string; ok: boolean; credits?: CodexResetCredit[]; availableCount?: number; error?: string }
   | { type: typeof CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE; requestId?: string; ok: boolean; outcome?: CodexConsumeOutcome; error?: string }
+  | { type: typeof AGY_BANKED_RESETS_MSG.LIST_RESPONSE; requestId?: string; ok: boolean; resets?: AgyBankedReset[]; availableCount?: number; optedIn?: boolean; authRequired?: boolean; error?: string }
+  | { type: typeof AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE; requestId?: string; ok: boolean; outcome?: AgyClaimOutcome; error?: string }
   | { type: typeof CODEX_CREDIT_HISTORY_MSG.RESPONSE; requestId?: string; ok: boolean; snapshots?: CodexCreditSnapshot[]; error?: string }
   | SessionGroupCloneEvent
   | FsGitDiffResponse
@@ -1380,6 +1383,18 @@ export class WsClient {
     this.send({ type: CODEX_RESET_CREDITS_MSG.CONSUME, requestId, idempotencyKey });
   }
 
+  /** Request the AGY account's banked quota reset list. */
+  listAgyBankedResets(requestId: string): void {
+    if (!requestId) return;
+    this.send({ type: AGY_BANKED_RESETS_MSG.LIST, requestId });
+  }
+
+  /** Claim one AGY banked quota reset. `idempotencyKey` should be a fresh UUID. */
+  consumeAgyBankedReset(requestId: string, creditId: string, idempotencyKey: string): void {
+    if (!requestId || !creditId || !idempotencyKey) return;
+    this.send({ type: AGY_BANKED_RESETS_MSG.CONSUME, requestId, creditId, idempotencyKey });
+  }
+
   /** Request the codex account's recorded pay-as-you-go credit-balance history. */
   requestCodexCreditHistory(requestId: string, limit?: number): void {
     if (!requestId) return;
@@ -1520,6 +1535,12 @@ export class WsClient {
   setClaudeWeeklyQuotaOptIn(enabled: boolean): void {
     if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     this.send({ type: CLAUDE_QUOTA_MSG.SET_OPT_IN, enabled });
+  }
+
+  /** Authorize (or revoke) reading local AGY Keychain/credentials for banked quota resets. */
+  setAgyBankedResetsOptIn(enabled: boolean): void {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.send({ type: AGY_BANKED_RESETS_MSG.SET_OPT_IN, enabled });
   }
 
   async cloneSessionGroup(payload: Omit<SessionGroupCloneRequest, 'type'>): Promise<void> {

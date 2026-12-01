@@ -227,6 +227,7 @@ import { getLastAgyQuotaActivityAt, recordAgyQuotaActivity, refreshAgyQuotaMetad
 import { getLastGrokQuotaActivityAt, recordGrokQuotaActivity, refreshGrokQuotaMetadata } from '../agent/grok-usage-quota.js';
 import { getLastMuseQuotaActivityAt, recordMuseQuotaActivity, refreshMuseQuotaMetadata } from '../agent/muse-usage-quota.js';
 import { CLAUDE_QUOTA_MSG } from '../../shared/claude-quota.js';
+import { AGY_BANKED_RESETS_MSG } from '../../shared/agy-banked-resets.js';
 import { CODEX_RESET_CREDITS_MSG } from '../../shared/codex-reset-credits.js';
 import { CODEX_CREDIT_HISTORY_MSG, type CodexCreditSnapshot } from '../../shared/codex-credit-history.js';
 import { buildHermesRuntimeFactsPrompt, HERMES_AGENT_PROVIDER_ID, type HermesPresetRouteSnapshot } from '../../shared/hermes-agent.js';
@@ -234,6 +235,7 @@ import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../shared/agy-agen
 import { PROVIDER_ERROR_CODES } from '../agent/transport-provider.js';
 import { refreshCodexQuotaMetadataForSessions } from './codex-quota-refresh.js';
 import { fetchCodexResetCredits, consumeCodexResetCredit } from '../agent/codex-reset-credits.js';
+import { setAgyBankedResetsOptIn, listAgyBankedResets, claimAgyBankedReset } from '../agent/agy-banked-resets.js';
 import { supervisionAutomation } from './supervision-automation.js';
 import { refreshSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { syncSessionIdentitiesForCommand } from './session-identity-sync.js';
@@ -2627,6 +2629,17 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       // weekly (7d) quota. Off by default; gates the /api/oauth/usage pull.
       setClaudeUsageQuotaOptIn(cmd.enabled === true);
       break;
+    case AGY_BANKED_RESETS_MSG.SET_OPT_IN:
+      // User authorized (or revoked) reading local AGY OS keyring/credentials
+      // for listing & claiming banked quota resets. Off by default.
+      setAgyBankedResetsOptIn(cmd.enabled === true);
+      break;
+    case AGY_BANKED_RESETS_MSG.LIST:
+      void handleAgyBankedResetsList(cmd, serverLink);
+      break;
+    case AGY_BANKED_RESETS_MSG.CONSUME:
+      void handleAgyBankedResetsConsume(cmd, serverLink);
+      break;
     case CODEX_RESET_CREDITS_MSG.LIST:
       void handleCodexResetCreditsList(cmd, serverLink);
       break;
@@ -3268,6 +3281,34 @@ async function handleCodexResetCreditsConsume(cmd: Record<string, unknown>, serv
   serverLink?.send(result.ok
     ? { type: CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE, requestId, ok: true, outcome: result.outcome }
     : { type: CODEX_RESET_CREDITS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error });
+}
+
+async function handleAgyBankedResetsList(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  const result = await listAgyBankedResets();
+  if (!requestId) return;
+  serverLink?.send(result.ok
+    ? {
+        type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE,
+        requestId,
+        ok: true,
+        resets: result.list.resets,
+        availableCount: result.list.availableCount,
+        optedIn: result.list.optedIn,
+        ...(result.list.authRequired !== undefined ? { authRequired: result.list.authRequired } : {}),
+      }
+    : { type: AGY_BANKED_RESETS_MSG.LIST_RESPONSE, requestId, ok: false, error: result.error });
+}
+
+async function handleAgyBankedResetsConsume(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  const creditId = typeof cmd.creditId === 'string' ? cmd.creditId : '';
+  const idempotencyKey = typeof cmd.idempotencyKey === 'string' ? cmd.idempotencyKey : '';
+  const result = await claimAgyBankedReset({ creditId, idempotencyKey });
+  if (!requestId) return;
+  serverLink?.send(result.ok
+    ? { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: true, outcome: result.outcome }
+    : { type: AGY_BANKED_RESETS_MSG.CONSUME_RESPONSE, requestId, ok: false, error: result.error });
 }
 
 /**

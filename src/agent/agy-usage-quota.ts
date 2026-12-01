@@ -20,7 +20,9 @@ import {
   AGY_USAGE_TIER_TO_GROUP_LABEL,
   AGY_USAGE_WINDOW_LABEL,
   AGY_USAGE_WINDOW_MINS,
+  parseAgyUsageBankedResetsJson,
 } from '../../shared/agy-usage.js';
+import type { AgyBankedReset } from '../../shared/agy-banked-resets.js';
 import {
   AGY_CLI_PATH_ENV,
 } from '../../shared/agy-agent.js';
@@ -30,9 +32,12 @@ import { execFileOffMain } from '../util/exec-helper.js';
 import { imcodesStateDir, imcodesStatePath } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
 
+export { parseAgyUsageBankedResetsJson };
+
 export interface AgyUsageQuota {
   quotaLabel?: string;
   quotaMeta: ProviderQuotaMeta;
+  bankedResets?: AgyBankedReset[];
 }
 
 export type AgyUsageExecFn = (
@@ -525,9 +530,14 @@ export async function fetchAgyUsageQuota(
     try {
       const stdout = await executeProbe(execFn, binaryPath);
       const quotaMeta = parseAgyUsageOutput(stdout);
+      const bankedResets = parseAgyUsageBankedResetsJson(stdout);
       if (quotaMeta) {
         const quotaLabel = formatProviderQuotaLabel(quotaMeta);
-        const value: AgyUsageQuota = { quotaMeta, ...(quotaLabel ? { quotaLabel } : {}) };
+        const value: AgyUsageQuota = {
+          quotaMeta,
+          ...(quotaLabel ? { quotaLabel } : {}),
+          ...(bankedResets !== undefined ? { bankedResets } : {}),
+        };
         cache = { at: Date.now(), value };
         persistCache(cache);
         lastFailureAt = 0;

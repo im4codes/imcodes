@@ -650,4 +650,32 @@ process.stdout.write(${JSON.stringify(SAMPLE_JSON)});
     };
     expect(capturedEnv).toEqual({ BROWSER: 'false', NO_BROWSER: '1' });
   });
+
+  it('captures banked_resets on fetchAgyUsageQuota when present and omits it when absent', async () => {
+    const withoutResets = await fetchAgyUsageQuota({
+      forceRefresh: true,
+      execFn: vi.fn(async () => ({ stdout: SAMPLE_JSON, stderr: '' })),
+    });
+    expect(withoutResets?.bankedResets).toBeUndefined();
+
+    const parsedSample = JSON.parse(SAMPLE_JSON) as Record<string, any>;
+    parsedSample.command.data.banked_resets = [{
+      reset_id: 'rst_usage_1',
+      display_label: 'Gemini Reset',
+      claimable: true,
+      remaining_count: 1,
+      bucket_ids: ['gemini-weekly'],
+    }];
+    const withResets = await fetchAgyUsageQuota({
+      forceRefresh: true,
+      execFn: vi.fn(async () => ({ stdout: JSON.stringify(parsedSample), stderr: '' })),
+    });
+    expect(withResets?.bankedResets).toEqual([{
+      resetId: 'rst_usage_1',
+      displayLabel: 'Gemini Reset',
+      claimable: true,
+      remainingCount: 1,
+      bucketIds: ['gemini-weekly'],
+    }]);
+  });
 });
