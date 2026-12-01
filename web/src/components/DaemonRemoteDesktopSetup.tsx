@@ -19,6 +19,7 @@ import {
   installMachineRemoteDesktopWorker,
   listAvailableExecutables,
   requestMachineRemoteDesktopPermissions,
+  setMachineExecEnabled,
   setMachineHostServer,
   type ControlledNodeArtifactSelection,
   type ControlledNodeOs,
@@ -109,7 +110,7 @@ export function DaemonRemoteDesktopSetup({
     && !machine.hostServerId
   ));
 
-  const [busy, setBusy] = useState<'link' | 'unlink' | 'install' | 'permission' | null>(null);
+  const [busy, setBusy] = useState<'link' | 'unlink' | 'install' | 'permission' | 'exec' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState('');
   const [targets, setTargets] = useState<ControlledNodeArtifactSelection[]>([]);
@@ -274,6 +275,37 @@ export function DaemonRemoteDesktopSetup({
         </>
       );
     }
+    const upgrading = node.upgradeStatus === 'upgrading' || node.workerRefresh?.phase === 'started';
+    if (!node.online) {
+      return (
+        <p class="daemon-rd-setup-note" role={upgrading ? 'status' : undefined}>
+          {t(upgrading ? 'remote_desktop.setup_node_upgrading' : 'remote_desktop.setup_node_offline')}
+        </p>
+      );
+    }
+    if (!node.execEnabled) {
+      if (machineAccessRole(node) !== 'owner') {
+        return <p class="daemon-rd-setup-note">{t('remote_desktop.setup_node_exec_disabled_shared')}</p>;
+      }
+      return (
+        <>
+          <p class="daemon-rd-setup-note">{t('remote_desktop.setup_node_exec_disabled')}</p>
+          <button
+            type="button"
+            class="daemon-rd-setup-primary"
+            disabled={busy !== null}
+            onClick={() => void run(
+              'exec',
+              () => setMachineExecEnabled(node.serverId, true),
+              () => t('remote_desktop.setup_enable_exec_failed'),
+            )}
+          >{busy === 'exec' ? t('remote_desktop.setup_enabling_exec') : t('remote_desktop.setup_enable_exec')}</button>
+        </>
+      );
+    }
+    if (upgrading) {
+      return <p class="daemon-rd-setup-note" role="status">{t('remote_desktop.setup_node_upgrading')}</p>;
+    }
     if (canInstallRemoteDesktopWorker(node)) {
       return (
         <button
@@ -288,11 +320,7 @@ export function DaemonRemoteDesktopSetup({
         >{busy === 'install' ? t('remote_desktop.installing') : t('remote_desktop.install_worker')}</button>
       );
     }
-    return (
-      <p class="daemon-rd-setup-note">{node.online
-        ? t('remote_desktop.setup_node_unavailable')
-        : t('remote_desktop.setup_node_offline')}</p>
-    );
+    return <p class="daemon-rd-setup-note">{t('remote_desktop.setup_node_unavailable')}</p>;
   };
 
   const title = t('remote_desktop.setup_title', { server: serverName || serverId });

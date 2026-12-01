@@ -66,6 +66,7 @@ describe('controlled-node nodeId generation', () => {
     expect(queries.every(({ sql }) => sql.includes('ON CONFLICT (node_id)') && sql.includes('DO NOTHING'))).toBe(true);
     expect(queries.map(({ params }) => params.at(-1))).toEqual(['1000000000', '1000000001', '1000000002']);
     expect(queries.every(({ params }) => params[0] === 'internal-high-entropy-id')).toBe(true);
+    expect(queries[0]!.sql).toMatch(/VALUES \(\$1, \$2, \$3, \$4, 'offline', \$5, 'controlled', true,/i);
   });
 
   it('persists the Desk verbatim and never invents one', async () => {
@@ -119,6 +120,13 @@ describe('controlled-node nodeId generation', () => {
     expect(sql).toContain("ref_name ~ '^[1-9][0-9]{9}$'");
     expect(sql).toContain("md5(controlled.id || ':' || attempt::text)");
     expect(sql).not.toMatch(/hostname\s*\|\||os\s*\|\|/i);
+  });
+
+  it('migration 130 sets servers.exec_enabled default true without updating existing rows or server_shares', async () => {
+    const sql = await readFile(new URL('../src/db/migrations/130_controlled_node_exec_default_enabled.sql', import.meta.url), 'utf8');
+    expect(sql).toContain('ALTER TABLE servers ALTER COLUMN exec_enabled SET DEFAULT true;');
+    expect(sql).not.toMatch(/UPDATE\s+servers/i);
+    expect(sql).not.toMatch(/ALTER\s+TABLE\s+server_shares/i);
   });
 });
 

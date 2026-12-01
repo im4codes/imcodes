@@ -6351,6 +6351,11 @@ html.native-ios-mac .chat-dl-btn {
   background: rgba(13, 148, 136, 0.1);
   color: #5eead4;
 }
+.controlled-nodes-status.upgrading {
+  border-color: rgba(251, 191, 36, 0.28);
+  background: rgba(217, 119, 6, 0.14);
+  color: #fcd34d;
+}
 .controlled-nodes-machine-meta {
   display: flex;
   align-items: center;

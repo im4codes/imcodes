@@ -73,11 +73,14 @@ export function MobileRemoteDesktopMenuList({ onSelect }: MobileRemoteDesktopMen
           {visible.map((machine) => {
             const selectable = canOpenRemoteDesktopMachine(machine);
             const statusSymbol = machine.online ? '●' : '○';
-            const disabledReason = !machine.online
-              ? t('controlled_nodes.offline', { defaultValue: 'Offline' })
-              : !machine.execEnabled
-                ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
-                : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
+            const isUpgradingRestart = !machine.online && (machine.upgradeStatus === 'upgrading' || machine.workerRefresh?.phase === 'started');
+            const disabledReason = isUpgradingRestart
+              ? t('controlled_nodes.status_upgrading', { defaultValue: 'Updating / Restarting…' })
+              : !machine.online
+                ? t('controlled_nodes.offline', { defaultValue: 'Offline' })
+                : !machine.execEnabled
+                  ? t('controlled_nodes.exec_off', { defaultValue: 'Exec disabled' })
+                  : t('mobile_menu.remote_unavailable', { defaultValue: 'Remote desktop unavailable' });
             const buttonTitle = selectable
               ? t('mobile_menu.remote_connect_label', {
                   name: machine.displayName,

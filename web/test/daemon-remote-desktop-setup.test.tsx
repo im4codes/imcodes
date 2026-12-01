@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, render } from '@testing-library/preact';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_LOGIN_SCREEN_STATE } from '@shared/remote-desktop-login-screen.js';
 
@@ -17,16 +17,22 @@ vi.mock('../src/api.js', () => ({
   createControlledNodeInstallCommand: vi.fn(),
 }));
 
+const { setMachineExecEnabledMock } = vi.hoisted(() => ({
+  setMachineExecEnabledMock: vi.fn(async () => undefined),
+}));
+
 vi.mock('../src/api/machines.js', () => ({
   artifactSelectionKey: (t: { os: string; arch: string }) => `${t.os}:${t.arch}`,
   buildControlledNodeDownloadTargets: () => [],
   installMachineRemoteDesktopWorker: vi.fn(async () => undefined),
   listAvailableExecutables: vi.fn(async () => ({ items: [] })),
   requestMachineRemoteDesktopPermissions: vi.fn(async () => undefined),
+  setMachineExecEnabled: setMachineExecEnabledMock,
   setMachineHostServer: vi.fn(async () => undefined),
 }));
 
 import { DaemonRemoteDesktopSetup } from '../src/components/DaemonRemoteDesktopSetup.js';
+import type { MachineListItem } from '../src/api/machines.js';
 
 describe('DaemonRemoteDesktopSetup follow-up polling', () => {
   beforeEach(() => {
@@ -62,5 +68,100 @@ describe('DaemonRemoteDesktopSetup follow-up polling', () => {
     // Bounded at 300 reads (900s) without running forever.
     vi.advanceTimersByTime(720_000);
     expect(onChanged).toHaveBeenCalledTimes(300);
+  });
+});
+
+function linkedNode(over: Partial<MachineListItem> = {}): MachineListItem {
+  return {
+    serverId: 'node-1',
+    refName: 'ref-1',
+    displayName: 'Host Box',
+    os: 'linux',
+    online: true,
+    execEnabled: false,
+    accessRole: 'owner',
+    hostServerId: 'srv-1',
+    capabilities: [],
+    ...over,
+  };
+}
+
+describe('DaemonRemoteDesktopSetup linked status clarity', () => {
+  afterEach(() => {
+    cleanup();
+    setMachineExecEnabledMock.mockReset();
+    setMachineExecEnabledMock.mockResolvedValue(undefined);
+  });
+
+  it('offers owner an enable button when online node has execEnabled=false, and shows shared note for non-owners', async () => {
+    const onChanged = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: true, execEnabled: false, accessRole: 'owner' })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={onChanged}
+      />,
+    );
+
+    expect(screen.getByText('remote_desktop.setup_node_exec_disabled')).toBeTruthy();
+    expect(screen.queryByText('remote_desktop.setup_node_unavailable')).toBeNull();
+    const enableBtn = screen.getByRole('button', { name: 'remote_desktop.setup_enable_exec' });
+    fireEvent.click(enableBtn);
+    await waitFor(() => expect(setMachineExecEnabledMock).toHaveBeenCalledWith('node-1', true));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+
+    setMachineExecEnabledMock.mockRejectedValueOnce(new Error('boom'));
+    fireEvent.click(screen.getByRole('button', { name: 'remote_desktop.setup_enable_exec' }));
+    await waitFor(() => expect(screen.getByText('remote_desktop.setup_enable_exec_failed')).toBeTruthy());
+
+    rerender(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: true, execEnabled: false, accessRole: 'participant' })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={onChanged}
+      />,
+    );
+    expect(screen.getByText('remote_desktop.setup_node_exec_disabled_shared')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'remote_desktop.setup_enable_exec' })).toBeNull();
+  });
+
+  it('distinguishes upgrading/worker-restart from plain offline', () => {
+    const { rerender } = render(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: false, upgradeStatus: 'upgrading', execEnabled: true })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('remote_desktop.setup_node_upgrading')).toBeTruthy();
+    expect(screen.queryByText('remote_desktop.setup_node_offline')).toBeNull();
+
+    rerender(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: false, execEnabled: true, workerRefresh: { phase: 'started', recordedAt: 1 } })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('remote_desktop.setup_node_upgrading')).toBeTruthy();
+
+    rerender(
+      <DaemonRemoteDesktopSetup
+        serverId="srv-1"
+        machines={[linkedNode({ online: false, execEnabled: true })]}
+        onClose={vi.fn()}
+        onOpen={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('remote_desktop.setup_node_offline')).toBeTruthy();
   });
 });

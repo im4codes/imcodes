@@ -893,7 +893,7 @@ export function ControlledNodesPanel({
   };
 
   const renderUpgradeAction = (machine: MachineListItem, inMobileMenu: boolean) => {
-    if (!machine.updateAvailable || machineAccessRole(machine) === 'viewer') return null;
+    if ((!machine.updateAvailable && machine.upgradeStatus !== 'upgrading') || machineAccessRole(machine) === 'viewer') return null;
     const status = machine.upgradeStatus;
     const statusKey = status === 'upgrading'
       ? 'controlled_nodes.upgrade_status_upgrading'
@@ -1157,8 +1157,11 @@ export function ControlledNodesPanel({
           </div>
         )}
         <ul class="controlled-nodes-machine-list">
-          {visibleMachines.map((m) => (
-            <li key={m.serverId} class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}`}>
+          {visibleMachines.map((m) => {
+            const rowWorkerRefresh = workerRefreshByServerId[m.serverId] ?? m.workerRefresh;
+            const isUpgradingRestart = !m.online && (m.upgradeStatus === 'upgrading' || rowWorkerRefresh?.phase === 'started');
+            return (
+            <li key={m.serverId} class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}${isUpgradingRestart ? ' is-upgrading' : ''}`}>
               <span class="controlled-nodes-machine-rail" aria-hidden="true" />
               <div class="controlled-nodes-machine-info">
                 <div class="controlled-nodes-machine-heading">
@@ -1193,9 +1196,9 @@ export function ControlledNodesPanel({
                   ) : (
                     <span class="controlled-nodes-machine-name">{m.displayName}</span>
                   )}
-                  <span class={`controlled-nodes-status ${m.online ? 'online' : 'offline'}`}>
+                  <span class={`controlled-nodes-status ${m.online ? 'online' : isUpgradingRestart ? 'upgrading' : 'offline'}`}>
                     <i aria-hidden="true" />
-                    {m.online ? t('controlled_nodes.online') : t('controlled_nodes.offline')}
+                    {m.online ? t('controlled_nodes.online') : isUpgradingRestart ? t('controlled_nodes.status_upgrading') : t('controlled_nodes.offline')}
                   </span>
                 </div>
                 <div class="controlled-nodes-machine-meta">
@@ -1329,7 +1332,8 @@ export function ControlledNodesPanel({
                 ) : renderManagementActions(m, false)}
               </div>
             </li>
-          ))}
+            );
+          })}
         </ul>
       </section>
 

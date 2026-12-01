@@ -2240,3 +2240,26 @@ it('keeps explicit initialTab install after delayed machine load even when initi
     expect(deepLinkView.getByTestId('controlled-nodes-tab-machines').getAttribute('aria-selected')).toBe('true');
   });
 });
+
+it('shows upgrading status instead of plain offline during self-upgrade or worker install restart', async () => {
+  machines = [
+    machine({ serverId: 'srv-upg', displayName: 'Upgrading Node', online: false, updateAvailable: false, upgradeStatus: 'upgrading' }),
+    machine({ serverId: 'srv-wref', displayName: 'Worker Refresh Node', online: false, workerRefresh: { phase: 'started', recordedAt: 100 } }),
+    machine({ serverId: 'srv-off', displayName: 'Offline Node', online: false }),
+  ];
+  machinesLoaded = true;
+  const view = render(<ControlledNodesPanel />);
+  await waitFor(() => {
+    expect(view.container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(3);
+  });
+  const rows = [...view.container.querySelectorAll('.controlled-nodes-machine-row')];
+  expect(rows[0]!.className).toContain('is-upgrading');
+  expect(rows[0]!.querySelector('.controlled-nodes-status.upgrading')?.textContent).toContain('controlled_nodes.status_upgrading');
+  expect(rows[0]!.textContent).toContain('controlled_nodes.upgrade_status_upgrading');
+
+  expect(rows[1]!.className).toContain('is-upgrading');
+  expect(rows[1]!.querySelector('.controlled-nodes-status.upgrading')?.textContent).toContain('controlled_nodes.status_upgrading');
+
+  expect(rows[2]!.className).not.toContain('is-upgrading');
+  expect(rows[2]!.querySelector('.controlled-nodes-status.offline')?.textContent).toContain('controlled_nodes.offline');
+});

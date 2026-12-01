@@ -627,19 +627,29 @@ export function createControlledNodeRuntime(
   let linuxDesktopMissing = false;
   let linuxDesktopProvisionInFlight = false;
   let linuxSudoRequired = false;
+  let linuxSudoKnown = false;
+  let linuxDesktopAutoProvisionNextAttemptAt = 0;
+  let autoProvisionLinuxDesktopIfReady = (): boolean => false;
   const refreshLinuxElevationState = async (): Promise<void> => {
     if (platform !== 'linux') return;
     try {
       const canElevate = await (linuxDesktop.checkElevation?.()
         ?? (isLinuxRootUser() || await checkLinuxPasswordlessSudo()));
       const nextRequired = !canElevate;
+      linuxSudoKnown = true;
       if (linuxSudoRequired !== nextRequired) {
         linuxSudoRequired = nextRequired;
         refreshRemoteDesktopCapabilityState();
         republishCapabilitiesIfChanged();
       }
+      autoProvisionLinuxDesktopIfReady();
     } catch {
-      linuxSudoRequired = true;
+      linuxSudoKnown = true;
+      if (!linuxSudoRequired) {
+        linuxSudoRequired = true;
+        refreshRemoteDesktopCapabilityState();
+        republishCapabilitiesIfChanged();
+      }
     }
   };
   /**
@@ -1492,6 +1502,21 @@ export function createControlledNodeRuntime(
       republishCapabilitiesIfChanged();
     }
   };
+  autoProvisionLinuxDesktopIfReady = (): boolean => {
+    if (platform !== 'linux' || headlessProfile) return false;
+    if (!linuxDesktopInstallable()) return false;
+    if (!linuxSudoKnown || linuxSudoRequired) return false;
+    if (upgradeInFlight || linuxDesktopProvisionInFlight) return false;
+    const now = options.now?.() ?? Date.now();
+    if (remoteDesktopWorkerRepairEligibleAt === null
+      || now < remoteDesktopWorkerRepairEligibleAt
+      || now < linuxDesktopAutoProvisionNextAttemptAt) {
+      return false;
+    }
+    linuxDesktopAutoProvisionNextAttemptAt = now + REMOTE_DESKTOP_WORKER_REPAIR_RETRY_MS;
+    void provisionLinuxDesktop();
+    return true;
+  };
   const repairMissingRemoteDesktopWorker = (force = false) => {
     if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || remoteDesktopWorkerBusy()) return false;
     const now = options.now?.() ?? Date.now();
@@ -2023,6 +2048,7 @@ export function createControlledNodeRuntime(
         }
         repairMissingRemoteDesktopWorker();
         refreshRemoteDesktopWorkerIfDue();
+        autoProvisionLinuxDesktopIfReady();
         if (pendingDaemonUpgradeTarget && !upgradeInFlight) {
           startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
         }
