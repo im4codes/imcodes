@@ -18196,13 +18196,14 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     const closeInstallSpy = vi.fn();
     const closeTeamsSpy = vi.fn();
+    let activeInstallSpy = closeInstallSpy;
     enterpriseMockState.enabled = true;
     enterpriseMockState.canAccessPanel = vi.fn(() => true);
     enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
       <div data-testid="enterprise-console-root">
         <button
           data-testid="ee-open-install"
-          onClick={() => onOpenControlledNodes?.({ initialTab: 'install', onClose: closeInstallSpy })}
+          onClick={() => onOpenControlledNodes?.({ initialTab: 'install', onClose: activeInstallSpy })}
         >
           open-install
         </button>
@@ -18264,27 +18265,64 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
     expect(closeTeamsSpy).toHaveBeenCalledTimes(1);
 
-    // 5. Also works on mobile viewports when opened from Enterprise Console (renders above 9999 overlay).
+    // 5. Closing via Ctrl+0 (returnToMainWindow) or deck:navigate while Enterprise Console stays open
+    // consumes and invokes onClose once, never firing stale callbacks on later normal closes or EE close.
+    fireEvent.click(await screen.findByTestId('desktop-enterprise-console-btn'));
+    expect(await screen.findByTestId('enterprise-console-overlay')).toBeTruthy();
+
+    const ctrlZeroSpy = vi.fn();
+    activeInstallSpy = ctrlZeroSpy;
+    fireEvent.click(screen.getByTestId('ee-open-install'));
+    expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(screen.getByTestId('enterprise-console-overlay')).toBeTruthy();
+    expect(ctrlZeroSpy).toHaveBeenCalledTimes(1);
+
+    // deck:navigate while Controlled Nodes is open from Enterprise Console also consumes onClose once.
+    const deckNavSpy = vi.fn();
+    activeInstallSpy = deckNavSpy;
+    fireEvent.click(screen.getByTestId('ee-open-install'));
+    expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('deck:navigate', { detail: { serverId: 'srv-1', session: 'deck_alpha_brain' } }));
+    });
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(screen.getByTestId('enterprise-console-overlay')).toBeTruthy();
+    expect(deckNavSpy).toHaveBeenCalledTimes(1);
+
+    // Leaving Enterprise Console via onBack clears any unconsumed onClose WITHOUT invoking it.
+    const unclosedSpy = vi.fn();
+    activeInstallSpy = unclosedSpy;
+    fireEvent.click(screen.getByTestId('ee-open-install'));
+    expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('ee-close'));
+    await waitFor(() => expect(screen.queryByTestId('enterprise-console-overlay')).toBeNull());
+    expect(unclosedSpy).not.toHaveBeenCalled();
+
+    // Closing the still-mounted normal panel afterwards never triggers the discarded callback.
+    const afterLeaveCn = await screen.findByTestId('floating-panel-controlled-nodes');
+    fireEvent.click(Array.from(afterLeaveCn.querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+    await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+    expect(unclosedSpy).not.toHaveBeenCalled();
+    expect(ctrlZeroSpy).toHaveBeenCalledTimes(1);
+    expect(deckNavSpy).toHaveBeenCalledTimes(1);
+
+    // 6. Also works on mobile viewports when opened from Enterprise Console (renders above 9999 overlay).
     const originalUserAgent = navigator.userAgent;
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
     try {
       const mobileCloseSpy = vi.fn();
-      enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
-        <div data-testid="enterprise-console-root">
-          <button
-            data-testid="ee-mobile-open-install"
-            onClick={() => onOpenControlledNodes?.({ initialTab: 'install', onClose: mobileCloseSpy })}
-          >
-            open-install-mobile
-          </button>
-          <button data-testid="ee-mobile-close" onClick={onBack}>close-ee-mobile</button>
-        </div>
-      )) as any;
+      activeInstallSpy = mobileCloseSpy;
       cleanup();
       render(<App />);
       fireEvent.click(await screen.findByTestId('mobile-enterprise-console-btn'));
       expect(await screen.findByTestId('enterprise-console-overlay')).toBeTruthy();
-      fireEvent.click(await screen.findByTestId('ee-mobile-open-install'));
+      fireEvent.click(await screen.findByTestId('ee-open-install'));
       const mobileCn = await screen.findByTestId('floating-panel-controlled-nodes');
       expect(Number(mobileCn.style.zIndex)).toBeGreaterThan(9999);
       expect(screen.getByTestId('controlled-nodes-mock').getAttribute('data-initial-tab')).toBe('install');

@@ -4095,9 +4095,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [showCcPresetManager, setShowCcPresetManager] = useState(false);
   const [showAdminPage, setShowAdminPage] = useState(false);
   const [showEnterpriseConsole, setShowEnterpriseConsole] = useState(false);
+  const showEnterpriseConsoleRef = useRef(showEnterpriseConsole);
+  showEnterpriseConsoleRef.current = showEnterpriseConsole;
   const openCcPresetManager = useCallback(() => setShowCcPresetManager(true), []);
   const [showSharedContextManagement, setShowSharedContextManagement] = useState(false);
+  const [controlledNodesDeepLink, setControlledNodesDeepLink] = useState<{
+    nodeId: string;
+    action: typeof aideskManagementAction;
+  } | null>(() => (aideskManagementNodeId ? { nodeId: aideskManagementNodeId, action: aideskManagementAction } : null));
   const [showControlledNodes, setShowControlledNodes] = useState(Boolean(aideskManagementNodeId));
+  const showControlledNodesRef = useRef(showControlledNodes);
+  showControlledNodesRef.current = showControlledNodes;
   const [controlledNodesInitialTab, setControlledNodesInitialTab] = useState<ControlledNodesInitialTab | undefined>(undefined);
   const [controlledNodesTabNonce, setControlledNodesTabNonce] = useState(0);
   const controlledNodesOnCloseRef = useRef<(() => void) | undefined>(undefined);
@@ -4125,6 +4133,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const openControlledNodesWithOptions = useCallback((options?: OpenControlledNodesOptions) => {
     setShowMobileFileBrowser(false);
+    setControlledNodesDeepLink(null);
     controlledNodesOnCloseRef.current = options?.onClose;
     setControlledNodesInitialTab(options?.initialTab ?? 'machines');
     setControlledNodesTabNonce((prev) => prev + 1);
@@ -4132,6 +4141,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       kind: DESKTOP_WINDOW_KINDS.controlledNodes,
       serverId: selectedServerId ?? undefined,
     }, { bringToFront: true });
+    showControlledNodesRef.current = true;
     setShowControlledNodes(true);
   }, [ensureDesktopWindow, selectedServerId]);
 
@@ -4140,10 +4150,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [openControlledNodesWithOptions]);
 
   const closeControlledNodes = useCallback(() => {
+    const shouldInvokeCallback = showControlledNodesRef.current && showEnterpriseConsoleRef.current;
+    showControlledNodesRef.current = false;
     setShowControlledNodes(false);
+    setControlledNodesDeepLink(null);
     const onClose = controlledNodesOnCloseRef.current;
     controlledNodesOnCloseRef.current = undefined;
-    onClose?.();
+    if (shouldInvokeCallback) {
+      onClose?.();
+    }
   }, []);
 
   useEffect(() => {
@@ -9857,7 +9872,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowSettingsPage(false);
     setShowAdminPage(false);
     setShowUsageSummaryPage(false);
-    setShowControlledNodes(false);
+    closeControlledNodes();
     setShowDownloadsModal(false);
     setShowDiscussionsPage(false);
     setShowRepoPage(false);
@@ -9868,7 +9883,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowSharedContextDiagnostics(false);
     setShowCloudDocs(false);
     setShowMobileServerMenu(false);
-  }, []);
+  }, [closeControlledNodes]);
 
   // Helper: navigate to a session (main or sub) without reload.
   // For sub-sessions, if sub-session data isn't loaded yet, queues a pending nav.
@@ -11198,7 +11213,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowCronManager(false);
     setShowCcPresetManager(false);
     setShowSharedContextManagement(false);
-    setShowControlledNodes(false);
+    closeControlledNodes();
     setShowCloudDocs(false);
     setShowSharedContextDiagnostics(false);
     setShowDownloadsModal(false);
@@ -11216,7 +11231,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       scheduleMainChatScrollToBottom(activeSessionRef.current);
     }
     setSubQuickFocusTick((prev) => prev + 1);
-  }, [scheduleMainChatScrollToBottom]);
+  }, [closeControlledNodes, scheduleMainChatScrollToBottom]);
   const returnToMainWindowRef = useRef(returnToMainWindow);
   returnToMainWindowRef.current = returnToMainWindow;
   const jumpToAskQuestionSession = useCallback((sessionName: string) => {
@@ -11230,7 +11245,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowCcPresetManager(false);
     setShowAdminPage(false);
     setShowSharedContextManagement(false);
-    setShowControlledNodes(false);
+    closeControlledNodes();
     setShowCloudDocs(false);
     setShowSharedContextDiagnostics(false);
     setShowDiscussionsPage(false);
@@ -14363,8 +14378,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onOpenRemoteDesktopWall={openRemoteDesktopWall}
             onConnectById={openRemoteDesktopById}
             projectKey={activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project}
-            initialNodeId={aideskManagementNodeId ?? undefined}
-            initialAction={aideskManagementAction}
+            initialNodeId={controlledNodesDeepLink?.nodeId}
+            initialAction={controlledNodesDeepLink?.action}
             initialTab={controlledNodesInitialTab}
             initialTabNonce={controlledNodesTabNonce}
             remoteDesktopManager={remoteDesktopConnectionManager}

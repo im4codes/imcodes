@@ -298,11 +298,14 @@ export function ControlledNodesPanel({
   useEffect(() => {
     if (consumedInitialActionRef.current || !loaded || !initialNodeId) return;
     consumedInitialActionRef.current = true;
+    // Explicit tab selections (e.g. Enterprise Console requesting 'install') take precedence
+    // over the legacy page-load node deep-link tab switch.
+    if (initialTab !== undefined || (initialTabNonce ?? 0) > 0) return;
     setTab('machines');
     if (initialAction !== REMOTE_DESKTOP_LOCAL_WEB_ACTION.SHARE) return;
     const machine = machines.find((candidate) => candidate.nodeId === initialNodeId);
     if (machine && machineAccessRole(machine) === 'owner') setSharingMachine(machine);
-  }, [initialAction, initialNodeId, loaded, machines]);
+  }, [initialAction, initialNodeId, initialTab, initialTabNonce, loaded, machines]);
 
   const sortedTargets = useMemo(() => downloadTargets, [downloadTargets]);
   const availableOses = useMemo(

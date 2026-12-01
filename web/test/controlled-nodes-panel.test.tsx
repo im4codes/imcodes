@@ -2193,3 +2193,50 @@ it('respects initialTab on mount and switches tabs when initialTab or initialTab
     expect(view.getByTestId('controlled-nodes-tab-verification').getAttribute('aria-selected')).toBe('true');
   });
 });
+
+it('keeps explicit initialTab install after delayed machine load even when initialNodeId is present, while preserving deep-link without explicit tab', async () => {
+  machines = [{
+    serverId: 'srv-deep-1',
+    refName: 'deep-1',
+    displayName: 'Deep Node 1',
+    os: 'linux',
+    online: true,
+    execEnabled: true,
+    accessRole: 'owner',
+    nodeId: 'node-deep-1',
+    capabilities: [],
+  }];
+  machinesLoaded = false;
+
+  // 1. With explicit initialTab='install' + initialTabNonce, delayed machine load MUST NOT snap back to 'machines'.
+  const explicitView = render(
+    <ControlledNodesPanel
+      initialNodeId="node-deep-1"
+      initialTab="install"
+      initialTabNonce={1}
+    />,
+  );
+  expect(explicitView.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+
+  machinesLoaded = true;
+  explicitView.rerender(
+    <ControlledNodesPanel
+      initialNodeId="node-deep-1"
+      initialTab="install"
+      initialTabNonce={1}
+    />,
+  );
+  await waitFor(() => {
+    expect(explicitView.getByTestId('controlled-nodes-tab-install').getAttribute('aria-selected')).toBe('true');
+  });
+  explicitView.unmount();
+
+  // 2. Without explicit tab (initialTab=undefined, no nonce), page deep-link still selects 'machines' once loaded.
+  machinesLoaded = false;
+  const deepLinkView = render(<ControlledNodesPanel initialNodeId="node-deep-1" />);
+  machinesLoaded = true;
+  deepLinkView.rerender(<ControlledNodesPanel initialNodeId="node-deep-1" />);
+  await waitFor(() => {
+    expect(deepLinkView.getByTestId('controlled-nodes-tab-machines').getAttribute('aria-selected')).toBe('true');
+  });
+});
