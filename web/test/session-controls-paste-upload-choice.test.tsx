@@ -6,10 +6,11 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
-import { useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { resetPendingUploadStoreForTests } from '../src/pending-upload-store.js';
 import {
   getCurrentServerDefaultUploadTransport,
+  readServerDefaultUploadTransport,
   saveServerDefaultUploadTransport,
   setFileRelayUser,
   setServerR2RelayEnabled,
@@ -599,5 +600,94 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
     expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
     expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
+  });
+
+  it('uses the new machine default synchronously on first-frame switch in parent layout effect without stale fallback', async () => {
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+
+    const ws = makeWs();
+    const r2ClickCalls: number[] = [];
+    const directClickCalls: number[] = [];
+    let triggeredFirstFrameCheck = false;
+    let firstFrameBtnDefaultAttr: string | null = 'unset';
+
+    function MachineSwitchHarness({ serverId }: { serverId: string }) {
+      const checkedRef = useRef(false);
+      useLayoutEffect(() => {
+        if (serverId !== 'srv-2' || checkedRef.current) return;
+        checkedRef.current = true;
+        triggeredFirstFrameCheck = true;
+        const r2Input = document.querySelector('[data-testid="composer-r2-upload-input"]') as HTMLInputElement | null;
+        const directInput = document.querySelector('input[type="file"]:not([data-testid="composer-r2-upload-input"])') as HTMLInputElement | null;
+        const r2Spy = r2Input ? vi.spyOn(r2Input, 'click') : null;
+        const directSpy = directInput ? vi.spyOn(directInput, 'click') : null;
+        const btn = document.querySelector('[data-testid="composer-upload-menu-btn"]') as HTMLButtonElement | null;
+        firstFrameBtnDefaultAttr = btn?.getAttribute('data-default-transport') ?? null;
+        btn?.click();
+        r2ClickCalls.push(r2Spy?.mock.calls.length ?? 0);
+        directClickCalls.push(directSpy?.mock.calls.length ?? 0);
+      }, [serverId]);
+
+      return (
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('layout-switch')}
+          quickData={makeQuickData() as never}
+          serverId={serverId}
+        />
+      );
+    }
+
+    const { rerender } = render(<MachineSwitchHarness serverId="srv-1" />);
+    expect(screen.getByTestId('composer-upload-menu-btn').getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+
+    rerender(<MachineSwitchHarness serverId="srv-2" />);
+    expect(triggeredFirstFrameCheck).toBe(true);
+    expect(firstFrameBtnDefaultAttr).toBeNull();
+    expect(r2ClickCalls).toEqual([0]);
+    expect(directClickCalls).toEqual([0]);
+    await screen.findByTestId('composer-upload-menu');
+
+    // Pasting immediately on srv-2 must open the choice dialog rather than auto-uploading with srv-1's relay default
+    fireEvent.paste(screen.getByRole('textbox'), {
+      clipboardData: { files: [new File(['b2'], 'srv2-first-frame.txt')], getData: () => '' },
+    });
+    await screen.findByTestId('upload-transport-choice-dialog');
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+  });
+
+  it('invalidates an open checked choice dialog on account switch so stale choices cannot write to or upload under the new account', async () => {
+    setServerR2RelayEnabled(true);
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as never}
+        connected={true}
+        activeSession={makeSession('same-session')}
+        quickData={makeQuickData() as never}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = screen.getByRole('textbox');
+    const accountAFile = new File(['secret-a'], 'account-a.txt', { type: 'text/plain' });
+    fireEvent.paste(input, { clipboardData: { files: [accountAFile], getData: () => '' } });
+    await screen.findByTestId('upload-transport-choice-dialog');
+
+    fireEvent.click(screen.getByTestId('upload-choice-remember-checkbox'));
+    expect((screen.getByTestId('upload-choice-remember-checkbox') as HTMLInputElement).checked).toBe(true);
+
+    // Keep reference to the confirm button before account switch, then switch only userId on same machine/session
+    const staleRelayBtn = screen.getByTestId('upload-choice-relay-btn');
+    setFileRelayUser('user-b');
+    // Even if clicked synchronously before React re-renders, stale batch must fail closed
+    staleRelayBtn.click();
+
+    await waitFor(() => expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull());
+    expect(readServerDefaultUploadTransport('user-b', 'srv-1')).toBeNull();
+    expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+    expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
   });
 });
