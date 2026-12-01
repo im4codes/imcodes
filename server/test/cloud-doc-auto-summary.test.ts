@@ -40,6 +40,7 @@ import {
   CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS,
   CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS,
   CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX,
+  CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL,
   CLOUD_DOC_AUTO_SUMMARY_WS,
   buildCloudDocAutoSummaryPrompts,
 } from '../../shared/cloud-docs.js';
@@ -89,13 +90,16 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         return { ...doc } as unknown as T;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary = $1, ai_summary_source = $2')) {
-        // updateCloudDocMetadata mock for concurrent manual PATCH
+        // updateCloudDocMetadata mock for concurrent manual PATCH (with or without expectedVersion)
         const aiSummary = params[0] as string;
         const aiSource = params[1] as 'auto' | 'manual';
-        const docId = params[params.length - 2] as string;
-        const userId = params[params.length - 1] as string;
+        const hasVersion = s.includes('AND doc_version = $');
+        const docId = (hasVersion ? params[params.length - 3] : params[params.length - 2]) as string;
+        const userId = (hasVersion ? params[params.length - 2] : params[params.length - 1]) as string;
+        const expectedVersion = hasVersion ? Number(params[params.length - 1]) : undefined;
         const doc = docs.get(docId);
         if (!doc || doc.user_id !== userId) return null;
+        if (expectedVersion !== undefined && doc.doc_version !== expectedVersion) return null;
         doc.ai_summary = aiSummary;
         doc.ai_summary_source = aiSource;
         doc.ai_summary_content_sha256 = aiSummary.trim() ? doc.content_sha256 : null;
@@ -176,9 +180,15 @@ function createFakeCloudDocsSummaryDb(opts: { sharedHost?: boolean } = {}) {
         return null;
       }
       if (s.startsWith('UPDATE cloud_docs SET ai_summary_claimed_sha256 = NULL')) {
-        const [id, contentSha, claimToken] = params as [string, string, string];
+        const [id, contentSha, claimToken, claimLike] = params as [string, string, string, string?];
         const doc = docs.get(id);
-        if (doc && doc.ai_summary_claimed_sha256 === contentSha && doc.ai_summary_claim_token === claimToken) {
+        const tokenMatched = Boolean(
+          doc && (
+            doc.ai_summary_claim_token === claimToken
+            || (claimLike && typeof doc.ai_summary_claim_token === 'string' && doc.ai_summary_claim_token.startsWith(claimLike.replace(/%$/, '')))
+          ),
+        );
+        if (doc && doc.ai_summary_claimed_sha256 === contentSha && tokenMatched) {
           doc.ai_summary_claimed_sha256 = null;
           doc.ai_summary_claimed_at = 0;
           doc.ai_summary_claim_token = null;
@@ -1649,9 +1659,21 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
 
       const daemonJobPromises: Promise<boolean>[] = [];
       const b1 = WsBridge.get('srv-1');
-      (b1 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string }).authenticated = true;
+      (b1 as unknown as { authenticated: boolean; daemonWs: unknown; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
       (b1 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
-      (b1 as unknown as { daemonWs: unknown }).daemonWs = {
+      (b1 as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      const b1Internal = b1 as unknown as {
+        daemonWs: unknown;
+        cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean };
+      };
+      const serverLink = {
+        send: (msg: Record<string, unknown>) => {
+          if (msg.type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK && typeof msg.requestId === 'string') {
+            b1Internal.cloudDocSummaryAckRequests.resolve(msg.requestId, msg);
+          }
+        },
+      };
+      b1Internal.daemonWs = {
         readyState: 1,
         send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
           const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
@@ -1660,17 +1682,12 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
           if (frame.type === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST && frame.docId && frame.name && frame.contentSha256 && frame.excerpt) {
             daemonJobPromises.push(
               handleCloudDocSummaryRequest(
-                {
-                  docId: frame.docId,
-                  name: frame.name,
-                  contentSha256: frame.contentSha256,
-                  excerpt: frame.excerpt,
-                  ...(frame.summaryToken ? { summaryToken: frame.summaryToken } : {}),
-                },
+                frame as Record<string, unknown>,
                 {
                   summarize: summarize as never,
                   loadCreds,
                   fetchImpl: fetchImpl as unknown as typeof fetch,
+                  serverLink,
                 },
               ),
             );
@@ -2181,7 +2198,6 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
         contentSha256: w3.sha256,
         targetServerIds: ['srv-1'],
         allowManualOverride: true,
-        ignoreClearedError: true,
       }, 1_000);
       expect(remoteAck.published).toBe(true);
       expect(remoteAck.ack).toMatchObject({ status: 'rejected', reason: 'queue_full' });
@@ -2577,6 +2593,375 @@ describe('cloud-docs async auto-summary & CAS writeback', () => {
       expect(blockedRes.status).toBe(200);
       expect(await blockedRes.json()).toMatchObject({ ok: true, updated: false });
       expect(row2.ai_summary_claim_token).toBe(`${CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX}new-active-claim`);
+    } finally {
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 4 P0#1 (E2E): revoked in-flight claim A does not swallow new same-SHA claim B ACK or execution', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    let releaseA: (() => void) | undefined;
+    const daemonPromises: Promise<boolean>[] = [];
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const w = await storage.write('owner-1/e2e_gen', Buffer.from('# Gen Race\nSame SHA across A and B.', 'utf8'));
+      ctx.docs.set('cdoc_e2e_gen', makeDocRow({
+        id: 'cdoc_e2e_gen',
+        name: 'gen-race.md',
+        storage_key: 'owner-1/e2e_gen',
+        content_sha256: w.sha256,
+        size_bytes: w.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      const loadCreds = vi.fn().mockResolvedValue({
+        workerUrl: 'https://cloud.example.invalid',
+        serverId: 'srv-1',
+        token: DAEMON_TOKEN,
+      });
+      const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+        const parsed = new URL(url);
+        return ctx.app.request(parsed.pathname, { method: init?.method, headers: init?.headers, body: init?.body });
+      });
+
+      let callNum = 0;
+      let aEntered!: () => void;
+      const aEnteredPromise = new Promise<void>((r) => { aEntered = r; });
+      const summarize = vi.fn().mockImplementation(async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          aEntered();
+          await new Promise<void>((r) => { releaseA = r; });
+          return { summary: 'Stale A summary must NOT land', model: 'haiku', backend: 'claude-code-sdk' };
+        }
+        return { summary: 'Authoritative B summary landed', model: 'haiku', backend: 'claude-code-sdk' };
+      });
+
+      WsBridge.disposeAll();
+      const acks: Array<{ requestId?: string; accepted?: boolean; reason?: string }> = [];
+      const b1 = WsBridge.get('srv-1');
+      (b1 as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
+      (b1 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (b1 as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      const b1Internal = b1 as unknown as {
+        daemonWs: unknown;
+        cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean };
+      };
+      const serverLink = {
+        send: (msg: Record<string, unknown>) => {
+          if (msg.type === CLOUD_DOC_AUTO_SUMMARY_WS.ACK && typeof msg.requestId === 'string') {
+            acks.push({
+              requestId: msg.requestId,
+              accepted: msg.accepted as boolean | undefined,
+              reason: msg.reason as string | undefined,
+            });
+            b1Internal.cloudDocSummaryAckRequests.resolve(msg.requestId, msg);
+          }
+        },
+      };
+      b1Internal.daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+          const frame = JSON.parse(msg) as Record<string, unknown>;
+          if (frame.type === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST) {
+            daemonPromises.push(
+              handleCloudDocSummaryRequest(frame, {
+                summarize: summarize as never,
+                loadCreds,
+                fetchImpl: fetchImpl as unknown as typeof fetch,
+                serverLink,
+              }),
+            );
+          }
+        },
+      };
+
+      // 1. Dispatch generation A and wait until A holds active model slot
+      const resA = await ctx.app.request('/api/cloud-docs/cdoc_e2e_gen/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(resA.status).toBe(200);
+      expect(await resA.json()).toMatchObject({ status: 'queued' });
+      await aEnteredPromise;
+
+      // 2. User clears summary -> revokes A's claim and marks cleared
+      const clearRes = await ctx.app.request('/api/cloud-docs/cdoc_e2e_gen', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({ aiSummary: '' }),
+      });
+      expect(clearRes.status).toBe(200);
+
+      // 3. User clicks generate again (B) with SAME SHA -> MUST get real accepted ACK (NOT duplicate) and execute!
+      const resB = await ctx.app.request('/api/cloud-docs/cdoc_e2e_gen/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(resB.status).toBe(200);
+      expect(await resB.json()).toMatchObject({ status: 'queued' });
+      expect(daemonPromises).toHaveLength(2);
+      expect(acks[1]?.accepted).toBe(true);
+      expect(acks[1]?.reason).toBeUndefined();
+
+      // Release A -> A fails CAS; B executes and commits!
+      releaseA?.();
+      await Promise.all(daemonPromises);
+      expect(ctx.docs.get('cdoc_e2e_gen')!.ai_summary).toBe('Authoritative B summary landed');
+      expect(ctx.docs.get('cdoc_e2e_gen')!.ai_summary_content_sha256).toBe(w.sha256);
+    } finally {
+      releaseA?.();
+      await Promise.allSettled(daemonPromises);
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 4 P0#3 (E2E): preserves claim generation across real publishAndAwait and blocks delayed delivery after manual clear', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    let podARebalancer: DaemonPodRebalancer | undefined;
+    let podBRebalancer: DaemonPodRebalancer | undefined;
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const w = await storage.write('owner-1/p0_3_e2e', Buffer.from('# P0#3 Clear Race\nCross-pod pause test.', 'utf8'));
+      ctx.docs.set('cdoc_p03', makeDocRow({
+        id: 'cdoc_p03',
+        name: 'p03.md',
+        storage_key: 'owner-1/p0_3_e2e',
+        content_sha256: w.sha256,
+        size_bytes: w.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      WsBridge.disposeAll();
+      const wsFrames: string[] = [];
+      const b2 = WsBridge.get('srv-2');
+      (b2 as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
+      (b2 as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (b2 as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      (b2 as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          wsFrames.push(msg);
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+        },
+      };
+      ctx.servers.clear();
+      ctx.servers.set('srv-2', { id: 'srv-2', user_id: 'owner-1', node_role: NODE_ROLE.FULL, status: 'online' });
+
+      // Pause Pod B notification delivery until after user manually clears via PATCH!
+      let resumeDelivery!: () => void;
+      const pauseGate = new Promise<void>((r) => { resumeDelivery = r; });
+      const deliveredNotifications: Array<{ ch: string; payload: string }> = [];
+      const fakePgClients: Array<{ emitNotification: (ch: string, payload: string) => void }> = [];
+      const makePgClient = () => {
+        const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+        const client = {
+          connect: async () => {},
+          query: async () => ({ rows: [] }),
+          end: async () => {},
+          on: (ev: string, fn: (...args: unknown[]) => void) => {
+            listeners.set(ev, [...(listeners.get(ev) ?? []), fn]);
+          },
+          emitNotification: (channel: string, payload: string) => {
+            for (const fn of listeners.get('notification') ?? []) fn({ channel, payload });
+          },
+        };
+        fakePgClients.push(client);
+        return client;
+      };
+      const clusterDb = {
+        queryOne: ctx.db.queryOne.bind(ctx.db),
+        query: async (sql: string, queryParams: unknown[] = []) => {
+          if (sql.includes('SELECT pg_notify')) {
+            const ch = String(queryParams[0]);
+            const payload = String(queryParams[1]);
+            if (ch === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL) {
+              deliveredNotifications.push({ ch, payload });
+              void pauseGate.then(() => {
+                for (const c of fakePgClients) c.emitNotification(ch, payload);
+              });
+              return [];
+            }
+            queueMicrotask(() => {
+              for (const c of fakePgClients) c.emitNotification(ch, payload);
+            });
+            return [];
+          }
+          return ctx.db.query(sql, queryParams);
+        },
+        execute: ctx.db.execute.bind(ctx.db),
+        exec: ctx.db.exec.bind(ctx.db),
+      } as unknown as Database;
+
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        c.env = { ...ctx.env, DB: clusterDb } as unknown as Env;
+        await next();
+      });
+      app.route('/api', createCloudDocsRoutes(storage));
+      const readSpy = vi.spyOn(storage, 'read');
+      registerCloudDocSummaryRuntimeDeps(clusterDb, { storage, jwtSigningKey: SIGNING_KEY });
+      // Note: production app uses global daemonPodRebalancer; test via direct publishAndAwait + deliverCloudDocAutoSummaryLocally
+      podARebalancer = new DaemonPodRebalancer({ podId: () => 'pod-a', pgClientFactory: makePgClient });
+      podBRebalancer = new DaemonPodRebalancer({
+        podId: () => 'pod-b',
+        findBridge: (id) => (id === 'srv-2' ? (b2 as unknown as RebalanceBridgeTarget) : undefined),
+        pgClientFactory: makePgClient,
+      });
+      await podARebalancer.start('postgres://pod-a.local/imcodes', clusterDb);
+      await podBRebalancer.start('postgres://pod-b.local/imcodes', clusterDb);
+
+      // Step 1: Initial click claims doc with ignoreClearedError=true
+      const claimed = await claimCloudDocAutoSummaryDispatch(clusterDb, {
+        docId: 'cdoc_p03',
+        userId: 'owner-1',
+        contentSha256: w.sha256,
+        claimToken: 'v2:click-root:0',
+        allowManualOverride: true,
+        ignoreClearedError: true,
+      });
+      expect(claimed).not.toBeNull();
+
+      // Step 2: Pod A publishes real publishAndAwait WITH claimToken (and NO ignoreClearedError!) while paused before Pod B handles it
+      const awaitPromise = podARebalancer.publishAndAwaitCloudDocAutoSummaryDispatch(clusterDb, {
+        docId: 'cdoc_p03',
+        userId: 'owner-1',
+        contentSha256: w.sha256,
+        targetServerIds: ['srv-2'],
+        claimToken: 'v2:click-root:0',
+        allowManualOverride: true,
+        requireSummaryAck: true,
+      }, 200);
+      await vi.waitFor(() => expect(deliveredNotifications).toHaveLength(1));
+      expect(JSON.parse(deliveredNotifications[0]!.payload)).not.toHaveProperty('ignoreClearedError');
+      expect(JSON.parse(deliveredNotifications[0]!.payload).claimToken).toBe('v2:click-root:0');
+
+      // Step 3: User manually clears summary BEFORE Pod B receives notification!
+      const clearRes = await app.request('/api/cloud-docs/cdoc_p03', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${userBearer('owner-1')}` },
+        body: JSON.stringify({ aiSummary: '' }),
+      });
+      expect(clearRes.status).toBe(200);
+      expect(ctx.docs.get('cdoc_p03')!.ai_summary_error).toBe('cleared');
+
+      // Step 4: Resume Pod B delivery -> MUST block (0 storage reads, 0 WS sends, 0 summary writes, error stays 'cleared')!
+      readSpy.mockClear();
+      resumeDelivery();
+      await awaitPromise;
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(readSpy).not.toHaveBeenCalled();
+      expect(wsFrames).toHaveLength(0);
+      expect(ctx.docs.get('cdoc_p03')!.ai_summary).toBe('');
+      expect(ctx.docs.get('cdoc_p03')!.ai_summary_error).toBe('cleared');
+    } finally {
+      await podARebalancer?.stop();
+      await podBRebalancer?.stop();
+      WsBridge.disposeAll();
+      fs.rmSync(ctx.storageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Round 4 P0#4 (E2E): rejects v2 on-demand when only legacy daemon is online and picks ACK daemon when mixed', async () => {
+    const ctx = createFakeCloudDocsSummaryDb();
+    try {
+      const storage = new LocalCloudDocStorage(ctx.storageDir);
+      const w = await storage.write('owner-1/p04_old_daemon', Buffer.from('# Legacy Daemon Check\nNeeds ACK.', 'utf8'));
+      ctx.docs.set('cdoc_old_d', makeDocRow({
+        id: 'cdoc_old_d',
+        name: 'old-daemon.md',
+        storage_key: 'owner-1/p04_old_daemon',
+        content_sha256: w.sha256,
+        size_bytes: w.sizeBytes,
+        ai_summary: '',
+        ai_summary_source: 'auto',
+        ai_summary_content_sha256: null,
+      }));
+      __setLoadedEnterpriseServerPluginForTests({
+        runServerTextCompletion: vi.fn().mockResolvedValue(null),
+      } as Partial<EnterpriseServerPlugin> as EnterpriseServerPlugin);
+
+      // 1. ONLY legacy daemon without ACK is online -> MUST NOT pretend queued; returns retryable 409 & releases claim!
+      WsBridge.disposeAll();
+      const oldFrames: string[] = [];
+      const bOld = WsBridge.get('srv-1');
+      (bOld as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
+      (bOld as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (bOld as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = false;
+      (bOld as unknown as { daemonWs: unknown }).daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          oldFrames.push(msg);
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+        },
+      };
+
+      const onlyOldRes = await ctx.app.request('/api/cloud-docs/cdoc_old_d/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(onlyOldRes.status).toBe(409);
+      expect(await onlyOldRes.json()).toMatchObject({ error: 'compression_model_unavailable' });
+      expect(oldFrames).toHaveLength(0);
+      expect(ctx.docs.get('cdoc_old_d')!.ai_summary_claim_token).toBeNull();
+
+      // 2. Mixed daemons (srv-1 old without ACK, srv-2 new with ACK): MUST skip srv-1 and pick srv-2!
+      const bNew = WsBridge.get('srv-2');
+      (bNew as unknown as { authenticated: boolean; daemonNodeRole: string; daemonSupportsCloudDocSummaryAck: boolean }).authenticated = true;
+      (bNew as unknown as { daemonNodeRole: string }).daemonNodeRole = NODE_ROLE.FULL;
+      (bNew as unknown as { daemonSupportsCloudDocSummaryAck: boolean }).daemonSupportsCloudDocSummaryAck = true;
+      const bNewInternal = bNew as unknown as {
+        daemonWs: unknown;
+        cloudDocSummaryAckRequests: { resolve: (id: string, m: Record<string, unknown>) => boolean };
+      };
+      const newFrames: string[] = [];
+      bNewInternal.daemonWs = {
+        readyState: 1,
+        send: (msg: string, _optsOrCb?: unknown, maybeCb?: (err?: Error) => void) => {
+          newFrames.push(msg);
+          const cb = typeof _optsOrCb === 'function' ? (_optsOrCb as (err?: Error) => void) : maybeCb;
+          queueMicrotask(() => cb?.());
+          const frame = JSON.parse(msg) as Record<string, unknown>;
+          if (frame.type === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST && typeof frame.requestId === 'string') {
+            queueMicrotask(() => {
+              bNewInternal.cloudDocSummaryAckRequests.resolve(frame.requestId as string, {
+                type: CLOUD_DOC_AUTO_SUMMARY_WS.ACK,
+                requestId: frame.requestId,
+                docId: frame.docId,
+                accepted: true,
+              });
+            });
+          }
+        },
+      };
+      ctx.servers.set('srv-2', { id: 'srv-2', user_id: 'owner-1', node_role: NODE_ROLE.FULL, status: 'online' });
+
+      const mixedRes = await ctx.app.request('/api/cloud-docs/cdoc_old_d/generate-summary', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${userBearer('owner-1')}` },
+      });
+      expect(mixedRes.status).toBe(200);
+      expect(await mixedRes.json()).toMatchObject({ status: 'queued' });
+      expect(oldFrames).toHaveLength(0);
+      expect(newFrames).toHaveLength(1);
+      expect(JSON.parse(newFrames[0]!).protocolVersion).toBe(CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL);
     } finally {
       WsBridge.disposeAll();
       fs.rmSync(ctx.storageDir, { recursive: true, force: true });

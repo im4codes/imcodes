@@ -16436,6 +16436,7 @@ export class WsBridge {
       onOutcome?: (outcome: { status: 'sent' | 'not_sent' | 'uncertain' | 'queue_full'; serverId?: string }) => void;
       timeoutMs?: number;
       awaitSummaryAck?: boolean;
+      requireSummaryAck?: boolean;
     },
   ): Promise<string | null> {
     const lookup = options?.findBridge ?? ((id: string) => WsBridge.instances.get(id));
@@ -16470,6 +16471,14 @@ export class WsBridge {
           && br.daemonNodeRole === NODE_ROLE.FULL,
         );
       if (!isOnlineFull) continue;
+      if (
+        event === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST
+        && options?.requireSummaryAck === true
+        && (br.supportsCloudDocSummaryAck?.() !== true || typeof br.sendCloudDocSummaryWithOutcome !== 'function')
+      ) {
+        options?.onAttemptFailed?.(serverId, 'not_sent');
+        continue;
+      }
       const useSummaryAck = event === CLOUD_DOC_AUTO_SUMMARY_WS.REQUEST
         && options?.awaitSummaryAck !== false
         && typeof br.sendCloudDocSummaryWithOutcome === 'function'

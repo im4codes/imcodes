@@ -127,7 +127,7 @@ export interface CloudDocAutoSummaryPodNotification {
   targetServerIds: string[];
   attempt?: number;
   allowManualOverride?: boolean;
-  ignoreClearedError?: boolean;
+  requireSummaryAck?: boolean;
   claimToken?: string;
   requestId?: string;
   queueTimeoutMs?: number;
@@ -766,7 +766,7 @@ export class DaemonPodRebalancer {
       targetServerIds: string[];
       attempt?: number;
       allowManualOverride?: boolean;
-      ignoreClearedError?: boolean;
+      requireSummaryAck?: boolean;
       claimToken?: string;
       requestId?: string;
       queueTimeoutMs?: number;
@@ -782,7 +782,7 @@ export class DaemonPodRebalancer {
       targetServerIds: [...new Set(input.targetServerIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
       ...(typeof input.attempt === 'number' && input.attempt > 0 ? { attempt: input.attempt } : {}),
       ...(input.allowManualOverride ? { allowManualOverride: true } : {}),
-      ...(input.ignoreClearedError ? { ignoreClearedError: true } : {}),
+      ...(input.requireSummaryAck ? { requireSummaryAck: true } : {}),
       ...(typeof input.claimToken === 'string' && input.claimToken.trim() ? { claimToken: input.claimToken.trim() } : {}),
       ...(typeof input.requestId === 'string' && input.requestId.trim() ? { requestId: input.requestId.trim() } : {}),
       ...(typeof input.queueTimeoutMs === 'number' && Number.isFinite(input.queueTimeoutMs) && input.queueTimeoutMs > 0
@@ -837,7 +837,7 @@ export class DaemonPodRebalancer {
       targetServerIds: string[];
       attempt?: number;
       allowManualOverride?: boolean;
-      ignoreClearedError?: boolean;
+      requireSummaryAck?: boolean;
       claimToken?: string;
       queueTimeoutMs?: number;
     },
@@ -984,7 +984,7 @@ export class DaemonPodRebalancer {
           ? { attempt: Math.floor(candidate.attempt) }
           : {}),
         ...(candidate.allowManualOverride === true ? { allowManualOverride: true } : {}),
-        ...(candidate.ignoreClearedError === true ? { ignoreClearedError: true } : {}),
+        ...(candidate.requireSummaryAck === true ? { requireSummaryAck: true } : {}),
         ...(typeof candidate.claimToken === 'string' && candidate.claimToken.trim().length > 0
           ? { claimToken: candidate.claimToken.trim() }
           : {}),

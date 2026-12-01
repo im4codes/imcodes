@@ -3422,4 +3422,64 @@ describe('CloudDocsPanel', () => {
       expect(screen.getByTestId('cloud-docs-summary-notice').textContent).toMatch(/queue is full|队列已满/i);
     });
   });
+
+  it('Round 4 P0#2: continues polling past 60m when job starts at minute 59 and completes cleanly at minute 62', async () => {
+    const startMs = Date.now();
+    const lateDoc = makeDoc({
+      id: 'doc-late-62m',
+      name: 'Late62m.md',
+      aiSummary: '',
+      aiSummaryUpToDate: false,
+      aiSummaryPending: true,
+      aiSummaryError: null,
+    });
+    listCloudDocsApiMock.mockImplementation(async () => {
+      const elapsed = Date.now() - startMs;
+      const done = elapsed >= 62 * 60_000;
+      return {
+        folders: [],
+        docs: [
+          done
+            ? {
+                ...lateDoc,
+                aiSummary: 'Completed at minute 62 after 59m start',
+                aiSummaryUpToDate: true,
+                aiSummaryPending: false,
+              }
+            : lateDoc,
+        ],
+        sharedFolders: [],
+        sharedDocs: [],
+      };
+    });
+    generateCloudDocSummaryApiMock.mockResolvedValue({ status: 'queued' });
+
+    render(<CloudDocsPanel initialTab="my_docs" />);
+    await screen.findByTestId('cloud-doc-row-doc-late-62m');
+
+    vi.useFakeTimers();
+    vi.setSystemTime(startMs);
+    try {
+      fireEvent.click(screen.getByTestId('cloud-doc-more-doc-late-62m'));
+      fireEvent.click(screen.getByTestId('generate-summary-cloud-doc-doc-late-62m'));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Advance past 60m (exact 61m): must STILL be waiting/polling and NOT display a premature timeout error!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(61 * 60_000);
+      });
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).not.toMatch(/timed out|超时/i);
+
+      // Advance to 62m30s: late summary settles cleanly!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(90_000);
+      });
+      expect(screen.getByText('Completed at minute 62 after 59m start')).toBeTruthy();
+      expect(screen.getByTestId('cloud-docs-summary-notice').textContent).not.toMatch(/timed out|超时/i);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

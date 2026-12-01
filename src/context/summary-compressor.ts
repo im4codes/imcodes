@@ -283,6 +283,8 @@ export interface SummarizeTextWithCompressionModelInput {
   maxChars?: number;
   serverProxyCredentials?: ServerProxyCredentials;
   fetchImpl?: typeof fetch;
+  /** Optional gate invoked inside the exclusive compression lane slot before any provider call. */
+  beforeExecute?: () => Promise<boolean>;
 }
 
 const SERVER_PROXY_TIMEOUT_MS = 30_000;
@@ -961,6 +963,10 @@ export async function summarizeTextWithCompressionModel(
 
   return enqueueExclusive(async () => {
     if (!acceptingCompression) return null;
+    if (input.beforeExecute) {
+      const allowed = await input.beforeExecute().catch(() => false);
+      if (!allowed) return null;
+    }
     const modelConfig = input.modelConfig ?? getContextModelConfig();
     const probeNow = Date.now();
     const anyTierCallable = breakerWouldAllow(modelConfig.primaryContextBackend, probeNow)

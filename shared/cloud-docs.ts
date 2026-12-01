@@ -379,9 +379,16 @@ export const CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS = 15 * 60_000;
 export const CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS = 15 * 60;
 /** Bounded waiting deadline for queued daemon items before reporting timeout without calling the model. */
 export const CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS = 60 * 60_000;
+/** Combined wait + execution deadline window aligned between server/daemon and UI polling. */
+export const CLOUD_DOC_AUTO_SUMMARY_EXEC_WAIT_WINDOW_MS =
+  CLOUD_DOC_AUTO_SUMMARY_QUEUE_TTL_MS + CLOUD_DOC_AUTO_SUMMARY_TOKEN_TTL_SECONDS * 1000;
 /** Dispatch ticket JWT TTL covering bounded wait before execution-start verification. */
 export const CLOUD_DOC_AUTO_SUMMARY_QUEUE_TICKET_TTL_SECONDS = 65 * 60;
-/** Maximum distinct (docId, contentSha256) requests buffered on a single daemon while busy. */
+/** Protocol version for v2 ACK, dequeue start-check, and SHA-tracked writeback. */
+export const CLOUD_DOC_AUTO_SUMMARY_V2_PROTOCOL = 2;
+/** HTTP response header emitted by v2 /auto-summary writeback endpoints. */
+export const CLOUD_DOC_AUTO_SUMMARY_PROTOCOL_HEADER = 'X-IMCodes-Auto-Summary-Protocol';
+/** Maximum distinct (docId, contentSha256, generation) requests buffered on a single daemon while busy. */
 export const CLOUD_DOC_AUTO_SUMMARY_DAEMON_QUEUE_MAX = 100;
 /** Versioned claim token prefix distinguishing new pods from baseline pods. */
 export const CLOUD_DOC_AUTO_SUMMARY_V2_CLAIM_PREFIX = 'v2:';

@@ -25,6 +25,7 @@ import {
 import {
   CLOUD_DOCS_MAX_UPLOAD_BYTES,
   CLOUD_DOC_AI_SUMMARY_MAX_CHARS,
+  CLOUD_DOC_AUTO_SUMMARY_EXEC_WAIT_WINDOW_MS,
   CLOUD_DOC_BLANK_TYPES,
   CLOUD_DOC_SUPPORTED_EXTENSIONS,
   type CloudDocAiIndexMode,
@@ -1399,10 +1400,16 @@ export function CloudDocsPanel({
     applyDocsProjection((prev) => prev.map((d) => byId.get(d.id) ?? d));
   }, [applyDocsProjection]);
 
-  // Bounded schedule: fast initial checks over 60s, then low-frequency 30s polls up to 15m (matching claim lease / max model timeout).
+  // Bounded schedule aligned with server+daemon queue wait (60m) + execution window (15m) = 75m.
   const QUEUED_SUMMARY_POLL_DELAYS_MS = [2_000, 3_000, 5_000, 5_000, 10_000, 15_000, 20_000] as const;
   const QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS = 30_000;
-  const QUEUED_SUMMARY_POLL_MAX_ATTEMPTS = QUEUED_SUMMARY_POLL_DELAYS_MS.length + 118;
+  const QUEUED_SUMMARY_POLL_INITIAL_MS = QUEUED_SUMMARY_POLL_DELAYS_MS.reduce((sum, ms) => sum + ms, 0);
+  const QUEUED_SUMMARY_POLL_MAX_ATTEMPTS =
+    QUEUED_SUMMARY_POLL_DELAYS_MS.length
+    + Math.ceil(
+      Math.max(0, CLOUD_DOC_AUTO_SUMMARY_EXEC_WAIT_WINDOW_MS - QUEUED_SUMMARY_POLL_INITIAL_MS)
+      / QUEUED_SUMMARY_POLL_SLOW_INTERVAL_MS,
+    );
 
   const scheduleQueuedSummaryRefresh = useCallback((docIds: readonly string[]) => {
     const byId = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
@@ -1421,12 +1428,18 @@ export function CloudDocsPanel({
         return;
       }
       if (idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS) {
-        pendingSummaryDocsRef.current.clear();
-        setSummaryNotice({
-          kind: 'error',
-          text: t('cloud_docs.ai_summary.doc_timeout', 'AI summary generation timed out — please try again'),
-        });
-        return;
+        const docsById = new Map(authoritativeDocsRef.current.map((d) => [d.id, d]));
+        const stillServerPending = [...pendingSummaryDocsRef.current.keys()].some(
+          (pendingId) => docsById.get(pendingId)?.aiSummaryPending === true,
+        );
+        if (!stillServerPending || idx >= QUEUED_SUMMARY_POLL_MAX_ATTEMPTS + 10) {
+          pendingSummaryDocsRef.current.clear();
+          setSummaryNotice({
+            kind: 'error',
+            text: t('cloud_docs.ai_summary.doc_timeout', 'AI summary generation timed out — please try again'),
+          });
+          return;
+        }
       }
       const delayMs = idx < QUEUED_SUMMARY_POLL_DELAYS_MS.length
         ? QUEUED_SUMMARY_POLL_DELAYS_MS[idx]!

@@ -2617,8 +2617,23 @@ export async function releaseCloudDocAutoSummaryDispatchClaim(
     docId: string;
     contentSha256: string;
     claimToken: string;
+    claimGenerationPrefix?: string;
   },
 ): Promise<boolean> {
+  if (params.claimGenerationPrefix) {
+    const row = await db.queryOne<{ id: string }>(
+      `UPDATE cloud_docs
+          SET ai_summary_claimed_sha256 = NULL,
+              ai_summary_claimed_at = 0,
+              ai_summary_claim_token = NULL
+        WHERE id = $1
+          AND ai_summary_claimed_sha256 = $2
+          AND (ai_summary_claim_token = $3 OR ai_summary_claim_token LIKE $4)
+        RETURNING id`,
+      [params.docId, params.contentSha256, params.claimToken, `${params.claimGenerationPrefix}%`],
+    );
+    return Boolean(row?.id);
+  }
   const row = await db.queryOne<{ id: string }>(
     `UPDATE cloud_docs
         SET ai_summary_claimed_sha256 = NULL,
