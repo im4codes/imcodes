@@ -918,6 +918,7 @@ export function RemoteDesktopPanel({
   const forwardedCopyShortcutAtRef = useRef(0);
   const forwardedCutShortcutAtRef = useRef(0);
   const forwardedPasteShortcutAtRef = useRef(0);
+  const consumedClipboardKeyCodesRef = useRef(new Set<string>());
   // Keys whose press was tapped on the remote as a translated shortcut; their
   // release has nothing left to deliver.
   const translatedKeyCodesRef = useRef(new Set<string>());
@@ -1280,6 +1281,10 @@ export function RemoteDesktopPanel({
     if (!hasPcAppWriter && !hasBrowserWriter) return false;
     const writeEpoch = clipboardWriteEpochRef.current;
     const attemptId = ++latestClipboardWriteAttemptRef.current;
+    const isCurrentAttempt = () => (
+      writeEpoch === clipboardWriteEpochRef.current
+      && attemptId === latestClipboardWriteAttemptRef.current
+    );
     pendingRemoteClipboardWriteRef.current = null;
     try {
       let wrote = false;
@@ -1289,23 +1294,24 @@ export function RemoteDesktopPanel({
         } catch {
           wrote = false;
         }
+        if (!isCurrentAttempt()) {
+          return false;
+        }
       }
       if (!wrote) {
         if (!hasBrowserWriter) {
           throw new Error('clipboard_write_unavailable');
         }
         await browserWriteText!.call(navigator.clipboard, text);
-      }
-      if (writeEpoch !== clipboardWriteEpochRef.current
-        || attemptId !== latestClipboardWriteAttemptRef.current) {
-        return false;
+        if (!isCurrentAttempt()) {
+          return false;
+        }
       }
       pendingRemoteClipboardWriteRef.current = null;
       setClipboardStatus('synced');
       return true;
     } catch {
-      if (writeEpoch === clipboardWriteEpochRef.current
-        && attemptId === latestClipboardWriteAttemptRef.current) {
+      if (isCurrentAttempt()) {
         pendingRemoteClipboardWriteRef.current = { epoch: writeEpoch, text };
       }
       return false;
@@ -1684,6 +1690,7 @@ export function RemoteDesktopPanel({
   // a tab/window switch even though the remote ledger was reset.
   const releaseInputState = () => {
     translatedKeyCodesRef.current.clear();
+    consumedClipboardKeyCodesRef.current.clear();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
     syntheticCommandControlRef.current = false;
@@ -3089,17 +3096,25 @@ export function RemoteDesktopPanel({
       // pasting its own clipboard on top once this one lands.
       return;
     }
+    if (!down && consumedClipboardKeyCodesRef.current.delete(event.code)) {
+      event.preventDefault();
+      return;
+    }
     if (clipboardShortcut) commandChordKeysRef.current += 1;
     if (clipboardShortcut && shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatform)) {
-      // A PC operator's Control+C on Linux: take the selection AND let the
-      // keystroke through below -- it interrupts a remote terminal.
+      // A PC operator's bare Control+C on Linux: take the selection AND let
+      // the keystroke through below -- it interrupts a remote terminal.
       if (down) {
         forwardedCopyShortcutAtRef.current = Date.now();
         void copyRemoteSelection();
       }
     } else if (clipboardShortcut) {
       event.preventDefault();
-      if (!down) return;
+      if (down) {
+        consumedClipboardKeyCodesRef.current.add(event.code);
+      } else {
+        return;
+      }
       if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.COPY) {
         forwardedCopyShortcutAtRef.current = Date.now();
         void copyRemoteSelection();
@@ -3299,8 +3314,8 @@ export function RemoteDesktopPanel({
     }
   };
 
-  const copyRemoteSelection = async () => {
-    if (!snapshot.inputEnabled) return;
+  const copyRemoteSelection = async (): Promise<boolean> => {
+    if (!snapshot.inputEnabled) return false;
     setClipboardStatus('copying');
     // Engage the clipboard with the promise, inside the tap. Waiting for the
     // remote machine to answer and only then writing is refused on iOS, where
@@ -3315,12 +3330,15 @@ export function RemoteDesktopPanel({
       if (!text) {
         await copied;
         setClipboardStatus('empty');
-        return;
+        return false;
       }
-      setClipboardStatus(await copied ? 'copied' : 'failed');
+      const ok = await copied;
+      setClipboardStatus(ok ? 'copied' : 'failed');
+      return ok;
     } catch {
       await copied;
       setClipboardStatus('failed');
+      return false;
     }
   };
 
@@ -3328,8 +3346,23 @@ export function RemoteDesktopPanel({
   // clipboard: the Windows and Mac workers copy by pressing their own copy
   // shortcut, which finds nothing left to copy after a cut.
   const cutRemoteSelection = async () => {
-    await copyRemoteSelection();
-    clientRef.current?.tapChords([remoteDesktopMobileShortcutKeys('cut', targetPlatform)]);
+    const originatingClient = clientRef.current;
+    if (!originatingClient || !snapshot.inputEnabled) return;
+    const originatingEpoch = originatingClient.current().inputEpoch;
+    const originatingClipboardEpoch = clipboardWriteEpochRef.current;
+    const copied = await copyRemoteSelection();
+    if (!copied) return;
+    if (clientRef.current !== originatingClient) return;
+    if (clipboardWriteEpochRef.current !== originatingClipboardEpoch) return;
+    const current = originatingClient.current();
+    if (
+      !current.inputEnabled
+      || current.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL
+      || current.inputEpoch !== originatingEpoch
+    ) {
+      return;
+    }
+    originatingClient.tapChords([remoteDesktopMobileShortcutKeys('cut', targetPlatform)]);
   };
 
   const stopAndClose = () => {

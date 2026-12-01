@@ -146,8 +146,10 @@ struct SelectionOwner {
            const char* accepted_target = "UTF8_STRING",
            int response_delay_ms = 0,
            Window focus_switch_target = None,
-           const char* format32_target = nullptr,
-           const char* empty_target = nullptr) {
+           const char* alt_format_target = nullptr,
+           const char* empty_target = nullptr,
+           int alt_format_bits = 32,
+           int alt_format_items = 1) {
     text = std::move(value);
     display = XOpenDisplay(nullptr);
     if (display == nullptr) return false;
@@ -158,12 +160,12 @@ struct SelectionOwner {
     if (XGetSelectionOwner(display, selection) != window) return false;
     const std::string sel_name(selection_name);
     const std::string target_name(accepted_target);
-    const std::string fmt32_name(format32_target ? format32_target : "");
+    const std::string fmt_name(alt_format_target ? alt_format_target : "");
     const std::string empty_name(empty_target ? empty_target : "");
-    server = std::thread([this, sel_name, target_name, fmt32_name, empty_name, response_delay_ms, focus_switch_target] {
+    server = std::thread([this, sel_name, target_name, fmt_name, empty_name, alt_format_bits, alt_format_items, response_delay_ms, focus_switch_target] {
       const Atom owned_selection = XInternAtom(display, sel_name.c_str(), False);
       const Atom expected_target = XInternAtom(display, target_name.c_str(), False);
-      const Atom bad_fmt32_target = fmt32_name.empty() ? None : XInternAtom(display, fmt32_name.c_str(), False);
+      const Atom bad_fmt_target = fmt_name.empty() ? None : XInternAtom(display, fmt_name.c_str(), False);
       const Atom zero_len_target = empty_name.empty() ? None : XInternAtom(display, empty_name.c_str(), False);
       bool switched_focus = false;
       struct PendingReply {
@@ -185,11 +187,20 @@ struct SelectionOwner {
         reply.target = request.target;
         reply.time = request.time;
         reply.property = None;
-        if (bad_fmt32_target != None && request.target == bad_fmt32_target) {
-          const unsigned long dummy = 42;
-          XChangeProperty(display, request.requestor, request.property,
-                          XA_INTEGER, 32, PropModeReplace,
-                          reinterpret_cast<const unsigned char*>(&dummy), 1);
+        if (bad_fmt_target != None && request.target == bad_fmt_target) {
+          if (alt_format_bits == 16) {
+            std::vector<unsigned short> words(static_cast<std::size_t>(alt_format_items), 42);
+            XChangeProperty(display, request.requestor, request.property,
+                            XA_INTEGER, 16, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(words.data()),
+                            alt_format_items);
+          } else {
+            std::vector<unsigned long> words(static_cast<std::size_t>(alt_format_items), 42);
+            XChangeProperty(display, request.requestor, request.property,
+                            XA_INTEGER, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char*>(words.data()),
+                            alt_format_items);
+          }
           reply.property = request.property;
         } else if (zero_len_target != None && request.target == zero_len_target) {
           XChangeProperty(display, request.requestor, request.property,
@@ -352,16 +363,6 @@ struct ShortcutCopyClient {
         XFlush(display);
       };
       while (!stop.load()) {
-        {
-          std::lock_guard<std::mutex> lock(pending_mu);
-          if (pending_reown_text.has_value()) {
-            text = std::move(*pending_reown_text);
-            pending_reown_text.reset();
-            XSetSelectionOwner(display, owned_selection, window, CurrentTime);
-            XSync(display, False);
-            reown_done.store(true);
-          }
-        }
         while (XPending(display) > 0) {
           XEvent event;
           XNextEvent(display, &event);
@@ -1804,7 +1805,39 @@ int main(int argc, char** argv) {
         XCloseDisplay(display);
         return 165;
       }
-      std::printf("ReadSelection: continues fallback targets on non-8-bit format and 0-byte replies\n");
+
+      // Slightly over kMaxClipboardTextBytes in 32-bit (3073 * 4 = 12292B) or
+      // 16-bit (6145 * 2 = 12290B) format MUST be rejected directly without
+      // falling back to text/plain;charset=utf-8 / STRING.
+      {
+        SelectionOwner oversized_fmt32_owner;
+        if (!oversized_fmt32_owner.Own("CLIPBOARD", "should never fall back 32",
+                                       "text/plain;charset=utf-8", 0, None,
+                                       "UTF8_STRING", nullptr, 32, 3073)) {
+          XCloseDisplay(display);
+          return 174;
+        }
+        if (clipboard.CopySelection(&copied) || !copied.empty()) {
+          std::fprintf(stderr, "Oversized format=32 fell back instead of rejecting: [%s]\n", copied.c_str());
+          XCloseDisplay(display);
+          return 175;
+        }
+      }
+      {
+        SelectionOwner oversized_fmt16_owner;
+        if (!oversized_fmt16_owner.Own("CLIPBOARD", "should never fall back 16",
+                                       "STRING", 0, None,
+                                       "UTF8_STRING", nullptr, 16, 6145)) {
+          XCloseDisplay(display);
+          return 176;
+        }
+        if (clipboard.CopySelection(&copied) || !copied.empty()) {
+          std::fprintf(stderr, "Oversized format=16 fell back instead of rejecting: [%s]\n", copied.c_str());
+          XCloseDisplay(display);
+          return 177;
+        }
+      }
+      std::printf("ReadSelection: continues fallback on bounded non-8-bit/empty and rejects oversized 16/32-bit replies\n");
     }
 
     // CopySelection / InjectShortcut preserves externally held modifiers without tearing down held_keys_.
@@ -1818,7 +1851,7 @@ int main(int argc, char** argv) {
         return kc != 0 && (km[kc / 8] & (1 << (kc % 8))) != 0;
       };
 
-      // Non-terminal with held ControlLeft + SuperLeft.
+      // Non-terminal with held ControlLeft + MetaLeft (Super_L).
       ShortcutCopyClient gui_app;
       if (!gui_app.Open("Gedit", "gedit", false, false, "copied with held ctrl+super")) {
         XCloseDisplay(display);
@@ -1829,13 +1862,13 @@ int main(int argc, char** argv) {
       XSync(display, False);
 
       if (!held_input.EmitKey("ControlLeft", true) ||
-          !held_input.EmitKey("SuperLeft", true)) {
+          !held_input.EmitKey("MetaLeft", true)) {
         XCloseDisplay(display);
         return 167;
       }
       std::string copied;
       if (!clipboard.CopySelection(&copied) || copied != "copied with held ctrl+super") {
-        std::fprintf(stderr, "CopySelection failed with held ControlLeft+SuperLeft: [%s]\n", copied.c_str());
+        std::fprintf(stderr, "CopySelection failed with held ControlLeft+MetaLeft: [%s]\n", copied.c_str());
         held_input.ReleaseAllEmittedState();
         XCloseDisplay(display);
         return 168;

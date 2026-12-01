@@ -1284,8 +1284,13 @@ X11ClipboardAdapter::ReadSelectionStatus X11ClipboardAdapter::ReadSelection(
                            &bytes_after, &data) != Success) {
       continue;
     }
-    if (actual_type == incr || bytes_after > 0 ||
-        items > imcodes::rd::kMaxClipboardTextBytes) {
+    const std::size_t element_bytes =
+        (actual_format == 8 || actual_format == 16 || actual_format == 32)
+            ? static_cast<std::size_t>(actual_format / 8)
+            : 1;
+    const bool exceeds_max_bytes =
+        items > (imcodes::rd::kMaxClipboardTextBytes / element_bytes);
+    if (actual_type == incr || bytes_after > 0 || exceeds_max_bytes) {
       if (data != nullptr) XFree(data);
       return ReadSelectionStatus::kRejected;
     }

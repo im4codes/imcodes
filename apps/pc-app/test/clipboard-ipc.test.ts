@@ -10,7 +10,7 @@ import {
   createPcAppClipboardController,
 } from '../src/clipboard-ipc.js';
 import { createPcAppShell } from '../src/shell.js';
-import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from '../src/voice-ipc.js';
+import type { PcAppIpcFrameLike, PcAppIpcInvokeEventLike, PcAppIpcMainLike } from '../src/voice-ipc.js';
 
 function createMockIpcMain() {
   const handlers = new Map<string, (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => Promise<unknown> | unknown>();
@@ -72,12 +72,23 @@ describe('PC App trusted clipboard IPC', () => {
     expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.writeText)).toBe(false);
   });
 
-  it('enforces isTrustedMainWindowSender inside createPcAppShell (trusted active origin vs evil origin/frame/child window)', async () => {
+  it('enforces top-level mainFrame identity inside createPcAppShell (rejects same-origin iframe, missing/detached frame, and cross-origin senders)', async () => {
     const userDataDir = mkdtempSync(join(tmpdir(), 'pc-app-clipboard-shell-'));
     tempDirs.push(userDataDir);
     const { ipcMain, handlers } = createMockIpcMain();
     const written: string[] = [];
     let mainUrl = '';
+    let frameDestroyed = false;
+
+    const topFrame: PcAppIpcFrameLike = {
+      get url() {
+        return mainUrl;
+      },
+      detached: false,
+      parent: null,
+      isDestroyed: () => frameDestroyed,
+    };
+    topFrame.top = topFrame;
 
     const session = Object.assign(new EventEmitter(), {
       setPermissionRequestHandler: vi.fn(),
@@ -90,6 +101,9 @@ describe('PC App trusted clipboard IPC', () => {
       id: 1,
       isDestroyed: () => false,
       getURL: () => mainUrl,
+      get mainFrame() {
+        return topFrame;
+      },
       setWindowOpenHandler: vi.fn(),
       reload: vi.fn(),
       reloadIgnoringCache: vi.fn(),
@@ -131,45 +145,77 @@ describe('PC App trusted clipboard IPC', () => {
 
       await shell.ensureWindow();
 
-      // Before selecting any trusted server (welcome/null active origin), reject.
+      // Before selecting any trusted server (welcome/null active origin), reject even with topFrame.
       expect(
-        await handler(
-          { sender: fakeWebContents, senderFrame: { url: 'https://app.example.com/' } },
-          'too early',
-        ),
+        await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'too early'),
       ).toBe(false);
 
       await shell.addAndSelectServer('https://app.example.com', 'Primary');
 
-      // Active trusted origin in main window succeeds.
+      // Active trusted origin from the live top-level mainFrame succeeds.
       expect(
-        await handler(
-          { sender: fakeWebContents, senderFrame: { url: 'https://app.example.com/remote-desktop' } },
-          'trusted copy',
-        ),
+        await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'trusted copy'),
       ).toBe(true);
 
-      // Untrusted iframe URL, second untrusted domain, or non-main webContents are rejected.
+      // Missing or null senderFrame is rejected (never falls back to webContents URL).
+      expect(await handler({ sender: fakeWebContents }, 'missing frame')).toBe(false);
+      expect(await handler({ sender: fakeWebContents, senderFrame: null }, 'null frame')).toBe(false);
+
+      // Same-origin subframe (child iframe pointing at https://app.example.com) MUST be rejected.
+      const sameOriginChildFrame: PcAppIpcFrameLike = {
+        url: 'https://app.example.com/embedded-widget',
+        detached: false,
+        parent: topFrame,
+        top: topFrame,
+        isDestroyed: () => false,
+      };
+      expect(
+        await handler({ sender: fakeWebContents, senderFrame: sameOriginChildFrame }, 'same-origin iframe'),
+      ).toBe(false);
+
+      // Even a frame spoofing parent:null without matching webContents.mainFrame is rejected.
+      const detachedStaleFrame: PcAppIpcFrameLike = {
+        url: 'https://app.example.com/old-page',
+        detached: false,
+        parent: null,
+        isDestroyed: () => false,
+      };
+      detachedStaleFrame.top = detachedStaleFrame;
+      expect(
+        await handler({ sender: fakeWebContents, senderFrame: detachedStaleFrame }, 'stale main frame'),
+      ).toBe(false);
+
+      // Detached / destroyed topFrame is rejected.
+      topFrame.detached = true;
+      expect(await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'detached frame')).toBe(false);
+      topFrame.detached = false;
+      frameDestroyed = true;
+      expect(await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'destroyed frame')).toBe(false);
+      frameDestroyed = false;
+
+      // Cross-origin senderFrame URL or foreign webContents is rejected.
       expect(
         await handler(
-          { sender: fakeWebContents, senderFrame: { url: 'https://evil.example.com/embed' } },
+          { sender: fakeWebContents, senderFrame: { url: 'https://evil.example.com/embed', parent: topFrame, top: topFrame } },
           'iframe steal',
         ),
       ).toBe(false);
       expect(
+        await handler({ sender: { id: 99 }, senderFrame: topFrame }, 'rogue window'),
+      ).toBe(false);
+
+      // Oversized payload over trusted topFrame is still rejected.
+      expect(
         await handler(
-          { sender: { id: 99 }, senderFrame: { url: 'https://app.example.com/' } },
-          'rogue window',
+          { sender: fakeWebContents, senderFrame: topFrame },
+          'x'.repeat(PC_APP_CLIPBOARD_MAX_TEXT_BYTES + 1),
         ),
       ).toBe(false);
 
       // If main webContents drifted off active origin, reject.
       mainUrl = 'https://evil.example.com/phish';
       expect(
-        await handler(
-          { sender: fakeWebContents, senderFrame: { url: 'https://app.example.com/' } },
-          'drifted url',
-        ),
+        await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'drifted url'),
       ).toBe(false);
 
       expect(written).toEqual(['trusted copy']);

@@ -235,9 +235,17 @@ export type PcAppVoiceEvent =
   | { type: 'error'; code: string; target?: 'mic' | 'speech'; message?: string }
   | { type: 'end' };
 
+export interface PcAppIpcFrameLike {
+  url?: string;
+  detached?: boolean;
+  parent?: PcAppIpcFrameLike | null;
+  top?: PcAppIpcFrameLike | null;
+  isDestroyed?: () => boolean;
+}
+
 export interface PcAppIpcInvokeEventLike {
   sender: unknown;
-  senderFrame?: { url?: string } | null;
+  senderFrame?: PcAppIpcFrameLike | null;
 }
 
 export interface PcAppIpcMainLike {

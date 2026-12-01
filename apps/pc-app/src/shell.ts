@@ -49,6 +49,7 @@ import {
 } from './download-ipc.js';
 import {
   createPcAppVoiceController,
+  type PcAppIpcFrameLike,
   type PcAppIpcInvokeEventLike,
   type PcAppIpcMainLike,
   type PcAppVoiceControllerDeps,
@@ -64,6 +65,7 @@ export interface ShellWindowLike extends TrustedWindowLike {
   show?(): void;
   focus?(): void;
   webContents: TrustedWindowLike['webContents'] & SecurityWebContentsLike & {
+    mainFrame?: PcAppIpcFrameLike | null;
     session: SecuritySessionLike & {
       cookies?: CookiesChangeEventLike;
       clearStorageData?(options?: { origin?: string }): Promise<void>;
@@ -550,8 +552,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return false;
     return true;
   };
+  const isTrustedMainWindowTopFrameSender = (event: PcAppIpcInvokeEventLike): boolean => {
+    if (!isTrustedMainWindowSender(event)) return false;
+    const senderFrame = event.senderFrame;
+    if (!senderFrame || typeof senderFrame !== 'object') return false;
+    if (senderFrame.detached === true) return false;
+    if (typeof senderFrame.isDestroyed === 'function' && senderFrame.isDestroyed()) return false;
+    const activeOrigin = controller.getActiveOrigin();
+    const trustedOrigins = store.trustedOrigins();
+    const frameUrl = typeof senderFrame.url === 'string' ? senderFrame.url : '';
+    if (!activeOrigin || !frameUrl || !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) {
+      return false;
+    }
+    if (senderFrame.parent != null) return false;
+    if (senderFrame.top !== undefined && senderFrame.top !== senderFrame) return false;
+    let mainFrame: PcAppIpcFrameLike | null | undefined;
+    try {
+      mainFrame = mainWindow?.webContents.mainFrame;
+    } catch {
+      return false;
+    }
+    if (!mainFrame || senderFrame !== mainFrame) return false;
+    return true;
+  };
   const clipboardController = createPcAppClipboardController({
-    isTrustedSender: isTrustedMainWindowSender,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
     writeText: deps.writeClipboardText,
   });
   if (deps.ipcMain) {

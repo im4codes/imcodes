@@ -3219,13 +3219,32 @@ describe('RemoteDesktopPanel mobile gestures', () => {
       });
     });
 
-    it('takes a PC operator\'s Linux selection on Control+Shift+C and forwards the terminal chord', async () => {
+    it('routes a PC operator\'s Control+Shift+C on Linux exclusively through the copy bridge without sending a duplicate KeyC', async () => {
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
         value: { readText: vi.fn(async () => ''), writeText: vi.fn(async () => {}) },
       });
       await withControllerPlatform('Win32', async () => {
         const { stage } = await renderPanel(undefined, [...LINUX_TARGET_CAPABILITIES]);
+        let keydownEvent!: KeyboardEvent;
+        await act(async () => {
+          keydownEvent = new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
+            ctrlKey: true, shiftKey: true,
+          });
+          stage.dispatchEvent(keydownEvent);
+          await Promise.resolve();
+        });
+        expect(keydownEvent.defaultPrevented).toBe(true);
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
+        expect(key).not.toHaveBeenCalled();
+        const keyupWhileHeld = press(stage, 'keyup', {
+          code: 'KeyC', key: 'c', ctrlKey: true, shiftKey: true,
+        });
+        expect(keyupWhileHeld.defaultPrevented).toBe(true);
+        expect(key).not.toHaveBeenCalled();
+
+        // Also consume KeyC keyup cleanly even if Ctrl/Shift were lifted first.
         await act(async () => {
           stage.dispatchEvent(new KeyboardEvent('keydown', {
             bubbles: true, cancelable: true, code: 'KeyC', key: 'c',
@@ -3233,18 +3252,10 @@ describe('RemoteDesktopPanel mobile gestures', () => {
           }));
           await Promise.resolve();
         });
-        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
-        expect(key).toHaveBeenCalledWith(
-          'KeyC', 'c', true, false, { control: true, alt: false },
-        );
-        const keyup = press(stage, 'keyup', {
-          code: 'KeyC', key: 'c', ctrlKey: true, shiftKey: true,
-        });
-        expect(keyup.defaultPrevented).toBe(true);
-        expect(key).toHaveBeenCalledWith(
-          'KeyC', 'c', false, false, { control: true, alt: false },
-        );
-        expect(requestRemoteClipboard).toHaveBeenCalledTimes(1);
+        const keyupAfterModifiersLifted = press(stage, 'keyup', { code: 'KeyC', key: 'c' });
+        expect(keyupAfterModifiersLifted.defaultPrevented).toBe(true);
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(2);
+        expect(key).not.toHaveBeenCalled();
       });
     });
 
@@ -6528,36 +6539,123 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
             code: 'KeyC',
             key: 'c',
             ctrlKey: true,
-            modifierStates: { Control: true },
+            shiftKey: true,
+            modifierStates: { Control: true, Shift: true },
           });
           rendered.stage.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
         });
         expect(requestRemoteClipboard).toHaveBeenCalledTimes(3);
         await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('deduped keyboard copy'));
 
+        tapChords.mockClear();
+        key.mockClear();
         requestRemoteClipboard.mockResolvedValueOnce('deduped keyboard cut');
         await act(async () => {
           fireEvent.keyDown(rendered.stage, {
             code: 'KeyX',
-            key: 'X',
+            key: 'x',
             ctrlKey: true,
-            shiftKey: true,
-            modifierStates: { Control: true, Shift: true },
+            modifierStates: { Control: true },
           });
           rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
         });
         expect(requestRemoteClipboard).toHaveBeenCalledTimes(4);
         await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('deduped keyboard cut'));
+        await vi.waitFor(() => expect(tapChords).toHaveBeenCalledTimes(1));
+        expect(key).not.toHaveBeenCalled();
 
-        // 5. While clipboard sync is toggled OFF, stage copy/cut events do not trigger copyRemoteSelection.
+        // 5. Cut safety counterexamples: never cut remote when local clipboard write fails or selection is empty.
+        tapChords.mockClear();
+        pcWrite.mockResolvedValueOnce(false);
+        browserWrite.mockRejectedValueOnce(new Error('Document is not focused.'));
+        requestRemoteClipboard.mockResolvedValueOnce('bridge and browser fail');
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(await rendered.findByText('remote_desktop.clipboard_failed')).toBeTruthy();
+        expect(tapChords).not.toHaveBeenCalled();
+
+        requestRemoteClipboard.mockResolvedValueOnce('');
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        expect(await rendered.findByText('remote_desktop.clipboard_empty')).toBeTruthy();
+        expect(tapChords).not.toHaveBeenCalled();
+
+        // Cut safety: if input epoch changes while waiting for requestRemoteClipboard, do not cut remote.
+        let finishPendingCutCopy!: (value: string) => void;
+        requestRemoteClipboard.mockImplementationOnce(() => new Promise<string>((resolve) => {
+          finishPendingCutCopy = resolve;
+        }));
+        await act(async () => {
+          rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
+        });
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+          });
+        });
+        await act(async () => {
+          finishPendingCutCopy('copied across epoch boundary');
+        });
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('copied across epoch boundary'));
+        expect(tapChords).not.toHaveBeenCalled();
+
+        // 6. Stale native clipboard write failure must NOT trigger browser fallback after newer update B or sync OFF.
+        browserWrite.mockClear();
+        let finishSlowNativeA!: (ok: boolean) => void;
+        pcWrite.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+          finishSlowNativeA = resolve;
+        }));
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+            remoteClipboardUpdate: { id: 11, text: 'stale native A' },
+          });
+        });
+        pcWrite.mockResolvedValueOnce(true);
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+            remoteClipboardUpdate: { id: 12, text: 'newer native B' },
+          });
+        });
+        await vi.waitFor(() => expect(pcWrite).toHaveBeenCalledWith('newer native B'));
+        await act(async () => {
+          finishSlowNativeA(false);
+        });
+        expect(browserWrite).not.toHaveBeenCalled();
+
+        // Also when clipboard sync is toggled OFF while native A is in flight, A's rejection must not call browserWrite.
+        let finishSlowNativeC!: (ok: boolean) => void;
+        pcWrite.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+          finishSlowNativeC = resolve;
+        }));
+        await act(async () => {
+          currentHooks.onSnapshot({
+            ...baseSnapshot,
+            inputEpoch: 2,
+            remoteClipboardUpdate: { id: 13, text: 'in-flight native C' },
+          });
+        });
         await act(async () => {
           (rendered.getByRole('button', { name: 'remote_desktop.clipboard_sync' }) as HTMLButtonElement).click();
         });
         await act(async () => {
+          finishSlowNativeC(false);
+        });
+        expect(browserWrite).not.toHaveBeenCalled();
+
+        // 7. While clipboard sync is toggled OFF, stage copy/cut events do not trigger copyRemoteSelection.
+        const copyCallsBeforeOff = requestRemoteClipboard.mock.calls.length;
+        await act(async () => {
           rendered.stage.dispatchEvent(new Event('copy', { bubbles: true, cancelable: true }));
           rendered.stage.dispatchEvent(new Event('cut', { bubbles: true, cancelable: true }));
         });
-        expect(requestRemoteClipboard).toHaveBeenCalledTimes(4);
+        expect(requestRemoteClipboard).toHaveBeenCalledTimes(copyCallsBeforeOff);
       } finally {
         rendered.unmount();
         Reflect.deleteProperty(globalThis as object, '__IMCODES_PC_APP__');
