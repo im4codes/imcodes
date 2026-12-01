@@ -690,4 +690,46 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
     expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
   });
+
+  it('prevents a stale right-click menu toggle from clearing the new account default on account switch and allows B fresh menu to clear B only', async () => {
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+    saveServerDefaultUploadTransport('user-b', 'srv-1', FILE_RELAY_MODE.DIRECT);
+
+    render(
+      <SessionControls
+        ws={makeWs() as never}
+        connected={true}
+        activeSession={makeSession('menu-scope')}
+        quickData={makeQuickData() as never}
+        serverId="srv-1"
+      />,
+    );
+
+    const menuBtn = screen.getByTestId('composer-upload-menu-btn');
+    menuBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await screen.findByTestId('composer-upload-menu');
+    const staleToggleBtn = screen.getByTestId('composer-upload-default-toggle');
+    expect(staleToggleBtn.textContent).toContain('Default: Relay upload');
+
+    // Switch to account B and synchronously click A's stale clear button in the same event loop
+    setFileRelayUser('user-b');
+    staleToggleBtn.click();
+
+    await waitFor(() => expect(screen.queryByTestId('composer-upload-menu')).toBeNull());
+    expect(readServerDefaultUploadTransport('user-b', 'srv-1')).toBe(FILE_RELAY_MODE.DIRECT);
+    expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.R2);
+
+    // Account B opens a fresh right-click menu and clears only B's default
+    const menuBtnB = screen.getByTestId('composer-upload-menu-btn');
+    expect(menuBtnB.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.DIRECT);
+    menuBtnB.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await screen.findByTestId('composer-upload-menu');
+    const toggleBtnB = screen.getByTestId('composer-upload-default-toggle');
+    expect(toggleBtnB.textContent).toContain('Default: Direct upload');
+    fireEvent.click(toggleBtnB);
+
+    await waitFor(() => expect(readServerDefaultUploadTransport('user-b', 'srv-1')).toBeNull());
+    expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(FILE_RELAY_MODE.R2);
+  });
 });

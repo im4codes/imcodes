@@ -3637,7 +3637,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const fileInputRef = useRef<HTMLInputElement>(null);
   const relayFileInputRef = useRef<HTMLInputElement>(null);
   const uploadMenuRef = useRef<HTMLDivElement>(null);
-  const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
+  const [uploadMenuScope, setUploadMenuScope] = useState<UploadChoiceScope | null>(null);
+  const uploadMenuScopeRef = useRef<UploadChoiceScope | null>(null);
+  uploadMenuScopeRef.current = uploadMenuScope;
   type UploadChoiceScope = {
     userId: string | null;
     serverId: string | null;
@@ -3660,17 +3662,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [, bumpRelayPrefsVersion] = useState(0);
   useLayoutEffect(() => (
     subscribeR2RelayState(() => {
+      const nextR2Enabled = isServerR2RelayEnabled();
+      const nextUserId = getFileRelayUser();
       const existing = pendingUploadChoiceRef.current;
-      if (
-        existing
-        && (
-          !isServerR2RelayEnabled()
-          || existing.scope.userId !== getFileRelayUser()
-        )
-      ) {
+      if (existing && (!nextR2Enabled || existing.scope.userId !== nextUserId)) {
         pendingUploadChoiceRef.current = null;
         setPendingUploadChoice(null);
         setRememberUploadDefault(false);
+      }
+      const existingMenu = uploadMenuScopeRef.current;
+      if (existingMenu && (!nextR2Enabled || existingMenu.userId !== nextUserId)) {
+        uploadMenuScopeRef.current = null;
+        setUploadMenuScope(null);
       }
       bumpRelayPrefsVersion((v) => v + 1);
     })
@@ -10063,22 +10066,77 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     void uploadAttachmentFiles(choice.files, preferRelay ? { preferRelay: true } : undefined);
     focusComposerForTyping();
   }, [activeSession?.name, clearPendingUploadChoice, focusComposerForTyping, inputDisabled, rememberUploadDefault, serverId, uploadAttachmentFiles]);
-  const handleClearDefaultUploadTransport = useCallback(() => {
-    if (!serverId) return;
-    saveServerDefaultUploadTransport(getFileRelayUser(), serverId, null);
-  }, [serverId]);
+  const openUploadMenu = useCallback(() => {
+    const liveUserId = getFileRelayUser();
+    if (!isServerR2RelayEnabled() || !serverId || uploadDisabled) return;
+    const nextScope: UploadChoiceScope = {
+      userId: liveUserId,
+      serverId,
+      sessionName: activeSession?.name ?? null,
+    };
+    uploadMenuScopeRef.current = nextScope;
+    setUploadMenuScope(nextScope);
+  }, [activeSession?.name, serverId, uploadDisabled]);
+  const closeUploadMenu = useCallback(() => {
+    uploadMenuScopeRef.current = null;
+    setUploadMenuScope(null);
+  }, []);
+  const toggleUploadMenu = useCallback(() => {
+    const cur = uploadMenuScopeRef.current;
+    const liveScope: UploadChoiceScope = {
+      userId: getFileRelayUser(),
+      serverId: serverId ?? null,
+      sessionName: activeSession?.name ?? null,
+    };
+    if (cur && matchesUploadChoiceScope(cur, liveScope)) {
+      closeUploadMenu();
+    } else {
+      openUploadMenu();
+    }
+  }, [activeSession?.name, closeUploadMenu, openUploadMenu, serverId]);
+  const uploadMenuOpen = (
+    uploadMenuScope !== null
+    && r2RelayAvailable
+    && !uploadDisabled
+    && !!serverId
+    && matchesUploadChoiceScope(uploadMenuScope, currentUploadChoiceScope)
+  );
+  const handleClearDefaultUploadTransport = useCallback((
+    expectedUserId: string | null,
+    expectedServerId: string | null,
+  ) => {
+    const liveUserId = getFileRelayUser();
+    const liveServerId = serverId ?? null;
+    const liveSessionName = activeSession?.name ?? null;
+    const liveMenuScope = uploadMenuScopeRef.current;
+    if (
+      !isServerR2RelayEnabled()
+      || !expectedUserId
+      || !expectedServerId
+      || expectedUserId !== liveUserId
+      || expectedServerId !== liveServerId
+      || !liveMenuScope
+      || liveMenuScope.userId !== expectedUserId
+      || liveMenuScope.serverId !== expectedServerId
+      || liveMenuScope.sessionName !== liveSessionName
+    ) {
+      closeUploadMenu();
+      return;
+    }
+    saveServerDefaultUploadTransport(expectedUserId, expectedServerId, null);
+  }, [activeSession?.name, closeUploadMenu, serverId]);
   const resolveLiveDefaultUploadTransport = useCallback((): FileRelayMode | null => (
     isServerR2RelayEnabled() && serverId ? getCurrentServerDefaultUploadTransport(serverId) : null
   ), [serverId]);
   useLayoutEffect(() => {
-    setUploadMenuOpen(false);
+    closeUploadMenu();
     clearPendingUploadChoice();
-  }, [serverId, activeSession?.name, currentRelayUserId, clearPendingUploadChoice]);
+  }, [serverId, activeSession?.name, currentRelayUserId, closeUploadMenu, clearPendingUploadChoice]);
   useEffect(() => {
     if (!r2RelayAvailable || uploadDisabled || !serverId) {
-      setUploadMenuOpen(false);
+      closeUploadMenu();
     }
-  }, [r2RelayAvailable, uploadDisabled, serverId]);
+  }, [r2RelayAvailable, uploadDisabled, serverId, closeUploadMenu]);
   useEffect(() => {
     if (!r2RelayAvailable || inputDisabled || !serverId) {
       clearPendingUploadChoice();
@@ -10108,13 +10166,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const handlePointerOutside = (e: Event) => {
       const target = e.target as Node | null;
       if (target && uploadMenuRef.current?.contains(target)) return;
-      setUploadMenuOpen(false);
+      closeUploadMenu();
     };
     const handleKeyDownEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setUploadMenuOpen(false);
+        closeUploadMenu();
       }
     };
     document.addEventListener('pointerdown', handlePointerOutside, true);
@@ -10125,13 +10183,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       document.removeEventListener('mousedown', handlePointerOutside, true);
       document.removeEventListener('keydown', handleKeyDownEscape, true);
     };
-  }, [uploadMenuOpen]);
+  }, [uploadMenuOpen, closeUploadMenu]);
   const triggerDirectFileUpload = () => {
-    setUploadMenuOpen(false);
+    closeUploadMenu();
     fileInputRef.current?.click();
   };
   const triggerRelayFileUpload = () => {
-    setUploadMenuOpen(false);
+    closeUploadMenu();
     relayFileInputRef.current?.click();
   };
   const defaultUploadModeLabel = effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2
@@ -10142,13 +10200,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sharedUploadActionProps = {
     r2RelayAvailable,
     uploadMenuOpen,
-    onToggleMenu: () => setUploadMenuOpen((open) => !open),
-    onOpenMenu: () => setUploadMenuOpen(true),
+    onToggleMenu: toggleUploadMenu,
+    onOpenMenu: openUploadMenu,
     onDirectUpload: triggerDirectFileUpload,
     onRelayUpload: triggerRelayFileUpload,
     defaultTransport: effectiveDefaultUploadTransport,
     resolveDefaultTransport: resolveLiveDefaultUploadTransport,
-    onClearDefaultTransport: handleClearDefaultUploadTransport,
+    onClearDefaultTransport: () => handleClearDefaultUploadTransport(currentRelayUserId, serverId ?? null),
     defaultCheckedLabel: defaultUploadModeLabel
       ? t('upload.default_active_menu', { mode: defaultUploadModeLabel })
       : undefined,
