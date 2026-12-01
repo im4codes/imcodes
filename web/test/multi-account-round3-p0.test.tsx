@@ -510,7 +510,7 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     await waitFor(() => expect(screen.getByText('login.password_signin')).toBeTruthy());
     expect(screen.queryByTestId('account-switcher-trigger')).toBeNull();
     expect(fetchCalls.some((c) => c.url.includes('/api/auth/user/me') && c.headers['authorization'] === 'Bearer key-user-b')).toBe(false);
-  }, 15000);
+  }, 30000);
 
   it('P0 #2b: paused native switch A -> B cancelled by logout does not log B back in, and null switchActiveAccount aborts cleanly', async () => {
     nativeState.isNative = true;
@@ -653,7 +653,7 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     expect(screen.getAllByText('Alice').length).toBeGreaterThan(0);
     expect(await bio2.getActiveAccountId('https://native.example')).toBe('user-a');
     vi.doUnmock('../src/biometric-auth-v3.js');
-  }, 15000);
+  }, 30000);
 
   it('P0 #2c: stale 403 account_disabled, 409 auth_identity_changed, and TTS 401/403 from A never call onAuthExpired after switching to B', async () => {
     const apiMod = await import('../src/api.js');

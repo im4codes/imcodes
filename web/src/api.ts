@@ -232,7 +232,16 @@ export function resetRefreshStateForTesting(): void {
   _crossTabRefreshStartedAt = 0;
   _authCookieEpoch += 1;
   _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
+  _authRefreshExecTimeoutMs = AUTH_REFRESH_EXEC_TIMEOUT_MS;
   _authCookieQueue = Promise.resolve();
+  for (const abortFn of [..._activeCookieMutexAbortFns]) {
+    abortFn();
+  }
+  _activeCookieMutexAbortFns.clear();
+  for (const resolveWaiter of [..._crossTabRefreshWaiters]) {
+    resolveWaiter(false);
+  }
+  _crossTabRefreshWaiters.clear();
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(AUTH_COOKIE_ACTIVE_USER_KEY);
@@ -242,6 +251,10 @@ export function resetRefreshStateForTesting(): void {
 
 export function setAuthCookieLockWaitMsForTesting(waitMs?: number): void {
   _authCookieLockWaitMs = typeof waitMs === 'number' && waitMs > 0 ? waitMs : AUTH_COOKIE_LEASE_MS;
+}
+
+export function setAuthRefreshTimeoutMsForTesting(timeoutMs?: number): void {
+  _authRefreshExecTimeoutMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : AUTH_REFRESH_EXEC_TIMEOUT_MS;
 }
 
 /** Return the currently configured Bearer API key, if any. */
@@ -411,7 +424,12 @@ let _inLockRefreshPromise: Promise<boolean> | null = null;
 const AUTH_COOKIE_LOCK_NAME = 'imcodes-auth-cookie-mutex';
 const AUTH_COOKIE_ACTIVE_USER_KEY = 'imcodes_cookie_active_user_v1';
 const AUTH_COOKIE_LEASE_MS = 15_000;
+// Bounded strictly below AUTH_COOKIE_LEASE_MS so a stalled /api/auth/refresh or
+// /api/auth/user/me releases the cross-tab Web Lock before waiters hit 503 busy.
+const AUTH_REFRESH_EXEC_TIMEOUT_MS = 12_000;
 let _authCookieLockWaitMs = AUTH_COOKIE_LEASE_MS;
+let _authRefreshExecTimeoutMs = AUTH_REFRESH_EXEC_TIMEOUT_MS;
+const _activeCookieMutexAbortFns = new Set<() => void>();
 
 function readCookieActiveUserMarker(): { userId: string | null; tabId?: string } | null {
   try {
@@ -457,9 +475,18 @@ async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
   if (typeof navigator === 'undefined' || typeof navigator.locks?.request !== 'function') {
     throw new ApiError(503, 'auth_cookie_mutex_unavailable');
   }
+  const startEpoch = _authCookieEpoch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   let acquired = false;
   let timedOut = false;
+  let epochAborted = false;
+  const abortAcquisition = () => {
+    if (!acquired) {
+      epochAborted = true;
+      controller?.abort();
+    }
+  };
+  _activeCookieMutexAbortFns.add(abortAcquisition);
   const timer = controller
     ? setTimeout(() => {
         if (!acquired) {
@@ -476,21 +503,44 @@ async function withCrossTabCookieMutex<T>(fn: () => Promise<T>): Promise<T> {
     ) => Promise<T>)(
       AUTH_COOKIE_LOCK_NAME,
       controller ? { signal: controller.signal } : {},
-      () => {
+      async () => {
+        if (_authCookieEpoch !== startEpoch || epochAborted) {
+          throw new ApiError(503, 'auth_cookie_mutex_aborted');
+        }
         if (timedOut) {
           throw new ApiError(503, 'auth_cookie_mutex_busy');
         }
         acquired = true;
         if (timer !== null) clearTimeout(timer);
-        return fn();
+        let releaseEpochRace!: (err: unknown) => void;
+        const epochPromise = new Promise<never>((_resolve, reject) => {
+          releaseEpochRace = reject;
+        });
+        epochPromise.catch(() => {});
+        const onEpochReset = () => {
+          epochAborted = true;
+          releaseEpochRace(new ApiError(503, 'auth_cookie_mutex_aborted'));
+        };
+        _activeCookieMutexAbortFns.add(onEpochReset);
+        try {
+          const opPromise = Promise.resolve().then(fn);
+          opPromise.catch(() => {});
+          return await Promise.race([opPromise, epochPromise]);
+        } finally {
+          _activeCookieMutexAbortFns.delete(onEpochReset);
+        }
       },
     );
   } catch (err) {
+    if (epochAborted || _authCookieEpoch !== startEpoch) {
+      throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    }
     if (timedOut || (!acquired && controller?.signal.aborted && err instanceof DOMException && err.name === 'AbortError')) {
       throw new ApiError(503, 'auth_cookie_mutex_busy');
     }
     throw err;
   } finally {
+    _activeCookieMutexAbortFns.delete(abortAcquisition);
     if (timer !== null) clearTimeout(timer);
   }
 }
@@ -582,8 +632,8 @@ async function waitForCrossTabRefresh(): Promise<boolean | null> {
   });
 }
 
-async function verifyCurrentSession(): Promise<boolean> {
-  const res = await rawFetch('/api/auth/user/me');
+async function verifyCurrentSession(signal?: AbortSignal): Promise<boolean> {
+  const res = await rawFetch('/api/auth/user/me', { signal });
   if (res.ok) {
     _lastRefreshAt = Date.now();
     return true;
@@ -593,44 +643,75 @@ async function verifyCurrentSession(): Promise<boolean> {
 }
 
 async function performSingleRefreshHttp(): Promise<boolean> {
-  // If another tab is refreshing, wait for its completion message instead of
-  // assuming success after a fixed delay. A stale lock is only taken over
-  // after a bounded wait and a failed /me confirmation.
-  if (_crossTabRefreshLocked) {
-    const waited = await waitForCrossTabRefresh();
-    if (waited !== null) {
-      if (waited) return verifyCurrentSession();
-      _crossTabRefreshLocked = false;
-      _crossTabRefreshStartedAt = 0;
-    } else {
-      const verified = await verifyCurrentSession();
-      if (verified) return true;
-      if (Date.now() - _crossTabRefreshStartedAt < REFRESH_LOCK_STALE_MS) {
-        _lastRefreshFailure = { status: 503, body: 'auth_refresh_coordination_pending' };
-        _refreshRetryAt = Date.now() + REFRESH_COORDINATION_RETRY_MS;
-        throw new ApiError(503, 'auth_refresh_coordination_pending');
-      }
-      _crossTabRefreshLocked = false;
-      _crossTabRefreshStartedAt = 0;
-    }
-  }
-  const refreshStartedAt = Date.now();
-  _crossTabRefreshLocked = true;
-  _crossTabRefreshStartedAt = refreshStartedAt;
-  publishRefreshMessage({ type: 'refresh-start', owner: _refreshTabId, startedAt: refreshStartedAt });
-  const hasCsrf = !!getCsrfToken();
-  const hasSession = document.cookie.includes(COOKIE_SESSION);
-  const hasRefresh = document.cookie.includes('rcc_refresh');
-  console.warn(`[auth] doRefresh: cookies present: session=${hasSession} refresh=${hasRefresh} csrf=${hasCsrf}`);
+  const startAuthEpoch = _authCookieEpoch;
+  const isSameEpoch = () => _authCookieEpoch === startAuthEpoch;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  let rejectRace!: (err: unknown) => void;
+  const abortRace = new Promise<never>((_resolve, reject) => {
+    rejectRace = reject;
+  });
+  abortRace.catch(() => {});
 
-  // Use rawFetch so the CSRF token is automatically attached
+  const onEpochAbort = () => {
+    const err = new ApiError(503, 'auth_cookie_mutex_aborted');
+    controller?.abort(err);
+    rejectRace(err);
+  };
+  _activeCookieMutexAbortFns.add(onEpochAbort);
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    const timeoutErr = new ApiError(503, 'auth_refresh_timeout');
+    controller?.abort(timeoutErr);
+    rejectRace(timeoutErr);
+  }, _authRefreshExecTimeoutMs);
+
   let refreshOk = false;
-  try {
-    const res = await rawFetch('/api/auth/refresh', { method: 'POST' });
+
+  const execute = async (): Promise<boolean> => {
+    // If another tab is refreshing, wait for its completion message instead of
+    // assuming success after a fixed delay. A stale lock is only taken over
+    // after a bounded wait and a failed /me confirmation.
+    if (_crossTabRefreshLocked) {
+      const waited = await waitForCrossTabRefresh();
+      if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+      if (waited !== null) {
+        if (waited) return verifyCurrentSession(controller?.signal);
+        _crossTabRefreshLocked = false;
+        _crossTabRefreshStartedAt = 0;
+      } else {
+        const verified = await verifyCurrentSession(controller?.signal);
+        if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
+        if (verified) return true;
+        if (Date.now() - _crossTabRefreshStartedAt < REFRESH_LOCK_STALE_MS) {
+          _lastRefreshFailure = { status: 503, body: 'auth_refresh_coordination_pending' };
+          _refreshRetryAt = Date.now() + REFRESH_COORDINATION_RETRY_MS;
+          throw new ApiError(503, 'auth_refresh_coordination_pending');
+        }
+        _crossTabRefreshLocked = false;
+        _crossTabRefreshStartedAt = 0;
+      }
+    }
+    const refreshStartedAt = Date.now();
+    _crossTabRefreshLocked = true;
+    _crossTabRefreshStartedAt = refreshStartedAt;
+    publishRefreshMessage({ type: 'refresh-start', owner: _refreshTabId, startedAt: refreshStartedAt });
+    const hasCsrf = !!getCsrfToken();
+    const hasSession = document.cookie.includes(COOKIE_SESSION);
+    const hasRefresh = document.cookie.includes('rcc_refresh');
+    console.warn(`[auth] doRefresh: cookies present: session=${hasSession} refresh=${hasRefresh} csrf=${hasCsrf}`);
+
+    // Use rawFetch so the CSRF token is automatically attached.
+    // Never bind this to any individual caller's AbortSignal: a canceled caller
+    // must never abort a shared in-flight refresh for concurrent callers.
+    const res = await rawFetch('/api/auth/refresh', { method: 'POST', signal: controller?.signal });
+    if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
     // 5xx means server is temporarily unavailable, not that the session expired.
     // Throw so callers can distinguish "no session" (false) from "server down" (throws).
     if (res.status >= 500) {
       const body = await res.text().catch(() => '');
+      if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
       console.warn(`[auth] doRefresh: server error ${res.status}: ${body}`);
       _lastRefreshFailure = { status: res.status, body };
       _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
@@ -638,6 +719,7 @@ async function performSingleRefreshHttp(): Promise<boolean> {
     }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
+      if (!isSameEpoch()) throw new ApiError(503, 'auth_cookie_mutex_aborted');
       console.warn(`[auth] doRefresh FAILED: ${res.status}: ${body}`);
       if (res.status !== 401 && res.status !== 403) {
         _lastRefreshFailure = { status: res.status, body };
@@ -661,16 +743,34 @@ async function performSingleRefreshHttp(): Promise<boolean> {
       refreshOk = true;
     }
     return res.ok;
+  };
+
+  try {
+    const execPromise = execute();
+    execPromise.catch(() => {});
+    return await Promise.race([execPromise, abortRace]);
   } catch (error) {
+    if (!isSameEpoch()) {
+      throw new ApiError(503, 'auth_cookie_mutex_aborted');
+    }
+    if (timedOut) {
+      _lastRefreshFailure = { status: 503, body: 'auth_refresh_timeout' };
+      _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
+      throw new ApiError(503, 'auth_refresh_timeout');
+    }
     if (error instanceof ApiError && error.status >= 500) throw error;
     const body = error instanceof Error ? error.message : 'server_unavailable';
     _lastRefreshFailure = { status: 503, body };
     _refreshRetryAt = Date.now() + RETRY_REFRESH_MS;
     throw error;
   } finally {
-    _crossTabRefreshLocked = false;
-    _crossTabRefreshStartedAt = 0;
-    publishRefreshMessage({ type: 'refresh-done', owner: _refreshTabId, ok: refreshOk });
+    clearTimeout(timer);
+    _activeCookieMutexAbortFns.delete(onEpochAbort);
+    if (isSameEpoch()) {
+      _crossTabRefreshLocked = false;
+      _crossTabRefreshStartedAt = 0;
+      publishRefreshMessage({ type: 'refresh-done', owner: _refreshTabId, ok: refreshOk });
+    }
   }
 }
 
@@ -705,7 +805,10 @@ async function doRefresh(): Promise<boolean> {
 /** Attempt a token refresh. Returns true if successful. Exported for use by WsClient. */
 export async function refreshSession(): Promise<boolean> {
   if (!refreshPromise) {
-    refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
+    const p = doRefresh().finally(() => {
+      if (refreshPromise === p) refreshPromise = null;
+    });
+    refreshPromise = p;
   }
   return refreshPromise;
 }
@@ -718,7 +821,10 @@ export async function refreshSession(): Promise<boolean> {
 function triggerRefreshForFetch(heldLock: boolean): Promise<boolean> {
   if (heldLock) {
     if (!_inLockRefreshPromise) {
-      _inLockRefreshPromise = performSingleRefreshHttp().finally(() => { _inLockRefreshPromise = null; });
+      const p = performSingleRefreshHttp().finally(() => {
+        if (_inLockRefreshPromise === p) _inLockRefreshPromise = null;
+      });
+      _inLockRefreshPromise = p;
     }
     return _inLockRefreshPromise;
   }
@@ -5379,11 +5485,9 @@ export async function synthesizeServerTtsSpeech(
       for (let attempt = 0; attempt < 2; attempt++) {
         throwIfAborted(signal);
         assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
-        if (!refreshPromise) {
-          refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-        }
+        const refreshAttemptPromise = refreshSession();
         try {
-          refreshed = await waitForPromiseWithSignal(refreshPromise, signal);
+          refreshed = await waitForPromiseWithSignal(refreshAttemptPromise, signal);
         } catch (err) {
           if (signal?.aborted) throw err;
           throw new ApiError(503, 'server_unavailable');
@@ -5409,10 +5513,7 @@ export async function synthesizeServerTtsSpeech(
     }
     if (errBody.includes('csrf_rejected')) {
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
-      if (!refreshPromise) {
-        refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
-      }
-      const ok = await waitForPromiseWithSignal(refreshPromise, signal).catch(() => false);
+      const ok = await waitForPromiseWithSignal(refreshSession(), signal).catch(() => false);
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch);
       if (ok) {
         res = await rawFetch(TTS_SPEECH_PATH, reqOpts);

@@ -277,6 +277,178 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
     vi.unstubAllGlobals();
   });
 
+  it('counterexample: hung refresh releases cross-tab Web Lock within execution timeout without logout so later callers succeed', async () => {
+    vi.useFakeTimers();
+    clearApiKey();
+    const expired = vi.fn();
+    onAuthExpired(expired);
+    let refreshAttempt = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/auth/refresh')) {
+        refreshAttempt += 1;
+        if (refreshAttempt === 1) {
+          // Simulates a blackholed socket whose fetch ignores AbortSignal.
+          return new Promise<Response>(() => {});
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.includes('/api/shares/open')) {
+        if (refreshAttempt < 2) {
+          return new Response('', { status: 401 });
+        }
+        return new Response(JSON.stringify({
+          server: { id: 'srv-recovered', name: 'Recovered', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'server', serverId: 'srv-recovered' },
+          coverage: {
+            effectiveRole: 'participant',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-rec'],
+            primaryShareId: 'share-rec',
+            authorizedAt: Date.now(),
+          },
+          sessions: [],
+          subSessions: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+    // Caller 1 triggers hung refresh and times out locally at 30ms.
+    let firstErr: unknown = null;
+    const p1 = openSharedEntry({ kind: 'server', serverId: 'srv-1' }, { timeoutMs: 30 }).catch((e) => { firstErr = e; });
+    await vi.advanceTimersByTimeAsync(50);
+    await p1;
+    expect(firstErr).toBeInstanceOf(SharedOpenTimeoutError);
+    expect(refreshAttempt).toBe(1);
+
+    // Advance past AUTH_REFRESH_EXEC_TIMEOUT_MS (12_000ms < AUTH_COOKIE_LEASE_MS 15_000ms)
+    // WITHOUT calling resetRefreshStateForTesting(): the hung refresh must unwind and release the Web Lock.
+    await vi.advanceTimersByTimeAsync(12_050);
+
+    const res2 = await openSharedEntry({ kind: 'server', serverId: 'srv-recovered' });
+    expect(res2.server.id).toBe('srv-recovered');
+    expect(refreshAttempt).toBe(2);
+    expect(expired).not.toHaveBeenCalled();
+
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('counterexample: Caller A aborted while Web Lock acquisition is pending never blocks Caller B or triggers duplicate refresh', async () => {
+    clearApiKey();
+    const originalLocksDesc = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    const originalLocks = navigator.locks;
+    let releaseExternalLock!: () => void;
+    const externalLockHeld = originalLocks.request(
+      'imcodes-auth-cookie-mutex',
+      () => new Promise<void>((resolve) => { releaseExternalLock = resolve; }),
+    );
+    await vi.waitFor(() => expect(releaseExternalLock).toBeTypeOf('function'));
+
+    let refreshCalls = 0;
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/auth/refresh')) {
+          refreshCalls += 1;
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.includes('/api/shares/open')) {
+          if (refreshCalls === 0) {
+            return new Response('', { status: 401 });
+          }
+          return new Response(JSON.stringify({
+            server: { id: 'srv-after-abort', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now() },
+            target: { kind: 'server', serverId: 'srv-after-abort' },
+            coverage: {
+              effectiveRole: 'participant',
+              historyCutoffAt: 0,
+              nextCoverageRecheckAt: null,
+              coveringShareIds: ['share-after-abort'],
+              primaryShareId: 'share-after-abort',
+              authorizedAt: Date.now(),
+            },
+            sessions: [],
+            subSessions: [],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('', { status: 404 });
+      }));
+
+      const ctrlA = new AbortController();
+      const promiseA = openSharedEntry({ kind: 'server', serverId: 'srv-a' }, { signal: ctrlA.signal });
+      const promiseB = openSharedEntry({ kind: 'server', serverId: 'srv-b' });
+
+      // Let both callers hit 401 and queue on the Web Lock before refresh fetch begins.
+      await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2));
+      expect(refreshCalls).toBe(0);
+
+      // Abort Caller A BEFORE the Web Lock is granted, then release the external lock holder.
+      ctrlA.abort(new DOMException('Caller A canceled early', 'AbortError'));
+      await expect(promiseA).rejects.toThrow();
+
+      releaseExternalLock();
+      await externalLockHeld;
+
+      const resB = await promiseB;
+      expect(resB.server.id).toBe('srv-after-abort');
+      expect(refreshCalls).toBe(1);
+    } finally {
+      releaseExternalLock?.();
+      await externalLockHeld.catch(() => {});
+      if (originalLocksDesc) {
+        Object.defineProperty(navigator, 'locks', originalLocksDesc);
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('counterexample: fails closed with 503 without calling /api/auth/refresh or expiring auth when navigator.locks is unavailable', async () => {
+    clearApiKey();
+    const expired = vi.fn();
+    onAuthExpired(expired);
+    const originalLocksDesc = Object.getOwnPropertyDescriptor(navigator, 'locks');
+    Object.defineProperty(navigator, 'locks', {
+      configurable: true,
+      value: undefined,
+    });
+
+    let refreshCalls = 0;
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/auth/refresh')) {
+          refreshCalls += 1;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (u.includes('/api/shares/open')) {
+          return new Response('', { status: 401 });
+        }
+        return new Response('', { status: 404 });
+      }));
+
+      await expect(
+        openSharedEntry({ kind: 'server', serverId: 'srv-no-locks' }),
+      ).rejects.toMatchObject({ status: 503, body: 'server_unavailable' });
+      expect(refreshCalls).toBe(0);
+      expect(expired).not.toHaveBeenCalled();
+    } finally {
+      if (originalLocksDesc) {
+        Object.defineProperty(navigator, 'locks', originalLocksDesc);
+      }
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('positive control: live request with 409 identity changed properly triggers onAuthExpired', async () => {
     const expired = vi.fn();
     onAuthExpired(expired);
