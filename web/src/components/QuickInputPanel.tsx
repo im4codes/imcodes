@@ -843,6 +843,12 @@ function composeQuickDataView(synced: QuickData, localOnly: QuickData | null | u
   return mergeQuickDataThreeWay(EMPTY_QUICK_DATA, localClean, synced);
 }
 
+function slotHasLocalOnlyPayload(slot: PendingQuickDataSlot): boolean {
+  if (slot.snapshot.localOnlyOps?.length) return true;
+  if (slot.legacyLocal) return true;
+  return Boolean(slot.snapshot.removedAllTexts?.some((text) => !isSyncableQuickDataEntry(text)));
+}
+
 function replayPendingLocalOnlySlots(
   scope: AuthoritativeAuthScope | null,
   slots: readonly PendingQuickDataSlot[],
@@ -917,7 +923,7 @@ function replayPendingLocalOnlySlots(
     }
   }
 
-  if (dirty || (store.exists && metaDirty)) {
+  if (dirty || newlyAppliedIds.length > 0 || (store.exists && metaDirty)) {
     if (scope) {
       const res = writeLocalOnlyStoreRecord(scope, next, Array.from(appliedIds));
       if (!res.persisted && (fallbackOps.length > 0 || newlyAppliedIds.length > 0)) {
@@ -1299,7 +1305,7 @@ function buildPendingSnapshotRecord(
   }
   const targetGlobal = new Set(syncTarget.history);
   for (const item of Array.from(removedSet)) {
-    if (targetGlobal.has(item)) removedSet.delete(item);
+    if (targetGlobal.has(item) || !isSyncableQuickDataEntry(item)) removedSet.delete(item);
   }
   return {
     v: 3,
@@ -1516,9 +1522,12 @@ function runSave(
             if (ownKey) {
               clearPendingSlotIfEntryId(ownKey, opts.binding.scope.scopeKey, opts.entryId);
             }
-            if (opts.consolidatedSlots) {
+            if (opts.consolidatedSlots?.length) {
+              const diskAppliedIds = new Set(readDiskLocalOnlyStoreRecord(opts.binding.scope).appliedPendingEntryIds);
               for (const slot of opts.consolidatedSlots) {
-                clearPendingSlotIfEntryId(slot.storageKey, opts.binding.scope.scopeKey, slot.entryId);
+                if (!slotHasLocalOnlyPayload(slot) || diskAppliedIds.has(slot.entryId)) {
+                  clearPendingSlotIfEntryId(slot.storageKey, opts.binding.scope.scopeKey, slot.entryId);
+                }
               }
             }
           }
@@ -1661,7 +1670,9 @@ function consolidatePendingSlots(
       slot.snapshot.removedAllTexts,
     );
     if (slot.snapshot.removedAllTexts) {
-      for (const item of slot.snapshot.removedAllTexts) removedAllSet.add(item);
+      for (const item of slot.snapshot.removedAllTexts) {
+        if (isSyncableQuickDataEntry(item)) removedAllSet.add(item);
+      }
     }
   }
   const mergedGlobal = new Set(merged.history);

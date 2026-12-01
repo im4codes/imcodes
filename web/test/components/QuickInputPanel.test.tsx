@@ -3443,4 +3443,115 @@ describe('useQuickData oversized entry filtering & sync resilience', () => {
       setItemSpy.mockRestore();
     }
   });
+
+  it('records entryId even on no-op removedAllTexts delete against uninitialized store and retains unmigrated pending slots on PUT 200 after QuotaExceededError', async () => {
+    const scopeKey = 'https://im.test|user-1';
+    const pendingPrefix = `imcodes.quick_data.pending:${encodeURIComponent(scopeKey)}:`;
+    const localOnlyKey = `imcodes.quick_data.local_only:${encodeURIComponent(scopeKey)}`;
+    const longResent = 'Z'.repeat(505);
+    const longQuotaRecover = 'W'.repeat(505);
+
+    // 1. Uninitialized local-only store + legacy pending holding ONLY removedAllTexts: [longResent] + synced short item.
+    // First PUT fails (503) -> user re-sends longResent -> reloads -> second replay MUST NOT delete re-sent longResent while still syncing short item.
+    localStorage.setItem(`${pendingPrefix}noop-del`, JSON.stringify({
+      v: 3,
+      entryId: 'noop-del:1',
+      clientId: 'noop-del',
+      scopeKey,
+      updatedAt: 1000,
+      baseline: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+      target: { history: ['short-sync-1'], sessionHistory: {}, commands: [], phrases: [] },
+      removedAllTexts: [longResent],
+    }));
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockRejectedValueOnce(new Error('503 Service Unavailable'));
+
+    const firstMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(localStorage.getItem(`${pendingPrefix}noop-del`)).not.toBeNull();
+
+    // User re-records longResent after first no-op delete replay, then reloads.
+    act(() => { firstMount.getQuick().recordHistory(longResent, 'sess-1'); });
+    expect(firstMount.getQuick().data.history).toContain(longResent);
+
+    firstMount.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-after-resent' });
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:0' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:1' });
+
+    const secondMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(secondMount.getQuick().data.history).toContain(longResent);
+    expect(secondMount.getQuick().data.history).toContain('short-sync-1');
+    const syncedPut = JSON.parse((apiFetchMock.mock.calls.at(-1)![1] as RequestInit).body as string) as { data: QuickData };
+    expect(syncedPut.data.history).toEqual(['short-sync-1']);
+    expect(localStorage.getItem(`${pendingPrefix}noop-del`)).toBeNull();
+
+    // 2. Old pending slot holds unique durable copy of longQuotaRecover + synced item while setItem throws QuotaExceededError:
+    // PUT 200 succeeds for synced item -> old slot MUST STAY on disk until quota recovers and disk local_only confirms migration.
+    secondMount.view.unmount();
+    localStorage.clear();
+    __simulateReloadForTests({ clientId: 'tab-quota-legacy-1' });
+    localStorage.setItem(`${pendingPrefix}legacy-quota`, JSON.stringify({
+      v: 3,
+      entryId: 'legacy-quota:1',
+      clientId: 'legacy-quota',
+      scopeKey,
+      updatedAt: 2000,
+      baseline: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+      target: {
+        history: [longQuotaRecover, 'short-sync-2'],
+        sessionHistory: { 'sess-1': [longQuotaRecover, 'short-sync-2'] },
+        commands: [],
+        phrases: ['quota-legacy-p'],
+      },
+    }));
+
+    const originalSetItem = Storage.prototype.setItem;
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      k: string,
+      v: string,
+    ) {
+      if (k.startsWith('imcodes.quick_data.local_only:')) {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      }
+      return originalSetItem.call(this, k, v);
+    });
+
+    apiFetchMock
+      .mockResolvedValueOnce({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, version: 'v1:1' })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:2' });
+
+    const quotaMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    // Current page shows longQuotaRecover AND PUT 200 synced short-sync-2, yet legacy-quota:1 MUST remain on disk!
+    expect(quotaMount.getQuick().data.history).toContain(longQuotaRecover);
+    expect(quotaMount.getQuick().data.phrases).toContain('quota-legacy-p');
+    expect(localStorage.getItem(`${pendingPrefix}legacy-quota`)).not.toBeNull();
+    expect(localStorage.getItem(localOnlyKey)).toBeNull();
+
+    // Restore storage quota and reload -> longQuotaRecover recovers to disk local_only and legacy-quota:1 is now cleaned up!
+    setItemSpy.mockRestore();
+    quotaMount.view.unmount();
+    __simulateReloadForTests({ clientId: 'tab-quota-legacy-2' });
+    apiFetchMock
+      .mockResolvedValueOnce({
+        data: { history: ['short-sync-2'], sessionHistory: { 'sess-1': ['short-sync-2'] }, commands: [], phrases: ['quota-legacy-p'] },
+        version: 'v1:2',
+      })
+      .mockResolvedValueOnce({ ok: true, version: 'v1:3' });
+
+    const recoveredMount = renderQuickDataHarness();
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(recoveredMount.getQuick().data.history).toContain(longQuotaRecover);
+    expect(recoveredMount.getQuick().data.sessionHistory['sess-1']).toContain(longQuotaRecover);
+    expect(localStorage.getItem(localOnlyKey)).not.toBeNull();
+    expect(localStorage.getItem(`${pendingPrefix}legacy-quota`)).toBeNull();
+  });
 });
