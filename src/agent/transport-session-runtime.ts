@@ -7181,10 +7181,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     const isSharedThread = this._hasNonOwnerTurnInThread
       || this._threadCloudSkillDocsScope?.visibility === 'shared_common';
     const checkActorState = (actorKey: string | null, isParticipant: boolean): { valid: boolean; reason?: string } => {
+      if (!hasAnyDocsInThread) return { valid: true };
       if (isParticipant && (hasPrivateInThread || !this._hasNonOwnerTurnInThread)) {
         return { valid: false, reason: 'participant_requires_shared_rotation' };
       }
-      if (!hasAnyDocsInThread) return { valid: true };
       const actorState = (actorKey ? this._deliveredCloudSkillDocsByActor.get(actorKey) : undefined)
         ?? (!isParticipant && this._deliveredCloudSkillDocsByActor.size === 0
           ? (this._deliveredCloudSkillDocsLegacyFallback ?? undefined)
