@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { dirname, join, relative, resolve } from 'node:path';
+import path, { dirname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
 
 const REPO_ROOT = resolve(__dirname, '../..');
@@ -18,6 +18,15 @@ const SERVER_ONLY_BASELINE = new Set([
   '@testcontainers/postgresql',
   'testcontainers',
 ]);
+
+export function isWithinDirectory(
+  parentDir: string,
+  childPath: string,
+  pathApi: Pick<typeof path, 'relative' | 'isAbsolute'> = path,
+): boolean {
+  const rel = pathApi.relative(parentDir, childPath);
+  return rel !== '' && !rel.startsWith('..') && !pathApi.isAbsolute(rel);
+}
 
 function collectPackageNames(pkgJsonPath: string): Set<string> {
   const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
@@ -82,12 +91,12 @@ function extractTestServerEntrypointsAndMocks(testFile: string): {
   const sf = ts.createSourceFile(testFile, source, ts.ScriptTarget.Latest, true, scriptKind);
   const serverEntries: string[] = [];
   const mockedFiles = new Set<string>();
-  const serverDir = join(REPO_ROOT, 'server') + '/';
+  const serverDir = join(REPO_ROOT, 'server');
 
   const recordEntry = (spec: string) => {
     if (!spec.startsWith('.')) return;
     const target = resolveTsTarget(testFile, spec);
-    if (target && target.startsWith(serverDir)) serverEntries.push(target);
+    if (target && isWithinDirectory(serverDir, target)) serverEntries.push(target);
   };
 
   const visit = (node: ts.Node) => {
@@ -202,5 +211,12 @@ describe('web/test server-only dependency isolation', () => {
     const offenders = findUnmockedServerOnlyDependencies(targetTest, serverOnlyPackages, new Set());
     expect(offenders.some((entry) => entry.includes('account-watch.ts: pg'))).toBe(true);
     expect(offenders.some((entry) => entry.includes('global-task-hub.ts: pg'))).toBe(true);
+  });
+
+  it('recognizes server directory containment across POSIX and Windows path separators', () => {
+    expect(isWithinDirectory('C:\\repo\\server', 'C:\\repo\\server\\src\\routes\\auth.ts', path.win32)).toBe(true);
+    expect(isWithinDirectory('C:\\repo\\server', 'C:\\repo\\server-extra\\auth.ts', path.win32)).toBe(false);
+    expect(isWithinDirectory('/repo/server', '/repo/server/src/routes/auth.ts', path.posix)).toBe(true);
+    expect(isWithinDirectory('/repo/server', '/repo/server-extra/auth.ts', path.posix)).toBe(false);
   });
 });
