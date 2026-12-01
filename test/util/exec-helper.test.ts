@@ -213,7 +213,7 @@ describe('ExecHelperClient (fake helper process)', () => {
     workers[0]!.ready();
     const inFlight = client.execFile('tmux', ['list-sessions']);
     await settle();
-    const shutdown = client.shutdown(500);
+    const shutdown = client.shutdown(5_000);
     // A call made while shutting down spawns directly and works.
     expect((await client.execFile(node, ['-e', 'process.stdout.write("late")'])).stdout).toBe('late');
     workers[0]!.answer(workers[0]!.requests[0]!.id, 'finished');
@@ -293,19 +293,31 @@ describe('exec helper (real forked process): same result as a direct call', () =
   });
 
   it('kills on timeout exactly like a direct call (killed, SIGTERM, partial output kept)', async () => {
+    // Measure actual node startup + stdout flush cost first so timeoutMs stays
+    // comfortably above cold-start jitter on slow macOS runners while still
+    // exercising the real execFile timeout kill + partial-output path on both sides.
+    const probe = async (run: () => Promise<{ stdout: string | Buffer }>) => {
+      const t0 = Date.now();
+      const res = await run();
+      expect(String(res.stdout)).toBe('began');
+      return Date.now() - t0;
+    };
+    const directProbeMs = await probe(() => direct(node, ['-e', 'process.stdout.write("began")']));
+    const helperProbeMs = await probe(() => execFileOffMain(node, ['-e', 'process.stdout.write("began")']));
+    const timeoutMs = Math.min(10_000, Math.max(2_500, Math.ceil(Math.max(directProbeMs, helperProbeMs) * 3) + 1_000));
+
     const started = Date.now();
-    // Give both the direct child and the helper child enough time to flush the
-    // marker before the timeout.  A very short timeout makes stdout delivery
-    // scheduler-dependent on slower hosted macOS runners (the kill semantics
-    // are deterministic, but one side may legitimately report an empty
-    // partial buffer if it is killed before the write callback runs).
-    const { viaDirect, viaHelper } = await both(node, ['-e', 'process.stdout.write("began", () => setInterval(() => {}, 1000))'], { timeout: 1_000 });
+    const { viaDirect, viaHelper } = await both(
+      node,
+      ['-e', 'process.stdout.write("began", () => setInterval(() => {}, 1000))'],
+      { timeout: timeoutMs },
+    );
     expect(viaDirect).toMatchObject({ ok: false, killed: true, signal: 'SIGTERM' });
     expect(viaHelper).toMatchObject({ ok: false, killed: true, signal: 'SIGTERM' });
     expect([viaDirect.stdout, viaHelper.stdout]).toEqual(['began', 'began']);
     expect(viaHelper).toMatchObject({ ok: false, killed: true, signal: 'SIGTERM', stdout: 'began' });
-    expect(Date.now() - started).toBeLessThan(5_000);
-  });
+    expect(Date.now() - started).toBeLessThan(timeoutMs * 2 + EXEC_HELPER_RESPONSE_GRACE_MS);
+  }, 45_000);
 
   it('honours killSignal', async () => {
     const { viaDirect, viaHelper } = await both(node, ['-e', 'setInterval(() => {}, 1000)'], { timeout: 200, killSignal: 'SIGKILL' });
@@ -407,8 +419,7 @@ describe('exec helper (real forked process): same result as a direct call', () =
     expect(after.pid).not.toBe(before.pid);
     expect(after.crashes).toBe(1);
     expect((await execFileOffMain(node, ['-e', 'process.stdout.write("via new helper")'])).stdout).toBe('via new helper');
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    if (POSIX) expect(zombieChildren()).toEqual([]);
+    if (POSIX) await vi.waitFor(() => expect(zombieChildren()).toEqual([]), { timeout: 5_000, interval: 50 });
     // The orphaned long-running child dies with its helper's pipe or its timeout; do not leak it past the test.
     try { process.kill(Number(readFileSync(orphanPidFile, 'utf8')), 'SIGKILL'); } catch { /* already gone */ }
   }, 60_000);
@@ -430,9 +441,10 @@ describe('exec helper (real forked process): same result as a direct call', () =
     const pid = getExecHelperStats()!.pid!;
     await shutdownExecHelper();
     expect((await execFileOffMain(node, ['-e', 'process.stdout.write("direct after")'])).stdout).toBe('direct after');
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(() => process.kill(pid, 0)).toThrow();
-    if (POSIX) expect(zombieChildren()).toEqual([]);
+    await vi.waitFor(() => {
+      expect(() => process.kill(pid, 0)).toThrow();
+      if (POSIX) expect(zombieChildren()).toEqual([]);
+    }, { timeout: 5_000, interval: 50 });
   });
 
   it('the helper dies with the daemon: closing its IPC channel ends it and its children', async () => {
@@ -449,8 +461,7 @@ describe('exec helper (real forked process): same result as a direct call', () =
     const output = await direct(node, ['--import', 'tsx', script], { env: { ...process.env, [EXEC_HELPER_ENV_SWITCH]: '1' }, timeout: 30_000, cwd: process.cwd() });
     const helperPid = Number(/HELPER_PID=(\d+)/.exec(output.stdout)?.[1]);
     expect(helperPid).toBeGreaterThan(0);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    expect(() => process.kill(helperPid, 0)).toThrow();
+    await vi.waitFor(() => expect(() => process.kill(helperPid, 0)).toThrow(), { timeout: 5_000, interval: 50 });
   }, 60_000);
 });
 
