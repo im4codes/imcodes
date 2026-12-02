@@ -6071,6 +6071,141 @@ describe('handleWebCommand transport queue behavior', () => {
     expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({ commandId: 'stop-replaced', status: 'error', error: expect.stringContaining('instance changed') }));
   });
 
+  it('SESSION_CANCEL Stop & Send cancels active turn and drains deferred participant message instead of failing with deferred', async () => {
+    const createdAt = Date.now();
+    const recipient = { sessionInstanceId: 'stop-deferred-inst', runtimeEpoch: 'stop-deferred-epoch' };
+    const provider = makeRuntimeProvider(vi.fn().mockResolvedValue(undefined));
+    provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    (provider.createSession as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('sess-1')
+      .mockResolvedValueOnce('sess-rotated');
+    provider.cancelAndWait = vi.fn(async (sid: string) => {
+      await (provider.cancel as ReturnType<typeof vi.fn>)(sid);
+    });
+    const runtime = new TransportSessionRuntime(
+      provider,
+      'deck_transport_brain',
+      recipient,
+      { sessionCreatedAt: createdAt },
+    );
+    await runtime.initialize({
+      sessionKey: 'deck_transport_brain',
+      sessionName: 'deck_transport_brain',
+      cloudSkillDocsAlreadyDelivered: true,
+      cloudSkillDocsDeliveredHadNonEmpty: true,
+      cloudSkillDocsPrivateInThread: true,
+      cloudSkillDocsLastVerifiedAt: createdAt,
+      cloudSkillDocsThreadScope: { visibility: 'actor_private', itemIds: ['cdoc_skill_1'] },
+    });
+    runtime.send('owner active turn', 'stop-cmd-A');
+    await flushAsync();
+    runtime.send('participant queued msg', 'stop-cmd-B', undefined, undefined, {
+      sharedActor: {
+        actorUserId: 'participant-1',
+        actorDisplayName: 'P',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+        actionId: 'cmd-share-stop-deferred',
+        primaryShareId: 'share-1',
+        authorizedAt: createdAt - 10,
+        queuedAt: createdAt - 5,
+        snapshot: {
+          target: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_transport_brain' },
+          effectiveRole: 'participant',
+          historyCutoffAt: createdAt - 20,
+          authorizedAt: createdAt - 10,
+          primaryShareId: 'share-1',
+          coveringShareIds: ['share-1'],
+          expiresAt: null,
+          nextCoverageRecheckAt: null,
+        },
+      },
+    });
+    getTransportRuntimeMock.mockReturnValue(runtime);
+    getSessionMock.mockReturnValue({
+      name: 'deck_transport_brain',
+      runtimeType: 'transport',
+      sessionInstanceId: recipient.sessionInstanceId,
+      runtimeEpoch: recipient.runtimeEpoch,
+      createdAt,
+    });
+
+    handleWebCommand({
+      type: DAEMON_COMMAND_TYPES.SESSION_CANCEL,
+      sessionName: 'deck_transport_brain',
+      commandId: 'cmd-stop-deferred',
+      stopAndSendPendingMessageIds: ['stop-cmd-B'],
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(provider.cancel).toHaveBeenCalledOnce();
+    expect(provider.send).toHaveBeenCalledTimes(2);
+    expect(provider.send).toHaveBeenLastCalledWith('sess-rotated', expect.objectContaining({
+      userMessage: 'participant queued msg',
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      commandId: 'cmd-stop-deferred',
+      status: 'accepted',
+      stopQueueOutcome: 'stopped_and_dispatched',
+    }));
+    expect(serverLink.send).not.toHaveBeenCalledWith(expect.objectContaining({
+      commandId: 'cmd-stop-deferred',
+      status: 'error',
+    }));
+  });
+
+  it('SESSION_CANCEL Stop & Send keeps rejected and retry as errors without cancelling the active turn', async () => {
+    for (const mode of ['rejected', 'retry'] as const) {
+      serverLink.send.mockClear();
+      const createdAt = Date.now();
+      const recipient = { sessionInstanceId: `stop-${mode}-inst`, runtimeEpoch: `stop-${mode}-epoch` };
+      const provider = makeRuntimeProvider(vi.fn().mockResolvedValue(undefined));
+      provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+      provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+      provider.cancelAndWait = vi.fn(async (sid: string) => {
+        await (provider.cancel as ReturnType<typeof vi.fn>)(sid);
+      });
+      const runtime = new TransportSessionRuntime(
+        provider,
+        'deck_transport_brain',
+        recipient,
+        { sessionCreatedAt: createdAt },
+      );
+      await runtime.initialize({ sessionKey: 'deck_transport_brain', sessionName: 'deck_transport_brain' });
+      runtime.send('active turn', `stop-${mode}-A`);
+      await flushAsync();
+      runtime.send('queued msg', `stop-${mode}-B`);
+      runtime.pendingDrainAdmission = () => (mode === 'rejected' ? 'stale' : 'retry');
+      getTransportRuntimeMock.mockReturnValue(runtime);
+      getSessionMock.mockReturnValue({
+        name: 'deck_transport_brain',
+        runtimeType: 'transport',
+        sessionInstanceId: recipient.sessionInstanceId,
+        runtimeEpoch: recipient.runtimeEpoch,
+        createdAt,
+      });
+
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_CANCEL,
+        sessionName: 'deck_transport_brain',
+        commandId: `cmd-stop-${mode}`,
+        stopAndSendPendingMessageIds: [`stop-${mode}-B`],
+      }, serverLink as any);
+      await flushAsync();
+      await flushAsync();
+
+      expect(provider.cancel).not.toHaveBeenCalled();
+      expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        commandId: `cmd-stop-${mode}`,
+        status: 'error',
+        error: `Stop queue admission not confirmed: ${mode}`,
+      }));
+    }
+  });
+
   it('appends selected queued messages to the active turn and emits authoritative delivery facts', async () => {
     const store = getTransportQueueStore();
     store.enqueue({

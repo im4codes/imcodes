@@ -4552,8 +4552,14 @@ export class TransportSessionRuntime implements SessionRuntime {
           resumeAppends = true;
           return result;
         }
+        // 'deferred' means active-turn append was blocked (e.g. pending thread
+        // rotation or current-thread history isolation). Stop & Send explicitly
+        // chose to interrupt and start a fresh turn, so fall through to cancel
+        // + drain; terminal/retry statuses ('not_found', 'rejected', 'retry')
+        // must still return early without cancelling the active turn.
         if (result.status !== 'unsupported' && result.status !== 'attachments_unsupported'
-          && result.status !== 'control_unsupported' && result.status !== 'stale') return result;
+          && result.status !== 'control_unsupported' && result.status !== 'stale'
+          && result.status !== 'deferred') return result;
       }
       // No ordinary-send mutex. Preserve pending rows and leases until the
       // provider confirms cancellation; callbacks cannot drain through barrier.

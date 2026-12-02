@@ -1737,6 +1737,91 @@ describe('TransportSessionRuntime', () => {
     expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_brain', 'stop-revoke-B')).toBe(false);
   });
 
+  it('Stop falls back to confirmed cancel and drains queued messages when active append returns deferred due to pending thread rotation', async () => {
+    mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    runtime.send('old turn', 'stop-rot-old');
+    await waitForProviderSendCount(mock.provider, 1);
+    await flushDispatch();
+    runtime.send('queued after rotation', 'stop-rot-B');
+    (runtime as unknown as { _pendingThreadRotation: boolean })._pendingThreadRotation = true;
+
+    await expect(runtime.stopAndSendPendingMessages(['stop-rot-B'], 'stop-rot-click'))
+      .resolves.toMatchObject({ status: 'stopped_and_dispatched' });
+    await waitForProviderSendCount(mock.provider, 2);
+    expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(mock.provider.cancel).toHaveBeenCalledOnce();
+    expect(mock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'queued after rotation',
+    }));
+    expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_brain', 'stop-rot-B')).toBe(true);
+    expect(runtime.pendingEntries).toEqual([]);
+  });
+
+  it('Stop falls back to confirmed cancel when active append returns deferred for Cloud Skill Docs thread rotation, including mixed [delivered, deferred] batch', async () => {
+    const cloudMock = makeMockProvider();
+    cloudMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    cloudMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    (cloudMock.provider.createSession as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('sess-1')
+      .mockResolvedValueOnce('sess-rotated');
+    const cloudRt = new TransportSessionRuntime(cloudMock.provider, 'deck_test_cloud');
+    await cloudRt.initialize({
+      sessionKey: 'deck_test_cloud',
+      sessionName: 'deck_test_cloud',
+      cloudSkillDocsAlreadyDelivered: true,
+      cloudSkillDocsDeliveredHadNonEmpty: true,
+      cloudSkillDocsPrivateInThread: true,
+      cloudSkillDocsLastVerifiedAt: Date.now(),
+      cloudSkillDocsThreadScope: { visibility: 'actor_private', itemIds: ['cdoc_skill_1'] },
+    });
+
+    cloudRt.send('owner turn', 'stop-cd-A');
+    await waitForProviderSendCount(cloudMock.provider, 1);
+    await flushDispatch();
+    cloudRt.send('owner appendable', 'stop-cd-B');
+    cloudRt.send('participant deferred', 'stop-cd-C', undefined, undefined, { sharedActor: sharedActorFixture });
+
+    await expect(cloudRt.stopAndSendPendingMessages(['stop-cd-B', 'stop-cd-C'], 'stop-cd-click'))
+      .resolves.toMatchObject({ status: 'stopped_and_dispatched' });
+    await waitForProviderSendCount(cloudMock.provider, 2);
+
+    expect(cloudMock.provider.notifyActiveDelegation).toHaveBeenCalledOnce();
+    expect(cloudMock.provider.notifyActiveDelegation).toHaveBeenCalledWith('sess-1', expect.objectContaining({
+      text: 'owner appendable',
+    }));
+    expect(cloudMock.provider.cancel).toHaveBeenCalledOnce();
+    expect(cloudMock.provider.endSession).toHaveBeenCalledWith('sess-1');
+    expect(cloudMock.provider.send).toHaveBeenLastCalledWith('sess-rotated', expect.objectContaining({
+      userMessage: 'participant deferred',
+    }));
+    expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_cloud', 'stop-cd-B')).toBe(true);
+    expect(getTransportQueueStore().hasDeliveryTombstone('deck_test_cloud', 'stop-cd-C')).toBe(true);
+    expect(cloudRt.pendingEntries).toEqual([]);
+  });
+
+  it.each(['rejected', 'retry', 'not_found'] as const)('Stop still returns early without cancelling for non-deferred status %s', async (mode) => {
+    mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    runtime.send('old turn', 'stop-neg-old');
+    await waitForProviderSendCount(mock.provider, 1);
+    await flushDispatch();
+
+    if (mode !== 'not_found') {
+      runtime.send('queued B', 'stop-neg-B');
+      runtime.pendingDrainAdmission = () => (mode === 'rejected' ? 'stale' : 'retry');
+      await expect(runtime.stopAndSendPendingMessages(['stop-neg-B'], 'stop-neg-click'))
+        .resolves.toMatchObject({ status: mode });
+    } else {
+      await expect(runtime.stopAndSendPendingMessages(['stop-neg-missing'], 'stop-neg-click'))
+        .resolves.toMatchObject({ status: 'not_found' });
+    }
+
+    expect(mock.provider.cancel).not.toHaveBeenCalled();
+    expect(mock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(mock.provider.send).toHaveBeenCalledTimes(1);
+  });
+
   it('refused native admission does not resurrect an unrelated queue withdrawal', async () => {
     mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
     let refuse!: (result: typeof AGENT_DELEGATION_NOTIFICATION_RESULTS.UNSUPPORTED) => void;
