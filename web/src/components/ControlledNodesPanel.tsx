@@ -1,7 +1,7 @@
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { createPortal } from 'preact/compat';
 import { CONTROLLED_NODE_ABI_GLIBC217 } from '@shared/controlled-node-abi.js';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   controlledNodeDownloadErrorKey,
@@ -302,7 +302,11 @@ export function ControlledNodesPanel({
     setLocalGuestConnect({ publicNodeId: device.publicNodeId });
   };
   const [mobileActionMenuServerId, setMobileActionMenuServerId] = useState<string | null>(null);
-  const [actionMenuUpward, setActionMenuUpward] = useState(false);
+  const [actionMenuPlacement, setActionMenuPlacement] = useState<{ upward: boolean; maxHeight: number }>({
+    upward: false,
+    maxHeight: 340,
+  });
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const mobileActionMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const mobileActionMenuPanelRef = useRef<HTMLDivElement | null>(null);
   const presenceMountedRef = useRef(true);
@@ -350,9 +354,56 @@ export function ControlledNodesPanel({
     return () => window.removeEventListener('resize', updateMobileActions);
   }, []);
 
+  const computeActionMenuPlacement = useCallback((
+    trigger: HTMLButtonElement,
+    menuPanel?: HTMLDivElement | null,
+  ): { upward: boolean; maxHeight: number } => {
+    const viewportHeight = typeof window !== 'undefined'
+      ? (window.visualViewport?.height ?? window.innerHeight)
+      : 768;
+    let visibleTop = 0;
+    let visibleBottom = viewportHeight;
+    let ancestor: HTMLElement | null = trigger.parentElement;
+    while (ancestor && ancestor !== document.documentElement) {
+      const overflowY = typeof window !== 'undefined' ? window.getComputedStyle(ancestor).overflowY : '';
+      const isScrollBoundary = overflowY === 'auto'
+        || overflowY === 'scroll'
+        || overflowY === 'hidden'
+        || overflowY === 'clip'
+        || ancestor.classList.contains('controlled-nodes-panel')
+        || ancestor.classList.contains('floating-panel-content');
+      if (isScrollBoundary) {
+        const bounds = ancestor.getBoundingClientRect();
+        if (bounds.height > 0) {
+          visibleTop = Math.max(visibleTop, bounds.top);
+          visibleBottom = Math.min(visibleBottom, bounds.bottom);
+        }
+      }
+      ancestor = ancestor.parentElement;
+    }
+    const triggerRect = trigger.getBoundingClientRect();
+    const anchorEl = trigger.closest('.controlled-nodes-machine-actions') as HTMLElement | null;
+    const anchorRect = anchorEl?.getBoundingClientRect();
+    const referenceBottom = anchorRect && anchorRect.height > 0
+      ? Math.max(triggerRect.bottom, anchorRect.bottom)
+      : triggerRect.bottom;
+    const referenceTop = anchorRect && anchorRect.height > 0
+      ? Math.min(triggerRect.top, anchorRect.top)
+      : triggerRect.top;
+    const spaceBelow = Math.max(0, visibleBottom - referenceBottom - 10);
+    const spaceAbove = Math.max(0, referenceTop - visibleTop - 10);
+    const neededHeight = menuPanel && menuPanel.scrollHeight > 0 ? menuPanel.scrollHeight : 280;
+    const upward = spaceBelow < neededHeight && spaceAbove > spaceBelow;
+    const available = upward ? spaceAbove : spaceBelow;
+    return {
+      upward,
+      maxHeight: Math.max(96, Math.floor(available)),
+    };
+  }, []);
+
   const closeMobileActionMenu = useCallback((restoreFocus = false): void => {
     setMobileActionMenuServerId(null);
-    setActionMenuUpward(false);
+    setActionMenuPlacement({ upward: false, maxHeight: 340 });
     setAutoUnlockServerId(null);
     setAutoUnlockValue('');
     if (restoreFocus) mobileActionMenuTriggerRef.current?.focus();
@@ -361,21 +412,37 @@ export function ControlledNodesPanel({
   const toggleActionMenu = useCallback((serverId: string, trigger: HTMLButtonElement): void => {
     setMobileActionMenuServerId((current) => {
       if (current === serverId) {
-        setActionMenuUpward(false);
+        setActionMenuPlacement({ upward: false, maxHeight: 340 });
         setAutoUnlockServerId(null);
         setAutoUnlockValue('');
         return null;
       }
-      const rect = trigger.getBoundingClientRect();
-      const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
-      const spaceBelow = viewportHeight - rect.bottom;
-      const spaceAbove = rect.top;
-      setActionMenuUpward(spaceBelow < 280 && spaceAbove > spaceBelow);
+      setActionMenuPlacement(computeActionMenuPlacement(trigger));
       setAutoUnlockServerId(null);
       setAutoUnlockValue('');
       return serverId;
     });
-  }, []);
+  }, [computeActionMenuPlacement]);
+
+  useLayoutEffect(() => {
+    if (!mobileActionMenuServerId) return undefined;
+    const updatePlacement = (): void => {
+      const trigger = mobileActionMenuTriggerRef.current;
+      if (!trigger) return;
+      const next = computeActionMenuPlacement(trigger, mobileActionMenuPanelRef.current);
+      setActionMenuPlacement((prev) => (
+        prev.upward === next.upward && prev.maxHeight === next.maxHeight ? prev : next
+      ));
+    };
+    updatePlacement();
+    const panelEl = panelRef.current;
+    panelEl?.addEventListener('scroll', updatePlacement, { passive: true });
+    window.addEventListener('resize', updatePlacement);
+    return () => {
+      panelEl?.removeEventListener('scroll', updatePlacement);
+      window.removeEventListener('resize', updatePlacement);
+    };
+  }, [autoUnlockServerId, computeActionMenuPlacement, mobileActionMenuServerId, mobileActions]);
 
   useEffect(() => {
     if (!mobileActionMenuServerId) return undefined;
@@ -1030,18 +1097,10 @@ export function ControlledNodesPanel({
       </button>
     );
     if (role !== 'owner') {
-      return (
-        <>
-          {mobileActions && renderUpgradeAction(machine, true)}
-          {role === 'participant' && machine.canRename === true && renameAction}
-        </>
-      );
+      return role === 'participant' && machine.canRename === true ? renameAction : null;
     }
     return (
       <>
-        {mobileActions && renderInstallAction(machine, true)}
-        {mobileActions && renderUpgradeAction(machine, true)}
-        {mobileActions && renderExecControl(machine, true)}
         {renameAction}
         <button
           type="button"
@@ -1142,15 +1201,11 @@ export function ControlledNodesPanel({
   const hasOverflowActions = (machine: MachineListItem): boolean => {
     const role = machineAccessRole(machine);
     if (role === 'owner') return true;
-    if (role === 'participant') {
-      if (machine.canRename === true) return true;
-      if (mobileActions && renderUpgradeAction(machine, true) !== null) return true;
-    }
-    return false;
+    return role === 'participant' && machine.canRename === true;
   };
 
   return (
-    <div class="controlled-nodes-panel">
+    <div ref={panelRef} class="controlled-nodes-panel">
       <div class="controlled-nodes-grid" aria-hidden="true" />
 
       <header class="controlled-nodes-hero">
@@ -1389,8 +1444,8 @@ export function ControlledNodesPanel({
                 <RemoteDesktopReadiness capabilities={m.capabilities} compact />
               </div>
               <div class={`controlled-nodes-machine-actions ${mobileActions ? `is-mobile is-${machineAccessRole(m)}` : `is-desktop is-${machineAccessRole(m)}`}`}>
-                {!mobileActions && renderInstallAction(m, false)}
-                {!mobileActions && renderUpgradeAction(m, false)}
+                {renderInstallAction(m, false)}
+                {renderUpgradeAction(m, false)}
                 {canOpenRemoteDesktopMachine(m) ? (
                   // Split button: the left two thirds open the remote desktop
                   // here, the right third opens it in its own browser window.
@@ -1437,7 +1492,7 @@ export function ControlledNodesPanel({
                       : t('remote_desktop.request_permission')}
                   </button>
                 )}
-                {(!mobileActions || machineAccessRole(m) !== 'owner') && renderExecControl(m, false)}
+                {renderExecControl(m, false)}
                 <button
                   type="button"
                   class="controlled-nodes-control-toggle"
@@ -1463,7 +1518,8 @@ export function ControlledNodesPanel({
                       <div
                         ref={mobileActionMenuPanelRef}
                         id={`controlled-node-actions-${m.serverId}`}
-                        class={`controlled-nodes-mobile-menu-panel${mobileActions ? ' is-mobile' : ' is-desktop'}${actionMenuUpward ? ' is-upward' : ''}`}
+                        class={`controlled-nodes-mobile-menu-panel${mobileActions ? ' is-mobile' : ' is-desktop'}${actionMenuPlacement.upward ? ' is-upward' : ''}`}
+                        style={{ '--controlled-nodes-menu-max-h': `${actionMenuPlacement.maxHeight}px` } as Record<string, string>}
                         role="dialog"
                         aria-label={t('controlled_nodes.more_actions')}
                       >

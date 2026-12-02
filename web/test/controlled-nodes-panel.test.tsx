@@ -820,17 +820,21 @@ describe('ControlledNodesPanel (12.3)', () => {
     });
 
     expect(card.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
+    expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-exec-toggle')).not.toBeNull();
     expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-control-toggle')).not.toBeNull();
     expect(card.querySelector('.controlled-nodes-machine-actions')?.classList.contains('is-owner')).toBe(true);
     const trigger = card.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement;
     expect(trigger).not.toBeNull();
     expect(trigger.getAttribute('aria-label')).toBe('controlled_nodes.more_actions');
-    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(3);
+    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(4);
     expect(card.querySelector('.share-revoke-btn')).toBeNull();
     expect(card.querySelector('.controlled-nodes-rename')).toBeNull();
-    expect(card.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
     expect(card.querySelector('.controlled-nodes-auto-unlock')).toBeNull();
     expect(card.querySelector('.controlled-nodes-revoke')).toBeNull();
+
+    // Owner can toggle execution directly in the mobile card action bar without opening the menu.
+    fireEvent.click(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-exec-toggle')!);
+    expect(setMachineExecEnabled).toHaveBeenCalledWith('mobile-owner', false);
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
@@ -838,7 +842,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(menu?.getAttribute('role')).toBe('dialog');
     expect(menu?.querySelector('.share-revoke-btn')).not.toBeNull();
     expect(menu?.querySelector('.controlled-nodes-rename')).not.toBeNull();
-    expect(menu?.querySelector('.controlled-nodes-exec-toggle')).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
     expect(menu?.querySelector('.controlled-nodes-auto-unlock')).not.toBeNull();
     expect(menu?.querySelector('.controlled-nodes-revoke')).not.toBeNull();
 
@@ -947,7 +951,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(statusRule).toContain('white-space: nowrap');
   });
 
-  it('puts worker installation inside the mobile menu instead of adding another card button', async () => {
+  it('keeps conditional worker installation in the mobile primary action bar without duplicating it in the overflow menu', async () => {
     setViewportWidth(390);
     machines = [machine({
       serverId: 'mobile-install',
@@ -963,11 +967,11 @@ describe('ControlledNodesPanel (12.3)', () => {
       return candidate;
     });
 
-    expect(card.querySelector('.controlled-nodes-install-worker')).toBeNull();
+    expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-install-worker')).not.toBeNull();
     const trigger = card.querySelector('.controlled-nodes-mobile-menu-trigger')!;
-    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(2);
+    expect(card.querySelectorAll('.controlled-nodes-machine-actions button')).toHaveLength(4);
     fireEvent.click(trigger);
-    expect(card.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-worker')).not.toBeNull();
+    expect(card.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-worker')).toBeNull();
   });
 
   it('keeps primary actions inline on desktop and moves secondary management actions into the unified overflow menu', async () => {
@@ -2565,5 +2569,64 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       freshEmptyMachinesPerCall = false;
       machinesLoaded = true;
     }
+  });
+
+  it.each([390, 320])('renders primary owner exec toggle directly on %ipx mobile while keeping participant and viewer read-only', async (width) => {
+    setViewportSize(width, 844);
+    machines = [
+      machine({ serverId: 'm-owner', displayName: 'Owner Node', accessRole: 'owner', execEnabled: false, updateAvailable: true }),
+      machine({ serverId: 'm-part', displayName: 'Participant Node', accessRole: 'participant', execEnabled: true, canRename: false }),
+      machine({ serverId: 'm-view', displayName: 'Viewer Node', accessRole: 'viewer', execEnabled: false }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(3));
+
+    const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
+    const ownerToggle = rows[0]!.querySelector('.controlled-nodes-machine-actions > .controlled-nodes-exec-toggle') as HTMLButtonElement | null;
+    expect(ownerToggle).not.toBeNull();
+    expect(rows[0]!.querySelector('.controlled-nodes-machine-actions .controlled-nodes-upgrade')).not.toBeNull();
+    expect(ownerToggle?.getAttribute('aria-pressed')).toBe('false');
+    fireEvent.click(ownerToggle!);
+    expect(setMachineExecEnabled).toHaveBeenCalledWith('m-owner', true);
+
+    expect(rows[1]!.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
+    expect(rows[1]!.querySelector('.controlled-nodes-role-status')?.textContent).toBe('controlled_nodes.exec_on');
+    expect(rows[1]!.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
+
+    expect(rows[2]!.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
+    expect(rows[2]!.querySelector('.controlled-nodes-role-status')?.textContent).toBe('controlled_nodes.share.view_only');
+    expect(rows[2]!.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
+  });
+
+  it('measures mobile menu against the scroll container intersection, flips upward at the bottom, and re-measures on auto-unlock expand', async () => {
+    setViewportSize(390, 1024);
+    machines = [
+      machine({ serverId: 'scroll-bottom-node', displayName: 'Bottom Scroll Node', capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY] }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Bottom Scroll Node'));
+
+    const panel = container.querySelector('.controlled-nodes-panel') as HTMLDivElement;
+    const trigger = container.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement;
+    // Simulate a scrollable panel shorter than window height (bottom at y=520 inside a 1024px window).
+    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
+      top: 100, bottom: 520, left: 0, right: 390, width: 390, height: 420, x: 0, y: 100, toJSON: () => ({}),
+    });
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+      top: 470, bottom: 500, left: 330, right: 364, width: 34, height: 30, x: 330, y: 470, toJSON: () => ({}),
+    });
+
+    fireEvent.click(trigger);
+    const menu = container.querySelector('.controlled-nodes-mobile-menu-panel.is-mobile') as HTMLDivElement;
+    expect(menu).not.toBeNull();
+    expect(menu.classList.contains('is-upward')).toBe(true);
+    expect(menu.style.getPropertyValue('--controlled-nodes-menu-max-h')).toBe('360px');
+
+    // Expanding auto-unlock triggers layout re-measurement while remaining upward within panel bounds.
+    Object.defineProperty(menu, 'scrollHeight', { configurable: true, value: 320 });
+    fireEvent.click(menu.querySelector('.controlled-nodes-auto-unlock')!);
+    expect(menu.querySelector('.controlled-nodes-auto-unlock-form')).not.toBeNull();
+    expect(menu.classList.contains('is-upward')).toBe(true);
+    expect(menu.style.getPropertyValue('--controlled-nodes-menu-max-h')).toBe('360px');
   });
 });
