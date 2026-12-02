@@ -20,7 +20,14 @@ import {
   startOpenCodeV2CliHost,
 } from '../../src/agent/providers/opencode-cli.js';
 import { OpenCodeV1CliProvider, openCodeV1RuntimeHooks } from '../../src/agent/providers/opencode-v1-compat.js';
-import { OpenCodeSdkProvider, openCodeSdkRuntimeHooks } from '../../src/agent/providers/opencode-sdk.js';
+import {
+  MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
+  OpenCodeSdkProvider,
+  openCodeSdkRuntimeHooks,
+} from '../../src/agent/providers/opencode-sdk.js';
+
+const SUPPORTS_EMBEDDED_OPENCODE_SDK =
+  Number.parseInt(process.versions.node.split('.')[0] ?? '', 10) >= MIN_EMBEDDED_OPENCODE_NODE_MAJOR;
 import {
   OPENCODE_NATIVE_AGENT_TOOLS,
   OPENCODE_V1_NATIVE_AGENT_TOOLS,
@@ -452,7 +459,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await provider.disconnect();
   });
 
-  it('includes actionable CLI-install / provider-key hint on embedded FreeUsageLimitError', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('includes actionable CLI-install / provider-key hint on embedded FreeUsageLimitError', async () => {
     const provider = new OpenCodeSdkProvider();
     await provider.connect({ transport: 'embedded', databasePath: ':memory:' } as any);
     try {
@@ -1692,7 +1699,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await pV2Iso.disconnect();
   }, 20_000);
 
-  it('F6: preserves default embedded opencode-sdk.db session restore across upgrade to v1 CLI or v2 store', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('F6: preserves default embedded opencode-sdk.db session restore across upgrade to v1 CLI or v2 store', async () => {
     const root = mkTemp();
     const stateHome = join(root, 'imcodes-state');
     const xdgData = join(root, 'xdg-data');
@@ -2611,7 +2618,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     }
   }, 45_000);
 
-  it('graduates free-limit-only embedded sessions to installed v1/v2 CLI while keeping completed history and accurate fallback hint', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('graduates free-limit-only embedded sessions to installed v1/v2 CLI while keeping completed history and accurate fallback hint', async () => {
     const root = mkTemp('oc-grad-');
     const stateHome = join(root, 'imcodes-state');
     const xdgData = join(root, 'xdg-data');
@@ -2980,7 +2987,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await pV2Grad.disconnect();
   }, 45_000);
 
-  it('preserves competing v1/v2 CLI history on unowned free-limit-only embedded collision while still graduating embedded-only sessions', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('preserves competing v1/v2 CLI history on unowned free-limit-only embedded collision while still graduating embedded-only sessions', async () => {
     const root = mkTemp('oc-coll-');
     const stateHome = join(root, 'imcodes-state');
     const xdgData = join(root, 'xdg-data');

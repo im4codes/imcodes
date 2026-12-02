@@ -5,14 +5,17 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { OpenCode } from '@opencode/sdk';
 import {
   MCP_STARTUP_TIMEOUT_MS,
+  MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
   OpenCodeSdkProvider,
   SharedOpenCodeHostMcpCoordinator,
   applyOpenCodeDirectoryMcpServers,
   openCodeSdkRuntimeHooks,
 } from '../../src/agent/providers/opencode-sdk.js';
+
+const SUPPORTS_EMBEDDED_OPENCODE_SDK =
+  Number.parseInt(process.versions.node.split('.')[0] ?? '', 10) >= MIN_EMBEDDED_OPENCODE_NODE_MAJOR;
 import { OPENCODE_NATIVE_AGENT_TOOLS } from '../../src/agent/native-agent-fence.js';
 import { NATIVE_AGENT_FENCES } from '../../shared/native-collaboration-policy.js';
 import {
@@ -1910,6 +1913,28 @@ describe('OpenCodeSdkProvider', () => {
     });
   });
 
+  it('rejects embedded @opencode/sdk startup on Node < 24 with an actionable CONFIG_ERROR', async () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(process.versions, 'node');
+    Object.defineProperty(process.versions, 'node', {
+      value: '22.20.0',
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
+    try {
+      const provider = new OpenCodeSdkProvider();
+      await expect(provider.connect({ transport: 'embedded' } as any)).rejects.toMatchObject({
+        code: 'CONFIG_ERROR',
+        recoverable: false,
+        message: expect.stringMatching(/Node\.js >= 24.*external `opencode` CLI\/server/s),
+      });
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(process.versions, 'node', originalDescriptor);
+      }
+    }
+  });
+
   it('closes a started session server when event subscription fails', async () => {
     const harness = createHarness();
     const catalogServer = { url: 'http://127.0.0.1:45678', close: vi.fn() };
@@ -2414,7 +2439,7 @@ describe('OpenCodeSdkProvider', () => {
     await provider.disconnect();
   });
 
-  it('persists sessions across real embedded @opencode/sdk host stop/restart using databasePath', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('persists sessions across real embedded @opencode/sdk host stop/restart using databasePath', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'oc-sdk-v2-test-'));
     tempDirs.push(tempDir);
     const dbPath = join(tempDir, 'opencode-sdk.db');
@@ -2940,39 +2965,41 @@ describe('OpenCodeSdkProvider', () => {
   });
 
   it('always syncs IMCODES_SYSTEM_INSTRUCTION_KEY on every turn across reconnect and propagates non-404 removal failures', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'oc-sys-inst-'));
-    const dbPath = join(tempDir, 'v2.db');
-    try {
-      // Real SQLite round-trip: Session A stores instruction -> disconnect -> restored Session B sends WITHOUT instruction
-      const first = new OpenCodeSdkProvider();
-      await first.connect({ databasePath: dbPath, cwd: tempDir } as any);
-      const rA = await first.createSession({ sessionKey: 'sys-a', cwd: tempDir });
-      const psid = (first as any).sessions.get(rA).providerSessionId as string;
-      const clientA = (first as any).sessions.get(rA).client;
-      await clientA.experimental.session.instructions.entry.put({
-        sessionID: psid,
-        key: 'imcodes-system',
-        value: 'Session A private system prompt',
-      });
-      await first.disconnect();
+    if (SUPPORTS_EMBEDDED_OPENCODE_SDK) {
+      const tempDir = mkdtempSync(join(tmpdir(), 'oc-sys-inst-'));
+      const dbPath = join(tempDir, 'v2.db');
+      try {
+        // Real SQLite round-trip: Session A stores instruction -> disconnect -> restored Session B sends WITHOUT instruction
+        const first = new OpenCodeSdkProvider();
+        await first.connect({ databasePath: dbPath, cwd: tempDir } as any);
+        const rA = await first.createSession({ sessionKey: 'sys-a', cwd: tempDir });
+        const psid = (first as any).sessions.get(rA).providerSessionId as string;
+        const clientA = (first as any).sessions.get(rA).client;
+        await clientA.experimental.session.instructions.entry.put({
+          sessionID: psid,
+          key: 'imcodes-system',
+          value: 'Session A private system prompt',
+        });
+        await first.disconnect();
 
-      const second = new OpenCodeSdkProvider();
-      await second.connect({ databasePath: dbPath, cwd: tempDir } as any);
-      const rB = await second.createSession({ sessionKey: 'sys-b', cwd: tempDir, skipCreate: true, resumeId: psid });
-      const stateB = (second as any).sessions.get(rB);
-      // Even though restored state starts with fresh in-memory fields, applySystemInstruction(undefined) removes stale key
-      await (second as any).applySystemInstruction(stateB, undefined);
+        const second = new OpenCodeSdkProvider();
+        await second.connect({ databasePath: dbPath, cwd: tempDir } as any);
+        const rB = await second.createSession({ sessionKey: 'sys-b', cwd: tempDir, skipCreate: true, resumeId: psid });
+        const stateB = (second as any).sessions.get(rB);
+        // Even though restored state starts with fresh in-memory fields, applySystemInstruction(undefined) removes stale key
+        await (second as any).applySystemInstruction(stateB, undefined);
 
-      const { DatabaseSync } = await import('node:sqlite');
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      const activeRows = db.prepare('SELECT key, value, removed FROM instruction_entry WHERE session_id = ? AND removed = 0').all(psid) as Array<{ key: string }>;
-      const allRows = db.prepare('SELECT key, value, removed FROM instruction_entry WHERE session_id = ?').all(psid) as Array<{ key: string; value: unknown; removed: number }>;
-      db.close();
-      expect(activeRows).toHaveLength(0);
-      expect(allRows).toContainEqual(expect.objectContaining({ key: 'imcodes-system', value: null, removed: 1 }));
-      await second.disconnect();
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
+        const { DatabaseSync } = await import('node:sqlite');
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        const activeRows = db.prepare('SELECT key, value, removed FROM instruction_entry WHERE session_id = ? AND removed = 0').all(psid) as Array<{ key: string }>;
+        const allRows = db.prepare('SELECT key, value, removed FROM instruction_entry WHERE session_id = ?').all(psid) as Array<{ key: string; value: unknown; removed: number }>;
+        db.close();
+        expect(activeRows).toHaveLength(0);
+        expect(allRows).toContainEqual(expect.objectContaining({ key: 'imcodes-system', value: null, removed: 1 }));
+        await second.disconnect();
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
     }
 
     // Transient non-404 delete error must block prompt submission rather than leaking stale instructions
@@ -2997,7 +3024,7 @@ describe('OpenCodeSdkProvider', () => {
     await provider.disconnect();
   }, 30_000);
 
-  it('imports legacy v1 opencode.db sessions idempotently preserving original ses_* ID and reports corrupt migration failures', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('imports legacy v1 opencode.db sessions idempotently preserving original ses_* ID and reports corrupt migration failures', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'oc-v1-import-'));
     const xdgDir = join(tempDir, 'xdg-data');
     const legacyDir = join(xdgDir, 'opencode');
@@ -3071,7 +3098,7 @@ describe('OpenCodeSdkProvider', () => {
     }
   }, 30_000);
 
-  it('enforces native subagent fence (subagent:deny) on managed create/restore without polluting plain sessions on single shared DB host', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('enforces native subagent fence (subagent:deny) on managed create/restore without polluting plain sessions on single shared DB host', async () => {
     expect(OPENCODE_NATIVE_AGENT_TOOLS).toEqual(['subagent']);
 
     const seenToolLists: Array<{ titleHint: string; tools: string[] }> = [];
@@ -3115,6 +3142,7 @@ describe('OpenCodeSdkProvider', () => {
     const prevXdg = process.env.XDG_DATA_HOME;
     process.env.XDG_DATA_HOME = xdgDir;
 
+    const { OpenCode } = await import('@opencode/sdk');
     const origCreate = OpenCode.create.bind(OpenCode);
     const createSpy = vi.spyOn(OpenCode, 'create');
     try {
@@ -3439,7 +3467,7 @@ describe('OpenCodeSdkProvider', () => {
     await p3.disconnect();
   });
 
-  it('losslessly converts project-scoped v1 file/agent parts, fails closed on unmigratable files/parts, and restores a v1.18.4 session without an external CLI binary', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('losslessly converts project-scoped v1 file/agent parts, fails closed on unmigratable files/parts, and restores a v1.18.4 session without an external CLI binary', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'oc-v1-real-attach-'));
     tempDirs.push(tempDir);
     const v1Bin = process.env.OPENCODE_V1_BIN;
@@ -3487,6 +3515,7 @@ describe('OpenCodeSdkProvider', () => {
 
     const prevXdgData = process.env.XDG_DATA_HOME;
     const prevXdgConfig = process.env.XDG_CONFIG_HOME;
+    const { OpenCode } = await import('@opencode/sdk');
     const origCreate = OpenCode.create.bind(OpenCode);
     const createSpy = vi.spyOn(OpenCode, 'create');
 
@@ -3791,7 +3820,7 @@ describe('OpenCodeSdkProvider', () => {
     }
   }, 30_000);
 
-  it('uses a single host event subscription (zero duplicate delivery) and isolates parallel same-cwd MCP sessions on a shared DB host', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('uses a single host event subscription (zero duplicate delivery) and isolates parallel same-cwd MCP sessions on a shared DB host', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'oc-parallel-samecwd-mcp-'));
     tempDirs.push(tempDir);
     const sharedDir = join(tempDir, 'shared-project');
@@ -3892,6 +3921,7 @@ describe('OpenCodeSdkProvider', () => {
 
     const prevXdg = process.env.XDG_DATA_HOME;
     process.env.XDG_DATA_HOME = xdgDir;
+    const { OpenCode } = await import('@opencode/sdk');
     const origCreate = OpenCode.create.bind(OpenCode);
     const createSpy = vi.spyOn(OpenCode, 'create');
     let subscribeCalls = 0;
@@ -4112,7 +4142,7 @@ describe('OpenCodeSdkProvider', () => {
     expect(abortedCount).toBe(2);
   });
 
-  it('hands off MCP session ownership across routes sharing resumeId and restores fallback owner immediately on detach', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('hands off MCP session ownership across routes sharing resumeId and restores fallback owner immediately on detach', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'oc-same-resume-handoff-'));
     tempDirs.push(tempDir);
     const workDir = join(tempDir, 'project');
@@ -4167,6 +4197,7 @@ describe('OpenCodeSdkProvider', () => {
 
     const prevXdg = process.env.XDG_DATA_HOME;
     process.env.XDG_DATA_HOME = xdgDir;
+    const { OpenCode } = await import('@opencode/sdk');
     const origCreate = OpenCode.create.bind(OpenCode);
     const createSpy = vi.spyOn(OpenCode, 'create').mockImplementation(async (opts: any) => origCreate({
       ...opts,
@@ -4552,7 +4583,7 @@ describe('OpenCodeSdkProvider', () => {
     await provider.disconnect();
   });
 
-  it('prevents delayed route-A send admission or concurrent fallback from clobbering route-B MCP ownership on shared resumeId', async () => {
+  it.skipIf(!SUPPORTS_EMBEDDED_OPENCODE_SDK)('prevents delayed route-A send admission or concurrent fallback from clobbering route-B MCP ownership on shared resumeId', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'oc-concurrent-handoff-'));
     tempDirs.push(tempDir);
     const workDir = join(tempDir, 'project');
@@ -4602,6 +4633,7 @@ describe('OpenCodeSdkProvider', () => {
 
     const prevXdg = process.env.XDG_DATA_HOME;
     process.env.XDG_DATA_HOME = xdgDir;
+    const { OpenCode } = await import('@opencode/sdk');
     const origCreate = OpenCode.create.bind(OpenCode);
     const createSpy = vi.spyOn(OpenCode, 'create').mockImplementation(async (opts: any) => origCreate({
       ...opts,

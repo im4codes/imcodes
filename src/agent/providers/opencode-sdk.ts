@@ -806,8 +806,25 @@ export async function applyOpenCodeDirectoryMcpServers(
   return allAdded;
 }
 
+export const MIN_EMBEDDED_OPENCODE_NODE_MAJOR = 24;
+
+export function assertEmbeddedOpenCodeSdkNodeSupport(nodeVersion = process.versions.node): void {
+  const major = Number.parseInt(String(nodeVersion).split('.')[0] ?? '', 10);
+  if (!Number.isFinite(major) || major < MIN_EMBEDDED_OPENCODE_NODE_MAJOR) {
+    throw providerError(
+      PROVIDER_ERROR_CODES.CONFIG_ERROR,
+      `Embedded @opencode/sdk runtime requires Node.js >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR} (current: v${nodeVersion}). Upgrade Node.js to >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR}, or install/configure an external \`opencode\` CLI/server transport.`,
+      false,
+    );
+  }
+}
+
 export const openCodeSdkRuntimeHooks: OpenCodeSdkRuntimeHooks = {
   async start(options) {
+    // `@opencode/sdk` (>= 2.4.2) uses ES explicit resource management (`await using`)
+    // in `@opencode/util`, which throws SyntaxError on Node < 24. Guard before import
+    // so Node 22 surfaces an actionable CONFIG_ERROR instead.
+    assertEmbeddedOpenCodeSdkNodeSupport();
     // Dynamic import keeps the controlled-node thin bundle free of `@opencode/sdk` native addons.
     const { OpenCode } = await import('@opencode/sdk');
     if (options.signal.aborted) {
