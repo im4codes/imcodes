@@ -447,6 +447,7 @@ import {
   searchLocalMemorySemanticFrontOfTurn,
 } from '../context/memory-recall-client.js';
 import { resumeAcceptingCompression, stopAcceptingCompression, summarizeTextWithCompressionModel } from '../context/summary-compressor.js';
+import { getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
 import {
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
   CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
@@ -16815,8 +16816,18 @@ function normalizeNullableProjectionMetaId(value: unknown): string | null {
 function invalidateCloudSkillDocsForServerLink(serverLink: ServerLink): void {
   const sid = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
   void import('./cloud-docs-mcp-client.js')
-    .then(({ invalidateCloudSkillDocsIndexCache }) => {
+    .then(({ invalidateCloudSkillDocsIndexCache, prewarmCloudSkillDocsIndexCacheForServer }) => {
       invalidateCloudSkillDocsIndexCache(sid);
+      const cleanSid = sid?.trim();
+      if (!cleanSid) return;
+      const creds = getSharedContextRuntimeCredentials();
+      if (!creds?.workerUrl || !creds.serverId || !creds.token) return;
+      if (creds.serverId.trim() !== cleanSid) return;
+      void prewarmCloudSkillDocsIndexCacheForServer(cleanSid, {
+        serverUrl: creds.workerUrl,
+        serverId: creds.serverId,
+        token: creds.token,
+      }).catch(() => {});
     })
     .catch(() => {});
 }

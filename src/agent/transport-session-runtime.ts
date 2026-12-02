@@ -7428,7 +7428,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             sessionId: this._skillSessionId ?? this.sessionKey,
             turnOrigin,
             actorHistoryIsolated: false,
-            forceRefresh: true,
+            forceRefresh: actorState.needsReplacement === true,
             timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
           });
 
@@ -7901,7 +7901,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       sessionId: this._skillSessionId ?? this.sessionKey,
       turnOrigin,
       actorHistoryIsolated: providerIsolatesHistory,
-      forceRefresh: epochChanged || actorEntry?.needsReplacement === true || (isSharedPersistentThread && !actorDelivered),
+      forceRefresh: actorEntry?.needsReplacement === true || (isSharedPersistentThread && !actorDelivered),
       timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
     });
     if (!fresh.index) {

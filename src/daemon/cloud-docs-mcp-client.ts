@@ -56,15 +56,27 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const HEAVY_TRANSFER_TIMEOUT_MS = 60_000;
 const LONG_RUNNING_TIMEOUT_HEADROOM_MS = 15_000;
 export const CLOUD_SKILL_DOCS_CACHE_TTL_MS = 30 * 60_000;
+export const CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS = 5 * 60_000;
+const MAX_KNOWN_OWNER_SKILL_TARGETS_PER_SERVER = 64;
 
 interface CachedSkillDocsEntry {
   value: CloudSkillDocIndexResponse;
   expiresAt: number;
+  softRefreshAt: number;
   epoch: string;
+}
+
+interface KnownOwnerSkillDocsTarget {
+  serverUrl: string;
+  serverId: string;
+  tokenDigest: string;
+  sessionName?: string;
+  actorHistoryIsolated: boolean;
 }
 
 const cloudSkillDocsCache = new Map<string, CachedSkillDocsEntry>();
 const cloudSkillDocsInflight = new Map<string, Promise<CloudSkillDocIndexResponse | null>>();
+const knownOwnerSkillDocsTargets = new Map<string, KnownOwnerSkillDocsTarget>();
 let inProcessGlobalEpoch = 0;
 const inProcessServerEpochs = new Map<string, number>();
 
@@ -128,6 +140,7 @@ export function invalidateCloudSkillDocsIndexCache(serverId?: string): void {
     inProcessGlobalEpoch += 1;
     cloudSkillDocsCache.clear();
     cloudSkillDocsInflight.clear();
+    knownOwnerSkillDocsTargets.clear();
   } else {
     inProcessServerEpochs.set(cleanServerId, (inProcessServerEpochs.get(cleanServerId) ?? 0) + 1);
     const marker = `::${cleanServerId}::`;
@@ -151,8 +164,74 @@ export function invalidateCloudSkillDocsIndexCache(serverId?: string): void {
 export function __clearCloudSkillDocsIndexCacheForTests(): void {
   cloudSkillDocsCache.clear();
   cloudSkillDocsInflight.clear();
+  knownOwnerSkillDocsTargets.clear();
   inProcessGlobalEpoch = 0;
   inProcessServerEpochs.clear();
+}
+
+function recordKnownOwnerSkillDocsTarget(cacheKey: string, target: KnownOwnerSkillDocsTarget): void {
+  if (knownOwnerSkillDocsTargets.has(cacheKey)) {
+    knownOwnerSkillDocsTargets.delete(cacheKey);
+  } else {
+    let countForServer = 0;
+    let oldestKeyForServer: string | undefined;
+    for (const [key, entry] of knownOwnerSkillDocsTargets) {
+      if (entry.serverId === target.serverId) {
+        if (oldestKeyForServer === undefined) oldestKeyForServer = key;
+        countForServer += 1;
+      }
+    }
+    if (countForServer >= MAX_KNOWN_OWNER_SKILL_TARGETS_PER_SERVER && oldestKeyForServer !== undefined) {
+      knownOwnerSkillDocsTargets.delete(oldestKeyForServer);
+    }
+  }
+  knownOwnerSkillDocsTargets.set(cacheKey, target);
+}
+
+/**
+ * Best-effort background prewarm of previously cached non-delegated owner Cloud Skill Docs
+ * scopes for a server after epoch invalidation / WS reconnect. Never caches or warms
+ * delegated shared-machine actors (`sharedMachineAuthority`) and never throws.
+ */
+export async function prewarmCloudSkillDocsIndexCacheForServer(
+  serverId: string,
+  creds: Pick<CloudDocsHttpCredentials, 'serverUrl' | 'serverId' | 'token' | 'timeoutMs' | 'fetchImpl' | 'sharedMachineAuthority'>,
+): Promise<void> {
+  const cleanServerId = serverId.trim();
+  const cleanCredServerId = creds.serverId.trim();
+  const cleanServerUrl = creds.serverUrl.trim().replace(/\/+$/, '');
+  const cleanToken = creds.token.trim();
+  if (
+    !cleanServerId
+    || !cleanServerUrl
+    || !cleanToken
+    || cleanCredServerId !== cleanServerId
+    || creds.sharedMachineAuthority?.trim()
+  ) {
+    return;
+  }
+
+  const tokenDigest = computeCloudSkillDocsAuthorityDigest(cleanToken);
+  const tasks: Array<Promise<CloudSkillDocIndexResponse | null>> = [];
+  for (const [key, target] of [...knownOwnerSkillDocsTargets.entries()]) {
+    if (target.serverId !== cleanServerId || target.serverUrl !== cleanServerUrl) continue;
+    if (target.tokenDigest !== tokenDigest) {
+      knownOwnerSkillDocsTargets.delete(key);
+      continue;
+    }
+    tasks.push(
+      fetchCloudSkillDocsIndex({
+        serverUrl: cleanServerUrl,
+        serverId: cleanServerId,
+        token: cleanToken,
+        ...(target.sessionName ? { sessionName: target.sessionName } : {}),
+        actorHistoryIsolated: target.actorHistoryIsolated,
+        ...(typeof creds.timeoutMs === 'number' ? { timeoutMs: creds.timeoutMs } : {}),
+        ...(creds.fetchImpl ? { fetchImpl: creds.fetchImpl } : {}),
+      }).catch(() => null),
+    );
+  }
+  await Promise.allSettled(tasks);
 }
 
 async function invalidateCacheOnWriteOk<T extends object>(
@@ -232,51 +311,71 @@ export async function fetchCloudSkillDocsIndex(
   const startEpoch = currentSkillDocsEpoch(cleanServerId);
   const inflightKey = `${cacheKey}::${startEpoch}`;
 
+  const startSkillDocsFetch = (
+    fetchCreds: CloudDocsHttpCredentials,
+    allowEpochRetry: boolean,
+  ): Promise<CloudSkillDocIndexResponse | null> => {
+    const lookup = (async (): Promise<CloudSkillDocIndexResponse | null> => {
+      try {
+        const res = await cloudDocsRequest<CloudSkillDocIndexResponse>(
+          fetchCreds,
+          'GET',
+          `${CLOUD_DOCS_API_PATH}/skill-index`,
+        );
+        if (res.status !== 'ok' || !Array.isArray(res.docs) || !Array.isArray(res.foldedFolders)) {
+          return null;
+        }
+        const value = normalizeIndexResponse(res);
+        // Prevent pre-write stale in-flight GET responses from refilling cache OR returning stale startup data.
+        const endEpoch = currentSkillDocsEpoch(cleanServerId);
+        if (endEpoch !== startEpoch) {
+          if (allowEpochRetry && !fetchCreds.signal?.aborted) {
+            return fetchCloudSkillDocsIndex(remainingCreds(), { forceRefresh: true, _epochRetried: true });
+          }
+          return null;
+        }
+        const storedAt = Date.now();
+        cloudSkillDocsCache.set(cacheKey, {
+          value,
+          expiresAt: storedAt + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
+          softRefreshAt: storedAt + CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS,
+          epoch: startEpoch,
+        });
+        recordKnownOwnerSkillDocsTarget(cacheKey, {
+          serverUrl: cleanServerUrl,
+          serverId: cleanServerId,
+          tokenDigest,
+          ...(sessionScope ? { sessionName: sessionScope } : {}),
+          actorHistoryIsolated: creds.actorHistoryIsolated === true,
+        });
+        return value;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      if (cloudSkillDocsInflight.get(inflightKey) === lookup) {
+        cloudSkillDocsInflight.delete(inflightKey);
+      }
+    });
+    cloudSkillDocsInflight.set(inflightKey, lookup);
+    return lookup;
+  };
+
   if (!options.forceRefresh) {
+    const now = Date.now();
     const cached = cloudSkillDocsCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now() && cached.epoch === startEpoch) {
+    if (cached && cached.expiresAt > now && cached.epoch === startEpoch) {
+      if (now >= cached.softRefreshAt && !cloudSkillDocsInflight.has(inflightKey)) {
+        const bgCreds = creds.signal ? { ...creds, signal: undefined } : creds;
+        void startSkillDocsFetch(bgCreds, !options._epochRetried).catch(() => null);
+      }
       return cached.value;
     }
     const inflight = cloudSkillDocsInflight.get(inflightKey);
     if (inflight) return inflight;
   }
 
-  const lookup = (async (): Promise<CloudSkillDocIndexResponse | null> => {
-    try {
-      const res = await cloudDocsRequest<CloudSkillDocIndexResponse>(
-        creds,
-        'GET',
-        `${CLOUD_DOCS_API_PATH}/skill-index`,
-      );
-      if (res.status !== 'ok' || !Array.isArray(res.docs) || !Array.isArray(res.foldedFolders)) {
-        return null;
-      }
-      const value = normalizeIndexResponse(res);
-      // Prevent pre-write stale in-flight GET responses from refilling cache OR returning stale startup data.
-      const endEpoch = currentSkillDocsEpoch(cleanServerId);
-      if (endEpoch !== startEpoch) {
-        if (!options._epochRetried && !creds.signal?.aborted) {
-          return fetchCloudSkillDocsIndex(remainingCreds(), { forceRefresh: true, _epochRetried: true });
-        }
-        return null;
-      }
-      cloudSkillDocsCache.set(cacheKey, {
-        value,
-        expiresAt: Date.now() + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
-        epoch: startEpoch,
-      });
-      return value;
-    } catch {
-      return null;
-    }
-  })().finally(() => {
-    if (cloudSkillDocsInflight.get(inflightKey) === lookup) {
-      cloudSkillDocsInflight.delete(inflightKey);
-    }
-  });
-
-  cloudSkillDocsInflight.set(inflightKey, lookup);
-  return lookup;
+  return startSkillDocsFetch(creds, !options._epochRetried);
 }
 
 function identityTargetBindingKey(target: {

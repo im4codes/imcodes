@@ -2,10 +2,12 @@ import http from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __clearCloudSkillDocsIndexCacheForTests,
+  CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS,
   CLOUD_SKILL_DOCS_CACHE_TTL_MS,
   cloudDocCreateClient,
   fetchCloudSkillDocsIndex,
   invalidateCloudSkillDocsIndexCache,
+  prewarmCloudSkillDocsIndexCacheForServer,
   readCloudSkillDocsCacheEpoch,
 } from '../../src/daemon/cloud-docs-mcp-client.js';
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
@@ -584,6 +586,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
               || (!fresh && live?.startupMemoryInjected === true),
             cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
               || (!fresh && live?.cloudSkillDocsStartupDelivered === true),
+            actorHistoryIsolated: prov.capabilities.actorHistoryIsolation === true,
           });
         });
       };
@@ -933,6 +936,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
               || (!fresh && live?.startupMemoryInjected === true),
             cloudSkillDocsAlreadyDelivered: refreshOpts?.cloudSkillDocsAlreadyDelivered === true
               || (!fresh && live?.cloudSkillDocsStartupDelivered === true),
+            actorHistoryIsolated: prov.capabilities.actorHistoryIsolation === true,
           });
         });
       };
@@ -959,12 +963,12 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(call2.startupMemory).toBeUndefined();
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
 
-      // Turn 3: WS invalidation bumps epoch, but rendered catalog is IDENTICAL -> 1 verify GET, ZERO re-injection
+      // Turn 3: WS invalidation bumps epoch, prewarms in background, and rendered catalog is IDENTICAL -> 1 verify GET total, ZERO re-injection
+      requestLog = [];
       const epochBeforeWs = readCloudSkillDocsCacheEpoch('srv-1');
       handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
       await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeWs), { timeout: 5_000 });
 
-      requestLog = [];
       rt.send('Turn 3 after same-digest invalidation', 'm-hot-3');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
       const call3 = (prov.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { messagePreamble?: string; startupMemory?: unknown };
@@ -972,10 +976,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(call3.startupMemory).toBeUndefined();
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
 
-      // Turn 4: WS auth_ok on reconnect bumps epoch; user pinned a new doc & updated aiSummary -> hot-injects updated index!
-      const epochBeforeAuthOk = readCloudSkillDocsCacheEpoch('srv-1');
-      handleWebCommand({ type: 'auth_ok' }, { getServerId: () => 'srv-1' } as never);
-      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeAuthOk), { timeout: 5_000 });
+      // Turn 4: user pinned a new doc & updated aiSummary while disconnected; WS auth_ok on reconnect bumps epoch & prewarms -> hot-injects updated index!
       skillIndexPayload = {
         docs: [
           {
@@ -1005,6 +1006,9 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         totalMatched: 2,
         truncated: false,
       };
+      const epochBeforeAuthOk = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: 'auth_ok' }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeAuthOk), { timeout: 5_000 });
       requestLog = [];
       rt.send('Turn 4 after summary & pin update', 'm-hot-4');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
@@ -2084,11 +2088,11 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(scHistories.get('r3-sc-3')?.join('\n')).toContain('SC2_SUMMARY');
 
       // Turn 5: Invalidation followed by server 500 error on shared_common thread -> fail-closed rotates to r3-sc-4!
+      skillIndexStatus = 500;
+      skillIndexPayload = { error: 'boom' };
       const epochBeforeT5 = readCloudSkillDocsCacheEpoch('srv-1');
       handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
       await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeT5), { timeout: 5_000 });
-      skillIndexStatus = 500;
-      skillIndexPayload = { error: 'boom' };
       rtSc.send('Owner turn when server fails verify after invalidation', 'sc-m5');
       await vi.waitFor(() => expect(scProvider.send).toHaveBeenCalledTimes(6), { timeout: 5_000 });
       expect(scSeq).toBe(4);
@@ -3146,6 +3150,266 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     } finally {
       skillIndexGate = null;
       nowSpy.mockRestore();
+      removeSession(sessName);
+    }
+  });
+
+  it('serves soft-stale cache in 0ms while deduplicating background refresh across gated HTTP and preserving valid cache on 500', async () => {
+    let fakeNow = 2_000_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const creds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-soft-refresh', sessionName: 'deck_soft_sess' };
+    try {
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_v1', name: 'v1.md', folderId: null, folderPath: null, summary: 'V1 summary', aiIndexMode: 'pin', shared: false, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      const first = await fetchCloudSkillDocsIndex(creds);
+      expect(first?.docs[0]?.id).toBe('cdoc_v1');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+
+      // Advance past soft-refresh window (T + 6m) while strictly inside 30m TTL; gate HTTP response to prove 0ms non-blocking return
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS + 60_000;
+      requestLog = [];
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_v2', name: 'v2.md', folderId: null, folderPath: null, summary: 'V2 summary', aiIndexMode: 'pin', shared: false, updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      let bgEnteredResolve!: () => void;
+      const bgEntered = new Promise<void>((res) => { bgEnteredResolve = res; });
+      let releaseBgGate!: () => void;
+      const bgGate = new Promise<void>((res) => { releaseBgGate = res; });
+      skillIndexGate = async () => {
+        bgEnteredResolve();
+        await bgGate;
+      };
+
+      // Concurrent callers inside soft-refresh window both return V1 immediately without waiting on bgGate and share 1 background GET
+      const [hit1, hit2] = await Promise.all([
+        fetchCloudSkillDocsIndex(creds),
+        fetchCloudSkillDocsIndex(creds),
+      ]);
+      expect(hit1?.docs[0]?.id).toBe('cdoc_v1');
+      expect(hit2?.docs[0]?.id).toBe('cdoc_v1');
+      await bgEntered;
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+
+      // Release gated background refresh -> subsequent call gets V2 in 0 HTTP requests
+      releaseBgGate();
+      skillIndexGate = null;
+      await vi.waitFor(async () => {
+        const refreshed = await fetchCloudSkillDocsIndex(creds);
+        expect(refreshed?.docs[0]?.id).toBe('cdoc_v2');
+      }, { timeout: 5_000 });
+      requestLog = [];
+      const cachedV2 = await fetchCloudSkillDocsIndex(creds);
+      expect(cachedV2?.docs[0]?.id).toBe('cdoc_v2');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // Background refresh HTTP 500 at T + 6m later does NOT throw or corrupt valid V2 cache; recovery to V3 refreshes cleanly
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS + 60_000;
+      skillIndexStatus = 500;
+      skillIndexPayload = { error: 'transient_500' };
+      requestLog = [];
+      const stillValidOn500 = await fetchCloudSkillDocsIndex(creds);
+      expect(stillValidOn500?.docs[0]?.id).toBe('cdoc_v2');
+      await vi.waitFor(() => expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1), { timeout: 5_000 });
+      // Valid V2 stays intact after failed background refresh
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_v3', name: 'v3.md', folderId: null, folderPath: null, summary: 'V3 summary', aiIndexMode: 'pin', shared: false, updatedAt: 300 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      const hitBeforeRecovery = await fetchCloudSkillDocsIndex(creds);
+      expect(hitBeforeRecovery?.docs[0]?.id).toBe('cdoc_v2');
+      await vi.waitFor(async () => {
+        const updated = await fetchCloudSkillDocsIndex(creds);
+        expect(updated?.docs[0]?.id).toBe('cdoc_v3');
+      }, { timeout: 5_000 });
+    } finally {
+      skillIndexStatus = 200;
+      skillIndexGate = null;
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('prewarms cached owner sessions on WS invalidation/auth_ok for 0-GET interactive sends/appends, coalesces mid-flight, and isolates delegated actors', async () => {
+    vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-prewarm.json'));
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner' });
+    setMemoryDaemonEnabled(false);
+
+    const sessName = 'deck_prewarm_rt';
+    upsertSession({
+      name: sessName, projectName: 'test-proj', role: 'w1', agentType: 'codex-sdk',
+      state: 'running', projectDir: '/tmp', createdAt: 1, updatedAt: 1,
+    });
+    const delegates: string[] = [];
+    const completes: Array<(sid: string, msg: AgentMessage) => void> = [];
+    let holdTurn2!: () => void;
+    let turnCount = 0;
+    const provider: TransportProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'persistent',
+      sessionOwnership: 'shared',
+      capabilities: {
+        streaming: true, toolCalling: false, approval: false, sessionRestore: false,
+        multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+        activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+      },
+      connect: vi.fn(), disconnect: vi.fn(), cancel: vi.fn(),
+      createSession: vi.fn().mockResolvedValue('prewarm-sid-1'),
+      endSession: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn(async (sid) => {
+        turnCount += 1;
+        if (turnCount === 2) {
+          await new Promise<void>((resolve) => { holdTurn2 = resolve; });
+        }
+        const msg: AgentMessage = {
+          id: `pw-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant',
+          content: 'ok', timestamp: Date.now(), status: 'complete',
+        };
+        for (const cb of completes) cb(sid, msg);
+      }),
+      notifyActiveDelegation: vi.fn(async (_sid, notif) => {
+        delegates.push(notif.text);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      }),
+      onDelta: () => () => {},
+      onComplete: (cb) => { completes.push(cb); return () => {}; },
+      onError: () => () => {},
+    } as unknown as TransportProvider;
+
+    const rt = new TransportSessionRuntime(provider, sessName);
+    rt.onCloudSkillDocsStartupDelivered = (meta) => {
+      const cur = getSession(sessName);
+      if (!cur) return;
+      upsertSession({
+        ...cur,
+        cloudSkillDocsStartupDelivered: true,
+        cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+        cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+        cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+        cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+        cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+        cloudSkillDocsActorStates: meta?.actorStates,
+        updatedAt: Date.now(),
+      });
+    };
+    rt.setContextBootstrapResolver((opts) => resolveTransportContextBootstrap({
+      projectDir: tempDir,
+      sessionId: sessName,
+      providerId: 'codex-sdk',
+      serverId: 'srv-1',
+      transportConfig: { sharedContextNamespace: { scope: 'personal', projectId: 'test-prewarm' } },
+      startupMemoryAlreadyInjected: true,
+      cloudSkillDocsAlreadyDelivered: opts?.cloudSkillDocsAlreadyDelivered === true,
+    }));
+
+    try {
+      await rt.initialize({ sessionKey: sessName, serverId: 'srv-1' });
+      rt.send('Turn 1 initial', 'pw-m1');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+
+      // Delegated actor request must NOT register in owner prewarm targets or share cache
+      await fetchCloudSkillDocsIndex({
+        serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner',
+        sessionName: sessName, sharedMachineAuthority: 'sma-delegated-only',
+      });
+
+      // Start Turn 2 and hold it active for active-turn append check
+      rt.send('Turn 2 active', 'pw-m2');
+      await vi.waitFor(() => expect(holdTurn2).toBeTypeOf('function'), { timeout: 5_000 });
+
+      // WS invalidation prewarms owner cache under new epoch BEFORE interactive active-turn append runs
+      skillIndexPayload = {
+        docs: [{
+          id: 'cdoc_skill_1',
+          name: 'deploy.md',
+          folderId: 'cdf_skills',
+          folderPath: 'Skills',
+          summary: 'Zero-downtime deploy steps',
+          aiIndexMode: 'auto',
+          shared: true,
+          updatedAt: 200,
+        }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      requestLog = [];
+      handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1), { timeout: 5_000 });
+
+      // Active-turn append consumes prewarmed new-epoch cache in 0 extra HTTP GETs!
+      requestLog = [];
+      rt.send('Append during Turn 2', 'pw-m2-app');
+      const appendRes = await rt.appendPendingMessagesToActiveTurn(['pw-m2-app'], 'cmd-pw-app');
+      expect(appendRes).toMatchObject({ status: 'delivered' });
+      expect(delegates).toEqual(['Append during Turn 2']);
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      holdTurn2();
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+
+      // auth_ok prewarms V3 in background -> next rt.send hot-injects V3 with 0 extra HTTP GETs on interactive path
+      skillIndexPayload = {
+        docs: [
+          { id: 'cdoc_skill_1', name: 'deploy.md', folderId: 'cdf_skills', folderPath: 'Skills', summary: 'Zero-downtime deploy steps', aiIndexMode: 'auto', shared: true, updatedAt: 200 },
+          { id: 'cdoc_skill_v3', name: 'v3.md', folderId: null, folderPath: null, summary: 'Prewarm V3', aiIndexMode: 'pin', shared: false, updatedAt: 300 },
+        ],
+        foldedFolders: [], totalMatched: 2, truncated: false,
+      };
+      requestLog = [];
+      handleWebCommand({ type: 'auth_ok' }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1), { timeout: 5_000 });
+
+      requestLog = [];
+      rt.send('Turn 3 after auth_ok prewarm', 'pw-m3');
+      await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
+      const call3 = (provider.send as ReturnType<typeof vi.fn>).mock.calls[2]![1] as { messagePreamble?: string };
+      expect(call3.messagePreamble ?? '').toContain('Prewarm V3');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // Inflight coalescing race: if interactive owner send runs BEFORE prewarm finishes, it joins the prewarm inflight GET (1 GET total),
+      // while a delegated actor still runs its own uncached GET (1 separate GET).
+      let enteredResolve!: () => void;
+      const entered = new Promise<void>((res) => { enteredResolve = res; });
+      let releasePrewarmGate!: () => void;
+      const prewarmGate = new Promise<void>((res) => { releasePrewarmGate = res; });
+      skillIndexGate = async () => {
+        enteredResolve();
+        await prewarmGate;
+      };
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_skill_v4', name: 'v4.md', folderId: null, folderPath: null, summary: 'Coalesced V4', aiIndexMode: 'pin', shared: false, updatedAt: 400 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      };
+      requestLog = [];
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      const prewarmPromise = prewarmCloudSkillDocsIndexCacheForServer('srv-1', {
+        serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner',
+      });
+      await entered;
+
+      const ownerDuringPrewarmPromise = fetchCloudSkillDocsIndex({
+        serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner', sessionName: sessName,
+      });
+      releasePrewarmGate();
+      skillIndexGate = null;
+
+      const [ownerRes] = await Promise.all([ownerDuringPrewarmPromise, prewarmPromise]);
+      expect(ownerRes?.docs[0]?.id).toBe('cdoc_skill_v4');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+
+      const delegatedRes = await fetchCloudSkillDocsIndex({
+        serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-prewarm-owner',
+        sessionName: sessName, sharedMachineAuthority: 'sma-delegated-only',
+      });
+      expect(delegatedRes?.docs[0]?.id).toBe('cdoc_skill_v4');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(2);
+
+      await rt.kill();
+    } finally {
+      skillIndexGate = null;
       removeSession(sessName);
     }
   });
