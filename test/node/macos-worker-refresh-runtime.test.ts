@@ -402,4 +402,114 @@ describe('macOS worker refresh runtime', () => {
       runtime.stop();
     });
   });
+
+  describe('busy-session protection and TOCTOU deferral', () => {
+    it('defers macOS worker install/refresh when RD is active at entry and replays after disconnect', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'imcodes-mac-busy-entry-'));
+      tempDirs.push(root);
+      const manifestPath = join(root, 'manifest.json');
+      await writeFile(manifestPath, JSON.stringify({ workerVersion: '2026.10.5371-dev.5816' }));
+      probeMacMetadata.mockResolvedValue({ status: 'ok', version: '2026.10.5371-dev.5816' });
+      downloadMacSet.mockResolvedValue({ componentDirectory: join(root, 'components'), manifestPath, artifactSha256: 'a'.repeat(64) });
+      selectMacSet.mockResolvedValue({ manifest: { workerVersion: '2026.9.5113-dev.5644' } });
+      promoteMacSet.mockResolvedValue({ setSha256: 'b'.repeat(64) });
+
+      let active = true;
+      const socket = new MockSocket();
+      const runtime = createControlledNodeRuntime({
+        serverUrl: 'https://im.example',
+        serverId: 'mac-busy-entry',
+        token: 'secret',
+        nodeRole: NODE_ROLE.CONTROLLED,
+      }, () => socket, {
+        platform: 'darwin',
+        arch: 'arm64',
+        remoteDesktopWorker: {
+          available: vi.fn(() => true),
+          sessionCapabilities: vi.fn(() => [REMOTE_DESKTOP_CAPABILITY]),
+          activeConnections: vi.fn(() => active ? [{}] : []),
+          close: vi.fn(),
+        },
+        macosRemoteDesktopComponentsInstalled: async () => true,
+        now: () => 10_000,
+      });
+      runtime.start();
+      socket.open();
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => {
+        const statuses = socket.sent.map((raw) => JSON.parse(raw)).filter((f) => f.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS);
+        expect(statuses.at(-1)).toEqual(expect.objectContaining({ phase: 'deferred', reason: 'worker_busy' }));
+      });
+      expect(downloadMacSet).not.toHaveBeenCalled();
+      expect(promoteMacSet).not.toHaveBeenCalled();
+
+      // When RD disconnects, pending macOS refresh replays automatically.
+      active = false;
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => expect(promoteMacSet).toHaveBeenCalledOnce());
+      runtime.stop();
+    });
+
+    it('defers macOS promotion without calling promoteMacosRemoteDesktopArtifact when RD becomes active mid-download, then replays', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'imcodes-mac-toctou-'));
+      tempDirs.push(root);
+      const manifestPath = join(root, 'manifest.json');
+      await writeFile(manifestPath, JSON.stringify({ workerVersion: '2026.10.5371-dev.5816' }));
+      probeMacMetadata.mockResolvedValue({ status: 'ok', version: '2026.10.5371-dev.5816' });
+      selectMacSet.mockResolvedValue({ manifest: { workerVersion: '2026.9.5113-dev.5644' } });
+      promoteMacSet.mockResolvedValue({ setSha256: 'b'.repeat(64) });
+
+      let active = false;
+      let releaseDownload!: () => void;
+      let finishDownload!: () => void;
+      const dlStarted = new Promise<void>((r) => { releaseDownload = r; });
+      const dlGate = new Promise<void>((r) => { finishDownload = r; });
+      let attempt = 0;
+      downloadMacSet.mockImplementation(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          releaseDownload();
+          await dlGate;
+        }
+        return { componentDirectory: join(root, 'components'), manifestPath, artifactSha256: 'a'.repeat(64) };
+      });
+
+      const socket = new MockSocket();
+      const runtime = createControlledNodeRuntime({
+        serverUrl: 'https://im.example',
+        serverId: 'mac-toctou',
+        token: 'secret',
+        nodeRole: NODE_ROLE.CONTROLLED,
+      }, () => socket, {
+        platform: 'darwin',
+        arch: 'arm64',
+        remoteDesktopWorker: {
+          available: vi.fn(() => true),
+          sessionCapabilities: vi.fn(() => [REMOTE_DESKTOP_CAPABILITY]),
+          activeConnections: vi.fn(() => active ? [{}] : []),
+          close: vi.fn(),
+        },
+        macosRemoteDesktopComponentsInstalled: async () => true,
+        now: () => 10_000,
+      });
+      runtime.start();
+      socket.open();
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await dlStarted;
+      active = true;
+      finishDownload();
+
+      await vi.waitFor(() => {
+        const statuses = socket.sent.map((raw) => JSON.parse(raw)).filter((f) => f.type === DAEMON_MSG.CONTROLLED_NODE_WORKER_REFRESH_STATUS);
+        expect(statuses.at(-1)).toEqual(expect.objectContaining({ phase: 'deferred', reason: 'worker_busy' }));
+      });
+      expect(promoteMacSet).not.toHaveBeenCalled();
+
+      // When RD ends -> deferred refresh runs to completion and promotes!
+      active = false;
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => expect(promoteMacSet).toHaveBeenCalledOnce());
+      runtime.stop();
+    });
+  });
 });

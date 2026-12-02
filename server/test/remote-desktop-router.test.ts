@@ -104,6 +104,7 @@ function fixture(options: {
   routeAuthority?: RemoteDesktopRouteRegistryIdentity['authority'];
   allocateRouteGeneration?: () => Promise<number>;
   autoUnlockSucceeded?: RemoteDesktopRouterHooks['autoUnlockSucceeded'];
+  onIdle?: () => void;
   /** What the node advertises; none by default, like a node with no profile. */
   nodeCapabilities?: readonly string[];
 } = {}) {
@@ -169,6 +170,7 @@ function fixture(options: {
     routeRegistry,
     audit: (event, fields) => { audits.push({ event, fields }); },
     ...(options.autoUnlockSucceeded ? { autoUnlockSucceeded: options.autoUnlockSucceeded } : {}),
+    ...(options.onIdle ? { onIdle: options.onIdle } : {}),
   });
   return {
     router,
@@ -2329,5 +2331,95 @@ describe('Relay restart re-attachment and transient WS survival', () => {
     } finally {
       f.router.stopAll();
     }
+  });
+
+  it('tracks hasActiveSessions across active routes and pending guests without spurious onIdle during guest promotion', async () => {
+    const onIdle = vi.fn();
+    const f = fixture({ onIdle });
+    expect(f.router.hasActiveSessions()).toBe(false);
+
+    const authority = await authorize(f);
+    expect(f.router.hasActiveSessions()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+
+    f.router.handleDaemon({
+      type: REMOTE_DESKTOP_MSG.TERMINAL,
+      requestId: authority.requestId,
+      sessionId: authority.sessionId,
+      capability: authority.capability,
+      reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED,
+    }, 7);
+    expect(f.router.hasActiveSessions()).toBe(false);
+    expect(onIdle).toHaveBeenCalledTimes(1);
+
+    // Guest bootstrap -> start promotion must keep hasActiveSessions() true continuously with 0 spurious onIdle.
+    const guestRouter = new RemoteDesktopRouter({
+      serverId: () => 'controlled-win',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonGeneration: () => 2,
+      allocateRouteGeneration: async () => 3,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: () => true,
+      sendBrowser: () => {},
+      onIdle,
+      routeRegistry: {
+        reserve: async (_db, input) => ({
+          hostId: 'host-1',
+          routeGeneration: input.routeGeneration,
+          authority: {
+            actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
+            actorAuditId: 'link-1',
+            authorityGeneration: 1,
+            expiryRevision: 1,
+            commitRevision: 1,
+          },
+        }),
+        activate: async () => {},
+        close: async () => {},
+      },
+      redeemGuestBootstrap: async () => ({
+        sessionId: 'guest_sess_idle_1',
+        routeGeneration: 3,
+        registryAuthority: {
+          actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
+          actorAuditId: 'link-1',
+          authorityGeneration: 1,
+          expiryRevision: 1,
+          commitRevision: 1,
+        },
+        actor: {
+          source: REMOTE_DESKTOP_ACTOR_SOURCE.UNATTENDED_LINK,
+          auditId: 'link-1',
+          hostId: 'host-1',
+          endpointGeneration: 2,
+          modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+          authorityGeneration: 1,
+          expiryRevision: 1,
+          expiresAt: Date.now() + 120_000,
+          linkId: 'link-1',
+          browserKeyThumbprint: 'thumbprint',
+        },
+      }),
+    });
+    const guestSocket = {} as WebSocket;
+    await guestRouter.redeemGuestBootstrap(guestSocket, {
+      ticket: 'A'.repeat(43),
+      browserKeyThumbprint: 'B'.repeat(43),
+      signature: 'C'.repeat(86),
+    }, '203.0.113.10');
+    expect(guestRouter.hasActiveSessions()).toBe(true);
+    await guestRouter.handleGuestBrowser(guestSocket, {
+      type: REMOTE_DESKTOP_MSG.START,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: 'guest_req_12345678',
+    });
+    expect(guestRouter.hasActiveSessions()).toBe(true);
+    expect(onIdle).toHaveBeenCalledTimes(1); // still only from the earlier route teardown!
+
+    guestRouter.stopAll();
+    expect(guestRouter.hasActiveSessions()).toBe(false);
+    expect(onIdle).toHaveBeenCalledTimes(2);
   });
 });

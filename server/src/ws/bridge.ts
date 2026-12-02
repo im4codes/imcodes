@@ -2721,6 +2721,7 @@ export class WsBridge {
     restartAttempts: number;
     restartInFlight: boolean;
     restartTimer: ReturnType<typeof setTimeout> | null;
+    restartDeferredWhileBusy?: boolean;
   } | null = null;
   /** Restart backoff for the legacy Windows restart-nudge, kept outside
    *  `legacyUpgradeRescuePreparation` so it survives that per-generation
@@ -3081,6 +3082,8 @@ export class WsBridge {
       if (!db || !env) return;
       void notifyRemoteDesktopAutoUnlock(db, env, event);
     },
+    onIdle: () => this.scheduleAutoUpgradeFlushAtIdleBoundary(),
+    now: () => Date.now(),
   });
 
   /** Per-request memory management pending map — routes sensitive admin responses via requestId unicast. */
@@ -9689,38 +9692,90 @@ export class WsBridge {
    * spaced by DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS. The daemon then decides
    * again; a still-busy daemon simply answers another block receipt.
    */
+  private hasActiveRemoteDesktopSessions(): boolean {
+    return this.remoteDesktopRouter?.hasActiveSessions?.() === true;
+  }
+
   private scheduleAutoUpgradeFlushAtIdleBoundary(): void {
     if (!this.authenticated || !this.daemonWs) return;
     if (this.daemonNodeRole === NODE_ROLE.FULL) {
-      if (this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
-        || !this.autoUpgradeReason
-        || !isRetryableDaemonUpgradeBlockReason(this.autoUpgradeReason)
+      if (this.hasAuthoritativeBusySession() || this.hasActiveRemoteDesktopSessions()) return;
+      const pendingSnap = this.daemonUpgradeCoordinator.snapshot();
+      // A settle/recovery hold for an automatic upgrade ends by the daemon's clock,
+      // not at a session or RD idle edge: its own timer asks again.
+      if (
+        this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+        && this.autoUpgradeReason !== null
+        && isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason)
+        && pendingSnap?.source !== DAEMON_UPGRADE_SOURCE.MANUAL
+      ) {
+        return;
+      }
+      const hasCoordinatorPending = pendingSnap?.status === 'pending_offline'
+        || pendingSnap?.status === 'pending_publication';
+      const isDeferredRetry = this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+        && this.autoUpgradeReason !== null
+        && isRetryableDaemonUpgradeBlockReason(this.autoUpgradeReason)
         // A settle/recovery hold ends by the daemon's clock, not at an idle edge: its own timer asks again.
-        || isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason)
-        || this.hasAuthoritativeBusySession()) return;
+        && !isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason);
+      if (!isDeferredRetry && !hasCoordinatorPending) return;
+      const hasRetryTimer = this.autoUpgradeRetryTimer !== null;
       const last = this.autoUpgradeLastAttemptAt;
-      if (last !== null && Date.now() - last < DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS) return;
+      if (hasRetryTimer && last !== null && Date.now() - last < DAEMON_UPGRADE_IDLE_EDGE_MIN_INTERVAL_MS) return;
       const fullWs = this.daemonWs;
       const fullGeneration = this.daemonGeneration;
       setImmediate(() => {
         if (this.daemonWs !== fullWs
           || this.daemonGeneration !== fullGeneration
           || !this.authenticated
-          || this.autoUpgradeStatus !== CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
-          || this.hasAuthoritativeBusySession()) return;
-        this.maybeAutoUpgradeDaemon();
-        this.flushPendingDaemonUpgrade(fullWs);
+          || this.hasAuthoritativeBusySession()
+          || this.hasActiveRemoteDesktopSessions()) return;
+        const snapNow = this.daemonUpgradeCoordinator.snapshot();
+        if (
+          this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+          && this.autoUpgradeReason !== null
+          && isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason)
+          && snapNow?.source !== DAEMON_UPGRADE_SOURCE.MANUAL
+        ) {
+          return;
+        }
+        const stillCoordinatorPending = snapNow?.status === 'pending_offline'
+          || snapNow?.status === 'pending_publication';
+        const stillDeferredRetry = this.autoUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED
+          && this.autoUpgradeReason !== null
+          && isRetryableDaemonUpgradeBlockReason(this.autoUpgradeReason)
+          && !isTimeGatedDaemonUpgradeReason(this.autoUpgradeReason);
+        if (!stillDeferredRetry && !stillCoordinatorPending) return;
+        if (snapNow?.source === DAEMON_UPGRADE_SOURCE.MANUAL && stillCoordinatorPending) {
+          this.flushPendingDaemonUpgrade(fullWs);
+        } else {
+          this.maybeAutoUpgradeDaemon();
+          this.flushPendingDaemonUpgrade(fullWs);
+        }
       });
       return;
     }
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED || this.activeDispatchIds.size > 0) return;
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+      || this.hasAuthoritativeBusySession()
+      || this.hasActiveRemoteDesktopSessions()) return;
     const ws = this.daemonWs;
     const generation = this.daemonGeneration;
     setImmediate(() => {
       if (this.daemonWs !== ws
         || this.daemonGeneration !== generation
         || !this.authenticated
-        || this.activeDispatchIds.size > 0) return;
+        || this.hasAuthoritativeBusySession()
+        || this.hasActiveRemoteDesktopSessions()) return;
+      if (
+        this.legacyUpgradeRescuePreparation?.restartDeferredWhileBusy
+        && this.legacyUpgradeRescuePreparedGeneration === generation
+        && this.legacyUpgradeRescuePreparation.preparedRescueId
+        && !this.legacyUpgradeRescuePreparation.restartInFlight
+        && !this.legacyUpgradeRescuePreparation.restartTimer
+        && this.canPrepareWindowsUpgradeRescue()
+      ) {
+        this.ensureLegacyWindowsUpgradeRestart(ws);
+      }
       this.flushPendingDaemonUpgrade(ws);
     });
   }
@@ -13784,7 +13839,7 @@ export class WsBridge {
       source: requestSource,
       force: input.force === true,
       skipPublicationGate: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
-      isDaemonReady: () => this.isDaemonReadyForUpgrade(),
+      isDaemonReady: (context) => this.isDaemonReadyForUpgrade(context),
       isStillCurrent: input.isStillCurrent,
       send: (message) => {
         this.noteAutoUpgradeSent(message);
@@ -13858,7 +13913,7 @@ export class WsBridge {
     }
     const result = this.daemonUpgradeCoordinator.flushPending({
       skipPublicationGate: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
-      isDaemonReady: () => this.isDaemonReadyForUpgrade(),
+      isDaemonReady: (context) => this.isDaemonReadyForUpgrade(context),
       isStillCurrent: () => this.daemonWs === ws && this.authenticated,
       send: (message) => {
         this.noteAutoUpgradeSent(message);
@@ -13904,8 +13959,8 @@ export class WsBridge {
     return result;
   }
 
-  private isDaemonReadyForUpgrade(): boolean {
-    return this.daemonUpgradeNotReadyReason() === null;
+  private isDaemonReadyForUpgrade(options?: { force?: boolean }): boolean {
+    return this.daemonUpgradeNotReadyReason(options) === null;
   }
 
   /**
@@ -13916,7 +13971,7 @@ export class WsBridge {
    * upgrade back. Requiring a snapshot kept every controlled node deferred
    * forever, with no reason shown.
    */
-  private daemonUpgradeNotReadyReason(): string | null {
+  private daemonUpgradeNotReadyReason(options?: { force?: boolean }): string | null {
     if (!this.daemonWs || !this.authenticated || this.authPromise !== null) {
       return CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_NOT_READY;
     }
@@ -13924,6 +13979,12 @@ export class WsBridge {
       || this.upgradeBlockedSyncCompleteGeneration === this.daemonGeneration;
     if (!syncReady) return CONTROLLED_NODE_UPGRADE_WAIT_REASON.BLOCKED_SYNC_PENDING;
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED && this.hasAuthoritativeBusySession()) {
+      return DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY;
+    }
+    if (
+      this.hasActiveRemoteDesktopSessions()
+      && !(this.daemonNodeRole === NODE_ROLE.FULL && options?.force === true)
+    ) {
       return DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY;
     }
     if (this.needsLegacyWindowsUpgradeRescue()) return CONTROLLED_NODE_UPGRADE_WAIT_REASON.LEGACY_RESCUE_PENDING;
@@ -13942,6 +14003,9 @@ export class WsBridge {
 
   private needsLegacyWindowsUpgradeRescue(): boolean {
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !this.controlledNodeArtifactAvailable) {
+      return false;
+    }
+    if (this.hasActiveRemoteDesktopSessions()) {
       return false;
     }
     return (this.requiresLegacyWindowsUpgradeRescue()
@@ -14167,12 +14231,27 @@ export class WsBridge {
 
     const targetVersion = process.env.APP_VERSION;
     if (!targetVersion || targetVersion === '0.0.0') return;
+    if (this.hasActiveRemoteDesktopSessions()) {
+      state.restartDeferredWhileBusy = true;
+      this.setAutoUpgradeState(
+        CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+        targetVersion,
+        DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      );
+      this.logAutoUpgradeWait(targetVersion, DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY);
+      return;
+    }
+    state.restartDeferredWhileBusy = false;
 
     // A node that disconnects every time the restart command runs starts a
     // brand new generation on each reconnect; `state` above was just rebuilt
     // from scratch for that generation, so its own restartAttempts cannot
     // carry a backoff across the disconnect. `legacyUpgradeRestartThrottle`
     // is the persistent, cross-generation source of truth for that backoff.
+    const previousRestartThrottle = this.legacyUpgradeRestartThrottle
+      ? { ...this.legacyUpgradeRestartThrottle }
+      : null;
+    const previousStateRestartAttempts = state.restartAttempts;
     const { attempts, waitMs } = resolveLegacyWindowsUpgradeRestartAttempt(
       this.legacyUpgradeRestartThrottle,
       targetVersion,
@@ -14259,6 +14338,27 @@ export class WsBridge {
         || !this.authenticated
         || this.legacyUpgradeRescuePreparedGeneration !== generation
       ) throw new Error('legacy_upgrade_restart_generation_changed_before_dispatch');
+      if (this.hasActiveRemoteDesktopSessions()) {
+        this.legacyUpgradeRestartThrottle = previousRestartThrottle;
+        state.restartAttempts = previousStateRestartAttempts;
+        state.restartInFlight = false;
+        state.restartDeferredWhileBusy = true;
+        this.setAutoUpgradeState(
+          CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+          targetVersion,
+          DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+        );
+        this.logAutoUpgradeWait(targetVersion, DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY);
+        void this.persistLegacyUpgradeRescueAudit(CONTROLLED_NODE_UPGRADE_RESCUE_AUDIT_ACTION.RESTART_RESULT, {
+          generation,
+          rescueId: state.preparedRescueId,
+          restartId,
+          attempt: previousStateRestartAttempts,
+          outcome: 'deferred',
+          reason: 'remote_desktop_busy',
+        }).catch((auditError) => logger.error({ auditError, serverId: this.serverId }, 'Legacy upgrade restart result audit failed'));
+        return;
+      }
       // Idempotent: a retry in the same generation (or a daemon.upgrade re-sent to the still-latched
       // node meanwhile) is put back to `pending_offline` again, never an error.
       if (this.daemonUpgradeCoordinator.prepareForLatchRescueRestart() === 'blocked') {

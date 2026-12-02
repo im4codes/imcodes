@@ -295,6 +295,7 @@ vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', async (importO
 });
 
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import { setDaemonRemoteDesktop } from '../../src/daemon/remote-desktop-registry.js';
 import { registerMasterCompaction, resumeAcceptingMasterCompactions } from '../../src/daemon/master-compaction-registry.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import { __beginUpgradeReadinessTrackingForTests, __resetUpgradeReadinessForTests } from '../../src/daemon/upgrade-readiness.js';
@@ -1050,7 +1051,9 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
     __resetUpgradeReadinessForTests();
   });
   afterEach(() => {
+    setDaemonRemoteDesktop(null);
     __resetUpgradeReadinessForTests();
+    vi.unstubAllGlobals();
     vi.clearAllMocks();
   });
 
@@ -1138,5 +1141,34 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
 
   it('a process that never began tracking (CLI, tools, tests) is not held', async () => {
     await proceeded(await run({ source: 'auto' }));
+  });
+
+  it('blocks non-forced upgrades while Remote Desktop has active connections (immune to MAX_UPGRADE_DEFER_MS) and closes mid-download TOCTOU', async () => {
+    let rdActive = true;
+    setDaemonRemoteDesktop({ hasActiveConnections: () => rdActive } as never);
+
+    // 1) Initial busy gate blocks auto and unforced manual (even after long deferral — never overridden by MAX_UPGRADE_DEFER_MS).
+    const autoLink = await run({ source: 'auto' });
+    expect(getBlockedMessage(autoLink)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    const manualUnforced = await run({ source: 'manual' });
+    expect(getBlockedMessage(manualUnforced)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // 2) TOCTOU: RD is idle at initial gate, then becomes active during async registry/R2 download -> blocks right before spawn!
+    rdActive = false;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      rdActive = true; // RD connects mid-download!
+      return new Response(JSON.stringify({ version: '99.99.99-test' }), { status: 200 });
+    }));
+    const toctouLink = await run({ source: 'auto', targetVersion: 'latest' });
+    await waitForCondition(() => Boolean(getBlockedMessage(toctouLink)), 5000).catch(() => {});
+    expect(getBlockedMessage(toctouLink)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
+    expect(mocks.spawnCalls).toEqual([]);
+
+    // 3) Explicit manual force:true still honors operator confirmation even when RD is active.
+    const forcedLink = await run({ source: 'manual', [DAEMON_UPGRADE_FORCE_FIELD]: true });
+    await proceeded(forcedLink);
   });
 });

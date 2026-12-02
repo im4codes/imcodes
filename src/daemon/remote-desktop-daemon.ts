@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_MSG,
   isRemoteDesktopMessageType,
 } from '../../shared/remote-desktop.js';
 import { isRemoteDesktopFeatureEnabled } from '../../shared/remote-desktop-feature.js';
@@ -77,6 +78,7 @@ function workerExecutablePath(root: string): string {
 export interface RemoteDesktopWorkerLike extends RemoteDesktopCommandTarget {
   close(): void;
   activeConnections?(): readonly unknown[];
+  hasTrackedSessions?(): boolean;
 }
 
 export interface DaemonRemoteDesktopDeps {
@@ -129,6 +131,7 @@ export class DaemonRemoteDesktop {
   private installing: Promise<void> | null = null;
   private installingLoginScreen: Promise<void> | null = null;
   private pendingAutoUpdate = false;
+  private prepareInFlight = 0;
 
   constructor(private readonly deps: DaemonRemoteDesktopDeps) {
     this.platform = deps.platform ?? process.platform;
@@ -202,14 +205,20 @@ export class DaemonRemoteDesktop {
     }
     if (typeof message.type !== 'string' || !isRemoteDesktopMessageType(message.type)) return false;
     const host = this.host ?? this.startHost();
-    await dispatchRemoteDesktopCommand({
-      message,
-      enabled: host !== null,
-      // `enabled: false` short-circuits before the target is consulted, so the
-      // placeholder below is never reached with a missing worker.
-      target: host ?? { handle: async () => false },
-      send: (reply) => this.deps.send(reply),
-    });
+    const isPrepare = message.type === REMOTE_DESKTOP_MSG.PREPARE;
+    if (isPrepare) this.prepareInFlight += 1;
+    try {
+      await dispatchRemoteDesktopCommand({
+        message,
+        enabled: host !== null,
+        // `enabled: false` short-circuits before the target is consulted, so the
+        // placeholder below is never reached with a missing worker.
+        target: host ?? { handle: async () => false },
+        send: (reply) => this.deps.send(reply),
+      });
+    } finally {
+      if (isPrepare) this.prepareInFlight -= 1;
+    }
     if (this.pendingAutoUpdate && !this.workerBusy()) void this.install({ checkLatest: true });
     return true;
   }
@@ -377,12 +386,18 @@ export class DaemonRemoteDesktop {
     }
   }
 
-  private workerBusy(): boolean {
+  hasActiveConnections(): boolean {
     try {
+      if (this.prepareInFlight > 0) return true;
       if (!this.host) return false;
+      if (this.host.hasTrackedSessions?.()) return true;
       if (!this.host.activeConnections) return true;
       return this.host.activeConnections().length > 0;
     } catch { return true; }
+  }
+
+  private workerBusy(): boolean {
+    return this.hasActiveConnections();
   }
 
   /**

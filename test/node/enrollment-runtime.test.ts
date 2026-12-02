@@ -2974,4 +2974,130 @@ describe('controlled runtime Remote Desktop disconnect survival & deferred upgra
       runtime.stop();
     }
   });
+
+  it('aborts self-upgrade handoff via canHandoff if remote desktop becomes active mid-download, emits SESSION_BUSY, and replays on disconnect', async () => {
+    const socket = new MockSocket();
+    let rdActive = false;
+    let releaseDownload!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    let resolveDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      resolveDownload = resolve;
+    });
+    let firstAttempt = true;
+    const startSelfUpgrade = vi.fn(async (_cred, targetVersion, deps) => {
+      if (firstAttempt) {
+        firstAttempt = false;
+        releaseDownload();
+        await downloadGate;
+        if (deps?.canHandoff && !deps.canHandoff()) {
+          return { ok: false as const, deferred: true, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY, targetVersion };
+        }
+      }
+      return { ok: true as const, targetVersion, artifactSha256: 'f'.repeat(64) };
+    });
+    const remoteDesktopWorker = {
+      available: vi.fn(() => true),
+      activeConnections: vi.fn(() => rdActive ? [{}] : []),
+      handle: vi.fn(async () => false),
+      close: vi.fn(),
+    };
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-toctou',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'win32',
+      arch: 'x64',
+      remoteDesktopWorker,
+      startSelfUpgrade,
+    });
+    runtime.start();
+    socket.open();
+
+    socket.emit('message', JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.DAEMON_UPGRADE,
+      targetVersion: '2026.9.9999',
+    }));
+    await downloadStarted;
+    rdActive = true; // RD connects while download is in flight
+    resolveDownload();
+
+    await vi.waitFor(() => expect(socket.sent.map(JSON.parse)).toContainEqual({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      targetVersion: '2026.9.9999',
+    }));
+    expect(socket.sent.map(JSON.parse).some((f) => f.type === DAEMON_MSG.UPGRADING)).toBe(false);
+
+    // RD ends -> deferred upgrade replays cleanly!
+    rdActive = false;
+    socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+    await vi.waitFor(() => expect(startSelfUpgrade).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(socket.sent.map(JSON.parse)).toContainEqual(expect.objectContaining({
+      type: DAEMON_MSG.UPGRADING,
+      targetVersion: '2026.9.9999',
+    })));
+    runtime.stop();
+  });
+
+  it('refuses Linux desktop provision while remote desktop is busy and skips reload/startup if RD becomes busy during provision', async () => {
+    const socket = new MockSocket();
+    let rdActive = true;
+    let displayAvailable = false;
+    let resolveProvision!: () => void;
+    const provisionStarted = new Promise<void>((r) => { resolveProvision = r; });
+    let finishProvision!: () => void;
+    const provisionGate = new Promise<void>((r) => { finishProvision = r; });
+    const provision = vi.fn(async () => {
+      resolveProvision();
+      await provisionGate;
+      displayAvailable = true;
+      return { ok: true as const, user: 'imcodes-desktop' };
+    });
+    const reloadFromDisk = vi.fn(() => true);
+    const remoteDesktopWorker = {
+      available: vi.fn(() => true),
+      librariesAvailable: vi.fn(() => true),
+      reloadFromDisk,
+      activeConnections: vi.fn(() => rdActive ? [{}] : []),
+      handle: vi.fn(async () => false),
+      close: vi.fn(),
+    };
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-linux-prov',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      remoteDesktopWorker,
+      linuxDesktop: {
+        displayAvailable: () => displayAvailable,
+        provisionSupported: () => true,
+        provision,
+      },
+    });
+    runtime.start();
+    socket.open();
+
+    // 1) Busy at entry -> refuses provisionLinuxDesktop
+    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provision).not.toHaveBeenCalled();
+
+    // 2) Idle at entry, becomes busy during await provision() -> skips reloadFromDisk
+    rdActive = false;
+    socket.emit('message', JSON.stringify({ type: REMOTE_DESKTOP_INSTALL_MSG.REQUEST }));
+    await provisionStarted;
+    rdActive = true;
+    finishProvision();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(reloadFromDisk).not.toHaveBeenCalled();
+    runtime.stop();
+  });
 });

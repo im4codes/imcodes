@@ -24,7 +24,11 @@ import {
   type ControlledNodeArtifactArch,
   type ControlledNodeOs,
 } from '../../shared/controlled-node-artifacts.js';
-import { DAEMON_UPGRADE_TARGET_LATEST, normalizeDaemonUpgradeTargetVersion } from '../../shared/daemon-upgrade.js';
+import {
+  DAEMON_UPGRADE_BLOCK_REASON,
+  DAEMON_UPGRADE_TARGET_LATEST,
+  normalizeDaemonUpgradeTargetVersion,
+} from '../../shared/daemon-upgrade.js';
 import { isTransientRequestFailure } from '../../shared/request-failure.js';
 import { compareImcodesVersions } from '../../shared/imcodes-version.js';
 import { fetchAndVerifyControlledNodeArtifactWithOriginFallback } from '../util/external-artifact-fetch.js';
@@ -195,6 +199,8 @@ export interface ControlledNodeSelfUpgradeDeps {
   freeBytes?: (path: string) => Promise<number | null>;
   /** Test seam: override current running version when checking whether artifacts already match disk. */
   runningVersion?: string;
+  /** Synchronous final gate checked immediately before scheduling/spawning handoff. */
+  canHandoff?: () => boolean;
   requestTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
 }
@@ -202,6 +208,8 @@ export interface ControlledNodeSelfUpgradeDeps {
 export interface ControlledNodeSelfUpgradeResult {
   ok: boolean;
   reason?: string;
+  /** True when deferred before handoff (for example remote desktop became active mid-download). */
+  deferred?: boolean;
   /** True when running version and all applicable installed artifacts already match the target release on disk. */
   alreadyCurrent?: boolean;
   targetVersion: string;
@@ -2980,6 +2988,15 @@ export async function startControlledNodeSelfUpgrade(
       const taskXmlPath = join(updateDir, 'upgrade-task.xml');
       await writeUpgradeFile(taskXmlPath, encodeWindowsScheduledTaskXml(windowsControlledNodeUpgradeTaskXml(scriptPath)));
       await recordProgress('handoff_ready');
+      if (deps.canHandoff && !deps.canHandoff()) {
+        await removeUpgradeDirBestEffort(updateDir, 'pre_handoff', deps);
+        return {
+          ok: false,
+          deferred: true,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+          targetVersion: targetVersion || DAEMON_UPGRADE_TARGET_LATEST,
+        };
+      }
       const scheduleWindowsUpgrade = deps.scheduleWindowsUpgrade ?? ((taskName: string, taskXmlPath: string) => {
         scheduleWindowsControlledNodeUpgrade(taskName, taskXmlPath, undefined, (error) => {
           emitCleanupDiagnostic({
@@ -2994,10 +3011,28 @@ export async function startControlledNodeSelfUpgrade(
     } else if (platform === 'linux') {
       const scheduleLinuxUpgrade = deps.scheduleLinuxUpgrade ?? scheduleLinuxControlledNodeUpgrade;
       await recordProgress('handoff_ready');
+      if (deps.canHandoff && !deps.canHandoff()) {
+        await removeUpgradeDirBestEffort(updateDir, 'pre_handoff', deps);
+        return {
+          ok: false,
+          deferred: true,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+          targetVersion: targetVersion || DAEMON_UPGRADE_TARGET_LATEST,
+        };
+      }
       scheduleLinuxUpgrade(`${CONTROLLED_NODE_SERVICE.LINUX_UNIT.replace(/\.service$/, '')}-upgrade-${randomUUID()}`, scriptPath);
     } else {
       const spawnDetached = deps.spawnDetached ?? defaultSpawnDetached;
       await recordProgress('handoff_ready');
+      if (deps.canHandoff && !deps.canHandoff()) {
+        await removeUpgradeDirBestEffort(updateDir, 'pre_handoff', deps);
+        return {
+          ok: false,
+          deferred: true,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+          targetVersion: targetVersion || DAEMON_UPGRADE_TARGET_LATEST,
+        };
+      }
       spawnDetached('/bin/sh', [scriptPath], {});
     }
     return {

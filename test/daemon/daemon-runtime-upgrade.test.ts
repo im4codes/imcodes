@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
 import { openDaemonRuntimeArtifact } from '../../server/src/services/controlled-node-artifact-catalog.js';
 import {
@@ -2885,5 +2885,107 @@ esac
     expect(rb).toBe(false);
     expect(existsSync(join(state, DAEMON_RUNTIME_LOCK_DIR_NAME))).toBe(false);
     expect(JSON.parse(readFileSync(resFile2, 'utf8')).status).toBe('rolled_back');
+  });
+
+  it('aborts bundled detached handoff cleanly before spawn or between win32 schtasks /Create and /Run when canHandoff returns false', async () => {
+    const root = makeTempDir('imcodes-rt-canhandoff-');
+    const state = join(root, 'state');
+    const rtRoot = join(root, 'runtime');
+    const rel10 = join(rtRoot, 'releases', '1.0.0');
+    const stage11 = join(root, 'stage-1.1.0');
+    const feed = join(root, 'feed');
+    mkdirSync(state, { recursive: true });
+    writeRunnableTree(rel10, '1.0.0');
+    switchDaemonRuntimeCurrentPointer(rtRoot, rel10, hostPlatform);
+
+    const art = await buildRuntimeFeedArtifact(stage11, '1.1.0', {
+      os: hostPlatform,
+      includeFilesDoc: true,
+      archiveOut: { dir: feed, includeReleaseManifest: true },
+    });
+    const rmSha = sha256(art.releaseManifestBytes!);
+
+    // 1) Direct test via launchDetachedDaemonRuntimeSwitchRunner for win32 schtasks between /Create and /Run:
+    const winScriptDir = mkdtempSync(join(root, 'win-handoff-'));
+    const calls: string[][] = [];
+    let allowWinRun = true;
+    await expect(launchDetachedDaemonRuntimeSwitchRunner({
+      scriptDir: winScriptDir,
+      platform: 'win32',
+      runtimeRoot: rtRoot,
+      stagedReleaseDir: rel10,
+      targetVersion: '1.1.0',
+      stateDir: state,
+      homeDir: root,
+      keepTargets: [rel10],
+      canHandoff: () => allowWinRun,
+      hostExecutor: async (_exe, args) => {
+        calls.push([...args]);
+        if (args[0] === '/Create') {
+          allowWinRun = false; // RD connects between /Create and /Run!
+        }
+        return { stdout: '', stderr: '' };
+      },
+    })).rejects.toMatchObject({ name: 'DaemonRuntimeHandoffDeferredError' });
+    // /Create ran, /Run was NEVER called, and /Delete cleaned up the unstarted scheduled task!
+    expect(calls.map((c) => c[0])).toEqual(['/Create', '/Delete']);
+
+    // 2) Full upgradeBundledDaemonRuntime returns blocked:session_busy without spawning and releases lock + staged release!
+    let allowHandoff = true;
+    const spawnRunner = vi.fn();
+    const curLayout = writeRunnableTree(rel10, '1.0.0');
+    switchDaemonRuntimeCurrentPointer(rtRoot, rel10, hostPlatform);
+    const bundledRes = await upgradeBundledDaemonRuntime({
+      platform: hostPlatform,
+      arch: process.arch,
+      currentVersion: '1.0.0',
+      targetVersion: '1.1.0',
+      execPath: curLayout.nodePath,
+      entryScriptPath: curLayout.entryPath,
+      userHome: root,
+      runtimeRootOverride: rtRoot,
+      env: { ...process.env, IMCODES_STATE_DIR: state },
+      detachedHandoff: true,
+      wasRunning: false,
+      source: {
+        kind: 'server',
+        serverUrl: 'https://im.example',
+        serverId: 'srv-1',
+        token: 'tok-1',
+        fetchImpl: (async (url: string | URL | Request) => {
+          const s = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME_MANIFEST}`)) {
+            return new Response(art.manifestBytes, {
+              status: 200,
+              headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.manifestBytes) },
+            });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME}`)) {
+            allowHandoff = false; // RD connects during archive download!
+            return new Response(art.archiveBytes, {
+              status: 200,
+              headers: {
+                [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.archiveBytes),
+                [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '1.1.0',
+                [CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256]: rmSha,
+              },
+            });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST}`)) {
+            return new Response(art.releaseManifestBytes, {
+              status: 200,
+              headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: rmSha },
+            });
+          }
+          return new Response('not found', { status: 404 });
+        }) as unknown as typeof fetch,
+      },
+      canHandoff: () => allowHandoff,
+      spawnDetachedRunner: spawnRunner,
+    });
+    expect(bundledRes).toMatchObject({ status: 'blocked', reason: 'session_busy' });
+    expect(spawnRunner).not.toHaveBeenCalled();
+    expect(existsSync(join(state, DAEMON_RUNTIME_LOCK_DIR_NAME))).toBe(false);
+    expect(existsSync(join(rtRoot, 'releases', '1.1.0'))).toBe(false);
   });
 });

@@ -30,6 +30,11 @@ export async function refreshDaemonRemoteDesktop(): Promise<void> {
   await active?.refresh();
 }
 
+/** True when the daemon remote-desktop host has any active or tracked session. */
+export function hasActiveDaemonRemoteDesktopConnections(): boolean {
+  return active?.hasActiveConnections() ?? false;
+}
+
 /** Returns false when the message is not a remote-desktop message, or no host exists. */
 export async function handleDaemonRemoteDesktopMessage(
   message: Record<string, unknown>,

@@ -155,6 +155,7 @@ import { isMemoryPressureShedding } from './memory-guard.js';
 import { DAEMON_MEMORY_PRESSURE_HISTORY_BUDGET_BYTES } from '../../shared/daemon-memory-guard.js';
 import logger from '../util/logger.js';
 import { getUpgradeReadiness } from './upgrade-readiness.js';
+import { hasActiveDaemonRemoteDesktopConnections } from './remote-desktop-registry.js';
 import { markSessionUserStopped, retireRestartContinuation } from './restart-continuation.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { maybeCloneGitRemoteToDirectory } from './git-remote-clone.js';
@@ -10473,6 +10474,7 @@ async function handleDaemonUpgrade(
       p2pRunIds: getActiveP2pRunsBlockingDaemonUpgrade().map((run) => run.id),
       autoDeliverRunIds: getActiveOpenSpecAutoDeliverRunsBlockingDaemonUpgrade().map((run) => run.runId),
       activeMasterCompactions: getInflightMasterCompactionCount(),
+      activeRemoteDesktop: hasActiveDaemonRemoteDesktopConnections(),
       activeSessions: getActiveSessionsBlockingDaemonUpgrade().map((reason) => reason.name),
     };
     logger.warn({ targetVersion, source, force: true, ...skippedBusy }, 'daemon.upgrade: FORCED by the operator (force=true) — skipping the busy gates; running work will be interrupted');
@@ -10521,6 +10523,17 @@ async function handleDaemonUpgrade(
         type: DAEMON_MSG.UPGRADE_BLOCKED,
         reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
         activeMasterCompactions,
+      });
+    } catch { /* ignore */ }
+    return;
+  }
+
+  if (!force && hasActiveDaemonRemoteDesktopConnections()) {
+    logger.warn({ targetVersion }, 'daemon.upgrade: blocked because remote desktop connections are active');
+    try {
+      serverLink?.send({
+        type: DAEMON_MSG.UPGRADE_BLOCKED,
+        reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
       });
     } catch { /* ignore */ }
     return;
@@ -10763,6 +10776,17 @@ async function handleDaemonUpgrade(
   // Deliberately NOT released on abort, unlike the memory freeze below: a
   // native runtime cannot be un-cleaned, so the safe direction is to stay
   // degraded until the next restart rather than re-enter a replaced mapping.
+  if (!force && hasActiveDaemonRemoteDesktopConnections()) {
+    logger.warn({ targetVersion }, 'daemon.upgrade: blocked before native quiesce because remote desktop connections became active');
+    try {
+      serverLink?.send({
+        type: DAEMON_MSG.UPGRADE_BLOCKED,
+        reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      });
+    } catch { /* ignore */ }
+    return;
+  }
+
   const nativeQuiesce = await quiesceDirectFileTransferNative();
   if (!nativeQuiesce.ok) {
     logger.error({
@@ -10839,6 +10863,7 @@ async function handleDaemonUpgrade(
       allowLegacyCliFallback: true,
       detachedHandoff: true,
       wasRunning: true,
+      ...(force ? {} : { canHandoff: () => !hasActiveDaemonRemoteDesktopConnections() }),
     });
     if (bundledResult.status === 'upgraded' || bundledResult.status === 'handoff_uncertain') {
       if (bundledResult.status === 'handoff_uncertain') {
@@ -10927,6 +10952,20 @@ async function handleDaemonUpgrade(
   } else {
     logger.info({ reason: r2Tarball.reason, fallbackPkgSpec },
       'daemon.upgrade: R2 npm tarball unavailable, falling back to npm registry');
+  }
+  if (!force && hasActiveDaemonRemoteDesktopConnections()) {
+    logger.warn({ targetVersion }, 'daemon.upgrade: blocked right before spawn because remote desktop connections became active');
+    try {
+      const { rmSync } = await import('fs');
+      rmSync(scriptDir, { recursive: true, force: true });
+    } catch { /* best-effort staging cleanup */ }
+    try {
+      serverLink?.send({
+        type: DAEMON_MSG.UPGRADE_BLOCKED,
+        reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+      });
+    } catch { /* ignore */ }
+    return;
   }
   // Build the platform-specific restart command.
   // We always restart regardless of whether npm install succeeded, so the daemon

@@ -2090,6 +2090,88 @@ describe('WsBridge', () => {
         expect(frames(ws).length).toBeGreaterThan(0);
         for (const frame of frames(ws)) expect(frame).not.toHaveProperty('force');
       });
+
+      it('defers FULL and CONTROLLED upgrades while Remote Desktop has an active session and flushes cleanly when RD ends (even < 60s)', async () => {
+        // 1) Controlled node: auto + manual (even force:true) defer while RD is active, then flush on RD idle.
+        boot();
+        const ctrlWs = new MockWs();
+        await authControlled(ctrlWs);
+        const bridgeCtrl = WsBridge.get(serverId);
+        const routerCtrl = (bridgeCtrl as unknown as { remoteDesktopRouter: { routesBySession: Map<string, unknown>; hooks: { onIdle?: () => void } } }).remoteDesktopRouter;
+        routerCtrl.routesBySession.set('rd_ctrl_1', {
+          requestId: 'req_1', sessionId: 'rd_ctrl_1', capabilityHash: Buffer.alloc(32),
+          negotiationTimer: setTimeout(() => {}, 60_000),
+          absoluteTimer: setTimeout(() => {}, 60_000),
+          leaseTimer: setTimeout(() => {}, 60_000),
+          renewalTimer: setInterval(() => {}, 60_000),
+          browserReconnectTimer: null,
+        });
+
+        await advance(FIRST_SEND);
+        expect(frames(ctrlWs)).toHaveLength(0);
+        expect(bridgeCtrl.daemonUpgradeStatus().upgrade).toMatchObject({
+          status: 'pending_offline',
+          targetVersion: TARGET,
+        });
+        expect(bridgeCtrl.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: true }))
+          .toMatchObject({ deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE });
+        expect(frames(ctrlWs)).toHaveLength(0);
+
+        // Clean up active RD route -> onIdle flushes immediately.
+        const ctrlRoute = routerCtrl.routesBySession.get('rd_ctrl_1') as {
+          negotiationTimer: ReturnType<typeof setTimeout>;
+          absoluteTimer: ReturnType<typeof setTimeout>;
+          leaseTimer: ReturnType<typeof setTimeout>;
+          renewalTimer: ReturnType<typeof setInterval>;
+        };
+        clearTimeout(ctrlRoute.negotiationTimer);
+        clearTimeout(ctrlRoute.absoluteTimer);
+        clearTimeout(ctrlRoute.leaseTimer);
+        clearInterval(ctrlRoute.renewalTimer);
+        routerCtrl.routesBySession.delete('rd_ctrl_1');
+        routerCtrl.hooks.onIdle?.();
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(frames(ctrlWs)).toHaveLength(1);
+        expect(frames(ctrlWs)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+
+        // 2) FULL daemon: auto & non-forced manual defer while RD active, flush after < 60s RD session when no retry timer exists; forced manual still proceeds.
+        WsBridge.getAll().clear();
+        boot();
+        const fullWs = new MockWs();
+        await authFull(fullWs);
+        const bridgeFull = WsBridge.get(serverId);
+        const routerFull = (bridgeFull as unknown as { remoteDesktopRouter: { pendingGuestBySocket: Map<unknown, unknown>; hooks: { onIdle?: () => void } } }).remoteDesktopRouter;
+        const guestWs = new MockWs();
+        routerFull.pendingGuestBySocket.set(guestWs, { sessionId: 'guest_pending_1' });
+
+        // Simulate a prior attempt 10s ago (inside 60s) with NO retry timer (server held it, not daemon UPGRADE_BLOCKED).
+        (bridgeFull as unknown as { autoUpgradeLastAttemptAt: number | null }).autoUpgradeLastAttemptAt = Date.now() - 10_000;
+        await advance(FIRST_SEND);
+        expect(frames(fullWs)).toHaveLength(0);
+        expect(bridgeFull.daemonUpgradeStatus().autoUpgrade).toMatchObject({
+          status: CONTROLLED_NODE_UPGRADE_STATUS.DEFERRED,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+        });
+        // Non-forced manual also defers while RD pending guest exists; source:auto cannot masquerade as force.
+        expect(bridgeFull.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: false }))
+          .toMatchObject({ deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE });
+        expect(frames(fullWs)).toHaveLength(0);
+
+        // Short RD session (< 60s) finishes -> flushes immediately without waiting 60s because no retry timer existed.
+        routerFull.pendingGuestBySocket.delete(guestWs);
+        routerFull.hooks.onIdle?.();
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(frames(fullWs)).toHaveLength(1);
+
+        // Re-test explicit force:true on FULL daemon while RD is active (manual force stays allowed).
+        const guestWs2 = new MockWs();
+        routerFull.pendingGuestBySocket.set(guestWs2, { sessionId: 'guest_pending_2' });
+        const forcedRes = bridgeFull.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: true });
+        expect(forcedRes.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.SENT);
+        expect(frames(fullWs)).toHaveLength(2);
+      });
     });
 
     describe('controlled-node authentication latency (the fixed ~30 s before the first heartbeat_ack)', () => {
@@ -2556,6 +2638,48 @@ describe('WsBridge', () => {
 
         // Old 10-minute restart backoff timer was cancelled and does not fire later.
         await vi.advanceTimersByTimeAsync(11 * MINUTE);
+        await flushAsync();
+        expect(execFrames(ws, 'upgrade-restart-')).toHaveLength(1);
+      });
+
+      it('does not trigger legacy Windows rescue or legacy latch restart while Remote Desktop is active, then resumes on idle', async () => {
+        const bridge = WsBridge.get(serverId);
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: { pendingGuestBySocket: Map<unknown, unknown>; hooks: { onIdle?: () => void } };
+        }).remoteDesktopRouter;
+        const guestWs1 = new MockWs();
+        router.pendingGuestBySocket.set(guestWs1, { sessionId: 'rd_legacy_1' });
+
+        // 1) Rescue preparation must NOT start while RD is active.
+        const ws = await connectLegacyNode(bridge);
+        expect(execFrames(ws, 'upgrade-rescue-')).toHaveLength(0);
+        expect(upgradeFrames(ws)).toHaveLength(0);
+
+        // Ending RD triggers rescue preparation -> upgrade -> latch block.
+        router.pendingGuestBySocket.delete(guestWs1);
+        router.hooks.onIdle?.();
+        await vi.advanceTimersByTimeAsync(0);
+        await flushAsync();
+        const [rescue] = execFrames(ws, 'upgrade-rescue-');
+        expect(rescue).toBeTruthy();
+        await answerExec(ws, rescue!, LEGACY_WINDOWS_UPGRADE_RESCUE_READY_PREFIX);
+        expect(upgradeFrames(ws)).toHaveLength(1);
+
+        // 2) Once rescue IS prepared, if RD is active when ALREADY_IN_PROGRESS arrives,
+        // ensureLegacyWindowsUpgradeRestart must NOT send upgrade-restart- until RD ends!
+        const guestWs2 = new MockWs();
+        router.pendingGuestBySocket.set(guestWs2, { sessionId: 'rd_legacy_2' });
+        ws.emit('message', JSON.stringify({ type: DAEMON_MSG.UPGRADE_BLOCKED, reason: DAEMON_UPGRADE_BLOCK_REASON.ALREADY_IN_PROGRESS }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(10_000);
+        await flushAsync();
+        expect(execFrames(ws, 'upgrade-restart-')).toHaveLength(0);
+
+        // Ending RD replays ensureLegacyWindowsUpgradeRestart cleanly.
+        router.pendingGuestBySocket.delete(guestWs2);
+        router.hooks.onIdle?.();
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(10_000);
         await flushAsync();
         expect(execFrames(ws, 'upgrade-restart-')).toHaveLength(1);
       });

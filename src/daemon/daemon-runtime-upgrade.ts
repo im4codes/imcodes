@@ -228,7 +228,16 @@ export interface DaemonRuntimeUpgradeOptions {
   restartService?: (ctx: DaemonRuntimeRestartContext) => Promise<void> | void;
   /** Custom detached runner spawner (used in daemon-handler integration & tests). */
   spawnDetachedRunner?: (scriptPath: string, args: string[], scriptDir: string) => void;
+  /** Synchronous final gate checked immediately before launching the detached switch runner. */
+  canHandoff?: () => boolean;
   now?: () => number;
+}
+
+export class DaemonRuntimeHandoffDeferredError extends Error {
+  constructor(message = 'Daemon runtime upgrade deferred before handoff: remote desktop session active') {
+    super(message);
+    this.name = 'DaemonRuntimeHandoffDeferredError';
+  }
 }
 
 export type HandoffFailureUncertainty = 'definite_refusal' | 'uncertain' | 'claimed';
@@ -325,6 +334,7 @@ export type DaemonRuntimeUpgradeResult =
         | 'downgrade_refused'
         | 'isolated_handoff_unavailable'
         | 'no_writable_runtime_root'
+        | 'session_busy'
         | 'version_mismatch';
       message: string;
     }
@@ -1543,6 +1553,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   windowsTaskUserId?: string;
   hostExecutor?: SwitchRunnerHostExecutor;
   spawnRunner?: (scriptPath: string, args: string[], scriptDir: string) => void;
+  canHandoff?: () => boolean;
 }): Promise<{
   scriptDir: string;
   scriptPath: string;
@@ -1709,7 +1720,14 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   ].join('\n');
   writeFileSync(scriptPath, runnerSource, { mode: 0o700 });
 
+  const assertCanHandoff = (): void => {
+    if (input.canHandoff && !input.canHandoff()) {
+      throw new DaemonRuntimeHandoffDeferredError();
+    }
+  };
+
   if (input.spawnRunner) {
+    assertCanHandoff();
     input.spawnRunner(scriptPath, [configPath], scriptDir);
     return { scriptDir, scriptPath, logFile, resultFile, decisionFile, runnerId: nonce, isolationMode: 'custom' };
   }
@@ -1723,6 +1741,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
       configPath,
       envOverrides,
     });
+    assertCanHandoff();
     try {
       await runHost('systemd-run', args, { timeoutMs: 15_000, env });
       return { scriptDir, scriptPath, logFile, resultFile, decisionFile, runnerId: nonce, isolationMode };
@@ -1742,6 +1761,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   }
 
   if (isolationMode === 'win32_schtasks' && transientWindowsTask && transientTaskXmlPath && schtasksExe) {
+    assertCanHandoff();
     try {
       await runHost(schtasksExe, ['/Create', '/TN', transientWindowsTask, '/XML', transientTaskXmlPath, '/F'], {
         timeoutMs: 15_000,
@@ -1764,6 +1784,18 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
           try { unlinkSync(transientTaskXmlPath!); } catch {}
         },
       });
+    }
+    if (input.canHandoff && !input.canHandoff()) {
+      try {
+        await runHost(schtasksExe, ['/Delete', '/TN', transientWindowsTask, '/F'], {
+          timeoutMs: 10_000,
+          env,
+        });
+      } catch {
+        // best-effort cleanup of unstarted task
+      }
+      try { unlinkSync(transientTaskXmlPath); } catch {}
+      throw new DaemonRuntimeHandoffDeferredError();
     }
     try {
       await runHost(schtasksExe, ['/Run', '/TN', transientWindowsTask], {
@@ -1798,6 +1830,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   }
 
   if (isolationMode === 'darwin_launchd' && transientLaunchAgentDomain && transientLaunchAgentLabel && transientLaunchAgentPlist) {
+    assertCanHandoff();
     try {
       await runHost('launchctl', ['bootstrap', transientLaunchAgentDomain, transientLaunchAgentPlist], {
         timeoutMs: 15_000,
@@ -1830,6 +1863,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
     }
   }
 
+  assertCanHandoff();
   const child = spawn(nodeExe, [scriptPath, configPath], {
     detached: true,
     stdio: 'ignore',
@@ -2225,6 +2259,16 @@ export async function upgradeBundledDaemonRuntime(
     const keepTargets = [releaseDir, prevTargetForHandoff].filter((v): v is string => Boolean(v));
 
     if (options.detachedHandoff) {
+      if (options.canHandoff && !options.canHandoff()) {
+        if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+          rmSync(releaseDir, { recursive: true, force: true });
+        }
+        return {
+          status: 'blocked',
+          reason: 'session_busy',
+          message: 'Daemon runtime upgrade deferred before handoff: remote desktop session active',
+        };
+      }
       const fallbackLayout = prevTargetForHandoff ?? inspection.activeLayout ?? writableResolution.activeRoot;
       const layoutNodeCandidate = join(
         resolve(fallbackLayout),
@@ -2272,6 +2316,7 @@ export async function upgradeBundledDaemonRuntime(
           requireIsolatedHost: options.requireIsolatedHost,
           hostExecutor: options.switchRunnerHostExecutor,
           spawnRunner: options.spawnDetachedRunner,
+          canHandoff: options.canHandoff,
         });
         lockHandedOff = true;
         return {
@@ -2288,6 +2333,18 @@ export async function upgradeBundledDaemonRuntime(
           detachedIsolationMode: launched.isolationMode,
         };
       } catch (handoffErr) {
+        if (handoffErr instanceof DaemonRuntimeHandoffDeferredError) {
+          lockHandedOff = false;
+          try { rmSync(detachedScriptDir, { recursive: true, force: true }); } catch {}
+          if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+            rmSync(releaseDir, { recursive: true, force: true });
+          }
+          return {
+            status: 'blocked',
+            reason: 'session_busy',
+            message: handoffErr.message,
+          };
+        }
         if (handoffErr instanceof DaemonRuntimeIsolatedHandoffError) {
           const decisionRec = readHandoffDecisionRecord(handoffErr.decisionFile);
           const ownerRec = readRuntimeUpgradeLockOwner(stateDir);

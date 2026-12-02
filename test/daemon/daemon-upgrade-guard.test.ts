@@ -9,8 +9,14 @@ import {
 } from '../../src/daemon/command-handler.js';
 import * as sessionManager from '../../src/agent/session-manager.js';
 import * as resendQueue from '../../src/daemon/transport-resend-queue.js';
+import { DaemonRemoteDesktop } from '../../src/daemon/remote-desktop-daemon.js';
+import {
+  hasActiveDaemonRemoteDesktopConnections,
+  setDaemonRemoteDesktop,
+} from '../../src/daemon/remote-desktop-registry.js';
 
 afterEach(() => {
+  setDaemonRemoteDesktop(null);
   vi.restoreAllMocks();
 });
 
@@ -429,5 +435,52 @@ describe('getTransportSessionPendingWorkBlockReason / durable queue in the busy 
       { name: 'deck_a_w1', runtimeType: 'process', state: 'idle' },
     ] as any, { durableQueuePending: durable({ deck_a_brain: 1, deck_a_w1: 4 }) });
     expect(blocked.map((reason) => [reason.name, reason.transport?.blockReason])).toEqual([['deck_a_brain', 'durable_queue']]);
+  });
+});
+
+describe('hasActiveDaemonRemoteDesktopConnections / DaemonRemoteDesktop.hasActiveConnections', () => {
+  it('detects activeConnections, hasTrackedSessions, and fail-closed probe errors', () => {
+    expect(hasActiveDaemonRemoteDesktopConnections()).toBe(false);
+
+    let tracked = true;
+    let conns: unknown[] = [];
+    let shouldThrow = false;
+    const rd = new DaemonRemoteDesktop({
+      platform: 'win32',
+      arch: 'x64',
+      root: '/tmp/nonexistent-rd-guard-test',
+      trustedSignerSha256: 'a'.repeat(64),
+      send: () => {},
+      resolveArtifact: () => ({
+        executablePath: '/tmp/worker.exe',
+        sha256: 'a'.repeat(64),
+        signerSha256: 'a'.repeat(64),
+        manifest: { workerVersion: '1.0.0' },
+      } as never),
+      createHost: () => ({
+        handle: async () => true,
+        close: () => {},
+        hasTrackedSessions: () => tracked,
+        activeConnections: () => {
+          if (shouldThrow) throw new Error('ipc_lost');
+          return conns;
+        },
+      }),
+    });
+    // Start host lazily via a non-PREPARE RD message so this.host is instantiated.
+    void rd.handle({ type: 'remote_desktop.stop', sessionId: 's1' });
+    setDaemonRemoteDesktop(rd);
+
+    expect(hasActiveDaemonRemoteDesktopConnections()).toBe(true); // hasTrackedSessions()
+    tracked = false;
+    expect(hasActiveDaemonRemoteDesktopConnections()).toBe(false);
+
+    conns = [{ sessionId: 's2' }];
+    expect(hasActiveDaemonRemoteDesktopConnections()).toBe(true); // activeConnections()
+    conns = [];
+    expect(hasActiveDaemonRemoteDesktopConnections()).toBe(false);
+
+    shouldThrow = true;
+    expect(hasActiveDaemonRemoteDesktopConnections()).toBe(true); // fail-closed on exception
   });
 });

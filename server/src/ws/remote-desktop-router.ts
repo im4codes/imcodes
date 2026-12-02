@@ -139,6 +139,8 @@ export interface RemoteDesktopRouterHooks {
    * it, across browser resume and daemon replacement of the same route.
    */
   autoUnlockSucceeded?(event: RemoteDesktopAutoUnlockEvent): void;
+  /** Fired when active routes + pending guest admissions drop from > 0 to 0. */
+  onIdle?(): void;
   now?(): number;
 }
 
@@ -393,6 +395,16 @@ export class RemoteDesktopRouter {
 
   handlesType(type: unknown): boolean {
     return typeof type === 'string' && type.startsWith('remote_desktop.');
+  }
+
+  hasActiveSessions(): boolean {
+    return this.routesBySession.size > 0 || this.pendingGuestBySocket.size > 0;
+  }
+
+  private notifyIdleIfNeeded(wasActive: boolean): void {
+    if (wasActive && !this.hasActiveSessions()) {
+      this.hooks.onIdle?.();
+    }
   }
 
   stats(): RemoteDesktopRouterStats {
@@ -740,8 +752,10 @@ export class RemoteDesktopRouter {
 
   /** Exact post-commit cancellation for pre-PREPARE rows removed by begin. */
   cancelPendingRoutes(hostId: string, routes: readonly { routeId: string; routeGeneration: number }[]): number {
+    const wasActive = this.hasActiveSessions();
     const keys = new Set(routes.map((route) => `${route.routeId}#${route.routeGeneration}`));
     let cancelled = 0;
+    let deletedRoute = false;
     for (const [socket, pending] of [...this.pendingGuestBySocket.entries()]) {
       const key = `${pending.sessionId}#${pending.registryIdentity.routeGeneration}`;
       if (pending.registryIdentity.hostId !== hostId || !keys.has(key)) continue;
@@ -756,7 +770,11 @@ export class RemoteDesktopRouter {
       if (route.registryIdentity.hostId !== hostId || !keys.has(key)) continue;
       this.sendError(route.socket, route.requestId, REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
       this.deleteRoute(route);
+      deletedRoute = true;
       cancelled++;
+    }
+    if (!deletedRoute) {
+      this.notifyIdleIfNeeded(wasActive);
     }
     return cancelled;
   }
@@ -1282,6 +1300,7 @@ export class RemoteDesktopRouter {
   }
 
   dropSocket(socket: WebSocket): void {
+    const wasActive = this.hasActiveSessions();
     this.startsBySocket.delete(socket);
     this.guestPrincipalBySocket.delete(socket);
     const pending = this.pendingGuestBySocket.get(socket);
@@ -1294,6 +1313,7 @@ export class RemoteDesktopRouter {
         this.detachRoute(route, socket);
       }
     }
+    this.notifyIdleIfNeeded(wasActive);
   }
 
   stopAll(reason: RemoteDesktopTerminalReason = REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR): void {
@@ -1365,9 +1385,11 @@ export class RemoteDesktopRouter {
       // downgrade or deadline in place safely: its local-consent prompt may
       // already describe the old mode/deadline. Cancel the exact admission and
       // require a fresh bootstrap against current authority instead.
+      const wasActive = this.hasActiveSessions();
       this.pendingGuestBySocket.delete(socket);
       this.closePendingGuest(pending, 'authority_revoked');
       try { socket.close(1008, 'unavailable'); } catch { /* already closed/test double */ }
+      this.notifyIdleIfNeeded(wasActive);
       return { status: 'applied' };
     }
 
@@ -1785,9 +1807,11 @@ export class RemoteDesktopRouter {
       reconnectAttempt: start.reconnectAttempt ?? 0,
       registryIdentity: pending.registryIdentity,
     });
+    // Insert active route BEFORE removing pendingGuestBySocket so hasActiveSessions()
+    // never drops to false transiently during guest promotion.
+    this.routesBySession.set(route.sessionId, route);
     this.pendingGuestBySocket.delete(socket);
     this.guestPrincipalBySocket.set(socket, principalId);
-    this.routesBySession.set(route.sessionId, route);
     this.sessionByRequest.set(route.requestId, route.sessionId);
     try {
       await this.routeRegistry.activate(db, {
@@ -2480,6 +2504,7 @@ export class RemoteDesktopRouter {
   }
 
   private deleteRoute(route: RemoteDesktopRoute): void {
+    const wasActive = this.hasActiveSessions();
     void this.closeRegisteredRoute(route);
     if (route.browserReconnectTimer) clearTimeout(route.browserReconnectTimer);
     route.browserReconnectTimer = null;
@@ -2494,6 +2519,7 @@ export class RemoteDesktopRouter {
     route.capabilityHash.fill(0);
     this.counters.terminated++;
     this.publishCollaborationCounts();
+    this.notifyIdleIfNeeded(wasActive);
   }
 
   private closeRegisteredRoute(route: RemoteDesktopRoute): Promise<void> {
@@ -2555,11 +2581,13 @@ export class RemoteDesktopRouter {
     requestId: string,
     error: string = REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
   ): void {
+    const wasActive = this.hasActiveSessions();
     if (this.pendingGuestBySocket.get(socket) === pending) {
       this.pendingGuestBySocket.delete(socket);
     }
     this.closePendingGuest(pending);
     this.reject(socket, requestId, error, false);
+    this.notifyIdleIfNeeded(wasActive);
   }
 
   private closePendingGuest(
