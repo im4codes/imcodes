@@ -6694,6 +6694,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (selectedIds) {
       authorizedIds = new Set(this._pendingMessages.filter((entry) => selectedIds.has(entry.clientMessageId)
         && (!authorizedIds || authorizedIds.has(entry.clientMessageId))).map((entry) => entry.clientMessageId));
+      if (authorizedIds.size === 0) return false;
     }
     const activity = this.getActivitySnapshot();
     if (activity.blockingWorkCount > 0) {
@@ -6752,6 +6753,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
       this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
     }
+    if (messages.length === 0) return false;
     for (const entry of messages) this._pendingAuthorityRetryAttempts.delete(entry.clientMessageId);
     // A pending row is leased before it leaves the runtime FIFO.  Finalizing it
     // here used to create a delivery tombstone before provider.send() had even

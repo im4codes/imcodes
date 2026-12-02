@@ -1822,6 +1822,98 @@ describe('TransportSessionRuntime', () => {
     expect(mock.provider.send).toHaveBeenCalledTimes(1);
   });
 
+  it('Stop audit never dispatches an empty turn when the last selected deferred item is withdrawn during cancel confirmation', async () => {
+    const cloudMock = makeMockProvider();
+    cloudMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    cloudMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    let confirmStop!: () => void;
+    (cloudMock.provider.cancel as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      confirmStop = resolve;
+    }));
+    const cloudRt = new TransportSessionRuntime(cloudMock.provider, 'deck_test_withdraw_deferred');
+    await cloudRt.initialize({
+      sessionKey: 'deck_test_withdraw_deferred',
+      sessionName: 'deck_test_withdraw_deferred',
+      cloudSkillDocsAlreadyDelivered: true,
+      cloudSkillDocsDeliveredHadNonEmpty: true,
+      cloudSkillDocsPrivateInThread: true,
+      cloudSkillDocsLastVerifiedAt: Date.now(),
+      cloudSkillDocsThreadScope: { visibility: 'actor_private', itemIds: ['cdoc_skill_1'] },
+    });
+
+    cloudRt.send('foreground', 'stop-wd-A');
+    await waitForProviderSendCount(cloudMock.provider, 1);
+    await flushDispatch();
+    cloudRt.send('participant deferred', 'stop-wd-B', undefined, undefined, { sharedActor: sharedActorFixture });
+    cloudRt.send('unselected work', 'stop-wd-U');
+
+    const stopping = cloudRt.stopAndSendPendingMessages(['stop-wd-B'], 'stop-wd-click');
+    await flushDispatch();
+    expect(cloudMock.provider.cancel).toHaveBeenCalledOnce();
+
+    expect(cloudRt.removePendingMessage('stop-wd-B')).not.toBeNull();
+    confirmStop();
+
+    await expect(stopping).resolves.toMatchObject({ status: 'not_found' });
+    expect(cloudMock.provider.notifyActiveDelegation).not.toHaveBeenCalled();
+    expect(cloudMock.provider.send).toHaveBeenCalledTimes(1);
+    expect(cloudRt.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['stop-wd-U']);
+
+    await expect(cloudRt.appendPendingMessagesToActiveTurn(
+      ['stop-wd-U'], 'stop-wd-next', undefined, { allowDispatchAsNewTurn: true },
+    )).resolves.toMatchObject({ status: 'dispatched_as_new_turn' });
+    await waitForProviderSendCount(cloudMock.provider, 2);
+    expect(cloudMock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'unselected work',
+    }));
+    expect(cloudRt.pendingEntries).toEqual([]);
+  });
+
+  it('Stop never dispatches an empty turn when selected item hits retry authority during delayed cancel while unselected items stay authorized', async () => {
+    mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    mock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+    let confirmStop!: () => void;
+    (mock.provider.cancel as ReturnType<typeof vi.fn>).mockImplementationOnce(() => new Promise<void>((resolve) => {
+      confirmStop = resolve;
+    }));
+    runtime.send('foreground', 'stop-ra-A');
+    await waitForProviderSendCount(mock.provider, 1);
+    await flushDispatch();
+    runtime.send('selected B', 'stop-ra-B');
+    runtime.send('unselected U', 'stop-ra-U');
+    (runtime as unknown as { _pendingThreadRotation: boolean })._pendingThreadRotation = true;
+
+    let selectedRetry = false;
+    runtime.pendingDrainAdmission = (entry) => (
+      selectedRetry && entry.clientMessageId === 'stop-ra-B' ? 'retry' : 'authorized'
+    );
+
+    const stopping = runtime.stopAndSendPendingMessages(['stop-ra-B'], 'stop-ra-click');
+    await flushDispatch();
+    expect(mock.provider.cancel).toHaveBeenCalledOnce();
+    selectedRetry = true;
+    confirmStop();
+
+    await expect(stopping).resolves.toMatchObject({ status: 'retry' });
+    expect(mock.provider.send).toHaveBeenCalledTimes(1);
+    expect(runtime.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['stop-ra-B', 'stop-ra-U']);
+
+    selectedRetry = false;
+    await expect(runtime.stopAndSendPendingMessages(['stop-ra-B'], 'stop-ra-click-2'))
+      .resolves.toMatchObject({ status: 'stopped_and_dispatched' });
+    await waitForProviderSendCount(mock.provider, 2);
+    expect(mock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'selected B',
+    }));
+    expect(runtime.pendingEntries.map((entry) => entry.clientMessageId)).toEqual(['stop-ra-U']);
+    mock.fireComplete('sess-1');
+    await waitForProviderSendCount(mock.provider, 3);
+    expect(mock.provider.send).toHaveBeenLastCalledWith('sess-1', expect.objectContaining({
+      userMessage: 'unselected U',
+    }));
+    expect(runtime.pendingEntries).toEqual([]);
+  });
+
   it('refused native admission does not resurrect an unrelated queue withdrawal', async () => {
     mock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
     let refuse!: (result: typeof AGENT_DELEGATION_NOTIFICATION_RESULTS.UNSUPPORTED) => void;
