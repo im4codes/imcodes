@@ -690,6 +690,7 @@ export interface CloudSkillDocsActorDeliveryState {
   epoch: string | null;
   lastVerifiedAt: number | null;
   hadNonEmpty?: boolean;
+  needsReplacement?: boolean;
 }
 
 export interface CloudDocShareRecord {

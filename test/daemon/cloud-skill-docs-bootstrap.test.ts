@@ -2198,7 +2198,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(appHistories.get('r3-app-2')?.[0]).toContain('Bob append must defer');
       expect(appHistories.get('r3-app-2')?.[0]).not.toContain('PRIV_APPEND_SKILL');
 
-      // Also verify mid-turn epoch invalidation defers active append even on shared_common thread
+      // Also verify mid-turn epoch invalidation re-verifies on shared_common thread:
+      // harmless WS invalidation with unchanged doc admits active append, while WS invalidation + revoked doc defers!
       let holdSharedTurn!: () => void;
       (appProvider.send as ReturnType<typeof vi.fn>).mockImplementationOnce(async (sid: string, payload: any) => {
         const text = typeof payload === 'string' ? payload : payload.assembledMessage;
@@ -2213,13 +2214,27 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       const epochBeforeAppInv = readCloudSkillDocsCacheEpoch('srv-1');
       handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
       await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeAppInv), { timeout: 5_000 });
-      const m5Status = rtApp.send('Append after WS invalidation', 'app-m5', undefined, undefined, {
+      const m5Status = rtApp.send('Append after harmless WS invalidation', 'app-m5', undefined, undefined, {
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
       });
       expect(m5Status).toBe('queued');
-      expect(appDelegates).toEqual(['Owner append ok']);
-      const invAppendRes = await rtApp.appendPendingMessagesToActiveTurn(['app-m5'], 'manual-app-m5');
+      await vi.waitFor(
+        () => expect(appDelegates).toEqual(['Owner append ok', 'Append after harmless WS invalidation']),
+        { timeout: 5_000 },
+      );
+
+      // Now revoke shared doc alongside WS invalidation -> active append MUST stay deferred with 0 new delegates!
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      const epochBeforeRevInv = readCloudSkillDocsCacheEpoch('srv-1');
+      handleWebCommand({ type: CLOUD_SKILL_DOCS_WS.INVALIDATED }, { getServerId: () => 'srv-1' } as never);
+      await vi.waitFor(() => expect(readCloudSkillDocsCacheEpoch('srv-1')).not.toBe(epochBeforeRevInv), { timeout: 5_000 });
+      const m5bStatus = rtApp.send('Append after WS invalidation revoked', 'app-m5b');
+      expect(m5bStatus).toBe('queued');
+      const invAppendRes = await rtApp.appendPendingMessagesToActiveTurn(['app-m5b'], 'manual-app-m5b');
       expect(invAppendRes).toEqual({ status: 'deferred' });
+      expect(appDelegates).toEqual(['Owner append ok', 'Append after harmless WS invalidation']);
       holdSharedTurn();
       await vi.waitFor(() => expect(appProvider.send).toHaveBeenCalledTimes(4), { timeout: 5_000 });
 
@@ -2490,8 +2505,9 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect((provider.send as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0]).toBe('r4-t-4');
       expect(histories.get('r4-t-4')?.[0]).toContain('Turn 7 dedup invalidated inside provider send lock');
 
-      // ── 2c) R4 P0 #2: Expired-TTL active append (no epoch bump!) MUST return deferred with 0 notifyActiveDelegation calls
-      // Deliver non-empty doc on r4-t-4 first so hasAnyDocsInThread is true, then hold active Turn 9 open!
+      // ── 2c) R4 P0 #2: Expired-TTL active append re-verifies live server:
+      //        - unchanged docs & audienceDigest -> refreshes and admits active append (2nd append hits cache)
+      //        - server 500 or revoked doc/narrowed audienceDigest -> fails closed as deferred with 0 notifyActiveDelegation calls
       invalidateCloudSkillDocsIndexCache('srv-1');
       skillIndexPayload = {
         docs: [{ id: 'cdoc_r4_ttl', name: 'ttl.md', folderId: null, folderPath: null, summary: 'R4_TTL_SKILL_BODY', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 300 }],
@@ -2513,15 +2529,46 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       rt.send('Turn 9 active shared turn', 'r4-m9');
       await vi.waitFor(() => expect(releaseHoldTurn9).toBeTypeOf('function'), { timeout: 5_000 });
 
-      // Advance clock past 60s TTL WITHOUT changing epoch -> active append MUST stay deferred!
+      // Advance clock past 60s TTL while live server confirms unchanged doc & audienceDigest -> active append admits!
       now += 61_000;
-      const appTtlStatus = rt.send('Append after actor TTL expired', 'r4-m10', undefined, undefined, {
-        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
-      });
+      requestLog = [];
+      const appTtlStatus = rt.send('Append after actor TTL expired unchanged', 'r4-m10');
       expect(appTtlStatus).toBe('queued');
       const ttlAppendRes = await rt.appendPendingMessagesToActiveTurn(['r4-m10'], 'manual-r4-m10');
-      expect(ttlAppendRes).toEqual({ status: 'deferred' });
-      expect(delegates).toEqual([]);
+      expect(ttlAppendRes).toMatchObject({ status: 'delivered' });
+      expect(delegates).toHaveLength(1);
+      expect(delegates[0]).toContain('Append after actor TTL expired unchanged');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+
+      // Subsequent auto-append within refreshed 60s TTL succeeds from cache with 0 extra HTTP GETs
+      now += 5_000;
+      requestLog = [];
+      rt.send('Append within refreshed TTL', 'r4-m11', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      });
+      await vi.waitFor(() => expect(delegates).toHaveLength(2), { timeout: 5_000 });
+      expect(delegates[1]).toContain('Append within refreshed TTL');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // Expire TTL again while server returns 500 -> fails closed with deferred & 0 new notifyActiveDelegation calls
+      now += 61_000;
+      skillIndexStatus = 500;
+      skillIndexPayload = null;
+      rt.send('Append when server 500', 'r4-m12');
+      const fail500Res = await rt.appendPendingMessagesToActiveTurn(['r4-m12'], 'manual-r4-m12');
+      expect(fail500Res).toEqual({ status: 'deferred' });
+      expect(delegates).toHaveLength(2);
+      rt.removePendingMessage('r4-m12');
+
+      // Server recovers with revoked doc (cdoc_r4_ttl missing) -> fails closed with deferred & 0 new notifyActiveDelegation calls
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rt.send('Append when doc revoked', 'r4-m13');
+      const revokedAppendRes = await rt.appendPendingMessagesToActiveTurn(['r4-m13'], 'manual-r4-m13');
+      expect(revokedAppendRes).toEqual({ status: 'deferred' });
+      expect(delegates).toHaveLength(2);
 
       releaseHoldTurn9();
       await vi.waitFor(() => expect(provider.send).toHaveBeenCalledTimes(sendCountBeforeDedup + 7), { timeout: 5_000 });
@@ -2673,6 +2720,233 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     } finally {
       nowSpy.mockRestore();
       removeSession(r5Sess);
+    }
+  });
+
+  it('active-turn append re-verifies past 60s TTL/epoch bump while keeping summary replacement, owner revocation fail-closed, participant isolation, and settle-race guards', async () => {
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-append' });
+    setMemoryInjectionEnabled(false);
+    setMemoryDaemonEnabled(false);
+    invalidateCloudSkillDocsIndexCache('srv-1');
+
+    const sessName = 'deck_cdn_m_brain_append_reval';
+    let fakeNow = 1_796_183_944_681;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    let seq = 0;
+    const histories = new Map<string, string[]>();
+    const delegates: string[] = [];
+    const completes: Array<(sid: string, msg: AgentMessage) => void> = [];
+    let releaseHoldTurn1!: () => void;
+
+    const provider: TransportProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'persistent',
+      sessionOwnership: 'shared',
+      capabilities: {
+        streaming: false, toolCalling: false, approval: false, sessionRestore: true,
+        multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+        actorHistoryIsolation: false,
+        activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+      },
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      createSession: vi.fn(async () => {
+        const sid = `app-t-${++seq}`;
+        histories.set(sid, []);
+        return sid;
+      }),
+      endSession: vi.fn(async () => {}),
+      notifyActiveDelegation: vi.fn(async (_sid, notif) => {
+        delegates.push(notif.text);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      }),
+      send: vi.fn(async (sid, payload) => {
+        const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+        histories.set(sid, [...(histories.get(sid) ?? []), text]);
+        if (sid === 'app-t-1' && histories.get(sid)!.length === 1) {
+          void new Promise<void>((res) => { releaseHoldTurn1 = res; }).then(() => {
+            const msg: AgentMessage = { id: `app-t1-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of completes) cb(sid, msg);
+          });
+          return;
+        }
+        setTimeout(() => {
+          const msg: AgentMessage = { id: `app-${Date.now()}-${Math.random()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of completes) cb(sid, msg);
+        }, 0);
+      }),
+      cancel: vi.fn(async () => {}),
+      onDelta: () => () => {},
+      onComplete: (cb) => { completes.push(cb); return () => {}; },
+      onError: () => () => {},
+      onToolCall: () => {},
+      onStatus: () => () => {},
+      onUsage: () => () => {},
+      onSessionInfo: () => () => {},
+      onApprovalRequest: () => () => {},
+    };
+
+    upsertSession({
+      name: sessName, projectName: 'test-proj', role: 'brain', agentType: 'agy-sdk',
+      state: 'running', projectDir: '/Users/dev/project', createdAt: 1, updatedAt: 1,
+    });
+    const rt = new TransportSessionRuntime(provider, sessName);
+    rt.onCloudSkillDocsStartupDelivered = (meta) => {
+      const cur = getSession(sessName);
+      if (!cur) return;
+      upsertSession({
+        ...cur,
+        cloudSkillDocsStartupDelivered: true,
+        cloudSkillDocsDeliveredEpoch: meta?.epoch ?? undefined,
+        cloudSkillDocsDeliveredFingerprint: meta?.fingerprint ?? undefined,
+        cloudSkillDocsLastVerifiedAt: meta?.lastVerifiedAt ?? undefined,
+        cloudSkillDocsDeliveredActorKey: meta?.actorKey ?? undefined,
+        cloudSkillDocsDeliveredHadNonEmpty: meta?.hadNonEmpty,
+        cloudSkillDocsActorStates: meta?.actorStates,
+        ...(meta?.sharedHistory ? { cloudSkillDocsSharedHistory: true } : {}),
+        ...(meta?.privateInThread ? { cloudSkillDocsPrivateInThread: true } : {}),
+        ...(meta?.threadScope ? { cloudSkillDocsThreadScope: meta.threadScope } : {}),
+        updatedAt: Date.now(),
+      });
+    };
+    rt.onCloudSkillDocsStartupCleared = (clearOpts) => {
+      const cur = getSession(sessName);
+      if (!cur) return;
+      upsertSession({
+        ...cur,
+        cloudSkillDocsStartupDelivered: undefined,
+        cloudSkillDocsDeliveredEpoch: undefined,
+        cloudSkillDocsDeliveredFingerprint: undefined,
+        cloudSkillDocsLastVerifiedAt: undefined,
+        cloudSkillDocsDeliveredActorKey: undefined,
+        cloudSkillDocsDeliveredHadNonEmpty: undefined,
+        cloudSkillDocsActorStates: undefined,
+        cloudSkillDocsSharedHistory: clearOpts?.preserveSharedHistory
+          ? cur.cloudSkillDocsSharedHistory
+          : clearOpts?.sharedHistory
+            ? true
+            : undefined,
+        cloudSkillDocsPrivateInThread: clearOpts?.clearPrivateInThread ? undefined : cur.cloudSkillDocsPrivateInThread,
+        cloudSkillDocsThreadScope: clearOpts?.clearThreadScope ? undefined : cur.cloudSkillDocsThreadScope,
+        updatedAt: Date.now(),
+      });
+    };
+
+    try {
+      await rt.initialize({ sessionKey: sessName, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+
+      // Turn 1: single-owner active turn holds open while clock advances past 60s TTL AND epoch bumps harmlessly
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V1', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      rt.send('Turn 1 long running tool turn', 'app-m1');
+      await vi.waitFor(() => expect(releaseHoldTurn1).toBeTypeOf('function'), { timeout: 5_000 });
+      expect(histories.get('app-t-1')?.[0]).toContain('OPS_SUMMARY_V1');
+
+      // 1) >60s TTL + harmless epoch bump with updated summary V2 (same doc id & audienceDigest) -> auto-append MUST admit!
+      fakeNow += 191_000;
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V2', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      requestLog = [];
+      rt.send('Append at +191s', 'app-m2', undefined, undefined, { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND });
+      await vi.waitFor(() => expect(delegates).toHaveLength(1), { timeout: 5_000 });
+      expect(delegates[0]).toContain('Append at +191s');
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
+
+      // 2) Second append 10s later within refreshed TTL -> delivers from cache with 0 extra HTTP GETs
+      fakeNow += 10_000;
+      requestLog = [];
+      rt.send('Append at +201s cached', 'app-m3');
+      const resCached = await rt.appendPendingMessagesToActiveTurn(['app-m3'], 'manual-app-m3');
+      expect(resCached).toMatchObject({ status: 'delivered' });
+      expect(delegates).toHaveLength(2);
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+
+      // 3) Mixed batch [ownerMsg, participantMsg] past 60s TTL on owner actor_private thread -> owner delivers cleanly, participant stays deferred!
+      fakeNow += 61_000;
+      rt.send('Owner mixed batch ok', 'app-m3b');
+      rt.send('Participant blocked on private active turn', 'app-m4', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-priv',
+      });
+      const resPartBlocked = await rt.appendPendingMessagesToActiveTurn(['app-m3b', 'app-m4'], 'manual-app-mixed');
+      expect(resPartBlocked).toEqual({ status: 'deferred' });
+      expect(delegates).toHaveLength(3);
+      expect(delegates[2]).toContain('Owner mixed batch ok');
+      expect(delegates.join('\n')).not.toContain('Participant blocked on private active turn');
+      rt.removePendingMessage('app-m4');
+
+      // 4) Owner-private doc revoked (item missing even with SAME audienceDigest) past 60s TTL -> active append MUST fail closed!
+      fakeNow += 61_000;
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      const delegatesBeforeRevoke = delegates.length;
+      rt.send('Append after owner doc revoked', 'app-m5');
+      const resOwnerRevoked = await rt.appendPendingMessagesToActiveTurn(['app-m5'], 'manual-app-m5');
+      expect(resOwnerRevoked).toEqual({ status: 'deferred' });
+      expect(delegates).toHaveLength(delegatesBeforeRevoke);
+      rt.removePendingMessage('app-m5');
+
+      // 5) Restore doc V2 & advance TTL, settle active Turn 1 MID-REVALIDATION -> MUST abort cleanly with 'stale' and 0 notifyActiveDelegation calls, then Turn 2 injects OPS_SUMMARY_V2 via replacePrevious!
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V2', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 200 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      rt.send('Append racing turn settlement', 'app-m6');
+      fakeNow += 61_000;
+      const delegatesBeforeRace = delegates.length;
+      const racePromise = rt.appendPendingMessagesToActiveTurn(['app-m6'], 'manual-app-m6');
+      releaseHoldTurn1();
+      const raceRes = await racePromise;
+      expect(['stale', 'deferred']).toContain(raceRes.status);
+      expect(delegates).toHaveLength(delegatesBeforeRace);
+
+      await vi.waitFor(() => expect(histories.get('app-t-1')?.length).toBe(2), { timeout: 5_000 });
+      expect(histories.get('app-t-1')?.[1]).toContain('OPS_SUMMARY_V2');
+      expect(histories.get('app-t-1')?.[1]).toContain('Append racing turn settlement');
+
+      // 6) Verify immediate Turn 4 after summary V2 -> V3 change on active Turn 3 WITHOUT advancing TTL or bumping epoch between Turn 3 & Turn 4!
+      let releaseHoldTurn3!: () => void;
+      (provider.send as ReturnType<typeof vi.fn>).mockImplementationOnce(async (sid, payload) => {
+        const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+        histories.set(sid, [...(histories.get(sid) ?? []), text]);
+        void new Promise<void>((res) => { releaseHoldTurn3 = res; }).then(() => {
+          const msg: AgentMessage = { id: `app-t3-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of completes) cb(sid, msg);
+        });
+      });
+      rt.send('Turn 3 holds open for V3 test', 'app-m7');
+      await vi.waitFor(() => expect(releaseHoldTurn3).toBeTypeOf('function'), { timeout: 5_000 });
+
+      fakeNow += 61_000;
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V3', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 300 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
+      };
+      rt.send('Append during Turn 3 sees V3', 'app-m8');
+      const resV3Append = await rt.appendPendingMessagesToActiveTurn(['app-m8'], 'manual-app-m8');
+      expect(resV3Append).toMatchObject({ status: 'delivered' });
+
+      // Settle Turn 3 & immediately dispatch Turn 4 at the EXACT SAME fakeNow & epoch -> MUST inject OPS_SUMMARY_V3!
+      releaseHoldTurn3();
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+      rt.send('Turn 4 immediately after Turn 3', 'app-m9');
+      await vi.waitFor(() => expect(histories.get('app-t-1')?.length).toBe(4), { timeout: 5_000 });
+      expect(histories.get('app-t-1')?.[3]).toContain('OPS_SUMMARY_V3');
+      expect(histories.get('app-t-1')?.[3]).toContain('Turn 4 immediately after Turn 3');
+
+      await rt.kill();
+    } finally {
+      nowSpy.mockRestore();
+      removeSession(sessName);
     }
   });
 });

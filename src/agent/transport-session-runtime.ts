@@ -3470,6 +3470,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             epoch: state.epoch ?? null,
             lastVerifiedAt: typeof state.lastVerifiedAt === 'number' ? state.lastVerifiedAt : null,
             hadNonEmpty: state.hadNonEmpty ?? Boolean(state.fingerprint),
+            ...(state.needsReplacement ? { needsReplacement: true } : {}),
           });
         }
       }
@@ -4018,9 +4019,21 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const idSet = new Set(ids);
-    const originalQueue = [...this._pendingMessages];
-    const selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
+    let originalQueue = [...this._pendingMessages];
+    let selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
     if (selected.length !== ids.length) return { status: 'not_found' };
+
+    const revalActors = this.collectCloudDocsActorsNeedingAppendRevalidation(selected);
+    if (revalActors.size > 0) {
+      const revalOutcome = await this.revalidateCloudDocsActorsForAppend(revalActors, options);
+      if (revalOutcome) return revalOutcome;
+
+      // Re-read the pending queue after async re-verification so withdrawals, edits,
+      // or queue resets that arrived during network I/O are never overwritten.
+      originalQueue = [...this._pendingMessages];
+      selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
+      if (selected.length !== ids.length) return { status: 'not_found' };
+    }
     // Preserve verbatim command boundaries without turning one command into
     // head-of-line blocking for every selected row. Each sub-batch uses this
     // same reservation/admission primitive and re-reads current authority and
@@ -7128,6 +7141,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         epoch: v.epoch,
         lastVerifiedAt: v.lastVerifiedAt,
         ...(v.hadNonEmpty !== undefined ? { hadNonEmpty: v.hadNonEmpty } : {}),
+        ...(v.needsReplacement ? { needsReplacement: true } : {}),
       };
     }
     try {
@@ -7244,6 +7258,250 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
     return this.evaluateActiveThreadCloudDocsHistoryValidity(entries).valid;
+  }
+
+  private readonly _cloudDocsAppendRevalInflight = new Map<string, Promise<void>>();
+
+  private hasRevokedCloudSkillDocItemsForActiveAppend(
+    nextIndex: Pick<CloudSkillDocIndexResponse, 'docs' | 'foldedFolders'>,
+  ): boolean {
+    const prevScope = this._threadCloudSkillDocsScope;
+    const nextItemSet = new Set(collectCloudSkillDocScopeItemIds(nextIndex));
+    if (prevScope && prevScope.itemIds.length > 0) {
+      for (const prevId of prevScope.itemIds) {
+        if (!nextItemSet.has(prevId)) return true;
+      }
+      return false;
+    }
+    return !prevScope && this._deliveredCloudSkillDocsHadNonEmpty && nextItemSet.size === 0;
+  }
+
+  /**
+   * Synchronously collects only non-control actors whose Cloud Skill Docs validity
+   * failed for refreshable cache reasons (TTL expiry or epoch bump), avoiding any
+   * async microtask yield on healthy/cached active-turn appends.
+   */
+  private collectCloudDocsActorsNeedingAppendRevalidation(
+    selected: readonly PendingTransportMessage[],
+  ): Map<
+    string,
+    {
+      entry: PendingTransportMessage;
+      isParticipant: boolean;
+      actorState: CloudSkillDocsActorDeliveryState;
+      turnOrigin: SdkTurnOriginSummary;
+    }
+  > {
+    const actorsToRefresh = new Map<
+      string,
+      {
+        entry: PendingTransportMessage;
+        isParticipant: boolean;
+        actorState: CloudSkillDocsActorDeliveryState;
+        turnOrigin: SdkTurnOriginSummary;
+      }
+    >();
+    if (this._pendingThreadRotation || this.providerIsolatesCloudDocsHistory()) {
+      return actorsToRefresh;
+    }
+
+    const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const hasPrivateInThread = this._deliveredPrivateCloudSkillDocsInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'actor_private';
+    const hasAnyDocsInThread = hasPrivateInThread
+      || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
+      || this._deliveredCloudSkillDocsHadNonEmpty;
+    if (!hasAnyDocsInThread || this._threadCloudSkillDocsScope?.audienceDigest === 'fail_closed') {
+      return actorsToRefresh;
+    }
+
+    const refreshableReasons = new Set([
+      'owner_ttl_expired',
+      'actor_ttl_expired',
+      'epoch_invalidated',
+      'owner_epoch_mismatch',
+      'actor_epoch_mismatch',
+    ]);
+
+    for (const entry of selected) {
+      if (
+        entry.peerAudit
+        || entry.delegationReply
+        || entry.commandMode
+        || isDelegationUnsupportedControlText(entry.text)
+        || this.hasUnsupportedAppendAttachments(entry.attachments)
+      ) {
+        continue;
+      }
+      const validity = this.evaluateActiveThreadCloudDocsHistoryValidity([entry]);
+      if (validity.valid || !validity.reason || !refreshableReasons.has(validity.reason)) {
+        continue;
+      }
+      const isParticipant = entry.sharedActor?.effectiveActorRole === 'participant';
+      if (isParticipant && (hasPrivateInThread || !this._hasNonOwnerTurnInThread)) {
+        continue;
+      }
+      const actorKey = this.resolveEntryCloudSkillActorKey(entry, serverId);
+      if (!actorKey || actorsToRefresh.has(actorKey)) {
+        continue;
+      }
+      const actorState = this._deliveredCloudSkillDocsByActor.get(actorKey)
+        ?? (!isParticipant && this._deliveredCloudSkillDocsByActor.size === 0
+          ? (this._deliveredCloudSkillDocsLegacyFallback ?? undefined)
+          : undefined);
+      if (!actorState) {
+        continue;
+      }
+      const turnOrigin = summarizeSdkTurnOrigins([entry]);
+      if (turnOrigin.state === 'mixed') {
+        continue;
+      }
+      actorsToRefresh.set(actorKey, { entry, isParticipant, actorState, turnOrigin });
+    }
+    return actorsToRefresh;
+  }
+
+  /**
+   * Live-reverify stale Cloud Skill Docs (TTL expiry or epoch bump) before
+   * deferring active-turn appends, coalescing concurrent callers per actor/turn
+   * and preserving fail-closed invariants for isolation, revocation, and settle races.
+   */
+  private async revalidateCloudDocsActorsForAppend(
+    actorsToRefresh: Map<
+      string,
+      {
+        entry: PendingTransportMessage;
+        isParticipant: boolean;
+        actorState: CloudSkillDocsActorDeliveryState;
+        turnOrigin: SdkTurnOriginSummary;
+      }
+    >,
+    options: { allowDispatchAsNewTurn?: boolean },
+  ): Promise<AppendQueuedMessagesResult | null> {
+    const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const capturedProviderSession = this._providerSessionId;
+    const capturedDispatch = this._activeDispatchId;
+    const capturedGeneration = this._activityGeneration;
+    const isSameActiveTurn = (): boolean =>
+      this.hasActiveTurnWork()
+      && this._providerSessionId === capturedProviderSession
+      && this._activeDispatchId === capturedDispatch
+      && this._activityGeneration === capturedGeneration;
+
+    for (const [actorKey, { isParticipant, actorState, turnOrigin }] of actorsToRefresh.entries()) {
+      const inflightKey = `${actorKey}::${capturedProviderSession ?? ''}::${capturedDispatch ?? ''}::${capturedGeneration}`;
+      let inflight = this._cloudDocsAppendRevalInflight.get(inflightKey);
+      if (!inflight) {
+        const isSharedPersistentThread = this._hasNonOwnerTurnInThread
+          || isParticipant
+          || this._threadCloudSkillDocsScope?.visibility === 'shared_common';
+        inflight = (async () => {
+          const fresh = await fetchTurnScopedCloudSkillDocs({
+            sessionId: this._skillSessionId ?? this.sessionKey,
+            turnOrigin,
+            actorHistoryIsolated: false,
+            forceRefresh: true,
+            timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
+          });
+
+          if (this._pendingThreadRotation || !isSameActiveTurn() || !fresh.index) {
+            return;
+          }
+          const currentEpochAfter = serverId ? readCloudSkillDocsCacheEpoch(serverId) : undefined;
+          if (
+            fresh.binding?.epoch !== undefined
+            && currentEpochAfter !== undefined
+            && fresh.binding.epoch !== currentEpochAfter
+          ) {
+            return;
+          }
+
+          const effectiveIndex = isSharedPersistentThread && fresh.index.visibility !== 'shared_common'
+            ? {
+                docs: [],
+                foldedFolders: [],
+                totalMatched: 0,
+                truncated: false,
+                visibility: 'shared_common' as const,
+                audienceDigest: 'fail_closed',
+              }
+            : fresh.index;
+
+          if (this.shouldRotateThreadForCloudSkillDocs({
+            providerIsolatesHistory: false,
+            isSharedPersistentThread,
+            nextIndex: effectiveIndex,
+            unverifiedAfterChange: false,
+          })) {
+            return;
+          }
+          if (this.hasRevokedCloudSkillDocItemsForActiveAppend(effectiveIndex)) {
+            return;
+          }
+
+          const verifiedAt = Date.now();
+          const nextEpoch = fresh.binding?.epoch ?? currentEpochAfter ?? actorState.epoch ?? null;
+          const isRawEmpty = effectiveIndex.docs.length === 0 && effectiveIndex.foldedFolders.length === 0;
+          const baseCatalogText = isRawEmpty ? '' : buildStartupCloudSkillDocsText(effectiveIndex);
+          const freshFingerprint = computeCloudSkillDocsFingerprint(actorKey, baseCatalogText, isRawEmpty);
+          const needsReplacement = freshFingerprint !== actorState.fingerprint;
+
+          if (this._deliveredCloudSkillDocsByActor.size >= 16 && !this._deliveredCloudSkillDocsByActor.has(actorKey)) {
+            const oldest = this._deliveredCloudSkillDocsByActor.keys().next().value;
+            if (oldest !== undefined) this._deliveredCloudSkillDocsByActor.delete(oldest);
+          }
+          this._deliveredCloudSkillDocsByActor.set(actorKey, {
+            fingerprint: actorState.fingerprint,
+            epoch: nextEpoch,
+            lastVerifiedAt: verifiedAt,
+            ...(actorState.hadNonEmpty !== undefined ? { hadNonEmpty: actorState.hadNonEmpty } : {}),
+            ...(needsReplacement ? { needsReplacement: true } : {}),
+          });
+          this._deliveredCloudSkillDocsLegacyFallback = null;
+          if (this._deliveredCloudSkillDocsActorKey === null || this._deliveredCloudSkillDocsActorKey === actorKey) {
+            this._deliveredCloudSkillDocsActorKey = actorKey;
+            this._deliveredCloudSkillDocsFingerprint = actorState.fingerprint;
+          }
+          this._deliveredCloudSkillDocsEpoch = nextEpoch;
+          this._deliveredCloudSkillDocsLastVerifiedAt = verifiedAt;
+          if (this._threadCloudSkillDocsScope) {
+            this._threadCloudSkillDocsScope = {
+              ...(effectiveIndex.visibility
+                ? { visibility: effectiveIndex.visibility }
+                : this._threadCloudSkillDocsScope.visibility
+                  ? { visibility: this._threadCloudSkillDocsScope.visibility }
+                  : {}),
+              ...(effectiveIndex.audienceDigest
+                ? { audienceDigest: effectiveIndex.audienceDigest }
+                : this._threadCloudSkillDocsScope.audienceDigest
+                  ? { audienceDigest: this._threadCloudSkillDocsScope.audienceDigest }
+                  : {}),
+              itemIds: [...this._threadCloudSkillDocsScope.itemIds],
+            };
+          }
+          this.persistCloudSkillDocsState();
+        })().finally(() => {
+          if (this._cloudDocsAppendRevalInflight.get(inflightKey) === inflight) {
+            this._cloudDocsAppendRevalInflight.delete(inflightKey);
+          }
+        });
+        this._cloudDocsAppendRevalInflight.set(inflightKey, inflight);
+      }
+
+      await inflight;
+
+      if (this._pendingThreadRotation) {
+        return { status: 'deferred' };
+      }
+      if (!isSameActiveTurn()) {
+        if (options.allowDispatchAsNewTurn && !this.hasActiveTurnWork()) {
+          return this._drainPending() ? { status: 'dispatched_as_new_turn' } : { status: 'deferred' };
+        }
+        return { status: 'stale' };
+      }
+    }
+
+    return null;
   }
 
   private shouldRotateThreadForCloudSkillDocs(params: {
@@ -7511,7 +7769,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       actorDelivered
       && (deliveredVerifiedAtForActor === null || (Date.now() - deliveredVerifiedAtForActor) >= CLOUD_SKILL_DOCS_CACHE_TTL_MS),
     );
-    const needsCloudSkillDocs = !actorDelivered || epochChanged || ttlExpired;
+    const needsCloudSkillDocs = !actorDelivered || epochChanged || ttlExpired || actorEntry?.needsReplacement === true;
     const existingBinding = startupMemory?.cloudSkillDocsBinding;
     const bootstrapSharedSafe = !isSharedPersistentThread
       || startupMemory?.cloudSkillDocsIndex?.visibility === 'shared_common';
@@ -7613,7 +7871,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       sessionId: this._skillSessionId ?? this.sessionKey,
       turnOrigin,
       actorHistoryIsolated: providerIsolatesHistory,
-      forceRefresh: epochChanged || (isSharedPersistentThread && !actorDelivered),
+      forceRefresh: epochChanged || actorEntry?.needsReplacement === true || (isSharedPersistentThread && !actorDelivered),
       timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
     });
     if (!fresh.index) {
