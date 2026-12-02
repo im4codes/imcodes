@@ -441,4 +441,61 @@ describe('AgyResetCredits & UsageFooter integration', () => {
       vi.useRealTimers();
     }
   });
+
+  it('closes via close button, outside pointerdown/mousedown, and Escape (returning focus to trigger) while keeping inside clicks open', async () => {
+    const listAgyBankedResets = vi.fn();
+    const wsClient = {
+      listAgyBankedResets,
+      consumeAgyBankedReset: vi.fn(),
+      setAgyBankedResetsOptIn: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as unknown as WsClient;
+
+    const view = render(<AgyResetCredits wsClient={wsClient} connected />);
+    const trigger = view.container.querySelector('.codex-credits-trigger') as HTMLButtonElement;
+
+    // 1. Open and dismiss via close (×) button -> closes panel and restores trigger focus
+    fireEvent.click(trigger);
+    const closeBtn = view.container.querySelector('.codex-credits-close') as HTMLButtonElement;
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn.getAttribute('aria-label')).toBe('common.close');
+    expect(closeBtn.disabled).toBe(false);
+    fireEvent.click(closeBtn);
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // 2. Inside click keeps panel open; outside pointerdown closes panel
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(2));
+    const panel = view.container.querySelector('.codex-credits-panel')!;
+    fireEvent(panel, new Event('pointerdown', { bubbles: true }));
+    fireEvent.mouseDown(panel);
+    expect(view.container.querySelector('.codex-credits-panel')).not.toBeNull();
+    fireEvent(document.body, new Event('pointerdown', { bubbles: true }));
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+
+    // 3. Outside mousedown also closes panel
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(3));
+    expect(view.container.querySelector('.codex-credits-panel')).not.toBeNull();
+    fireEvent.mouseDown(document.body);
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+
+    // 4. Escape closes panel and restores focus to trigger
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(4));
+    expect(view.container.querySelector('.codex-credits-panel')).not.toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // 5. Clicking trigger while open closes cleanly without double-toggle reopening
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(5));
+    expect(view.container.querySelector('.codex-credits-panel')).not.toBeNull();
+    fireEvent(trigger, new Event('pointerdown', { bubbles: true }));
+    fireEvent.mouseDown(trigger);
+    fireEvent.click(trigger);
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+  });
 });

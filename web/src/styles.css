@@ -10410,8 +10410,12 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .codex-credits-panel { position: fixed; z-index: 10000; width: 260px; min-width: min(220px, calc(var(--imcodes-ui-vw, 100vw) - 16px)); box-sizing: border-box; overflow: auto; background: #1f2937; border: 1px solid #374151; border-radius: 6px; padding: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.4); font-size: 11px; text-align: left; }
 .codex-credits-panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
 .codex-credits-panel-title { min-width: 0; color: #e5e7eb; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.codex-credits-refresh { flex: 0 0 auto; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; background: rgba(55,65,81,0.92); border: 1px solid rgba(148,163,184,0.24); border-radius: 5px; color: #c4b5fd; cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
-.codex-credits-refresh:hover:not(:disabled) { color: #ede9fe; border-color: rgba(196,181,253,0.5); background: rgba(76,29,149,0.5); }
+.codex-credits-panel-actions { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; }
+.codex-credits-refresh,
+.codex-credits-close { flex: 0 0 auto; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; background: rgba(55,65,81,0.92); border: 1px solid rgba(148,163,184,0.24); border-radius: 5px; color: #c4b5fd; cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
+.codex-credits-close { color: #cbd5e1; font-size: 14px; }
+.codex-credits-refresh:hover:not(:disabled),
+.codex-credits-close:hover { color: #ede9fe; border-color: rgba(196,181,253,0.5); background: rgba(76,29,149,0.5); }
 .codex-credits-refresh:disabled { cursor: not-allowed; opacity: 0.45; }
 .reset-credits-count-badge { display: inline-flex; align-items: center; padding: 0 5px; border-radius: 999px; background: rgba(139,92,246,0.22); border: 1px solid rgba(167,139,250,0.4); color: #ddd6fe; font-size: 9px; line-height: 1.4; font-weight: 600; }
 .reset-credits-buckets { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }

@@ -75,4 +75,37 @@ describe('CodexResetCredits expiry display', () => {
       );
     });
   });
+
+  it('closes via close button, outside press, and Escape in CodexResetCredits', async () => {
+    const listCodexResetCredits = vi.fn();
+    const wsClient = {
+      listCodexResetCredits,
+      consumeCodexResetCredit: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as unknown as WsClient;
+    const view = render(<CodexResetCredits wsClient={wsClient} connected />);
+    const trigger = view.container.querySelector('.codex-credits-trigger') as HTMLButtonElement;
+
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listCodexResetCredits).toHaveBeenCalledTimes(1));
+    fireEvent.click(view.container.querySelector('.codex-credits-close')!);
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listCodexResetCredits).toHaveBeenCalledTimes(2));
+    fireEvent(document.body, new Event('pointerdown', { bubbles: true }));
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listCodexResetCredits).toHaveBeenCalledTimes(3));
+    fireEvent.mouseDown(document.body);
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+
+    fireEvent.click(trigger);
+    await waitFor(() => expect(listCodexResetCredits).toHaveBeenCalledTimes(4));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

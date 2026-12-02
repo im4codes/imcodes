@@ -2,7 +2,7 @@
  * ResetCreditsPopover — shared trigger + viewport-clamped popover panel for
  * account-level quota reset credits (Codex reset credits + AGY banked resets).
  */
-import { useEffect, useRef, useState, useCallback } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { ResetCreditItem, ResetCreditConsumeOutcome } from '@shared/reset-credits.js';
 
@@ -73,6 +73,7 @@ export function ResetCreditsPopover({
   const { t, i18n } = useTranslation();
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const [panelPosition, setPanelPosition] = useState<{ left: number; bottom: number; maxWidth: number; maxHeight: number } | null>(null);
 
   const updatePanelPosition = useCallback(() => {
@@ -99,6 +100,34 @@ export function ResetCreditsPopover({
     }
     onOpenChange(next);
   }, [onClearOutcome, onOpenChange, open, updatePanelPosition]);
+
+  const closeAndFocusTrigger = useCallback(() => {
+    onOpenChange(false);
+    triggerRef.current?.focus();
+  }, [onOpenChange]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const handleOutsidePress = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && (panelRef.current?.contains(target) || triggerRef.current?.contains(target))) return;
+      onOpenChange(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeAndFocusTrigger();
+      }
+    };
+    document.addEventListener('pointerdown', handleOutsidePress, true);
+    document.addEventListener('mousedown', handleOutsidePress, true);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePress, true);
+      document.removeEventListener('mousedown', handleOutsidePress, true);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [closeAndFocusTrigger, onOpenChange, open]);
 
   useEffect(() => {
     if (!open) {
@@ -137,6 +166,7 @@ export function ResetCreditsPopover({
       </button>
       {open && (
         <div
+          ref={panelRef}
           class="codex-credits-panel"
           style={{
             left: panelPosition ? `${panelPosition.left}px` : `${PANEL_MARGIN}px`,
@@ -147,16 +177,27 @@ export function ResetCreditsPopover({
         >
           <div class="codex-credits-panel-header">
             <div class="codex-credits-panel-title">{t(`${i18nPrefix}.title`)}</div>
-            <button
-              type="button"
-              class="codex-credits-refresh"
-              onClick={onRequestList}
-              disabled={loading || consuming || !connected}
-              title={t(`${i18nPrefix}.refresh`)}
-              aria-label={t(`${i18nPrefix}.refresh`)}
-            >
-              ↻
-            </button>
+            <div class="codex-credits-panel-actions">
+              <button
+                type="button"
+                class="codex-credits-refresh"
+                onClick={onRequestList}
+                disabled={loading || consuming || !connected}
+                title={t(`${i18nPrefix}.refresh`)}
+                aria-label={t(`${i18nPrefix}.refresh`)}
+              >
+                ↻
+              </button>
+              <button
+                type="button"
+                class="codex-credits-close"
+                onClick={closeAndFocusTrigger}
+                title={t('common.close')}
+                aria-label={t('common.close')}
+              >
+                ×
+              </button>
+            </div>
           </div>
           {authSection && (
             <div class="reset-credits-auth-banner">

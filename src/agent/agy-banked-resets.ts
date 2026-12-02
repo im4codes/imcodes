@@ -49,6 +49,16 @@ export const AGY_RETRIEVE_QUOTA_SUMMARY_URL =
   'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
 export const AGY_CLAIM_BANKED_RESET_URL =
   'https://daily-cloudcode-pa.googleapis.com/v1internal:claimBankedQuotaReset';
+export const AGY_CLOUD_CODE_USER_AGENT = 'antigravity/1.0';
+
+function buildCloudCodeHeaders(bearer: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${bearer}`,
+    Accept: 'application/json',
+    'Content-Type': 'application/json',
+    'User-Agent': AGY_CLOUD_CODE_USER_AGENT,
+  };
+}
 
 /**
  * AGY-specific fallback files inside `appDataDir` (`.gemini/antigravity-cli`).
@@ -175,6 +185,16 @@ export function parseAgyCredentialBlob(rawBlob: string): AgyParsedToken | null {
   if (typeof rawBlob !== 'string') return null;
   let decoded = rawBlob.trim();
   if (!decoded) return null;
+
+  // macOS `security find-generic-password -w` prints raw hex when the generic password
+  // includes non-printable or binary bytes; decode only when the UTF-8 payload is a
+  // structured keyring/JSON blob so genuine even-length hex bearer tokens remain intact.
+  if (/^[0-9a-fA-F]{16,}$/u.test(decoded) && decoded.length % 2 === 0) {
+    const hexDecoded = Buffer.from(decoded, 'hex').toString('utf8').replace(/\0+$/gu, '').trim();
+    if (hexDecoded.startsWith(GO_KEYRING_B64_PREFIX) || hexDecoded.startsWith('{')) {
+      decoded = hexDecoded;
+    }
+  }
 
   if (decoded.startsWith(GO_KEYRING_B64_PREFIX)) {
     const b64 = decoded.slice(GO_KEYRING_B64_PREFIX.length).trim();
@@ -722,11 +742,7 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
       }
       return await fetchFn(AGY_RETRIEVE_QUOTA_SUMMARY_URL, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${bearer}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
+        headers: buildCloudCodeHeaders(bearer),
         body: requestBody,
         signal,
       });
@@ -779,7 +795,7 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
       }
       return {
         ok: false,
-        error: res.status === 401 || res.status === 403
+        error: res.status === 401
           ? AGY_BANKED_RESETS_ERROR.NO_AUTH
           : AGY_BANKED_RESETS_ERROR.REQUEST_FAILED,
       };
@@ -936,11 +952,7 @@ export async function claimAgyBankedReset(
       claimHttpDispatched = true;
       return await fetchFn(AGY_CLAIM_BANKED_RESET_URL, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${bearer}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
+        headers: buildCloudCodeHeaders(bearer),
         body: payload,
         signal,
       });
@@ -1006,7 +1018,7 @@ export async function claimAgyBankedReset(
       logger.warn({ status: res.status }, 'agy banked-resets: claimBankedQuotaReset failed');
       return {
         ok: false,
-        error: res.status === 401 || res.status === 403
+        error: res.status === 401
           ? AGY_BANKED_RESETS_ERROR.NO_AUTH
           : AGY_BANKED_RESETS_ERROR.REQUEST_FAILED,
       };

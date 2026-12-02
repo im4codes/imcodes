@@ -9,6 +9,7 @@ import { parseAgyBankedResetsFromPayload, parseAgyUsageBankedResetsJson } from '
 import {
   __resetAgyBankedResetsState,
   AGY_CLAIM_BANKED_RESET_URL,
+  AGY_CLOUD_CODE_USER_AGENT,
   AGY_RETRIEVE_QUOTA_SUMMARY_URL,
   claimAgyBankedReset,
   isAgyBankedResetsOptedIn,
@@ -129,6 +130,19 @@ describe('parseAgyCredentialBlob', () => {
     });
     expect(parseAgyCredentialBlob(FAKE_ACCESS_CRED)).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
     expect(parseAgyCredentialBlob('short')).toBeNull();
+
+    // macOS `security find-generic-password -w` hex-encoded strings decode when UTF-8 starts with `go-keyring-base64:` or `{`
+    const hexKeyring = Buffer.from(ENCODED_B64_JSON, 'utf8').toString('hex');
+    expect(parseAgyCredentialBlob(`${hexKeyring}\n`)).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+
+    const hexJsonUpper = Buffer.from(`${JSON.stringify({ access_token: FAKE_ACCESS_CRED })}\0`, 'utf8')
+      .toString('hex')
+      .toUpperCase();
+    expect(parseAgyCredentialBlob(hexJsonUpper)).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
+
+    // Genuine even-length hex bearer tokens are NOT hex-decoded into garbage and stay intact
+    const rawHexBearer = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    expect(parseAgyCredentialBlob(rawHexBearer)).toEqual({ accessToken: rawHexBearer, expired: false });
   });
 });
 
@@ -260,6 +274,7 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     const refreshQuota = vi.fn(async () => null);
     const fetchFn = vi.fn(async (url: string | URL, init?: RequestInit) => {
       const headers = (init?.headers ?? {}) as Record<string, string>;
+      expect(headers['User-Agent']).toBe(AGY_CLOUD_CODE_USER_AGENT);
       if (String(url) === AGY_CLAIM_BANKED_RESET_URL) {
         if (headers.Authorization === `Bearer ${FAKE_ACCESS_CRED}`) {
           return { ok: false, status: 401, text: async () => 'unauthorized' } as Response;
@@ -819,5 +834,65 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     await credReadReady;
     setAgyBankedResetsOptIn(false);
     expect(await revokePromise).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.AUTH_REQUIRED });
+  });
+
+  it('sends antigravity/1.0 User-Agent, retries 403 once via /usage, and maps persistent 403 to REQUEST_FAILED instead of NO_AUTH', async () => {
+    setAgyBankedResetsOptIn(true);
+    let currentToken = FAKE_ACCESS_CRED;
+    const execFile = vi.fn(async () => ({
+      stdout: JSON.stringify({ access_token: currentToken, expiry: new Date(Date.now() + 3600_000).toISOString() }),
+      stderr: '',
+    }));
+    const readTextFile = vi.fn(async (p: string) => {
+      if (p.endsWith('default_project_id.txt')) return 'proj-403\n';
+      throw new Error('ENOENT');
+    });
+    const probeUsage = vi.fn(async () => {
+      currentToken = FAKE_FRESH_CRED;
+      return null;
+    });
+    const seenListUserAgents: Array<string | undefined> = [];
+    const listFetch403 = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenListUserAgents.push(headers['User-Agent']);
+      return new Response(JSON.stringify({ error: { message: 'forbidden' } }), { status: 403 });
+    });
+
+    const list403 = await listAgyBankedResets({
+      platform: 'linux',
+      execFile,
+      readTextFile,
+      probeUsage,
+      fetchFn: listFetch403 as unknown as typeof fetch,
+      env: {},
+    });
+    expect(probeUsage).toHaveBeenCalledTimes(1);
+    expect(listFetch403).toHaveBeenCalledTimes(2);
+    expect(seenListUserAgents).toEqual([AGY_CLOUD_CODE_USER_AGENT, AGY_CLOUD_CODE_USER_AGENT]);
+    expect(list403).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED });
+
+    const seenClaimUserAgents: Array<string | undefined> = [];
+    const claimProbe = vi.fn(async () => null);
+    const claimFetch403 = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenClaimUserAgents.push(headers['User-Agent']);
+      return new Response(JSON.stringify({ error: { message: 'forbidden' } }), { status: 403 });
+    });
+
+    const claim403 = await claimAgyBankedReset(
+      { creditId: 'rst_403', idempotencyKey: 'idem-403' },
+      {
+        platform: 'linux',
+        execFile,
+        readTextFile,
+        probeUsage: claimProbe,
+        fetchFn: claimFetch403 as unknown as typeof fetch,
+        env: {},
+      },
+    );
+    expect(claimProbe).toHaveBeenCalledTimes(1);
+    expect(claimFetch403).toHaveBeenCalledTimes(2);
+    expect(seenClaimUserAgents).toEqual([AGY_CLOUD_CODE_USER_AGENT, AGY_CLOUD_CODE_USER_AGENT]);
+    expect(claim403).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED });
   });
 });
