@@ -230,6 +230,12 @@ export interface DaemonRuntimeUpgradeOptions {
   spawnDetachedRunner?: (scriptPath: string, args: string[], scriptDir: string) => void;
   /** Synchronous final gate checked immediately before launching the detached switch runner. */
   canHandoff?: () => boolean;
+  /** Async final commit hook (after download/staging, right before lock handoff & spawn). */
+  beforeDetachedHandoff?: () => Promise<{ ok: true } | { ok: false; reason: string; detail?: string }>
+    | { ok: true }
+    | { ok: false; reason: string; detail?: string };
+  /** Called ONLY when detached handoff definitively aborts before any runner is spawned. */
+  onDetachedHandoffAborted?: () => void;
   now?: () => number;
 }
 
@@ -333,6 +339,8 @@ export type DaemonRuntimeUpgradeResult =
         | 'dev_symlink_exempt'
         | 'downgrade_refused'
         | 'isolated_handoff_unavailable'
+        | 'master_compaction_active'
+        | 'native_quiesce_failed'
         | 'no_writable_runtime_root'
         | 'session_busy'
         | 'version_mismatch';
@@ -2269,6 +2277,25 @@ export async function upgradeBundledDaemonRuntime(
           message: 'Daemon runtime upgrade deferred before handoff: remote desktop session active',
         };
       }
+      if (options.beforeDetachedHandoff) {
+        const preparedHandoff = await options.beforeDetachedHandoff();
+        if (!preparedHandoff.ok) {
+          if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+            rmSync(releaseDir, { recursive: true, force: true });
+          }
+          const blockedReason = (
+            preparedHandoff.reason === 'master_compaction_active'
+            || preparedHandoff.reason === 'native_quiesce_failed'
+          )
+            ? preparedHandoff.reason
+            : 'session_busy';
+          return {
+            status: 'blocked',
+            reason: blockedReason,
+            message: preparedHandoff.detail ?? `Daemon runtime upgrade deferred before handoff (${blockedReason})`,
+          };
+        }
+      }
       const fallbackLayout = prevTargetForHandoff ?? inspection.activeLayout ?? writableResolution.activeRoot;
       const layoutNodeCandidate = join(
         resolve(fallbackLayout),
@@ -2335,6 +2362,7 @@ export async function upgradeBundledDaemonRuntime(
       } catch (handoffErr) {
         if (handoffErr instanceof DaemonRuntimeHandoffDeferredError) {
           lockHandedOff = false;
+          options.onDetachedHandoffAborted?.();
           try { rmSync(detachedScriptDir, { recursive: true, force: true }); } catch {}
           if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
             rmSync(releaseDir, { recursive: true, force: true });
@@ -2380,6 +2408,7 @@ export async function upgradeBundledDaemonRuntime(
           }
 
           lockHandedOff = false;
+          options.onDetachedHandoffAborted?.();
           if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
             rmSync(releaseDir, { recursive: true, force: true });
           }
@@ -2397,6 +2426,9 @@ export async function upgradeBundledDaemonRuntime(
           || existsSync(resultFile)
           || (ownerRec && ownerRec.ownerToken === lockHandle.ownerToken && ownerRec.holder === 'detached_runner'),
         );
+        if (!lockHandedOff) {
+          options.onDetachedHandoffAborted?.();
+        }
         throw handoffErr;
       }
     }

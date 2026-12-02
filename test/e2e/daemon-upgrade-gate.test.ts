@@ -295,6 +295,7 @@ vi.mock('../../src/daemon/openspec-auto-deliver-orchestrator.js', async (importO
 });
 
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import * as directFileTransfer from '../../src/daemon/direct-file-transfer.js';
 import { setDaemonRemoteDesktop } from '../../src/daemon/remote-desktop-registry.js';
 import { registerMasterCompaction, resumeAcceptingMasterCompactions } from '../../src/daemon/master-compaction-registry.js';
 import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
@@ -1156,7 +1157,9 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
     expect(getBlockedMessage(manualUnforced)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
     expect(mocks.spawnCalls).toEqual([]);
 
-    // 2) TOCTOU: RD is idle at initial gate, then becomes active during async registry/R2 download -> blocks right before spawn!
+    // 2) TOCTOU: RD is idle at initial gate, then becomes active during async registry/R2 download -> blocks right before spawn WITHOUT calling quiesceDirectFileTransferNative!
+    const quiesceSpy = vi.spyOn(directFileTransfer, 'quiesceDirectFileTransferNative');
+    quiesceSpy.mockClear();
     rdActive = false;
     vi.stubGlobal('fetch', vi.fn(async () => {
       rdActive = true; // RD connects mid-download!
@@ -1166,6 +1169,14 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
     await waitForCondition(() => Boolean(getBlockedMessage(toctouLink)), 5000).catch(() => {});
     expect(getBlockedMessage(toctouLink)).toMatchObject({ reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY });
     expect(mocks.spawnCalls).toEqual([]);
+    expect(quiesceSpy).not.toHaveBeenCalled();
+
+    // 2b) Once RD becomes idle, repeated upgrade completes download -> quiesceDirectFileTransferNative ONCE -> spawns ONCE!
+    rdActive = false;
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ version: '99.99.99-test' }), { status: 200 })));
+    const idleRetryLink = await run({ source: 'auto', targetVersion: 'latest' });
+    await proceeded(idleRetryLink);
+    expect(quiesceSpy).toHaveBeenCalledTimes(1);
 
     // 3) Explicit manual force:true still honors operator confirmation even when RD is active.
     const forcedLink = await run({ source: 'manual', [DAEMON_UPGRADE_FORCE_FIELD]: true });

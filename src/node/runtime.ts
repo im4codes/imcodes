@@ -889,11 +889,19 @@ export function createControlledNodeRuntime(
   };
   const remoteDesktopWorkerBusy = (): boolean => remoteDesktopPrepareInFlight > 0
     || remoteDesktopWorkerHasActiveConnections();
+  const nodeUpgradeBlockedByRdOrCommit = (): boolean => remoteDesktopWorkerBusy()
+    || remoteDesktopWorkerCommitFenceHeld;
   const remoteDesktopCommitFence: ControlledNodeRemoteDesktopWorkerCommitFence = {
     acquire: () => {
       if (remoteDesktopWorkerCommitFenceHeld || upgradeInFlight || remoteDesktopWorkerBusy()) return null;
       remoteDesktopWorkerCommitFenceHeld = true;
-      return () => { remoteDesktopWorkerCommitFenceHeld = false; };
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        remoteDesktopWorkerCommitFenceHeld = false;
+        queueMicrotask(() => checkDeferredDaemonUpgrade());
+      };
     },
   };
   // macOS advertises the same intent under its own name and installs by a
@@ -1610,7 +1618,7 @@ export function createControlledNodeRuntime(
     return true;
   };
   const repairMissingRemoteDesktopWorker = (force = false) => {
-    if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || linuxDesktopProvisionInFlight || remoteDesktopWorkerBusy()) return false;
+    if (!remoteDesktopWorkerNeedsRepair() || upgradeInFlight || linuxDesktopProvisionInFlight || nodeUpgradeBlockedByRdOrCommit()) return false;
     const now = options.now?.() ?? Date.now();
     if (!force && (remoteDesktopWorkerRepairEligibleAt === null
       || now < remoteDesktopWorkerRepairEligibleAt)) return false;
@@ -1621,7 +1629,7 @@ export function createControlledNodeRuntime(
     remoteDesktopWorkerRepairNextAttemptAt = now + REMOTE_DESKTOP_WORKER_REPAIR_RETRY_MS;
     const repair = options.repairMissingRemoteDesktopWorker
       ?? ((targetVersion: string) => startControlledNodeSelfUpgrade(credential, targetVersion, {
-        canHandoff: () => !remoteDesktopWorkerBusy(),
+        canHandoff: () => !nodeUpgradeBlockedByRdOrCommit(),
       }));
     void repair(DAEMON_VERSION).then((result) => {
       if (result.alreadyCurrent) {
@@ -1801,12 +1809,12 @@ export function createControlledNodeRuntime(
     return true;
   };
   const startDeferredDaemonUpgrade = (targetVersion: string): boolean => {
-    if (upgradeInFlight || linuxDesktopProvisionInFlight || remoteDesktopWorkerBusy()) return false;
+    if (upgradeInFlight || linuxDesktopProvisionInFlight || nodeUpgradeBlockedByRdOrCommit()) return false;
     upgradeInFlight = true;
     pendingDaemonUpgradeTarget = undefined;
     const startSelfUpgrade = options.startSelfUpgrade ?? startControlledNodeSelfUpgrade;
     void startSelfUpgrade(credential, targetVersion, {
-      canHandoff: () => !remoteDesktopWorkerBusy(),
+      canHandoff: () => !nodeUpgradeBlockedByRdOrCommit(),
     }).then((result) => {
       if (result.alreadyCurrent) {
         clearUpgradeGate();
@@ -1847,7 +1855,7 @@ export function createControlledNodeRuntime(
     return true;
   };
   checkDeferredDaemonUpgrade = (): void => {
-    if (pendingDaemonUpgradeTarget && !upgradeInFlight && !linuxDesktopProvisionInFlight) {
+    if (pendingDaemonUpgradeTarget && !upgradeInFlight && !linuxDesktopProvisionInFlight && !nodeUpgradeBlockedByRdOrCommit()) {
       startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
     }
     if (pendingMacosRemoteDesktopRefresh
@@ -2246,7 +2254,7 @@ export function createControlledNodeRuntime(
           pendingDaemonUpgradeTarget = targetVersion;
           client.send({
             type: DAEMON_MSG.UPGRADE_BLOCKED,
-            reason: remoteDesktopWorkerBusy()
+            reason: nodeUpgradeBlockedByRdOrCommit()
               ? DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY
               : DAEMON_UPGRADE_BLOCK_REASON.ALREADY_IN_PROGRESS,
             targetVersion,
@@ -2480,7 +2488,7 @@ export function createControlledNodeRuntime(
                 client.send(reply);
               },
             });
-            if (pendingDaemonUpgradeTarget && !upgradeInFlight && !remoteDesktopWorkerBusy()) {
+            if (pendingDaemonUpgradeTarget && !upgradeInFlight && !nodeUpgradeBlockedByRdOrCommit()) {
               startDeferredDaemonUpgrade(pendingDaemonUpgradeTarget);
             }
             } finally {

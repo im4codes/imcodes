@@ -113,8 +113,11 @@ import {
 import {
   REMOTE_DESKTOP_ACCESS_MODE,
   REMOTE_DESKTOP_CAPABILITY,
+  REMOTE_DESKTOP_LIMITS,
   REMOTE_DESKTOP_MSG,
   REMOTE_DESKTOP_PROTOCOL_VERSION,
+  REMOTE_DESKTOP_STATE,
+  REMOTE_DESKTOP_TERMINAL_REASON,
 } from '../../shared/remote-desktop.js';
 import {
   LEGACY_WINDOWS_UPGRADE_RESCUE_READY_PREFIX,
@@ -2171,6 +2174,110 @@ describe('WsBridge', () => {
         const forcedRes = bridgeFull.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual', force: true });
         expect(forcedRes.deliveryStatus).toBe(DAEMON_UPGRADE_DELIVERY_STATUS.SENT);
         expect(frames(fullWs)).toHaveLength(2);
+      });
+
+      it('holds queued upgrade across re-auth when daemon reports activeRemoteDesktopRoutes before RESUME, and recovers once TERMINAL clears', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const bridge = WsBridge.get(serverId);
+        // Queue a manual upgrade while daemon is offline.
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        const cap = 'R'.repeat(43);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+          activeRemoteDesktopRoutes: [{
+            sessionId: 'reattach_bridge_01',
+            requestId: 'req_reattach_1234',
+            capability: cap,
+            expiresAt: Date.now() + 60_000,
+            leaseExpiresAt: Date.now() + 30_000,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 1,
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            peerConnected: true,
+          }],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(0);
+
+        // Matching TERMINAL before RESUME -> reattachable candidate removed and upgrade flushes once!
+        ws.emit('message', JSON.stringify({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: 'req_reattach_1234',
+          sessionId: 'reattach_bridge_01',
+          capability: cap,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
+        }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(frames(ws)).toHaveLength(1);
+        expect(frames(ws)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
+
+      it('unblocks deferred upgrade once an idle redeemed guest admission expires on an open socket', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const ws = new MockWs();
+        const bridge = WsBridge.get(serverId);
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(1); // consume initial auto upgrade
+
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: {
+            hooks: { redeemGuestBootstrap?: unknown; allocateRouteGeneration?: unknown };
+            redeemGuestBootstrap: (s: unknown, p: unknown, ip?: string) => Promise<boolean>;
+          };
+        }).remoteDesktopRouter;
+        const capSocket = new MockWs();
+        router.hooks.redeemGuestBootstrap = async () => ({
+          sessionId: 'guest_idle_expire_01',
+          routeGeneration: 9,
+          registryAuthority: { actorSource: 'node_password', actorAuditId: 'pw-1', sessionAuditId: 's', passwordGeneration: 1 },
+          actor: {
+            source: 'node_password',
+            auditId: 'pw-1',
+            hostId: 'host-1',
+            endpointGeneration: 1,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: 0,
+            publicNodeId: '1234567890',
+          },
+        });
+        router.hooks.allocateRouteGeneration = async () => 9;
+        expect(await router.redeemGuestBootstrap(capSocket, {
+          ticket: 'A'.repeat(43),
+          browserKeyThumbprint: 'B'.repeat(43),
+          signature: 'C'.repeat(86),
+        }, '203.0.113.10')).toBe(true);
+
+        const reqRes = bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(2);
+        expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
       });
     });
 

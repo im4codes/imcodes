@@ -284,6 +284,9 @@ interface PendingGuestAdmission {
   actor: RemoteDesktopActor;
   sessionId: string;
   registryIdentity: RemoteDesktopRouteRegistryIdentity;
+  daemonGeneration: number;
+  expiresAt: number;
+  admissionTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ReattachableRouteEntry {
@@ -292,6 +295,7 @@ interface ReattachableRouteEntry {
   daemonGeneration: number;
   expiresAt: number;
   leaseExpiresAt: number;
+  expiryTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export interface RemoteDesktopRouterStats {
@@ -398,7 +402,53 @@ export class RemoteDesktopRouter {
   }
 
   hasActiveSessions(): boolean {
-    return this.routesBySession.size > 0 || this.pendingGuestBySocket.size > 0;
+    if (this.routesBySession.size > 0) return true;
+    const now = this.now();
+    const generation = this.hooks.daemonGeneration();
+    for (const pending of this.pendingGuestBySocket.values()) {
+      const genOk = pending.daemonGeneration === undefined || pending.daemonGeneration === generation;
+      const expiryOk = pending.expiresAt === undefined || pending.expiresAt > now;
+      if (genOk && expiryOk) return true;
+    }
+    for (const entry of this.reattachableRoutes.values()) {
+      if (
+        entry.daemonGeneration === generation
+        && entry.expiresAt > now
+        && entry.leaseExpiresAt > now
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private clearPendingGuestTimer(pending: PendingGuestAdmission): void {
+    if (pending.admissionTimer) {
+      clearTimeout(pending.admissionTimer);
+      pending.admissionTimer = null;
+    }
+  }
+
+  private clearReattachableEntry(sessionId: string, entry: ReattachableRouteEntry): void {
+    if (this.reattachableRoutes.get(sessionId) !== entry) return;
+    if (entry.expiryTimer) {
+      clearTimeout(entry.expiryTimer);
+      entry.expiryTimer = null;
+    }
+    entry.capabilityHash.fill(0);
+    this.reattachableRoutes.delete(sessionId);
+  }
+
+  private expirePendingGuest(socket: WebSocket, pending: PendingGuestAdmission): void {
+    if (this.pendingGuestBySocket.get(socket) !== pending) return;
+    pending.admissionTimer = null;
+    this.pendingGuestBySocket.delete(socket);
+    this.closePendingGuest(pending);
+    this.sendError(socket, mintOpaque(16), REMOTE_DESKTOP_ERROR.NEGOTIATION_TIMEOUT, false);
+    try { socket.close(1008, 'negotiation_timeout'); } catch { /* already closed/test double */ }
+    if (!this.hasActiveSessions()) {
+      this.hooks.onIdle?.();
+    }
   }
 
   private notifyIdleIfNeeded(wasActive: boolean): void {
@@ -467,7 +517,12 @@ export class RemoteDesktopRouter {
     if (!redeemed || redeemed.routeGeneration !== routeGeneration
       || redeemed.actor.endpointGeneration !== daemonGeneration
       || daemonGeneration !== this.hooks.daemonGeneration()) return false;
-    this.pendingGuestBySocket.set(socket, {
+    const now = this.now();
+    const boundedTtlMs = REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS;
+    const admissionTtlMs = redeemed.actor.expiresAt > 0
+      ? Math.max(1, Math.min(boundedTtlMs, redeemed.actor.expiresAt - now))
+      : boundedTtlMs;
+    const pending: PendingGuestAdmission = {
       actor: redeemed.actor,
       sessionId: redeemed.sessionId,
       registryIdentity: {
@@ -476,7 +531,15 @@ export class RemoteDesktopRouter {
         guestSessionId: redeemed.sessionId,
         authority: redeemed.registryAuthority,
       },
-    });
+      daemonGeneration,
+      expiresAt: now + admissionTtlMs,
+      admissionTimer: null,
+    };
+    pending.admissionTimer = setTimeout(() => {
+      this.expirePendingGuest(socket, pending);
+    }, admissionTtlMs);
+    pending.admissionTimer.unref?.();
+    this.pendingGuestBySocket.set(socket, pending);
     return true;
   }
 
@@ -530,11 +593,11 @@ export class RemoteDesktopRouter {
     routes: readonly RemoteDesktopActiveRouteSummary[],
     daemonGeneration: number,
   ): void {
+    const wasActive = this.hasActiveSessions();
     const now = this.now();
-    for (const [sessionId, entry] of this.reattachableRoutes.entries()) {
+    for (const [sessionId, entry] of [...this.reattachableRoutes.entries()]) {
       if (entry.daemonGeneration !== daemonGeneration || entry.expiresAt <= now || entry.leaseExpiresAt <= now) {
-        entry.capabilityHash.fill(0);
-        this.reattachableRoutes.delete(sessionId);
+        this.clearReattachableEntry(sessionId, entry);
       }
     }
     for (const summary of routes) {
@@ -542,15 +605,27 @@ export class RemoteDesktopRouter {
       const leaseExpiresAt = Math.min(summary.leaseExpiresAt, now + REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS, expiresAt);
       if (expiresAt <= now || leaseExpiresAt <= now) continue;
       const existing = this.reattachableRoutes.get(summary.sessionId);
-      existing?.capabilityHash.fill(0);
-      this.reattachableRoutes.set(summary.sessionId, {
+      if (existing) this.clearReattachableEntry(summary.sessionId, existing);
+      const ttlMs = Math.max(1, Math.min(expiresAt, leaseExpiresAt) - now);
+      const entry: ReattachableRouteEntry = {
         summary,
         capabilityHash: hashCapability(summary.capability),
         daemonGeneration,
         expiresAt,
         leaseExpiresAt,
-      });
+        expiryTimer: null,
+      };
+      entry.expiryTimer = setTimeout(() => {
+        if (this.reattachableRoutes.get(summary.sessionId) !== entry) return;
+        this.clearReattachableEntry(summary.sessionId, entry);
+        if (!this.hasActiveSessions()) {
+          this.hooks.onIdle?.();
+        }
+      }, ttlMs);
+      entry.expiryTimer.unref?.();
+      this.reattachableRoutes.set(summary.sessionId, entry);
     }
+    this.notifyIdleIfNeeded(wasActive);
   }
 
   handleDaemon(message: unknown, daemonGeneration: number): boolean {
@@ -580,8 +655,27 @@ export class RemoteDesktopRouter {
     }
 
     const route = this.routesBySession.get(parsed.value.sessionId);
-    if (!route
-      || route.requestId !== parsed.value.requestId
+    if (!route) {
+      if (parsed.value.type === REMOTE_DESKTOP_MSG.TERMINAL) {
+        const pending = this.reattachableRoutes.get(parsed.value.sessionId);
+        const offeredHash = hashCapability(parsed.value.capability);
+        if (
+          pending
+          && pending.daemonGeneration === daemonGeneration
+          && pending.summary.requestId === parsed.value.requestId
+          && offeredHash.length === pending.capabilityHash.length
+          && timingSafeEqual(offeredHash, pending.capabilityHash)
+        ) {
+          const wasActive = this.hasActiveSessions();
+          this.clearReattachableEntry(parsed.value.sessionId, pending);
+          this.notifyIdleIfNeeded(wasActive);
+          return true;
+        }
+      }
+      this.counters.dropped++;
+      return true;
+    }
+    if (route.requestId !== parsed.value.requestId
       || route.daemonGeneration !== daemonGeneration
       || route.daemonSuspended
       || !capabilityMatches(route, parsed.value.capability)
@@ -727,6 +821,23 @@ export class RemoteDesktopRouter {
   }
 
   setDaemonGeneration(generation: number): void {
+    let removedAny = false;
+    for (const [sessionId, entry] of [...this.reattachableRoutes.entries()]) {
+      if (entry.daemonGeneration !== generation) {
+        this.clearReattachableEntry(sessionId, entry);
+        removedAny = true;
+      }
+    }
+    for (const [socket, pending] of [...this.pendingGuestBySocket.entries()]) {
+      if (pending.daemonGeneration !== undefined && pending.daemonGeneration !== generation) {
+        this.clearPendingGuestTimer(pending);
+        this.pendingGuestBySocket.delete(socket);
+        this.closePendingGuest(pending, 'authority_revoked');
+        this.sendError(socket, mintOpaque(16), REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, false);
+        try { socket.close(1008, 'daemon_replaced'); } catch { /* already closed/test double */ }
+        removedAny = true;
+      }
+    }
     for (const route of [...this.routesBySession.values()]) {
       if (route.daemonGeneration !== generation) {
         // A replacement connection is not itself authority to revive a route.
@@ -735,19 +846,32 @@ export class RemoteDesktopRouter {
         route.daemonSuspended = true;
       }
     }
+    if (removedAny && !this.hasActiveSessions()) {
+      this.hooks.onIdle?.();
+    }
   }
 
   /** Keep old routes inert across a bounded daemon reconnect. */
   suspendDaemonGeneration(generation: number): void {
-    for (const [sessionId, entry] of this.reattachableRoutes.entries()) {
+    const wasActive = this.hasActiveSessions();
+    for (const [sessionId, entry] of [...this.reattachableRoutes.entries()]) {
       if (entry.daemonGeneration === generation) {
-        entry.capabilityHash.fill(0);
-        this.reattachableRoutes.delete(sessionId);
+        this.clearReattachableEntry(sessionId, entry);
+      }
+    }
+    for (const [socket, pending] of [...this.pendingGuestBySocket.entries()]) {
+      if (pending.daemonGeneration === generation) {
+        this.clearPendingGuestTimer(pending);
+        this.pendingGuestBySocket.delete(socket);
+        this.closePendingGuest(pending, 'browser_disconnect');
+        this.sendError(socket, mintOpaque(16), REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
+        try { socket.close(1012, 'retry'); } catch { /* already closed/test double */ }
       }
     }
     for (const route of this.routesBySession.values()) {
       if (route.daemonGeneration === generation) route.daemonSuspended = true;
     }
+    this.notifyIdleIfNeeded(wasActive);
   }
 
   /** Exact post-commit cancellation for pre-PREPARE rows removed by begin. */
@@ -759,6 +883,7 @@ export class RemoteDesktopRouter {
     for (const [socket, pending] of [...this.pendingGuestBySocket.entries()]) {
       const key = `${pending.sessionId}#${pending.registryIdentity.routeGeneration}`;
       if (pending.registryIdentity.hostId !== hostId || !keys.has(key)) continue;
+      this.clearPendingGuestTimer(pending);
       this.pendingGuestBySocket.delete(socket);
       this.closePendingGuest(pending, 'privacy_epoch');
       this.sendError(socket, mintOpaque(16), REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, true);
@@ -818,13 +943,13 @@ export class RemoteDesktopRouter {
         if (privacy && privacy.phase !== 'idle') privacyBlocked = true;
       }
       if (privacyBlocked) {
-        this.reattachableRoutes.delete(route.sessionId);
-        pending.capabilityHash.fill(0);
+        const wasActive = this.hasActiveSessions();
+        this.clearReattachableEntry(route.sessionId, pending);
         this.failRoute(route, REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED, false);
+        this.notifyIdleIfNeeded(wasActive);
         continue;
       }
-      this.reattachableRoutes.delete(route.sessionId);
-      pending.capabilityHash.fill(0);
+      this.clearReattachableEntry(route.sessionId, pending);
       route.daemonGeneration = daemonGeneration;
       route.daemonSuspended = false;
       route.actor = { ...route.actor, endpointGeneration: daemonGeneration } as RemoteDesktopActor;
@@ -1082,16 +1207,19 @@ export class RemoteDesktopRouter {
       this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
       return null;
     }
-    this.reattachableRoutes.delete(message.sessionId);
-    pending.capabilityHash.fill(0);
 
-    const stopPendingOnDaemon = () => {
-      this.hooks.sendDaemon({
-        type: REMOTE_DESKTOP_MSG.STOP,
-        requestId: pending.summary.requestId,
-        sessionId: pending.summary.sessionId,
-        capability: message.capability,
-      }, generation);
+    const abortPendingReattach = (stopOnDaemon: boolean): void => {
+      const wasActive = this.hasActiveSessions();
+      this.clearReattachableEntry(message.sessionId, pending);
+      if (stopOnDaemon) {
+        this.hooks.sendDaemon({
+          type: REMOTE_DESKTOP_MSG.STOP,
+          requestId: pending.summary.requestId,
+          sessionId: pending.summary.sessionId,
+          capability: message.capability,
+        }, generation);
+      }
+      this.notifyIdleIfNeeded(wasActive);
     };
 
     const hasRealDb = typeof (db as Partial<Database>).queryOne === 'function';
@@ -1101,12 +1229,17 @@ export class RemoteDesktopRouter {
       try {
         snapshot = await this.resolveStableAccountAccess(db, userId, now);
       } catch {
+        abortPendingReattach(false);
         this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+        return null;
+      }
+      if (this.reattachableRoutes.get(message.sessionId) !== pending) {
+        this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
         return null;
       }
       const accessError = this.admissionError(snapshot.access, this.now());
       if (accessError) {
-        stopPendingOnDaemon();
+        abortPendingReattach(true);
         this.sendError(socket, message.requestId, accessError.error, accessError.retryable);
         return null;
       }
@@ -1114,14 +1247,14 @@ export class RemoteDesktopRouter {
       let routeGeneration = pending.summary.routeGeneration ?? 1;
       if (hasRealDb) {
         hostId = await resolveHostIdForServer(db, this.hooks.serverId()).catch(() => null);
-        if (!hostId) {
-          stopPendingOnDaemon();
+        if (!hostId || this.reattachableRoutes.get(message.sessionId) !== pending) {
+          abortPendingReattach(true);
           this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
           return null;
         }
         const privacy = await getPrivacyState(db, hostId).catch(() => null);
-        if (privacy && privacy.phase !== 'idle') {
-          stopPendingOnDaemon();
+        if ((privacy && privacy.phase !== 'idle') || this.reattachableRoutes.get(message.sessionId) !== pending) {
+          abortPendingReattach(true);
           this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
           return null;
         }
@@ -1136,8 +1269,9 @@ export class RemoteDesktopRouter {
         if (!durableRoute
           || durableRoute.state !== 'active'
           || (pending.summary.routeGeneration !== undefined
-            && durableRoute.route_generation !== pending.summary.routeGeneration)) {
-          stopPendingOnDaemon();
+            && durableRoute.route_generation !== pending.summary.routeGeneration)
+          || this.reattachableRoutes.get(message.sessionId) !== pending) {
+          abortPendingReattach(true);
           this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
           return null;
         }
@@ -1189,6 +1323,7 @@ export class RemoteDesktopRouter {
       route.browserDetached = true;
       this.routesBySession.set(route.sessionId, route);
       this.sessionByRequest.set(route.requestId, route.sessionId);
+      this.clearReattachableEntry(message.sessionId, pending);
       if (ceiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW && pending.summary.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL) {
         this.hooks.sendDaemon(this.modeState(route), generation);
       }
@@ -1196,7 +1331,7 @@ export class RemoteDesktopRouter {
     }
 
     if (principalId !== '') {
-      stopPendingOnDaemon();
+      abortPendingReattach(true);
       this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
       return null;
     }
@@ -1207,15 +1342,16 @@ export class RemoteDesktopRouter {
     }).catch(() => null);
     if (!resolvedGuest
       || (pending.summary.routeGeneration !== undefined
-        && resolvedGuest.registryIdentity.routeGeneration !== pending.summary.routeGeneration)) {
-      stopPendingOnDaemon();
+        && resolvedGuest.registryIdentity.routeGeneration !== pending.summary.routeGeneration)
+      || this.reattachableRoutes.get(message.sessionId) !== pending) {
+      abortPendingReattach(true);
       this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
       return null;
     }
     if (hasRealDb) {
       const privacy = await getPrivacyState(db, resolvedGuest.registryIdentity.hostId).catch(() => null);
-      if (privacy && privacy.phase !== 'idle') {
-        stopPendingOnDaemon();
+      if ((privacy && privacy.phase !== 'idle') || this.reattachableRoutes.get(message.sessionId) !== pending) {
+        abortPendingReattach(true);
         this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
         return null;
       }
@@ -1226,7 +1362,7 @@ export class RemoteDesktopRouter {
     const expiresAt = Math.min(pending.expiresAt, actorExpiry);
     const leaseExpiresAt = Math.min(pending.leaseExpiresAt, expiresAt);
     if (expiresAt <= this.now() || leaseExpiresAt <= this.now()) {
-      stopPendingOnDaemon();
+      abortPendingReattach(true);
       this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
       return null;
     }
@@ -1259,6 +1395,7 @@ export class RemoteDesktopRouter {
     route.browserDetached = true;
     this.routesBySession.set(route.sessionId, route);
     this.sessionByRequest.set(route.requestId, route.sessionId);
+    this.clearReattachableEntry(message.sessionId, pending);
     if (resolvedGuest.actor.modeCeiling === REMOTE_DESKTOP_ACCESS_MODE.VIEW
       && pending.summary.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL) {
       this.hooks.sendDaemon(this.modeState(route), generation);
@@ -1305,6 +1442,7 @@ export class RemoteDesktopRouter {
     this.guestPrincipalBySocket.delete(socket);
     const pending = this.pendingGuestBySocket.get(socket);
     if (pending) {
+      this.clearPendingGuestTimer(pending);
       this.pendingGuestBySocket.delete(socket);
       this.closePendingGuest(pending, 'browser_disconnect');
     }
@@ -1317,8 +1455,23 @@ export class RemoteDesktopRouter {
   }
 
   stopAll(reason: RemoteDesktopTerminalReason = REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR): void {
+    const wasActive = this.hasActiveSessions();
     this.authorizationEpoch++;
-    for (const route of [...this.routesBySession.values()]) this.failRoute(route, reason, true);
+    for (const [sessionId, entry] of [...this.reattachableRoutes.entries()]) {
+      this.clearReattachableEntry(sessionId, entry);
+    }
+    for (const [socket, pending] of [...this.pendingGuestBySocket.entries()]) {
+      this.clearPendingGuestTimer(pending);
+      this.pendingGuestBySocket.delete(socket);
+      this.closePendingGuest(pending, 'authority_revoked');
+      this.sendError(socket, mintOpaque(16), REMOTE_DESKTOP_ERROR.CAPABILITY_UNAVAILABLE, false);
+      try { socket.close(1008, reason); } catch { /* already closed/test double */ }
+    }
+    const routes = [...this.routesBySession.values()];
+    for (const route of routes) this.failRoute(route, reason, true);
+    if (routes.length === 0) {
+      this.notifyIdleIfNeeded(wasActive);
+    }
   }
 
   /** Re-resolve live grants after share/group mutations; omitted actor rechecks this target's active routes. */
@@ -1719,9 +1872,12 @@ export class RemoteDesktopRouter {
     start: RemoteDesktopStart,
   ): Promise<void> {
     const principalId = `guest:${pending.actor.auditId}`;
+    this.clearPendingGuestTimer(pending);
     if (this.routesBySession.has(pending.sessionId)) {
+      const wasActive = this.hasActiveSessions();
       this.pendingGuestBySocket.delete(socket);
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, false);
+      this.notifyIdleIfNeeded(wasActive);
       return;
     }
     if (this.pendingGuestBySocket.get(socket) !== pending
@@ -2582,6 +2738,7 @@ export class RemoteDesktopRouter {
     error: string = REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
   ): void {
     const wasActive = this.hasActiveSessions();
+    this.clearPendingGuestTimer(pending);
     if (this.pendingGuestBySocket.get(socket) === pending) {
       this.pendingGuestBySocket.delete(socket);
     }

@@ -483,4 +483,53 @@ describe('hasActiveDaemonRemoteDesktopConnections / DaemonRemoteDesktop.hasActiv
     shouldThrow = true;
     expect(hasActiveDaemonRemoteDesktopConnections()).toBe(true); // fail-closed on exception
   });
+
+  it('DaemonRemoteDesktop.tryAcquireUpgradeCommitFence refuses when active, fences PREPARE while held, and releases cleanly', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let conns: unknown[] = [];
+    const rd = new DaemonRemoteDesktop({
+      platform: 'win32',
+      arch: 'x64',
+      root: '/tmp/nonexistent-rd-fence-test',
+      trustedSignerSha256: 'a'.repeat(64),
+      send: (m) => sent.push(m),
+      resolveArtifact: () => ({
+        executablePath: '/tmp/worker.exe',
+        sha256: 'a'.repeat(64),
+        signerSha256: 'a'.repeat(64),
+        manifest: { workerVersion: '1.0.0' },
+      } as never),
+      createHost: () => ({
+        handle: async () => true,
+        close: () => {},
+        hasTrackedSessions: () => false,
+        activeConnections: () => conns,
+      }),
+    });
+    void rd.handle({ type: 'remote_desktop.stop', sessionId: 's0' });
+
+    conns = [{ sessionId: 's1' }];
+    expect(rd.tryAcquireUpgradeCommitFence()).toBeNull();
+
+    conns = [];
+    const release = rd.tryAcquireUpgradeCommitFence();
+    expect(release).not.toBeNull();
+
+    // New PREPARE arriving while commit fence is held is denied synchronously without starting a session.
+    await rd.handle({
+      type: 'remote_desktop.prepare',
+      requestId: 'req_fenced_1234',
+      sessionId: 'sess_fenced_1',
+      capability: 'c'.repeat(43),
+    });
+    expect(sent.at(-1)).toMatchObject({
+      type: 'remote_desktop.terminal',
+      requestId: 'req_fenced_1234',
+      sessionId: 'sess_fenced_1',
+      reason: 'capability_unavailable',
+    });
+    expect(rd.hasActiveConnections()).toBe(false);
+
+    release?.();
+  });
 });

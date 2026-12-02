@@ -155,7 +155,10 @@ import { isMemoryPressureShedding } from './memory-guard.js';
 import { DAEMON_MEMORY_PRESSURE_HISTORY_BUDGET_BYTES } from '../../shared/daemon-memory-guard.js';
 import logger from '../util/logger.js';
 import { getUpgradeReadiness } from './upgrade-readiness.js';
-import { hasActiveDaemonRemoteDesktopConnections } from './remote-desktop-registry.js';
+import {
+  hasActiveDaemonRemoteDesktopConnections,
+  tryAcquireDaemonRemoteDesktopUpgradeCommitFence,
+} from './remote-desktop-registry.js';
 import { markSessionUserStopped, retireRestartContinuation } from './restart-continuation.js';
 import { terminalStageTrace } from '../util/terminal-stage-trace.js';
 import { maybeCloneGitRemoteToDirectory } from './git-remote-clone.js';
@@ -10776,34 +10779,50 @@ async function handleDaemonUpgrade(
   // Deliberately NOT released on abort, unlike the memory freeze below: a
   // native runtime cannot be un-cleaned, so the safe direction is to stay
   // degraded until the next restart rather than re-enter a replaced mapping.
-  if (!force && hasActiveDaemonRemoteDesktopConnections()) {
-    logger.warn({ targetVersion }, 'daemon.upgrade: blocked before native quiesce because remote desktop connections became active');
-    try {
-      serverLink?.send({
-        type: DAEMON_MSG.UPGRADE_BLOCKED,
-        reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
-      });
-    } catch { /* ignore */ }
-    return;
-  }
-
-  const nativeQuiesce = await quiesceDirectFileTransferNative();
-  if (!nativeQuiesce.ok) {
-    logger.error({
-      targetVersion,
-      reason: nativeQuiesce.reason,
-    }, 'daemon.upgrade: ABORTING — direct-transfer native runtime did not quiesce, so replacing the package could fault a live mapping. Keeping the current version running; direct transfer is degraded to relay.');
-    try {
-      serverLink?.send({
-        type: DAEMON_MSG.UPGRADE_BLOCKED,
+  let upgradeScriptSpawned = false;
+  let upgradeHandoffUncertain = false;
+  let upgradeRdCommitFenceRelease: (() => void) | null = null;
+  const releaseUpgradeRdCommitFence = (): void => {
+    upgradeRdCommitFenceRelease?.();
+    upgradeRdCommitFenceRelease = null;
+  };
+  const acquireUpgradeCommitPoint = async (): Promise<
+    | { ok: true }
+    | { ok: false; reason: string; detail?: string; activeMasterCompactions?: number }
+  > => {
+    if (!force) {
+      const release = tryAcquireDaemonRemoteDesktopUpgradeCommitFence();
+      if (!release) {
+        return { ok: false, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY };
+      }
+      upgradeRdCommitFenceRelease = release;
+    }
+    const postFreezeMasterCompactions = force ? 0 : getInflightMasterCompactionCount();
+    if (postFreezeMasterCompactions > 0) {
+      releaseUpgradeRdCommitFence();
+      return {
+        ok: false,
+        reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
+        activeMasterCompactions: postFreezeMasterCompactions,
+      };
+    }
+    const nativeQuiesce = await quiesceDirectFileTransferNative();
+    if (!nativeQuiesce.ok) {
+      // Do NOT reopen native admission on quiesce failure (existing safety rule),
+      // but release the RD commit fence because no upgrade will spawn.
+      releaseUpgradeRdCommitFence();
+      return {
+        ok: false,
         reason: 'native_quiesce_failed',
         detail: nativeQuiesce.reason ?? 'quiesce_refused',
-      });
-    } catch { /* ignore */ }
-    return;
-  }
-
-  let upgradeScriptSpawned = false;
+      };
+    }
+    if (!force && hasActiveDaemonRemoteDesktopConnections()) {
+      releaseUpgradeRdCommitFence();
+      return { ok: false, reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY };
+    }
+    return { ok: true };
+  };
   const releaseUpgradeMemoryFreeze = (() => {
     closeLiveContextMaterializationAdmission('upgrade-pending');
     stopAcceptingCompression('upgrade-pending');
@@ -10840,19 +10859,6 @@ async function handleDaemonUpgrade(
   };
 
   try {
-    const postFreezeMasterCompactions = force ? 0 : getInflightMasterCompactionCount();
-    if (postFreezeMasterCompactions > 0) {
-      logger.warn({ targetVersion, activeMasterCompactions: postFreezeMasterCompactions }, 'daemon.upgrade: blocked because master compaction became active after freeze');
-      try {
-        serverLink?.send({
-          type: DAEMON_MSG.UPGRADE_BLOCKED,
-          reason: DAEMON_UPGRADE_BLOCK_REASON.MASTER_COMPACTION_ACTIVE,
-          activeMasterCompactions: postFreezeMasterCompactions,
-        });
-      } catch { /* ignore */ }
-      return;
-    }
-
   let legacyFallbackNodeBin: string | undefined;
   let legacyFallbackPrefix: string | undefined;
   if (runtimeMode.mode === 'bundled') {
@@ -10864,9 +10870,20 @@ async function handleDaemonUpgrade(
       detachedHandoff: true,
       wasRunning: true,
       ...(force ? {} : { canHandoff: () => !hasActiveDaemonRemoteDesktopConnections() }),
+      beforeDetachedHandoff: async () => {
+        const commit = await acquireUpgradeCommitPoint();
+        if (!commit.ok) {
+          return { ok: false, reason: commit.reason, detail: commit.detail };
+        }
+        return { ok: true };
+      },
+      onDetachedHandoffAborted: () => {
+        releaseUpgradeRdCommitFence();
+      },
     });
     if (bundledResult.status === 'upgraded' || bundledResult.status === 'handoff_uncertain') {
       if (bundledResult.status === 'handoff_uncertain') {
+        upgradeHandoffUncertain = true;
         logger.warn({
           targetVersion: bundledResult.targetVersion,
           runtimeRoot: bundledResult.runtimeRoot,
@@ -10953,8 +10970,9 @@ async function handleDaemonUpgrade(
     logger.info({ reason: r2Tarball.reason, fallbackPkgSpec },
       'daemon.upgrade: R2 npm tarball unavailable, falling back to npm registry');
   }
-  if (!force && hasActiveDaemonRemoteDesktopConnections()) {
-    logger.warn({ targetVersion }, 'daemon.upgrade: blocked right before spawn because remote desktop connections became active');
+  const finalCommit = await acquireUpgradeCommitPoint();
+  if (!finalCommit.ok) {
+    logger.warn({ targetVersion, reason: finalCommit.reason }, 'daemon.upgrade: blocked at final commit point');
     try {
       const { rmSync } = await import('fs');
       rmSync(scriptDir, { recursive: true, force: true });
@@ -10962,7 +10980,11 @@ async function handleDaemonUpgrade(
     try {
       serverLink?.send({
         type: DAEMON_MSG.UPGRADE_BLOCKED,
-        reason: DAEMON_UPGRADE_BLOCK_REASON.SESSION_BUSY,
+        reason: finalCommit.reason,
+        ...(finalCommit.detail !== undefined ? { detail: finalCommit.detail } : {}),
+        ...(finalCommit.activeMasterCompactions !== undefined
+          ? { activeMasterCompactions: finalCommit.activeMasterCompactions }
+          : {}),
       });
     } catch { /* ignore */ }
     return;
@@ -11123,6 +11145,9 @@ async function handleDaemonUpgrade(
   scheduleUpgradeMemoryFreezeRelease();
   } finally {
     if (!upgradeScriptSpawned) {
+      if (!upgradeHandoffUncertain) {
+        releaseUpgradeRdCommitFence();
+      }
       releaseUpgradeMemoryFreeze();
     }
   }

@@ -2987,5 +2987,50 @@ esac
     expect(spawnRunner).not.toHaveBeenCalled();
     expect(existsSync(join(state, DAEMON_RUNTIME_LOCK_DIR_NAME))).toBe(false);
     expect(existsSync(join(rtRoot, 'releases', '1.1.0'))).toBe(false);
+
+    // 3) beforeDetachedHandoff & onDetachedHandoffAborted fire ONLY on final handoff gate / definite abort:
+    const onAborted = vi.fn();
+    let hookSeenBeforeSpawn = false;
+    const hookBlocked = await upgradeBundledDaemonRuntime({
+      platform: hostPlatform,
+      arch: process.arch,
+      currentVersion: '1.0.0',
+      targetVersion: '1.1.0',
+      execPath: curLayout.nodePath,
+      entryScriptPath: curLayout.entryPath,
+      userHome: root,
+      runtimeRootOverride: rtRoot,
+      env: { ...process.env, IMCODES_STATE_DIR: state },
+      detachedHandoff: true,
+      wasRunning: false,
+      source: {
+        kind: 'server',
+        serverUrl: 'https://im.example',
+        serverId: 'srv-1',
+        token: 'tok-1',
+        fetchImpl: (async (url: string | URL | Request) => {
+          const s = typeof url === 'string' ? url : url instanceof URL ? url.toString() : url.url;
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME_MANIFEST}`)) {
+            return new Response(art.manifestBytes, { status: 200, headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.manifestBytes) } });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DAEMON_RUNTIME}`)) {
+            return new Response(art.archiveBytes, { status: 200, headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha256(art.archiveBytes), [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '1.1.0', [CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256]: rmSha } });
+          }
+          if (s.includes(`asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST}`)) {
+            return new Response(art.releaseManifestBytes, { status: 200, headers: { [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: rmSha } });
+          }
+          return new Response('not found', { status: 404 });
+        }) as unknown as typeof fetch,
+      },
+      beforeDetachedHandoff: async () => {
+        hookSeenBeforeSpawn = true;
+        return { ok: false, reason: 'session_busy' };
+      },
+      onDetachedHandoffAborted: onAborted,
+      spawnDetachedRunner: spawnRunner,
+    });
+    expect(hookSeenBeforeSpawn).toBe(true);
+    expect(hookBlocked).toMatchObject({ status: 'blocked', reason: 'session_busy' });
+    expect(spawnRunner).not.toHaveBeenCalled();
   });
 });
