@@ -940,4 +940,89 @@ describe('DaemonPodRebalancer & cross-pod WS rebalance', () => {
     expect(dbA.row.connected_providers).toEqual({});
     expect(notifySpy.mock.calls.some(([, sid, online]) => sid === serverId && online === false)).toBe(true);
   });
+
+  it('supports authenticated /api/server/:id/health/daemon and triggers rebalance when local daemon is disconnected', async () => {
+    const serverId = 'srv-health-daemon-1';
+    const { env, pgNotifies } = makeRouteEnv(serverId);
+    await daemonPodRebalancer.start('postgres://pod-b.local/imcodes', env.DB);
+
+    // 1. Unauthenticated request to /api/server/:id/health/daemon returns 401 and emits no rebalance
+    const unauth = await buildApp(env).request(`/api/server/${serverId}/health/daemon`);
+    expect(unauth.status).toBe(401);
+    expect(pgNotifies).toHaveLength(0);
+
+    // 2. Authenticated request with daemon token when local daemon is not connected returns 200 with daemonConnected: false and triggers rebalance
+    const res = await buildApp(env).request(`/api/server/${serverId}/health/daemon`, {
+      headers: { Authorization: daemonHeaders.Authorization },
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { ok: boolean; serverId: string; daemonConnected: boolean };
+    expect(body.ok).toBe(true);
+    expect(body.serverId).toBe(serverId);
+    expect(body.daemonConnected).toBe(false);
+    expect(pgNotifies).toHaveLength(1);
+    expect(pgNotifies[0]!.payload.serverId).toBe(serverId);
+
+    // 3. When daemon is connected locally, returns daemonConnected: true
+    await daemonPodRebalancer.stop();
+    await daemonPodRebalancer.start('postgres://pod-b.local/imcodes', env.DB);
+    await connectAuthenticatedDaemon(serverId, daemonToken, env.DB);
+    const connectedRes = await buildApp(env).request(`/api/server/${serverId}/health/daemon`, {
+      headers: { Authorization: daemonHeaders.Authorization },
+    });
+    expect(connectedRes.status).toBe(200);
+    const connectedBody = await connectedRes.json() as { ok: boolean; daemonConnected: boolean };
+    expect(connectedBody.ok).toBe(true);
+    expect(connectedBody.daemonConnected).toBe(true);
+  });
+
+  it('triggers PG notify on bridge sendToDaemon when local daemon is disconnected', async () => {
+    const serverId = 'srv-bridge-send-rebalance';
+    const { env, pgNotifies } = makeRouteEnv(serverId);
+    await daemonPodRebalancer.start('postgres://pod-b.local/imcodes', env.DB);
+
+    const bridge = WsBridge.get(serverId);
+    (bridge as unknown as { db: Database }).db = env.DB;
+    expect(bridge.isDaemonConnected()).toBe(false);
+
+    // sendToDaemon when daemon is not connected pushes to queue and requests rebalance
+    bridge.sendToDaemon(JSON.stringify({ type: 'session.input', session: 'sess-1' }));
+    expect(pgNotifies).toHaveLength(1);
+    expect(pgNotifies[0]!.payload.serverId).toBe(serverId);
+  });
+
+  it('verifies /health deep check and /readyz database readiness', async () => {
+    const { env } = makeRouteEnv('srv-1');
+    const app = buildApp(env);
+
+    // Normal /health returns 200 without DB query
+    const normalHealth = await app.request('/health');
+    expect(normalHealth.status).toBe(200);
+    expect(await normalHealth.json()).toMatchObject({ ok: true });
+
+    // Deep /health with healthy DB returns 200
+    const deepHealth = await app.request('/health?deep=1');
+    expect(deepHealth.status).toBe(200);
+    expect(await deepHealth.json()).toMatchObject({ ok: true });
+
+    // /readyz with healthy DB returns 200
+    const readyz = await app.request('/readyz');
+    expect(readyz.status).toBe(200);
+    expect(await readyz.json()).toMatchObject({ ok: true, status: 'ready' });
+
+    // Failing DB causes deep health and readyz to return 503
+    const failingDb = {
+      ...env.DB,
+      queryOne: async () => { throw new Error('DB connection pool dead'); },
+    } as unknown as Database;
+    const failingApp = buildApp({ ...env, DB: failingDb });
+
+    const failingDeepHealth = await failingApp.request('/health?deep=1');
+    expect(failingDeepHealth.status).toBe(503);
+    expect(await failingDeepHealth.json()).toMatchObject({ ok: false });
+
+    const failingReadyz = await failingApp.request('/readyz');
+    expect(failingReadyz.status).toBe(503);
+    expect(await failingReadyz.json()).toMatchObject({ ok: false, status: 'db_unavailable' });
+  });
 });

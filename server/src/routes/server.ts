@@ -1199,6 +1199,26 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
 });
 
 /**
+ * GET /:id/health/daemon
+ *
+ * Daemon-scoped (Bearer server token) health probe verifying authentication,
+ * database connectivity, and pod-local WebSocket connection status.
+ */
+serverRoutes.get('/:id/health/daemon', async (c) => {
+  const serverId = c.req.param('id');
+  const authed = await authenticateDaemonServer(c, serverId, { allowControlledNode: true });
+  if (!authed.ok) return daemonAuthFailure(c, authed);
+  const bridge = WsBridge.find(serverId);
+  const daemonConnected = bridge?.isDaemonConnected() ?? false;
+  return c.json({
+    ok: true,
+    serverId,
+    daemonConnected,
+    ts: Date.now(),
+  });
+});
+
+/**
  * GET /:id/repo-callbacks/daemon
  *
  * Daemon-scoped (Bearer server token) read of account-level global callback
