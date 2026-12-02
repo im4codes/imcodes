@@ -974,7 +974,6 @@ export function ControlledNodesPanel({
 
   const renderInstallAction = (machine: MachineListItem, inMobileMenu: boolean) => {
     if (!canInstallRemoteDesktopWorker(machine)) return null;
-    const isLinux = machine.os === 'linux';
     const sudoRequired = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY));
     const label = busyServerId === machine.serverId
       ? t('remote_desktop.installing')
@@ -982,34 +981,19 @@ export function ControlledNodesPanel({
         ? t('remote_desktop.linux_manual_command')
         : t('remote_desktop.install_worker');
     return (
-      <div class="controlled-nodes-install-action">
-        <button
-          type="button"
-          class="controlled-nodes-install-worker"
-          disabled={busyServerId === machine.serverId}
-          aria-label={label}
-          title={label}
-          onClick={() => {
-            if (inMobileMenu) closeMobileActionMenu();
-            void onInstallRemoteDesktopWorker(machine);
-          }}
-        >
-          <span class="controlled-nodes-compact-label">{label}</span>
-        </button>
-        {isLinux && !sudoRequired && (
-          <button
-            type="button"
-            class="controlled-nodes-install-manual-btn"
-            title={t('remote_desktop.linux_manual_command')}
-            onClick={() => {
-              if (inMobileMenu) closeMobileActionMenu();
-              setManualInstallDialogMachine(machine);
-            }}
-          >
-            {t('remote_desktop.linux_manual_command')}
-          </button>
-        )}
-      </div>
+      <button
+        type="button"
+        class="controlled-nodes-install-worker"
+        disabled={busyServerId === machine.serverId}
+        aria-label={label}
+        title={label}
+        onClick={() => {
+          if (inMobileMenu) closeMobileActionMenu();
+          void onInstallRemoteDesktopWorker(machine);
+        }}
+      >
+        <span class="controlled-nodes-compact-label">{label}</span>
+      </button>
     );
   };
 
@@ -1114,8 +1098,26 @@ export function ControlledNodesPanel({
     if (role !== 'owner') {
       return role === 'participant' && machine.canRename === true ? renameAction : null;
     }
+    const canShowLinuxManualFallback = canInstallRemoteDesktopWorker(machine)
+      && machine.os === 'linux'
+      && !machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY);
     return (
       <>
+        {canShowLinuxManualFallback && (
+          <button
+            type="button"
+            class="controlled-nodes-install-manual-btn controlled-nodes-menu-item"
+            disabled={busyServerId === machine.serverId}
+            title={t('remote_desktop.linux_manual_command')}
+            onClick={() => {
+              closeMobileActionMenu();
+              setManualInstallDialogMachine(machine);
+            }}
+          >
+            <span class="controlled-nodes-menu-icon" aria-hidden="true">⌘</span>
+            <span>{t('remote_desktop.linux_manual_command')}</span>
+          </button>
+        )}
         {renameAction}
         <button
           type="button"
@@ -1522,7 +1524,9 @@ export function ControlledNodesPanel({
                   title={isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
                   onClick={() => setExpandedServerId((current) => current === m.serverId ? null : m.serverId)}
                 >
-                  {isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
+                  <span class="controlled-nodes-compact-label">
+                    {isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
+                  </span>
                 </button>
                 {showOverflowMenu && (
                   <>

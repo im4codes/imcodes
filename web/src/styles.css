@@ -7640,15 +7640,16 @@ html.native-ios-mac .chat-dl-btn {
     gap: 4px;
   }
   .controlled-nodes-machine-actions.is-mobile.is-owner > .controlled-nodes-remote-desktop {
-    flex: 1 1 0;
-    min-width: 0;
+    flex: 1 1 84px;
+    min-width: 84px;
     padding-inline: 8px;
     font-size: 11.5px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-compact-label {
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-upgrade > .controlled-nodes-compact-label,
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-install-worker > .controlled-nodes-compact-label {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -7679,7 +7680,6 @@ html.native-ios-mac .chat-dl-btn {
   .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle {
     flex: 0 1 auto;
     min-width: 0;
-    max-width: 120px;
     padding: 4px 7px;
     font-size: 11px;
     white-space: nowrap;
@@ -7794,6 +7794,22 @@ html.native-ios-mac .chat-dl-btn {
      OS name overlapped the first route's text. One column stacks them. */
 }
 
+@media (max-width: 480px) {
+  .controlled-nodes-machine-actions.is-mobile.is-owner:has(.controlled-nodes-remote-desktop) .controlled-nodes-exec-toggle {
+    position: relative;
+    flex: 0 0 auto;
+    padding: 4px 6px;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-owner:has(.controlled-nodes-remote-desktop) .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+
 @media (max-width: 380px) {
   .controlled-nodes-kicker { font-size: 8px; letter-spacing: 0.12em; }
   .controlled-nodes-machines-header { align-items: flex-start; }
@@ -7813,13 +7829,24 @@ html.native-ios-mac .chat-dl-btn {
     max-width: none;
     padding: 4px 6px;
   }
-  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track) {
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track),
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-control-toggle > .controlled-nodes-compact-label {
     position: absolute;
     width: 1px;
     height: 1px;
     overflow: hidden;
     clip: rect(0 0 0 0);
     white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-control-toggle {
+    position: relative;
+    padding: 4px 6px !important;
+    gap: 3px;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-control-toggle::before {
+    content: '⚙';
+    font-size: 12px;
+    line-height: 1;
   }
   .controlled-nodes-machine-actions.is-mobile.is-participant,
   .controlled-nodes-machine-actions.is-mobile.is-viewer {

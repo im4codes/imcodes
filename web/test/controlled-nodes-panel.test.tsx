@@ -2659,4 +2659,46 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(execBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(controlBtn?.getAttribute('aria-label')).toBe('controlled_nodes.show_controls');
   });
+
+  it('moves Linux secondary manual install fallback into owner overflow menu while keeping primary install and sudo-required single manual entry on the card bar', async () => {
+    setViewportSize(390, 844);
+    machines = [
+      machine({
+        serverId: 'linux-auto',
+        displayName: 'Linux Auto+Manual',
+        os: 'linux',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY],
+      }),
+      machine({
+        serverId: 'linux-sudo',
+        displayName: 'Linux Sudo Manual',
+        os: 'linux',
+        online: true,
+        capabilities: [REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY],
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2));
+
+    const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
+    const autoActions = rows[0]!.querySelector('.controlled-nodes-machine-actions')!;
+    expect(autoActions.querySelector('.controlled-nodes-install-worker')?.getAttribute('aria-label'))
+      .toBe('remote_desktop.install_worker');
+    expect(autoActions.querySelector('.controlled-nodes-install-manual-btn')).toBeNull();
+
+    // Opening ⋯ exposes the Linux manual command fallback cleanly and opens the manual dialog.
+    fireEvent.click(autoActions.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    const manualMenuItem = rows[0]!.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-manual-btn') as HTMLButtonElement | null;
+    expect(manualMenuItem).not.toBeNull();
+    fireEvent.click(manualMenuItem!);
+    await waitFor(() => expect(container.querySelector('[data-testid="linux-desktop-manual-install-dialog"]')).not.toBeNull());
+
+    // Sudo-required Linux keeps its unique manual install entry on the card bar and does not duplicate it in ⋯.
+    const sudoActions = rows[1]!.querySelector('.controlled-nodes-machine-actions')!;
+    expect(sudoActions.querySelector('.controlled-nodes-install-worker')?.getAttribute('aria-label'))
+      .toBe('remote_desktop.linux_manual_command');
+    fireEvent.click(sudoActions.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    expect(rows[1]!.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-manual-btn')).toBeNull();
+  });
 });
