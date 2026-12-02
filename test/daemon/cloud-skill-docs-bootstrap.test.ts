@@ -3735,4 +3735,35 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       vi.useRealTimers();
     }
   });
+
+  it('returns null when forceRefresh HTTP 500 fails even if a valid same-epoch cache entry exists, while preserving non-forced valid cache', async () => {
+    vi.stubEnv('IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR', join(tempDir, 'epochs-force-fail'));
+    const makePayload = (id: string) => ({
+      docs: [{ id, name: `${id}.md`, folderId: null, folderPath: null, summary: `Summary ${id}`, aiIndexMode: 'pin', shared: false, updatedAt: 100 }],
+      foldedFolders: [], totalMatched: 1, truncated: false,
+    });
+    const creds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-force-fail', sessionName: 'deck_force_fail_sess' };
+    let callCount = 0;
+    const mockFetch = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) return Promise.resolve(new Response(JSON.stringify(makePayload('cdoc_valid_cached')), { status: 200 }));
+      return Promise.resolve(new Response(JSON.stringify({ error: 'boom' }), { status: 500 }));
+    });
+
+    const initial = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: mockFetch as unknown as typeof fetch });
+    expect(initial?.docs[0]?.id).toBe('cdoc_valid_cached');
+
+    // Explicit forceRefresh fails with HTTP 500 -> MUST fail closed (null), NOT return pre-existing cdoc_valid_cached
+    const forcedFail = await fetchCloudSkillDocsIndex(
+      { ...creds, fetchImpl: mockFetch as unknown as typeof fetch },
+      { forceRefresh: true },
+    );
+    expect(forcedFail).toBeNull();
+    expect(callCount).toBe(2);
+
+    // Non-forced hot cache hit still serves cdoc_valid_cached in 0 extra GETs
+    const nonForcedHit = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: mockFetch as unknown as typeof fetch });
+    expect(nonForcedHit?.docs[0]?.id).toBe('cdoc_valid_cached');
+    expect(callCount).toBe(2);
+  });
 });

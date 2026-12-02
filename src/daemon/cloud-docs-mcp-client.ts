@@ -82,6 +82,7 @@ interface ActiveSkillDocsSeqState {
 
 const cloudSkillDocsCache = new Map<string, CachedSkillDocsEntry>();
 const cloudSkillDocsInflight = new Map<string, Promise<CloudSkillDocIndexResponse | null>>();
+const cloudSkillDocsInflightSeq = new WeakMap<Promise<CloudSkillDocIndexResponse | null>, number>();
 const knownOwnerSkillDocsTargets = new Map<string, KnownOwnerSkillDocsTarget>();
 const cloudSkillDocsSeqState = new Map<string, ActiveSkillDocsSeqState>();
 let nextSkillDocsRequestSeq = 0;
@@ -463,6 +464,7 @@ export async function fetchCloudSkillDocsIndex(
         }
       }
     });
+    cloudSkillDocsInflightSeq.set(lookup, requestSeq);
     cloudSkillDocsInflight.set(inflightKey, lookup);
     return lookup;
   };
@@ -501,10 +503,13 @@ export async function fetchCloudSkillDocsIndex(
       }
       const seqState = cloudSkillDocsSeqState.get(inflightKey);
       const freshCached = cloudSkillDocsCache.get(cacheKey);
+      const waitedSeq = cloudSkillDocsInflightSeq.get(currentInflight);
       if (
-        freshCached
+        waitedSeq !== undefined
+        && freshCached
         && freshCached.epoch === startEpoch
         && freshCached.expiresAt > Date.now()
+        && freshCached.requestSeq > waitedSeq
         && (!seqState || freshCached.requestSeq === seqState.latestSeq)
       ) {
         return freshCached.value;
