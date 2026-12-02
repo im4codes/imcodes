@@ -76,11 +76,12 @@ export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 78_000;
  * The bound is intentionally tight so a new eager schema cannot quietly erase
  * the lazy-loading reduction. Adding `send_im_message` (the host-collision-safe
  * core alias sharing `send_message`'s schema, including required automatic-pool
- * execution identity) raises the measured dynamic bootstrap surface from ~24.7 KiB
- * to 28,564 bytes; keep tight reviewable headroom above that measured size.
+ * execution identity) raised the measured dynamic bootstrap surface to 28,564 bytes,
+ * and adding `pair_create` raises it to 32,543 bytes; keep tight reviewable headroom
+ * above that measured size (well under ~48 KB eager host caps).
  * Full-surface authored/raw dual accounting above remains unchanged.
  */
-export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 29_500;
+export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 34_000;
 
 export interface McpSurfaceRemoval {
   /** Dotted path of the containing object, for diagnosis when an assert fails. */

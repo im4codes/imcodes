@@ -184,10 +184,11 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
  * memory administration remain explicit-on-demand.
  */
 export const MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE: readonly string[] = Object.freeze([
-  // delegation + audit receipts
+  // delegation + pair creation + audit receipts
   MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS,
+  MEMORY_MCP_TOOL_NAMES.PAIR_CREATE,
   // Pair inspection/config (pair_list, pair_get, pair max-concurrency) stays
   // out of the always-active bootstrap: it would push the dynamic catalog
   // over MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES. It remains discoverable via
