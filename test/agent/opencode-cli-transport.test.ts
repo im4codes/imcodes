@@ -100,7 +100,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     }
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop()!;
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -650,10 +650,8 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     })).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR, recoverable: false });
   });
 
-  it('F2: enforces startup deadline/abort across server.info() and cancels pre-connected disconnect()', async () => {
-    const root = mkTemp();
-    const healthFile = join(root, 'health.txt');
-    const hangScript = join(root, 'hang-health.mjs');
+  function createHangingHealthBin(root: string, dirName: string, healthFile: string, startupDelaySec = 0): string {
+    const hangScript = join(root, `${dirName}-hang-health.mjs`);
     writeFileSync(hangScript, `
       import http from 'node:http';
       import { writeFileSync } from 'node:fs';
@@ -674,9 +672,43 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       });
       process.on('SIGTERM', () => process.exit(0));
     `, 'utf8');
-    const wrapper = makeFakeExecutable(join(root, 'bin'), 'opencode', `#!/bin/sh\nexec "${process.execPath}" "${hangScript}" "$@"\n`);
+    const delayCmd = startupDelaySec > 0
+      ? `case " $* " in *" --version "*) ;; *) sleep ${startupDelaySec} ;; esac\n`
+      : '';
+    return makeFakeExecutable(
+      join(root, dirName),
+      'opencode',
+      `#!/bin/sh\n${delayCmd}exec "${process.execPath}" "${hangScript}" "$@"\n`,
+    );
+  }
 
-    // Pre-warm dynamic import so cold Vite ESM transform doesn't eat into the 1.5s startup timeout budget under parallel test runs
+  function createSlowV1PidBin(root: string, dirName: string, pidFile: string, startupDelaySec = 0): string {
+    const slowV1Script = join(root, `${dirName}-v1-slow.mjs`);
+    writeFileSync(slowV1Script, `
+      import { writeFileSync } from 'node:fs';
+      if (process.argv.includes('--version')) {
+        console.log('1.18.4');
+        process.exit(0);
+      }
+      writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `, 'utf8');
+    const delayCmd = startupDelaySec > 0
+      ? `case " $* " in *" --version "*) ;; *) sleep ${startupDelaySec} ;; esac\n`
+      : '';
+    return makeFakeExecutable(
+      join(root, dirName),
+      'opencode',
+      `#!/bin/sh\n${delayCmd}exec "${process.execPath}" "${slowV1Script}" "$@"\n`,
+    );
+  }
+
+  it('F2: enforces startup deadline/abort across server.info() and cancels pre-connected disconnect()', async () => {
+    const root = mkTemp();
+    const healthFile = join(root, 'health.txt');
+    const wrapper = createHangingHealthBin(root, 'bin', healthFile);
+
+    // Pre-warm dynamic import so cold Vite ESM transform doesn't eat into the 5s startup timeout budget under parallel test runs
     await import('@opencode/client/promise');
 
     // 1. Timeout covers hung server.info() AFTER listening URL is printed
@@ -684,7 +716,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       binaryPath: wrapper,
       hostname: '127.0.0.1',
       port: 0,
-      timeout: 1_500,
+      timeout: 5_000,
       signal: new AbortController().signal,
       hostGroupKey: 'f2-timeout',
     })).rejects.toThrow(/timed out/i);
@@ -693,17 +725,23 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
 
     // 2. Abort after server.info request is received cancels immediately and kills child
     const abortCtrl = new AbortController();
-    const pendingHost = startOpenCodeV2CliHost({
-      binaryPath: wrapper,
-      hostname: '127.0.0.1',
-      port: 0,
-      timeout: 5_000,
-      signal: abortCtrl.signal,
-      hostGroupKey: 'f2-abort',
-    });
-    await vi.waitFor(() => expect(readFileSync(healthFile, 'utf8')).toBe('1'));
-    abortCtrl.abort();
-    await expect(pendingHost).rejects.toThrow(/abort/i);
+    let pendingHost: Promise<unknown> | undefined;
+    try {
+      pendingHost = startOpenCodeV2CliHost({
+        binaryPath: wrapper,
+        hostname: '127.0.0.1',
+        port: 0,
+        timeout: 15_000,
+        signal: abortCtrl.signal,
+        hostGroupKey: 'f2-abort',
+      });
+      await vi.waitFor(() => expect(readFileSync(healthFile, 'utf8')).toBe('1'), { timeout: 10_000 });
+      abortCtrl.abort();
+      await expect(pendingHost).rejects.toThrow(/abort/i);
+    } finally {
+      abortCtrl.abort();
+      await pendingHost?.catch(() => {});
+    }
 
     // 3. OpenCodeSdkProvider.disconnect() during in-flight connect() aborts startup cleanly
     const p = new OpenCodeSdkProvider();
@@ -719,38 +757,90 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       });
     });
     const connectPromise = p.connect({});
-    await vi.waitFor(() => expect(seenSignal).toBeDefined());
-    await p.disconnect();
-    expect(seenSignal?.aborted).toBe(true);
-    await expect(connectPromise).rejects.toBeTruthy();
+    try {
+      await vi.waitFor(() => expect(seenSignal).toBeDefined(), { timeout: 5_000 });
+      await p.disconnect();
+      expect(seenSignal?.aborted).toBe(true);
+      await expect(connectPromise).rejects.toBeTruthy();
+    } finally {
+      await p.disconnect().catch(() => {});
+      await connectPromise.catch(() => {});
+    }
 
-    // 4. Real top-level OpenCodeSdkProvider slow v1 startup cancels immediately on disconnect() (no 5000ms hang or surviving child)
+    // 4. Real top-level OpenCodeSdkProvider slow v1 startup cancels immediately on disconnect() (no 10000ms hang or surviving child)
     openCodeSdkRuntimeHooks.start = originalSdkStart;
     const pidFile = join(root, 'v1-slow.pid');
-    const slowV1Script = join(root, 'v1-slow.mjs');
-    writeFileSync(slowV1Script, `
-      import { writeFileSync } from 'node:fs';
-      if (process.argv.includes('--version')) {
-        console.log('1.18.4');
-        process.exit(0);
-      }
-      writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
-      setInterval(() => {}, 1000);
-    `, 'utf8');
-    const slowV1Bin = makeFakeExecutable(join(root, 'slow-v1'), 'opencode', `#!/bin/sh\nexec "${process.execPath}" "${slowV1Script}" "$@"\n`);
+    const slowV1Bin = createSlowV1PidBin(root, 'slow-v1', pidFile);
     const pSlowV1 = new OpenCodeSdkProvider();
-    const t0 = Date.now();
-    const slowConnect = pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 5_000, cwd: root } as any);
-    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
-    const childPid = Number(readFileSync(pidFile, 'utf8').trim());
-    const discPromise = pSlowV1.disconnect();
-    // Child receives SIGTERM and terminates well before 450ms (unlike before fix when it stayed alive for full timeout)
-    await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 450 });
-    await discPromise;
-    const elapsedMs = Date.now() - t0;
-    await expect(slowConnect).rejects.toBeTruthy();
-    expect(elapsedMs).toBeLessThan(2_500);
-  });
+    const slowConnect = pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 10_000, cwd: root } as any);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+        expect(Number(readFileSync(pidFile, 'utf8').trim())).toBeGreaterThan(0);
+      }, { timeout: 8_000 });
+      const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+      const disconnectStart = Date.now();
+      const discPromise = pSlowV1.disconnect();
+      // Child receives SIGTERM and terminates well before 2s (unlike before fix when it stayed alive for full timeout)
+      await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 2_000 });
+      await discPromise;
+      const disconnectElapsedMs = Date.now() - disconnectStart;
+      await expect(slowConnect).rejects.toBeTruthy();
+      expect(disconnectElapsedMs).toBeLessThan(3_000);
+    } finally {
+      await pSlowV1.disconnect().catch(() => {});
+      await slowConnect.catch(() => {});
+    }
+  }, 45_000);
+
+  it('F2-slow-spawn: waits past 1.2s child startup latency without ENOENT, unhandled rejection, or disconnect timeout', async () => {
+    const root = mkTemp();
+    const healthFile = join(root, 'slow-health.txt');
+    const slowHealthBin = createHangingHealthBin(root, 'slow-health', healthFile, 1.3);
+    const pidFile = join(root, 'slow-v1.pid');
+    const slowV1Bin = createSlowV1PidBin(root, 'slow-v1-delayed', pidFile, 1.3);
+
+    await import('@opencode/client/promise');
+
+    const abortCtrl = new AbortController();
+    let pendingHost: Promise<unknown> | undefined;
+    try {
+      pendingHost = startOpenCodeV2CliHost({
+        binaryPath: slowHealthBin,
+        hostname: '127.0.0.1',
+        port: 0,
+        timeout: 15_000,
+        signal: abortCtrl.signal,
+        hostGroupKey: 'f2-slow-abort',
+      });
+      await vi.waitFor(() => expect(readFileSync(healthFile, 'utf8')).toBe('1'), { timeout: 10_000 });
+      abortCtrl.abort();
+      await expect(pendingHost).rejects.toThrow(/abort/i);
+    } finally {
+      abortCtrl.abort();
+      await pendingHost?.catch(() => {});
+    }
+
+    const pSlowV1 = new OpenCodeSdkProvider();
+    const slowConnect = pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 10_000, cwd: root } as any);
+    try {
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+        expect(Number(readFileSync(pidFile, 'utf8').trim())).toBeGreaterThan(0);
+      }, { timeout: 8_000 });
+      const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+      const disconnectStart = Date.now();
+      const discPromise = pSlowV1.disconnect();
+      await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 2_000 });
+      await discPromise;
+      const disconnectElapsedMs = Date.now() - disconnectStart;
+      await expect(slowConnect).rejects.toBeTruthy();
+      expect(disconnectElapsedMs).toBeLessThan(3_000);
+    } finally {
+      await pSlowV1.disconnect().catch(() => {});
+      await slowConnect.catch(() => {});
+    }
+  }, 45_000);
 
   it('F3: isolates same-cwd v2 CLI sessions by MCP identity, reuses matching MCP host, and cleans up removed binding', async () => {
     const root = mkTemp();

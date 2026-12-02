@@ -74,6 +74,10 @@ vi.mock('../../src/daemon/session-resource-service.js', async (importOriginal) =
 
 import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
 import { getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
+import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
+import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
+import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-watcher.js';
+import { waitForSessionStoreSnapshotForTests } from '../../src/store/session-store.js';
 
 describe('process-mode claude-code & codex preset/model relaunch', () => {
   let stateDir: string;
@@ -100,10 +104,27 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
     ]);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    const sessionNames = new Set<string>([
+      'deck_proc_cc_brain',
+      'deck_proc_codex_brain',
+      ...storeMocks.records.keys(),
+    ]);
+    for (const name of sessionNames) {
+      stopJsonlWatching(name);
+      stopCodexWatching(name);
+      stopOpenCodeWatching(name);
+    }
+    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    for (const name of sessionNames) {
+      stopJsonlWatching(name);
+      stopCodexWatching(name);
+      stopOpenCodeWatching(name);
+    }
     invalidateCache();
     vi.unstubAllEnvs();
-    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it('claude-code process applies preset default m1, updates launch args/env/watcher cache for m2, and clears preset env/cache while keeping ccSessionId', async () => {

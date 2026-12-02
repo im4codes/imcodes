@@ -121,6 +121,10 @@ import {
   restartSession,
   stopProject,
 } from '../../src/agent/session-manager.js';
+import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
+import { stopWatching as stopJsonlWatching } from '../../src/daemon/jsonl-watcher.js';
+import { stopWatching as stopOpenCodeWatching } from '../../src/daemon/opencode-watcher.js';
+import { waitForSessionStoreSnapshotForTests } from '../../src/store/session-store.js';
 
 describe('shell history isolation & prompt-injection guard', () => {
   let stateDir: string;
@@ -133,9 +137,27 @@ describe('shell history isolation & prompt-injection guard', () => {
     vi.stubEnv('IMCODES_HOME', stateDir);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    const sessionNames = new Set<string>([
+      'deck_proj_sh1',
+      'deck_switch_proj_w1',
+      'deck_cc_to_codex_w1',
+      ...storeMocks.records.keys(),
+    ]);
+    for (const name of sessionNames) {
+      stopJsonlWatching(name);
+      stopCodexWatching(name);
+      stopOpenCodeWatching(name);
+    }
+    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    for (const name of sessionNames) {
+      stopJsonlWatching(name);
+      stopCodexWatching(name);
+      stopOpenCodeWatching(name);
+    }
     vi.unstubAllEnvs();
-    rmSync(stateDir, { recursive: true, force: true });
+    rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it('resolves distinct, path-confined HISTFILE paths only for POSIX shell sessions and shares resolveShellBin with ShellDriver', () => {
