@@ -112,32 +112,45 @@ import {
   sanitizeShellHistorySessionName,
   shellHistoryEnv,
 } from '../../src/agent/shell-history.js';
-vi.mock('../../src/daemon/jsonl-watcher.js', () => ({
-  reserveSessionFile: vi.fn(),
-  startWatching: vi.fn().mockResolvedValue(undefined),
-  startWatchingFile: vi.fn().mockResolvedValue(undefined),
-  stopWatching: vi.fn(),
-  isWatching: vi.fn(() => false),
-  findJsonlPathBySessionId: () => undefined,
-  ensureClaudeSessionFile: vi.fn().mockResolvedValue(undefined),
-  preClaimFile: vi.fn(),
-}));
+vi.mock('../../src/daemon/jsonl-watcher.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/jsonl-watcher.js')>();
+  return {
+    ...actual,
+    reserveSessionFile: vi.fn(),
+    startWatching: vi.fn().mockResolvedValue(undefined),
+    startWatchingFile: vi.fn().mockResolvedValue(undefined),
+    stopWatching: vi.fn(),
+    isWatching: vi.fn(() => false),
+    findJsonlPathBySessionId: () => undefined,
+    ensureClaudeSessionFile: vi.fn().mockResolvedValue(undefined),
+    preClaimFile: vi.fn(),
+  };
+});
 
-vi.mock('../../src/daemon/codex-watcher.js', () => ({
-  startWatching: vi.fn().mockResolvedValue(undefined),
-  startWatchingSpecificFile: vi.fn().mockResolvedValue(undefined),
-  stopWatching: vi.fn(),
-  isWatching: vi.fn(() => false),
-  findRolloutPathByUuid: vi.fn().mockResolvedValue(null),
-  isFileClaimedByOther: vi.fn(() => false),
-  startWatchingById: vi.fn().mockResolvedValue(undefined),
-}));
+vi.mock('../../src/daemon/codex-watcher.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/codex-watcher.js')>();
+  return {
+    ...actual,
+    startWatching: vi.fn().mockResolvedValue(undefined),
+    startWatchingSpecificFile: vi.fn().mockResolvedValue(undefined),
+    stopWatching: vi.fn(),
+    isWatching: vi.fn(() => false),
+    findRolloutPathByUuid: vi.fn().mockResolvedValue(null),
+    ensureSessionFile: vi.fn().mockResolvedValue(undefined),
+    isFileClaimedByOther: vi.fn(() => false),
+    startWatchingById: vi.fn().mockResolvedValue(undefined),
+  };
+});
 
-vi.mock('../../src/daemon/opencode-watcher.js', () => ({
-  startWatching: vi.fn().mockResolvedValue(undefined),
-  stopWatching: vi.fn(),
-  isWatching: vi.fn(() => false),
-}));
+vi.mock('../../src/daemon/opencode-watcher.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/opencode-watcher.js')>();
+  return {
+    ...actual,
+    startWatching: vi.fn().mockResolvedValue(undefined),
+    stopWatching: vi.fn(),
+    isWatching: vi.fn(() => false),
+  };
+});
 
 import { ClaudeCodeDriver } from '../../src/agent/drivers/claude-code.js';
 import { CodexDriver } from '../../src/agent/drivers/codex.js';
@@ -158,6 +171,7 @@ import { waitForSessionStoreSnapshotForTests } from '../../src/store/session-sto
 describe('shell history isolation & prompt-injection guard', () => {
   let stateDir: string;
   const pendingPostLaunches: Array<Promise<unknown>> = [];
+  const postLaunchSpies: Array<{ mockRestore: () => void }> = [];
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -166,24 +180,26 @@ describe('shell history isolation & prompt-injection guard', () => {
     tmuxMocks.sessionExists.mockResolvedValue(false);
     // Keep real postLaunch behavior intact (used by codex handoff test) while tracking completion deterministically for teardown.
     const origClaudePostLaunch = ClaudeCodeDriver.prototype.postLaunch;
-    vi.spyOn(ClaudeCodeDriver.prototype, 'postLaunch').mockImplementation(function (this: ClaudeCodeDriver, ...args) {
-      const p = origClaudePostLaunch.apply(this, args);
-      pendingPostLaunches.push(p);
-      return p;
-    });
     const origCodexPostLaunch = CodexDriver.prototype.postLaunch;
-    vi.spyOn(CodexDriver.prototype, 'postLaunch').mockImplementation(function (this: CodexDriver, ...args) {
-      const p = origCodexPostLaunch.apply(this, args);
-      pendingPostLaunches.push(p);
-      return p;
-    });
+    postLaunchSpies.push(
+      vi.spyOn(ClaudeCodeDriver.prototype, 'postLaunch').mockImplementation(function (this: ClaudeCodeDriver, ...args) {
+        const p = origClaudePostLaunch.apply(this, args);
+        pendingPostLaunches.push(p);
+        return p;
+      }),
+      vi.spyOn(CodexDriver.prototype, 'postLaunch').mockImplementation(function (this: CodexDriver, ...args) {
+        const p = origCodexPostLaunch.apply(this, args);
+        pendingPostLaunches.push(p);
+        return p;
+      }),
+    );
     stateDir = mkdtempSync(join(tmpdir(), 'imcodes-shell-hist-'));
     vi.stubEnv('IMCODES_HOME', stateDir);
   });
 
   afterEach(async () => {
-    // Allow any in-flight real postLaunch poll to observe an idle prompt immediately on teardown.
-    tmuxMocks.capturePane.mockResolvedValue(['❯ ']);
+    // Allow any in-flight real postLaunch poll (Claude '❯' or Codex '›') to observe an idle prompt immediately on teardown.
+    tmuxMocks.capturePane.mockResolvedValue(['› ', '❯ ']);
     await Promise.allSettled(pendingPostLaunches.splice(0));
     const sessionNames = new Set<string>([
       'deck_proj_sh1',
@@ -198,7 +214,7 @@ describe('shell history isolation & prompt-injection guard', () => {
     }
     await waitForSessionStoreSnapshotForTests().catch(() => undefined);
     await new Promise((resolve) => setImmediate(resolve));
-    vi.restoreAllMocks();
+    while (postLaunchSpies.length > 0) postLaunchSpies.pop()!.mockRestore();
     vi.unstubAllEnvs();
     rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
