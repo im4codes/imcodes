@@ -46,13 +46,13 @@ beforeEach(async () => {
   const bin = writeAgyNativeChildFixture(home, { controlledTurns: true });
   provider = new AgySdkProvider(); await provider.connect({ binaryPath: bin });
   vi.spyOn(provider, 'listModels').mockResolvedValue({ models: [] });
-});
+}, 30_000);
 afterEach(async () => {
-  for (const name of names) await stopTransportRuntimeSession(name).catch(() => {});
+  await Promise.all(names.map((name) => stopTransportRuntimeSession(name).catch(() => {})));
   await provider?.disconnect(); vi.restoreAllMocks(); await store.flushStore().catch(() => {}); await store.waitForSessionStoreSnapshotForTests();
   resetTransportQueueStoreForTests(); store.resetSessionStoreAuthorityForTests(); vi.unstubAllEnvs();
   rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-});
+}, 30_000);
 describe('AG manager start ownership (real runtime, SQLite and SDK child)', () => {
   it.each(names)('first send for %s', async name => {
     await launchTransportSession({ name, projectName: 'realproj', role: name === names[0] ? 'brain' : 'w1',

@@ -4894,14 +4894,15 @@ describe('direct file transfer v2 browser broker', () => {
       expect(dirSent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toBe(true);
 
       setServerR2RelayEnabled(false);
-      const { ws: noR2Ws, sent: noR2Sent } = createWs(directCapabilities);
+      const { ws: noR2Ws, sent: noR2Sent } = createWs(directCapabilities, 'terminal_failed');
       await expect(uploadFileWithDirectFallback({
         ws: noR2Ws,
         serverId: 'server-1',
         file: oversizedForHttp,
         preferRelay: true,
-      })).rejects.toThrow(); // wait: oversizedForHttp only tests Direct path attempted before any relay_size_limit! Let's check direct attempt via sent OR normal file!
+      })).rejects.toThrow();
       expect(noR2Sent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toBe(true);
+      expect(apiMocks.tryUploadR2File).not.toHaveBeenCalled();
       setServerR2RelayEnabled(true);
     } finally {
       vi.useRealTimers();
