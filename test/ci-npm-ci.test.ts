@@ -76,7 +76,9 @@ describe('scripts/ci-npm-ci.sh install environment contract', () => {
       // 1. Default CI invocation sets QODER_SKIP_DOWNLOAD=1 and CUDA skip.
       await execFileAsync(BASH_BIN!, [SCRIPT_PATH, workDir], { env: baseEnv });
       expect(readFileSync(capturePath, 'utf8')).toBe('QODER_SKIP_DOWNLOAD=1\nCUDA=skip\n');
-      expect(readFileSync(argsPath, 'utf8')).toContain('ci\n');
+      const capturedArgs = readFileSync(argsPath, 'utf8');
+      expect(capturedArgs).toContain('ci\n');
+      expect(capturedArgs).toContain('--legacy-peer-deps\n');
 
       // 2. Explicit caller overrides are preserved verbatim.
       await execFileAsync(BASH_BIN!, [SCRIPT_PATH, workDir], {

@@ -4894,6 +4894,8 @@ describe('direct file transfer v2 browser broker', () => {
       expect(dirSent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toBe(true);
 
       setServerR2RelayEnabled(false);
+      apiMocks.tryUploadR2File.mockReset();
+      apiMocks.uploadFile.mockReset();
       const { ws: noR2Ws, sent: noR2Sent } = createWs(directCapabilities, 'terminal_failed');
       await expect(uploadFileWithDirectFallback({
         ws: noR2Ws,
@@ -4901,8 +4903,9 @@ describe('direct file transfer v2 browser broker', () => {
         file: oversizedForHttp,
         preferRelay: true,
       })).rejects.toThrow();
-      expect(noR2Sent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT)).toBe(true);
+      expect(noR2Sent.some((m) => m.type === DIRECT_FILE_TRANSFER_MSG.OPERATION_INIT && m.size === oversizedForHttp.size)).toBe(true);
       expect(apiMocks.tryUploadR2File).not.toHaveBeenCalled();
+      expect(apiMocks.uploadFile).not.toHaveBeenCalled();
       setServerR2RelayEnabled(true);
     } finally {
       vi.useRealTimers();
