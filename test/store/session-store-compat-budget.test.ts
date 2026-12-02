@@ -36,10 +36,16 @@ beforeEach(async () => {
   await loadStore({ probe: false });
 });
 afterEach(async () => {
-  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-  resetSessionStoreAuthorityForTests();
-  vi.unstubAllEnvs(); vi.restoreAllMocks();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await waitForCompatExportForTests().catch(() => undefined);
+    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('sessions.json compatibility export budget', () => {

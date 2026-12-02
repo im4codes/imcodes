@@ -66,10 +66,16 @@ beforeEach(async () => {
   resetSessionBlobCachesForTests();
 });
 afterEach(async () => {
-  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-  resetSessionStoreAuthorityForTests();
-  vi.unstubAllEnvs();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await waitForCompatExportForTests().catch(() => undefined);
+    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('a large field is stored once, not once per record', () => {

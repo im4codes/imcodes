@@ -98,15 +98,18 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  setSessionDbFailAfterRowWritesForTests(null);
-  await waitForCompatExportForTests().catch(() => undefined);
-  await waitForCredentialBackupCleanupForTests().catch(() => undefined);
-  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-  resetSessionStoreAuthorityForTests();
-  vi.useRealTimers();
-  vi.unstubAllEnvs();
-  vi.restoreAllMocks();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    setSessionDbFailAfterRowWritesForTests(null);
+    await waitForCompatExportForTests().catch(() => undefined);
+    await waitForCredentialBackupCleanupForTests().catch(() => undefined);
+    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('hookCredential storage and sessions.json isolation', () => {

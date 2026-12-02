@@ -448,6 +448,11 @@ export function authorizeEmptySessionStoreWrite(): void {
 
 /** Test seam: return to the non-authoritative (consumer) default. */
 export function resetSessionStoreAuthorityForTests(): void {
+  if (writeTimer) {
+    clearTimeout(writeTimer);
+    writeTimer = null;
+  }
+  writeTimerPath = null;
   storeAuthoritative = false;
   storeWriteAuthority = null;
   storeLoaded = false;
