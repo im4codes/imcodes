@@ -64,6 +64,7 @@ interface CachedSkillDocsEntry {
   expiresAt: number;
   softRefreshAt: number;
   epoch: string;
+  requestSeq: number;
 }
 
 interface KnownOwnerSkillDocsTarget {
@@ -74,10 +75,15 @@ interface KnownOwnerSkillDocsTarget {
   actorHistoryIsolated: boolean;
 }
 
+interface ActiveSkillDocsSeqState {
+  latestSeq: number;
+  activeCount: number;
+}
+
 const cloudSkillDocsCache = new Map<string, CachedSkillDocsEntry>();
 const cloudSkillDocsInflight = new Map<string, Promise<CloudSkillDocIndexResponse | null>>();
 const knownOwnerSkillDocsTargets = new Map<string, KnownOwnerSkillDocsTarget>();
-const cloudSkillDocsLatestSeq = new Map<string, number>();
+const cloudSkillDocsSeqState = new Map<string, ActiveSkillDocsSeqState>();
 let nextSkillDocsRequestSeq = 0;
 let inProcessGlobalEpoch = 0;
 const inProcessServerEpochs = new Map<string, number>();
@@ -143,7 +149,7 @@ export function invalidateCloudSkillDocsIndexCache(serverId?: string): void {
     cloudSkillDocsCache.clear();
     cloudSkillDocsInflight.clear();
     knownOwnerSkillDocsTargets.clear();
-    cloudSkillDocsLatestSeq.clear();
+    cloudSkillDocsSeqState.clear();
   } else {
     inProcessServerEpochs.set(cleanServerId, (inProcessServerEpochs.get(cleanServerId) ?? 0) + 1);
     const marker = `::${cleanServerId}::`;
@@ -157,9 +163,9 @@ export function invalidateCloudSkillDocsIndexCache(serverId?: string): void {
         cloudSkillDocsInflight.delete(key);
       }
     }
-    for (const key of cloudSkillDocsLatestSeq.keys()) {
+    for (const key of cloudSkillDocsSeqState.keys()) {
       if (key.includes(marker)) {
-        cloudSkillDocsLatestSeq.delete(key);
+        cloudSkillDocsSeqState.delete(key);
       }
     }
   }
@@ -173,7 +179,7 @@ export function __clearCloudSkillDocsIndexCacheForTests(): void {
   cloudSkillDocsCache.clear();
   cloudSkillDocsInflight.clear();
   knownOwnerSkillDocsTargets.clear();
-  cloudSkillDocsLatestSeq.clear();
+  cloudSkillDocsSeqState.clear();
   nextSkillDocsRequestSeq = 0;
   inProcessGlobalEpoch = 0;
   inProcessServerEpochs.clear();
@@ -324,10 +330,14 @@ export async function fetchCloudSkillDocsIndex(
   if (!cleanServerUrl || !cleanServerId || !cleanToken) return null;
 
   const startedAt = Date.now();
+  const remainingTimeoutMs = (): number | undefined => {
+    if (typeof creds.timeoutMs !== 'number') return undefined;
+    return Math.max(0, creds.timeoutMs - (Date.now() - startedAt));
+  };
   const remainingCreds = (): CloudDocsHttpCredentials => {
-    if (typeof creds.timeoutMs !== 'number') return creds;
-    const elapsed = Date.now() - startedAt;
-    return { ...creds, timeoutMs: Math.max(50, creds.timeoutMs - elapsed) };
+    const remaining = remainingTimeoutMs();
+    if (remaining === undefined) return creds;
+    return { ...creds, timeoutMs: remaining };
   };
 
   const normalizeIndexResponse = (res: CloudSkillDocIndexResponse): CloudSkillDocIndexResponse => ({
@@ -376,7 +386,11 @@ export async function fetchCloudSkillDocsIndex(
     isBackgroundFetch: boolean,
   ): Promise<CloudSkillDocIndexResponse | null> => {
     const requestSeq = ++nextSkillDocsRequestSeq;
-    cloudSkillDocsLatestSeq.set(cacheKey, requestSeq);
+    const prevSeqState = cloudSkillDocsSeqState.get(inflightKey);
+    cloudSkillDocsSeqState.set(inflightKey, {
+      latestSeq: requestSeq,
+      activeCount: (prevSeqState?.activeCount ?? 0) + 1,
+    });
     const lookup = (async (): Promise<CloudSkillDocIndexResponse | null> => {
       try {
         const res = await cloudDocsRequest<CloudSkillDocIndexResponse>(
@@ -392,6 +406,8 @@ export async function fetchCloudSkillDocsIndex(
         const endEpoch = currentSkillDocsEpoch(cleanServerId);
         if (endEpoch !== startEpoch) {
           if (!isBackgroundFetch && !options._epochRetried && !fetchCreds.signal?.aborted) {
+            const retryBudget = remainingTimeoutMs();
+            if (retryBudget !== undefined && retryBudget <= 0) return null;
             return fetchCloudSkillDocsIndex(remainingCreds(), {
               forceRefresh: options.forceRefresh,
               _epochRetried: true,
@@ -399,11 +415,20 @@ export async function fetchCloudSkillDocsIndex(
           }
           return null;
         }
-        // Guard cache publication with monotonic request sequence so an older soft-refresh
-        // never overwrites a newer forced lookup that already completed in the same epoch.
-        if (cloudSkillDocsLatestSeq.get(cacheKey) !== requestSeq) {
+        // Guard cache publication & return with active sequence state so an older superseded lookup
+        // never overwrites newer cache or hands stale/expired data to callers.
+        const curSeq = cloudSkillDocsSeqState.get(inflightKey);
+        if (curSeq && curSeq.latestSeq !== requestSeq) {
           const latestCached = cloudSkillDocsCache.get(cacheKey);
-          return latestCached && latestCached.epoch === startEpoch ? latestCached.value : value;
+          if (
+            latestCached
+            && latestCached.epoch === startEpoch
+            && latestCached.expiresAt > Date.now()
+            && latestCached.requestSeq > requestSeq
+          ) {
+            return latestCached.value;
+          }
+          return null;
         }
         const storedAt = Date.now();
         cloudSkillDocsCache.set(cacheKey, {
@@ -411,6 +436,7 @@ export async function fetchCloudSkillDocsIndex(
           expiresAt: storedAt + CLOUD_SKILL_DOCS_CACHE_TTL_MS,
           softRefreshAt: storedAt + CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS,
           epoch: startEpoch,
+          requestSeq,
         });
         recordKnownOwnerSkillDocsTarget(cacheKey, {
           serverUrl: cleanServerUrl,
@@ -427,9 +453,73 @@ export async function fetchCloudSkillDocsIndex(
       if (cloudSkillDocsInflight.get(inflightKey) === lookup) {
         cloudSkillDocsInflight.delete(inflightKey);
       }
+      const curSeqState = cloudSkillDocsSeqState.get(inflightKey);
+      if (curSeqState) {
+        const remainingActive = curSeqState.activeCount - 1;
+        if (remainingActive <= 0) {
+          cloudSkillDocsSeqState.delete(inflightKey);
+        } else {
+          curSeqState.activeCount = remainingActive;
+        }
+      }
     });
     cloudSkillDocsInflight.set(inflightKey, lookup);
     return lookup;
+  };
+
+  const awaitInflightWithSupersession = async (
+    initialInflight: Promise<CloudSkillDocIndexResponse | null>,
+  ): Promise<CloudSkillDocIndexResponse | null> => {
+    let currentInflight: Promise<CloudSkillDocIndexResponse | null> | undefined = initialInflight;
+    const seen = new Set<Promise<CloudSkillDocIndexResponse | null>>();
+    while (currentInflight && !seen.has(currentInflight)) {
+      seen.add(currentInflight);
+      const waitBudget = remainingTimeoutMs();
+      if (waitBudget !== undefined && waitBudget <= 0) {
+        return null;
+      }
+      const awaited = await awaitInflightWithCallerBudget(currentInflight, {
+        timeoutMs: waitBudget,
+        signal: creds.signal,
+      });
+      if (awaited.timedOut || awaited.aborted) {
+        return null;
+      }
+      if (currentSkillDocsEpoch(cleanServerId) !== startEpoch) {
+        if (awaited.value !== null) {
+          return awaited.value;
+        }
+        if (options.background !== true && !options._epochRetried && !creds.signal?.aborted) {
+          const retryBudget = remainingTimeoutMs();
+          if (retryBudget !== undefined && retryBudget <= 0) return null;
+          return fetchCloudSkillDocsIndex(remainingCreds(), {
+            forceRefresh: options.forceRefresh,
+            _epochRetried: true,
+          });
+        }
+        return null;
+      }
+      const seqState = cloudSkillDocsSeqState.get(inflightKey);
+      const freshCached = cloudSkillDocsCache.get(cacheKey);
+      if (
+        freshCached
+        && freshCached.epoch === startEpoch
+        && freshCached.expiresAt > Date.now()
+        && (!seqState || freshCached.requestSeq === seqState.latestSeq)
+      ) {
+        return freshCached.value;
+      }
+      if (options.background === true) {
+        return awaited.value;
+      }
+      const nextInflight = cloudSkillDocsInflight.get(inflightKey);
+      if (nextInflight && !seen.has(nextInflight)) {
+        currentInflight = nextInflight;
+        continue;
+      }
+      return awaited.value;
+    }
+    return null;
   };
 
   if (!options.forceRefresh) {
@@ -444,27 +534,15 @@ export async function fetchCloudSkillDocsIndex(
     }
     const inflight = cloudSkillDocsInflight.get(inflightKey);
     if (inflight) {
-      const awaited = await awaitInflightWithCallerBudget(inflight, creds);
-      if (awaited.timedOut || awaited.aborted) {
-        return null;
-      }
-      if (
-        awaited.value === null
-        && options.background !== true
-        && !options._epochRetried
-        && !creds.signal?.aborted
-        && currentSkillDocsEpoch(cleanServerId) !== startEpoch
-      ) {
-        return fetchCloudSkillDocsIndex(remainingCreds(), {
-          forceRefresh: options.forceRefresh,
-          _epochRetried: true,
-        });
-      }
-      return awaited.value;
+      return awaitInflightWithSupersession(inflight);
     }
   }
 
-  return startSkillDocsFetch(creds, options.background === true);
+  const started = startSkillDocsFetch(creds, options.background === true);
+  if (options.background === true) {
+    return started;
+  }
+  return awaitInflightWithSupersession(started);
 }
 
 function identityTargetBindingKey(target: {

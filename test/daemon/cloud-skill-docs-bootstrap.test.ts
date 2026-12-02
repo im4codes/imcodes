@@ -3598,4 +3598,141 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       nowSpy.mockRestore();
     }
   });
+
+  it('never hands expired cache or stale superseded response to coalesced interactive callers when older lookup resolves before newer forced lookup', async () => {
+    vi.stubEnv('IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR', join(tempDir, 'epochs-superseded-first'));
+    vi.useFakeTimers();
+    const baseNow = 2_200_000_000_000;
+    vi.setSystemTime(baseNow);
+    const makePayload = (ids: string[]) => ({
+      docs: ids.map((id) => ({ id, name: `${id}.md`, folderId: null, folderPath: null, summary: `Summary ${id}`, aiIndexMode: 'pin', shared: false, updatedAt: 100 })),
+      foldedFolders: [], totalMatched: ids.length, truncated: false,
+    });
+    const creds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-superseded-first', sessionName: 'deck_superseded_sess' };
+
+    try {
+      // 1. Hard-expired cache boundary: soft refresh starts 1s before 30m hard expiry; expires; interactive joins; forced starts; soft finishes first -> forced empty wins
+      let resolveSoft1!: (res: Response) => void;
+      let resolveForced2!: (res: Response) => void;
+      let callCount = 0;
+      const raceFetch = vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) return Promise.resolve(new Response(JSON.stringify(makePayload(['cdoc_init'])), { status: 200 }));
+        if (callCount === 2) return new Promise<Response>((resolve) => { resolveSoft1 = resolve; });
+        return new Promise<Response>((resolve) => { resolveForced2 = resolve; });
+      });
+
+      const init = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: raceFetch as unknown as typeof fetch });
+      expect(init?.docs.map((d) => d.id)).toEqual(['cdoc_init']);
+
+      await vi.advanceTimersByTimeAsync(CLOUD_SKILL_DOCS_CACHE_TTL_MS - 1_000);
+      const preExpiryHit = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: raceFetch as unknown as typeof fetch });
+      expect(preExpiryHit?.docs.map((d) => d.id)).toEqual(['cdoc_init']);
+      expect(callCount).toBe(2);
+
+      // Cross 30m hard expiry: interactive caller misses expired cache and joins Lookup #1
+      await vi.advanceTimersByTimeAsync(2_000);
+      let interactiveDone = false;
+      const interactivePromise = fetchCloudSkillDocsIndex({
+        ...creds,
+        timeoutMs: 5_000,
+        fetchImpl: raceFetch as unknown as typeof fetch,
+      }).then((res) => {
+        interactiveDone = true;
+        return res;
+      });
+
+      const forcedPromise = fetchCloudSkillDocsIndex(
+        { ...creds, timeoutMs: 5_000, fetchImpl: raceFetch as unknown as typeof fetch },
+        { forceRefresh: true },
+      );
+      expect(callCount).toBe(3);
+
+      // Earlier soft refresh finishes FIRST with stale catalog -> interactive caller must NOT get cdoc_init or cdoc_soft_stale
+      resolveSoft1(new Response(JSON.stringify(makePayload(['cdoc_soft_stale'])), { status: 200 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(interactiveDone).toBe(false);
+
+      // Newer forced query finishes SECOND with empty catalog -> interactive caller receives empty catalog
+      resolveForced2(new Response(JSON.stringify(makePayload([])), { status: 200 }));
+      const [interactiveRes, forcedRes] = await Promise.all([interactivePromise, forcedPromise]);
+      expect(interactiveRes?.docs).toEqual([]);
+      expect(forcedRes?.docs).toEqual([]);
+
+      // 2. Empty cache after WS invalidation + superseded prewarm resolving first + newer forced returning 500 -> returns null (fail-closed)
+      let resolvePrewarm!: (res: Response) => void;
+      let resolveForcedErr!: (res: Response) => void;
+      let invCall = 0;
+      const invRaceFetch = vi.fn(() => {
+        invCall += 1;
+        if (invCall === 1) return new Promise<Response>((resolve) => { resolvePrewarm = resolve; });
+        return new Promise<Response>((resolve) => { resolveForcedErr = resolve; });
+      });
+
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      const prewarmPromise = prewarmCloudSkillDocsIndexCacheForServer('srv-1', {
+        ...creds,
+        fetchImpl: invRaceFetch as unknown as typeof fetch,
+      });
+      const coalescedPromise = fetchCloudSkillDocsIndex({
+        ...creds,
+        timeoutMs: 2_000,
+        fetchImpl: invRaceFetch as unknown as typeof fetch,
+      });
+      const forcedErrPromise = fetchCloudSkillDocsIndex(
+        { ...creds, timeoutMs: 2_000, fetchImpl: invRaceFetch as unknown as typeof fetch },
+        { forceRefresh: true },
+      );
+      expect(invCall).toBe(2);
+
+      // Earlier prewarm resolves first with stale docs while forced fails 500 -> must NOT return stale prewarm docs or populate cache
+      resolvePrewarm(new Response(JSON.stringify(makePayload(['cdoc_prewarm_stale'])), { status: 200 }));
+      await prewarmPromise;
+      resolveForcedErr(new Response(JSON.stringify({ error: 'boom' }), { status: 500 }));
+      await expect(forcedErrPromise).resolves.toBeNull();
+      await expect(coalescedPromise).resolves.toBeNull();
+
+      // 3. Budget expiry while waiting for superseding forced lookup still respects caller's 2s timeout
+      let resolvePrewarmBudget!: (res: Response) => void;
+      let resolveForcedSlow!: (res: Response) => void;
+      let budgetCall = 0;
+      const budgetRaceFetch = vi.fn(() => {
+        budgetCall += 1;
+        if (budgetCall === 1) return new Promise<Response>((resolve) => { resolvePrewarmBudget = resolve; });
+        return new Promise<Response>((resolve) => { resolveForcedSlow = resolve; });
+      });
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      const pwBudgetPromise = prewarmCloudSkillDocsIndexCacheForServer('srv-1', {
+        ...creds,
+        fetchImpl: budgetRaceFetch as unknown as typeof fetch,
+      });
+      let budgetCallerDone = false;
+      const budgetCallerPromise = fetchCloudSkillDocsIndex({
+        ...creds,
+        timeoutMs: 2_000,
+        fetchImpl: budgetRaceFetch as unknown as typeof fetch,
+      }).then((res) => {
+        budgetCallerDone = true;
+        return res;
+      });
+      const forcedSlowPromise = fetchCloudSkillDocsIndex(
+        { ...creds, timeoutMs: 10_000, fetchImpl: budgetRaceFetch as unknown as typeof fetch },
+        { forceRefresh: true },
+      );
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      resolvePrewarmBudget(new Response(JSON.stringify(makePayload(['cdoc_pw_old'])), { status: 200 }));
+      await pwBudgetPromise;
+      expect(budgetCallerDone).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(budgetCallerDone).toBe(true);
+      await expect(budgetCallerPromise).resolves.toBeNull();
+
+      resolveForcedSlow(new Response(JSON.stringify(makePayload(['cdoc_slow_new'])), { status: 200 }));
+      await expect(forcedSlowPromise).resolves.toMatchObject({ docs: [expect.objectContaining({ id: 'cdoc_slow_new' })] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
