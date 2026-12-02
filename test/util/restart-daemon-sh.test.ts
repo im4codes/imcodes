@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
+import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
@@ -85,8 +86,12 @@ describe('scripts/restart-daemon.sh', () => {
 describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch', () => {
   const fixtures: string[] = [];
   const blockedChildren = new Set<number>();
+  const servers: Server[] = [];
 
   afterEach(() => {
+    for (const srv of servers.splice(0)) {
+      try { srv.close(); } catch { /* already closed */ }
+    }
     for (const pid of blockedChildren) {
       try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
     }
@@ -94,7 +99,23 @@ describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch',
     for (const dir of fixtures.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  function fixture(options: { manager?: 'ok' | 'fail' | 'absent'; setsid?: boolean; reap?: boolean; failure?: string } = {}) {
+  async function createUnixSocket(sockPath: string): Promise<void> {
+    const srv = createServer();
+    servers.push(srv);
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(sockPath, () => resolve());
+    });
+  }
+
+  function fixture(options: {
+    manager?: 'ok' | 'fail' | 'absent';
+    setsid?: boolean;
+    reap?: boolean;
+    failure?: string;
+    systemdRuntimeDir?: string;
+    env?: Record<string, string>;
+  } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-restart-test-'));
     fixtures.push(dir);
     const root = join(dir, 'checkout with spaces');
@@ -105,6 +126,7 @@ describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch',
     const script = join(root, 'scripts/restart-daemon.sh');
     writeFileSync(script, readScript());
     const calls = join(dir, 'calls');
+    const envLog = join(dir, 'env.log');
     const queue = join(dir, 'queued.json');
     const pidFile = join(dir, 'child.pid');
     const log = join(temp, 'imcodes-restart-daemon.log');
@@ -114,12 +136,24 @@ describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch',
     writeBin('uname', '#!/bin/bash\necho Linux\n');
     writeBin('npm', '#!/bin/bash\nprintf "npm %s\\n" "$*" >>"$CALLS"\n');
     writeBin('node', '#!/bin/bash\ncat >/dev/null\necho manifest-stub >>"$CALLS"\n');
-    writeBin('systemctl', '#!/bin/bash\nprintf "systemctl %s\\n" "$*" >>"$CALLS"\n[[ "$*" != "$FAILURE" ]] || exit 7\n');
+    writeBin(
+      'systemctl',
+      '#!/bin/bash\n' +
+      'printf "systemctl %s\\n" "$*" >>"$CALLS"\n' +
+      '[[ -z "${ENV_LOG:-}" ]] || printf "systemctl xdg=%s dbus=%s\\n" "${XDG_RUNTIME_DIR:-<unset>}" "${DBUS_SESSION_BUS_ADDRESS:-<unset>}" >>"$ENV_LOG"\n' +
+      '[[ "$*" != "$FAILURE" ]] || exit 7\n',
+    );
     const manager = options.manager ?? 'ok';
     if (manager !== 'absent') writeBin('systemd-run', `#!${process.execPath}\n` + `
       const fs = require('fs');
       const args = process.argv.slice(2);
       fs.appendFileSync(process.env.CALLS, 'systemd-run ' + JSON.stringify(args) + '\\n');
+      if (process.env.ENV_LOG) {
+        fs.appendFileSync(
+          process.env.ENV_LOG,
+          'systemd-run xdg=' + (process.env.XDG_RUNTIME_DIR ?? '<unset>') + ' dbus=' + (process.env.DBUS_SESSION_BUS_ADDRESS ?? '<unset>') + '\\n',
+        );
+      }
       if (${JSON.stringify(manager)} === 'fail') process.exit(1);
       fs.writeFileSync(process.env.QUEUE, JSON.stringify(args.slice(args.indexOf('-c') - 1)));
     `);
@@ -130,11 +164,19 @@ describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch',
       ` : '#!/bin/bash\necho setsid >>"$CALLS"\nexec "$@"\n');
     }
     writeBin('nohup', '#!/bin/bash\necho nohup >>"$CALLS"\nexec "$@"\n');
-    const env = {
-      HOME: home, TMPDIR: temp, PATH: bin, CALLS: calls, QUEUE: queue,
-      PID_FILE: pidFile, FAILURE: options.failure ?? '',
+    const env: Record<string, string> = {
+      HOME: home,
+      TMPDIR: temp,
+      PATH: bin,
+      CALLS: calls,
+      ENV_LOG: envLog,
+      QUEUE: queue,
+      PID_FILE: pidFile,
+      FAILURE: options.failure ?? '',
+      IMCODES_SYSTEMD_USER_RUNTIME_DIR: options.systemdRuntimeDir ?? join(dir, 'absent-systemd-runtime'),
+      ...(options.env ?? {}),
     };
-    return { root, home, script, calls, queue, pidFile, log, env };
+    return { dir, root, home, script, calls, envLog, queue, pidFile, log, env };
   }
 
   const read = (path: string) => existsSync(path) ? readFileSync(path, 'utf8') : '';
@@ -203,6 +245,86 @@ describe.skipIf(process.platform !== 'linux')('isolated Linux restart dispatch',
     expect(read(fixed.log)).toContain('(status=0)');
     expect(read(fixed.calls)).toContain('systemctl --user restart imcodes');
   });
+
+  it('overrides foreign XFCE/dbus-launch DBUS_SESSION_BUS_ADDRESS to the real user runtime bus for systemd-run and setsid fallback', async () => {
+    const rtDir = mkdtempSync(join(tmpdir(), 'imcodes-rt-'));
+    fixtures.push(rtDir);
+    await createUnixSocket(join(rtDir, 'bus'));
+
+    const expectedDbus = `unix:path=${rtDir}/bus`;
+    const foreignEnv = {
+      XDG_RUNTIME_DIR: '/tmp/stale-xdg-runtime',
+      DBUS_SESSION_BUS_ADDRESS: 'unix:abstract=/tmp/dbus-xfce-isolated',
+    };
+
+    const viaSystemdRun = fixture({ systemdRuntimeDir: rtDir, env: foreignEnv });
+    const okRes = await run(viaSystemdRun);
+    expect(okRes.stdout).toContain('Restart dispatched via user systemd unit');
+    const managerArgs = JSON.parse(read(viaSystemdRun.calls).split('systemd-run ')[1].trim()) as string[];
+    expect(managerArgs).toEqual(expect.arrayContaining([
+      `--setenv=PATH=${viaSystemdRun.env.PATH}`,
+      `--setenv=XDG_RUNTIME_DIR=${rtDir}`,
+      `--setenv=DBUS_SESSION_BUS_ADDRESS=${expectedDbus}`,
+    ]));
+    expect(read(viaSystemdRun.envLog)).toBe(`systemd-run xdg=${rtDir} dbus=${expectedDbus}\n`);
+
+    const viaFallback = fixture({ manager: 'fail', setsid: true, systemdRuntimeDir: rtDir, env: foreignEnv });
+    await run(viaFallback);
+    await vi.waitFor(() => expect(read(viaFallback.log)).toContain('(status=0)'));
+    expect(read(viaFallback.envLog)).toBe(
+      `systemd-run xdg=${rtDir} dbus=${expectedDbus}\n` +
+      `systemctl xdg=${rtDir} dbus=${expectedDbus}\n` +
+      `systemctl xdg=${rtDir} dbus=${expectedDbus}\n`,
+    );
+  });
+
+  it('unsets foreign DBUS_SESSION_BUS_ADDRESS when only systemd/private socket exists', async () => {
+    const rtDir = mkdtempSync(join(tmpdir(), 'imcodes-rt-priv-'));
+    fixtures.push(rtDir);
+    mkdirSync(join(rtDir, 'systemd'), { recursive: true });
+    await createUnixSocket(join(rtDir, 'systemd', 'private'));
+
+    const f = fixture({
+      manager: 'fail',
+      setsid: true,
+      systemdRuntimeDir: rtDir,
+      env: { DBUS_SESSION_BUS_ADDRESS: 'unix:abstract=/tmp/dbus-xfce-isolated' },
+    });
+    await run(f);
+    await vi.waitFor(() => expect(read(f.log)).toContain('(status=0)'));
+    const managerArgs = JSON.parse(read(f.calls).split('systemd-run ')[1].split('\n')[0].trim()) as string[];
+    expect(managerArgs).toContain(`--setenv=XDG_RUNTIME_DIR=${rtDir}`);
+    expect(managerArgs.some((arg) => arg.startsWith('--setenv=DBUS_SESSION_BUS_ADDRESS='))).toBe(false);
+    expect(read(f.envLog)).toBe(
+      `systemd-run xdg=${rtDir} dbus=<unset>\n` +
+      `systemctl xdg=${rtDir} dbus=<unset>\n` +
+      `systemctl xdg=${rtDir} dbus=<unset>\n`,
+    );
+  });
+
+  it('preserves an already-valid XDG_RUNTIME_DIR and matching DBUS_SESSION_BUS_ADDRESS', async () => {
+    const customRt = mkdtempSync(join(tmpdir(), 'imcodes-rt-custom-'));
+    const defaultRt = mkdtempSync(join(tmpdir(), 'imcodes-rt-default-'));
+    fixtures.push(customRt, defaultRt);
+    await createUnixSocket(join(customRt, 'bus'));
+    await createUnixSocket(join(defaultRt, 'bus'));
+
+    const customDbus = `unix:path=${customRt}/bus`;
+    const f = fixture({
+      systemdRuntimeDir: defaultRt,
+      env: {
+        XDG_RUNTIME_DIR: customRt,
+        DBUS_SESSION_BUS_ADDRESS: customDbus,
+      },
+    });
+    await run(f);
+    const managerArgs = JSON.parse(read(f.calls).split('systemd-run ')[1].trim()) as string[];
+    expect(managerArgs).toEqual(expect.arrayContaining([
+      `--setenv=XDG_RUNTIME_DIR=${customRt}`,
+      `--setenv=DBUS_SESSION_BUS_ADDRESS=${customDbus}`,
+    ]));
+    expect(read(f.envLog)).toBe(`systemd-run xdg=${customRt} dbus=${customDbus}\n`);
+  });
 });
 
 describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')('lockfile-safe dependency installation across runs', () => {
@@ -242,7 +364,13 @@ describe.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')('
       }
       process.stdin.resume();
     `);
-    const env = { HOME: home, TMPDIR: temp, PATH: bin, CALLS: calls };
+    const env = {
+      HOME: home,
+      TMPDIR: temp,
+      PATH: bin,
+      CALLS: calls,
+      IMCODES_SYSTEMD_USER_RUNTIME_DIR: join(dir, 'absent-systemd-runtime'),
+    };
     return { root, script, calls, env };
   }
 

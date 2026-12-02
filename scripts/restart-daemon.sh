@@ -80,6 +80,27 @@ console.log(`Build manifest verified (${localManifest.buildId}) against ${linked
 NODE
 
 if [[ "$(uname -s)" == "Linux" ]]; then
+  SYSTEMD_RUN_SETENV=(--setenv="PATH=$PATH")
+  # Desktop/XFCE/VNC/tmux/SSH shells often set DBUS_SESSION_BUS_ADDRESS to an
+  # isolated dbus-launch bus that does not host org.freedesktop.systemd1. Point
+  # systemd-analyze, systemd-run, and fallback systemctl at the real user bus.
+  DEFAULT_XRD="${IMCODES_SYSTEMD_USER_RUNTIME_DIR:-/run/user/${EUID:-$(id -u 2>/dev/null || true)}}"
+  if [[ "$DEFAULT_XRD" != "/" ]]; then
+    DEFAULT_XRD="${DEFAULT_XRD%/}"
+  fi
+  if [[ -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR%/}/bus" && "${DBUS_SESSION_BUS_ADDRESS:-}" == "unix:path=${XDG_RUNTIME_DIR%/}/bus" ]]; then
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR%/}"
+    SYSTEMD_RUN_SETENV+=(--setenv="XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" --setenv="DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
+  elif [[ -n "$DEFAULT_XRD" && -S "$DEFAULT_XRD/bus" ]]; then
+    export XDG_RUNTIME_DIR="$DEFAULT_XRD"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$DEFAULT_XRD/bus"
+    SYSTEMD_RUN_SETENV+=(--setenv="XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" --setenv="DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS")
+  elif [[ -n "$DEFAULT_XRD" && -S "$DEFAULT_XRD/systemd/private" ]]; then
+    export XDG_RUNTIME_DIR="$DEFAULT_XRD"
+    unset DBUS_SESSION_BUS_ADDRESS
+    SYSTEMD_RUN_SETENV+=(--setenv="XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+  fi
+
   USER_SERVICE="$HOME/.config/systemd/user/imcodes.service"
   if [[ -f "$USER_SERVICE" ]]; then
     LOCAL_EXEC="ExecStart=$PROJECT_ROOT/bin/imcodes-launch.sh start --foreground"
@@ -141,7 +162,7 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   # do not --wait for restart, which may stop the very daemon running this tool.
   if command -v systemd-run >/dev/null 2>&1 && \
     systemd-run --user --unit="$RESTART_UNIT" --collect --quiet \
-      --property=Type=exec --setenv="PATH=$PATH" \
+      --property=Type=exec "${SYSTEMD_RUN_SETENV[@]}" \
       "$BASH" -c "$LINUX_RESTART" imcodes-restart "$LOG" >>"$LOG" 2>&1; then
     echo "Restart dispatched via user systemd unit $RESTART_UNIT. Logs: $LOG"
     exit 0
