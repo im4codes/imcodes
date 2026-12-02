@@ -15,6 +15,7 @@ import {
   setSessionStoreBackupIntervalMsForTests,
   setSessionStoreSweepSliceMsForTests,
   upsertSession,
+  waitForCompatExportForTests,
   waitForSessionStoreSnapshotForTests,
   type SessionRecord,
 } from '../../src/store/session-store.js';
@@ -76,9 +77,12 @@ beforeEach(async () => {
 afterEach(async () => {
   setSessionStoreBackupIntervalMsForTests(undefined);
   setSessionStoreSweepSliceMsForTests(undefined);
+  await flushStore().catch(() => {});
+  await waitForCompatExportForTests().catch(() => {});
+  await waitForSessionStoreSnapshotForTests().catch(() => {});
   resetSessionStoreAuthorityForTests();
   vi.unstubAllEnvs();
-  await rm(home, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
 describe('session-store ownership and recovery', () => {
