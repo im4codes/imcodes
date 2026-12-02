@@ -4616,7 +4616,12 @@
     "upgrade_status_upgrading": "Updating…",
     "upgrade_status_deferred": "Update deferred until idle",
     "upgrade_status_failed": "Update failed",
-    "upgrade_retry_failed": "Could not retry update."
+    "upgrade_retry_failed": "Could not retry update.",
+    "search_placeholder": "Search by name, Node ID, OS, or group…",
+    "search_clear": "Clear search",
+    "filter_all": "All",
+    "filter_online": "Online only",
+    "no_matching_machines": "No matching devices."
   },
   "peerAuditQuick": {
     "iconLabel": "Peer audit",

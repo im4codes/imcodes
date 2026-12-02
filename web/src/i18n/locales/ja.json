@@ -4616,7 +4616,12 @@
     "upgrade_status_upgrading": "更新中…",
     "upgrade_status_deferred": "アイドル時まで延期",
     "upgrade_status_failed": "更新失敗",
-    "upgrade_retry_failed": "更新を再試行できません。"
+    "upgrade_retry_failed": "更新を再試行できません。",
+    "search_placeholder": "名前・ノード ID・OS・グループで検索…",
+    "search_clear": "検索をクリア",
+    "filter_all": "すべて",
+    "filter_online": "オンラインのみ",
+    "no_matching_machines": "一致するデバイスがありません。"
   },
   "peerAuditQuick": {
     "iconLabel": "ピア監査",

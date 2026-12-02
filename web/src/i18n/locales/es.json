@@ -4616,7 +4616,12 @@
     "upgrade_status_upgrading": "Actualizando…",
     "upgrade_status_deferred": "Pospuesta hasta estar inactivo",
     "upgrade_status_failed": "Actualización fallida",
-    "upgrade_retry_failed": "No se pudo reintentar."
+    "upgrade_retry_failed": "No se pudo reintentar.",
+    "search_placeholder": "Buscar por nombre, ID de nodo, SO o grupo…",
+    "search_clear": "Limpiar búsqueda",
+    "filter_all": "Todos",
+    "filter_online": "Solo en línea",
+    "no_matching_machines": "No hay dispositivos que coincidan."
   },
   "peerAuditQuick": {
     "iconLabel": "Auditoría de pares",

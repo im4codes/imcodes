@@ -217,6 +217,8 @@ export function ControlledNodesPanel({
   const [mobileActions, setMobileActions] = useState(
     () => typeof window !== 'undefined' && window.innerWidth <= CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH,
   );
+  const [searchQuery, setSearchQuery] = useState('');
+  const [onlineOnly, setOnlineOnly] = useState(false);
   const [expandedServerId, setExpandedServerId] = useState<string | null>(null);
   const [upgradeStatusByServerId, setUpgradeStatusByServerId] = useState<Record<string, Awaited<ReturnType<typeof getMachineUpgradeStatus>>>>({});
   const [upgradeResultByServerId, setUpgradeResultByServerId] = useState<Record<string, string | undefined>>({});
@@ -260,6 +262,7 @@ export function ControlledNodesPanel({
   }, [remoteDesktopManager]);
 
   useEffect(() => {
+    if (machines.length === 0) return undefined;
     let active = true;
     const requests = machines.map(async (machine) => {
       try {
@@ -270,13 +273,15 @@ export function ControlledNodesPanel({
     });
     void Promise.all(requests).then((results) => {
       if (!active) return;
+      const valid = results.filter((result): result is NonNullable<typeof result> => result !== null);
+      if (valid.length === 0) return;
       setUpgradeStatusByServerId((current) => {
         const next = { ...current };
-        for (const result of results) if (result) next[result[0]] = result[1];
+        for (const [id, status] of valid) next[id] = status;
         return next;
       });
     });
-    return () => { active = false; }
+    return () => { active = false; };
   }, [machines]);
 
 
@@ -297,6 +302,7 @@ export function ControlledNodesPanel({
     setLocalGuestConnect({ publicNodeId: device.publicNodeId });
   };
   const [mobileActionMenuServerId, setMobileActionMenuServerId] = useState<string | null>(null);
+  const [actionMenuUpward, setActionMenuUpward] = useState(false);
   const mobileActionMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const mobileActionMenuPanelRef = useRef<HTMLDivElement | null>(null);
   const presenceMountedRef = useRef(true);
@@ -339,7 +345,6 @@ export function ControlledNodesPanel({
     const updateMobileActions = (): void => {
       const nextMobileActions = window.innerWidth <= CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH;
       setMobileActions(nextMobileActions);
-      if (!nextMobileActions) setMobileActionMenuServerId(null);
     };
     window.addEventListener('resize', updateMobileActions);
     return () => window.removeEventListener('resize', updateMobileActions);
@@ -347,7 +352,29 @@ export function ControlledNodesPanel({
 
   const closeMobileActionMenu = useCallback((restoreFocus = false): void => {
     setMobileActionMenuServerId(null);
+    setActionMenuUpward(false);
+    setAutoUnlockServerId(null);
+    setAutoUnlockValue('');
     if (restoreFocus) mobileActionMenuTriggerRef.current?.focus();
+  }, []);
+
+  const toggleActionMenu = useCallback((serverId: string, trigger: HTMLButtonElement): void => {
+    setMobileActionMenuServerId((current) => {
+      if (current === serverId) {
+        setActionMenuUpward(false);
+        setAutoUnlockServerId(null);
+        setAutoUnlockValue('');
+        return null;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 768;
+      const spaceBelow = viewportHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      setActionMenuUpward(spaceBelow < 280 && spaceAbove > spaceBelow);
+      setAutoUnlockServerId(null);
+      setAutoUnlockValue('');
+      return serverId;
+    });
   }, []);
 
   useEffect(() => {
@@ -708,6 +735,7 @@ export function ControlledNodesPanel({
       setAutoUnlockValue('');
     }
     setAutoUnlockServerId(null);
+    closeMobileActionMenu();
     await refreshPresence();
     setBusyServerId(null);
   };
@@ -772,6 +800,21 @@ export function ControlledNodesPanel({
   const machineTeams = machineGroupsOf(machines);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   const visibleMachines = machinesInGroup(machines, machineGroup);
+  const filteredMachines = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return visibleMachines.filter((machine) => {
+      if (onlineOnly && !machine.online) return false;
+      if (!query) return true;
+      return (
+        machine.displayName.toLowerCase().includes(query)
+        || (machine.nodeId ?? '').toLowerCase().includes(query)
+        || (machine.os ?? '').toLowerCase().includes(query)
+        || (machine.daemonVersion ?? '').toLowerCase().includes(query)
+        || (machine.teamNames ?? []).some((name) => name.toLowerCase().includes(query))
+      );
+    });
+  }, [onlineOnly, searchQuery, visibleMachines]);
+  const hasActiveFilter = searchQuery.trim().length > 0 || onlineOnly;
   const serverUpgradeSnapshots = useMemo(() => {
     const out: Record<string, { status?: string | null; updatedAt?: number | null }> = {};
     for (const [id, entry] of Object.entries(upgradeStatusByServerId)) {
@@ -887,16 +930,6 @@ export function ControlledNodesPanel({
           <button
             type="button"
             class="controlled-nodes-install-manual-btn"
-            style={{
-              padding: '6px 8px',
-              minHeight: '34px',
-              fontSize: '12px',
-              background: 'transparent',
-              border: '1px dashed rgb(94 165 214 / 26%)',
-              borderRadius: '9px',
-              color: '#94a3b8',
-              cursor: 'pointer',
-            }}
             title={t('remote_desktop.linux_manual_command')}
             onClick={() => {
               if (inMobileMenu) closeMobileActionMenu();
@@ -951,136 +984,169 @@ export function ControlledNodesPanel({
     );
   };
 
-  const renderManagementActions = (machine: MachineListItem, inMobileMenu: boolean) => {
-    const closeAfterAction = (): void => {
-      if (inMobileMenu) closeMobileActionMenu();
-    };
+  const renderExecControl = (machine: MachineListItem, inMenu: boolean) => {
+    if (machineAccessRole(machine) === 'owner') {
+      return (
+        <button
+          type="button"
+          class={`controlled-nodes-exec-toggle ${machine.execEnabled ? 'is-enabled' : 'is-disabled'}`}
+          disabled={busyServerId === machine.serverId}
+          aria-pressed={machine.execEnabled}
+          onClick={() => {
+            if (inMenu) closeMobileActionMenu();
+            void onToggleExec(machine.serverId, !machine.execEnabled);
+          }}
+        >
+          <span class="controlled-nodes-toggle-track" aria-hidden="true"><i /></span>
+          <span>{machine.execEnabled ? t('controlled_nodes.exec_on') : t('controlled_nodes.exec_off')}</span>
+        </button>
+      );
+    }
+    if (inMenu) return null;
+    return (
+      <span class="controlled-nodes-muted controlled-nodes-role-status">
+        {machineAccessRole(machine) === 'participant'
+          ? (machine.execEnabled ? t('controlled_nodes.exec_on') : t('controlled_nodes.exec_off'))
+          : t('controlled_nodes.share.view_only')}
+      </span>
+    );
+  };
+
+  const renderOverflowMenuItems = (machine: MachineListItem) => {
+    const role = machineAccessRole(machine);
     const renameAction = (
       <button
         type="button"
-        class="controlled-nodes-rename"
+        class="controlled-nodes-rename controlled-nodes-menu-item"
         disabled={busyServerId === machine.serverId || editingServerId === machine.serverId}
         title={t('common.rename')}
         onClick={() => {
-          closeAfterAction();
+          closeMobileActionMenu();
           startRename(machine.serverId, machine.displayName);
         }}
-      ><span aria-hidden="true">✎</span><span class="controlled-nodes-mobile-action-label">{t('common.rename')}</span></button>
+      >
+        <span class="controlled-nodes-menu-icon" aria-hidden="true">✎</span>
+        <span class="controlled-nodes-mobile-action-label">{t('common.rename')}</span>
+      </button>
     );
+    if (role !== 'owner') {
+      return (
+        <>
+          {mobileActions && renderUpgradeAction(machine, true)}
+          {role === 'participant' && machine.canRename === true && renameAction}
+        </>
+      );
+    }
     return (
       <>
-        {machineAccessRole(machine) === 'owner' ? (
-          <>
-            <button
-              type="button"
-              class="share-revoke-btn controlled-nodes-share"
-              disabled={busyServerId === machine.serverId}
-              onClick={() => {
-                closeAfterAction();
-                setSharingMachineSection('account');
-                setSharingMachine(machine);
-              }}
-            >
-              {t('share.menu.shareTab')}
-            </button>
-            {machine.remoteDesktopHostId && <button
-              type="button"
-              class="controlled-nodes-share"
-              disabled={busyServerId === machine.serverId}
-              onClick={() => {
-                closeAfterAction();
-                setSharingMachineSection('remote-desktop');
-                setSharingMachine(machine);
-              }}
-            >{t('remote_desktop.access_password')}</button>}
-            {renameAction}
-            <button
-              type="button"
-              class={`controlled-nodes-exec-toggle ${machine.execEnabled ? 'is-enabled' : 'is-disabled'}`}
-              disabled={busyServerId === machine.serverId}
-              aria-pressed={machine.execEnabled}
-              onClick={() => {
-                closeAfterAction();
-                void onToggleExec(machine.serverId, !machine.execEnabled);
-              }}
-            >
-              <span class="controlled-nodes-toggle-track" aria-hidden="true"><i /></span>
-              <span>{machine.execEnabled ? t('controlled_nodes.exec_on') : t('controlled_nodes.exec_off')}</span>
-            </button>
-            {!inMobileMenu && !canConfigureAutoUnlock(machine)
-              && <span class="controlled-nodes-action-slot" aria-hidden="true" />}
-            {canConfigureAutoUnlock(machine) && (autoUnlockServerId === machine.serverId ? (
-              <form
-                class="controlled-nodes-auto-unlock-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (autoUnlockValue) void submitAutoUnlock(machine.serverId, autoUnlockValue);
-                }}
-              >
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={autoUnlockValue}
-                  // The placeholder names the OS whose sign-in password this
-                  // actually wants -- it defaulted to "Windows ..." even for
-                  // a macOS machine's own account password, which risks the
-                  // operator saving the wrong secret from confusion about
-                  // what is even being asked for here.
-                  placeholder={t(machine.os === CONTROLLED_NODE_OS_MAC
-                    ? 'controlled_nodes.auto_unlock_placeholder_mac'
-                    : 'controlled_nodes.auto_unlock_placeholder')}
-                  aria-label={t(machine.os === CONTROLLED_NODE_OS_MAC
-                    ? 'controlled_nodes.auto_unlock_placeholder_mac'
-                    : 'controlled_nodes.auto_unlock_placeholder')}
-                  onInput={(event) => setAutoUnlockValue((event.target as HTMLInputElement).value)}
-                />
-                <button type="submit" disabled={!autoUnlockValue || busyServerId === machine.serverId}>
-                  {t('common.save')}
-                </button>
-                <button type="button" onClick={cancelAutoUnlock}>{t('common.cancel')}</button>
-              </form>
-            ) : (
-              <button
-                type="button"
-                class="controlled-nodes-auto-unlock"
-                disabled={busyServerId === machine.serverId}
-                title={t('controlled_nodes.auto_unlock_hint')}
-                onClick={() => {
-                  if (machine.autoUnlockConfigured) {
-                    closeAfterAction();
-                    void submitAutoUnlock(machine.serverId, null);
-                  } else {
-                    startAutoUnlock(machine.serverId);
-                  }
-                }}
-              >
-                {machine.autoUnlockConfigured
-                  ? t('controlled_nodes.auto_unlock_clear')
-                  : t('controlled_nodes.auto_unlock_set')}
-              </button>
-            ))}
-            <button
-              type="button"
-              class="controlled-nodes-revoke"
-              disabled={busyServerId === machine.serverId}
-              onClick={() => {
-                closeAfterAction();
-                void onRevoke(machine.serverId);
-              }}
-            >
-              <span aria-hidden="true">×</span> {t('controlled_nodes.revoke')}
-            </button>
-          </>
-        ) : (
-          <span class="controlled-nodes-muted">
-            {machineAccessRole(machine) === 'participant'
-              ? (machine.execEnabled ? t('controlled_nodes.exec_on') : t('controlled_nodes.exec_off'))
-              : t('controlled_nodes.share.view_only')}
-          </span>
+        {mobileActions && renderInstallAction(machine, true)}
+        {mobileActions && renderUpgradeAction(machine, true)}
+        {mobileActions && renderExecControl(machine, true)}
+        {renameAction}
+        <button
+          type="button"
+          class="share-revoke-btn controlled-nodes-share controlled-nodes-menu-item"
+          disabled={busyServerId === machine.serverId}
+          onClick={() => {
+            closeMobileActionMenu();
+            setSharingMachineSection('account');
+            setSharingMachine(machine);
+          }}
+        >
+          <span class="controlled-nodes-menu-icon" aria-hidden="true">⇄</span>
+          <span>{t('share.menu.shareTab')}</span>
+        </button>
+        {machine.remoteDesktopHostId && (
+          <button
+            type="button"
+            class="controlled-nodes-share controlled-nodes-menu-item"
+            disabled={busyServerId === machine.serverId}
+            onClick={() => {
+              closeMobileActionMenu();
+              setSharingMachineSection('remote-desktop');
+              setSharingMachine(machine);
+            }}
+          >
+            <span class="controlled-nodes-menu-icon" aria-hidden="true">🔑</span>
+            <span>{t('remote_desktop.access_password')}</span>
+          </button>
         )}
-        {machineAccessRole(machine) === 'participant' && machine.canRename === true && renameAction}
+        {canConfigureAutoUnlock(machine) && (autoUnlockServerId === machine.serverId ? (
+          <form
+            class="controlled-nodes-auto-unlock-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (autoUnlockValue) void submitAutoUnlock(machine.serverId, autoUnlockValue);
+            }}
+          >
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={autoUnlockValue}
+              // The placeholder names the OS whose sign-in password this
+              // actually wants -- it defaulted to "Windows ..." even for
+              // a macOS machine's own account password, which risks the
+              // operator saving the wrong secret from confusion about
+              // what is even being asked for here.
+              placeholder={t(machine.os === CONTROLLED_NODE_OS_MAC
+                ? 'controlled_nodes.auto_unlock_placeholder_mac'
+                : 'controlled_nodes.auto_unlock_placeholder')}
+              aria-label={t(machine.os === CONTROLLED_NODE_OS_MAC
+                ? 'controlled_nodes.auto_unlock_placeholder_mac'
+                : 'controlled_nodes.auto_unlock_placeholder')}
+              onInput={(event) => setAutoUnlockValue((event.target as HTMLInputElement).value)}
+            />
+            <button type="submit" disabled={!autoUnlockValue || busyServerId === machine.serverId}>
+              {t('common.save')}
+            </button>
+            <button type="button" onClick={cancelAutoUnlock}>{t('common.cancel')}</button>
+          </form>
+        ) : (
+          <button
+            type="button"
+            class="controlled-nodes-auto-unlock controlled-nodes-menu-item"
+            disabled={busyServerId === machine.serverId}
+            title={t('controlled_nodes.auto_unlock_hint')}
+            onClick={() => {
+              if (machine.autoUnlockConfigured) {
+                closeMobileActionMenu();
+                void submitAutoUnlock(machine.serverId, null);
+              } else {
+                startAutoUnlock(machine.serverId);
+              }
+            }}
+          >
+            <span class="controlled-nodes-menu-icon" aria-hidden="true">🔓</span>
+            <span>{machine.autoUnlockConfigured
+              ? t('controlled_nodes.auto_unlock_clear')
+              : t('controlled_nodes.auto_unlock_set')}</span>
+          </button>
+        ))}
+        <hr class="controlled-nodes-menu-divider" aria-hidden="true" />
+        <button
+          type="button"
+          class="controlled-nodes-revoke controlled-nodes-menu-item"
+          disabled={busyServerId === machine.serverId}
+          onClick={() => {
+            closeMobileActionMenu();
+            void onRevoke(machine.serverId);
+          }}
+        >
+          <span class="controlled-nodes-menu-icon" aria-hidden="true">×</span>
+          <span>{t('controlled_nodes.revoke')}</span>
+        </button>
       </>
     );
+  };
+
+  const hasOverflowActions = (machine: MachineListItem): boolean => {
+    const role = machineAccessRole(machine);
+    if (role === 'owner') return true;
+    if (role === 'participant') {
+      if (machine.canRename === true) return true;
+      if (mobileActions && renderUpgradeAction(machine, true) !== null) return true;
+    }
+    return false;
   };
 
   return (
@@ -1175,20 +1241,76 @@ export function ControlledNodesPanel({
             <MachineGroupTabs machines={machines} group={machineGroup} onSelect={setMachineGroup} testIdPrefix="controlled-nodes-group" />
           </div>
         )}
+        {visibleMachines.length > 0 && (
+          <div class="controlled-nodes-filter-bar">
+            <div class="controlled-nodes-search-wrap">
+              <span class="controlled-nodes-search-icon" aria-hidden="true">⌕</span>
+              <input
+                type="search"
+                class="controlled-nodes-search-input"
+                value={searchQuery}
+                placeholder={t('controlled_nodes.search_placeholder')}
+                aria-label={t('controlled_nodes.search_placeholder')}
+                onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && searchQuery) {
+                    e.preventDefault();
+                    setSearchQuery('');
+                  }
+                }}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  class="controlled-nodes-search-clear"
+                  aria-label={t('controlled_nodes.search_clear')}
+                  title={t('controlled_nodes.search_clear')}
+                  onClick={() => setSearchQuery('')}
+                >×</button>
+              )}
+            </div>
+            <div class="controlled-nodes-online-filter" role="group" aria-label={t('controlled_nodes.filter_online')}>
+              <button
+                type="button"
+                class={`controlled-nodes-filter-pill${!onlineOnly ? ' is-active' : ''}`}
+                aria-pressed={!onlineOnly}
+                onClick={() => setOnlineOnly(false)}
+              >{t('controlled_nodes.filter_all')}</button>
+              <button
+                type="button"
+                class={`controlled-nodes-filter-pill${onlineOnly ? ' is-active' : ''}`}
+                aria-pressed={onlineOnly}
+                onClick={() => setOnlineOnly(true)}
+              >{t('controlled_nodes.filter_online')}</button>
+            </div>
+          </div>
+        )}
         {loaded && visibleMachines.length === 0 && (
           <div class="controlled-nodes-empty">
             <span class="controlled-nodes-empty-radar" aria-hidden="true"><i /></span>
             <p>{t('controlled_nodes.empty')}</p>
           </div>
         )}
+        {loaded && visibleMachines.length > 0 && filteredMachines.length === 0 && hasActiveFilter && (
+          <div class="controlled-nodes-empty controlled-nodes-empty-filtered">
+            <span class="controlled-nodes-empty-radar" aria-hidden="true"><i /></span>
+            <p>{t('controlled_nodes.no_matching_machines')}</p>
+          </div>
+        )}
         <ul class="controlled-nodes-machine-list">
-          {visibleMachines.map((m) => {
+          {filteredMachines.map((m) => {
             const isUpgradingRestart = isControlledNodeUpgradingRestart(m, {
               pushedWorkerRefresh: workerRefreshByServerId[m.serverId],
               serverUpgrade: upgradeStatusByServerId[m.serverId]?.upgrade,
             });
+            const isExpanded = expandedServerId === m.serverId;
+            const isMenuOpen = mobileActionMenuServerId === m.serverId;
+            const showOverflowMenu = hasOverflowActions(m);
             return (
-            <li key={m.serverId} class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}${isUpgradingRestart ? ' is-upgrading' : ''}`}>
+            <li
+              key={m.serverId}
+              class={`controlled-nodes-machine-row ${m.online ? 'is-online' : 'is-offline'}${isUpgradingRestart ? ' is-upgrading' : ''}${isMenuOpen ? ' is-menu-open' : ''}${isExpanded ? ' is-expanded' : ''}`}
+            >
               <span class="controlled-nodes-machine-rail" aria-hidden="true" />
               <div class="controlled-nodes-machine-info">
                 <div class="controlled-nodes-machine-heading">
@@ -1230,7 +1352,7 @@ export function ControlledNodesPanel({
                 </div>
                 <div class="controlled-nodes-machine-meta">
                   <code>{m.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
-                  {m.os && <span>{m.os.toUpperCase()}</span>}
+                  {m.os && <span class="controlled-nodes-meta-os">{m.os.toUpperCase()}</span>}
                   {m.daemonVersion
                     ? (
                       <span
@@ -1242,8 +1364,8 @@ export function ControlledNodesPanel({
                         {t('controlled_nodes.version', { version: m.daemonVersion })}
                       </span>
                     )
-                    : <span title={t('controlled_nodes.version_unknown')}>{t('controlled_nodes.version_unknown')}</span>}
-                  <span>{t('controlled_nodes.access_role', { role: t(`share.role.${machineAccessRole(m)}`) })}</span>
+                    : <span class="controlled-nodes-meta-version-unknown" title={t('controlled_nodes.version_unknown')}>{t('controlled_nodes.version_unknown')}</span>}
+                  <span class="controlled-nodes-meta-role">{t('controlled_nodes.access_role', { role: t(`share.role.${machineAccessRole(m)}`) })}</span>
                   {/* Which group it is filed under. Changing that lives in the
                       Teams tab, next to the people it grants -- a dropdown
                       buried in a metadata row is not where you go looking for
@@ -1265,13 +1387,6 @@ export function ControlledNodesPanel({
                   )}
                 </div>
                 <RemoteDesktopReadiness capabilities={m.capabilities} compact />
-                <button
-                  type="button"
-                  class="controlled-nodes-control-toggle"
-                  aria-expanded={expandedServerId === m.serverId}
-                  onClick={() => setExpandedServerId((current) => current === m.serverId ? null : m.serverId)}
-                >{expandedServerId === m.serverId ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}</button>
-                {expandedServerId === m.serverId && renderControlPanel(m)}
               </div>
               <div class={`controlled-nodes-machine-actions ${mobileActions ? `is-mobile is-${machineAccessRole(m)}` : `is-desktop is-${machineAccessRole(m)}`}`}>
                 {!mobileActions && renderInstallAction(m, false)}
@@ -1322,42 +1437,43 @@ export function ControlledNodesPanel({
                       : t('remote_desktop.request_permission')}
                   </button>
                 )}
-                {!mobileActions && machineAccessRole(m) === 'owner'
-                  && !canInstallRemoteDesktopWorker(m)
-                  && !canOpenRemoteDesktopMachine(m)
-                  && !needsRemoteDesktopPermission(m)
-                  && <span class="controlled-nodes-action-slot" aria-hidden="true" />}
-                {mobileActions && (machineAccessRole(m) === 'owner' || (machineAccessRole(m) === 'participant' && m.canRename === true)) ? (
+                {(!mobileActions || machineAccessRole(m) !== 'owner') && renderExecControl(m, false)}
+                <button
+                  type="button"
+                  class="controlled-nodes-control-toggle"
+                  aria-expanded={isExpanded}
+                  onClick={() => setExpandedServerId((current) => current === m.serverId ? null : m.serverId)}
+                >
+                  {isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
+                </button>
+                {showOverflowMenu && (
                   <>
                     <button
-                      ref={mobileActionMenuServerId === m.serverId ? mobileActionMenuTriggerRef : undefined}
+                      ref={isMenuOpen ? mobileActionMenuTriggerRef : undefined}
                       type="button"
                       class="controlled-nodes-mobile-menu-trigger"
                       aria-haspopup="dialog"
-                      aria-expanded={mobileActionMenuServerId === m.serverId}
+                      aria-expanded={isMenuOpen}
                       aria-controls={`controlled-node-actions-${m.serverId}`}
                       aria-label={t('controlled_nodes.more_actions')}
                       title={t('controlled_nodes.more_actions')}
-                      onClick={() => setMobileActionMenuServerId((current) => (
-                        current === m.serverId ? null : m.serverId
-                      ))}
+                      onClick={(event) => toggleActionMenu(m.serverId, event.currentTarget)}
                     ><span aria-hidden="true">⋯</span></button>
-                    {mobileActionMenuServerId === m.serverId && (
+                    {isMenuOpen && (
                       <div
                         ref={mobileActionMenuPanelRef}
                         id={`controlled-node-actions-${m.serverId}`}
-                        class="controlled-nodes-mobile-menu-panel"
+                        class={`controlled-nodes-mobile-menu-panel${mobileActions ? ' is-mobile' : ' is-desktop'}${actionMenuUpward ? ' is-upward' : ''}`}
                         role="dialog"
                         aria-label={t('controlled_nodes.more_actions')}
                       >
-                        {renderInstallAction(m, true)}
-                        {renderUpgradeAction(m, true)}
-                        {renderManagementActions(m, true)}
+                        {renderOverflowMenuItems(m)}
                       </div>
                     )}
                   </>
-                ) : renderManagementActions(m, false)}
+                )}
               </div>
+              {isExpanded && renderControlPanel(m)}
             </li>
             );
           })}

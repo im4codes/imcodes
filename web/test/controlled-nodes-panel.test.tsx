@@ -51,9 +51,15 @@ vi.mock('react-i18next', () => ({
 let machines: MachineListItem[] = [];
 let machinesLoaded = true;
 let machinesLoading = false;
+let freshEmptyMachinesPerCall = false;
+let useMachinesCallCount = 0;
 const refetch = vi.fn(async (): Promise<MachineListItem[] | null> => null);
 vi.mock('../src/hooks/useMachines.js', () => ({
-  useMachines: () => ({ machines, filtered: machines, loaded: machinesLoaded, loading: machinesLoading, error: null, stale: false, refetch }),
+  useMachines: () => {
+    useMachinesCallCount += 1;
+    const list = freshEmptyMachinesPerCall ? [] : machines;
+    return { machines: list, filtered: list, loaded: machinesLoaded, loading: machinesLoading, error: null, stale: false, refetch };
+  },
 }));
 
 const setMachineExecEnabled = vi.fn(async () => {});
@@ -439,8 +445,15 @@ describe('ControlledNodesPanel (12.3)', () => {
     await waitFor(() => expect(container.textContent).toContain('Capability says yes'));
 
     const rows = Array.from(container.querySelectorAll('.controlled-nodes-machine-row'));
-    expect(rows.map((row) => Boolean(row.querySelector('.controlled-nodes-auto-unlock'))))
-      .toEqual([true, true, false, false]);
+    const autoUnlockFlags = rows.map((row) => {
+      const trigger = row.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement | null;
+      if (!trigger) return false;
+      fireEvent.click(trigger);
+      const hasAutoUnlock = Boolean(row.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-auto-unlock'));
+      fireEvent.click(trigger);
+      return hasAutoUnlock;
+    });
+    expect(autoUnlockFlags).toEqual([true, true, false, false]);
   });
 
   it('offers one download button per canonical (os, arch) artifact', async () => {
@@ -807,11 +820,12 @@ describe('ControlledNodesPanel (12.3)', () => {
     });
 
     expect(card.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
+    expect(card.querySelector('.controlled-nodes-machine-actions .controlled-nodes-control-toggle')).not.toBeNull();
     expect(card.querySelector('.controlled-nodes-machine-actions')?.classList.contains('is-owner')).toBe(true);
     const trigger = card.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement;
     expect(trigger).not.toBeNull();
     expect(trigger.getAttribute('aria-label')).toBe('controlled_nodes.more_actions');
-    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(2);
+    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(3);
     expect(card.querySelector('.share-revoke-btn')).toBeNull();
     expect(card.querySelector('.controlled-nodes-rename')).toBeNull();
     expect(card.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
@@ -865,8 +879,10 @@ describe('ControlledNodesPanel (12.3)', () => {
     });
 
     const setButtonIn = (row: Element): HTMLButtonElement => {
+      const trigger = row.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement | null;
+      if (trigger && trigger.getAttribute('aria-expanded') !== 'true') fireEvent.click(trigger);
       const button = Array.from(row.querySelectorAll('button'))
-        .find((b) => b.textContent === 'controlled_nodes.auto_unlock_set');
+        .find((b) => b.textContent?.includes('controlled_nodes.auto_unlock_set'));
       if (!button) throw new Error('missing auto_unlock_set button');
       return button as HTMLButtonElement;
     };
@@ -949,12 +965,12 @@ describe('ControlledNodesPanel (12.3)', () => {
 
     expect(card.querySelector('.controlled-nodes-install-worker')).toBeNull();
     const trigger = card.querySelector('.controlled-nodes-mobile-menu-trigger')!;
-    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(1);
+    expect(card.querySelectorAll('.controlled-nodes-machine-actions > button')).toHaveLength(2);
     fireEvent.click(trigger);
     expect(card.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-install-worker')).not.toBeNull();
   });
 
-  it('keeps the full machine action row directly visible on desktop', async () => {
+  it('keeps primary actions inline on desktop and moves secondary management actions into the unified overflow menu', async () => {
     setViewportWidth(1024);
     machines = [machine({
       serverId: 'desktop-owner',
@@ -962,18 +978,34 @@ describe('ControlledNodesPanel (12.3)', () => {
       os: 'win',
       accessRole: 'owner',
       execEnabled: true,
+      remoteDesktopHostId: 'host-desktop-1',
       capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY],
     })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Desktop Owner'));
 
-    expect(container.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
     expect(container.querySelector('.controlled-nodes-remote-desktop')).not.toBeNull();
-    expect(container.querySelector('.share-revoke-btn')).not.toBeNull();
-    expect(container.querySelector('.controlled-nodes-rename')).not.toBeNull();
     expect(container.querySelector('.controlled-nodes-exec-toggle')).not.toBeNull();
-    expect(container.querySelector('.controlled-nodes-auto-unlock')).not.toBeNull();
-    expect(container.querySelector('.controlled-nodes-revoke')).not.toBeNull();
+    expect(container.querySelector('.controlled-nodes-machine-actions .controlled-nodes-control-toggle')).not.toBeNull();
+    const trigger = container.querySelector('.controlled-nodes-mobile-menu-trigger') as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+
+    // Secondary items stay collapsed until ⋯ is opened.
+    expect(container.querySelector('.share-revoke-btn')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-rename')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-auto-unlock')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-revoke')).toBeNull();
+
+    fireEvent.click(trigger!);
+    const menu = container.querySelector('.controlled-nodes-mobile-menu-panel.is-desktop') as HTMLElement | null;
+    expect(menu).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-rename')).not.toBeNull();
+    expect(menu?.querySelectorAll('.controlled-nodes-share')).toHaveLength(2);
+    expect(menu?.querySelector('.controlled-nodes-auto-unlock')).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-menu-divider')).not.toBeNull();
+    expect(menu?.querySelector('.controlled-nodes-revoke')).not.toBeNull();
+    // Exec toggle is already in the desktop action bar, not duplicated in the desktop menu.
+    expect(menu?.querySelector('.controlled-nodes-exec-toggle')).toBeNull();
   });
 
   it('removes aiDesk.to branding from the Remote Desktop button in every locale', () => {
@@ -1006,6 +1038,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     machines = [machine({ serverId: 'shared-machine', displayName: 'Office Node', accessRole: 'owner' })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Office Node'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.share-revoke-btn')!);
 
     await waitFor(() => expect(container.textContent).toContain('controlled_nodes.share.title'));
@@ -1021,6 +1054,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     machines = [machine({ serverId: 'share-refresh', displayName: 'Share Refresh', accessRole: 'owner' })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Share Refresh'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.share-revoke-btn')!);
 
     const recipient = await waitFor(() => {
@@ -1137,28 +1171,28 @@ describe('ControlledNodesPanel (12.3)', () => {
     }
   });
 
-  it('lays an owner\'s actions out as two aligned rows of three, keeping an empty slot for an action a machine lacks', async () => {
+  it('keeps a uniform single-row desktop action bar across Windows and Linux owner cards while gating capability items inside the menu', async () => {
     machines = [
-      // Windows can hold an auto-unlock secret; Linux cannot, and must leave its slot empty rather than shift Revoke.
       machine({ serverId: 'win-node', displayName: 'Win Node', os: 'win', accessRole: 'owner', execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY] }),
       machine({ serverId: 'linux-node', displayName: 'Linux Node', os: 'linux', accessRole: 'owner', execEnabled: true, capabilities: [REMOTE_DESKTOP_CAPABILITY] }),
     ];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner')).toHaveLength(2));
 
-    for (const actions of Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner'))) {
+    const actionBars = Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner'));
+    for (const actions of actionBars) {
       const cells = Array.from(actions.children);
-      expect(cells).toHaveLength(6);
+      expect(cells).toHaveLength(4);
       expect(cells[0]?.classList.contains('controlled-nodes-rd-split')).toBe(true);
-      expect(cells[1]?.classList.contains('controlled-nodes-share')).toBe(true);
-      expect(cells[2]?.classList.contains('controlled-nodes-rename')).toBe(true);
-      expect(cells[3]?.classList.contains('controlled-nodes-exec-toggle')).toBe(true);
-      expect(cells[5]?.classList.contains('controlled-nodes-revoke')).toBe(true);
+      expect(cells[1]?.classList.contains('controlled-nodes-exec-toggle')).toBe(true);
+      expect(cells[2]?.classList.contains('controlled-nodes-control-toggle')).toBe(true);
+      expect(cells[3]?.classList.contains('controlled-nodes-mobile-menu-trigger')).toBe(true);
     }
-    const linuxCells = Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner')[1]?.children ?? []);
-    expect(linuxCells[4]?.classList.contains('controlled-nodes-action-slot')).toBe(true);
-    const winCells = Array.from(container.querySelectorAll('.controlled-nodes-machine-actions.is-desktop.is-owner')[0]?.children ?? []);
-    expect(winCells[4]?.classList.contains('controlled-nodes-auto-unlock')).toBe(true);
+
+    fireEvent.click(actionBars[0]!.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-auto-unlock')).not.toBeNull();
+    fireEvent.click(actionBars[1]!.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel .controlled-nodes-auto-unlock')).toBeNull();
   });
 
   it('offers worker installation from explicit capability evidence, never OS metadata', async () => {
@@ -1345,7 +1379,8 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(container.querySelector('.controlled-nodes-remote-desktop-access')).toBeNull();
     const ownerCard = [...container.querySelectorAll('.controlled-nodes-machine-row')]
       .find((card) => card.textContent?.includes('Owner Desktop'))!;
-    const shareButton = ownerCard.querySelector('.controlled-nodes-machine-actions > .share-revoke-btn');
+    fireEvent.click(ownerCard.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    const shareButton = ownerCard.querySelector('.controlled-nodes-mobile-menu-panel .share-revoke-btn');
     expect(shareButton).not.toBeNull();
     fireEvent.click(shareButton!);
 
@@ -1364,6 +1399,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Old name'));
 
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
     const input = container.querySelector('.controlled-nodes-rename-input') as HTMLInputElement;
     expect(input.value).toBe('Old name');
@@ -1381,6 +1417,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Old refresh name'));
 
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
     fireEvent.input(container.querySelector('.controlled-nodes-rename-input')!, { target: { value: 'New refresh name' } });
     fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
@@ -1394,6 +1431,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     machines = [machine({ serverId: 'srv-invalid', displayName: 'Old name' })];
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Old name'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
     fireEvent.input(container.querySelector('.controlled-nodes-rename-input')!, { target: { value: '   ' } });
     fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
@@ -1407,13 +1445,15 @@ describe('ControlledNodesPanel (12.3)', () => {
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Mac'));
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     const revoke = container.querySelector('.controlled-nodes-revoke');
     expect(revoke).toBeTruthy();
     fireEvent.click(revoke!);
     expect(confirmSpy).toHaveBeenCalled();
     expect(revokeMachine).not.toHaveBeenCalled(); // declined
     confirmSpy.mockReturnValue(true);
-    fireEvent.click(revoke!);
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
     await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('srv2'));
     confirmSpy.mockRestore();
   });
@@ -1425,6 +1465,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const { container } = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Revoke Refresh'));
 
+    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
     fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
 
     await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('revoke-refresh'));
@@ -2075,11 +2116,16 @@ describe('group label management is not device control', () => {
     machines = [machine({serverId:'group-device',displayName:'Group device',accessRole:'participant',canRename,execEnabled:true})];
     const {container} = render(<ControlledNodesPanel />);
     await waitFor(() => expect(container.textContent).toContain('Group device'));
-    expect(container.querySelector('.controlled-nodes-rename') !== null).toBe(canRename);
+    const trigger = container.querySelector('.controlled-nodes-mobile-menu-trigger');
+    expect(trigger !== null).toBe(canRename);
     for (const selector of ['.controlled-nodes-exec-toggle','.controlled-nodes-revoke','.controlled-nodes-auto-unlock','.share-revoke-btn']) expect(container.querySelector(selector)).toBeNull();
     if (canRename) {
+      fireEvent.click(trigger!);
+      const menu = container.querySelector('.controlled-nodes-mobile-menu-panel')!;
+      expect(menu.querySelector('.controlled-nodes-rename')).not.toBeNull();
+      for (const selector of ['.controlled-nodes-exec-toggle','.controlled-nodes-revoke','.controlled-nodes-auto-unlock','.share-revoke-btn']) expect(menu.querySelector(selector)).toBeNull();
       renameMachine.mockClear();
-      fireEvent.click(container.querySelector('.controlled-nodes-rename')!);
+      fireEvent.click(menu.querySelector('.controlled-nodes-rename')!);
       fireEvent.input(container.querySelector('.controlled-nodes-rename-input')!, {target:{value:'Group renamed'}});
       fireEvent.click(container.querySelector('.controlled-nodes-rename-save')!);
       await waitFor(() => expect(renameMachine).toHaveBeenCalledWith('group-device','Group renamed'));
@@ -2403,4 +2449,121 @@ it('automatically transitions idle ControlledNodesPanel reconnecting row back to
   } finally {
     vi.useRealTimers();
   }
+});
+
+describe('ControlledNodesPanel progressive disclosure, upward flip, and filter bar', () => {
+  it('places the control toggle in the action bar and expands the control panel as a full-width direct row child', async () => {
+    machines = [machine({ serverId: 'ctrl-full', displayName: 'Full Width Ctrl', online: true })];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Full Width Ctrl'));
+
+    const row = container.querySelector('.controlled-nodes-machine-row')!;
+    const info = row.querySelector('.controlled-nodes-machine-info')!;
+    const actions = row.querySelector('.controlled-nodes-machine-actions')!;
+    const toggle = actions.querySelector('.controlled-nodes-control-toggle') as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    expect(info.querySelector('.controlled-nodes-control-toggle')).toBeNull();
+
+    fireEvent.click(toggle!);
+    const panel = row.querySelector('.controlled-nodes-control-panel');
+    expect(panel).not.toBeNull();
+    expect(panel?.parentElement).toBe(row);
+    expect(info.querySelector('.controlled-nodes-control-panel')).toBeNull();
+    expect(row.classList.contains('is-expanded')).toBe(true);
+
+    fireEvent.click(toggle!);
+    expect(row.querySelector('.controlled-nodes-control-panel')).toBeNull();
+  });
+
+  it('closes the desktop overflow menu on Escape (clearing auto-unlock draft), outside click, and flips upward near the bottom viewport edge', async () => {
+    setViewportSize(1280, 720);
+    machines = [
+      machine({ serverId: 'top-node', displayName: 'Top Node', capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY] }),
+      machine({ serverId: 'bottom-node', displayName: 'Bottom Node', capabilities: [REMOTE_DESKTOP_CAPABILITY] }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Bottom Node'));
+
+    const triggers = Array.from(container.querySelectorAll('.controlled-nodes-mobile-menu-trigger')) as HTMLButtonElement[];
+    expect(triggers).toHaveLength(2);
+
+    // Open top menu, open auto-unlock form, then Escape closes & clears draft.
+    fireEvent.click(triggers[0]!);
+    fireEvent.click(container.querySelector('.controlled-nodes-auto-unlock')!);
+    expect(container.querySelector('.controlled-nodes-auto-unlock-form')).not.toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+    fireEvent.click(triggers[0]!);
+    expect(container.querySelector('.controlled-nodes-auto-unlock-form')).toBeNull();
+
+    // Opening second row's trigger flips upward when near bottom viewport edge and switches active menu.
+    vi.spyOn(triggers[1]!, 'getBoundingClientRect').mockReturnValue({
+      top: 600, bottom: 632, left: 1180, right: 1212, width: 32, height: 32, x: 1180, y: 600, toJSON: () => ({}),
+    });
+    fireEvent.click(triggers[1]!);
+    const openMenus = container.querySelectorAll('.controlled-nodes-mobile-menu-panel');
+    expect(openMenus).toHaveLength(1);
+    expect(openMenus[0]?.classList.contains('is-upward')).toBe(true);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')[1]?.classList.contains('is-menu-open')).toBe(true);
+
+    // Outside pointerdown closes cleanly.
+    fireEvent(document.body, new Event('pointerdown', { bubbles: true }));
+    expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+  });
+
+  it('filters machines client-side by search query and online-only toggle without showing group tabs when ungrouped', async () => {
+    machines = [
+      machine({ serverId: 'win-on', nodeId: '1000000001', displayName: 'Alpha Windows', os: 'win', online: true }),
+      machine({ serverId: 'mac-off', nodeId: '2000000002', displayName: 'Beta Mac', os: 'mac', online: false }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.textContent).toContain('Alpha Windows'));
+
+    expect(container.querySelector('.controlled-nodes-group-filter')).toBeNull();
+    const search = container.querySelector('.controlled-nodes-search-input') as HTMLInputElement;
+    expect(search).not.toBeNull();
+
+    // Online-only toggle filters out offline Beta Mac.
+    const filterButtons = Array.from(container.querySelectorAll('.controlled-nodes-filter-pill')) as HTMLButtonElement[];
+    fireEvent.click(filterButtons[1]!);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('Alpha Windows');
+    expect(container.textContent).not.toContain('Beta Mac');
+
+    // Switch back to All, search by Node ID, then clear with × and test empty-search state.
+    fireEvent.click(filterButtons[0]!);
+    fireEvent.input(search, { target: { value: '2000000002' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('Beta Mac');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-search-clear')!);
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2);
+
+    fireEvent.input(search, { target: { value: 'non-existent-host' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+    expect(container.querySelector('.controlled-nodes-empty-filtered')?.textContent).toContain('controlled_nodes.no_matching_machines');
+  });
+
+  it('does not loop state updates or re-render repeatedly when initial machines list is empty', async () => {
+    machines = [];
+    machinesLoaded = false;
+    freshEmptyMachinesPerCall = true;
+    useMachinesCallCount = 0;
+
+    try {
+      render(<ControlledNodesPanel />);
+      await act(async () => {
+        for (let i = 0; i < 10; i += 1) {
+          await Promise.resolve();
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      });
+
+      expect(getMachineUpgradeStatus).not.toHaveBeenCalled();
+      expect(useMachinesCallCount).toBeLessThanOrEqual(5);
+    } finally {
+      freshEmptyMachinesPerCall = false;
+      machinesLoaded = true;
+    }
+  });
 });

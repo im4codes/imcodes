@@ -45,10 +45,12 @@ export interface UseMachinesResult {
   refetch: () => Promise<MachineListItem[] | null>;
 }
 
+const EMPTY_MACHINES: MachineListItem[] = [];
+
 /** Shared machine data (read-only). Pass an optional `query` for a filtered view. */
 export function useMachines(query?: string): UseMachinesResult {
   const snapshot = machineResource.use();
-  const machines = snapshot.value ?? [];
+  const machines = snapshot.value ?? EMPTY_MACHINES;
   const filtered = useMemo(() => filterMachines(machines, query), [machines, query]);
   return {
     machines,

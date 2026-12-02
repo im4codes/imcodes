@@ -4616,7 +4616,12 @@
     "upgrade_status_upgrading": "Обновление…",
     "upgrade_status_deferred": "Отложено до простоя",
     "upgrade_status_failed": "Ошибка обновления",
-    "upgrade_retry_failed": "Не удалось повторить обновление."
+    "upgrade_retry_failed": "Не удалось повторить обновление.",
+    "search_placeholder": "Поиск по имени, ID узла, ОС или группе…",
+    "search_clear": "Очистить поиск",
+    "filter_all": "Все",
+    "filter_online": "Только в сети",
+    "no_matching_machines": "Подходящие устройства не найдены."
   },
   "peerAuditQuick": {
     "iconLabel": "Пир-аудит",

@@ -51,4 +51,25 @@ describe('useMachines refetch integration', () => {
 
     expect(listControllableMachines).toHaveBeenCalledTimes(2);
   });
+
+  it('returns a referentially stable empty array while the machine resource snapshot is null', () => {
+    listControllableMachines.mockReturnValue(new Promise<MachineListItem[]>(() => {}));
+    const observedRefs: MachineListItem[][] = [];
+
+    function RefProbe({ tick: _tick }: { tick: number }) {
+      const { machines, loaded } = useMachines();
+      observedRefs.push(machines);
+      return <span>{loaded ? 'loaded' : 'pending'}</span>;
+    }
+
+    const { rerender } = render(<RefProbe tick={0} />);
+    rerender(<RefProbe tick={1} />);
+    rerender(<RefProbe tick={2} />);
+
+    expect(observedRefs.length).toBeGreaterThanOrEqual(3);
+    expect(observedRefs[0]).toEqual([]);
+    for (const ref of observedRefs) {
+      expect(ref).toBe(observedRefs[0]);
+    }
+  });
 });

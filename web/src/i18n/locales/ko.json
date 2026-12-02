@@ -4616,7 +4616,12 @@
     "upgrade_status_upgrading": "업데이트 중…",
     "upgrade_status_deferred": "유휴 상태까지 연기됨",
     "upgrade_status_failed": "업데이트 실패",
-    "upgrade_retry_failed": "업데이트를 다시 시도할 수 없습니다."
+    "upgrade_retry_failed": "업데이트를 다시 시도할 수 없습니다.",
+    "search_placeholder": "이름, 노드 ID, OS 또는 그룹으로 검색…",
+    "search_clear": "검색 지우기",
+    "filter_all": "전체",
+    "filter_online": "온라인만",
+    "no_matching_machines": "일치하는 장치가 없습니다."
   },
   "peerAuditQuick": {
     "iconLabel": "피어 감사",
