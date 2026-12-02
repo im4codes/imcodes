@@ -72,6 +72,35 @@ vi.mock('../../src/daemon/session-resource-service.js', async (importOriginal) =
   };
 });
 
+vi.mock('../../src/daemon/jsonl-watcher.js', () => ({
+  reserveSessionFile: vi.fn(),
+  startWatching: vi.fn().mockResolvedValue(undefined),
+  startWatchingFile: vi.fn().mockResolvedValue(undefined),
+  stopWatching: vi.fn(),
+  isWatching: vi.fn(() => false),
+  findJsonlPathBySessionId: () => undefined,
+  ensureClaudeSessionFile: vi.fn().mockResolvedValue(undefined),
+  preClaimFile: vi.fn(),
+}));
+
+vi.mock('../../src/daemon/codex-watcher.js', () => ({
+  startWatching: vi.fn().mockResolvedValue(undefined),
+  startWatchingSpecificFile: vi.fn().mockResolvedValue(undefined),
+  stopWatching: vi.fn(),
+  isWatching: vi.fn(() => false),
+  findRolloutPathByUuid: vi.fn().mockResolvedValue(null),
+  isFileClaimedByOther: vi.fn(() => false),
+  startWatchingById: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../src/daemon/opencode-watcher.js', () => ({
+  startWatching: vi.fn().mockResolvedValue(undefined),
+  stopWatching: vi.fn(),
+  isWatching: vi.fn(() => false),
+}));
+
+import { ClaudeCodeDriver } from '../../src/agent/drivers/claude-code.js';
+import { CodexDriver } from '../../src/agent/drivers/codex.js';
 import { launchSession, relaunchSessionWithSettings } from '../../src/agent/session-manager.js';
 import { getSessionContextWindow, invalidateCache, savePresets } from '../../src/daemon/cc-presets.js';
 import { stopWatching as stopCodexWatching } from '../../src/daemon/codex-watcher.js';
@@ -81,11 +110,24 @@ import { waitForSessionStoreSnapshotForTests } from '../../src/store/session-sto
 
 describe('process-mode claude-code & codex preset/model relaunch', () => {
   let stateDir: string;
+  const pendingPostLaunches: Array<Promise<unknown>> = [];
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    pendingPostLaunches.length = 0;
     storeMocks.records.clear();
     tmuxMocks.sessionExists.mockResolvedValue(false);
+    // Stub postLaunch (unasserted in preset tests) so real Claude/Codex 18s/15s capturePane poll timers never linger across teardown.
+    vi.spyOn(ClaudeCodeDriver.prototype, 'postLaunch').mockImplementation(() => {
+      const p = Promise.resolve();
+      pendingPostLaunches.push(p);
+      return p;
+    });
+    vi.spyOn(CodexDriver.prototype, 'postLaunch').mockImplementation(() => {
+      const p = Promise.resolve();
+      pendingPostLaunches.push(p);
+      return p;
+    });
     stateDir = mkdtempSync(join(tmpdir(), 'imcodes-proc-preset-'));
     vi.stubEnv('IMCODES_HOME', stateDir);
     invalidateCache();
@@ -105,6 +147,7 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
   });
 
   afterEach(async () => {
+    await Promise.allSettled(pendingPostLaunches.splice(0));
     const sessionNames = new Set<string>([
       'deck_proc_cc_brain',
       'deck_proc_codex_brain',
@@ -116,12 +159,8 @@ describe('process-mode claude-code & codex preset/model relaunch', () => {
       stopOpenCodeWatching(name);
     }
     await waitForSessionStoreSnapshotForTests().catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    for (const name of sessionNames) {
-      stopJsonlWatching(name);
-      stopCodexWatching(name);
-      stopOpenCodeWatching(name);
-    }
+    await new Promise((resolve) => setImmediate(resolve));
+    vi.restoreAllMocks();
     invalidateCache();
     vi.unstubAllEnvs();
     rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });

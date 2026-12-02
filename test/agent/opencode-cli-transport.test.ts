@@ -650,7 +650,17 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     })).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR, recoverable: false });
   });
 
-  function createHangingHealthBin(root: string, dirName: string, healthFile: string, startupDelaySec = 0): string {
+  function suppressUnhandled<T>(promise: Promise<T>): Promise<T> {
+    promise.catch(() => {});
+    return promise;
+  }
+
+  function createHangingHealthBin(
+    root: string,
+    dirName: string,
+    healthFile: string,
+    opts: { startupDelaySec?: number; exitEarly?: boolean } = {},
+  ): string {
     const hangScript = join(root, `${dirName}-hang-health.mjs`);
     writeFileSync(hangScript, `
       import http from 'node:http';
@@ -658,6 +668,9 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       if (process.argv.includes('--version')) {
         console.log('opencode v2.4.2');
         process.exit(0);
+      }
+      if (${opts.exitEarly ? 'true' : 'false'}) {
+        process.exit(1);
       }
       const srv = http.createServer((req, res) => {
         const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
@@ -672,8 +685,8 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       });
       process.on('SIGTERM', () => process.exit(0));
     `, 'utf8');
-    const delayCmd = startupDelaySec > 0
-      ? `case " $* " in *" --version "*) ;; *) sleep ${startupDelaySec} ;; esac\n`
+    const delayCmd = (opts.startupDelaySec ?? 0) > 0
+      ? `case " $* " in *" --version "*) ;; *) sleep ${opts.startupDelaySec} ;; esac\n`
       : '';
     return makeFakeExecutable(
       join(root, dirName),
@@ -682,7 +695,12 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     );
   }
 
-  function createSlowV1PidBin(root: string, dirName: string, pidFile: string, startupDelaySec = 0): string {
+  function createSlowV1PidBin(
+    root: string,
+    dirName: string,
+    pidFile: string,
+    opts: { startupDelaySec?: number; exitEarly?: boolean } = {},
+  ): string {
     const slowV1Script = join(root, `${dirName}-v1-slow.mjs`);
     writeFileSync(slowV1Script, `
       import { writeFileSync } from 'node:fs';
@@ -690,11 +708,14 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
         console.log('1.18.4');
         process.exit(0);
       }
+      if (${opts.exitEarly ? 'true' : 'false'}) {
+        process.exit(1);
+      }
       writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
       setInterval(() => {}, 1000);
     `, 'utf8');
-    const delayCmd = startupDelaySec > 0
-      ? `case " $* " in *" --version "*) ;; *) sleep ${startupDelaySec} ;; esac\n`
+    const delayCmd = (opts.startupDelaySec ?? 0) > 0
+      ? `case " $* " in *" --version "*) ;; *) sleep ${opts.startupDelaySec} ;; esac\n`
       : '';
     return makeFakeExecutable(
       join(root, dirName),
@@ -727,14 +748,14 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     const abortCtrl = new AbortController();
     let pendingHost: Promise<unknown> | undefined;
     try {
-      pendingHost = startOpenCodeV2CliHost({
+      pendingHost = suppressUnhandled(startOpenCodeV2CliHost({
         binaryPath: wrapper,
         hostname: '127.0.0.1',
         port: 0,
         timeout: 15_000,
         signal: abortCtrl.signal,
         hostGroupKey: 'f2-abort',
-      });
+      }));
       await vi.waitFor(() => expect(readFileSync(healthFile, 'utf8')).toBe('1'), { timeout: 10_000 });
       abortCtrl.abort();
       await expect(pendingHost).rejects.toThrow(/abort/i);
@@ -756,7 +777,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
         }, { once: true });
       });
     });
-    const connectPromise = p.connect({});
+    const connectPromise = suppressUnhandled(p.connect({}));
     try {
       await vi.waitFor(() => expect(seenSignal).toBeDefined(), { timeout: 5_000 });
       await p.disconnect();
@@ -772,7 +793,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     const pidFile = join(root, 'v1-slow.pid');
     const slowV1Bin = createSlowV1PidBin(root, 'slow-v1', pidFile);
     const pSlowV1 = new OpenCodeSdkProvider();
-    const slowConnect = pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 10_000, cwd: root } as any);
+    const slowConnect = suppressUnhandled(pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 10_000, cwd: root } as any));
     try {
       await vi.waitFor(() => {
         expect(existsSync(pidFile)).toBe(true);
@@ -780,7 +801,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       }, { timeout: 8_000 });
       const childPid = Number(readFileSync(pidFile, 'utf8').trim());
       const disconnectStart = Date.now();
-      const discPromise = pSlowV1.disconnect();
+      const discPromise = suppressUnhandled(pSlowV1.disconnect());
       // Child receives SIGTERM and terminates well before 2s (unlike before fix when it stayed alive for full timeout)
       await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 2_000 });
       await discPromise;
@@ -793,26 +814,26 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     }
   }, 45_000);
 
-  it('F2-slow-spawn: waits past 1.2s child startup latency without ENOENT, unhandled rejection, or disconnect timeout', async () => {
+  it('F2-slow-spawn: waits past 1.2s child startup latency and handles early exit before readiness without unhandledRejection', async () => {
     const root = mkTemp();
     const healthFile = join(root, 'slow-health.txt');
-    const slowHealthBin = createHangingHealthBin(root, 'slow-health', healthFile, 1.3);
+    const slowHealthBin = createHangingHealthBin(root, 'slow-health', healthFile, { startupDelaySec: 1.3 });
     const pidFile = join(root, 'slow-v1.pid');
-    const slowV1Bin = createSlowV1PidBin(root, 'slow-v1-delayed', pidFile, 1.3);
+    const slowV1Bin = createSlowV1PidBin(root, 'slow-v1-delayed', pidFile, { startupDelaySec: 1.3 });
 
     await import('@opencode/client/promise');
 
     const abortCtrl = new AbortController();
     let pendingHost: Promise<unknown> | undefined;
     try {
-      pendingHost = startOpenCodeV2CliHost({
+      pendingHost = suppressUnhandled(startOpenCodeV2CliHost({
         binaryPath: slowHealthBin,
         hostname: '127.0.0.1',
         port: 0,
         timeout: 15_000,
         signal: abortCtrl.signal,
         hostGroupKey: 'f2-slow-abort',
-      });
+      }));
       await vi.waitFor(() => expect(readFileSync(healthFile, 'utf8')).toBe('1'), { timeout: 10_000 });
       abortCtrl.abort();
       await expect(pendingHost).rejects.toThrow(/abort/i);
@@ -822,7 +843,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     }
 
     const pSlowV1 = new OpenCodeSdkProvider();
-    const slowConnect = pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 10_000, cwd: root } as any);
+    const slowConnect = suppressUnhandled(pSlowV1.connect({ binaryPath: slowV1Bin, startupTimeoutMs: 10_000, cwd: root } as any));
     try {
       await vi.waitFor(() => {
         expect(existsSync(pidFile)).toBe(true);
@@ -830,7 +851,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       }, { timeout: 8_000 });
       const childPid = Number(readFileSync(pidFile, 'utf8').trim());
       const disconnectStart = Date.now();
-      const discPromise = pSlowV1.disconnect();
+      const discPromise = suppressUnhandled(pSlowV1.disconnect());
       await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 2_000 });
       await discPromise;
       const disconnectElapsedMs = Date.now() - disconnectStart;
@@ -839,6 +860,49 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     } finally {
       await pSlowV1.disconnect().catch(() => {});
       await slowConnect.catch(() => {});
+    }
+
+    // Counterexample: child exiting early BEFORE health/pid readiness rejects during vi.waitFor with zero unhandledRejection
+    const earlyExitV2Bin = createHangingHealthBin(root, 'early-v2', join(root, 'missing-health.txt'), { exitEarly: true });
+    const earlyExitV1Bin = createSlowV1PidBin(root, 'early-v1', join(root, 'missing-v1.pid'), { exitEarly: true });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const earlyAbort = new AbortController();
+      let earlyHost: Promise<unknown> | undefined;
+      try {
+        earlyHost = suppressUnhandled(startOpenCodeV2CliHost({
+          binaryPath: earlyExitV2Bin,
+          hostname: '127.0.0.1',
+          port: 0,
+          timeout: 5_000,
+          signal: earlyAbort.signal,
+          hostGroupKey: 'f2-early-v2',
+        }));
+        await expect(
+          vi.waitFor(() => expect(existsSync(join(root, 'missing-health.txt'))).toBe(true), { timeout: 300, interval: 25 }),
+        ).rejects.toThrow();
+      } finally {
+        earlyAbort.abort();
+        await earlyHost?.catch(() => {});
+      }
+
+      const pEarlyV1 = new OpenCodeSdkProvider();
+      const earlyConnect = suppressUnhandled(pEarlyV1.connect({ binaryPath: earlyExitV1Bin, startupTimeoutMs: 5_000, cwd: root } as any));
+      try {
+        await expect(
+          vi.waitFor(() => expect(existsSync(join(root, 'missing-v1.pid'))).toBe(true), { timeout: 300, interval: 25 }),
+        ).rejects.toThrow();
+      } finally {
+        await pEarlyV1.disconnect().catch(() => {});
+        await earlyConnect.catch(() => {});
+      }
+
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
     }
   }, 45_000);
 
@@ -1239,7 +1303,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     const pInflight = new OpenCodeSdkProvider();
     await pInflight.connect({ binaryPath: v1Bin } as any);
     const rSlowA = await pInflight.createSession({ sessionKey: 'v1-slow-a', cwd: root });
-    const inflightSend = pInflight.send(rSlowA, 'in-flight payload');
+    const inflightSend = suppressUnhandled(pInflight.send(rSlowA, 'in-flight payload'));
     await lookupStarted;
     // B takes over & submits BEFORE releasing A's hung pre-submission GET (must complete immediately without deadlock!)
     const takeoverT0 = Date.now();
@@ -1261,7 +1325,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     const slowDetachSend = pInflight.send(rTakeoverB, 'route B slow GET').catch(() => {});
     // Note: client-3 doesn't hang message, detach on fresh slow route client-4
     const rSlowC = await pInflight.createSession({ sessionKey: 'v1-slow-c', cwd: root, skipCreate: true, resumeId: 'shared-inflight-ses' });
-    const slowC = pInflight.send(rSlowC, 'slow C GET');
+    const slowC = suppressUnhandled(pInflight.send(rSlowC, 'slow C GET'));
     await lookupStarted2;
     const detachT0 = Date.now();
     await pInflight.detachSession(rSlowC);
@@ -1450,7 +1514,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     // never fakes local failOnce prematurely, ignores unkeyed `session.compacted`, settles once on idle, and allows next turn send!
     let directCancelSettled = false;
     const errCountBeforeCancel = hungErrors.length;
-    const cancelPending = pHungAbort.cancel(hungRetry).then(() => { directCancelSettled = true; });
+    const cancelPending = suppressUnhandled(pHungAbort.cancel(hungRetry).then(() => { directCancelSettled = true; }));
     hungQueues.get(6)!.push({
       type: 'session.compacted',
       properties: { sessionID: 'shared-hung-abort-ses' },
@@ -1512,7 +1576,7 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await vi.waitFor(() => expect(hungSummarizeCalls.length).toBeGreaterThan(summarizeCallsBefore));
     let compactCancelSettled = false;
     const errCountBeforeCompactCancel = hungErrors.length;
-    const compactCancelPending = pHungAbort.cancel(hungRetry).then(() => { compactCancelSettled = true; });
+    const compactCancelPending = suppressUnhandled(pHungAbort.cancel(hungRetry).then(() => { compactCancelSettled = true; }));
     hungQueues.get(6)!.push({
       type: 'session.compacted',
       properties: { sessionID: 'shared-hung-abort-ses' },
