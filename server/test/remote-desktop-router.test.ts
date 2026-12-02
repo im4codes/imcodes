@@ -2348,7 +2348,7 @@ describe('Relay restart re-attachment and transient WS survival', () => {
       requestId: authority.requestId,
       sessionId: authority.sessionId,
       capability: authority.capability,
-      reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED,
+      reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_LOCAL_USER,
     }, 7);
     expect(f.router.hasActiveSessions()).toBe(false);
     expect(onIdle).toHaveBeenCalledTimes(1);
@@ -2419,7 +2419,7 @@ describe('Relay restart re-attachment and transient WS survival', () => {
     expect(guestRouter.hasActiveSessions()).toBe(true);
     expect(onIdle).toHaveBeenCalledTimes(1); // still only from the earlier route teardown!
 
-    guestRouter.stopAll();
+    guestRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED);
     expect(guestRouter.hasActiveSessions()).toBe(false);
     expect(onIdle).toHaveBeenCalledTimes(2);
   });
@@ -3000,6 +3000,96 @@ describe('Relay restart re-attachment and transient WS survival', () => {
       }, 5);
       expect(router.hasActiveSessions()).toBe(false);
       expect(onIdle).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps live DIRECT route active after dropSocket + online stopAll(EXECUTION_DISABLED) and reconnect timeout until TERMINAL or lease expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const f = fixture({
+        onIdle,
+        // Keep presence fresh past SIGNALING_RECONNECT_GRACE_MS so renewalTimer
+        // keeps the live route alive until browserReconnectTimer fires.
+        access: validAccess(baseNow + REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_GRACE_MS),
+      });
+
+      // 1) Admitted DIRECT route -> browser drops -> online stopAll(EXECUTION_DISABLED) -> stays active until TERMINAL.
+      const authority = await authorize(f);
+      f.router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        requestId: authority.requestId,
+        sessionId: authority.sessionId,
+        capability: authority.capability,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        peerConnected: true,
+        dataChannelsReady: true,
+        mediaStarted: true,
+        firstFramePresented: true,
+        inputEnabled: true,
+      }, 7);
+      f.router.dropSocket(f.browserA);
+      f.daemonMessages.length = 0;
+
+      f.router.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+      expect(f.daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === authority.sessionId)).toHaveLength(1);
+      expect(f.router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      f.router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: authority.requestId,
+        sessionId: authority.sessionId,
+        capability: authority.capability,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+      }, 7);
+      expect(f.router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // 2) Live route whose browser disconnects until SIGNALING_RECONNECT_GRACE_MS timeout:
+      // sends STOP, keeps terminating protection past grace timeout until lease expiry (when TERMINAL never arrives).
+      const sock2 = {} as WebSocket;
+      const req2 = 'request_12345679';
+      await f.router.handleBrowser(sock2, 'owner-user', {
+        type: REMOTE_DESKTOP_MSG.START,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: req2,
+      });
+      const prep2 = f.daemonMessages.at(-1) as { type: string; sessionId: string; capability: string; leaseExpiresAt: number };
+      expect(prep2.type).toBe(REMOTE_DESKTOP_MSG.PREPARE);
+      f.router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        requestId: req2,
+        sessionId: prep2.sessionId,
+        capability: prep2.capability,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        peerConnected: true,
+        dataChannelsReady: true,
+        mediaStarted: true,
+        firstFramePresented: true,
+        inputEnabled: true,
+      }, 7);
+      f.router.dropSocket(sock2);
+      f.daemonMessages.length = 0;
+
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_GRACE_MS);
+      expect(f.daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === prep2.sessionId)).toHaveLength(1);
+      expect(f.router.hasActiveSessions()).toBe(true);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS);
+      expect(f.router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }

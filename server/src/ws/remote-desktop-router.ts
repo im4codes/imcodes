@@ -1509,12 +1509,13 @@ export class RemoteDesktopRouter {
     route.browserReconnectTimer = this.timer(() => {
       route.browserReconnectTimer = null;
       if (this.routesBySession.get(route.sessionId) === route && route.browserDetached) {
+        const awaitTerminal = this.shouldAwaitDaemonTerminalForRoute(route, true);
         this.stopDaemon(route);
         this.audit(REMOTE_DESKTOP_AUDIT_EVENT.STOPPED, route, {
           browserDisconnected: true,
           reconnectGraceExpired: true,
         });
-        this.deleteRoute(route);
+        this.deleteRoute(route, awaitTerminal);
       }
     }, REMOTE_DESKTOP_LIMITS.SIGNALING_RECONNECT_GRACE_MS);
   }
@@ -1570,7 +1571,13 @@ export class RemoteDesktopRouter {
       try { socket.close(1008, reason); } catch { /* already closed/test double */ }
     }
     const routes = [...this.routesBySession.values()];
-    for (const route of routes) this.failRoute(route, reason, true);
+    for (const route of routes) {
+      this.failRoute(
+        route,
+        reason,
+        reason !== REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED && this.hooks.daemonAvailable(),
+      );
+    }
     if (routes.length === 0) {
       this.notifyIdleIfNeeded(wasActive);
     }
@@ -1641,6 +1648,7 @@ export class RemoteDesktopRouter {
       // already describe the old mode/deadline. Cancel the exact admission and
       // require a fresh bootstrap against current authority instead.
       const wasActive = this.hasActiveSessions();
+      this.clearPendingGuestTimer(pending);
       this.pendingGuestBySocket.delete(socket);
       this.closePendingGuest(pending, 'authority_revoked');
       try { socket.close(1008, 'unavailable'); } catch { /* already closed/test double */ }
@@ -1985,6 +1993,7 @@ export class RemoteDesktopRouter {
     this.clearPendingGuestTimer(pending);
     if (this.routesBySession.has(pending.sessionId)) {
       const wasActive = this.hasActiveSessions();
+      this.clearPendingGuestTimer(pending);
       this.pendingGuestBySocket.delete(socket);
       this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.SESSION_LIMIT, false);
       this.notifyIdleIfNeeded(wasActive);
@@ -2252,6 +2261,7 @@ export class RemoteDesktopRouter {
       // Aggregate byte counts are browser diagnostics metadata only. Never
       // forward them into the worker command surface, whose STOP envelope stays
       // exact and content-independent.
+      const awaitTerminal = this.shouldAwaitDaemonTerminalForRoute(route, true);
       this.hooks.sendDaemon({
         type: message.type,
         requestId: message.requestId,
@@ -2275,7 +2285,7 @@ export class RemoteDesktopRouter {
           ? { aggregateBytesReceived: message.aggregateBytesReceived }
           : {}),
       });
-      this.deleteRoute(route);
+      this.deleteRoute(route, awaitTerminal);
       return;
     }
     if (message.type === REMOTE_DESKTOP_MSG.MODE_SET) {
@@ -2723,8 +2733,21 @@ export class RemoteDesktopRouter {
     }, route.daemonGeneration);
   }
 
+  private shouldAwaitDaemonTerminalForRoute(
+    route: RemoteDesktopRoute,
+    stopDaemon: boolean,
+    reason?: RemoteDesktopTerminalReason,
+  ): boolean {
+    if (!stopDaemon || reason === REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED) return false;
+    if (!this.hooks.daemonAvailable() || route.daemonSuspended) return false;
+    if (route.daemonGeneration !== this.hooks.daemonGeneration()) return false;
+    const now = this.now();
+    return route.expiresAt > now && route.leaseExpiresAt > now;
+  }
+
   private failRoute(route: RemoteDesktopRoute, reason: RemoteDesktopTerminalReason, stopDaemon: boolean): void {
     if (this.routesBySession.get(route.sessionId) !== route) return;
+    const awaitTerminal = this.shouldAwaitDaemonTerminalForRoute(route, stopDaemon, reason);
     if (stopDaemon) this.stopDaemon(route);
     this.hooks.sendBrowser(route.socket, {
       type: REMOTE_DESKTOP_MSG.TERMINAL,
@@ -2747,7 +2770,7 @@ export class RemoteDesktopRouter {
         daemonIceCandidates: route.daemonIceCandidates,
       },
     );
-    this.deleteRoute(route);
+    this.deleteRoute(route, awaitTerminal);
   }
 
   private countActiveRoutes(socket: WebSocket, userId: string): {
@@ -2782,9 +2805,10 @@ export class RemoteDesktopRouter {
       const overUser = counts.userCount >= REMOTE_DESKTOP_LIMITS.MAX_PER_USER;
       const overMachine = this.machineRouteLimitReached(counts.total);
       if (!overUser && !overMachine) break;
+      const awaitTerminal = this.shouldAwaitDaemonTerminalForRoute(stale, true);
       this.stopDaemon(stale);
       closePromises.push(this.closeRegisteredRoute(stale));
-      this.deleteRoute(stale);
+      this.deleteRoute(stale, awaitTerminal);
       this.audit(REMOTE_DESKTOP_AUDIT_EVENT.STOPPED, stale, {
         browserDisconnected: true,
         evictedForNewStart: true,
@@ -2795,8 +2819,45 @@ export class RemoteDesktopRouter {
     }
   }
 
-  private deleteRoute(route: RemoteDesktopRoute): void {
+  private deleteRoute(route: RemoteDesktopRoute, awaitDaemonTerminal = false): void {
     const wasActive = this.hasActiveSessions();
+    if (awaitDaemonTerminal) {
+      const now = this.now();
+      const ttlMs = Math.min(route.expiresAt, route.leaseExpiresAt) - now;
+      if (ttlMs > 0) {
+        const existing = this.reattachableRoutes.get(route.sessionId);
+        if (existing) this.clearReattachableEntry(route.sessionId, existing);
+        const entry: ReattachableRouteEntry = {
+          summary: {
+            sessionId: route.sessionId,
+            requestId: route.requestId,
+            capability: this.routeCapability(route),
+            expiresAt: route.expiresAt,
+            leaseExpiresAt: route.leaseExpiresAt,
+            mode: route.mode,
+            inputEpoch: route.inputEpoch,
+            ...(route.registryIdentity.routeGeneration > 0
+              ? { routeGeneration: route.registryIdentity.routeGeneration }
+              : {}),
+          },
+          capabilityHash: Buffer.from(route.capabilityHash),
+          daemonGeneration: route.daemonGeneration,
+          expiresAt: route.expiresAt,
+          leaseExpiresAt: route.leaseExpiresAt,
+          expiryTimer: null,
+          terminating: true,
+        };
+        entry.expiryTimer = setTimeout(() => {
+          if (this.reattachableRoutes.get(route.sessionId) !== entry) return;
+          this.clearReattachableEntry(route.sessionId, entry);
+          if (!this.hasActiveSessions()) {
+            this.hooks.onIdle?.();
+          }
+        }, ttlMs);
+        entry.expiryTimer.unref?.();
+        this.reattachableRoutes.set(route.sessionId, entry);
+      }
+    }
     void this.closeRegisteredRoute(route);
     if (route.browserReconnectTimer) clearTimeout(route.browserReconnectTimer);
     route.browserReconnectTimer = null;

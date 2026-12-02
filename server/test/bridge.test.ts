@@ -2415,6 +2415,125 @@ describe('WsBridge', () => {
         expect(frames(ws)).toHaveLength(1);
         expect(frames(ws)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
       });
+
+      it('holds deferred upgrade on admitted DIRECT route across dropSocket + online stopAll(EXECUTION_DISABLED) until TERMINAL clears', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const bridge = WsBridge.get(serverId);
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(1); // initial auto upgrade
+
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: {
+            dropSocket: (socket: unknown) => void;
+            handleDaemon: (msg: unknown, gen: number) => boolean;
+            hooks: {
+              featureEnabled?: () => boolean;
+              iceServers?: (userId: string) => { iceServers: string[] };
+              resolveAccess?: unknown;
+              allocateRouteGeneration?: unknown;
+            };
+            routeRegistry: {
+              reserve: (db: unknown, input: { routeGeneration: number }) => Promise<unknown>;
+              activate: () => Promise<void>;
+              close: () => Promise<void>;
+            };
+            handleBrowser: (socket: unknown, userId: string, msg: unknown) => Promise<boolean>;
+          };
+        }).remoteDesktopRouter;
+        router.hooks.featureEnabled = () => true;
+        router.hooks.iceServers = () => ({ iceServers: ['stun:stun.example.test:3478'] });
+        router.hooks.resolveAccess = async () => ({
+          id: serverId,
+          user_id: 'owner-1',
+          ref_name: 'win-ctrl',
+          display_name: 'Windows',
+          status: 'online',
+          last_heartbeat_at: Date.now(),
+          os: null,
+          node_role: 'full',
+          exec_enabled: false,
+          revoked_at: null,
+          access_role: 'owner',
+          access_expires_at: null,
+          access_source: 'owner',
+          exec_granted: false,
+          controlled_capabilities: null,
+        });
+        router.hooks.allocateRouteGeneration = async () => 11;
+        router.routeRegistry = {
+          reserve: async (_db, input) => ({
+            hostId: 'host-1',
+            routeGeneration: input.routeGeneration,
+            authority: { actorSource: 'account' },
+          }),
+          activate: async () => {},
+          close: async () => {},
+        };
+
+        const browserWs = new MockWs();
+        await router.handleBrowser(browserWs, 'owner-1', {
+          type: REMOTE_DESKTOP_MSG.START,
+          protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+          requestId: 'direct_stopall_req1',
+        });
+        const prepareMsg = ws.sentStrings
+          .map((raw) => JSON.parse(raw) as Record<string, unknown>)
+          .find((m) => m.type === REMOTE_DESKTOP_MSG.PREPARE) as { sessionId: string; capability: string; requestId: string };
+        expect(prepareMsg).toBeDefined();
+
+        router.handleDaemon({
+          type: REMOTE_DESKTOP_MSG.STATUS,
+          requestId: prepareMsg.requestId,
+          sessionId: prepareMsg.sessionId,
+          capability: prepareMsg.capability,
+          mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+          inputEpoch: 1,
+          state: REMOTE_DESKTOP_STATE.DIRECT,
+          route: 'direct',
+          peerConnected: true,
+          dataChannelsReady: true,
+          mediaStarted: true,
+          firstFramePresented: true,
+          inputEnabled: true,
+        }, 1);
+        router.dropSocket(browserWs);
+
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+
+        // Online revocation: sends STOP, yet holds upgrade deferral until TERMINAL arrives.
+        bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(ws.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>)
+          .filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === prepareMsg.sessionId)).toHaveLength(1);
+        expect(frames(ws)).toHaveLength(1);
+
+        // Daemon confirms worker terminated -> flushes deferred upgrade ONCE!
+        ws.emit('message', JSON.stringify({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: prepareMsg.requestId,
+          sessionId: prepareMsg.sessionId,
+          capability: prepareMsg.capability,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+        }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(frames(ws)).toHaveLength(2);
+        expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
     });
 
     describe('controlled-node authentication latency (the fixed ~30 s before the first heartbeat_ack)', () => {
