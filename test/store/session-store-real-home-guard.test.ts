@@ -20,6 +20,8 @@ import {
   removeSession,
   resetSessionStoreAuthorityForTests,
   upsertSession,
+  waitForCompatExportForTests,
+  waitForSessionStoreSnapshotForTests,
   type SessionRecord,
 } from '../../src/store/session-store.js';
 import { assertNotRealImcodesPathInTests, isRealImcodesPath } from '../../src/util/test-home-guard.js';
@@ -82,13 +84,19 @@ describe('authoritative store is never replaced by a disk snapshot', () => {
   });
 
   afterEach(async () => {
-    for (const name of ['deck_guardproj_brain', 'deck_guardproj_w1', 'deck_guardproj_w2']) removeSession(name);
-    await flushStore();
-    resetSessionStoreAuthorityForTests();
-    process.env.HOME = previousHome;
-    if (previousImcodesHome === undefined) delete process.env.IMCODES_HOME;
-    else process.env.IMCODES_HOME = previousImcodesHome;
-    rmSync(home, { recursive: true, force: true });
+    try {
+      for (const name of ['deck_guardproj_brain', 'deck_guardproj_w1', 'deck_guardproj_w2']) removeSession(name);
+      await flushStore().catch(() => undefined);
+      await waitForCompatExportForTests().catch(() => undefined);
+      await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    } finally {
+      resetSessionStoreAuthorityForTests();
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = previousImcodesHome;
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
 
   it('a read-only refresh keeps the daemon memory when a foreign writer clobbered the file', async () => {

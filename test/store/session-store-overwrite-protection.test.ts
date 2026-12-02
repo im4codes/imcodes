@@ -75,14 +75,19 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  setSessionStoreBackupIntervalMsForTests(undefined);
-  setSessionStoreSweepSliceMsForTests(undefined);
-  await flushStore().catch(() => {});
-  await waitForCompatExportForTests().catch(() => {});
-  await waitForSessionStoreSnapshotForTests().catch(() => {});
-  resetSessionStoreAuthorityForTests();
-  vi.unstubAllEnvs();
-  await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  try {
+    setSessionStoreBackupIntervalMsForTests(undefined);
+    setSessionStoreSweepSliceMsForTests(undefined);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    await flushStore().catch(() => {});
+    await waitForCompatExportForTests().catch(() => undefined);
+    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+  } finally {
+    resetSessionStoreAuthorityForTests();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });
 
 describe('session-store ownership and recovery', () => {
