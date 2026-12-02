@@ -48,6 +48,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
   let baseUrl: string;
   let requestLog: string[] = [];
   let skillIndexStatus = 200;
+  let skillIndexGate: (() => Promise<void>) | null = null;
   let skillIndexPayload: unknown = {
     docs: [
       {
@@ -74,6 +75,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     __clearOriginUrlCacheForTests();
     requestLog = [];
     skillIndexStatus = 200;
+    skillIndexGate = null;
     skillIndexPayload = {
       docs: [
         {
@@ -93,13 +95,16 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       truncated: false,
     };
 
-    server = http.createServer((req, res) => {
+    server = http.createServer(async (req, res) => {
       const url = req.url ?? '/';
       const smaHeader = typeof req.headers['x-imcodes-shared-machine-authority'] === 'string'
         ? req.headers['x-imcodes-shared-machine-authority']
         : '';
       requestLog.push(`${req.method ?? 'GET'} ${url}`);
       if (url === '/api/cloud-docs/skill-index') {
+        if (skillIndexGate) {
+          await skillIndexGate();
+        }
         if (smaHeader.startsWith('sma-bob-turn')) {
           res.writeHead(skillIndexStatus, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -160,6 +165,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
   });
 
   afterEach(async () => {
+    skillIndexGate = null;
     configureSharedContextRuntime(null);
     vi.restoreAllMocks();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -2945,6 +2951,199 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
 
       await rt.kill();
     } finally {
+      nowSpy.mockRestore();
+      removeSession(sessName);
+    }
+  });
+
+  it('blocks active append once active turn becomes mixed_turn_origin and prevents allowDispatchAsNewTurn new-turn dispatch after async revalidation turn settlement', async () => {
+    configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-r2-p0' });
+    setMemoryInjectionEnabled(false);
+    setMemoryDaemonEnabled(false);
+    invalidateCloudSkillDocsIndexCache('srv-1');
+
+    const sessName = 'deck_sub_r2_p0_mixed_and_settle';
+    let fakeNow = 1_796_200_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    let seq = 0;
+    const histories = new Map<string, string[]>();
+    const delegates: string[] = [];
+    const completes: Array<(sid: string, msg: AgentMessage) => void> = [];
+    let releaseHoldTurn3!: () => void;
+    let releaseHoldTurn4!: () => void;
+
+    const provider: TransportProvider = {
+      id: 'codex-sdk',
+      connectionMode: 'persistent',
+      sessionOwnership: 'shared',
+      capabilities: {
+        streaming: false, toolCalling: false, approval: false, sessionRestore: true,
+        multiTurn: true, attachments: false, contextSupport: 'full-normalized-context-injection',
+        actorHistoryIsolation: false,
+        activeDelegationNotification: AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE,
+      },
+      connect: vi.fn(async () => {}),
+      disconnect: vi.fn(async () => {}),
+      createSession: vi.fn(async () => {
+        const sid = `r2-t-${++seq}`;
+        histories.set(sid, []);
+        return sid;
+      }),
+      endSession: vi.fn(async () => {}),
+      notifyActiveDelegation: vi.fn(async (_sid, notif) => {
+        delegates.push(notif.text);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      }),
+      send: vi.fn(async (sid, payload) => {
+        const text = typeof payload === 'string' ? payload : payload.assembledMessage;
+        histories.set(sid, [...(histories.get(sid) ?? []), text]);
+        if (text.includes('Turn 3 hold mixed check')) {
+          void new Promise<void>((res) => { releaseHoldTurn3 = res; }).then(() => {
+            const msg: AgentMessage = { id: `r2-t3-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of completes) cb(sid, msg);
+          });
+          return;
+        }
+        if (text.includes('Turn 4 hold async fetch settle')) {
+          void new Promise<void>((res) => { releaseHoldTurn4 = res; }).then(() => {
+            const msg: AgentMessage = { id: `r2-t4-${Date.now()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+            for (const cb of completes) cb(sid, msg);
+          });
+          return;
+        }
+        setTimeout(() => {
+          const msg: AgentMessage = { id: `r2-${Date.now()}-${Math.random()}`, sessionId: sid, kind: 'text', role: 'assistant', content: 'ok', timestamp: Date.now(), status: 'complete' };
+          for (const cb of completes) cb(sid, msg);
+        }, 0);
+      }),
+      cancel: vi.fn(async () => {}),
+      onDelta: () => () => {},
+      onComplete: (cb) => { completes.push(cb); return () => {}; },
+      onError: () => () => {},
+      onToolCall: () => {},
+      onStatus: () => () => {},
+      onUsage: () => () => {},
+      onSessionInfo: () => () => {},
+      onApprovalRequest: () => () => {},
+    };
+
+    upsertSession({
+      name: sessName, projectName: 'test-proj', role: 'brain', agentType: 'agy-sdk',
+      state: 'running', projectDir: '/Users/dev/project', createdAt: 1, updatedAt: 1,
+    });
+    const rt = new TransportSessionRuntime(provider, sessName);
+    try {
+      await rt.initialize({ sessionKey: sessName, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
+
+      // Turn 1 (owner) + Turn 2 (Bob) establish shared_common history for BOTH verified actors
+      skillIndexStatus = 200;
+      skillIndexPayload = {
+        docs: [{ id: 'cdoc_shared_r2', name: 'shared-ops.md', folderId: null, folderPath: null, summary: 'SHARED_OPS_V1', aiIndexMode: 'pin', shared: true, ownerName: null, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'shared_common', audienceDigest: 'shared:ab',
+      };
+      rt.send('Turn 1 owner init', 'r2-m1');
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+      rt.send('Turn 2 Bob init', 'r2-m2', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-r2',
+      });
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+      expect(seq).toBe(1);
+
+      // Hold Turn 3 open with clear owner origin -> multi-actor batch past TTL verifies both owner & Bob cleanly (positive control)
+      rt.send('Turn 3 hold mixed check', 'r2-m3');
+      await vi.waitFor(() => expect(releaseHoldTurn3).toBeTypeOf('function'), { timeout: 5_000 });
+      expect(rt.getTurnOriginSummary().state).toBe('owner');
+
+      fakeNow += 61_000;
+      rt.send('Owner clear batch', 'r2-m3a');
+      rt.send('Bob clear batch', 'r2-m3b', undefined, undefined, {
+        sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
+        sharedMachineAuthority: 'sma-bob-r2',
+      });
+      const clearBatchRes = await rt.appendPendingMessagesToActiveTurn(['r2-m3a', 'r2-m3b'], 'manual-r2-clear-batch');
+      expect(clearBatchRes).toMatchObject({ status: 'delivered' });
+      expect(delegates).toHaveLength(1);
+      expect(delegates[0]).toContain('Bob clear batch');
+
+      // Now Turn 3 holds BOTH owner + participant in turn origins -> mixed_turn_origin!
+      expect(rt.getTurnOriginSummary().state).toBe('mixed');
+
+      // Verified owner append into an already-mixed active turn (both within TTL AND past TTL/epoch bump) MUST defer with 0 notifications & 0 re-verify fetches!
+      requestLog = [];
+      rt.send('Owner append into mixed fresh TTL', 'r2-m3c');
+      const mixedFreshRes = await rt.appendPendingMessagesToActiveTurn(['r2-m3c'], 'manual-r2-mixed-fresh');
+      expect(mixedFreshRes).toEqual({ status: 'deferred' });
+      expect(delegates).toHaveLength(1);
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      rt.removePendingMessage('r2-m3c');
+
+      fakeNow += 61_000;
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      requestLog = [];
+      rt.send('Owner append into mixed expired TTL', 'r2-m3d');
+      const mixedExpiredRes = await rt.appendPendingMessagesToActiveTurn(['r2-m3d'], 'manual-r2-mixed-expired');
+      expect(mixedExpiredRes).toEqual({ status: 'deferred' });
+      expect(delegates).toHaveLength(1);
+      expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
+      rt.removePendingMessage('r2-m3d');
+
+      // Idle fast-dispatch positive control: when already idle with a queued message BEFORE revalidation,
+      // allowDispatchAsNewTurn dispatches cleanly as a new turn
+      rt.send('Idle queued positive control', 'r2-idle-1');
+      rt.pendingDrainAdmission = () => 'retry';
+      releaseHoldTurn3();
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+      expect(rt.pendingEntries.some((e) => e.clientMessageId === 'r2-idle-1')).toBe(true);
+      rt.pendingDrainAdmission = () => 'authorized';
+      const idleRes = await rt.appendPendingMessagesToActiveTurn(['r2-idle-1'], 'cmd-idle-1', undefined, { allowDispatchAsNewTurn: true });
+      expect(idleRes).toEqual({ status: 'dispatched_as_new_turn' });
+      await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
+
+      // Hold Turn 4 active, advance past 60s TTL, hold skill-index HTTP response while settling Turn 4 mid-await:
+      // allowDispatchAsNewTurn MUST abort cleanly with 'stale' (never calling _drainPending or starting a new turn during reval) and 0 notifyActiveDelegation!
+      rt.send('Turn 4 hold async fetch settle', 'r2-m4');
+      await vi.waitFor(() => expect(releaseHoldTurn4).toBeTypeOf('function'), { timeout: 5_000 });
+
+      fakeNow += 61_000;
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      rt.send('External append during mid-fetch settle', 'r2-m5');
+
+      let gateEnteredResolve!: () => void;
+      const gateEntered = new Promise<void>((res) => { gateEnteredResolve = res; });
+      let releaseGate!: () => void;
+      const fetchGate = new Promise<void>((res) => { releaseGate = res; });
+      skillIndexGate = async () => {
+        gateEnteredResolve();
+        await fetchGate;
+      };
+
+      const sendCountBefore = (provider.send as ReturnType<typeof vi.fn>).mock.calls.length;
+      const delegatesBefore = delegates.length;
+      const drainSpy = vi.spyOn(rt as unknown as { _drainPending: () => boolean }, '_drainPending');
+
+      const extPromise = rt.appendPendingMessagesToActiveTurn(['r2-m5'], 'cmd-ext-r2-m5', undefined, { allowDispatchAsNewTurn: true });
+      await gateEntered;
+
+      // Simulate active turn ending mid-revalidation while r2-m5 remains queued
+      (rt as unknown as { _sending: boolean })._sending = false;
+      (rt as unknown as { _activeDispatchEntries: unknown[] })._activeDispatchEntries = [];
+      (rt as unknown as { _activeTurn: { resolve: () => void } | null })._activeTurn?.resolve();
+      (rt as unknown as { _activeTurn: null })._activeTurn = null;
+      (rt as unknown as { _activityGeneration: number })._activityGeneration += 1;
+
+      releaseGate();
+      skillIndexGate = null;
+      const extRes = await extPromise;
+      expect(extRes).toEqual({ status: 'stale' });
+      expect(drainSpy).not.toHaveBeenCalled();
+      expect((provider.send as ReturnType<typeof vi.fn>).mock.calls.length).toBe(sendCountBefore);
+      expect(delegates).toHaveLength(delegatesBefore);
+      expect(rt.pendingEntries.some((e) => e.clientMessageId === 'r2-m5')).toBe(true);
+
+      await rt.kill();
+    } finally {
+      skillIndexGate = null;
       nowSpy.mockRestore();
       removeSession(sessName);
     }

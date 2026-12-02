@@ -4019,14 +4019,24 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const idSet = new Set(ids);
+    const capturedTurnSnapshot = {
+      providerSessionId: this._providerSessionId,
+      activeDispatchId: this._activeDispatchId,
+      activeTurn: this._activeTurn,
+      activityGeneration: this._activityGeneration,
+    };
     let originalQueue = [...this._pendingMessages];
     let selected = originalQueue.filter((entry) => idSet.has(entry.clientMessageId));
     if (selected.length !== ids.length) return { status: 'not_found' };
 
     const revalActors = this.collectCloudDocsActorsNeedingAppendRevalidation(selected);
     if (revalActors.size > 0) {
-      const revalOutcome = await this.revalidateCloudDocsActorsForAppend(revalActors, options);
+      const revalOutcome = await this.revalidateCloudDocsActorsForAppend(revalActors, capturedTurnSnapshot);
       if (revalOutcome) return revalOutcome;
+      if (this._pendingThreadRotation) return { status: 'deferred' };
+      if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+        return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
+      }
 
       // Re-read the pending queue after async re-verification so withdrawals, edits,
       // or queue resets that arrived during network I/O are never overwritten.
@@ -4045,15 +4055,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       || !this.canAppendEntriesToCurrentThread([entry]);
     if (selected.length > 1 && selected.some(needsOwnAdmission)) {
       let remaining = selected;
-      const capturedProviderSession = this._providerSessionId;
-      const capturedDispatch = this._activeDispatchId;
-      const capturedGeneration = this._activityGeneration;
       const delivered: PendingTransportMessage[] = [];
       const deliveryFacts: QueueDeliveryFact[] = [];
       let failure: Exclude<AppendQueuedMessagesResult, { status: 'delivered' }> | undefined;
       while (remaining.length > 0) {
-        if (this._providerSessionId !== capturedProviderSession || this._activeDispatchId !== capturedDispatch
-          || this._activityGeneration !== capturedGeneration) return { status: 'stale' };
+        if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+          return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
+        }
         const batch = takeDrainBatch(remaining, needsOwnAdmission);
         remaining = remaining.slice(batch.length);
         const result = await this.appendPendingMessagesToActiveTurn(
@@ -4111,6 +4119,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (!this.canAppendEntriesToCurrentThread(selected)) {
       return { status: 'deferred' };
+    }
+    if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
+      return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
     }
     const providerSessionId = this._providerSessionId;
     if (!providerSessionId) {
@@ -7190,6 +7201,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (hasAnyDocsInThread && this._threadCloudSkillDocsScope?.audienceDigest === 'fail_closed') {
       return { valid: false, reason: 'fail_closed_scope' };
     }
+    const hasNonControlEntries = !entries
+      || entries.some((entry) => !entry.peerAudit && !entry.delegationReply && !entry.commandMode);
+    if (hasAnyDocsInThread && hasNonControlEntries && this.getTurnOriginSummary().state === 'mixed') {
+      return { valid: false, reason: 'mixed_turn_origin' };
+    }
     if (
       hasAnyDocsInThread
       && this._deliveredCloudSkillDocsEpoch !== null
@@ -7249,9 +7265,6 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
 
     const liveOrigin = this.getTurnOriginSummary();
-    if (hasAnyDocsInThread && liveOrigin.state === 'mixed') {
-      return { valid: false, reason: 'mixed_turn_origin' };
-    }
     const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, serverId);
     return checkActorState(liveActorKey, liveOrigin.state === 'participant');
   }
@@ -7261,6 +7274,19 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   private readonly _cloudDocsAppendRevalInflight = new Map<string, Promise<void>>();
+
+  private matchesActiveTurnSnapshot(snapshot: {
+    providerSessionId: string | null;
+    activeDispatchId: number | null;
+    activeTurn: unknown;
+    activityGeneration: number;
+  }): boolean {
+    return this.hasActiveTurnWork()
+      && this._providerSessionId === snapshot.providerSessionId
+      && this._activeDispatchId === snapshot.activeDispatchId
+      && this._activeTurn === snapshot.activeTurn
+      && this._activityGeneration === snapshot.activityGeneration;
+  }
 
   private hasRevokedCloudSkillDocItemsForActiveAppend(
     nextIndex: Pick<CloudSkillDocIndexResponse, 'docs' | 'foldedFolders'>,
@@ -7376,20 +7402,22 @@ export class TransportSessionRuntime implements SessionRuntime {
         turnOrigin: SdkTurnOriginSummary;
       }
     >,
-    options: { allowDispatchAsNewTurn?: boolean },
+    capturedTurnSnapshot: {
+      providerSessionId: string | null;
+      activeDispatchId: number | null;
+      activeTurn: unknown;
+      activityGeneration: number;
+    },
   ): Promise<AppendQueuedMessagesResult | null> {
     const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
-    const capturedProviderSession = this._providerSessionId;
-    const capturedDispatch = this._activeDispatchId;
-    const capturedGeneration = this._activityGeneration;
-    const isSameActiveTurn = (): boolean =>
-      this.hasActiveTurnWork()
-      && this._providerSessionId === capturedProviderSession
-      && this._activeDispatchId === capturedDispatch
-      && this._activityGeneration === capturedGeneration;
+    const hasPrivateInThread = this._deliveredPrivateCloudSkillDocsInThread
+      || this._threadCloudSkillDocsScope?.visibility === 'actor_private';
+    const hasAnyDocsInThread = hasPrivateInThread
+      || (this._threadCloudSkillDocsScope !== null && this._threadCloudSkillDocsScope.itemIds.length > 0)
+      || this._deliveredCloudSkillDocsHadNonEmpty;
 
     for (const [actorKey, { isParticipant, actorState, turnOrigin }] of actorsToRefresh.entries()) {
-      const inflightKey = `${actorKey}::${capturedProviderSession ?? ''}::${capturedDispatch ?? ''}::${capturedGeneration}`;
+      const inflightKey = `${actorKey}::${capturedTurnSnapshot.providerSessionId ?? ''}::${capturedTurnSnapshot.activeDispatchId ?? ''}::${capturedTurnSnapshot.activityGeneration}`;
       let inflight = this._cloudDocsAppendRevalInflight.get(inflightKey);
       if (!inflight) {
         const isSharedPersistentThread = this._hasNonOwnerTurnInThread
@@ -7404,7 +7432,12 @@ export class TransportSessionRuntime implements SessionRuntime {
             timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
           });
 
-          if (this._pendingThreadRotation || !isSameActiveTurn() || !fresh.index) {
+          if (
+            this._pendingThreadRotation
+            || !this.matchesActiveTurnSnapshot(capturedTurnSnapshot)
+            || (hasAnyDocsInThread && this.getTurnOriginSummary().state === 'mixed')
+            || !fresh.index
+          ) {
             return;
           }
           const currentEpochAfter = serverId ? readCloudSkillDocsCacheEpoch(serverId) : undefined;
@@ -7493,10 +7526,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (this._pendingThreadRotation) {
         return { status: 'deferred' };
       }
-      if (!isSameActiveTurn()) {
-        if (options.allowDispatchAsNewTurn && !this.hasActiveTurnWork()) {
-          return this._drainPending() ? { status: 'dispatched_as_new_turn' } : { status: 'deferred' };
-        }
+      if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
         return { status: 'stale' };
       }
     }
