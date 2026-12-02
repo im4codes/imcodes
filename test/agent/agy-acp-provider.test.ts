@@ -36,6 +36,9 @@ import { AGY_NATIVE_START_RECOVERY_HINT, AGY_NATIVE_START_NOT_ATTEMPTED } from '
 import { SESSION_MODEL_APPLIED } from '../../shared/session-model-control.js';
 import { onConfirmedProviderStop } from '../../src/agent/provider-stop-confirmation.js';
 import { TransportSessionRuntime, getTransportProviderSendTimeoutMs } from '../../src/agent/transport-session-runtime.js';
+import { MCP_TOOL_CATALOG_MODES } from '../../shared/mcp-tool-discovery.js';
+import { IMCODES_DAEMON_PROVIDER_ID_ENV, IMCODES_MCP_TOOL_CATALOG_MODE_ENV } from '../../shared/memory-mcp-env.js';
+import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
 import type { SessionInfoUpdate, ToolCallEvent } from '../../src/agent/transport-provider.js';
 
 const resources: Array<{ provider: AgyAcpProvider; root: string }> = [];
@@ -7372,5 +7375,85 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('defaults direct AgyAcpProvider createSession/restore RPC mcpServers to dynamic catalog while keeping KimiSdkProvider static_full and incognito empty', async () => {
+    const { provider, root, requests } = await setup();
+    const envMap = (rpc: any): Record<string, string> => {
+      const entry = (rpc?.params?.mcpServers ?? []).find((s: any) => s.name === IMCODES_MEMORY_MCP_SERVER_NAME);
+      return Object.fromEntries((entry?.env ?? []).map((kv: { name: string; value: string }) => [kv.name, kv.value]));
+    };
+
+    // 1. Direct AgyAcpProvider.createSession without providerId or env -> session/new MUST get dynamic
+    await provider.createSession({
+      sessionKey: 'direct-agy-new',
+      sessionName: 'deck_direct_agy_new',
+      cwd: root,
+      agentId: 'model-a',
+    });
+    await provider.send('direct-agy-new', 'hello new');
+    await vi.waitFor(async () => expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(1), { timeout: 5000 });
+    const newRpc = (await requests()).find((r) => r.method === 'session/new');
+    expect(envMap(newRpc)).toMatchObject({
+      [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'agy-sdk',
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.DYNAMIC,
+    });
+
+    // 2. Direct resume/load path on AgyAcpProvider without providerId or env -> loader RPC MUST get dynamic too
+    await provider.createSession({
+      sessionKey: 'direct-agy-load',
+      sessionName: 'deck_direct_agy_load',
+      cwd: root,
+      agentId: 'model-a',
+      skipCreate: true,
+      resumeId: 'native-1',
+    });
+    await provider.send('direct-agy-load', 'hello resume');
+    await vi.waitFor(async () => expect((await requests()).filter((r) => r.method === 'session/resume' || r.method === 'session/load')).toHaveLength(1), { timeout: 5000 });
+    const loadRpc = (await requests()).find((r) => r.method === 'session/resume' || r.method === 'session/load');
+    expect(envMap(loadRpc)).toMatchObject({
+      [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'agy-sdk',
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.DYNAMIC,
+    });
+
+    // 3. Incognito branch keeps mcpServers: []
+    await provider.createSession({
+      sessionKey: 'direct-agy-incognito',
+      sessionName: 'deck_direct_agy_incog',
+      cwd: root,
+      agentId: 'model-a',
+      incognito: true,
+    });
+    await provider.send('direct-agy-incognito', 'hello incognito');
+    await vi.waitFor(async () => expect((await requests()).filter((r) => r.method === 'session/new')).toHaveLength(2), { timeout: 5000 });
+    const incogNewRpc = (await requests()).filter((r) => r.method === 'session/new')[1];
+    expect(incogNewRpc?.params?.mcpServers).toEqual([]);
+
+    // 4. Another ACP provider (KimiSdkProvider) through the same KimiSdkProvider.mcpServersForState keeps static_full
+    const kimiRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-test-kimi-acp-mode-'));
+    const kimiBinary = path.join(kimiRoot, 'kimi');
+    const kimiFixture = path.resolve('test/fixtures/agy-acp.mjs');
+    await writeFile(kimiBinary, `#!/bin/sh\nexec '${process.execPath}' '${kimiFixture}' "$@"\n`, { mode: 0o700 });
+    const kimiLog = path.join(kimiRoot, 'rpc.jsonl');
+    const kimiProvider = new KimiSdkProvider();
+    resources.push({ provider: kimiProvider as unknown as AgyAcpProvider, root: kimiRoot });
+    await kimiProvider.connect({
+      binaryPath: kimiBinary,
+      env: { HOME: kimiRoot, AGY_ACP_FIXTURE_AGENT_NAME: 'Kimi Code CLI', AGY_ACP_FIXTURE_LOG: kimiLog },
+    });
+    await kimiProvider.createSession({
+      sessionKey: 'direct-kimi-new',
+      sessionName: 'deck_direct_kimi_new',
+      cwd: kimiRoot,
+    });
+    await kimiProvider.send('direct-kimi-new', 'hello kimi');
+    const readKimiRequests = async () => (await readFile(kimiLog, 'utf8').catch((e) => (e?.code === 'ENOENT' ? '' : Promise.reject(e))))
+      .trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    await vi.waitFor(async () => expect((await readKimiRequests()).filter((r) => r.method === 'session/new')).toHaveLength(1), { timeout: 5000 });
+    const kimiNewRpc = (await readKimiRequests()).find((r) => r.method === 'session/new');
+    expect(envMap(kimiNewRpc)).toMatchObject({
+      [IMCODES_DAEMON_PROVIDER_ID_ENV]: 'kimi-sdk',
+      [IMCODES_MCP_TOOL_CATALOG_MODE_ENV]: MCP_TOOL_CATALOG_MODES.STATIC_FULL,
+    });
   });
 });

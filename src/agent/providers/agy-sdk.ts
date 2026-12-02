@@ -145,7 +145,10 @@ function asNumber(value: unknown): number | undefined {
 }
 
 function buildAgyMemoryMcpEnv(config: SessionConfig): Record<string, string> | undefined {
-  const env = getDefaultMcpServers(config, {
+  const env = getDefaultMcpServers({
+    ...config,
+    providerId: config.providerId ?? AGY_SDK_PROVIDER_ID,
+  }, {
     toolCatalogMode: MCP_TOOL_CATALOG_MODES.DYNAMIC,
   })[IMCODES_MEMORY_MCP_SERVER_NAME]?.env;
   return env && Object.keys(env).length > 0 ? env : undefined;

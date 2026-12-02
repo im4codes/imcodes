@@ -4048,6 +4048,7 @@ export class KimiSdkProvider implements TransportProvider {
       sessionName: state.sessionName,
       projectName: state.projectName,
       serverId: state.serverId,
+      providerId: this.id,
       cwd: state.cwd,
       env: state.env,
       contextNamespace: state.contextNamespace,
