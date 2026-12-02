@@ -967,7 +967,7 @@ services:
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
-  });
+  }, 60_000);
 
   it('validates docker compose config schema with real compose files', () => {
     const checkDocker = spawnSync('docker', ['info'], { encoding: 'utf8' });

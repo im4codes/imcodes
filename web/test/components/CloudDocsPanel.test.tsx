@@ -1317,8 +1317,11 @@ describe('CloudDocsPanel', () => {
     }
 
     const css = readFileSync(stylesPath, 'utf8');
-    const mobileBlock = css.slice(css.indexOf('@media (max-width: 480px)'));
     const galleryStart = css.indexOf('.cloud-docs-gallery-strip {');
+    expect(galleryStart).toBeGreaterThan(-1);
+    const mobile480Idx = css.indexOf('@media (max-width: 480px)', galleryStart);
+    expect(mobile480Idx).toBeGreaterThan(galleryStart);
+    const mobileBlock = css.slice(mobile480Idx);
     const gallerySnippet = css.slice(galleryStart, galleryStart + 500);
     expect(gallerySnippet).toContain('display: flex');
     expect(gallerySnippet).toContain('height: 30px');
@@ -1666,9 +1669,11 @@ describe('CloudDocsPanel', () => {
     // Check CSS boundaries: desktop rule untouched above media queries, mobile rules strictly inside @media (max-width: 600px)
     const testDir = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
-    const media600Idx = css.indexOf('@media (max-width: 600px)');
-    expect(media600Idx).toBeGreaterThan(-1);
-    const baseCss = css.slice(0, media600Idx);
+    const previewHeaderIdx = css.indexOf('.cloud-docs-preview-header {');
+    expect(previewHeaderIdx).toBeGreaterThan(-1);
+    const media600Idx = css.indexOf('@media (max-width: 600px)', previewHeaderIdx);
+    expect(media600Idx).toBeGreaterThan(previewHeaderIdx);
+    const baseCss = css.slice(previewHeaderIdx, media600Idx);
     const mobileCss = css.slice(media600Idx);
 
     expect(baseCss).toContain('.cloud-docs-preview-header {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 14px;');
@@ -1798,12 +1803,14 @@ describe('CloudDocsPanel', () => {
     // and single-row compact header rules live strictly inside @media (max-width: 600px).
     const testDir = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
-    const media480Idx = css.indexOf('@media (max-width: 480px)');
-    const media600Idx = css.indexOf('@media (max-width: 600px)');
-    expect(media480Idx).toBeGreaterThan(-1);
+    const cloudDocsStart = css.indexOf('.cloud-docs-header {');
+    expect(cloudDocsStart).toBeGreaterThan(-1);
+    const media480Idx = css.indexOf('@media (max-width: 480px)', cloudDocsStart);
+    const media600Idx = css.indexOf('@media (max-width: 600px)', media480Idx);
+    expect(media480Idx).toBeGreaterThan(cloudDocsStart);
     expect(media600Idx).toBeGreaterThan(media480Idx);
 
-    const desktopCss = css.slice(0, media480Idx);
+    const desktopCss = css.slice(cloudDocsStart, media480Idx);
     const media480Block = css.slice(media480Idx, media600Idx);
     const mobile600Css = css.slice(media600Idx);
 
