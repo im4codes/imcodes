@@ -55,7 +55,7 @@ import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-
 const DEFAULT_TIMEOUT_MS = 15_000;
 const HEAVY_TRANSFER_TIMEOUT_MS = 60_000;
 const LONG_RUNNING_TIMEOUT_HEADROOM_MS = 15_000;
-export const CLOUD_SKILL_DOCS_CACHE_TTL_MS = 60_000;
+export const CLOUD_SKILL_DOCS_CACHE_TTL_MS = 30 * 60_000;
 
 interface CachedSkillDocsEntry {
   value: CloudSkillDocIndexResponse;

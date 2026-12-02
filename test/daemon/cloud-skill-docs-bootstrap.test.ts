@@ -2,6 +2,7 @@ import http from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   __clearCloudSkillDocsIndexCacheForTests,
+  CLOUD_SKILL_DOCS_CACHE_TTL_MS,
   cloudDocCreateClient,
   fetchCloudSkillDocsIndex,
   invalidateCloudSkillDocsIndexCache,
@@ -607,12 +608,12 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(getSession(sessionName)?.cloudSkillDocsStartupDelivered).toBe(true);
       expect(getSession(sessionName)?.startupMemoryInjected).toBeUndefined();
 
-      // T+61s: expire cache completely -> performs bounded 1 GET verification, and since content is UNCHANGED sends ZERO duplicate cloud docs
+      // Past 30m TTL: expire cache completely -> performs bounded 1 GET verification, and since content is UNCHANGED sends ZERO duplicate cloud docs
       const baseNow = Date.now();
-      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow + 61_000);
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseNow + CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000);
       __clearCloudSkillDocsIndexCacheForTests();
       requestLog = [];
-      rt1.send('Turn 3 at T+61s', 'm-t61-3');
+      rt1.send('Turn 3 past 30m TTL', 'm-t61-3');
       await vi.waitFor(() => expect(prov.send).toHaveBeenCalledTimes(3), { timeout: 5_000 });
       nowSpy.mockRestore();
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
@@ -620,7 +621,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(p3.startupMemory).toBeUndefined();
       await rt1.kill();
 
-      // 2. Cold restore of memory-off session within 60s TTL -> ZERO GETs
+      // 2. Cold restore of memory-off session within 30m TTL -> ZERO GETs
       __clearCloudSkillDocsIndexCacheForTests();
       requestLog = [];
       const rtMemOffRestore = new TransportSessionRuntime(prov, sessionName);
@@ -645,7 +646,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(p4.startupMemory).toBeUndefined();
       await rtMemOffRestore.kill();
 
-      // 3. Cold restore of older/404 record (startupMemoryInjected=true, cloudSkillDocsStartupDelivered=undefined) -> delivers cloud docs ONCE, keeps 0 follow-ups within 60s TTL
+      // 3. Cold restore of older/404 record (startupMemoryInjected=true, cloudSkillDocsStartupDelivered=undefined) -> delivers cloud docs ONCE, keeps 0 follow-ups within 30m TTL
       const curForLegacy = getSession(sessionName)!;
       upsertSession({
         ...curForLegacy,
@@ -1146,13 +1147,13 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     }
   });
 
-  it('counterexamples for P0 #1/#2/#4/#5: same-epoch 60s TTL refresh & error retry, rotated participant token dedup, actor-scoped cold restore, unpin send-failure retry, shared persistent thread history isolation, and mid-flight recall invalidation strip', async () => {
+  it('counterexamples for P0 #1/#2/#4/#5: same-epoch 30m TTL refresh & error retry, rotated participant token dedup, actor-scoped cold restore, unpin send-failure retry, shared persistent thread history isolation, and mid-flight recall invalidation strip', async () => {
     vi.stubEnv('IMCODES_SHARED_CONTEXT_RUNTIME_SEND', '1');
     vi.stubEnv('IMCODES_MEMORY_DAEMON_SWITCH_PATH', join(tempDir, 'switch-p0.json'));
     configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-p0' });
     setMemoryDaemonEnabled(false);
 
-    // ── 1) P0 #1 & #2: Same-epoch 60s TTL refresh (missed WS), 500 failure retry, and unpin failure retry ──
+    // ── 1) P0 #1 & #2: Same-epoch 30m TTL refresh (missed WS), 500 failure retry, and unpin failure retry ──
     let currentTime = 1_700_000_000_000;
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentTime);
     let rejectNextSend = false;
@@ -1229,15 +1230,15 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         docs: [{ id: 'cdoc_skill_1', name: 'deploy.md', folderId: 'cdf_skills', folderPath: 'Skills', summary: 'TTL_REFRESHED_NO_WS_V2', aiIndexMode: 'pin', shared: false, ownerName: null, updatedAt: 2000 }],
         foldedFolders: [], totalMatched: 1, truncated: false,
       };
-      // T+30s (< 60s TTL): 0 GETs, no re-injection
-      currentTime += 30_000;
+      // T+61s (< 30m TTL, SAME epoch): 0 GETs, no re-injection
+      currentTime += 61_000;
       requestLog = [];
-      rtA.send('T+30s within TTL', 'm-ttl-30');
+      rtA.send('T+61s within 30m TTL', 'm-ttl-30');
       await vi.waitFor(() => expect(provIsolated.send).toHaveBeenCalledTimes(2), { timeout: 5_000 });
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
 
-      // T+61s (>= 60s TTL, SAME epoch) with 500 failure -> MUST NOT advance lastVerifiedAt
-      currentTime += 31_000;
+      // Past 30m TTL (>= CLOUD_SKILL_DOCS_CACHE_TTL_MS, SAME epoch) with 500 failure -> MUST NOT advance lastVerifiedAt
+      currentTime += CLOUD_SKILL_DOCS_CACHE_TTL_MS;
       skillIndexStatus = 500;
       requestLog = [];
       rtA.send('T+61s server 500', 'm-ttl-61-err');
@@ -2535,8 +2536,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       rt.send('Turn 9 active shared turn', 'r4-m9');
       await vi.waitFor(() => expect(releaseHoldTurn9).toBeTypeOf('function'), { timeout: 5_000 });
 
-      // Advance clock past 60s TTL while live server confirms unchanged doc & audienceDigest -> active append admits!
-      now += 61_000;
+      // Advance clock past 30m TTL while live server confirms unchanged doc & audienceDigest -> active append admits!
+      now += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       requestLog = [];
       const appTtlStatus = rt.send('Append after actor TTL expired unchanged', 'r4-m10');
       expect(appTtlStatus).toBe('queued');
@@ -2546,8 +2547,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(delegates[0]).toContain('Append after actor TTL expired unchanged');
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
 
-      // Subsequent auto-append within refreshed 60s TTL succeeds from cache with 0 extra HTTP GETs
-      now += 5_000;
+      // Subsequent auto-append at T+61s within refreshed 30m TTL succeeds from cache with 0 extra HTTP GETs
+      now += 61_000;
       requestLog = [];
       rt.send('Append within refreshed TTL', 'r4-m11', undefined, undefined, {
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
@@ -2557,7 +2558,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
 
       // Expire TTL again while server returns 500 -> fails closed with deferred & 0 new notifyActiveDelegation calls
-      now += 61_000;
+      now += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       skillIndexStatus = 500;
       skillIndexPayload = null;
       rt.send('Append when server 500', 'r4-m12');
@@ -2693,9 +2694,9 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(histories.get('r5-t-1')?.[0]).toContain('R5_OWNER_ONLY_SECRET');
       expect(seq).toBe(1);
 
-      // Advance past 60s TTL while server fails with 500 continuously:
+      // Advance past 30m TTL while server fails with 500 continuously:
       // single-owner non-isolated thread MUST rotate ONCE to r5-t-2 and deliver Turn 2 cleanly (no loop, no dropped turn).
-      fakeNow += 61_000;
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       skillIndexStatus = 500;
       skillIndexPayload = null;
       rt.send('Turn 2 ordinary message while index down', 'r5-m2');
@@ -2729,7 +2730,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     }
   });
 
-  it('active-turn append re-verifies past 60s TTL/epoch bump while keeping summary replacement, owner revocation fail-closed, participant isolation, and settle-race guards', async () => {
+  it('active-turn append re-verifies past 30m TTL/epoch bump while keeping summary replacement, owner revocation fail-closed, participant isolation, and settle-race guards', async () => {
     configureSharedContextRuntime({ workerUrl: baseUrl, serverId: 'srv-1', token: 'tok-owner-append' });
     setMemoryInjectionEnabled(false);
     setMemoryDaemonEnabled(false);
@@ -2841,7 +2842,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
     try {
       await rt.initialize({ sessionKey: sessName, serverId: 'srv-1', trustedOwnerId: 'owner-1' });
 
-      // Turn 1: single-owner active turn holds open while clock advances past 60s TTL AND epoch bumps harmlessly
+      // Turn 1: single-owner active turn holds open while clock advances past 30m TTL AND epoch bumps harmlessly
       skillIndexStatus = 200;
       skillIndexPayload = {
         docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V1', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 100 }],
@@ -2851,8 +2852,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       await vi.waitFor(() => expect(releaseHoldTurn1).toBeTypeOf('function'), { timeout: 5_000 });
       expect(histories.get('app-t-1')?.[0]).toContain('OPS_SUMMARY_V1');
 
-      // 1) >60s TTL + harmless epoch bump with updated summary V2 (same doc id & audienceDigest) -> auto-append MUST admit!
-      fakeNow += 191_000;
+      // 1) >30m TTL + harmless epoch bump with updated summary V2 (same doc id & audienceDigest) -> auto-append MUST admit!
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       invalidateCloudSkillDocsIndexCache('srv-1');
       skillIndexPayload = {
         docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V2', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 200 }],
@@ -2864,17 +2865,17 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(delegates[0]).toContain('Append at +191s');
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(1);
 
-      // 2) Second append 10s later within refreshed TTL -> delivers from cache with 0 extra HTTP GETs
-      fakeNow += 10_000;
+      // 2) Second append 61s later within refreshed 30m TTL -> delivers from cache with 0 extra HTTP GETs
+      fakeNow += 61_000;
       requestLog = [];
-      rt.send('Append at +201s cached', 'app-m3');
+      rt.send('Append at +61s cached', 'app-m3');
       const resCached = await rt.appendPendingMessagesToActiveTurn(['app-m3'], 'manual-app-m3');
       expect(resCached).toMatchObject({ status: 'delivered' });
       expect(delegates).toHaveLength(2);
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
 
-      // 3) Mixed batch [ownerMsg, participantMsg] past 60s TTL on owner actor_private thread -> owner delivers cleanly, participant stays deferred!
-      fakeNow += 61_000;
+      // 3) Mixed batch [ownerMsg, participantMsg] past 30m TTL on owner actor_private thread -> owner delivers cleanly, participant stays deferred!
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       rt.send('Owner mixed batch ok', 'app-m3b');
       rt.send('Participant blocked on private active turn', 'app-m4', undefined, undefined, {
         sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
@@ -2887,8 +2888,8 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(delegates.join('\n')).not.toContain('Participant blocked on private active turn');
       rt.removePendingMessage('app-m4');
 
-      // 4) Owner-private doc revoked (item missing even with SAME audienceDigest) past 60s TTL -> active append MUST fail closed!
-      fakeNow += 61_000;
+      // 4) Owner-private doc revoked (item missing even with SAME audienceDigest) past 30m TTL -> active append MUST fail closed!
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       invalidateCloudSkillDocsIndexCache('srv-1');
       skillIndexPayload = {
         docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
@@ -2906,7 +2907,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
         foldedFolders: [], totalMatched: 1, truncated: false, visibility: 'actor_private', audienceDigest: 'private:owner-1',
       };
       rt.send('Append racing turn settlement', 'app-m6');
-      fakeNow += 61_000;
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       const delegatesBeforeRace = delegates.length;
       const racePromise = rt.appendPendingMessagesToActiveTurn(['app-m6'], 'manual-app-m6');
       releaseHoldTurn1();
@@ -2931,7 +2932,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       rt.send('Turn 3 holds open for V3 test', 'app-m7');
       await vi.waitFor(() => expect(releaseHoldTurn3).toBeTypeOf('function'), { timeout: 5_000 });
 
-      fakeNow += 61_000;
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       invalidateCloudSkillDocsIndexCache('srv-1');
       skillIndexPayload = {
         docs: [{ id: 'cdoc_owner_keep', name: 'ops.md', folderId: null, folderPath: null, summary: 'OPS_SUMMARY_V3', aiIndexMode: 'pin', shared: false, ownerName: 'Owner', updatedAt: 300 }],
@@ -3055,7 +3056,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       await vi.waitFor(() => expect(releaseHoldTurn3).toBeTypeOf('function'), { timeout: 5_000 });
       expect(rt.getTurnOriginSummary().state).toBe('owner');
 
-      fakeNow += 61_000;
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       rt.send('Owner clear batch', 'r2-m3a');
       rt.send('Bob clear batch', 'r2-m3b', undefined, undefined, {
         sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-1' } } },
@@ -3078,7 +3079,7 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(requestLog.filter((l) => l === 'GET /api/cloud-docs/skill-index')).toHaveLength(0);
       rt.removePendingMessage('r2-m3c');
 
-      fakeNow += 61_000;
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       invalidateCloudSkillDocsIndexCache('srv-1');
       requestLog = [];
       rt.send('Owner append into mixed expired TTL', 'r2-m3d');
@@ -3100,12 +3101,12 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       expect(idleRes).toEqual({ status: 'dispatched_as_new_turn' });
       await vi.waitFor(() => expect(rt.getStatus()).toBe('idle'), { timeout: 5_000 });
 
-      // Hold Turn 4 active, advance past 60s TTL, hold skill-index HTTP response while settling Turn 4 mid-await:
+      // Hold Turn 4 active, advance past 30m TTL, hold skill-index HTTP response while settling Turn 4 mid-await:
       // allowDispatchAsNewTurn MUST abort cleanly with 'stale' (never calling _drainPending or starting a new turn during reval) and 0 notifyActiveDelegation!
       rt.send('Turn 4 hold async fetch settle', 'r2-m4');
       await vi.waitFor(() => expect(releaseHoldTurn4).toBeTypeOf('function'), { timeout: 5_000 });
 
-      fakeNow += 61_000;
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_TTL_MS + 1_000;
       invalidateCloudSkillDocsIndexCache('srv-1');
       rt.send('External append during mid-fetch settle', 'r2-m5');
 
