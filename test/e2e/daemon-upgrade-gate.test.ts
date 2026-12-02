@@ -1351,4 +1351,82 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
       realFs.rmSync(realDir, { recursive: true, force: true });
     }
   });
+
+  it('keeps Windows RD commit fence locked while still running past 15m, unlocks on late (>15m) terminal receipt, and unlocks when VBS launcher fails with exit 1', async () => {
+    const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const fsMod = await import('node:fs');
+    const realDir = realFs.mkdtempSync(join(tmpdir(), 'imcodes-gate-win-slow-'));
+    const rdSent: Array<Record<string, unknown>> = [];
+    const rd = new DaemonRemoteDesktop({
+      platform: 'win32',
+      arch: 'x64',
+      root: '/tmp/nonexistent-rd-fence-win-slow',
+      trustedSignerSha256: 'a'.repeat(64),
+      send: (msg) => { rdSent.push(msg); },
+      resolveArtifact: () => null,
+      createHost: () => ({
+        handle: async () => true,
+        close: () => {},
+        hasTrackedSessions: () => false,
+        activeConnections: () => [],
+      }),
+    });
+    setDaemonRemoteDesktop(rd);
+
+    const origPlatform = process.platform;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const waitReal = async (check: () => boolean, maxAttempts = 250) => {
+      for (let i = 0; i < maxAttempts; i++) {
+        if (check()) return;
+        await new Promise<void>((resolve) => {
+          const id = setInterval(() => { clearInterval(id); resolve(); }, 20);
+        });
+      }
+    };
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const winSlowDir = join(realDir, 'slow-win');
+      realFs.mkdirSync(winSlowDir, { recursive: true });
+      vi.mocked(fsMod.mkdtempSync).mockReturnValueOnce(winSlowDir);
+
+      const serverLink = { send: vi.fn() } as { send: ReturnType<typeof vi.fn> };
+      handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test', source: 'auto' }, serverLink as any);
+      await waitReal(() => serverLink.send.mock.calls.some((c) => c[0]?.type === DAEMON_MSG.UPGRADING));
+      expect(serverLink.send.mock.calls.map((c) => c[0])).toContainEqual(expect.objectContaining({ type: DAEMON_MSG.UPGRADING }));
+
+      // 1) Still running at 16 minutes (> 15m memory freeze watchdog) without result file -> stays fenced!
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(1);
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'wslow-1', sessionId: 'sslow-1', capability: 'cap-s' });
+      expect(rdSent.at(-1)).toMatchObject({ type: REMOTE_DESKTOP_MSG.TERMINAL, reason: REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE });
+
+      // 2) Late terminal failure (>15m, e.g. dual tgz + npm fallback finished at 16m30s) -> unlocks RD fence!
+      realFs.writeFileSync(join(winSlowDir, 'upgrade-result.json'), JSON.stringify({ status: 'failed' }));
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(0);
+      rdSent.length = 0;
+      await rd.handle({ type: REMOTE_DESKTOP_MSG.PREPARE, requestId: 'wslow-2', sessionId: 'sslow-2', capability: 'cap-s' });
+      expect(rdSent.some((m) => m.reason === REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE)).toBe(false);
+
+      // 3) VBS launched wscript successfully, WshShell.Run failed and VBS exited 1 -> unlocks immediately!
+      const winVbsFailDir = join(realDir, 'vbs-fail');
+      realFs.mkdirSync(winVbsFailDir, { recursive: true });
+      vi.mocked(fsMod.mkdtempSync).mockReturnValueOnce(winVbsFailDir);
+      mocks.spawnedChildren.length = 0;
+      const serverLink2 = { send: vi.fn() } as { send: ReturnType<typeof vi.fn> };
+      handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test', source: 'auto' }, serverLink2 as any);
+      await waitReal(() => mocks.spawnedChildren.length > 0 && serverLink2.send.mock.calls.some((c) => c[0]?.type === DAEMON_MSG.UPGRADING));
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(1);
+      mocks.spawnedChildren[0]!.emit('exit', 1, null);
+      expect((rd as unknown as { upgradeCommitFenceDepth: number }).upgradeCommitFenceDepth).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      vi.restoreAllMocks();
+      setDaemonRemoteDesktop(null);
+      realFs.rmSync(realDir, { recursive: true, force: true });
+    }
+  });
 });

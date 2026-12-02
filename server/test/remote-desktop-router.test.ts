@@ -2829,4 +2829,179 @@ describe('Relay restart re-attachment and transient WS survival', () => {
     });
     router.stopAll();
   });
+
+  it('keeps rejected reattachableRoutes active until TERMINAL or lease expiry even when STOP send fails, and rejects repeat RESUME immediately', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const daemonMessages: Array<Record<string, unknown>> = [];
+      const browserMessages: Array<Record<string, unknown>> = [];
+      let stopShouldSucceed = false;
+      const cap = 'R'.repeat(43);
+
+      const router = new RemoteDesktopRouter({
+        serverId: () => 'reattach-reject-hold-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 5,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (msg) => {
+          daemonMessages.push(msg);
+          return stopShouldSucceed;
+        },
+        sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+        onIdle,
+        now: () => Date.now(),
+        resolveAccess: async () => null, // explicit access denial
+      });
+
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_reject_sess1',
+        requestId: 'reattach_reject_req01',
+        capability: cap,
+        expiresAt: baseNow + 60_000,
+        leaseExpiresAt: baseNow + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+
+      const sock1 = { close: vi.fn() } as unknown as WebSocket;
+      const resumeMsg = {
+        type: REMOTE_DESKTOP_MSG.RESUME,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: 'reattach_reject_req01',
+        sessionId: 'reattach_reject_sess1',
+        capability: cap,
+      };
+      await router.handleBrowser(sock1, 'revoked-user', resumeMsg);
+
+      // Even though access was denied and sendDaemon(STOP) returned false, entry stays terminating+active!
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // Repeat RESUME while terminating is immediately rejected without duplicate STOP.
+      const sock2 = { close: vi.fn() } as unknown as WebSocket;
+      await router.handleBrowser(sock2, 'revoked-user', resumeMsg);
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY,
+      });
+
+      // Lease expires -> entry clears and fires onIdle once.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      // Second test: STOP succeeds, still waits for TERMINAL before releasing idle.
+      stopShouldSucceed = true;
+      daemonMessages.length = 0;
+      const now2 = Date.now();
+      router.registerReattachableRoutes([{
+        sessionId: 'reattach_reject_sess2',
+        requestId: 'reattach_reject_req02',
+        capability: cap,
+        expiresAt: now2 + 60_000,
+        leaseExpiresAt: now2 + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        peerConnected: true,
+        routeGeneration: 4,
+      }], 5);
+      await router.handleBrowser(sock1, 'revoked-user', {
+        ...resumeMsg,
+        requestId: 'reattach_reject_req02',
+        sessionId: 'reattach_reject_sess2',
+      });
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+
+      router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: 'reattach_reject_req02',
+        sessionId: 'reattach_reject_sess2',
+        capability: cap,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+      }, 5);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      router.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps online stopAll(EXECUTION_DISABLED) reattachableRoutes active until TERMINAL or lease expiry while emitting STOP', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 1_700_000_000_000;
+      vi.setSystemTime(baseNow);
+      const onIdle = vi.fn();
+      const daemonMessages: Array<Record<string, unknown>> = [];
+      const cap = 'S'.repeat(43);
+
+      const router = new RemoteDesktopRouter({
+        serverId: () => 'stopall-reattach-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 5,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: (msg) => { daemonMessages.push(msg); return true; },
+        sendBrowser: () => {},
+        onIdle,
+        now: () => Date.now(),
+      });
+
+      router.registerReattachableRoutes([{
+        sessionId: 'stopall_reattach_01',
+        requestId: 'stopall_reattach_r1',
+        capability: cap,
+        expiresAt: baseNow + 60_000,
+        leaseExpiresAt: baseNow + 30_000,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        peerConnected: true,
+        routeGeneration: 3,
+      }], 5);
+
+      router.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === 'stopall_reattach_01')).toHaveLength(1);
+      expect(router.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // New RESUME while terminating is refused immediately.
+      await router.handleBrowser({ close: vi.fn() } as unknown as WebSocket, 'owner-user', {
+        type: REMOTE_DESKTOP_MSG.RESUME,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        requestId: 'stopall_reattach_r1',
+        sessionId: 'stopall_reattach_01',
+        capability: cap,
+      });
+      expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(1);
+
+      // TERMINAL completes termination and fires onIdle once.
+      router.handleDaemon({
+        type: REMOTE_DESKTOP_MSG.TERMINAL,
+        requestId: 'stopall_reattach_r1',
+        sessionId: 'stopall_reattach_01',
+        capability: cap,
+        reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+      }, 5);
+      expect(router.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

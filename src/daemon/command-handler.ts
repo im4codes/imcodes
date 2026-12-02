@@ -10786,15 +10786,18 @@ async function handleDaemonUpgrade(
     upgradeRdCommitFenceRelease?.();
     upgradeRdCommitFenceRelease = null;
   };
-  const detachAttemptLifecycle = (): (() => void) => {
+  const detachAttemptLifecycle = (): { complete: () => void; isCompleted: () => boolean } => {
     const handoffFenceRelease = upgradeRdCommitFenceRelease;
     upgradeRdCommitFenceRelease = null;
     let completed = false;
-    return () => {
-      if (completed) return;
-      completed = true;
-      handoffFenceRelease?.();
-      releaseUpgradeMemoryFreeze();
+    return {
+      complete: () => {
+        if (completed) return;
+        completed = true;
+        handoffFenceRelease?.();
+        releaseUpgradeMemoryFreeze();
+      },
+      isCompleted: () => completed,
     };
   };
   const TERMINAL_NO_RESTART_OUTCOMES = new Set(['failed', 'rolled_back', 'refused', 'noop', 'skipped']);
@@ -10813,16 +10816,20 @@ async function handleDaemonUpgrade(
       return null;
     }
   };
-  const watchTerminalUpgradeResultFile = (resultFile: string, onTerminalNoRestart: () => void): void => {
-    const startedAt = Date.now();
-    const backoffMs = [100, 200, 500, 1000, 2000, 5000, 10_000];
+  const watchTerminalUpgradeResultFile = (
+    resultFile: string,
+    lifecycle: { complete: () => void; isCompleted: () => boolean },
+  ): void => {
+    // Decoupled from UPGRADE_MEMORY_FREEZE_TTL_MS: Windows dual-attempt installs
+    // can exceed 15 minutes before finally writing upgrade-result.json.
+    const backoffMs = [100, 200, 500, 1000, 2000, 5000, 10_000, 30_000];
     let step = 0;
     const poll = () => {
+      if (lifecycle.isCompleted()) return;
       if (readTerminalUpgradeOutcome(resultFile) !== null) {
-        onTerminalNoRestart();
+        lifecycle.complete();
         return;
       }
-      if (Date.now() - startedAt >= UPGRADE_MEMORY_FREEZE_TTL_MS) return;
       const delay = backoffMs[Math.min(step, backoffMs.length - 1)]!;
       step += 1;
       const timer = setTimeout(poll, delay);
@@ -10947,14 +10954,14 @@ async function handleDaemonUpgrade(
           scriptDir: bundledResult.detachedScriptDir,
         }, 'daemon.upgrade: bundled daemon-runtime detached switch runner spawned');
       }
-      const completeAttemptWithoutRestart = detachAttemptLifecycle();
+      const attemptLifecycle = detachAttemptLifecycle();
       const resultFile = bundledResult.status === 'handoff_uncertain'
         ? join(bundledResult.detachedScriptDir, 'switch-result.json')
         : (bundledResult.detachedResultFile ?? (bundledResult.detachedScriptDir
           ? join(bundledResult.detachedScriptDir, 'switch-result.json')
           : undefined));
       if (resultFile) {
-        watchTerminalUpgradeResultFile(resultFile, completeAttemptWithoutRestart);
+        watchTerminalUpgradeResultFile(resultFile, attemptLifecycle);
       }
       upgradeScriptSpawned = true;
       announceUpgrading();
@@ -11074,12 +11081,17 @@ async function handleDaemonUpgrade(
       logger.error({ err }, 'daemon.upgrade: failed to stage upgrade runner — cannot proceed');
       return;
     }
-    const completeAttemptWithoutRestart = detachAttemptLifecycle();
+    const attemptLifecycle = detachAttemptLifecycle();
     launched.wscriptChild?.on?.('error', () => {
-      completeAttemptWithoutRestart();
+      attemptLifecycle.complete();
+    });
+    launched.wscriptChild?.on?.('exit', (code, signal) => {
+      if ((code !== 0 && code !== null) || signal !== null) {
+        attemptLifecycle.complete();
+      }
     });
     if (launched.resultFile) {
-      watchTerminalUpgradeResultFile(launched.resultFile, completeAttemptWithoutRestart);
+      watchTerminalUpgradeResultFile(launched.resultFile, attemptLifecycle);
     }
     upgradeScriptSpawned = true;
     announceUpgrading();
@@ -11165,9 +11177,9 @@ async function handleDaemonUpgrade(
     ...(r2Tarball.ok ? { fallbackPkgSpec, expectedBytes: r2Tarball.expectedBytes } : {}),
     ...(legacyFallbackPrefix ? { npmPrefix: legacyFallbackPrefix } : {}),
   });
-  const completeAttemptWithoutRestart = detachAttemptLifecycle();
+  const attemptLifecycle = detachAttemptLifecycle();
   child.on('error', () => {
-    completeAttemptWithoutRestart();
+    attemptLifecycle.complete();
   });
   child.on('exit', (code, signal) => {
     try {
@@ -11204,7 +11216,7 @@ async function handleDaemonUpgrade(
           });
       }
     } finally {
-      completeAttemptWithoutRestart();
+      attemptLifecycle.complete();
     }
   });
   child.unref();

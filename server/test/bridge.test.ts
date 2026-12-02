@@ -2362,6 +2362,59 @@ describe('WsBridge', () => {
         expect(frames(ws)).toHaveLength(2);
         expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
       });
+
+      it('holds deferred upgrade after online stopAll(EXECUTION_DISABLED) on reattachableRoutes until TERMINAL clears', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const bridge = WsBridge.get(serverId);
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+
+        const ws = new MockWs();
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        const cap = 'T'.repeat(43);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+          activeRemoteDesktopRoutes: [{
+            sessionId: 'stopall_bridge_01',
+            requestId: 'stopall_req_12345',
+            capability: cap,
+            expiresAt: Date.now() + 60_000,
+            leaseExpiresAt: Date.now() + 30_000,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 1,
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            peerConnected: true,
+          }],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(0);
+
+        // Online kill switch (stopAllRemoteDesktop(EXECUTION_DISABLED)) sends STOP and keeps upgrade held until TERMINAL!
+        bridge.stopAllRemoteDesktop(REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        const sentMessages = ws.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+        expect(sentMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP && m.sessionId === 'stopall_bridge_01')).toHaveLength(1);
+        expect(frames(ws)).toHaveLength(0);
+
+        // TERMINAL arrives -> clears terminating entry and flushes deferred upgrade ONCE!
+        ws.emit('message', JSON.stringify({
+          type: REMOTE_DESKTOP_MSG.TERMINAL,
+          requestId: 'stopall_req_12345',
+          sessionId: 'stopall_bridge_01',
+          capability: cap,
+          reason: REMOTE_DESKTOP_TERMINAL_REASON.STOPPED_BY_CONTROLLER,
+        }));
+        await flushAsync();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(frames(ws)).toHaveLength(1);
+        expect(frames(ws)[0]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
     });
 
     describe('controlled-node authentication latency (the fixed ~30 s before the first heartbeat_ack)', () => {

@@ -298,6 +298,7 @@ interface ReattachableRouteEntry {
   expiresAt: number;
   leaseExpiresAt: number;
   expiryTimer: ReturnType<typeof setTimeout> | null;
+  terminating?: boolean;
 }
 
 export interface RemoteDesktopRouterStats {
@@ -611,6 +612,20 @@ export class RemoteDesktopRouter {
       const leaseExpiresAt = Math.min(summary.leaseExpiresAt, now + REMOTE_DESKTOP_LIMITS.LEASE_DURATION_MS, expiresAt);
       if (expiresAt <= now || leaseExpiresAt <= now) continue;
       const existing = this.reattachableRoutes.get(summary.sessionId);
+      if (
+        existing
+        && existing.terminating
+        && existing.daemonGeneration === daemonGeneration
+        && existing.summary.requestId === summary.requestId
+      ) {
+        this.hooks.sendDaemon({
+          type: REMOTE_DESKTOP_MSG.STOP,
+          requestId: existing.summary.requestId,
+          sessionId: existing.summary.sessionId,
+          capability: existing.summary.capability,
+        }, existing.daemonGeneration);
+        continue;
+      }
       if (existing) this.clearReattachableEntry(summary.sessionId, existing);
       const ttlMs = Math.max(1, Math.min(expiresAt, leaseExpiresAt) - now);
       const entry: ReattachableRouteEntry = {
@@ -672,9 +687,10 @@ export class RemoteDesktopRouter {
           && offeredHash.length === pending.capabilityHash.length
           && timingSafeEqual(offeredHash, pending.capabilityHash)
         ) {
-          const wasActive = this.hasActiveSessions();
           this.clearReattachableEntry(parsed.value.sessionId, pending);
-          this.notifyIdleIfNeeded(wasActive);
+          if (!this.hasActiveSessions()) {
+            this.hooks.onIdle?.();
+          }
           return true;
         }
       }
@@ -1195,6 +1211,7 @@ export class RemoteDesktopRouter {
     const generation = this.hooks.daemonGeneration();
     const matchesPending = Boolean(
       pending
+      && !pending.terminating
       && pending.daemonGeneration === generation
       && pending.summary.requestId === message.requestId
       && offeredHash.length === pending.capabilityHash.length
@@ -1216,22 +1233,27 @@ export class RemoteDesktopRouter {
 
     const isPendingOwner = () => (
       this.reattachableRoutes.get(message.sessionId) === pending
+      && !pending.terminating
       && !this.routesBySession.has(message.sessionId)
       && this.hooks.daemonGeneration() === generation
     );
 
     const abortPendingReattach = (stopOnDaemon: boolean): void => {
       if (!isPendingOwner()) return;
-      const wasActive = this.hasActiveSessions();
-      this.clearReattachableEntry(message.sessionId, pending);
       if (stopOnDaemon) {
+        // Keep the entry active (marked terminating, unable to reattach) until the
+        // daemon confirms termination with TERMINAL, its lease expires, or its generation ends.
+        pending.terminating = true;
         this.hooks.sendDaemon({
           type: REMOTE_DESKTOP_MSG.STOP,
           requestId: pending.summary.requestId,
           sessionId: pending.summary.sessionId,
-          capability: message.capability,
+          capability: pending.summary.capability,
         }, generation);
+        return;
       }
+      const wasActive = this.hasActiveSessions();
+      this.clearReattachableEntry(message.sessionId, pending);
       this.notifyIdleIfNeeded(wasActive);
     };
 
@@ -1518,7 +1540,26 @@ export class RemoteDesktopRouter {
   stopAll(reason: RemoteDesktopTerminalReason = REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR): void {
     const wasActive = this.hasActiveSessions();
     this.authorizationEpoch++;
+    const currentGeneration = this.hooks.daemonGeneration();
+    const daemonAlive = reason !== REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED
+      && this.hooks.daemonAvailable();
+    const now = this.now();
     for (const [sessionId, entry] of [...this.reattachableRoutes.entries()]) {
+      if (
+        daemonAlive
+        && entry.daemonGeneration === currentGeneration
+        && entry.expiresAt > now
+        && entry.leaseExpiresAt > now
+      ) {
+        entry.terminating = true;
+        this.hooks.sendDaemon({
+          type: REMOTE_DESKTOP_MSG.STOP,
+          requestId: entry.summary.requestId,
+          sessionId: entry.summary.sessionId,
+          capability: entry.summary.capability,
+        }, entry.daemonGeneration);
+        continue;
+      }
       this.clearReattachableEntry(sessionId, entry);
     }
     for (const [socket, pending] of [...this.pendingGuestBySocket.entries()]) {
