@@ -140,9 +140,12 @@ describe('parseAgyCredentialBlob', () => {
       .toUpperCase();
     expect(parseAgyCredentialBlob(hexJsonUpper)).toEqual({ accessToken: FAKE_ACCESS_CRED, expired: false });
 
-    // Genuine even-length hex bearer tokens are NOT hex-decoded into garbage and stay intact
+    // Genuine even-length hex bearer tokens are NOT hex-decoded into garbage and stay intact,
+    // even when raw bytes begin with 0x7b ('{')
     const rawHexBearer = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
     expect(parseAgyCredentialBlob(rawHexBearer)).toEqual({ accessToken: rawHexBearer, expired: false });
+    const hexInvalidBracedToken = Buffer.from('{not-json', 'utf8').toString('hex');
+    expect(parseAgyCredentialBlob(hexInvalidBracedToken)).toEqual({ accessToken: hexInvalidBracedToken, expired: false });
   });
 });
 
@@ -895,4 +898,44 @@ describe('agy banked resets daemon keyring opt-in, cross-platform reads, list & 
     expect(seenClaimUserAgents).toEqual([AGY_CLOUD_CODE_USER_AGENT, AGY_CLOUD_CODE_USER_AGENT]);
     expect(claim403).toEqual({ ok: false, error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED });
   });
+
+  it.each([
+    [401, AGY_BANKED_RESETS_ERROR.NO_AUTH],
+    [403, AGY_BANKED_RESETS_ERROR.REQUEST_FAILED],
+  ] as const)(
+    'does not let /usage fallback swallow persistent final %i in listAgyBankedResets',
+    async (statusCode, expectedError) => {
+      setAgyBankedResetsOptIn(true);
+      const probeWithFallbackResets = vi.fn(async () => ({
+        provider: 'agy' as const,
+        fetchedAt: Date.now(),
+        buckets: [],
+        bankedResets: [{ resetId: 'rst_stale_fallback', displayLabel: 'Stale', claimable: true, remainingCount: 1, bucketIds: [] }],
+      }));
+      const cachedUsageWithEmptyResets = vi.fn(() => ({
+        provider: 'agy' as const,
+        fetchedAt: Date.now(),
+        buckets: [],
+        bankedResets: [],
+      }));
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: 'denied' }), { status: statusCode }));
+
+      const res = await listAgyBankedResets({
+        platform: 'linux',
+        execFile: vi.fn(async () => ({ stdout: FAKE_ACCESS_CRED, stderr: '' })),
+        readTextFile: vi.fn(async (p: string) => {
+          if (p.endsWith('default_project_id.txt')) return 'proj-fallback-guard\n';
+          throw new Error('ENOENT');
+        }),
+        probeUsage: probeWithFallbackResets,
+        peekCachedUsage: cachedUsageWithEmptyResets,
+        fetchFn: fetchMock as unknown as typeof fetch,
+        env: {},
+      });
+
+      expect(probeWithFallbackResets).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(res).toEqual({ ok: false, error: expectedError });
+    },
+  );
 });

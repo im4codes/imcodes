@@ -2,6 +2,8 @@
  * @vitest-environment jsdom
  */
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import {
@@ -481,13 +483,30 @@ describe('AgyResetCredits & UsageFooter integration', () => {
     fireEvent.mouseDown(document.body);
     expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
 
-    // 4. Escape closes panel and restores focus to trigger
-    fireEvent.click(trigger);
-    await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(4));
-    expect(view.container.querySelector('.codex-credits-panel')).not.toBeNull();
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
-    expect(document.activeElement).toBe(trigger);
+    // 4. Escape (while focused inside popover) closes panel, restores focus to trigger,
+    // and consumes the event before any pre-registered bubble session-stop keydown handler
+    const sessionStopSpy = vi.fn();
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) sessionStopSpy();
+    };
+    document.addEventListener('keydown', onDocKeyDown);
+    try {
+      fireEvent.click(trigger);
+      await waitFor(() => expect(listAgyBankedResets).toHaveBeenCalledTimes(4));
+      const panelCloseBtn = view.container.querySelector('.codex-credits-close') as HTMLButtonElement;
+      panelCloseBtn.focus();
+      expect(document.activeElement).toBe(panelCloseBtn);
+      fireEvent.keyDown(panelCloseBtn, { key: 'Escape' });
+      expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(sessionStopSpy).not.toHaveBeenCalled();
+
+      // Once popover is closed, Escape reaches global handler normally
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(sessionStopSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener('keydown', onDocKeyDown);
+    }
 
     // 5. Clicking trigger while open closes cleanly without double-toggle reopening
     fireEvent.click(trigger);
@@ -497,5 +516,9 @@ describe('AgyResetCredits & UsageFooter integration', () => {
     fireEvent.mouseDown(trigger);
     fireEvent.click(trigger);
     expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+
+    // 6. Close button CSS guarantees >= 28x28px touch target
+    const css = readFileSync(resolve(import.meta.dirname, '../src/styles.css'), 'utf8');
+    expect(css).toMatch(/\.codex-credits-close\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*min-height:\s*28px;/);
   });
 });

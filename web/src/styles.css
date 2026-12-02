@@ -10413,7 +10413,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .codex-credits-panel-actions { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; }
 .codex-credits-refresh,
 .codex-credits-close { flex: 0 0 auto; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; background: rgba(55,65,81,0.92); border: 1px solid rgba(148,163,184,0.24); border-radius: 5px; color: #c4b5fd; cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
-.codex-credits-close { color: #cbd5e1; font-size: 14px; }
+.codex-credits-close { width: 28px; min-width: 28px; height: 28px; min-height: 28px; color: #cbd5e1; font-size: 15px; }
 .codex-credits-refresh:hover:not(:disabled),
 .codex-credits-close:hover { color: #ede9fe; border-color: rgba(196,181,253,0.5); background: rgba(76,29,149,0.5); }
 .codex-credits-refresh:disabled { cursor: not-allowed; opacity: 0.45; }

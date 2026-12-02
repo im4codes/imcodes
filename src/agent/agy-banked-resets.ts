@@ -175,6 +175,16 @@ function parseExpiryMs(raw: unknown): number | undefined {
   return undefined;
 }
 
+function tryParseJsonObject(text: string): Record<string, unknown> | null {
+  if (!text.startsWith('{')) return null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Decode a credential payload stored by `zalando/go-keyring` (optionally prefixed
  * with `go-keyring-base64:`) or AGY JSON token file into an access token + expiry flag.
@@ -191,7 +201,7 @@ export function parseAgyCredentialBlob(rawBlob: string): AgyParsedToken | null {
   // structured keyring/JSON blob so genuine even-length hex bearer tokens remain intact.
   if (/^[0-9a-fA-F]{16,}$/u.test(decoded) && decoded.length % 2 === 0) {
     const hexDecoded = Buffer.from(decoded, 'hex').toString('utf8').replace(/\0+$/gu, '').trim();
-    if (hexDecoded.startsWith(GO_KEYRING_B64_PREFIX) || hexDecoded.startsWith('{')) {
+    if (hexDecoded.startsWith(GO_KEYRING_B64_PREFIX) || tryParseJsonObject(hexDecoded) !== null) {
       decoded = hexDecoded;
     }
   }
@@ -781,6 +791,14 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
 
     if (!res.ok) {
       logger.warn({ status: res.status }, 'agy banked-resets: retrieveUserQuotaSummary failed');
+      if (res.status === 401 || res.status === 403) {
+        return {
+          ok: false,
+          error: res.status === 401
+            ? AGY_BANKED_RESETS_ERROR.NO_AUTH
+            : AGY_BANKED_RESETS_ERROR.REQUEST_FAILED,
+        };
+      }
       const fallback = resolveUsageFallbackResets(deps, budget);
       if (fallback !== undefined) {
         return {
@@ -795,9 +813,7 @@ async function listAgyBankedResetsImpl(deps?: AgyBankedResetsDeps): Promise<List
       }
       return {
         ok: false,
-        error: res.status === 401
-          ? AGY_BANKED_RESETS_ERROR.NO_AUTH
-          : AGY_BANKED_RESETS_ERROR.REQUEST_FAILED,
+        error: AGY_BANKED_RESETS_ERROR.REQUEST_FAILED,
       };
     }
 

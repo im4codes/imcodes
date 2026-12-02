@@ -102,10 +102,22 @@ describe('CodexResetCredits expiry display', () => {
     fireEvent.mouseDown(document.body);
     expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
 
-    fireEvent.click(trigger);
-    await waitFor(() => expect(listCodexResetCredits).toHaveBeenCalledTimes(4));
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
-    expect(document.activeElement).toBe(trigger);
+    const sessionStopSpy = vi.fn();
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) sessionStopSpy();
+    };
+    document.addEventListener('keydown', onDocKeyDown);
+    try {
+      fireEvent.click(trigger);
+      await waitFor(() => expect(listCodexResetCredits).toHaveBeenCalledTimes(4));
+      const panelCloseBtn = view.container.querySelector('.codex-credits-close') as HTMLButtonElement;
+      panelCloseBtn.focus();
+      fireEvent.keyDown(panelCloseBtn, { key: 'Escape' });
+      expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(sessionStopSpy).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', onDocKeyDown);
+    }
   });
 });

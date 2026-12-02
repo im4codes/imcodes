@@ -116,16 +116,18 @@ export function ResetCreditsPopover({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
         closeAndFocusTrigger();
       }
     };
     document.addEventListener('pointerdown', handleOutsidePress, true);
     document.addEventListener('mousedown', handleOutsidePress, true);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       document.removeEventListener('pointerdown', handleOutsidePress, true);
       document.removeEventListener('mousedown', handleOutsidePress, true);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [closeAndFocusTrigger, onOpenChange, open]);
 
