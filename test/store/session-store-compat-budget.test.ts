@@ -14,8 +14,8 @@ vi.mock('../../shared/session-store-compat.js', async (importOriginal) => ({
 }));
 
 import {
-  configureSessionStoreWriteAuthority, flushStore, loadStore, resetSessionStoreAuthorityForTests,
-  upsertSession, waitForCompatExportForTests, waitForSessionStoreSnapshotForTests, type SessionRecord,
+  configureSessionStoreWriteAuthority, drainSessionStoreForTests, flushStore, loadStore, resetSessionStoreAuthorityForTests,
+  upsertSession, waitForCompatExportForTests, type SessionRecord,
 } from '../../src/store/session-store.js';
 import { currentDaemonProcessIdentity } from '../../src/daemon/instance-lock.js';
 import logger from '../../src/util/logger.js';
@@ -39,8 +39,7 @@ afterEach(async () => {
   try {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    await waitForCompatExportForTests().catch(() => undefined);
-    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    await drainSessionStoreForTests().catch(() => undefined);
   } finally {
     resetSessionStoreAuthorityForTests();
     vi.unstubAllEnvs();

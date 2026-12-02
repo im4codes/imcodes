@@ -7,6 +7,7 @@ import {
   authorizeClosedSessionRemoval,
   authorizeEmptySessionStoreWrite,
   configureSessionStoreWriteAuthority,
+  drainSessionStoreForTests,
   flushStore,
   loadStore,
   listSessions,
@@ -15,7 +16,6 @@ import {
   setSessionStoreBackupIntervalMsForTests,
   setSessionStoreSweepSliceMsForTests,
   upsertSession,
-  waitForCompatExportForTests,
   waitForSessionStoreSnapshotForTests,
   type SessionRecord,
 } from '../../src/store/session-store.js';
@@ -81,8 +81,7 @@ afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     await flushStore().catch(() => {});
-    await waitForCompatExportForTests().catch(() => undefined);
-    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    await drainSessionStoreForTests().catch(() => undefined);
   } finally {
     resetSessionStoreAuthorityForTests();
     vi.unstubAllEnvs();

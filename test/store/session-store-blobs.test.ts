@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   configureSessionStoreWriteAuthority,
+  drainSessionStoreForTests,
   flushStore,
   getSession,
   loadStore,
@@ -69,8 +70,7 @@ afterEach(async () => {
   try {
     vi.useRealTimers();
     vi.restoreAllMocks();
-    await waitForCompatExportForTests().catch(() => undefined);
-    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    await drainSessionStoreForTests().catch(() => undefined);
   } finally {
     resetSessionStoreAuthorityForTests();
     vi.unstubAllEnvs();

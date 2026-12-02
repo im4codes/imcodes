@@ -391,6 +391,8 @@ let writeTimer: ReturnType<typeof setTimeout> | null = null;
 let writeTimerPath: string | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
 let pendingWrite: Promise<void> | null = null;
+let startupProbeGeneration = 0;
+let authorityResetEpoch = 0;
 let store: SessionStore = { sessions: {} };
 let storeLoaded = false;
 let storeWriteAuthority: SessionStoreWriteAuthority | null = null;
@@ -448,6 +450,8 @@ export function authorizeEmptySessionStoreWrite(): void {
 
 /** Test seam: return to the non-authoritative (consumer) default. */
 export function resetSessionStoreAuthorityForTests(): void {
+  startupProbeGeneration += 1;
+  authorityResetEpoch += 1;
   if (writeTimer) {
     clearTimeout(writeTimer);
     writeTimer = null;
@@ -1050,6 +1054,7 @@ function reconcilePersistedSessions(): boolean {
 
 /** After loadStore, detect actual state of each session from terminal and emit corrections. */
 async function probeSessionStates(targetPath: string): Promise<void> {
+  const probeGen = startupProbeGeneration;
   // Snapshot loaded non-transport running sessions before any await so sessions
   // upserted immediately after `await loadStore()` are never probed by this pass.
   const candidates = Object.values(store.sessions).filter(
@@ -1058,8 +1063,10 @@ async function probeSessionStates(targetPath: string): Promise<void> {
   if (candidates.length === 0) return;
   try {
     const { detectStatusAsync } = await import('../agent/detect.js');
+    if (startupProbeGeneration !== probeGen) return;
     let mutated = false;
     for (const s of candidates) {
+      if (startupProbeGeneration !== probeGen) return;
       if (store.sessions[s.name] !== s || s.state !== 'running') continue;
       let newState: 'idle' | 'running' = 'running';
       try {
@@ -1069,6 +1076,7 @@ async function probeSessionStates(targetPath: string): Promise<void> {
         // tmux session may not exist — mark idle
         newState = 'idle';
       }
+      if (startupProbeGeneration !== probeGen) return;
       if (store.sessions[s.name] === s && s.state === 'running' && newState !== s.state) {
         s.state = newState;
         s.updatedAt = Date.now();
@@ -1077,7 +1085,7 @@ async function probeSessionStates(targetPath: string): Promise<void> {
         emitSessionStateProbeCorrection(s.name, newState);
       }
     }
-    if (mutated) scheduleWrite(targetPath);
+    if (mutated && startupProbeGeneration === probeGen) scheduleWrite(targetPath);
   } catch { /* probeSessionStates is best-effort — don't crash daemon */ }
 }
 
@@ -1128,6 +1136,7 @@ async function findChangedSessions(): Promise<Set<string>> {
  * flushStore() (shutdown) and the periodic full check use.
  */
 async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forceSweep = false, requireWrite = false): Promise<void> {
+  const resetEpoch = authorityResetEpoch;
   // Outside the best-effort catch on purpose: a test reaching the real store
   // must fail loudly, never be swallowed as a lost write.
   if (!hasWriteAuthority(targetPath)) {
@@ -1139,6 +1148,7 @@ async function writeStoreToDisk(bestEffort: boolean, targetPath = dbPath(), forc
   try {
     const handle = writerHandle(targetPath);
     const swept = sweep ? await findChangedSessions() : new Set<string>();
+    if (authorityResetEpoch !== resetEpoch) return;
     // A strict native-start barrier or yielding sweep must not commit after
     // another daemon took over the instance lock while findChangedSessions yielded.
     if (sweep) {
@@ -1634,6 +1644,31 @@ export function sessionStoreWriterConnectionForTests(): SessionDbHandle['db'] | 
 /** Test seam: resolves when a started snapshot has finished. */
 export async function waitForSessionStoreSnapshotForTests(): Promise<void> {
   await waitForSessionStoreSnapshot();
+}
+
+/**
+ * Test seam: deterministic teardown barrier. Invalidates pending startup probes,
+ * cancels any un-fired debounced write timer, waits for queued SQLite writes and
+ * credential-scrub retries, then drains compatibility exports and snapshots so
+ * reset/temp-dir removal cannot race background writers.
+ */
+export async function drainSessionStoreForTests(): Promise<void> {
+  startupProbeGeneration += 1;
+  if (writeTimer) {
+    clearTimeout(writeTimer);
+    writeTimer = null;
+  }
+  writeTimerPath = null;
+  if (pendingWrite) await pendingWrite.catch(() => undefined);
+  await writeQueue;
+  if (scrubRetryInFlight) await scrubRetryInFlight.catch(() => undefined);
+  if (scrubRetryTimer) {
+    clearTimeout(scrubRetryTimer);
+    scrubRetryTimer = null;
+    scrubRetryTargetPath = null;
+  }
+  await waitForCompatExportForTests().catch(() => undefined);
+  await waitForSessionStoreSnapshotForTests().catch(() => undefined);
 }
 
 async function waitForSessionStoreSnapshot(): Promise<void> {

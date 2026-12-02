@@ -13,6 +13,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  drainSessionStoreForTests,
   flushStore,
   listSessions,
   loadStore,
@@ -20,8 +21,6 @@ import {
   removeSession,
   resetSessionStoreAuthorityForTests,
   upsertSession,
-  waitForCompatExportForTests,
-  waitForSessionStoreSnapshotForTests,
   type SessionRecord,
 } from '../../src/store/session-store.js';
 import { assertNotRealImcodesPathInTests, isRealImcodesPath } from '../../src/util/test-home-guard.js';
@@ -87,8 +86,7 @@ describe('authoritative store is never replaced by a disk snapshot', () => {
     try {
       for (const name of ['deck_guardproj_brain', 'deck_guardproj_w1', 'deck_guardproj_w2']) removeSession(name);
       await flushStore().catch(() => undefined);
-      await waitForCompatExportForTests().catch(() => undefined);
-      await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+      await drainSessionStoreForTests().catch(() => undefined);
     } finally {
       resetSessionStoreAuthorityForTests();
       if (previousHome === undefined) delete process.env.HOME;

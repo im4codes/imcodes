@@ -167,8 +167,7 @@ afterEach(async () => {
     vi.useRealTimers();
     for (const s of storesToDrain) {
       await s.flushStore().catch(() => undefined);
-      await s.waitForCompatExportForTests().catch(() => undefined);
-      await s.waitForSessionStoreSnapshotForTests().catch(() => undefined);
+      await s.drainSessionStoreForTests().catch(() => undefined);
       s.resetSessionStoreAuthorityForTests();
     }
   } finally {
@@ -620,6 +619,57 @@ describe('session-store', () => {
         await store?.waitForCompatExportForTests().catch(() => undefined);
         await store?.waitForSessionStoreSnapshotForTests().catch(() => undefined);
         rmSync(secondHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      }
+    });
+
+    it('resetSessionStoreAuthorityForTests invalidates in-flight startup probeSessionStates so delayed probe neither mutates state nor recreates removed temp home', async () => {
+      let releaseDetection!: (state: 'running' | 'idle') => void;
+      const detection = new Promise<'running' | 'idle'>((resolve) => {
+        releaseDetection = resolve;
+      });
+      const detectStatus = vi.fn(() => detection);
+      vi.doMock('../../src/agent/detect.js', () => ({ detectStatusAsync: detectStatus }));
+      const { registerSessionStateProbeObserver } = await import('../../src/store/session-state-probe-events.js');
+      const observed = vi.fn();
+      const unregister = registerSessionStateProbeObserver(observed);
+      try {
+        await writeSessionsFixture({
+          sessions: {
+            deck_probe_teardown_brain: {
+              name: 'deck_probe_teardown_brain',
+              projectName: 'probe-td',
+              role: 'brain',
+              agentType: 'claude-code',
+              projectDir: '/tmp/probe-td',
+              state: 'running',
+              restarts: 0,
+              restartTimestamps: [],
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          },
+        });
+        const store = await importSessionStore();
+        await store.loadStore();
+        await vi.waitFor(() => expect(detectStatus).toHaveBeenCalledWith('deck_probe_teardown_brain', 'claude-code'), { timeout: 5_000 });
+
+        await store.flushStore();
+        await store.drainSessionStoreForTests();
+        store.resetSessionStoreAuthorityForTests();
+        const stateDir = join(tempDir, '.imcodes');
+        rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        expect(existsSync(stateDir)).toBe(false);
+
+        releaseDetection('idle');
+        await new Promise((resolve) => setTimeout(resolve, 600));
+
+        expect(store.getSession('deck_probe_teardown_brain')?.state).toBe('running');
+        expect(observed).not.toHaveBeenCalled();
+        expect(existsSync(stateDir)).toBe(false);
+      } finally {
+        releaseDetection('idle');
+        unregister();
+        vi.doUnmock('../../src/agent/detect.js');
       }
     });
 

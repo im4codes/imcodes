@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import {
   configureSessionStoreWriteAuthority,
   credentialScrubRetryAttemptsForTests,
+  drainSessionStoreForTests,
   flushStore,
   getSession,
   loadStore,
@@ -102,9 +103,8 @@ afterEach(async () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     setSessionDbFailAfterRowWritesForTests(null);
-    await waitForCompatExportForTests().catch(() => undefined);
     await waitForCredentialBackupCleanupForTests().catch(() => undefined);
-    await waitForSessionStoreSnapshotForTests().catch(() => undefined);
+    await drainSessionStoreForTests().catch(() => undefined);
   } finally {
     resetSessionStoreAuthorityForTests();
     vi.unstubAllEnvs();
