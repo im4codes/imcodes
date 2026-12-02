@@ -552,6 +552,96 @@ describe('Collabora Discovery, Security & WOPI Lock Manager', () => {
     expect(rewriteCollaboraActionUrl('http://collabora.internal:9980/collabora/../etc/passwd', 'https://im.example.com/collabora')).toBeNull();
   });
 
+  it('skips upstream collabora/code empty-ext and missing-urlsrc actions while preserving strict XML validation', () => {
+    const realShapeDiscoveryXml = `<?xml version="1.0" encoding="utf-8"?>
+<wopi-discovery>
+  <proof-key oldmodulus="abc" modulus="def"/>
+  <net-zone name="external-https">
+    <app name="Settings">
+      <action ext="" name="iframe" urlsrc="http://collabora.internal:9980/browser/deadbeef/admin.html?"/>
+    </app>
+    <app name="Capabilities">
+      <action ext="" name="getinfo" urlsrc="http://collabora.internal:9980/hosting/capabilities"/>
+    </app>
+    <app name="application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+      <action ext="" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"/>
+      <action ext=".DOCX" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?first=1"/>
+      <action ext="docx" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?second=2"/>
+      <action ext="docx" name="view" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?permission=readonly"/>
+    </app>
+    <app name="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      <action ext="xlsx" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"/>
+    </app>
+    <app name="application/vnd.openxmlformats-officedocument.presentationml.presentation">
+      <action ext="pptx" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"/>
+    </app>
+    <app name="application/pdf">
+      <action ext="pdf" name="view_comment" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"/>
+    </app>
+    <app name="text/markdown">
+      <action ext="md" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"/>
+    </app>
+    <app name="math">
+      <action name="view" default="true" ext="sxm"/>
+      <action name="edit" default="true" ext="odf"/>
+      <action name="edit" ext=""/>
+    </app>
+    <app name="application/vnd.oasis.opendocument.text">
+      <action ext="" name="view" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"></action>
+      <action ext="odt" name="" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?"/>
+      <action ext="odt" name="edit" urlsrc=""/>
+      <action ext="odt" name="edit" urlsrc="http://collabora.internal:9980/browser/deadbeef/cool.html?odt=1"/>
+    </app>
+  </net-zone>
+</wopi-discovery>`;
+
+    const parsed = parseCollaboraDiscoveryXml(realShapeDiscoveryXml);
+    expect(parsed.get('docx')?.get('edit')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?first=1');
+    expect(parsed.get('docx')?.get('view')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?permission=readonly');
+    expect(parsed.get('xlsx')?.get('edit')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?');
+    expect(parsed.get('pptx')?.get('edit')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?');
+    expect(parsed.get('pdf')?.get('view_comment')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?');
+    expect(parsed.get('md')?.get('edit')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?');
+    expect(parsed.get('odt')?.get('edit')).toBe('http://collabora.internal:9980/browser/deadbeef/cool.html?odt=1');
+    expect(parsed.has('')).toBe(false);
+    expect(parsed.has('sxm')).toBe(false);
+    expect(parsed.has('odf')).toBe(false);
+
+    // Only skipped actions -> safely returns empty Map
+    expect(parseCollaboraDiscoveryXml(`
+      <wopi-discovery><net-zone>
+        <app name="Settings"><action ext="" name="iframe" urlsrc="http://collabora.internal:9980/admin.html"/></app>
+        <app name="math"><action ext="odf" name="edit"/></app>
+      </net-zone></wopi-discovery>
+    `).size).toBe(0);
+
+    // Non-self-closing skipped <action> that is unclosed or contains nested elements must still fail closed
+    expect(parseCollaboraDiscoveryXml(`
+      <wopi-discovery><net-zone><app name="Settings">
+        <action ext="" name="view" urlsrc="http://collabora.internal:9980/cool.html">
+        <action ext="docx" name="edit" urlsrc="http://collabora.internal:9980/cool.html"/>
+      </app></net-zone></wopi-discovery>
+    `).size).toBe(0);
+    expect(parseCollaboraDiscoveryXml(`
+      <wopi-discovery><net-zone><app name="Settings">
+        <action ext="" name="view" urlsrc="http://collabora.internal:9980/cool.html"><extra/></action>
+        <action ext="docx" name="edit" urlsrc="http://collabora.internal:9980/cool.html"/>
+      </app></net-zone></wopi-discovery>
+    `).size).toBe(0);
+    // Rejects DOCTYPE/CDATA/PI even when incomplete actions are present
+    expect(parseCollaboraDiscoveryXml(`
+      <!DOCTYPE foo><wopi-discovery><net-zone><app name="Settings">
+        <action ext="" name="iframe" urlsrc="http://collabora.internal:9980/admin.html"/>
+        <action ext="docx" name="edit" urlsrc="http://collabora.internal:9980/cool.html"/>
+      </app></net-zone></wopi-discovery>
+    `).size).toBe(0);
+    expect(parseCollaboraDiscoveryXml(`
+      <wopi-discovery><net-zone><app name="Settings">
+        <?pi test?><action ext="" name="iframe" urlsrc="http://collabora.internal:9980/admin.html"/>
+      </app></net-zone></wopi-discovery>
+    `).size).toBe(0);
+  });
+
   it('maps upstream Collabora view_comment PDF action to view mode and rejects HTTP 3xx redirects', async () => {
     const fetchMock = vi.fn(async (_in: RequestInfo | URL, init?: RequestInit) => {
       expect(init?.redirect).toBe('error');

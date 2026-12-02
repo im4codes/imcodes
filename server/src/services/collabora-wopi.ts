@@ -328,16 +328,15 @@ export function parseCollaboraDiscoveryXml(xml: string): Map<string, Map<string,
       const ext = attrs.ext?.trim().replace(/^\./, '').toLowerCase();
       const actionName = attrs.name?.trim().toLowerCase();
       const urlsrc = attrs.urlsrc?.trim();
-      if (!ext || !actionName || !urlsrc) {
-        return new Map();
-      }
-      let actionMap = byExt.get(ext);
-      if (!actionMap) {
-        actionMap = new Map<string, string>();
-        byExt.set(ext, actionMap);
-      }
-      if (!actionMap.has(actionName)) {
-        actionMap.set(actionName, urlsrc);
+      if (ext && actionName && urlsrc) {
+        let actionMap = byExt.get(ext);
+        if (!actionMap) {
+          actionMap = new Map<string, string>();
+          byExt.set(ext, actionMap);
+        }
+        if (!actionMap.has(actionName)) {
+          actionMap.set(actionName, urlsrc);
+        }
       }
     } else {
       return new Map();
