@@ -6529,9 +6529,18 @@ html.native-ios-mac .chat-dl-btn {
 }
 .controlled-nodes-machine-actions button:disabled { cursor: wait; opacity: 0.48; }
 .controlled-nodes-upgrade-action { display: inline-flex; align-items: center; gap: 6px; }
+.controlled-nodes-install-action { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; }
 .controlled-nodes-upgrade-status { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.controlled-nodes-machine-meta span.controlled-nodes-upgrade-status {
+  border-color: rgba(251, 191, 36, 0.34);
+  background: rgba(217, 119, 6, 0.14);
+  color: #fbbf24;
+  font-size: 10px;
+  font-weight: 700;
+}
 .controlled-nodes-upgrade-status.is-upgrading { color: #fbbf24; }
-.controlled-nodes-upgrade-status.is-failed { color: #fb7185; }
+.controlled-nodes-machine-meta span.controlled-nodes-upgrade-status.is-failed,
+.controlled-nodes-upgrade-status.is-failed { color: #fb7185; border-color: rgba(248, 113, 113, 0.36); background: rgba(220, 38, 38, 0.14); }
 .controlled-nodes-upgrade-status.is-deferred { color: #fbbf24; }
 .controlled-nodes-machine-actions.is-desktop > button,
 .controlled-nodes-machine-actions.is-desktop .controlled-nodes-rd-split > button {
@@ -7572,7 +7581,7 @@ html.native-ios-mac .chat-dl-btn {
     grid-template-columns: minmax(0, 1fr);
     min-height: 0;
     gap: 7px;
-    padding: 10px 12px 10px 14px;
+    padding: 10px 10px 10px 12px;
     border-radius: 10px;
   }
   .controlled-nodes-machine-heading { gap: 6px; }
@@ -7617,22 +7626,68 @@ html.native-ios-mac .chat-dl-btn {
   }
   .controlled-nodes-machine-actions { justify-content: flex-end; }
   .controlled-nodes-machine-actions button { min-height: 30px; }
-  .controlled-nodes-control-toggle { min-height: 30px; padding: 4px 9px; font-size: 11px; flex: 0 0 auto; }
+  .controlled-nodes-control-toggle {
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 7px !important;
+    font-size: 11px !important;
+  }
   .controlled-nodes-machine-actions.is-mobile.is-owner {
     display: flex;
-    flex-flow: row wrap;
+    flex-flow: row nowrap;
     align-items: center;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 4px;
   }
   .controlled-nodes-machine-actions.is-mobile.is-owner > .controlled-nodes-remote-desktop {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 0;
+    padding-inline: 8px;
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-compact-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-upgrade,
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-install-worker {
+    position: relative;
+    flex: 0 0 auto;
+    width: 30px;
+    min-width: 30px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-upgrade::before {
+    content: '↻';
+    font-size: 13px;
+    line-height: 1;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-install-worker::before {
+    content: '⬇';
+    font-size: 13px;
+    line-height: 1;
   }
   .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle {
-    flex: 0 0 auto;
-    padding: 4px 9px;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 120px;
+    padding: 4px 7px;
     font-size: 11px;
     white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .controlled-nodes-machine-actions.is-mobile.is-participant,
   .controlled-nodes-machine-actions.is-mobile.is-viewer {
@@ -7656,8 +7711,8 @@ html.native-ios-mac .chat-dl-btn {
     flex: 0 0 auto;
     display: inline-grid;
     place-items: center;
-    width: 34px;
-    min-width: 34px;
+    width: 30px;
+    min-width: 30px;
     height: 30px;
     padding: 0;
     border: 1px solid rgba(94, 165, 214, 0.32);
@@ -7748,7 +7803,23 @@ html.native-ios-mac .chat-dl-btn {
   .controlled-nodes-machines-actions > .controlled-nodes-refresh { flex: 0 0 auto; padding-inline: 8px; }
   .controlled-nodes-machine-heading { align-items: flex-start; flex-direction: column; gap: 5px; }
   .controlled-nodes-machine-actions.is-mobile.is-owner {
+    flex-flow: row nowrap;
     justify-content: flex-end;
+    gap: 4px;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle {
+    position: relative;
+    flex: 0 0 auto;
+    max-width: none;
+    padding: 4px 6px;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
   }
   .controlled-nodes-machine-actions.is-mobile.is-participant,
   .controlled-nodes-machine-actions.is-mobile.is-viewer {

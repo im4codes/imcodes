@@ -2629,4 +2629,34 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(menu.classList.contains('is-upward')).toBe(true);
     expect(menu.style.getPropertyValue('--controlled-nodes-menu-max-h')).toBe('360px');
   });
+
+  it('moves upgrade status out of the action bar into machine metadata and preserves full accessible names on mobile action buttons', async () => {
+    setViewportSize(390, 844);
+    machines = [
+      machine({
+        serverId: 'update-node',
+        displayName: 'Update Node',
+        online: true,
+        execEnabled: true,
+        updateAvailable: true,
+        upgradeStatus: 'deferred',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel onOpenRemoteDesktop={vi.fn()} />);
+    await waitFor(() => expect(container.textContent).toContain('Update Node'));
+
+    expect(container.querySelector('.controlled-nodes-machine-meta .controlled-nodes-upgrade-status')?.textContent)
+      .toBe('controlled_nodes.upgrade_status_deferred');
+    const actions = container.querySelector('.controlled-nodes-machine-actions')!;
+    expect(actions.querySelector('.controlled-nodes-upgrade-status')).toBeNull();
+
+    const upgradeBtn = actions.querySelector('.controlled-nodes-upgrade') as HTMLButtonElement | null;
+    const execBtn = actions.querySelector('.controlled-nodes-exec-toggle') as HTMLButtonElement | null;
+    const controlBtn = actions.querySelector('.controlled-nodes-control-toggle') as HTMLButtonElement | null;
+    expect(upgradeBtn?.getAttribute('aria-label')).toBe('controlled_nodes.upgrade_retry');
+    expect(execBtn?.getAttribute('aria-label')).toBe('controlled_nodes.exec_on');
+    expect(execBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(controlBtn?.getAttribute('aria-label')).toBe('controlled_nodes.show_controls');
+  });
 });

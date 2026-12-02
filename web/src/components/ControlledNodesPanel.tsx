@@ -976,22 +976,25 @@ export function ControlledNodesPanel({
     if (!canInstallRemoteDesktopWorker(machine)) return null;
     const isLinux = machine.os === 'linux';
     const sudoRequired = Boolean(machine.capabilities?.includes(REMOTE_DESKTOP_LINUX_SUDO_REQUIRED_CAPABILITY));
+    const label = busyServerId === machine.serverId
+      ? t('remote_desktop.installing')
+      : sudoRequired
+        ? t('remote_desktop.linux_manual_command')
+        : t('remote_desktop.install_worker');
     return (
-      <div style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
+      <div class="controlled-nodes-install-action">
         <button
           type="button"
           class="controlled-nodes-install-worker"
           disabled={busyServerId === machine.serverId}
+          aria-label={label}
+          title={label}
           onClick={() => {
             if (inMobileMenu) closeMobileActionMenu();
             void onInstallRemoteDesktopWorker(machine);
           }}
         >
-          {busyServerId === machine.serverId
-            ? t('remote_desktop.installing')
-            : sudoRequired
-              ? t('remote_desktop.linux_manual_command')
-              : t('remote_desktop.install_worker')}
+          <span class="controlled-nodes-compact-label">{label}</span>
         </button>
         {isLinux && !sudoRequired && (
           <button
@@ -1010,7 +1013,12 @@ export function ControlledNodesPanel({
     );
   };
 
-  const renderUpgradeAction = (machine: MachineListItem, inMobileMenu: boolean) => {
+  const resolveUpgradeMeta = (machine: MachineListItem): {
+    status: MachineListItem['upgradeStatus'] | undefined;
+    statusKey: string;
+    showStatus: boolean;
+    showRetry: boolean;
+  } => {
     const upgradingActive = machine.upgradeStatus === 'upgrading'
       && isControlledNodeUpgrading(
         { ...machine, workerRefresh: undefined },
@@ -1019,7 +1027,6 @@ export function ControlledNodesPanel({
     const status = machine.upgradeStatus === 'upgrading' && !upgradingActive
       ? undefined
       : machine.upgradeStatus;
-    if ((!machine.updateAvailable && status !== 'upgrading') || machineAccessRole(machine) === 'viewer') return null;
     const statusKey = status === 'upgrading'
       ? 'controlled_nodes.upgrade_status_upgrading'
       : status === 'deferred'
@@ -1027,45 +1034,53 @@ export function ControlledNodesPanel({
         : status === 'failed'
           ? 'controlled_nodes.upgrade_status_failed'
           : 'controlled_nodes.upgrade_status_available';
+    const showStatus = (Boolean(machine.updateAvailable) || status === 'upgrading')
+      && machineAccessRole(machine) !== 'viewer';
+    const showRetry = showStatus && status !== 'upgrading';
+    return { status, statusKey, showStatus, showRetry };
+  };
+
+  const renderUpgradeAction = (machine: MachineListItem, inMobileMenu: boolean) => {
+    const { showRetry } = resolveUpgradeMeta(machine);
+    if (!showRetry) return null;
+    const label = busyServerId === machine.serverId
+      ? t('controlled_nodes.upgrade_status_upgrading')
+      : t('controlled_nodes.upgrade_retry');
     return (
-      <div class="controlled-nodes-upgrade-action">
-        <span class={`controlled-nodes-upgrade-status is-${status ?? 'available'}`}>
-          {t(statusKey)}
-        </span>
-        {status !== 'upgrading' && (
-          <button
-            type="button"
-            class="controlled-nodes-upgrade"
-            disabled={busyServerId === machine.serverId}
-            onClick={() => {
-              if (inMobileMenu) closeMobileActionMenu();
-              void onRetryUpgrade(machine.serverId);
-            }}
-          >
-            {busyServerId === machine.serverId
-              ? t('controlled_nodes.upgrade_status_upgrading')
-              : t('controlled_nodes.upgrade_retry')}
-          </button>
-        )}
-      </div>
+      <button
+        type="button"
+        class="controlled-nodes-upgrade"
+        disabled={busyServerId === machine.serverId}
+        aria-label={label}
+        title={label}
+        onClick={() => {
+          if (inMobileMenu) closeMobileActionMenu();
+          void onRetryUpgrade(machine.serverId);
+        }}
+      >
+        <span class="controlled-nodes-compact-label">{label}</span>
+      </button>
     );
   };
 
   const renderExecControl = (machine: MachineListItem, inMenu: boolean) => {
     if (machineAccessRole(machine) === 'owner') {
+      const label = machine.execEnabled ? t('controlled_nodes.exec_on') : t('controlled_nodes.exec_off');
       return (
         <button
           type="button"
           class={`controlled-nodes-exec-toggle ${machine.execEnabled ? 'is-enabled' : 'is-disabled'}`}
           disabled={busyServerId === machine.serverId}
           aria-pressed={machine.execEnabled}
+          aria-label={label}
+          title={label}
           onClick={() => {
             if (inMenu) closeMobileActionMenu();
             void onToggleExec(machine.serverId, !machine.execEnabled);
           }}
         >
           <span class="controlled-nodes-toggle-track" aria-hidden="true"><i /></span>
-          <span>{machine.execEnabled ? t('controlled_nodes.exec_on') : t('controlled_nodes.exec_off')}</span>
+          <span>{label}</span>
         </button>
       );
     }
@@ -1361,6 +1376,7 @@ export function ControlledNodesPanel({
             const isExpanded = expandedServerId === m.serverId;
             const isMenuOpen = mobileActionMenuServerId === m.serverId;
             const showOverflowMenu = hasOverflowActions(m);
+            const upgradeMeta = resolveUpgradeMeta(m);
             return (
             <li
               key={m.serverId}
@@ -1420,6 +1436,11 @@ export function ControlledNodesPanel({
                       </span>
                     )
                     : <span class="controlled-nodes-meta-version-unknown" title={t('controlled_nodes.version_unknown')}>{t('controlled_nodes.version_unknown')}</span>}
+                  {upgradeMeta.showStatus && (
+                    <span class={`controlled-nodes-upgrade-status is-${upgradeMeta.status ?? 'available'}`}>
+                      {t(upgradeMeta.statusKey)}
+                    </span>
+                  )}
                   <span class="controlled-nodes-meta-role">{t('controlled_nodes.access_role', { role: t(`share.role.${machineAccessRole(m)}`) })}</span>
                   {/* Which group it is filed under. Changing that lives in the
                       Teams tab, next to the people it grants -- a dropdown
@@ -1497,6 +1518,8 @@ export function ControlledNodesPanel({
                   type="button"
                   class="controlled-nodes-control-toggle"
                   aria-expanded={isExpanded}
+                  aria-label={isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
+                  title={isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
                   onClick={() => setExpandedServerId((current) => current === m.serverId ? null : m.serverId)}
                 >
                   {isExpanded ? t('controlled_nodes.hide_controls') : t('controlled_nodes.show_controls')}
