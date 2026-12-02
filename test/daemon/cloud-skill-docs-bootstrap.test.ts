@@ -3413,4 +3413,189 @@ describe('Cloud Skill Docs Daemon Cache, Bootstrap Injection, and CLI --folder',
       removeSession(sessName);
     }
   });
+
+  it('bounds interactive callers coalesced onto a slower prewarm inflight by caller timeoutMs and AbortSignal without cancelling prewarm', async () => {
+    vi.stubEnv('IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR', join(tempDir, 'epochs-budget'));
+    vi.useFakeTimers();
+    try {
+      const makePayload = (id: string) => ({
+        docs: [{ id, name: `${id}.md`, folderId: null, folderPath: null, summary: `Summary ${id}`, aiIndexMode: 'pin', shared: false, updatedAt: 100 }],
+        foldedFolders: [], totalMatched: 1, truncated: false,
+      });
+
+      const warmFetch = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(makePayload('cdoc_init')), { status: 200 }));
+      const baseCreds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-budget', sessionName: 'deck_budget_sess' };
+      const initRes = await fetchCloudSkillDocsIndex({ ...baseCreds, fetchImpl: warmFetch as unknown as typeof fetch });
+      expect(initRes?.docs[0]?.id).toBe('cdoc_init');
+
+      let resolvePrewarmFetch!: (res: Response) => void;
+      const slowFetch = vi.fn(() => new Promise<Response>((resolve) => {
+        resolvePrewarmFetch = resolve;
+      }));
+
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      const prewarmPromise = prewarmCloudSkillDocsIndexCacheForServer('srv-1', {
+        ...baseCreds,
+        fetchImpl: slowFetch as unknown as typeof fetch,
+      });
+
+      // Interactive caller with 2s budget coalesces onto prewarm (15s default) — must return null at 2s while prewarm stays alive
+      let interactiveResolved = false;
+      const interactivePromise = fetchCloudSkillDocsIndex({
+        ...baseCreds,
+        timeoutMs: 2_000,
+        fetchImpl: slowFetch as unknown as typeof fetch,
+      }).then((res) => {
+        interactiveResolved = true;
+        return res;
+      });
+
+      // AbortSignal-bounded caller also aborts independently without cancelling shared prewarm
+      const ac = new AbortController();
+      let abortedResolved = false;
+      const abortedPromise = fetchCloudSkillDocsIndex({
+        ...baseCreds,
+        timeoutMs: 10_000,
+        signal: ac.signal,
+        fetchImpl: slowFetch as unknown as typeof fetch,
+      }).then((res) => {
+        abortedResolved = true;
+        return res;
+      });
+
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+      ac.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(abortedResolved).toBe(true);
+      await expect(abortedPromise).resolves.toBeNull();
+      expect(interactiveResolved).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(interactiveResolved).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(interactiveResolved).toBe(true);
+      await expect(interactivePromise).resolves.toBeNull();
+
+      // Still only 1 HTTP request fired; resolve shared prewarm now before its 15s default timeout
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+      resolvePrewarmFetch(new Response(JSON.stringify(makePayload('cdoc_prewarmed')), { status: 200 }));
+      await prewarmPromise;
+
+      // Next interactive caller hits same-epoch cache populated by prewarm with 0 new requests
+      const cachedAfter = await fetchCloudSkillDocsIndex({
+        ...baseCreds,
+        timeoutMs: 2_000,
+        fetchImpl: slowFetch as unknown as typeof fetch,
+      });
+      expect(cachedAfter?.docs[0]?.id).toBe('cdoc_prewarmed');
+      expect(slowFetch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('discards stale background soft-refresh after WS invalidation and prevents old soft-refresh from overwriting newer forced cache', async () => {
+    vi.stubEnv('IMCODES_CLOUD_SKILL_CACHE_EPOCH_DIR', join(tempDir, 'epochs-seq'));
+    let fakeNow = 2_100_000_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const makePayload = (id: string) => ({
+      docs: [{ id, name: `${id}.md`, folderId: null, folderPath: null, summary: `Summary ${id}`, aiIndexMode: 'pin', shared: false, updatedAt: 100 }],
+      foldedFolders: [], totalMatched: 1, truncated: false,
+    });
+    const creds = { serverUrl: baseUrl, serverId: 'srv-1', token: 'tok-seq', sessionName: 'deck_seq_sess' };
+
+    try {
+      // Case A: old soft-refresh settling AFTER WS invalidation & new-epoch prewarm must NOT trigger duplicate fetch or overwrite new epoch
+      let resolveSoft1!: (res: Response) => void;
+      let resolvePrewarm2!: (res: Response) => void;
+      let callIdx = 0;
+      const crossEpochFetch = vi.fn(() => {
+        callIdx += 1;
+        if (callIdx === 1) return Promise.resolve(new Response(JSON.stringify(makePayload('cdoc_ep1_v1')), { status: 200 }));
+        if (callIdx === 2) return new Promise<Response>((resolve) => { resolveSoft1 = resolve; });
+        return new Promise<Response>((resolve) => { resolvePrewarm2 = resolve; });
+      });
+
+      const ep1Initial = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: crossEpochFetch as unknown as typeof fetch });
+      expect(ep1Initial?.docs[0]?.id).toBe('cdoc_ep1_v1');
+
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS + 1_000;
+      const ep1SoftHit = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: crossEpochFetch as unknown as typeof fetch });
+      expect(ep1SoftHit?.docs[0]?.id).toBe('cdoc_ep1_v1');
+      expect(crossEpochFetch).toHaveBeenCalledTimes(2);
+
+      // Invalidate -> epoch2 + prewarm on epoch2 settles with cdoc_ep2_v2 BEFORE stale soft1 resolves with cdoc_ep1_stale
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      const prewarm2Promise = prewarmCloudSkillDocsIndexCacheForServer('srv-1', {
+        ...creds,
+        fetchImpl: crossEpochFetch as unknown as typeof fetch,
+      });
+      expect(crossEpochFetch).toHaveBeenCalledTimes(3);
+      resolvePrewarm2(new Response(JSON.stringify(makePayload('cdoc_ep2_v2')), { status: 200 }));
+      await prewarm2Promise;
+
+      resolveSoft1(new Response(JSON.stringify(makePayload('cdoc_ep1_stale')), { status: 200 }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(crossEpochFetch).toHaveBeenCalledTimes(3);
+
+      const ep2After = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: crossEpochFetch as unknown as typeof fetch });
+      expect(ep2After?.docs[0]?.id).toBe('cdoc_ep2_v2');
+      expect(crossEpochFetch).toHaveBeenCalledTimes(3);
+
+      // Case B: same-epoch newer forceRefresh finishes first; older concurrent soft-refresh finishes second and must NOT overwrite newer forced value
+      let resolveOldSoft!: (res: Response) => void;
+      let resolveNewForced!: (res: Response) => void;
+      let sameEpochCall = 0;
+      const sameEpochFetch = vi.fn(() => {
+        sameEpochCall += 1;
+        if (sameEpochCall === 1) return new Promise<Response>((resolve) => { resolveOldSoft = resolve; });
+        return new Promise<Response>((resolve) => { resolveNewForced = resolve; });
+      });
+
+      fakeNow += CLOUD_SKILL_DOCS_CACHE_SOFT_REFRESH_MS + 1_000;
+      const hitBeforeForced = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: sameEpochFetch as unknown as typeof fetch });
+      expect(hitBeforeForced?.docs[0]?.id).toBe('cdoc_ep2_v2');
+      expect(sameEpochCall).toBe(1);
+
+      const forcedPromise = fetchCloudSkillDocsIndex(
+        { ...creds, fetchImpl: sameEpochFetch as unknown as typeof fetch },
+        { forceRefresh: true },
+      );
+      expect(sameEpochCall).toBe(2);
+
+      // Newer forceRefresh resolves first
+      resolveNewForced(new Response(JSON.stringify(makePayload('cdoc_forced_fresh')), { status: 200 }));
+      const forcedRes = await forcedPromise;
+      expect(forcedRes?.docs[0]?.id).toBe('cdoc_forced_fresh');
+
+      // Older soft-refresh resolves second with stale data -> ignored cleanly, cache keeps cdoc_forced_fresh
+      resolveOldSoft(new Response(JSON.stringify(makePayload('cdoc_soft_older')), { status: 200 }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const afterRace = await fetchCloudSkillDocsIndex({ ...creds, fetchImpl: sameEpochFetch as unknown as typeof fetch });
+      expect(afterRace?.docs[0]?.id).toBe('cdoc_forced_fresh');
+      expect(sameEpochCall).toBe(2);
+
+      // Case C: foreground normal fetch crossing epoch joins existing new-epoch cache without forcing duplicate GET
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      let resolveOldFg!: (res: Response) => void;
+      let fgCrossCall = 0;
+      const fgCrossFetch = vi.fn(() => {
+        fgCrossCall += 1;
+        if (fgCrossCall === 1) return new Promise<Response>((resolve) => { resolveOldFg = resolve; });
+        return Promise.resolve(new Response(JSON.stringify(makePayload('cdoc_ep3_prewarmed')), { status: 200 }));
+      });
+      const fgPromise = fetchCloudSkillDocsIndex({ ...creds, fetchImpl: fgCrossFetch as unknown as typeof fetch });
+      expect(fgCrossCall).toBe(1);
+      invalidateCloudSkillDocsIndexCache('srv-1');
+      await prewarmCloudSkillDocsIndexCacheForServer('srv-1', { ...creds, fetchImpl: fgCrossFetch as unknown as typeof fetch });
+      expect(fgCrossCall).toBe(2);
+      resolveOldFg(new Response(JSON.stringify(makePayload('cdoc_ep2_late')), { status: 200 }));
+      const fgRes = await fgPromise;
+      expect(fgRes?.docs[0]?.id).toBe('cdoc_ep3_prewarmed');
+      expect(fgCrossCall).toBe(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
