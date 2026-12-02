@@ -297,7 +297,9 @@ export type DaemonRuntimeUpgradeResult =
       writableRootKind: WritableRuntimeRootKind;
       rolledBack: false;
       detachedScriptDir?: string;
+      detachedResultFile?: string;
       detachedIsolationMode?: SwitchRunnerIsolationMode;
+      runnerId?: string;
     }
   | {
       status: 'handoff_uncertain';
@@ -2357,7 +2359,9 @@ export async function upgradeBundledDaemonRuntime(
           writableRootKind: writableResolution.writableRootKind,
           rolledBack: false,
           detachedScriptDir: launched.scriptDir,
+          detachedResultFile: launched.resultFile,
           detachedIsolationMode: launched.isolationMode,
+          runnerId: launched.runnerId,
         };
       } catch (handoffErr) {
         if (handoffErr instanceof DaemonRuntimeHandoffDeferredError) {

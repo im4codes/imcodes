@@ -42,6 +42,7 @@ import {
 import { TURN_SERVICE_DEFAULTS } from '../../../shared/turn-service.js';
 import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
+  REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_OUTBOX_AUTHORITY_KIND,
   REMOTE_DESKTOP_OUTBOX_EFFECT,
   REMOTE_DESKTOP_PRIVACY_LIMITS,
@@ -285,6 +286,7 @@ interface PendingGuestAdmission {
   sessionId: string;
   registryIdentity: RemoteDesktopRouteRegistryIdentity;
   daemonGeneration: number;
+  stage: 'awaiting_start' | 'authorizing' | 'awaiting_consent';
   expiresAt: number;
   admissionTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -443,7 +445,10 @@ export class RemoteDesktopRouter {
     if (this.pendingGuestBySocket.get(socket) !== pending) return;
     pending.admissionTimer = null;
     this.pendingGuestBySocket.delete(socket);
-    this.closePendingGuest(pending);
+    this.closePendingGuest(
+      pending,
+      pending.stage === 'awaiting_consent' ? 'browser_disconnect' : undefined,
+    );
     this.sendError(socket, mintOpaque(16), REMOTE_DESKTOP_ERROR.NEGOTIATION_TIMEOUT, false);
     try { socket.close(1008, 'negotiation_timeout'); } catch { /* already closed/test double */ }
     if (!this.hasActiveSessions()) {
@@ -532,6 +537,7 @@ export class RemoteDesktopRouter {
         authority: redeemed.registryAuthority,
       },
       daemonGeneration,
+      stage: 'awaiting_start',
       expiresAt: now + admissionTtlMs,
       admissionTimer: null,
     };
@@ -1208,7 +1214,14 @@ export class RemoteDesktopRouter {
       return null;
     }
 
+    const isPendingOwner = () => (
+      this.reattachableRoutes.get(message.sessionId) === pending
+      && !this.routesBySession.has(message.sessionId)
+      && this.hooks.daemonGeneration() === generation
+    );
+
     const abortPendingReattach = (stopOnDaemon: boolean): void => {
+      if (!isPendingOwner()) return;
       const wasActive = this.hasActiveSessions();
       this.clearReattachableEntry(message.sessionId, pending);
       if (stopOnDaemon) {
@@ -1229,11 +1242,11 @@ export class RemoteDesktopRouter {
       try {
         snapshot = await this.resolveStableAccountAccess(db, userId, now);
       } catch {
-        abortPendingReattach(false);
+        // Transient DB failure: preserve reattachableRoutes protection until lease/TERMINAL.
         this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
         return null;
       }
-      if (this.reattachableRoutes.get(message.sessionId) !== pending) {
+      if (!isPendingOwner()) {
         this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
         return null;
       }
@@ -1246,31 +1259,59 @@ export class RemoteDesktopRouter {
       let hostId: string | null = null;
       let routeGeneration = pending.summary.routeGeneration ?? 1;
       if (hasRealDb) {
-        hostId = await resolveHostIdForServer(db, this.hooks.serverId()).catch(() => null);
-        if (!hostId || this.reattachableRoutes.get(message.sessionId) !== pending) {
+        try {
+          hostId = await resolveHostIdForServer(db, this.hooks.serverId());
+        } catch {
+          this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          return null;
+        }
+        if (!isPendingOwner()) {
+          this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
+          return null;
+        }
+        if (!hostId) {
           abortPendingReattach(true);
           this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
           return null;
         }
-        const privacy = await getPrivacyState(db, hostId).catch(() => null);
-        if ((privacy && privacy.phase !== 'idle') || this.reattachableRoutes.get(message.sessionId) !== pending) {
+        let privacy: Awaited<ReturnType<typeof getPrivacyState>>;
+        try {
+          privacy = await getPrivacyState(db, hostId);
+        } catch {
+          this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          return null;
+        }
+        if (!isPendingOwner()) {
+          this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
+          return null;
+        }
+        if (privacy && privacy.phase !== 'idle') {
           abortPendingReattach(true);
           this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
           return null;
         }
-        const durableRoute = await db.queryOne<{ route_generation: number; state: string }>(
-          `SELECT route_generation, state
-             FROM remote_desktop_host_routes
-            WHERE host_id = $1 AND route_id = $2
-            ORDER BY route_generation DESC
-            LIMIT 1`,
-          [hostId, pending.summary.sessionId],
-        ).catch(() => null);
+        let durableRoute: { route_generation: number; state: string } | null = null;
+        try {
+          durableRoute = await db.queryOne<{ route_generation: number; state: string }>(
+            `SELECT route_generation, state
+               FROM remote_desktop_host_routes
+              WHERE host_id = $1 AND route_id = $2
+              ORDER BY route_generation DESC
+              LIMIT 1`,
+            [hostId, pending.summary.sessionId],
+          );
+        } catch {
+          this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+          return null;
+        }
+        if (!isPendingOwner()) {
+          this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
+          return null;
+        }
         if (!durableRoute
           || durableRoute.state !== 'active'
           || (pending.summary.routeGeneration !== undefined
-            && durableRoute.route_generation !== pending.summary.routeGeneration)
-          || this.reattachableRoutes.get(message.sessionId) !== pending) {
+            && durableRoute.route_generation !== pending.summary.routeGeneration)) {
           abortPendingReattach(true);
           this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
           return null;
@@ -1336,21 +1377,41 @@ export class RemoteDesktopRouter {
       return null;
     }
 
-    const resolvedGuest = await this.hooks.resolveActiveGuestRouteForResume?.({
-      sessionId: message.sessionId,
-      now,
-    }).catch(() => null);
+    let resolvedGuest: Awaited<ReturnType<NonNullable<RemoteDesktopRouterHooks['resolveActiveGuestRouteForResume']>>> | null = null;
+    try {
+      resolvedGuest = await this.hooks.resolveActiveGuestRouteForResume?.({
+        sessionId: message.sessionId,
+        now,
+      }) ?? null;
+    } catch {
+      // Transient DB failure: preserve reattachableRoutes protection until lease/TERMINAL.
+      this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+      return null;
+    }
+    if (!isPendingOwner()) {
+      this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
+      return null;
+    }
     if (!resolvedGuest
       || (pending.summary.routeGeneration !== undefined
-        && resolvedGuest.registryIdentity.routeGeneration !== pending.summary.routeGeneration)
-      || this.reattachableRoutes.get(message.sessionId) !== pending) {
+        && resolvedGuest.registryIdentity.routeGeneration !== pending.summary.routeGeneration)) {
       abortPendingReattach(true);
       this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
       return null;
     }
     if (hasRealDb) {
-      const privacy = await getPrivacyState(db, resolvedGuest.registryIdentity.hostId).catch(() => null);
-      if ((privacy && privacy.phase !== 'idle') || this.reattachableRoutes.get(message.sessionId) !== pending) {
+      let privacy: Awaited<ReturnType<typeof getPrivacyState>>;
+      try {
+        privacy = await getPrivacyState(db, resolvedGuest.registryIdentity.hostId);
+      } catch {
+        this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INTERNAL_ERROR, true);
+        return null;
+      }
+      if (!isPendingOwner()) {
+        this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
+        return null;
+      }
+      if (privacy && privacy.phase !== 'idle') {
         abortPendingReattach(true);
         this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
         return null;
@@ -1871,6 +1932,14 @@ export class RemoteDesktopRouter {
     pending: PendingGuestAdmission,
     start: RemoteDesktopStart,
   ): Promise<void> {
+    if (this.pendingGuestBySocket.get(socket) !== pending) {
+      this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.ACCESS_DENIED, false);
+      return;
+    }
+    if (pending.expiresAt <= this.now()) {
+      this.expirePendingGuest(socket, pending);
+      return;
+    }
     const principalId = `guest:${pending.actor.auditId}`;
     this.clearPendingGuestTimer(pending);
     if (this.routesBySession.has(pending.sessionId)) {
@@ -1880,8 +1949,7 @@ export class RemoteDesktopRouter {
       this.notifyIdleIfNeeded(wasActive);
       return;
     }
-    if (this.pendingGuestBySocket.get(socket) !== pending
-      || !this.consumeStartBudget(socket, principalId)
+    if (!this.consumeStartBudget(socket, principalId)
       || this.sessionByRequest.has(start.requestId)
       || this.routesBySession.size >= REMOTE_DESKTOP_LIMITS.MAX_PER_MACHINE
       || this.hooks.featureEnabled?.() === false
@@ -1897,7 +1965,19 @@ export class RemoteDesktopRouter {
       return;
     }
 
+    const stageNow = this.now();
     if (pending.actor.source === REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK) {
+      const maxConsentWindowMs = REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS + 1_000;
+      const consentTtlMs = pending.actor.expiresAt > 0
+        ? Math.max(1, Math.min(maxConsentWindowMs, pending.actor.expiresAt - stageNow))
+        : maxConsentWindowMs;
+      pending.stage = 'awaiting_consent';
+      pending.expiresAt = stageNow + consentTtlMs;
+      pending.admissionTimer = setTimeout(() => {
+        this.expirePendingGuest(socket, pending);
+      }, consentTtlMs);
+      pending.admissionTimer.unref?.();
+
       const consentOutcome = await this.hooks.requestAttendedConsent?.({
         actor: pending.actor,
         sessionId: pending.sessionId,
@@ -1906,8 +1986,12 @@ export class RemoteDesktopRouter {
         mode: pending.actor.modeCeiling,
       }).catch(() => 'unavailable' as const) ?? 'unavailable';
       const approved = consentOutcome === true || consentOutcome === 'approved';
-      if (!approved || this.pendingGuestBySocket.get(socket) !== pending
-        || generation !== this.hooks.daemonGeneration()) {
+      if (this.pendingGuestBySocket.get(socket) !== pending) {
+        if (!approved) return;
+        this.reject(socket, start.requestId, REMOTE_DESKTOP_ERROR.CONSENT_CANCELLED, false);
+        return;
+      }
+      if (!approved || generation !== this.hooks.daemonGeneration()) {
         this.rejectPendingGuest(
           socket,
           pending,
@@ -1922,6 +2006,16 @@ export class RemoteDesktopRouter {
         );
         return;
       }
+    } else {
+      const authTtlMs = pending.actor.expiresAt > 0
+        ? Math.max(1, Math.min(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS, pending.actor.expiresAt - stageNow))
+        : REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS;
+      pending.stage = 'authorizing';
+      pending.expiresAt = Math.max(pending.expiresAt, stageNow + authTtlMs);
+      pending.admissionTimer = setTimeout(() => {
+        this.expirePendingGuest(socket, pending);
+      }, authTtlMs);
+      pending.admissionTimer.unref?.();
     }
 
     let iceAuthority: TurnIceServerAuthority;
@@ -1965,6 +2059,7 @@ export class RemoteDesktopRouter {
     });
     // Insert active route BEFORE removing pendingGuestBySocket so hasActiveSessions()
     // never drops to false transiently during guest promotion.
+    this.clearPendingGuestTimer(pending);
     this.routesBySession.set(route.sessionId, route);
     this.pendingGuestBySocket.delete(socket);
     this.guestPrincipalBySocket.set(socket, principalId);

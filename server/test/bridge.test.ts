@@ -105,7 +105,9 @@ import {
   REMOTE_DESKTOP_INSTALL_MSG,
 } from '../../shared/remote-desktop-install.js';
 import {
+  REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_CONSENT_MSG,
+  REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY,
   REMOTE_DESKTOP_NODE_CONTEXT_MSG,
   type RemoteDesktopConsentRequest,
@@ -2269,11 +2271,92 @@ describe('WsBridge', () => {
           signature: 'C'.repeat(86),
         }, '203.0.113.10')).toBe(true);
 
-        const reqRes = bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
         await flushAsync();
         expect(frames(ws)).toHaveLength(1);
 
         await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(2);
+        expect(frames(ws)[1]).toMatchObject({ type: 'daemon.upgrade', targetVersion: TARGET });
+      });
+
+      it('holds deferred upgrade across attended guest consent wait (> 45s, < 60s) and flushes once consent fails', async () => {
+        WsBridge.getAll().clear();
+        boot();
+        const ws = new MockWs();
+        const bridge = WsBridge.get(serverId);
+        bridge.handleDaemonConnection(ws as never, makeDb('valid-hash', 'controlled'), {} as never);
+        ws.emit('message', JSON.stringify({
+          type: 'auth',
+          serverId,
+          token: 'my-token',
+          daemonVersion: OLD,
+          capabilities: [REMOTE_DESKTOP_CAPABILITY, CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+        }));
+        await flushAsync();
+        await advance(FIRST_SEND);
+        expect(frames(ws)).toHaveLength(1); // consume initial auto upgrade
+
+        const router = (bridge as unknown as {
+          remoteDesktopRouter: {
+            hooks: {
+              redeemGuestBootstrap?: unknown;
+              allocateRouteGeneration?: unknown;
+              requestAttendedConsent?: unknown;
+            };
+            redeemGuestBootstrap: (s: unknown, p: unknown, ip?: string) => Promise<boolean>;
+            handleGuestBrowser: (s: unknown, msg: unknown) => Promise<boolean>;
+          };
+        }).remoteDesktopRouter;
+        const capSocket = new MockWs();
+        let resolveConsent!: (outcome: 'approved' | 'denied' | 'timeout' | 'cancelled' | 'unavailable') => void;
+        router.hooks.redeemGuestBootstrap = async () => ({
+          sessionId: 'guest_attended_bridge_01',
+          routeGeneration: 10,
+          registryAuthority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, actorAuditId: 'lnk-1', sessionAuditId: 's', passwordGeneration: 0 },
+          actor: {
+            source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+            auditId: 'lnk-1',
+            hostId: 'host-1',
+            endpointGeneration: 1,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: Date.now() + 10 * 60_000,
+            browserKeyThumbprint: 'B'.repeat(43),
+          },
+        });
+        router.hooks.allocateRouteGeneration = async () => 10;
+        router.hooks.requestAttendedConsent = () => new Promise((resolve) => { resolveConsent = resolve; });
+
+        expect(await router.redeemGuestBootstrap(capSocket, {
+          ticket: 'A'.repeat(43),
+          browserKeyThumbprint: 'B'.repeat(43),
+          signature: 'C'.repeat(86),
+        }, '203.0.113.10')).toBe(true);
+        const startPromise = router.handleGuestBrowser(capSocket, {
+          type: REMOTE_DESKTOP_MSG.START,
+          protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+          requestId: 'bridge_attended_req_01',
+        });
+        await flushAsync();
+
+        bridge.requestDaemonUpgrade({ targetVersion: TARGET, source: 'manual' });
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+
+        // Advance past 45s negotiation timeout while still within 60s consent deadline -> still held!
+        await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
+        await vi.advanceTimersByTimeAsync(1);
+        await flushAsync();
+        expect(frames(ws)).toHaveLength(1);
+        expect(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS).toBeGreaterThan(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS);
+
+        // Consent denied -> releases RD active state and flushes manual upgrade once!
+        resolveConsent('denied');
+        await startPromise;
         await vi.advanceTimersByTimeAsync(1);
         await flushAsync();
         expect(frames(ws)).toHaveLength(2);

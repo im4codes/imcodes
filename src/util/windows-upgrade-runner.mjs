@@ -55,7 +55,7 @@
 import { spawnSync, spawn, execSync } from 'node:child_process';
 import {
   appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync,
-  rmSync, unlinkSync, writeFileSync,
+  renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
@@ -447,6 +447,7 @@ function scheduleTmpDelete() {
  *  upgrade.log files were gone — we couldn't tell why npm install or
  *  verify or any later step had failed.  Now: fail = preserve. */
 let upgradeSucceeded = false;
+let finalOutcome = 'failed';
 
 /** The shared staged-install helper, staged next to this runner (it is a separate file so the swap logic
  *  exists once for POSIX and Windows; it is spawned, never imported). */
@@ -698,6 +699,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
   // Downgrade guard for `latest`: a stale mirror can resolve below a local dev build. The daemon keeps running.
   if (TARGET_VER === 'latest' && CURRENT_VER && compareDaemonVersionsLocal(installedVer, CURRENT_VER) < 0) {
     log(`installed ${installedVer} is OLDER than current ${CURRENT_VER} — refusing to downgrade`);
+    finalOutcome = 'refused';
     cleanTree(stagePrefix);
     return false;
   }
@@ -740,6 +742,7 @@ async function stageAndSwap(npmPrefix, oldPid, env) {
 
   const rollBack = (why) => {
     log(`ROLLBACK: ${why}`);
+    finalOutcome = 'rolled_back';
     // Hold the lock again: the watchdog must not start a daemon inside the package being put back.
     try { writeFileSync(LOCK, 'upgrade'); } catch { /* the daemon is already stopped; best effort */ }
     killStaleWatchdogs();
@@ -882,6 +885,19 @@ if (process.argv.includes('--help') || process.argv.includes('--dry-run')) {
       trace(99, 'main-exit-fatal');
     })
     .finally(() => {
+      if (SCRIPT_DIR) {
+        try {
+          const resultPath = join(SCRIPT_DIR, 'upgrade-result.json');
+          const tmpResultPath = `${resultPath}.tmp.${process.pid}`;
+          writeFileSync(
+            tmpResultPath,
+            `${JSON.stringify({ status: upgradeSucceeded ? 'ok' : finalOutcome, finishedAt: Date.now() }, null, 2)}\n`,
+          );
+          renameSync(tmpResultPath, resultPath);
+        } catch {
+          // Best-effort diagnostic/lifecycle marker.
+        }
+      }
       const cleared = clearLock();
       log(cleared ? 'lock released' : 'WARNING: failed to release lock — watchdog self-heal will recover');
       if (upgradeSucceeded) {

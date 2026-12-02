@@ -135,7 +135,7 @@ export function launchWindowsUpgrade(input: {
   fallbackPkgSpec?: string;
   /** Optional unpacked size estimate in bytes when installing a local tarball (avoids `npm view`). */
   expectedBytes?: number;
-}): { runnerCopy: string } {
+}): { runnerCopy: string; resultFile: string; wscriptChild: ReturnType<typeof spawn> } {
   const nodeExe = input.nodeBin?.trim() || process.execPath;
   const npmBin = join(dirname(nodeExe), 'npm.cmd');
   const trimmedPrefix = input.npmPrefix?.trim() || '';
@@ -168,6 +168,8 @@ export function launchWindowsUpgrade(input: {
     args: runnerArgs,
   })));
 
-  spawn('wscript', [upgradeVbsPath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-  return { runnerCopy };
+  const resultFile = join(input.scriptDir, 'upgrade-result.json');
+  const wscriptChild = spawn('wscript', [upgradeVbsPath], { detached: true, stdio: 'ignore', windowsHide: true });
+  wscriptChild.unref();
+  return { runnerCopy, resultFile, wscriptChild };
 }

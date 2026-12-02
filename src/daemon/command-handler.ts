@@ -10786,6 +10786,51 @@ async function handleDaemonUpgrade(
     upgradeRdCommitFenceRelease?.();
     upgradeRdCommitFenceRelease = null;
   };
+  const detachAttemptLifecycle = (): (() => void) => {
+    const handoffFenceRelease = upgradeRdCommitFenceRelease;
+    upgradeRdCommitFenceRelease = null;
+    let completed = false;
+    return () => {
+      if (completed) return;
+      completed = true;
+      handoffFenceRelease?.();
+      releaseUpgradeMemoryFreeze();
+    };
+  };
+  const TERMINAL_NO_RESTART_OUTCOMES = new Set(['failed', 'rolled_back', 'refused', 'noop', 'skipped']);
+  const readTerminalUpgradeOutcome = (resultFile: string): string | null => {
+    try {
+      const raw = readFileSync(resultFile, 'utf8').trim();
+      if (!raw) return null;
+      if (raw.startsWith('{')) {
+        const parsed = JSON.parse(raw) as { status?: unknown };
+        return typeof parsed.status === 'string' && TERMINAL_NO_RESTART_OUTCOMES.has(parsed.status)
+          ? parsed.status
+          : null;
+      }
+      return TERMINAL_NO_RESTART_OUTCOMES.has(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  };
+  const watchTerminalUpgradeResultFile = (resultFile: string, onTerminalNoRestart: () => void): void => {
+    const startedAt = Date.now();
+    const backoffMs = [100, 200, 500, 1000, 2000, 5000, 10_000];
+    let step = 0;
+    const poll = () => {
+      if (readTerminalUpgradeOutcome(resultFile) !== null) {
+        onTerminalNoRestart();
+        return;
+      }
+      if (Date.now() - startedAt >= UPGRADE_MEMORY_FREEZE_TTL_MS) return;
+      const delay = backoffMs[Math.min(step, backoffMs.length - 1)]!;
+      step += 1;
+      const timer = setTimeout(poll, delay);
+      timer.unref?.();
+    };
+    const timer = setTimeout(poll, backoffMs[0]!);
+    timer.unref?.();
+  };
   const acquireUpgradeCommitPoint = async (): Promise<
     | { ok: true }
     | { ok: false; reason: string; detail?: string; activeMasterCompactions?: number }
@@ -10902,6 +10947,15 @@ async function handleDaemonUpgrade(
           scriptDir: bundledResult.detachedScriptDir,
         }, 'daemon.upgrade: bundled daemon-runtime detached switch runner spawned');
       }
+      const completeAttemptWithoutRestart = detachAttemptLifecycle();
+      const resultFile = bundledResult.status === 'handoff_uncertain'
+        ? join(bundledResult.detachedScriptDir, 'switch-result.json')
+        : (bundledResult.detachedResultFile ?? (bundledResult.detachedScriptDir
+          ? join(bundledResult.detachedScriptDir, 'switch-result.json')
+          : undefined));
+      if (resultFile) {
+        watchTerminalUpgradeResultFile(resultFile, completeAttemptWithoutRestart);
+      }
       upgradeScriptSpawned = true;
       announceUpgrading();
       scheduleUpgradeMemoryFreezeRelease();
@@ -11000,8 +11054,9 @@ async function handleDaemonUpgrade(
     // needing stdin, codepage trouble with non-ASCII paths). The launcher is shared
     // with `imcodes upgrade`; it stages the runner with its import closure first,
     // because the in-flight install replaces the package it would otherwise run from.
+    let launched: ReturnType<typeof launchWindowsUpgrade>;
     try {
-      const launched = launchWindowsUpgrade({
+      launched = launchWindowsUpgrade({
         scriptDir,
         logFile,
         pkgSpec: effectivePkgSpec,
@@ -11018,6 +11073,13 @@ async function handleDaemonUpgrade(
     } catch (err) {
       logger.error({ err }, 'daemon.upgrade: failed to stage upgrade runner — cannot proceed');
       return;
+    }
+    const completeAttemptWithoutRestart = detachAttemptLifecycle();
+    launched.wscriptChild?.on?.('error', () => {
+      completeAttemptWithoutRestart();
+    });
+    if (launched.resultFile) {
+      watchTerminalUpgradeResultFile(launched.resultFile, completeAttemptWithoutRestart);
     }
     upgradeScriptSpawned = true;
     announceUpgrading();
@@ -11103,39 +11165,47 @@ async function handleDaemonUpgrade(
     ...(r2Tarball.ok ? { fallbackPkgSpec, expectedBytes: r2Tarball.expectedBytes } : {}),
     ...(legacyFallbackPrefix ? { npmPrefix: legacyFallbackPrefix } : {}),
   });
+  const completeAttemptWithoutRestart = detachAttemptLifecycle();
+  child.on('error', () => {
+    completeAttemptWithoutRestart();
+  });
   child.on('exit', (code, signal) => {
-    if (code !== POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE) return;
-    let status = null;
     try {
-      status = parsePosixUpgradeFailureStatus(readFileSync(statusFile, 'utf8'));
-    } catch {
-      // The exit code is still authoritative even if the diagnostic marker
-      // could not be read (for example, the tmp directory was removed).
+      if (code === POSIX_UPGRADE_INSTALL_FAILURE_EXIT_CODE) {
+        let status = null;
+        try {
+          status = parsePosixUpgradeFailureStatus(readFileSync(statusFile, 'utf8'));
+        } catch {
+          // The exit code is still authoritative even if the diagnostic marker
+          // could not be read (for example, the tmp directory was removed).
+        }
+        const diagnostic = {
+          targetVersion: targetVersion ?? DAEMON_UPGRADE_TARGET_LATEST,
+          log: logFile,
+          retryReason: status?.retryReason ?? 'unknown',
+          exitCode: status?.exitCode ?? code,
+          ...(signal ? { signal } : {}),
+          ...(status?.attempts !== undefined ? { attempts: status.attempts } : {}),
+        };
+        warnOncePerHour('daemon.upgrade.install_failed', diagnostic);
+        const blockedMessage = {
+          type: DAEMON_MSG.UPGRADE_BLOCKED,
+          reason: DAEMON_UPGRADE_BLOCK_REASON.INSTALL_FAILED,
+          failureId: randomUUID(),
+          ...(upgradeId ? { upgradeId } : {}),
+          fromVersion: DAEMON_VERSION,
+          ...diagnostic,
+          ts: Date.now(),
+        } as const;
+        void getDefaultUpgradeBlockedOutbox()
+          .report(blockedMessage, (message) => serverLink?.trySend?.(message) ?? false)
+          .catch((err) => {
+            logger.warn({ err, failureId: blockedMessage.failureId }, 'daemon.upgrade: failed to persist install failure');
+          });
+      }
+    } finally {
+      completeAttemptWithoutRestart();
     }
-    const diagnostic = {
-      targetVersion: targetVersion ?? DAEMON_UPGRADE_TARGET_LATEST,
-      log: logFile,
-      retryReason: status?.retryReason ?? 'unknown',
-      exitCode: status?.exitCode ?? code,
-      ...(signal ? { signal } : {}),
-      ...(status?.attempts !== undefined ? { attempts: status.attempts } : {}),
-    };
-    warnOncePerHour('daemon.upgrade.install_failed', diagnostic);
-    const blockedMessage = {
-      type: DAEMON_MSG.UPGRADE_BLOCKED,
-      reason: DAEMON_UPGRADE_BLOCK_REASON.INSTALL_FAILED,
-      failureId: randomUUID(),
-      ...(upgradeId ? { upgradeId } : {}),
-      fromVersion: DAEMON_VERSION,
-      ...diagnostic,
-      ts: Date.now(),
-    } as const;
-    void getDefaultUpgradeBlockedOutbox()
-      .report(blockedMessage, (message) => serverLink?.trySend?.(message) ?? false)
-      .catch((err) => {
-        logger.warn({ err, failureId: blockedMessage.failureId }, 'daemon.upgrade: failed to persist install failure');
-      });
-    releaseUpgradeMemoryFreeze();
   });
   child.unref();
 

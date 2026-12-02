@@ -38,6 +38,7 @@ import { NODE_ROLE } from '../../shared/remote-exec.js';
 import {
   REMOTE_DESKTOP_ACTOR_SOURCE,
   REMOTE_DESKTOP_INPUT_CAPABILITY,
+  REMOTE_DESKTOP_LINK_LIMITS,
   REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
   type RemoteDesktopOutboxEvent,
 } from '../../shared/remote-desktop-access.js';
@@ -2618,5 +2619,214 @@ describe('Relay restart re-attachment and transient WS survival', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('keeps attended guest admission active across START consent deadline (> 45s and < 60s) and fires onIdle once on consent failure or timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_700_000_000_000);
+      const onIdle = vi.fn();
+      const browserMessages: Array<Record<string, unknown>> = [];
+      let resolveConsent!: (outcome: 'approved' | 'denied' | 'timeout' | 'cancelled' | 'unavailable') => void;
+      const consentRouter = new RemoteDesktopRouter({
+        serverId: () => 'attended-consent-srv',
+        database: () => ({}) as Database,
+        daemonAvailable: () => true,
+        daemonSupportsRemoteDesktop: () => true,
+        daemonGeneration: () => 2,
+        allocateRouteGeneration: async () => 7,
+        iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+        sendDaemon: () => true,
+        sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+        onIdle,
+        now: () => Date.now(),
+        routeRegistry: {
+          reserve: async (_db, input) => ({
+            hostId: 'host-1',
+            routeGeneration: input.routeGeneration,
+            authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, actorAuditId: 'lnk-1', sessionAuditId: 's', passwordGeneration: 0 },
+          }),
+          activate: async () => {},
+          close: async () => {},
+        },
+        redeemGuestBootstrap: async () => ({
+          sessionId: 'guest_attended_consent_1',
+          routeGeneration: 7,
+          registryAuthority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK, actorAuditId: 'lnk-1', sessionAuditId: 's', passwordGeneration: 0 },
+          actor: {
+            source: REMOTE_DESKTOP_ACTOR_SOURCE.ATTENDED_LINK,
+            auditId: 'lnk-1',
+            hostId: 'host-1',
+            endpointGeneration: 2,
+            modeCeiling: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+            authorityGeneration: 1,
+            expiryRevision: 0,
+            expiresAt: Date.now() + 10 * 60_000,
+            browserKeyThumbprint: 'B'.repeat(43),
+          },
+        }),
+        requestAttendedConsent: () => new Promise((resolve) => { resolveConsent = resolve; }),
+      });
+
+      const sock = { close: vi.fn() } as unknown as WebSocket;
+      expect(await consentRouter.redeemGuestBootstrap(sock, {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'B'.repeat(43),
+        signature: 'C'.repeat(86),
+      }, '203.0.113.10')).toBe(true);
+
+      const startPromise = consentRouter.handleGuestBrowser(sock, {
+        ...start,
+        requestId: 'attended_req_0001',
+      });
+      await Promise.resolve();
+
+      // Past 45s NEGOTIATION_TIMEOUT_MS and up to 58s (< 60s CONSENT_DEADLINE_MS): still protected!
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LIMITS.NEGOTIATION_TIMEOUT_MS + 1_000);
+      expect(consentRouter.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(consentRouter.hasActiveSessions()).toBe(true);
+      expect(onIdle).not.toHaveBeenCalled();
+
+      // Consent denied -> clears pending admission immediately and notifies onIdle ONCE.
+      resolveConsent('denied');
+      await startPromise;
+      expect(consentRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(1);
+      expect(browserMessages.at(-1)).toMatchObject({
+        type: REMOTE_DESKTOP_MSG.ERROR,
+        error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED,
+      });
+
+      // Second attended guest whose consent stalls past CONSENT_DEADLINE_MS expires cleanly via watchdog once.
+      const sock2 = { close: vi.fn() } as unknown as WebSocket;
+      let lateResolveConsent!: (outcome: 'approved' | 'denied') => void;
+      consentRouter.hooks.requestAttendedConsent = () => new Promise((resolve) => { lateResolveConsent = resolve; });
+      expect(await consentRouter.redeemGuestBootstrap(sock2, {
+        ticket: 'A'.repeat(43),
+        browserKeyThumbprint: 'B'.repeat(43),
+        signature: 'C'.repeat(86),
+      }, '203.0.113.10')).toBe(true);
+      const hungPromise = consentRouter.handleGuestBrowser(sock2, {
+        ...start,
+        requestId: 'attended_req_0002',
+      });
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(REMOTE_DESKTOP_LINK_LIMITS.CONSENT_DEADLINE_MS + 1_000);
+      expect(consentRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      // Late approval after expiry does not double-notify or admit.
+      lateResolveConsent('approved');
+      await hungPromise;
+      expect(consentRouter.hasActiveSessions()).toBe(false);
+      expect(onIdle).toHaveBeenCalledTimes(2);
+      consentRouter.stopAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves reattachableRoutes on transient DB lookup failure and handles interleaved concurrent RESUME with single admission and zero spurious STOP', async () => {
+    const onIdle = vi.fn();
+    const daemonMessages: Array<Record<string, unknown>> = [];
+    const browserMessages: Array<Record<string, unknown>> = [];
+    let accountLookupCall = 0;
+    let firstLookupGate: (() => void) | null = null;
+    const cap = 'R'.repeat(43);
+
+    const router = new RemoteDesktopRouter({
+      serverId: () => 'reattach-race-srv',
+      database: () => ({}) as Database,
+      daemonAvailable: () => true,
+      daemonSupportsRemoteDesktop: () => true,
+      daemonGeneration: () => 5,
+      iceServers: () => ({ iceServers: ['stun:stun.example.test:3478'] }),
+      sendDaemon: (msg) => { daemonMessages.push(msg); return true; },
+      sendBrowser: (_socket, msg) => { browserMessages.push(msg); },
+      onIdle,
+      resolveAccess: async () => {
+        accountLookupCall += 1;
+        if (accountLookupCall === 1) {
+          throw new Error('transient_db_timeout');
+        }
+        if (accountLookupCall === 2) {
+          await new Promise<void>((resolve) => { firstLookupGate = resolve; });
+          return null; // Simulate slower caller resolving with null/denial after winner took over!
+        }
+        return validAccess(Date.now());
+      },
+      routeRegistry: {
+        reserve: async (_db, input) => ({
+          hostId: 'host-00000000000000000001',
+          routeGeneration: input.routeGeneration,
+          authority: { actorSource: REMOTE_DESKTOP_ACTOR_SOURCE.ACCOUNT },
+        }),
+        activate: async () => {},
+        close: async () => {},
+      },
+    });
+
+    router.registerReattachableRoutes([{
+      sessionId: 'reattach_race_sess1',
+      requestId: 'reattach_race_req01',
+      capability: cap,
+      expiresAt: Date.now() + 60_000,
+      leaseExpiresAt: Date.now() + 30_000,
+      mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+      inputEpoch: 1,
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      peerConnected: true,
+      routeGeneration: 3,
+    }], 5);
+
+    const sock1 = { close: vi.fn() } as unknown as WebSocket;
+    // 1) Transient DB error -> retryable INTERNAL_ERROR, candidate retained, zero STOP, zero onIdle.
+    await router.handleBrowser(sock1, 'owner-user', {
+      type: REMOTE_DESKTOP_MSG.RESUME,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: 'reattach_race_req01',
+      sessionId: 'reattach_race_sess1',
+      capability: cap,
+    });
+    expect(router.hasActiveSessions()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+    expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(0);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.INTERNAL_ERROR,
+      retryable: true,
+    });
+
+    // 2) Interleaved concurrent RESUME: sockA pauses in resolveStableAccountAccess; sockB finishes first & succeeds;
+    // then sockA resumes -> sockA must NOT emit STOP or clobber sockB's live route!
+    const sockA = { close: vi.fn() } as unknown as WebSocket;
+    const sockB = { close: vi.fn() } as unknown as WebSocket;
+    const resumePayload = {
+      type: REMOTE_DESKTOP_MSG.RESUME,
+      protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+      requestId: 'reattach_race_req01',
+      sessionId: 'reattach_race_sess1',
+      capability: cap,
+    };
+    const pendingA = router.handleBrowser(sockA, 'owner-user', resumePayload);
+    await vi.waitFor(() => { expect(firstLookupGate).not.toBeNull(); });
+    await router.handleBrowser(sockB, 'owner-user', resumePayload);
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.RESUMED,
+      sessionId: 'reattach_race_sess1',
+    });
+
+    firstLookupGate!();
+    await pendingA;
+    expect(daemonMessages.filter((m) => m.type === REMOTE_DESKTOP_MSG.STOP)).toHaveLength(0);
+    expect(router.hasActiveSessions()).toBe(true);
+    expect(onIdle).not.toHaveBeenCalled();
+    expect(browserMessages.at(-1)).toMatchObject({
+      type: REMOTE_DESKTOP_MSG.ERROR,
+      error: REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY,
+    });
+    router.stopAll();
   });
 });
