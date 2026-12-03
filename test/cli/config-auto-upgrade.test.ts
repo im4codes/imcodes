@@ -105,6 +105,31 @@ describe('imcodes config auto-upgrade CLI', () => {
       disabledByEnv: true,
       configPath,
     });
+
+    const trueEnvStatus = await runCli(['config', 'auto-upgrade', 'status', '--json'], {
+      ...env,
+      IMCODES_DISABLE_AUTO_UPGRADE: 'true',
+    });
+    expect(trueEnvStatus.code).toBe(0);
+    expect(JSON.parse(trueEnvStatus.stdout.trim())).toEqual({
+      enabled: false,
+      configured: true,
+      disabledByEnv: true,
+      configPath,
+    });
+
+    // Values outside the shared env helper contract ('1', 'true') must remain enabled.
+    const yesEnvStatus = await runCli(['config', 'auto-upgrade', 'status', '--json'], {
+      ...env,
+      IMCODES_DISABLE_AUTO_UPGRADE: 'yes',
+    });
+    expect(yesEnvStatus.code).toBe(0);
+    expect(JSON.parse(yesEnvStatus.stdout.trim())).toEqual({
+      enabled: true,
+      configured: true,
+      disabledByEnv: false,
+      configPath,
+    });
   }, 120_000);
 
   it('prints help and rejects invalid or extra arguments without touching config.yaml', async () => {
@@ -123,7 +148,10 @@ describe('imcodes config auto-upgrade CLI', () => {
     expect(help.stdout).toContain('on');
     expect(help.stdout).toContain('off');
     expect(help.stdout).toContain('status');
-    expect(help.stdout).toContain('IMCODES_DISABLE_AUTO_UPGRADE');
+    expect(help.stdout).toContain('IMCODES_DISABLE_AUTO_UPGRADE=1 or true');
+    expect(help.stdout).toContain('without restarting');
+    expect(help.stdout).toContain('Manual upgrades remain available');
+    expect(help.stdout).not.toContain('yes/on');
 
     const invalid = await runCli(['config', 'auto-upgrade', 'bogus'], env);
     expect(invalid.code).not.toBe(0);

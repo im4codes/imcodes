@@ -1526,7 +1526,10 @@ Examples:
   imcodes config auto-upgrade off      Disable automatic daemon upgrades in config.yaml
   imcodes config auto-upgrade on       Enable automatic daemon upgrades in config.yaml
 
-Note: IMCODES_DISABLE_AUTO_UPGRADE=1/true/yes/on in the environment overrides config.yaml to off.`)
+Note:
+  Changes take effect for automatic upgrades without restarting a running daemon.
+  Manual upgrades remain available even when automatic upgrades are off.
+  IMCODES_DISABLE_AUTO_UPGRADE=1 or true in the environment overrides config.yaml to off.`)
   .action(async (mode: 'on' | 'off' | 'status' | undefined, opts: { json?: boolean }) => {
     const { getDaemonAutoUpgradeStatus, setDaemonAutoUpgrade } = await import('./config.js');
     const resolvedMode = mode ?? 'status';

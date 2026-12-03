@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from 'fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { vi } from 'vitest';
@@ -122,6 +122,7 @@ describe('loadConfig()', () => {
       'utf8',
     );
 
+    const initialMode = statSync(configPath).mode & 0o777;
     const {
       getDaemonAutoUpgradeStatus,
       setDaemonAutoUpgrade,
@@ -155,7 +156,7 @@ describe('loadConfig()', () => {
     expect(written).toContain('pollInterval: 2500');
     expect(written).toContain('autoUpgrade: false');
     if (process.platform !== 'win32') {
-      expect(statSync(configPath).mode & 0o777).toBe(0o600);
+      expect(statSync(configPath).mode & 0o777).toBe(initialMode);
     }
 
     const onStatus = setDaemonAutoUpgrade(true);
@@ -185,6 +186,39 @@ describe('loadConfig()', () => {
     const updated = setDaemonAutoUpgrade(false);
     expect(updated.configured).toBe(false);
     expect(readFileSync(expectedPath, 'utf8')).toContain('autoUpgrade: false');
+    if (process.platform !== 'win32') {
+      expect(statSync(expectedPath).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it('preserves empty daemon inline comments and non-default file permissions when updating existing config.yaml', async () => {
+    const configPath = join(tempDir, '.imcodes', 'config.yaml');
+    mkdirSync(join(tempDir, '.imcodes'), { recursive: true });
+    writeFileSync(
+      configPath,
+      [
+        'daemon: # preserve this inline comment',
+        'memory:',
+        '  enabled: true',
+      ].join('\n') + '\n',
+      { encoding: 'utf8', mode: 0o640 },
+    );
+    if (process.platform !== 'win32') {
+      chmodSync(configPath, 0o640);
+    }
+
+    const { setDaemonAutoUpgrade } = await import('../src/config.js');
+    const updated = setDaemonAutoUpgrade(false);
+    expect(updated.configured).toBe(false);
+
+    const written = readFileSync(configPath, 'utf8');
+    expect(written).toContain('# preserve this inline comment');
+    expect(written).toContain('autoUpgrade: false');
+    expect(written).toContain('memory:');
+    expect(written).toContain('enabled: true');
+    if (process.platform !== 'win32') {
+      expect(statSync(configPath).mode & 0o777).toBe(0o640);
+    }
   });
 
   it('fails closed on malformed or non-mapping YAML without clobbering existing config.yaml', async () => {
@@ -217,12 +251,36 @@ describe('loadConfig()', () => {
     setDaemonAutoUpgrade(false);
     expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
 
-    // Transient broken edit must not crash the live daemon sync check.
-    writeFileSync(configPath, '[broken', 'utf8');
-    expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
+    // Invalid YAML syntax or invalid mapping shapes must preserve the last valid
+    // disabled state instead of flipping off -> on, then recover on valid on.
+    for (const invalid of ['[broken', 'daemon: []\n', 'daemon: "not-a-map"\n', '- root-list\n']) {
+      writeFileSync(configPath, invalid, 'utf8');
+      expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
+    }
+
+    writeFileSync(configPath, 'daemon:\n  autoUpgrade: true\n', 'utf8');
+    expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(false);
+
+    // Empty / comment-only and missing config files stay enabled (default).
+    writeFileSync(configPath, '# comments only\n', 'utf8');
+    expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(false);
 
     rmSync(configPath);
     expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(false);
+  });
+
+  it('falls back to startup getLoadedConfig() when config.yaml becomes invalid before live cache is primed', async () => {
+    const configPath = join(tempDir, '.imcodes', 'config.yaml');
+    mkdirSync(join(tempDir, '.imcodes'), { recursive: true });
+    writeFileSync(configPath, 'daemon:\n  autoUpgrade: false\n', 'utf8');
+    const { loadConfig, isDaemonAutoUpgradeDisabledByConfigSync } = await import('../src/config.js');
+
+    const loaded = await loadConfig();
+    expect(loaded.daemon.autoUpgrade).toBe(false);
+
+    // External invalid shape write before any live sync call still preserves loaded false.
+    writeFileSync(configPath, 'daemon: []\n', 'utf8');
+    expect(isDaemonAutoUpgradeDisabledByConfigSync()).toBe(true);
   });
 
   it('reports IMCODES_DISABLE_AUTO_UPGRADE precedence in status even when config sets true', async () => {
