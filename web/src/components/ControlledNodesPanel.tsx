@@ -76,6 +76,10 @@ import {
   useRememberedMachineGroup,
 } from '../machine-grouping.js';
 
+import {
+  notifyControlledNodeTargetGroupRolloutChanged,
+  subscribeControlledNodeTargetGroupRolloutChanged,
+} from '../controlled-node-rollout-sync.js';
 import { VerificationMachinesSection } from './VerificationMachinesSection.js';
 import { createRemoteDesktopAccessApi, type SavedRemoteDesktopDevice } from '../api/remote-desktop-access.js';
 import type { RemoteDesktopConnectionManager, RemoteDesktopConnectionSummary } from '../remote-desktop-connection-manager.js';
@@ -374,19 +378,28 @@ export function ControlledNodesPanel({
     [downloadTargets],
   );
 
+  const availabilitySeqRef = useRef(0);
+
   const refreshAvailability = useCallback(() => {
+    const seq = ++availabilitySeqRef.current;
     setAvailLoading(true);
     setAvailError(null);
     listAvailableExecutables()
       .then((res) => {
+        if (seq !== availabilitySeqRef.current) return;
         setArtifacts(res.artifacts);
         setDownloadTargets(buildControlledNodeDownloadTargets(res));
         const ready = res.targetGroupReady !== false;
         setTargetGroupReady(ready);
         if (ready) setTargetGroupEnableError(null);
       })
-      .catch(() => setAvailError(t('controlled_nodes.availability_error')))
-      .finally(() => setAvailLoading(false));
+      .catch(() => {
+        if (seq !== availabilitySeqRef.current) return;
+        setAvailError(t('controlled_nodes.availability_error'));
+      })
+      .finally(() => {
+        if (seq === availabilitySeqRef.current) setAvailLoading(false);
+      });
   }, [t]);
 
   const handleEnableTargetGroupRollout = useCallback(async () => {
@@ -395,20 +408,29 @@ export function ControlledNodesPanel({
     setTargetGroupEnableError(null);
     try {
       const result = await updateControlledNodeTargetGroupRollout({ ready: true });
-      if (result.effectiveReady) {
-        setTargetGroupReady(true);
-      } else {
+      if (!result.effectiveReady) {
         setTargetGroupEnableError(t('controlled_nodes.auto_group_rollout_env_blocked'));
       }
-      refreshAvailability();
+      notifyControlledNodeTargetGroupRolloutChanged({
+        targetGroupRedeemReady: result.targetGroupRedeemReady,
+        effectiveReady: result.effectiveReady,
+        updatedAt: result.updatedAt,
+        activeGroupedTickets: result.activeGroupedTickets,
+      });
     } catch {
       setTargetGroupEnableError(t('controlled_nodes.auto_group_enable_error'));
     } finally {
       setEnablingTargetGroupRollout(false);
     }
-  }, [enablingTargetGroupRollout, isAdmin, refreshAvailability, t]);
+  }, [enablingTargetGroupRollout, isAdmin, t]);
 
   useEffect(() => { refreshAvailability(); }, [refreshAvailability]);
+
+  useEffect(() => subscribeControlledNodeTargetGroupRolloutChanged((status) => {
+    setTargetGroupReady(status.effectiveReady);
+    if (status.effectiveReady) setTargetGroupEnableError(null);
+    refreshAvailability();
+  }), [refreshAvailability]);
 
 
   useEffect(() => {

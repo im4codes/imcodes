@@ -13,6 +13,11 @@ import {
   type AdminSettings,
   type ControlledNodeTargetGroupRolloutStatus,
 } from '../api.js';
+import {
+  notifyControlledNodeTargetGroupRolloutChanged,
+  subscribeControlledNodeTargetGroupRolloutChanged,
+  type ControlledNodeTargetGroupRolloutUpdate,
+} from '../controlled-node-rollout-sync.js';
 
 interface Props {
   onBack: () => void;
@@ -58,6 +63,10 @@ export function AdminPage({ onBack }: Props) {
 
   useEffect(() => { void loadData(); }, [loadData]);
 
+  useEffect(() => subscribeControlledNodeTargetGroupRolloutChanged((status) => {
+    setTargetGroupRollout(status);
+  }), []);
+
   const handleApprove = async (user: AdminUser) => {
     try {
       await approveUser(user.id);
@@ -97,18 +106,24 @@ export function AdminPage({ onBack }: Props) {
   const handleToggleTargetGroupRollout = async () => {
     if (!targetGroupRollout || rolloutBusy || typeof updateControlledNodeTargetGroupRollout !== 'function') return;
     const prev = targetGroupRollout;
-    const nextReady = !prev.targetGroupRedeemReady;
+    const nextReady = !(prev.effectiveReady || prev.targetGroupRedeemReady);
     setRolloutBusy(true);
     setError(null);
-    setTargetGroupRollout({ ...prev, targetGroupRedeemReady: nextReady });
+    setTargetGroupRollout({
+      ...prev,
+      targetGroupRedeemReady: nextReady,
+      effectiveReady: nextReady ? prev.effectiveReady : false,
+    });
     try {
       const updated = await updateControlledNodeTargetGroupRollout({ ready: nextReady });
-      setTargetGroupRollout({
+      const nextStatus: ControlledNodeTargetGroupRolloutUpdate = {
         targetGroupRedeemReady: updated.targetGroupRedeemReady,
         effectiveReady: updated.effectiveReady,
         updatedAt: updated.updatedAt,
         activeGroupedTickets: updated.activeGroupedTickets,
-      });
+      };
+      setTargetGroupRollout(nextStatus);
+      notifyControlledNodeTargetGroupRolloutChanged(nextStatus);
     } catch (err) {
       setTargetGroupRollout(prev);
       const msg = err instanceof Error ? err.message : String(err);
@@ -117,6 +132,10 @@ export function AdminPage({ onBack }: Props) {
       setRolloutBusy(false);
     }
   };
+
+  const targetGroupRolloutActive = Boolean(
+    targetGroupRollout && (targetGroupRollout.effectiveReady || targetGroupRollout.targetGroupRedeemReady),
+  );
 
   const registrationEnabled = settings['registration_enabled'] === 'true';
   const requireApproval = settings['require_approval'] === 'true';
@@ -249,7 +268,7 @@ export function AdminPage({ onBack }: Props) {
                     )}
                   </div>
                   <ToggleSwitch
-                    checked={targetGroupRollout.targetGroupRedeemReady}
+                    checked={targetGroupRolloutActive}
                     disabled={rolloutBusy}
                     ariaLabel={t('admin.controlled_node_target_group')}
                     dataTestId="admin-target-group-rollout-toggle"

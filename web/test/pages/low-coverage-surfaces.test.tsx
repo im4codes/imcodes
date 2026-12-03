@@ -576,6 +576,54 @@ describe('low-coverage page and component surfaces', () => {
     fireEvent.click(screen.getByTestId('admin-target-group-rollout-toggle'));
     await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: false }));
     expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('false');
+
+    // Counterexample A: env-enabled single-instance mode (targetGroupRedeemReady=false, effectiveReady=true, updatedAt=0)
+    // shows toggle active and disables on the very first click by submitting ready: false.
+    cleanup();
+    adminApi.fetchControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      targetGroupRedeemReady: false,
+      effectiveReady: true,
+      updatedAt: 0,
+      activeGroupedTickets: 0,
+    });
+    adminApi.updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000003,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    render(<AdminPage onBack={vi.fn()} />);
+    const envEnabledToggle = await screen.findByTestId('admin-target-group-rollout-toggle');
+    expect(envEnabledToggle.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(envEnabledToggle);
+    await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenLastCalledWith({ ready: false }));
+    expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('false');
+
+    // Counterexample B: DB ready=true while env kill-switch forces effectiveReady=false still shows warning and lets admin withdraw DB flag cleanly.
+    cleanup();
+    adminApi.fetchControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      targetGroupRedeemReady: true,
+      effectiveReady: false,
+      updatedAt: 1778460000004,
+      activeGroupedTickets: 0,
+    });
+    adminApi.updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000005,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    render(<AdminPage onBack={vi.fn()} />);
+    const killSwitchToggle = await screen.findByTestId('admin-target-group-rollout-toggle');
+    expect(killSwitchToggle.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('admin.controlled_node_target_group_env_blocked')).toBeTruthy();
+    fireEvent.click(killSwitchToggle);
+    await waitFor(() => expect(adminApi.updateControlledNodeTargetGroupRollout).toHaveBeenLastCalledWith({ ready: false }));
+    expect(screen.getByTestId('admin-target-group-rollout-toggle').getAttribute('aria-pressed')).toBe('false');
   });
 
   it('AdminPage paginates filtered users and resets pagination when searching', async () => {

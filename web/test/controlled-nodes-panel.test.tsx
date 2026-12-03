@@ -171,6 +171,14 @@ const updateControlledNodeTargetGroupRollout = vi.fn(async (input: { ready: bool
   activeGroupedTickets: 0,
   revokedGroupedTickets: 0,
 }));
+const fetchControlledNodeTargetGroupRollout = vi.fn(async () => ({
+  targetGroupRedeemReady: false,
+  effectiveReady: false,
+  updatedAt: 0,
+  activeGroupedTickets: 0,
+}));
+const fetchAdminUsers = vi.fn(async () => []);
+const fetchAdminSettings = vi.fn(async () => ({ registration_enabled: 'true', require_approval: 'false' }));
 vi.mock('../src/api.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api.js')>();
   return {
@@ -198,6 +206,9 @@ vi.mock('../src/api.js', async (importOriginal) => {
     listSharesForTarget: (...a: unknown[]) => listSharesForTarget(...a),
     createShare: (...a: unknown[]) => createShare(...a),
     updateControlledNodeTargetGroupRollout: (...a: unknown[]) => updateControlledNodeTargetGroupRollout(...a),
+    fetchControlledNodeTargetGroupRollout: () => fetchControlledNodeTargetGroupRollout(),
+    fetchAdminUsers: () => fetchAdminUsers(),
+    fetchAdminSettings: () => fetchAdminSettings(),
   };
 });
 
@@ -211,6 +222,7 @@ import {
   CONTROLLED_NODE_PRESENCE_REFRESH_MS,
   ControlledNodesPanel,
 } from '../src/components/ControlledNodesPanel.js';
+import { AdminPage } from '../src/pages/AdminPage.js';
 import { MACHINE_GROUP_STORAGE_KEY } from '../src/machine-grouping.js';
 
 /** Set by the clipboard-denied test; `vi.unstubAllGlobals` does not cover
@@ -261,6 +273,15 @@ beforeEach(() => {
     activeGroupedTickets: 0,
     revokedGroupedTickets: 0,
   });
+  fetchControlledNodeTargetGroupRollout.mockClear();
+  fetchControlledNodeTargetGroupRollout.mockResolvedValue({
+    targetGroupRedeemReady: false,
+    effectiveReady: false,
+    updatedAt: 0,
+    activeGroupedTickets: 0,
+  });
+  fetchAdminUsers.mockClear();
+  fetchAdminSettings.mockClear();
   createTeam.mockResolvedValue({ id: 'desk-new', name: 'My AI Desk', role: 'owner' as const });
 });
 
@@ -3031,5 +3052,106 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     });
     expect(admin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]')).toBeNull();
     expect(listAvailableExecutables).toHaveBeenCalledTimes(2);
+  });
+
+  it('synchronizes rollout enable and disable across mounted AdminPage and ControlledNodesPanel without stale availability overwrites', async () => {
+    let resolveStaleAvail!: (value: ControlledNodeAvailability) => void;
+    const staleAvailPromise = new Promise<ControlledNodeAvailability>((resolve) => {
+      resolveStaleAvail = resolve;
+    });
+    listAvailableExecutables
+      .mockImplementationOnce(() => staleAvailPromise)
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: true,
+      });
+
+    fetchControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 0,
+      activeGroupedTickets: 0,
+    });
+
+    const { container } = render(
+      <>
+        <ControlledNodesPanel initialTab="install" isAdmin={true} />
+        <AdminPage onBack={vi.fn()} />
+      </>,
+    );
+
+    const adminToggle = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="admin-target-group-rollout-toggle"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin rollout toggle not mounted');
+      return btn;
+    });
+    expect(adminToggle.getAttribute('aria-pressed')).toBe('false');
+
+    // 1. AdminPage enables rollout while initial availability fetch (#1) is still in flight
+    fireEvent.click(adminToggle);
+    const select = await waitFor(() => {
+      const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el || el.disabled) throw new Error('auto-group select did not unlock from AdminPage toggle');
+      return el;
+    });
+    expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+
+    // Resolve stale #1 availability response (targetGroupReady: false) AFTER post-toggle #2 settled -> must NOT revert select!
+    await act(async () => {
+      resolveStaleAvail({
+        available: ['linux'],
+        artifacts: [{ os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' }],
+        targetGroupReady: false,
+      });
+    });
+    expect(select.disabled).toBe(false);
+
+    // Select group while enabled
+    await act(async () => {
+      fireEvent.change(select, { target: { value: 'desk-1' } });
+    });
+
+    // 2. AdminPage disables rollout -> mounted ControlledNodesPanel disables select immediately and omits teamId
+    updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: false,
+      effectiveReady: false,
+      updatedAt: 1778460000002,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    fireEvent.click(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')!);
+    await waitFor(() => {
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(true);
+    });
+    expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('false');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'linux', arch: 'x64' });
+    });
+
+    // 3. Reverse direction: clicking enable button inside ControlledNodesPanel syncs open AdminPage toggle back to active
+    const panelEnableBtn = await waitFor(() => {
+      const btn = container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('panel enable button not visible');
+      return btn;
+    });
+    fireEvent.click(panelEnableBtn);
+    await waitFor(() => {
+      expect((container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(false);
+      expect(container.querySelector('[data-testid="admin-target-group-rollout-toggle"]')?.getAttribute('aria-pressed')).toBe('true');
+    });
   });
 });
