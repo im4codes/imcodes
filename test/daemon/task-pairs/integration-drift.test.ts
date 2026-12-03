@@ -21,6 +21,7 @@ import {
   checkStaleBaseNotice,
   runIntegrationDriftPass,
   setIntegrationDriftDepsForTests,
+  verifyPairTargetBranchIntegration,
 } from '../../../src/daemon/task-pairs/integration-drift.js';
 import {
   TASK_PAIR_INTEGRATION_ATTR,
@@ -1052,6 +1053,42 @@ describe('integration drift', () => {
       await checkStaleBaseNotice(PROJECT, 'st5', 'ready');
       expect(staleNotices()).toHaveLength(0);
       expect(gitCalls).toHaveLength(0);
+    });
+
+    it('strict target-branch verification rejects unreachable merge commits whose conflict edits are absent on dev and accepts verified merge patches', async () => {
+      const { base } = setUpRepos();
+      const wt = addWorktree('mc1', base);
+      const p1 = commit(wt, 'a.txt', 'parent1\n', 'feat: parent1');
+      // Create a second parent branch off base with a conflicting edit and merge it into wt with a custom resolution.
+      run(main, 'checkout', '-q', '-b', 'side-merge-src', base);
+      const p2 = commit(main, 'a.txt', 'parent2\n', 'feat: parent2');
+      run(main, 'checkout', '-q', 'dev');
+      expect(() => run(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '--no-ff', '--no-commit', p2)).toThrow();
+      writeFileSync(join(wt, 'a.txt'), 'merged-resolved\n', 'utf8');
+      run(wt, 'add', 'a.txt');
+      run(wt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'merge parent2 with conflict resolution');
+      const mergeHead = run(wt, 'rev-parse', 'HEAD');
+
+      // Put BOTH parents into dev (p1 via clean cherry-pick, p2 via -X theirs merge), leaving dev:a.txt !== mergeHead:a.txt.
+      run(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', p1);
+      run(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'merge', '--no-ff', '-X', 'theirs', '-m', 'merge parent2 without pair resolution', p2);
+      run(main, 'push', '-q', 'origin', 'dev');
+      expect(run(main, 'show', 'dev:a.txt')).toBe('parent2');
+      expect(run(wt, 'show', `${mergeHead}:a.txt`)).toBe('merged-resolved');
+
+      // Unreachable merge commit resolution is NOT on dev -> MUST reject even though git cherry omits merges.
+      const unintegrated = await verifyPairTargetBranchIntegration(wt, mergeHead, base);
+      expect(unintegrated.integrated).toBe(false);
+      expect(unintegrated.reason).toBe('unintegrated');
+
+      // Now cherry-pick the merge resolution onto dev (without -x) and push origin/dev -> verified merge patch lands.
+      run(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', '-m', '2', mergeHead);
+      run(main, 'push', '-q', 'origin', 'dev');
+      expect(run(main, 'show', 'dev:a.txt')).toBe('merged-resolved');
+
+      const integrated = await verifyPairTargetBranchIntegration(wt, mergeHead, base);
+      expect(integrated.integrated).toBe(true);
+      expect(integrated.reason).toBe('merge_patch');
     });
   });
 });

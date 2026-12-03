@@ -4544,6 +4544,232 @@ describe('P2P orchestrator — parallel rounds', () => {
       expect(listP2pRunsWithRecent().some((r) => r.id === run.id && r.status === 'cancelled')).toBe(true);
     });
 
+    it('holds cycle 2 when a worktree merge commit carries conflict fixes missing from dev and starts once the merge result lands on dev', async () => {
+      const repoDir = join(tempProjectDir, 'merge-gate-repo');
+      const wtDir = join(tempProjectDir, 'merge-gate-wt');
+      await mkdir(repoDir, { recursive: true });
+      gitExec(repoDir, ['init', '-b', 'dev']);
+      gitExec(repoDir, ['config', 'user.email', 'test@example.com']);
+      gitExec(repoDir, ['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'a.txt'), 'base\n', 'utf8');
+      gitExec(repoDir, ['add', 'a.txt']);
+      gitExec(repoDir, ['commit', '-m', 'base']);
+      const baseSha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+
+      // Side parent branch with conflicting change
+      gitExec(repoDir, ['checkout', '-b', 'side-parent', 'dev']);
+      await writeFile(join(repoDir, 'a.txt'), 'parent2\n', 'utf8');
+      gitExec(repoDir, ['add', 'a.txt']);
+      gitExec(repoDir, ['commit', '-m', 'parent2 change']);
+      const p2Sha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+      gitExec(repoDir, ['checkout', 'dev']);
+
+      // Worktree parent1 commit + conflict merge commit M
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_wt_merge', wtDir, baseSha]);
+      await writeFile(join(wtDir, 'a.txt'), 'parent1\n', 'utf8');
+      gitExec(wtDir, ['add', 'a.txt']);
+      gitExec(wtDir, ['commit', '-m', 'parent1 change']);
+      const p1Sha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+      expect(() => gitExec(wtDir, ['merge', '--no-ff', '--no-commit', p2Sha])).toThrow();
+      await writeFile(join(wtDir, 'a.txt'), 'merged-resolved\n', 'utf8');
+      gitExec(wtDir, ['add', 'a.txt']);
+      gitExec(wtDir, ['commit', '-m', 'merge parent2 with resolved conflict']);
+      const mergeHeadSha = gitExec(wtDir, ['rev-parse', 'HEAD']);
+
+      // Integrate BOTH parents into dev (p1 via clean cherry-pick, p2 via -X theirs merge) without M's resolved conflict content
+      gitExec(repoDir, ['cherry-pick', p1Sha]);
+      gitExec(repoDir, ['merge', '--no-ff', '-X', 'theirs', '-m', 'merge p2 without conflict fix', p2Sha]);
+      expect(gitExec(repoDir, ['show', 'dev:a.txt'])).toBe('parent2');
+
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 5_000, pollMs: 40 });
+      seedPair(store, 'proj', 'tsk_wt_merge', {
+        status: 'done',
+        title: 'Merge resolution fix',
+        structuredSummary: 'Resolved merge conflict in a.txt',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wtDir, base: baseSha, lastHead: mergeHeadSha, status: 'active' },
+        material: { worktree: wtDir, head: mergeHeadSha, base: baseSha },
+      });
+
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) cycle2Started = true;
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = template.cycleIndex === 1 ? ['tsk_wt_merge'] : ['tsk_wt_merge_c2'];
+            if (template.cycleIndex === 2) {
+              seedPair(store, 'proj', 'tsk_wt_merge_c2', 'working', 'Cycle 2 audit follow-up');
+            }
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'merge resolution integration check',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 3000) {
+        if (getP2pRun(run.id)?.executionPairTaskIds?.includes('tsk_wt_merge')) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await new Promise((r) => setTimeout(r, 150));
+      expect(cycle2Started).toBe(false);
+
+      // Now land the merged result onto dev -> Cycle 2 starts cleanly
+      gitExec(repoDir, ['cherry-pick', '-m', '2', mergeHeadSha]);
+      expect(gitExec(repoDir, ['show', 'dev:a.txt'])).toBe('merged-resolved');
+
+      const done = await waitForStatus(run.id, ['completed'], 5000);
+      expect(done.status).toBe('completed');
+      expect(cycle2Started).toBe(true);
+    });
+
+    it('aborts in-flight async git checks immediately on run cancel, cleans wait listeners first, and skips later pairs', async () => {
+      const repoDir = join(tempProjectDir, 'cancel-git-repo');
+      const wt1Dir = join(tempProjectDir, 'cancel-git-wt1');
+      const wt2Dir = join(tempProjectDir, 'cancel-git-wt2');
+      await mkdir(repoDir, { recursive: true });
+      gitExec(repoDir, ['init', '-b', 'dev']);
+      gitExec(repoDir, ['config', 'user.email', 'test@example.com']);
+      gitExec(repoDir, ['config', 'user.name', 'Test']);
+      await writeFile(join(repoDir, 'a.txt'), 'base\n', 'utf8');
+      gitExec(repoDir, ['add', 'a.txt']);
+      gitExec(repoDir, ['commit', '-m', 'base']);
+      const baseSha = gitExec(repoDir, ['rev-parse', 'HEAD']);
+
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_cg_1', wt1Dir, 'dev']);
+      await writeFile(join(wt1Dir, 'a.txt'), 'fix1\n', 'utf8');
+      gitExec(wt1Dir, ['add', 'a.txt']);
+      gitExec(wt1Dir, ['commit', '-m', 'fix 1']);
+      const head1Sha = gitExec(wt1Dir, ['rev-parse', 'HEAD']);
+
+      gitExec(repoDir, ['worktree', 'add', '-b', 'pair/tsk_cg_2', wt2Dir, 'dev']);
+      await writeFile(join(wt2Dir, 'b.txt'), 'fix2\n', 'utf8');
+      gitExec(wt2Dir, ['add', 'b.txt']);
+      gitExec(wt2Dir, ['commit', '-m', 'fix 2']);
+      const head2Sha = gitExec(wt2Dir, ['rev-parse', 'HEAD']);
+      gitExec(repoDir, ['cherry-pick', head1Sha, head2Sha]);
+
+      let releaseGitCheck: (() => void) | null = null;
+      let pair1GitBlocked = false;
+      let pair2GitStarted = false;
+      const runRealGit = (cwd: string, args: readonly string[], timeoutMs: number) => new Promise<{ ok: boolean; stdout: string; exitCode?: number }>((resolve) => {
+        execFile('git', ['-C', cwd, ...args], { timeout: timeoutMs }, (err, stdout) => {
+          resolve({
+            ok: !err,
+            stdout: String(stdout ?? ''),
+            ...(err && typeof (err as { code?: unknown }).code === 'number' ? { exitCode: (err as { code: number }).code } : {}),
+          });
+        });
+      });
+      setIntegrationDriftDepsForTests({
+        git: async (cwd, args, timeoutMs) => {
+          if (cwd === wt2Dir) pair2GitStarted = true;
+          if (cwd === wt1Dir && args[0] === 'merge-base' && args[1] === '--is-ancestor' && !pair1GitBlocked) {
+            pair1GitBlocked = true;
+            await new Promise<void>((resolve) => { releaseGitCheck = resolve; });
+          }
+          return runRealGit(cwd, args, timeoutMs);
+        },
+      });
+
+      const store = new TaskPairStore(':memory:');
+      setTaskPairStoreForTests(store);
+      let activeWaitListeners = 0;
+      const origOnPairSaved = store.onPairSaved.bind(store);
+      vi.spyOn(store, 'onPairSaved').mockImplementation((listener) => {
+        activeWaitListeners += 1;
+        const unsubscribe = origOnPairSaved(listener);
+        return () => {
+          activeWaitListeners -= 1;
+          unsubscribe();
+        };
+      });
+      _setPairExecutionWaitTimingForTests({ timeoutMs: 30_000, pollMs: 5_000 });
+      seedPair(store, 'proj', 'tsk_cg_1', {
+        status: 'done',
+        title: 'First pair',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wt1Dir, base: baseSha, lastHead: head1Sha, status: 'active' },
+        material: { worktree: wt1Dir, head: head1Sha, base: baseSha },
+      });
+      seedPair(store, 'proj', 'tsk_cg_2', {
+        status: 'done',
+        title: 'Second pair',
+        brainAcceptedAt: Date.now(),
+        workspace: { kind: 'worktree', path: wt2Dir, base: baseSha, lastHead: head2Sha, status: 'active' },
+        material: { worktree: wt2Dir, head: head2Sha, base: baseSha },
+      });
+
+      let cycle2Started = false;
+      sendKeysDelayedEnterMock.mockImplementation(async (session: string, prompt: string) => {
+        if (prompt.includes('Previous cycle audit scope')) cycle2Started = true;
+        if (prompt.includes('[P2P Discussion Task')) {
+          const filePath = pathFromPrompt(prompt);
+          const heading = headingFromPrompt(prompt);
+          await appendFile(filePath, `\n## ${heading}\n\nOutput.\n`, 'utf8');
+          if (prompt.includes('Execution proof required')) {
+            const { markerPath, template } = extractPromptMarkerSpec(prompt);
+            template.executionMode = 'task_pairs';
+            template.pairTaskIds = ['tsk_cg_1', 'tsk_cg_2'];
+            await writeFile(markerPath, `${JSON.stringify(template, null, 2)}\n`, 'utf8');
+          }
+          setTimeout(() => notifySessionIdle(session), 20);
+        }
+      });
+
+      const run = await startP2pRun({
+        initiatorSession: 'deck_proj_brain',
+        targets: [{ session: 'deck_proj_w1', mode: 'audit' }],
+        userText: 'cancel during blocked git check',
+        fileContents: [],
+        serverLink: serverLinkMock as any,
+        rounds: 2,
+      });
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 3000) {
+        if (pair1GitBlocked) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(pair1GitBlocked).toBe(true);
+      expect(activeWaitListeners).toBe(1);
+
+      // Cancel BEFORE releasing the blocked git check
+      const cancelStart = Date.now();
+      await expect(cancelP2pRun(run.id, serverLinkMock as any, { source: 'test', reason: 'user_cancel' })).resolves.toBe(true);
+      expect(Date.now() - cancelStart).toBeLessThan(1000);
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Wait listener cleanup must have run immediately without waiting on releaseGitCheck,
+      // and the second pair must never have started its git check.
+      expect(activeWaitListeners).toBe(0);
+      expect(pair2GitStarted).toBe(false);
+      expect(cycle2Started).toBe(false);
+
+      // Now release the blocked git check -> still must NOT start cycle 2 or second pair git check.
+      releaseGitCheck?.();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(pair2GitStarted).toBe(false);
+      expect(cycle2Started).toBe(false);
+      expect(activeWaitListeners).toBe(0);
+    });
+
     it('fails closed when non-Brain clone routing targets a session outside the caller project', async () => {
       const run = await startP2pRun({
         initiatorSession: 'deck_proj_w1',

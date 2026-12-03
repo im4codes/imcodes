@@ -2119,7 +2119,9 @@ async function evaluateCompletedExecutionPair(
   project: string,
   pair: StoredTaskPair,
   initiatorProjectDir: string | undefined,
+  signal?: AbortSignal,
 ): Promise<{ status: 'done'; entry: CompletedExecutionPairEntry } | { status: 'pending' }> {
+  if (signal?.aborted) return { status: 'pending' };
   const { state } = pair;
   if (state.status !== 'done') return { status: 'pending' };
 
@@ -2137,7 +2139,8 @@ async function evaluateCompletedExecutionPair(
       ? ws.path
       : (initiatorProjectDir && existsSync(initiatorProjectDir) ? initiatorProjectDir : undefined);
     if (!repoPath) return { status: 'pending' };
-    const targetIntegration = await verifyPairTargetBranchIntegration(repoPath, head, ws.base);
+    const targetIntegration = await verifyPairTargetBranchIntegration(repoPath, head, ws.base, { signal });
+    if (signal?.aborted) return { status: 'pending' };
     if (targetIntegration.integrated) {
       return {
         status: 'done',
@@ -2206,12 +2209,40 @@ async function waitForP2pExecutionPairsToComplete(
   run.executionCycleTotal = spec.cycleTotal;
   pushState(run, serverLink);
 
+  const CANCELLED = Symbol('p2p_pair_wait_cancelled');
+  const waitAbortController = new AbortController();
   let pairStateRevision = 0;
   let wakePending: (() => void) | null = null;
   const triggerWake = () => {
     const resolve = wakePending;
     wakePending = null;
     resolve?.();
+  };
+  let cancelled = run._cancelled || isTerminal(run.status);
+  if (cancelled) waitAbortController.abort();
+  let resolveCancel: (() => void) | null = null;
+  const cancelPromise = new Promise<typeof CANCELLED>((resolve) => {
+    if (cancelled) {
+      resolve(CANCELLED);
+      return;
+    }
+    resolveCancel = () => resolve(CANCELLED);
+  });
+  const abortWait = () => {
+    if (cancelled) return;
+    cancelled = true;
+    waitAbortController.abort();
+    resolveCancel?.();
+    resolveCancel = null;
+    triggerWake();
+  };
+  const raceWithCancel = <T>(promise: Promise<T>): Promise<T | typeof CANCELLED> => {
+    promise.catch(() => {});
+    if (cancelled || run._cancelled || isTerminal(run.status)) {
+      abortWait();
+      return Promise.resolve(CANCELLED);
+    }
+    return Promise.race([promise, cancelPromise]);
   };
 
   const runPass1RejectCheck = (): { kind: 'ok'; pairs: StoredTaskPair[] } | { kind: 'failed'; reason: string } => {
@@ -2235,7 +2266,7 @@ async function waitForP2pExecutionPairsToComplete(
     | { kind: 'pending' }
   > => {
     while (true) {
-      if (run._cancelled || isTerminal(run.status)) return { kind: 'pending' };
+      if (cancelled || run._cancelled || isTerminal(run.status)) return { kind: 'pending' };
       const startRevision = pairStateRevision;
       const pass1 = runPass1RejectCheck();
       if (pass1.kind === 'failed') return pass1;
@@ -2244,7 +2275,13 @@ async function waitForP2pExecutionPairsToComplete(
       const completed: CompletedExecutionPairEntry[] = [];
       let allDone = true;
       for (const pair of pass1.pairs) {
-        const outcome = await evaluateCompletedExecutionPair(store, project, pair, initiatorProjectDir);
+        if (cancelled || run._cancelled || isTerminal(run.status)) return { kind: 'pending' };
+        const outcome = await raceWithCancel(
+          evaluateCompletedExecutionPair(store, project, pair, initiatorProjectDir, waitAbortController.signal),
+        );
+        if (outcome === CANCELLED || cancelled || run._cancelled || isTerminal(run.status)) {
+          return { kind: 'pending' };
+        }
         if (pairStateRevision !== startRevision) {
           allDone = false;
           break;
@@ -2255,6 +2292,7 @@ async function waitForP2pExecutionPairsToComplete(
         }
         completed.push(outcome.entry);
       }
+      if (cancelled || run._cancelled || isTerminal(run.status)) return { kind: 'pending' };
       if (pairStateRevision !== startRevision) continue;
       if (!allDone) return { kind: 'pending' };
       return { kind: 'done', entries: completed, revision: startRevision };
@@ -2267,15 +2305,16 @@ async function waitForP2pExecutionPairsToComplete(
       triggerWake();
     }
   });
-  pairExecutionWaitAborters.set(run.id, triggerWake);
+  pairExecutionWaitAborters.set(run.id, abortWait);
+  if (run._cancelled || isTerminal(run.status)) abortWait();
 
   try {
     while (Date.now() < deadlineAt) {
-      if (run._cancelled || isTerminal(run.status)) return false;
+      if (cancelled || run._cancelled || isTerminal(run.status)) return false;
       if (!ensureRunDeadline(run, serverLink)) return false;
 
-      const outcome = await evaluate();
-      if (run._cancelled || isTerminal(run.status)) return false;
+      const outcome = await raceWithCancel(evaluate());
+      if (outcome === CANCELLED || cancelled || run._cancelled || isTerminal(run.status)) return false;
       if (outcome.kind === 'done') {
         if (pairStateRevision !== outcome.revision) continue;
         const preHandoffCheck = runPass1RejectCheck();
@@ -2283,8 +2322,8 @@ async function waitForP2pExecutionPairsToComplete(
           failRun(run, POST_SUMMARY_EXECUTION_FAILED_ERROR_TYPE, preHandoffCheck.reason, serverLink);
           return false;
         }
-        await appendP2pPairExecutionCompletionHandoff(run, spec, outcome.entries);
-        if (run._cancelled || isTerminal(run.status)) return false;
+        const handoffResult = await raceWithCancel(appendP2pPairExecutionCompletionHandoff(run, spec, outcome.entries));
+        if (handoffResult === CANCELLED || cancelled || run._cancelled || isTerminal(run.status)) return false;
         if (pairStateRevision !== outcome.revision) {
           const postHandoffCheck = runPass1RejectCheck();
           if (postHandoffCheck.kind === 'failed') {
@@ -2301,9 +2340,14 @@ async function waitForP2pExecutionPairsToComplete(
         return false;
       }
 
+      if (cancelled || run._cancelled || isTerminal(run.status)) return false;
       const remainingMs = Math.max(1, deadlineAt - Date.now());
       const waitMs = Math.min(PAIR_EXECUTION_WAIT_POLL_MS, remainingMs);
       await new Promise<void>((resolve) => {
+        if (cancelled || run._cancelled || isTerminal(run.status)) {
+          resolve();
+          return;
+        }
         let timer: ReturnType<typeof setTimeout> | undefined;
         const done = () => {
           if (timer !== undefined) clearTimeout(timer);
@@ -2322,6 +2366,7 @@ async function waitForP2pExecutionPairsToComplete(
   } finally {
     unsubscribe();
     pairExecutionWaitAborters.delete(run.id);
+    resolveCancel = null;
     wakePending = null;
   }
 }

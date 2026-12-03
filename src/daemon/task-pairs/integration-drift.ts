@@ -375,31 +375,188 @@ export interface PairTargetIntegration {
   reason: string;
 }
 
+/** Subjects of the given commits across bounded batches so >100 commit checks do not silently drop entries. */
+async function subjectsOfAll(repoPath: string, hashes: readonly string[]): Promise<Map<string, string> | undefined> {
+  const combined = new Map<string, string>();
+  for (let i = 0; i < hashes.length; i += MAX_SUBJECT_LOOKUP) {
+    const batch = await subjectsOf(repoPath, hashes.slice(i, i + MAX_SUBJECT_LOOKUP));
+    if (!batch) return undefined;
+    for (const [hash, subject] of batch) combined.set(hash, subject);
+  }
+  return combined;
+}
+
+function hashNormalizedPatch(rawPatch: string): string | undefined {
+  const lines = rawPatch.split('\n');
+  const start = lines.findIndex((line) => line.startsWith('diff --git '));
+  if (start < 0) return undefined;
+  let end = lines.length;
+  while (end > start && lines[end - 1] === '') end -= 1;
+  const normalized: string[] = [];
+  for (let i = start; i < end; i += 1) {
+    const line = lines[i]!;
+    if (/^index [0-9a-f]+\.\.[0-9a-f]+(?: \d+)?$/u.test(line)) continue;
+    if (line.startsWith('@@ ')) {
+      normalized.push('@@');
+      continue;
+    }
+    normalized.push(line);
+  }
+  if (normalized.length === 0) return undefined;
+  return createHash('sha256').update(normalized.join('\n')).digest('hex');
+}
+
+async function waitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (!signal) return { aborted: false, value: await promise };
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return { aborted: true };
+  }
+  return new Promise<{ aborted: true } | { aborted: false; value: T }>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      promise.catch(() => {});
+      resolve({ aborted: true });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve({ aborted: false, value });
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function verifyUnreachableMergePatches(
+  repoPath: string,
+  mergeHashes: readonly string[],
+  branchPoint: string,
+  measure: string,
+  signal?: AbortSignal,
+): Promise<'verified' | 'unintegrated' | 'git_failed' | 'aborted'> {
+  if (!branchPoint) return 'unintegrated';
+
+  const mergeInfos: Array<{ hash: string; tree: string; parents: string[]; allParentsIdenticalTree: boolean }> = [];
+  for (const hash of mergeHashes) {
+    if (signal?.aborted) return 'aborted';
+    const metaOut = await git(repoPath, ['show', '-s', '--format=%T %P', hash]);
+    if (signal?.aborted) return 'aborted';
+    if (!metaOut.ok) return 'git_failed';
+    const tokens = metaOut.stdout.trim().split(/\s+/u).filter(Boolean);
+    const [tree, ...parents] = tokens;
+    if (!tree || parents.length < 2) return 'git_failed';
+    const parentTreesOut = await git(repoPath, ['show', '-s', '--format=%T', ...parents]);
+    if (signal?.aborted) return 'aborted';
+    if (!parentTreesOut.ok) return 'git_failed';
+    const parentTrees = parentTreesOut.stdout.trim().split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+    if (parentTrees.length !== parents.length) return 'git_failed';
+    const allParentsIdenticalTree = parentTrees.every((parentTree) => parentTree === tree);
+    mergeInfos.push({ hash, tree, parents, allParentsIdenticalTree });
+  }
+
+  const nonTrivialMerges = mergeInfos.filter((entry) => !entry.allParentsIdenticalTree);
+  if (nonTrivialMerges.length === 0) return 'verified';
+
+  if (signal?.aborted) return 'aborted';
+  const rangeOut = await git(
+    repoPath,
+    ['log', '--no-merges', '--no-ext-diff', '--no-color', '--no-renames', '--binary', `--max-count=${MAX_RANGE_COMMITS}`, '--format=%x1e%H%x1f', '-p', `${branchPoint}..${measure}`],
+    GIT_TIMEOUT_MS,
+    { maxBuffer: RANGE_MAX_BUFFER },
+  );
+  if (signal?.aborted) return 'aborted';
+  if (!rangeOut.ok) return 'git_failed';
+
+  const measurePatchDigests = new Set<string>();
+  for (const chunk of rangeOut.stdout.split(/\x1e[0-9a-f]{40}\x1f\r?\n?/gu)) {
+    const digest = hashNormalizedPatch(chunk);
+    if (digest) measurePatchDigests.add(digest);
+  }
+  if (measurePatchDigests.size === 0) return 'unintegrated';
+
+  for (const entry of nonTrivialMerges) {
+    let matched = false;
+    for (const parent of entry.parents) {
+      if (signal?.aborted) return 'aborted';
+      const diffOut = await git(
+        repoPath,
+        ['diff', '--no-ext-diff', '--no-color', '--no-renames', '--binary', parent, entry.hash],
+        GIT_TIMEOUT_MS,
+        { maxBuffer: RANGE_MAX_BUFFER },
+      );
+      if (signal?.aborted) return 'aborted';
+      if (!diffOut.ok) return 'git_failed';
+      const digest = hashNormalizedPatch(diffOut.stdout);
+      if (digest && measurePatchDigests.has(digest)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return 'unintegrated';
+  }
+  return 'verified';
+}
+
+export interface PairTargetIntegrationOptions {
+  signal?: AbortSignal;
+}
+
 /**
  * Strict target-branch integration verifier used by P2P multi-round audit
  * handoff: resolves the project's canonical target integration ref (never
  * arbitrary side branches) and proves `head` entered that target ref by direct
- * ancestry or patch/cherry-pick-trailer equivalence (never subject-only match).
+ * ancestry, patch/cherry-pick-trailer equivalence, and explicit merge-commit
+ * integration proof for any unreachable merge commits in `base..head`.
  */
 export async function verifyPairTargetBranchIntegration(
   repoPath: string,
   head: string,
   base: string | undefined,
+  options: PairTargetIntegrationOptions = {},
 ): Promise<PairTargetIntegration> {
+  const { signal } = options;
+  if (signal?.aborted) return { integrated: false, reason: 'aborted' };
+
   const ref = await resolveIntegrationRef(repoPath);
+  if (signal?.aborted) return { integrated: false, ...(ref ? { ref } : {}), reason: 'aborted' };
   if (!ref) return { integrated: false, reason: 'no_integration_ref' };
-  await refreshIntegrationRef(repoPath, ref);
-  const measure = await measuringRef(repoPath, ref);
+
+  const refreshed = await waitWithAbort(refreshIntegrationRef(repoPath, ref), signal);
+  if (refreshed.aborted || signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
+
+  let measure = await measuringRef(repoPath, ref);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
+  if (measure !== ref) {
+    // If Brain ran `git push origin <branch>` locally after our cached private fetch, `ref` is already ahead of `measure`.
+    const ahead = await git(repoPath, ['merge-base', '--is-ancestor', measure, ref]);
+    if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
+    if (ahead.ok) measure = ref;
+  }
   const tipOut = await git(repoPath, ['rev-parse', '--verify', '--quiet', `${measure}^{commit}`]);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
   const tip = tipOut.ok ? tipOut.stdout.trim() : '';
   if (!tip) return { integrated: false, ref, reason: 'no_integration_tip' };
 
   const repoKey = await repoKeyOf(repoPath);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
   const cacheKey = `${repoKey}\u0000target\u0000${head}\u0000${ref}\u0000${tip}`;
   const cached = targetResults.get(cacheKey);
   if (cached?.value.integrated) return cached.value;
 
   const ancestor = await git(repoPath, ['merge-base', '--is-ancestor', head, measure]);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
   if (ancestor.ok) {
     const value: PairTargetIntegration = { integrated: true, ref, reason: 'ancestor' };
     remember(targetResults, cacheKey, { value, at: now() });
@@ -408,6 +565,7 @@ export async function verifyPairTargetBranchIntegration(
   if (ancestor.exitCode !== 1) return { integrated: false, ref, reason: 'git_failed' };
 
   const branchPointOut = await git(repoPath, ['merge-base', head, measure]);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
   if (!branchPointOut.ok && branchPointOut.exitCode !== 1) {
     return { integrated: false, ref, reason: 'git_failed' };
   }
@@ -420,17 +578,28 @@ export async function verifyPairTargetBranchIntegration(
     head,
     run: gitRunner,
   });
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
   if (missing === undefined) return { integrated: false, ref, reason: 'git_failed' };
-  if (missing.length === 0) {
+
+  // `git cherry` ignores merge commits completely, so also enumerate every merge
+  // commit inside `from..head` that has not yet reached `measure`.
+  const mergeOut = await git(repoPath, ['rev-list', '--merges', '--reverse', head, '--not', from, measure], GIT_TIMEOUT_MS, { maxBuffer: RANGE_MAX_BUFFER });
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
+  if (!mergeOut.ok) return { integrated: false, ref, reason: 'git_failed' };
+  const unreachableMerges = mergeOut.stdout.trim().split(/\s+/u).filter(Boolean);
+
+  if (missing.length === 0 && unreachableMerges.length === 0) {
     const value: PairTargetIntegration = { integrated: true, ref, reason: 'patch_equivalent' };
     remember(targetResults, cacheKey, { value, at: now() });
     return value;
   }
 
-  const subjects = await subjectsOf(repoPath, missing);
+  const subjects = await subjectsOfAll(repoPath, [...missing, ...unreachableMerges]);
+  if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
   if (!subjects) return { integrated: false, ref, reason: 'git_failed' };
-  let real = missing.filter((hash) => !(subjects.get(hash) ?? '').toLowerCase().startsWith(TASK_PAIR_EVIDENCE_COMMIT_PREFIX));
-  if (real.length === 0) {
+  let realNonMerge = missing.filter((hash) => !(subjects.get(hash) ?? '').toLowerCase().startsWith(TASK_PAIR_EVIDENCE_COMMIT_PREFIX));
+  let realMerges = unreachableMerges.filter((hash) => !(subjects.get(hash) ?? '').toLowerCase().startsWith(TASK_PAIR_EVIDENCE_COMMIT_PREFIX));
+  if (realNonMerge.length === 0 && realMerges.length === 0) {
     const value: PairTargetIntegration = { integrated: true, ref, reason: 'evidence_only' };
     remember(targetResults, cacheKey, { value, at: now() });
     return value;
@@ -438,16 +607,28 @@ export async function verifyPairTargetBranchIntegration(
 
   if (branchPoint) {
     const index = await rangeIndex(repoPath, branchPoint, measure, tip);
+    if (signal?.aborted) return { integrated: false, ref, reason: 'aborted' };
     if (!index) return { integrated: false, ref, reason: 'git_failed' };
-    real = real.filter((hash) => !index.pickedFrom.some((source) => hash.startsWith(source) || source.startsWith(hash)));
-    if (real.length === 0) {
+    realNonMerge = realNonMerge.filter((hash) => !index.pickedFrom.some((source) => hash.startsWith(source) || source.startsWith(hash)));
+    realMerges = realMerges.filter((hash) => !index.pickedFrom.some((source) => hash.startsWith(source) || source.startsWith(hash)));
+    if (realNonMerge.length === 0 && realMerges.length === 0) {
       const value: PairTargetIntegration = { integrated: true, ref, reason: 'cherry_pick_trailer' };
       remember(targetResults, cacheKey, { value, at: now() });
       return value;
     }
   }
 
-  return { integrated: false, ref, reason: 'unintegrated' };
+  if (realNonMerge.length > 0) {
+    return { integrated: false, ref, reason: 'unintegrated' };
+  }
+
+  const mergesVerified = await verifyUnreachableMergePatches(repoPath, realMerges, branchPoint, measure, signal);
+  if (mergesVerified === 'aborted') return { integrated: false, ref, reason: 'aborted' };
+  if (mergesVerified === 'git_failed') return { integrated: false, ref, reason: 'git_failed' };
+  if (mergesVerified !== 'verified') return { integrated: false, ref, reason: 'unintegrated' };
+  const value: PairTargetIntegration = { integrated: true, ref, reason: 'merge_patch' };
+  remember(targetResults, cacheKey, { value, at: now() });
+  return value;
 }
 
 // ---- the branches of a repository ----------------------------------------------------------------------------------------------
