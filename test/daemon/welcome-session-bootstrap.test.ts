@@ -959,7 +959,7 @@ describe('welcome-session-bootstrap', () => {
     expect(onSessionCreated).toHaveBeenCalledTimes(1);
     expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-bg-oc');
 
-    // 3) Offline install failure fails soft without crashing or writing sentinel
+    // 3) Offline install failure (even fast failure completing mid-probe) fails soft without crashing or writing sentinel
     const offlineDir = makeStateDir();
     let resolveOfflineBg!: () => void;
     const offlineBgPromise = new Promise<void>((resolve) => { resolveOfflineBg = resolve; });
@@ -980,7 +980,7 @@ describe('welcome-session-bootstrap', () => {
       installOpenCodeCli: offlineInstall,
       launchSession: vi.fn(async () => {}),
     });
-    expect(offlineRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+    expect(offlineRes).toEqual({ status: 'no_available_sdk' });
     await offlineBgPromise;
     await new Promise((r) => setTimeout(r, 10));
     expect(existsSync(join(offlineDir, WELCOME_SENTINEL_FILENAME))).toBe(false);
