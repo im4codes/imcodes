@@ -338,7 +338,7 @@ const CODESIGN_TIMESTAMP_TRANSIENT_FAILURE =
   /A timestamp was expected but was not found|(?:The )?timestamp (?:service|server|authority) (?:is (?:not |un)available|unavailable|could not be reached|not reachable|failed|returned an error|timed out)|(?:unable to reach|could not connect to|cannot reach|error contacting) (?:the )?timestamp (?:service|server|authority)|(?:could not|unable to|failed to) resolve[^\n]*timestamp|timestamp[^\n]*(?:timed out|time.?out|could not be resolved|unreachable|connection (?:reset|refused|lost|closed))|(?:timed out|time.?out|connection (?:reset|refused|lost|closed))[^\n]*timestamp/iu;
 
 const CODESIGN_PERMANENT_FAILURE =
-  /\bno identity found\b|\bambiguous\b.*\bidentity\b|\bmatches multiple identities\b|\bentitlement(?:s)?\b|\berrSecInternalComponent\b|\b(?:No such file or directory|Operation not permitted|Permission denied|User interaction is not allowed|is already signed|code object is not signed at all|unsealed contents present|bundle format unrecognized|invalid Info\.plist|invalid resource rules|bad option)\b/iu;
+  /\bno identity found\b|\bThe specified item could not be found in the keychain\b|\bambiguous\b.*\bidentity\b|\bmatches multiple identities\b|\bentitlement(?:s)?\b|\berrSecInternalComponent\b|\b(?:No such file or directory|Operation not permitted|Permission denied|User interaction is not allowed|is already signed|code object is not signed at all|unsealed contents present|bundle format unrecognized|invalid Info\.plist|invalid resource rules|bad option)\b/iu;
 
 function errorText(error) {
   return `${error?.stderr ?? ''}${error?.stdout ?? ''}${error?.message ?? ''}`;

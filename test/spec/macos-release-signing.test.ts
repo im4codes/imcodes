@@ -318,6 +318,14 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
       ),
     ).toBe(false);
     expect(
+      isTransientCodesignTimestampFailure(
+        Object.assign(
+          new Error('codesign --force --timestamp /tmp/timestamp service/worker failed (1): error: The specified item could not be found in the keychain.'),
+          { stderr: 'error: The specified item could not be found in the keychain.\n', stdout: '' },
+        ),
+      ),
+    ).toBe(false);
+    expect(
       isTransientCodesignTimestampFailure({
         stderr: '/tmp/timestamp service/worker: A timestamp was expected but was not found.\n',
       }),
@@ -503,6 +511,8 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
     try {
       for (const diagnostic of [
         `${targetPath}: no identity found`,
+        `${targetPath}: error: The specified item could not be found in the keychain.`,
+        'error: The specified item could not be found in the keychain.',
         `${join(tsaNamedDir, 'entitlements.plist')}: cannot read entitlement data`,
       ]) {
         const counterFile = join(dir, 'count.txt');
@@ -553,7 +563,7 @@ describe('macOS codesign --timestamp transient TSA retry', () => {
               {},
               { retryDelaysSeconds: [2, 5], sleep },
             ),
-          ).toThrow(/no identity found/);
+          ).toThrow(/no identity found|The specified item could not be found in the keychain/i);
           expect(sleep).not.toHaveBeenCalled();
           expect(capturedStderr.join('')).not.toContain('transient TSA failure; retry');
         } finally {
