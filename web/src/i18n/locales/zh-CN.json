@@ -4602,6 +4602,7 @@
     "auto_group_label": "自动分配分组",
     "auto_group_none": "不分配分组",
     "auto_group_hint": "可选：自动将新注册的机器加入所选分组。",
+    "auto_group_rollout_pending": "所有服务端副本完成升级后即可启用自动关联分组。",
     "desk_label": "AI Desk",
     "desk_choose": "请选择一个 Desk…",
     "desk_selected": "将加入这个 Desk：{{desk}}",

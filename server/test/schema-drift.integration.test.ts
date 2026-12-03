@@ -122,6 +122,9 @@ const SCHEMA_MAP: Array<[string, string[]]> = [
   ['cloud_doc_rollout_state', [
     'id', 'wopi_db_locks_ready', 'updated_at',
   ]],
+  ['controlled_node_rollout_state', [
+    'id', 'target_group_redeem_ready', 'updated_at',
+  ]],
   ['cloud_doc_ws_tickets', [
     'token_hash', 'claims_json', 'expires_at',
   ]],

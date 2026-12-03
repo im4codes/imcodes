@@ -505,6 +505,8 @@ export const CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS = {
   UNAUTHORIZED: 'unauthorized',
 } as const;
 
+export const CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING = 'controlled_node_target_group_rollout_pending';
+
 export type ControlledNodeRemoteLinkTeamStatus =
   (typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS)[keyof typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS];
 

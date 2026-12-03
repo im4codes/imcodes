@@ -4602,6 +4602,7 @@
     "auto_group_label": "Asignar grupo automáticamente",
     "auto_group_none": "No asignar un grupo",
     "auto_group_hint": "Opcional: coloca automáticamente las máquinas recién inscritas en el grupo seleccionado.",
+    "auto_group_rollout_pending": "La asignación automática de grupo estará disponible cuando todas las réplicas del servidor completen la actualización.",
     "desk_label": "AI Desk",
     "desk_choose": "Elige un Desk…",
     "desk_selected": "Se añadirá al Desk: {{desk}}",

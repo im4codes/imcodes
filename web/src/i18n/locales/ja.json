@@ -4602,6 +4602,7 @@
     "auto_group_label": "グループを自動割り当て",
     "auto_group_none": "グループを割り当てない",
     "auto_group_hint": "任意：新しく登録されたマシンを選択したグループに自動で追加します。",
+    "auto_group_rollout_pending": "すべてのサーバーレプリカの更新が完了すると、グループ自動割り当てが利用可能になります。",
     "desk_label": "AI Desk",
     "desk_choose": "Desk を選択…",
     "desk_selected": "この Desk に追加されます：{{desk}}",

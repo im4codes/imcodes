@@ -2565,3 +2565,35 @@ export async function withTransaction<T>(db: Database, fn: (tx: Database) => Pro
     ? db.transaction(fn)
     : fn(db);
 }
+
+/**
+ * Shared rollout gate for grouped controlled-node enrollment tickets (`target_team_id`).
+ * Remains false until all redeem replicas support `target_team_id` (`target_group_redeem_ready = TRUE`),
+ * keeping ungrouped installs compatible across mixed-version rolling deploys.
+ */
+export async function isControlledNodeTargetGroupRedeemReady(
+  db: Database,
+  env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string },
+): Promise<boolean> {
+  const flag = env?.CONTROLLED_NODE_TARGET_GROUP_ENABLED?.trim().toLowerCase();
+  if (flag === 'false' || flag === '0') return false;
+  const row = await db.queryOne<{ target_group_redeem_ready: boolean }>(
+    'SELECT target_group_redeem_ready FROM controlled_node_rollout_state WHERE id = 1',
+  );
+  return row?.target_group_redeem_ready === true;
+}
+
+export async function setControlledNodeTargetGroupRedeemReady(
+  db: Database,
+  ready: boolean,
+  now = Date.now(),
+): Promise<void> {
+  await db.execute(
+    `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+     VALUES (1, $1, $2)
+     ON CONFLICT (id) DO UPDATE
+       SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
+           updated_at = EXCLUDED.updated_at`,
+    [ready, now],
+  );
+}

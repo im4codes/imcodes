@@ -12,7 +12,7 @@ import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, CONTROLLED_NO
  *   - Range check before incrementing consume_count
  *   - HTTPS origin enforcement in production
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
 import { randomBytes, createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
@@ -21,8 +21,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
-import { createUser as createUserRow, createServer } from '../src/db/queries.js';
-import { signJwt } from '../src/security/crypto.js';
+import { createUser as createUserRow, createServer, setControlledNodeTargetGroupRedeemReady } from '../src/db/queries.js';
+import { signJwt, encryptBotConfig, decryptBotConfig } from '../src/security/crypto.js';
+import { redeemEnrollmentV2 } from '../../src/node/enrollment.js';
 import { createEnrollRoutes, runEnrollmentRetention } from '../src/routes/enroll.js';
 import {
   createArtifactCatalog,
@@ -41,6 +42,7 @@ import {
 } from '../../shared/controlled-node-identity.js';
 import {
   generateControlledNodeId,
+  insertControlledServerWithNodeId,
   type SecureRandomBytes,
 } from '../src/services/controlled-node-identity.js';
 import { inspectWindowsAuthenticodeEnrollmentContainer } from '../../shared/windows-authenticode-enrollment.js';
@@ -58,6 +60,7 @@ import {
   CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
   CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME,
   CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+  CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
   CONTROLLED_NODE_TICKET_DELIVERY,
   CONTROLLED_NODE_TICKET_MAX_CONSUMES,
   CONTROLLED_NODE_TICKET_TTL_MS,
@@ -92,6 +95,7 @@ import {
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 
 let db: Database;
+let initialTargetGroupReadyOnMigration: boolean | null = null;
 const hex = (n: number) => randomBytes(n).toString('hex');
 const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
@@ -297,6 +301,10 @@ beforeAll(async () => {
   process.env.NODE_ENV = 'development'; // default for HTTPS-off tests; per-test overrides
   db = createDatabase(process.env.TEST_DATABASE_URL!);
   await runMigrations(db);
+  const rolloutRow = await db.queryOne<{ target_group_redeem_ready: boolean }>(
+    'SELECT target_group_redeem_ready FROM controlled_node_rollout_state WHERE id = 1',
+  );
+  initialTargetGroupReadyOnMigration = rolloutRow?.target_group_redeem_ready ?? null;
   exeDir = await mkdtemp(join(tmpdir(), 'imcodes-v2-exe-'));
   await writeFile(join(exeDir, 'imcodes-node-linux'), FAKE_BINARY);
   await writeFile(join(exeDir, 'imcodes-node.exe'), FAKE_WINDOWS_SIGNED_PE);
@@ -333,12 +341,14 @@ beforeEach(async () => {
   await mkdir(join(exeDir, 'imcodes-node-macos'));
   // Restore dev mode by default (overridden per-test when needed).
   process.env.NODE_ENV = 'development';
+  await setControlledNodeTargetGroupRedeemReady(db, true);
 });
 
 function buildApp(options: {
   serverUrl?: string | null;
   artifactCatalog?: ArtifactCatalog;
   controlledNodeIdRandomBytes?: SecureRandomBytes;
+  controlledNodeTargetGroupEnabled?: string;
 } = {}) {
   const app = new Hono();
   app.use('*', async (c, next) => {
@@ -348,6 +358,9 @@ function buildApp(options: {
       BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
       JWT_SIGNING_KEY: 'unused',
       ...(serverUrl === null ? {} : { SERVER_URL: serverUrl }),
+      ...(options.controlledNodeTargetGroupEnabled !== undefined
+        ? { CONTROLLED_NODE_TARGET_GROUP_ENABLED: options.controlledNodeTargetGroupEnabled }
+        : {}),
       DATABASE_URL: 'unused',
       NODE_ENV: process.env.NODE_ENV,
     };
@@ -3888,6 +3901,14 @@ describe('3-tier controlled-node artifact distribution (R2 -> GitHub -> Docker f
 });
 
 describe('Unlimited install_command migration & auto-assign target group (real PostgreSQL)', () => {
+  beforeEach(async () => {
+    await setControlledNodeTargetGroupRedeemReady(db, true);
+  });
+
+  afterEach(async () => {
+    await setControlledNodeTargetGroupRedeemReady(db, false);
+  });
+
   async function createTeamWithRole(teamId: string, ownerId: string, memberId: string, role: 'owner' | 'admin' | 'member') {
     const now = Date.now();
     await db.execute(
@@ -5074,5 +5095,285 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       await conn1.close();
       await conn2.close();
     }
+  });
+});
+
+describe('Controlled-node grouped rollout readiness & single-entry mixed-replica gate (real PostgreSQL)', () => {
+  beforeEach(async () => {
+    await setControlledNodeTargetGroupRedeemReady(db, false);
+  });
+
+  afterEach(async () => {
+    await setControlledNodeTargetGroupRedeemReady(db, false);
+  });
+
+  function buildLegacyReplicaApp(database: Database): Hono {
+    const legacy = new Hono();
+    // Simulate pre-135 replica: no teamId support on /v2/ticket (.strict()), legacy 500 max_consumes on install_command,
+    // and /v2/redeem inserts server + controlled_node_enrollment_installs WITHOUT setting imcodes.enroll_v2_target_group_redeem.
+    legacy.get('/api/enroll/v2/availability', (c) => c.json({
+      available: ['linux'],
+      artifacts: [{
+        os: 'linux',
+        arch: 'x64',
+        filename: 'imcodes-node-linux',
+        sizeBytes: FAKE_BINARY.length,
+        sha256: sha256(FAKE_BINARY),
+      }],
+    }));
+    legacy.post('/api/enroll/v2/ticket', async (c) => {
+      const userId = c.req.header(EXPECTED_USER_ID_HEADER) ?? '';
+      const rawBody = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+      if (!rawBody || 'teamId' in rawBody) return c.json({ error: 'invalid_body' }, 400);
+      const delivery = typeof rawBody.delivery === 'string' ? rawBody.delivery : CONTROLLED_NODE_TICKET_DELIVERY.BROWSER;
+      const ticket = hex(32);
+      const code = hex(16);
+      const ticketHash = sha256(ticket);
+      const codeHash = sha256(code);
+      const maxConsumes = delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK
+        ? null
+        : delivery === CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND
+          ? 500
+          : 3;
+      const now = Date.now();
+      const row = await database.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+            encrypted_code, encrypted_ticket, delivery, consumed_count, max_consumes,
+            ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, $7, 0, $8, $9, NULL, TRUE, $10, 'modern', '{}'::jsonb)
+         RETURNING id`,
+        [
+          ticketHash,
+          codeHash,
+          userId,
+          sha256(FAKE_BINARY),
+          encryptBotConfig(
+            { enrollCode: code, codeHash, os: 'linux', arch: 'x64', serverUrl: 'https://enroll.example.test' },
+            TEST_ENCRYPTION_KEY,
+          ),
+          delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK ? encryptBotConfig({ ticket }, TEST_ENCRYPTION_KEY) : null,
+          delivery,
+          maxConsumes,
+          delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK ? null : now + 3600_000,
+          now,
+        ],
+      );
+      return c.json({ ticketId: row!.id, ticket, version: 2, expiresAt: delivery === CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK ? null : now + 3600_000 });
+    });
+    legacy.get('/api/enroll/v2/download', async (c) => {
+      const auth = c.req.header('authorization') ?? '';
+      const rawTicket = auth.replace(/^Bearer\s+/i, '');
+      const row = await database.queryOne<{ id: string; encrypted_code: string }>(
+        `SELECT id, encrypted_code FROM controlled_node_enrollments_v2 WHERE ticket_hash = $1 AND revoked_at IS NULL`,
+        [sha256(rawTicket)],
+      );
+      if (!row) return c.json({ error: 'invalid_or_expired_ticket' }, 401);
+      const { code } = decryptBotConfig(row.encrypted_code, TEST_ENCRYPTION_KEY);
+      const blob = encodeEnrollmentTrailer({
+        v: 2,
+        enrollToken: code,
+        serverUrl: 'https://enroll.example.test',
+        ownerName: 'legacy',
+      });
+      return new Response(Buffer.concat([FAKE_BINARY, blob]), { status: 200 });
+    });
+    legacy.post('/api/enroll/v2/redeem', async (c) => {
+      const body = await c.req.json() as {
+        installId: string;
+        nodeTokenHash: string;
+        hostname: string;
+        enrollToken: string;
+      };
+      const row = await database.queryOne<{ id: string; owner_user_id: string }>(
+        `SELECT id, owner_user_id FROM controlled_node_enrollments_v2 WHERE code_hash = $1 AND revoked_at IS NULL`,
+        [sha256(body.enrollToken)],
+      );
+      if (!row) return c.json({ error: 'invalid_or_expired_token' }, 401);
+      try {
+        const result = await database.transaction(async (tx) => {
+          const serverId = hex(16);
+          const nodeId = await insertControlledServerWithNodeId(tx, {
+            serverId,
+            userId: row.owner_user_id,
+            teamId: null,
+            tokenHash: body.nodeTokenHash,
+            displayName: body.hostname,
+            refName: null,
+            os: 'linux',
+            arch: 'x64',
+            hostServerId: null,
+            createdAt: Date.now(),
+          });
+          // Intentional pre-135 omission: does NOT set imcodes.enroll_v2_target_group_redeem = 'on'
+          await tx.execute(
+            `INSERT INTO controlled_node_enrollment_installs
+               (enrollment_id, install_id, node_token_hash, redeemed_server_id, created_at)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [row.id, body.installId, body.nodeTokenHash, serverId, Date.now()],
+          );
+          return { serverId, nodeId };
+        });
+        return c.json({
+          nodeRole: NODE_ROLE.CONTROLLED,
+          serverId: result.serverId,
+          nodeId: result.nodeId,
+          refName: body.hostname,
+          displayName: body.hostname,
+        });
+      } catch {
+        return c.json({ error: 'internal_error' }, 500);
+      }
+    });
+    return legacy;
+  }
+
+  it('keeps grouped minting fail-closed through single entry until all redeem replicas upgrade, while ungrouped installs succeed on mixed replicas', async () => {
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const teamId = `grp_rollout_${hex(4)}`;
+    const now = Date.now();
+    await db.execute(
+      `INSERT INTO teams (id, name, owner_id, plan, created_at) VALUES ($1, $2, $3, 'free', $4)`,
+      [teamId, 'Rollout Team', userId, now],
+    );
+    await db.execute(
+      `INSERT INTO team_members (team_id, user_id, role, joined_at) VALUES ($1, $2, 'owner', $3)`,
+      [teamId, userId, now],
+    );
+
+    const oldReplica = buildLegacyReplicaApp(db);
+    const newReplicaA = buildApp({ serverUrl: 'https://enroll.example.test' });
+    const newReplicaB = buildApp({ serverUrl: 'https://enroll.example.test' });
+    expect(initialTargetGroupReadyOnMigration).toBe(false);
+
+    let activePool: Hono[] = [oldReplica, newReplicaA];
+    let rr = 0;
+    const singleEntryFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const target = activePool[rr++ % activePool.length]!;
+      const req = new Request(url, init);
+      const res = await target.request(new URL(url).pathname + new URL(url).search, {
+        method: req.method,
+        headers: req.headers,
+        body: req.method !== 'GET' && req.method !== 'HEAD' ? await req.arrayBuffer() : undefined,
+      });
+      // Preserve response.url equal to origin path so redeemEnrollmentV2 origin check validates single ingress.
+      Object.defineProperty(res, 'url', { value: url });
+      return res;
+    };
+
+    // Stage A (default after migration 135): target_group_redeem_ready = false across mixed [oldReplica, newReplicaA]
+    const stageAAvailNew = await newReplicaA.request('/api/enroll/v2/availability', {
+      headers: { authorization: `Bearer ${o.accountToken}` },
+    });
+    expect(stageAAvailNew.status).toBe(200);
+    expect((await stageAAvailNew.json() as { targetGroupReady: boolean }).targetGroupReady).toBe(false);
+
+    // Every replica behind single ingress refuses grouped minting during Stage A (zero chance of 500 on redeem!)
+    const blockedNew = await newReplicaA.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+    });
+    expect(blockedNew.status).toBe(503);
+    expect(await blockedNew.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
+
+    const blockedOld = await oldReplica.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+    });
+    expect(blockedOld.status).toBe(400);
+    expect(await db.queryOne('SELECT id FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1 AND target_team_id IS NOT NULL', [userId])).toBeNull();
+
+    // Ungrouped installs work seamlessly across round-robin mixed ingress [oldReplica, newReplicaA]:
+    // 1. Mint on oldReplica (legacy max_consumes=500) -> trigger normalizes max_consumes=NULL; redeem on BOTH replicas via redeemEnrollmentV2!
+    const oldCmdMint = await oldReplica.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND }),
+    });
+    expect(oldCmdMint.status).toBe(200);
+    const { ticket: cmdTicket, ticketId: cmdTicketId } = await oldCmdMint.json() as { ticket: string; ticketId: string };
+    expect(await db.queryOne('SELECT max_consumes FROM controlled_node_enrollments_v2 WHERE id = $1', [cmdTicketId])).toEqual({ max_consumes: null });
+
+    const cmdDl = await newReplicaA.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${cmdTicket}` },
+    });
+    expect(cmdDl.status).toBe(200);
+    const cmdBlob = decodeEnrollmentTrailer(Buffer.from(await cmdDl.arrayBuffer()))!;
+    const stageABlob = { ...cmdBlob, serverUrl: 'https://enroll.example.test' };
+
+    // Drive 4 round-robin redemptions through singleEntryFetch hitting alternating oldReplica & newReplicaA!
+    rr = 0;
+    for (let i = 0; i < 4; i++) {
+      const nodeToken = hex(32);
+      const cred = await redeemEnrollmentV2(
+        stageABlob,
+        { installId: `stagea-rr-${i}-${hex(4)}`, nodeToken, nodeTokenHash: sha256(nodeToken) },
+        singleEntryFetch,
+      );
+      expect(isControlledNodeId(cred.nodeId)).toBe(true);
+      expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [cred.serverId])).toBeNull();
+    }
+
+    // Stage B: All replicas upgraded [newReplicaA, newReplicaB] and DB rollout flipped to TRUE
+    activePool = [newReplicaA, newReplicaB];
+    await setControlledNodeTargetGroupRedeemReady(db, true);
+
+    const stageBAvail = await singleEntryFetch('https://enroll.example.test/api/enroll/v2/availability', {
+      headers: { authorization: `Bearer ${o.accountToken}` },
+    });
+    expect(stageBAvail.status).toBe(200);
+    expect((await stageBAvail.json() as { targetGroupReady: boolean }).targetGroupReady).toBe(true);
+
+    const groupedMint = await singleEntryFetch('https://enroll.example.test/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        teamId,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      }),
+    });
+    expect(groupedMint.status).toBe(200);
+    const { ticket: groupedTicket } = await groupedMint.json() as { ticket: string };
+    const groupedDl = await singleEntryFetch('https://enroll.example.test/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${groupedTicket}` },
+    });
+    expect(groupedDl.status).toBe(200);
+    const groupedBlob = { ...decodeEnrollmentTrailer(Buffer.from(await groupedDl.arrayBuffer()))!, serverUrl: 'https://enroll.example.test' };
+
+    // Round-robin grouped redemption across both upgraded replicas binds machine_groups deterministically
+    for (let i = 0; i < 4; i++) {
+      const nodeToken = hex(32);
+      const cred = await redeemEnrollmentV2(
+        groupedBlob,
+        { installId: `stageb-rr-${i}-${hex(4)}`, nodeToken, nodeTokenHash: sha256(nodeToken) },
+        singleEntryFetch,
+      );
+      expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1 AND team_id = $2', [cred.serverId, teamId]))
+        .toEqual({ team_id: teamId });
+    }
+
+    // Kill-switch env flag disables grouped minting cleanly even while DB rollout flag stays true
+    const killSwitchApp = buildApp({
+      serverUrl: 'https://enroll.example.test',
+      controlledNodeTargetGroupEnabled: 'false',
+    });
+    expect((await (await killSwitchApp.request('/api/enroll/v2/availability', {
+      headers: { authorization: `Bearer ${o.accountToken}` },
+    })).json() as { targetGroupReady: boolean }).targetGroupReady).toBe(false);
+    const killMint = await killSwitchApp.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64' }),
+    });
+    expect(killMint.status).toBe(503);
+    expect(await killMint.json()).toEqual({ error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING });
   });
 });

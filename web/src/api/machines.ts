@@ -157,6 +157,8 @@ export interface ControlledNodeArtifactMetadata extends ControlledNodeArtifactPa
 export interface ControlledNodeAvailability {
   available: ControlledNodeOs[];
   artifacts: ControlledNodeArtifactMetadata[];
+  /** Whether all server redeem replicas support grouped enrollment tickets (`target_team_id`). */
+  targetGroupReady?: boolean;
 }
 
 /** Minted download ticket from POST /api/enroll/v2/ticket. */
@@ -311,7 +313,8 @@ function normalizeAvailability(res: unknown): ControlledNodeAvailability {
   const artifacts = Array.isArray(res.artifacts)
     ? res.artifacts.map(normalizeArtifact).filter((a): a is ControlledNodeArtifactMetadata => a !== null)
     : [];
-  return { available, artifacts };
+  const targetGroupReady = typeof res.targetGroupReady === 'boolean' ? res.targetGroupReady : undefined;
+  return targetGroupReady === undefined ? { available, artifacts } : { available, artifacts, targetGroupReady };
 }
 
 function normalizeTicket(res: unknown, expectedOwnerUserId: string): ControlledNodeExecutableTicket {

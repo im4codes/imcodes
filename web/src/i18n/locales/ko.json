@@ -4602,6 +4602,7 @@
     "auto_group_label": "그룹 자동 지정",
     "auto_group_none": "그룹 지정 안 함",
     "auto_group_hint": "선택 사항: 새로 등록된 머신을 선택한 그룹에 자동으로 배치합니다.",
+    "auto_group_rollout_pending": "모든 서버 복제본의 업데이트가 완료되면 그룹 자동 지정이 활성화됩니다.",
     "desk_label": "AI Desk",
     "desk_choose": "Desk 선택…",
     "desk_selected": "이 Desk에 추가됩니다: {{desk}}",

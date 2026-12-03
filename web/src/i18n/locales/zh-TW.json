@@ -4602,6 +4602,7 @@
     "auto_group_label": "自動指派分組",
     "auto_group_none": "不指派分組",
     "auto_group_hint": "可選：自動將新註冊的機器加入所選分組。",
+    "auto_group_rollout_pending": "所有伺服器複本完成更新後即可啟用自動關聯分組。",
     "desk_label": "AI Desk",
     "desk_choose": "請選擇一個 Desk…",
     "desk_selected": "將加入這個 Desk：{{desk}}",

@@ -69,6 +69,8 @@ export interface EnvConfig {
   S3_ADDRESSING_STYLE?: string;
   /** Two-stage legacy lock rollout flag: must be 'true' (with wopi_db_locks_ready=true) before AI /ops writes activate. */
   CLOUD_DOC_AI_WRITES_ENABLED?: string;
+  /** Optional kill-switch ('false' / '0') for controlled-node target-group ticket minting once DB rollout state is ready. */
+  CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string;
   /** Phase 2 container preflight gate proving Collabora Calc pre-mutation sheet/cell targeting + X-COOL-WOPI-ExtendedData. */
   COLLABORA_CALC_L2_VERIFIED?: string;
   /** Attested Collabora productVersion/hash verified by container preflight for L2 Calc writes. */
@@ -399,6 +401,7 @@ export function loadEnv(): EnvConfig {
     IMCODES_ENTERPRISE_SERVER_ENTRY: process.env.IMCODES_ENTERPRISE_SERVER_ENTRY,
     IMCODES_ENTERPRISE_MIGRATIONS_DIR: process.env.IMCODES_ENTERPRISE_MIGRATIONS_DIR,
     IMCODES_AUTO_MIGRATE: process.env.IMCODES_AUTO_MIGRATE,
+    CONTROLLED_NODE_TARGET_GROUP_ENABLED: process.env.CONTROLLED_NODE_TARGET_GROUP_ENABLED,
     SSH_ALIAS_ENDPOINTS_JSON: process.env.SSH_ALIAS_ENDPOINTS_JSON,
     NODE_ENV: process.env.NODE_ENV,
     ENVIRONMENT: process.env.ENVIRONMENT,

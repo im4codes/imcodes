@@ -53,6 +53,13 @@ describe('controlled-node availability normalization', () => {
     expect(res.artifacts).toEqual([
       { os: 'win', arch: 'x64', filename: 'good.exe', sizeBytes: 1, sha256: VALID_SHA256 },
     ]);
+    expect('targetGroupReady' in res).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({ available: ['linux'], artifacts: [], targetGroupReady: false });
+    expect((await listAvailableExecutables()).targetGroupReady).toBe(false);
+
+    apiFetch.mockResolvedValueOnce({ available: ['linux'], artifacts: [], targetGroupReady: true });
+    expect((await listAvailableExecutables()).targetGroupReady).toBe(true);
   });
 });
 

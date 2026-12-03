@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act, render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
+import { ApiError } from '../src/api.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildControlledNodeDownloadTargets, type ControlledNodeAvailability, type MachineListItem } from '../src/api/machines.js';
 import {
@@ -2880,5 +2881,55 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-11111111-1111-4111-8111-111111111111"]')).toBeNull();
     });
     expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-22222222-2222-4222-8222-222222222222"]')).toBeTruthy();
+  });
+
+  it('disables auto-group selection and omits teamId when availability reports targetGroupReady=false, and maps rollout pending errors', async () => {
+    listAvailableExecutables.mockResolvedValueOnce({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+      ],
+      targetGroupReady: false,
+    });
+    const { container } = renderInstallTab();
+    const select = await waitFor(() => {
+      const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el) throw new Error('auto-group select not rendered');
+      return el;
+    });
+    await waitFor(() => {
+      expect(select.disabled).toBe(true);
+    });
+    expect(container.textContent).toContain('controlled_nodes.auto_group_rollout_pending');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(createControlledNodeInstallCommand).toHaveBeenCalledWith({ os: 'linux', arch: 'x64' });
+    });
+    expect(createControlledNodeInstallCommand).not.toHaveBeenCalledWith(expect.anything(), undefined, 'desk-1');
+
+    // If rollout status flips server-side before UI refreshes, 503 maps to a clear rollout pending message.
+    cleanup();
+    listAvailableExecutables.mockResolvedValueOnce({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+      ],
+      targetGroupReady: true,
+    });
+    createControlledNodeInstallCommand.mockRejectedValueOnce(new ApiError(503, JSON.stringify({ error: 'controlled_node_target_group_rollout_pending' })));
+    const readyRender = renderInstallTab();
+    const readySelect = await waitFor(() => {
+      const el = readyRender.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el || el.disabled) throw new Error('ready auto-group select not enabled');
+      return el;
+    });
+    await act(async () => {
+      fireEvent.change(readySelect, { target: { value: 'desk-1' } });
+    });
+    fireEvent.click(readyRender.container.querySelector('.controlled-nodes-download-item.is-linux .controlled-nodes-copy-command-btn')!);
+    await waitFor(() => {
+      expect(readyRender.container.textContent).toContain('controlled_nodes.auto_group_rollout_pending');
+    });
   });
 });

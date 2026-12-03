@@ -114,3 +114,16 @@ COMMENT ON COLUMN controlled_node_enrollments_v2.stable_remote_binding_team_key 
   'Non-FK deduplication key (NULL for ungrouped/non-remote_link, original teamId for grouped remote_link); prevents FK ON DELETE SET NULL collisions while keeping the baseline 4-col index intact.';
 COMMENT ON COLUMN controlled_node_enrollments_v2.encrypted_group_ticket IS
   'AES-GCM encrypted raw bearer for grouped stable remote links; NULL for ungrouped and non-remote_link rows.';
+
+-- Two-stage rollout state: keep grouped ticket minting fail-closed (while ungrouped
+-- installs remain compatible across mixed old/new replicas) until all redeem replicas
+-- are upgraded to support target_team_id.
+CREATE TABLE IF NOT EXISTS controlled_node_rollout_state (
+  id                         INTEGER PRIMARY KEY CHECK (id = 1),
+  target_group_redeem_ready  BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at                 BIGINT NOT NULL
+);
+
+INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+VALUES (1, FALSE, 0)
+ON CONFLICT (id) DO NOTHING;

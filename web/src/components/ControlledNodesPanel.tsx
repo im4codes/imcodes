@@ -176,6 +176,7 @@ export function ControlledNodesPanel({
 
   const [artifacts, setArtifacts] = useState<ControlledNodeArtifactMetadata[]>([]);
   const [downloadTargets, setDownloadTargets] = useState<ControlledNodeArtifactSelection[]>([]);
+  const [targetGroupReady, setTargetGroupReady] = useState(true);
   const [availLoading, setAvailLoading] = useState(true);
   const [availError, setAvailError] = useState<string | null>(null);
 
@@ -237,6 +238,7 @@ export function ControlledNodesPanel({
   const [connectionSummaries, setConnectionSummaries] = useState<readonly RemoteDesktopConnectionSummary[]>([]);
   const [manageableGroups, setManageableGroups] = useState<TeamSummary[]>([]);
   const [selectedInstallTeamId, setSelectedInstallTeamId] = useState('');
+  const effectiveInstallTeamId = targetGroupReady ? selectedInstallTeamId : '';
   const [remoteLinks, setRemoteLinks] = useState<ControlledNodeRemoteLinkMetadata[]>([]);
   const [revokingStaleTicketId, setRevokingStaleTicketId] = useState<string | null>(null);
 
@@ -374,6 +376,7 @@ export function ControlledNodesPanel({
       .then((res) => {
         setArtifacts(res.artifacts);
         setDownloadTargets(buildControlledNodeDownloadTargets(res));
+        setTargetGroupReady(res.targetGroupReady !== false);
       })
       .catch(() => setAvailError(t('controlled_nodes.availability_error')))
       .finally(() => setAvailLoading(false));
@@ -590,7 +593,7 @@ export function ControlledNodesPanel({
       }
     }
     try {
-      const downloadOpts = selectedInstallTeamId ? { desktopWindow, teamId: selectedInstallTeamId } : { desktopWindow };
+      const downloadOpts = effectiveInstallTeamId ? { desktopWindow, teamId: effectiveInstallTeamId } : { desktopWindow };
       const ticket = await downloadControlledNodeExecutable(target, '', downloadOpts);
       const expiresAt = ticket.expiresAt;
       if (expiresAt !== null) {
@@ -636,8 +639,8 @@ export function ControlledNodesPanel({
       // page write to the clipboard while the tap still counts, and awaiting
       // the network spends that -- which is why this button worked on Android
       // and told iPhone users to check permissions they never lacked.
-      const pending = (selectedInstallTeamId
-        ? createControlledNodeInstallCommand(target, undefined, selectedInstallTeamId)
+      const pending = (effectiveInstallTeamId
+        ? createControlledNodeInstallCommand(target, undefined, effectiveInstallTeamId)
         : createControlledNodeInstallCommand(target)
       ).then((minted) => minted.command);
       const copied = new Promise<boolean>((resolve) => {
@@ -672,8 +675,8 @@ export function ControlledNodesPanel({
     setLinkingKey(key);
     try {
       // Same as the command button above: engage the clipboard inside the tap.
-      const minting = selectedInstallTeamId
-        ? createControlledNodeRemoteInstallLink(target, undefined, selectedInstallTeamId)
+      const minting = effectiveInstallTeamId
+        ? createControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId)
         : createControlledNodeRemoteInstallLink(target);
       const copyResult = new Promise<boolean>((resolve) => {
         copyToClipboardWhenReady(minting.then((minted) => minted.url), () => resolve(true), () => resolve(false));
@@ -718,8 +721,8 @@ export function ControlledNodesPanel({
     setRevokingLinkKey(key);
     setDownloadError(null);
     try {
-      const revoked = await (selectedInstallTeamId
-        ? revokeControlledNodeRemoteInstallLink(target, undefined, selectedInstallTeamId)
+      const revoked = await (effectiveInstallTeamId
+        ? revokeControlledNodeRemoteInstallLink(target, undefined, effectiveInstallTeamId)
         : revokeControlledNodeRemoteInstallLink(target));
       // Revocation targets the durable binding, never a bearer held in Web
       // state. Clear only non-secret presentation state for this artifact.
@@ -1683,7 +1686,8 @@ export function ControlledNodesPanel({
             <select
               id="controlled-nodes-auto-group-select"
               class="controlled-nodes-auto-group-select"
-              value={selectedInstallTeamId}
+              value={effectiveInstallTeamId}
+              disabled={!targetGroupReady}
               onInput={(event) => setSelectedInstallTeamId((event.target as HTMLSelectElement).value)}
               onChange={(event) => setSelectedInstallTeamId((event.target as HTMLSelectElement).value)}
             >
@@ -1693,7 +1697,7 @@ export function ControlledNodesPanel({
               ))}
             </select>
             <span class="controlled-nodes-muted controlled-nodes-auto-group-hint">
-              {t('controlled_nodes.auto_group_hint')}
+              {t(targetGroupReady ? 'controlled_nodes.auto_group_hint' : 'controlled_nodes.auto_group_rollout_pending')}
             </span>
           </div>
         )}

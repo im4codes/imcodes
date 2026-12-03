@@ -69,7 +69,10 @@ import {
 import type { PasswordChangeRequest, PasswordChangeResponse } from '@shared/enterprise-contract.js';
 import { AUTH_IDENTITY_ERRORS } from '@shared/auth-identity.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
-import { CONTROLLED_NODE_MINT_ERRORS } from '@shared/controlled-node-artifacts.js';
+import {
+  CONTROLLED_NODE_MINT_ERRORS,
+  CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
+} from '@shared/controlled-node-artifacts.js';
 import { normalizeClientTimezone } from '@shared/client-timezone.js';
 import { PREVIEW_ACCESS_TOKEN_QUERY_PARAM } from '@shared/preview-types.js';
 import {
@@ -3987,6 +3990,8 @@ export function controlledNodeDownloadErrorKey(err: unknown): string {
         return 'controlled_nodes.auth_identity_expectation_required';
       case CONTROLLED_NODE_DESK_REQUIRED:
         return 'controlled_nodes.desk_required';
+      case CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING:
+        return 'controlled_nodes.auto_group_rollout_pending';
       default:
         break;
     }
@@ -3995,6 +4000,7 @@ export function controlledNodeDownloadErrorKey(err: unknown): string {
     if (err.body.includes('invalid_or_expired_ticket')) return 'controlled_nodes.ticket_expired';
     if (err.body.includes(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_CHANGED)) return 'controlled_nodes.auth_identity_changed';
     if (err.body.includes(CONTROLLED_NODE_MINT_ERRORS.AUTH_IDENTITY_EXPECTATION_REQUIRED)) return 'controlled_nodes.auth_identity_expectation_required';
+    if (err.body.includes(CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING)) return 'controlled_nodes.auto_group_rollout_pending';
   }
   return 'controlled_nodes.download_error';
 }

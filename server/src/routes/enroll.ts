@@ -20,6 +20,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import { join } from 'node:path';
 import type { Env, EnvConfig } from '../env.js';
 import type { Database } from '../db/client.js';
+import { isControlledNodeTargetGroupRedeemReady } from '../db/queries.js';
 import {
   extractArtifactDistributionEnv,
   resolveControlledNodeExternalArtifact,
@@ -70,6 +71,7 @@ import {
   CONTROLLED_NODE_OS_WIN,
   CONTROLLED_NODE_REMOTE_LINKS_SUBPATH,
   CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
+  CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING,
   CONTROLLED_NODE_TICKET_DELIVERY,
   CONTROLLED_NODE_TICKET_DELIVERY_VALUES,
   controlledNodeComputerUseHelperFilename,
@@ -513,6 +515,9 @@ enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
         });
         if (!authz.allowed) {
           return { kind: 'denied' as const, status: authz.status, error: authz.error };
+        }
+        if (!(await isControlledNodeTargetGroupRedeemReady(tx, c.env))) {
+          return { kind: 'denied' as const, status: 503 as const, error: CONTROLLED_NODE_TARGET_GROUP_ROLLOUT_PENDING };
         }
         const row = await insertTicketRow(tx);
         return { kind: 'ok' as const, row };
@@ -2969,8 +2974,9 @@ enrollRoutes.post('/v2/redeem', async (c) => {
 // deliberately omitted — availability is a supply-chain trust boundary.
 
 enrollRoutes.get('/v2/availability', requireAuth(), async (c) => {
+  const targetGroupReady = await isControlledNodeTargetGroupRedeemReady(c.env.DB as Database, c.env);
   const dir = process.env.IMCODES_NODE_EXE_DIR;
-  if (!dir) return c.json({ available: [], artifacts: [] });
+  if (!dir) return c.json({ available: [], artifacts: [], targetGroupReady });
   const descriptors = await artifactCatalog.listAvailable(dir, c.env.DB as Database);
   return c.json({
     available: [...new Set(descriptors.map((d) => d.os))],
@@ -2982,6 +2988,7 @@ enrollRoutes.get('/v2/availability', requireAuth(), async (c) => {
       sizeBytes: d.sizeBytes,
       sha256: d.sha256,
     })),
+    targetGroupReady,
   });
 });
 

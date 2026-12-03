@@ -4602,6 +4602,7 @@
     "auto_group_label": "Auto-assign group",
     "auto_group_none": "Do not assign a group",
     "auto_group_hint": "Optional: automatically place newly enrolled machines into the selected group.",
+    "auto_group_rollout_pending": "Group auto-assignment will become available after all server replicas finish updating.",
     "desk_label": "AI Desk",
     "desk_choose": "Choose a Desk…",
     "desk_selected": "Will be added to the Desk: {{desk}}",
