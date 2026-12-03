@@ -250,6 +250,21 @@ export function isExpectedFlavorDownloadPath(
 
 export function isSafeFlavorResolvedUrl(url: string, flavor: AndroidFlavor): boolean {
   if (!isSafeHttpDownloadUrl(url)) return false;
+  try {
+    const parsed = new URL(url);
+    const pathname = parsed.pathname.toLowerCase();
+    if (pathname.startsWith('/api/downloads/')) {
+      if (pathname !== EXPECTED_FLAVOR_DOWNLOAD_PATH[flavor]) {
+        return false;
+      }
+      for (const [key, val] of parsed.searchParams.entries()) {
+        if (key !== 'channel') return false;
+        if (val !== 'master' && val !== 'dev') return false;
+      }
+    }
+  } catch {
+    return false;
+  }
   const lower = url.toLowerCase();
   if (flavor === ANDROID_FLAVORS.WITH_FCM) {
     return !lower.includes('android-without-fcm') && !lower.includes('imcodes-without-fcm');
@@ -684,10 +699,13 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
       error: null,
     });
   } catch (err) {
-    if (runGen !== generation) return status;
+    if (isStaleOrCancelled()) {
+      return status;
+    }
+    activeDownloadRequestId = 0;
     const code = extractErrorCode(err);
     const msg = extractErrorMessage(err);
-    if (isStaleOrCancelled() || code === 'cancelled' || msg.toLowerCase().includes('cancelled')) {
+    if (code === 'cancelled' || msg.toLowerCase().includes('cancelled')) {
       if (status.state === 'downloading') {
         setStatus({
           ...status,
@@ -711,6 +729,9 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
       });
     }
   } finally {
+    if (activeDownloadRequestId === requestId) {
+      activeDownloadRequestId = 0;
+    }
     if (activeResolveAbortController === resolveController) {
       activeResolveAbortController = null;
     }
@@ -723,10 +744,20 @@ export async function startAndroidApkDownload(): Promise<AndroidApkUpdateStatus>
 }
 
 export async function cancelAndroidApkDownload(): Promise<void> {
+  const cancelGen = generation;
   activeDownloadRequestId = 0;
   if (activeResolveAbortController) {
     activeResolveAbortController.abort();
     activeResolveAbortController = null;
+  }
+  if (status.state === 'downloading') {
+    setStatus({
+      ...status,
+      state: pendingRelease ? 'available' : 'idle',
+      downloadedFilePath: null,
+      progress: null,
+      error: null,
+    });
   }
   const plugin = await getUpdaterPlugin();
   if (plugin) {
@@ -736,7 +767,7 @@ export async function cancelAndroidApkDownload(): Promise<void> {
       // Best-effort cancellation of native transfer.
     }
   }
-  if (status.state === 'downloading') {
+  if (cancelGen === generation && activeDownloadRequestId === 0 && status.state === 'downloading') {
     setStatus({
       ...status,
       state: pendingRelease ? 'available' : 'idle',

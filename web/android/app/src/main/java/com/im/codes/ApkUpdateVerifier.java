@@ -1,10 +1,16 @@
 package com.im.codes;
 
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructStat;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.security.MessageDigest;
 import java.util.Collection;
 import java.util.HashSet;
@@ -13,7 +19,8 @@ import java.util.Set;
 
 /**
  * Pure verification helpers for cached APK integrity, path containment,
- * package identity, and strict withFcm/withoutFcm flavor isolation.
+ * API-24-compatible symlink detection, flavor-safe HTTP redirects, package
+ * identity, and strict withFcm/withoutFcm flavor isolation.
  */
 final class ApkUpdateVerifier {
 
@@ -23,9 +30,17 @@ final class ApkUpdateVerifier {
     static final String SERVICE_FCM = "com.google.firebase.messaging.FirebaseMessagingService";
     static final String SERVICE_BACKGROUND_PUSH = "com.im.codes.BackgroundPushService";
 
+    private static final String EXPECTED_PATH_WITH_FCM = "/api/downloads/latest/android-with-fcm";
+    private static final String EXPECTED_PATH_WITHOUT_FCM = "/api/downloads/latest/android-without-fcm";
     private static final int HASH_BUFFER_BYTES = 32 * 1024;
 
     private ApkUpdateVerifier() {}
+
+    static final class FlavorMismatchException extends IOException {
+        FlavorMismatchException(String message) {
+            super(message);
+        }
+    }
 
     static final class VerifiedApkRecord {
         final String canonicalPath;
@@ -63,8 +78,123 @@ final class ApkUpdateVerifier {
         VerificationResult verify(File apkFile);
     }
 
+    interface CancelCheck {
+        boolean isCancelled();
+    }
+
+    interface ConnectionRegistrar {
+        void register(HttpURLConnection connection) throws IOException;
+    }
+
     static boolean isSupportedFlavor(String flavor) {
         return FLAVOR_WITH_FCM.equals(flavor) || FLAVOR_WITHOUT_FCM.equals(flavor);
+    }
+
+    static boolean isSafeDownloadUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL parsed = new URL(rawUrl.trim());
+            String protocol = parsed.getProtocol();
+            if (!"https".equalsIgnoreCase(protocol) && !"http".equalsIgnoreCase(protocol)) {
+                return false;
+            }
+            if (parsed.getUserInfo() != null && !parsed.getUserInfo().isEmpty()) {
+                return false;
+            }
+            return parsed.getHost() != null && !parsed.getHost().isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean isUrlCompatibleWithFlavor(String rawUrl, String expectedFlavor) {
+        if (!isSupportedFlavor(expectedFlavor) || !isSafeDownloadUrl(rawUrl)) {
+            return false;
+        }
+        try {
+            URL parsed = new URL(rawUrl.trim());
+            String lowerFull = rawUrl.trim().toLowerCase(Locale.US);
+            String path = parsed.getPath() == null ? "" : parsed.getPath().toLowerCase(Locale.US);
+            if (FLAVOR_WITH_FCM.equals(expectedFlavor)) {
+                if (lowerFull.contains("android-without-fcm") || lowerFull.contains("imcodes-without-fcm")) {
+                    return false;
+                }
+                if (path.startsWith("/api/downloads/latest/") && !EXPECTED_PATH_WITH_FCM.equals(path)) {
+                    return false;
+                }
+                return true;
+            }
+            if (lowerFull.contains("android-with-fcm") || lowerFull.contains("imcodes-with-fcm")) {
+                return false;
+            }
+            if (path.startsWith("/api/downloads/latest/") && !EXPECTED_PATH_WITHOUT_FCM.equals(path)) {
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static HttpURLConnection openSafeHttpConnection(
+            String initialUrl,
+            String expectedFlavor,
+            int maxRedirects,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            CancelCheck cancelCheck,
+            ConnectionRegistrar registrar
+    ) throws IOException {
+        String currentUrl = initialUrl;
+        for (int hops = 0; hops <= maxRedirects; hops++) {
+            if (cancelCheck.isCancelled()) {
+                throw new IOException("Cancelled");
+            }
+            if (!isSafeDownloadUrl(currentUrl)) {
+                throw new IOException("Unsafe download URL");
+            }
+            if (!isUrlCompatibleWithFlavor(currentUrl, expectedFlavor)) {
+                throw new FlavorMismatchException("Download URL does not match installed flavor " + expectedFlavor);
+            }
+
+            URL url = new URL(currentUrl);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(connectTimeoutMs);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*");
+
+            registrar.register(conn);
+
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307
+                    || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.trim().isEmpty()) {
+                    throw new IOException("Redirect missing Location header");
+                }
+                URL resolved = new URL(url, location);
+                String nextUrl = resolved.toString();
+                if (!isSafeDownloadUrl(nextUrl)) {
+                    throw new IOException("Unsafe redirect URL");
+                }
+                if ("https".equalsIgnoreCase(url.getProtocol()) && !"https".equalsIgnoreCase(resolved.getProtocol())) {
+                    throw new IOException("Refused HTTPS to HTTP downgrade redirect");
+                }
+                if (!isUrlCompatibleWithFlavor(nextUrl, expectedFlavor)) {
+                    throw new FlavorMismatchException("Redirect target does not match installed flavor " + expectedFlavor);
+                }
+                currentUrl = nextUrl;
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects");
     }
 
     static VerificationResult verifyParsedApkIdentity(
@@ -255,10 +385,22 @@ final class ApkUpdateVerifier {
     }
 
     static boolean isSymbolicLink(File file) {
+        if (file == null) return false;
         try {
-            return Files.isSymbolicLink(file.toPath());
-        } catch (Exception ignored) {
-            return false;
+            StructStat stat = Os.lstat(file.getAbsolutePath());
+            return OsConstants.S_ISLNK(stat.st_mode);
+        } catch (ErrnoException e) {
+            return e.errno != OsConstants.ENOENT;
+        } catch (Throwable ignored) {
+            // Fallback for pure JVM JUnit tests where android.system.Os is an unimplemented stub.
+            try {
+                File parent = file.getParentFile();
+                File canonParent = parent == null ? null : parent.getCanonicalFile();
+                File resolved = canonParent == null ? file.getAbsoluteFile() : new File(canonParent, file.getName());
+                return !resolved.getCanonicalFile().equals(resolved.getAbsoluteFile());
+            } catch (IOException io) {
+                return false;
+            }
         }
     }
 

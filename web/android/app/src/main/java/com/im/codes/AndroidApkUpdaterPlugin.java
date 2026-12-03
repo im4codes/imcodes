@@ -27,7 +27,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
@@ -117,8 +116,12 @@ public class AndroidApkUpdaterPlugin extends Plugin {
         Long expectedSizeObj = readPositiveLong(call, "expectedSizeBytes");
         String version = call.getString("version", "update");
 
-        if (rawUrl == null || !isSafeDownloadUrl(rawUrl)) {
+        if (rawUrl == null || !ApkUpdateVerifier.isSafeDownloadUrl(rawUrl)) {
             call.reject("Invalid APK download URL", "invalid_parameters");
+            return;
+        }
+        if (!ApkUpdateVerifier.isUrlCompatibleWithFlavor(rawUrl, currentFlavor())) {
+            call.reject("APK download URL does not match installed flavor", "flavor_mismatch");
             return;
         }
         String expectedSha256 = rawSha256 == null ? "" : rawSha256.trim().toLowerCase(Locale.US);
@@ -447,6 +450,9 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             ret.put("sha256", actualSha256);
             ret.put("sizeBytes", loadedBytes);
             call.resolve(ret);
+        } catch (ApkUpdateVerifier.FlavorMismatchException e) {
+            ApkUpdateVerifier.deleteQuietly(finalFile);
+            call.reject(e.getMessage(), "flavor_mismatch", e);
         } catch (Exception e) {
             ApkUpdateVerifier.deleteQuietly(finalFile);
             if (isCancelledOrSuperseded(taskId, cancelFlag)) {
@@ -511,52 +517,23 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             long taskId,
             AtomicBoolean cancelFlag
     ) throws IOException {
-        String currentUrl = initialUrl;
-        for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
-            if (isCancelledOrSuperseded(taskId, cancelFlag)) {
-                throw new IOException("Cancelled");
-            }
-            URL url = new URL(currentUrl);
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*");
-
-            synchronized (downloadLock) {
-                if (isCancelledOrSuperseded(taskId, cancelFlag)) {
-                    conn.disconnect();
-                    throw new IOException("Cancelled");
+        return ApkUpdateVerifier.openSafeHttpConnection(
+                initialUrl,
+                currentFlavor(),
+                MAX_REDIRECTS,
+                CONNECT_TIMEOUT_MS,
+                READ_TIMEOUT_MS,
+                () -> isCancelledOrSuperseded(taskId, cancelFlag),
+                conn -> {
+                    synchronized (downloadLock) {
+                        if (isCancelledOrSuperseded(taskId, cancelFlag)) {
+                            conn.disconnect();
+                            throw new IOException("Cancelled");
+                        }
+                        activeConnection = conn;
+                    }
                 }
-                activeConnection = conn;
-            }
-
-            int code = conn.getResponseCode();
-            if (code == HttpURLConnection.HTTP_MOVED_PERM
-                    || code == HttpURLConnection.HTTP_MOVED_TEMP
-                    || code == HttpURLConnection.HTTP_SEE_OTHER
-                    || code == 307
-                    || code == 308) {
-                String location = conn.getHeaderField("Location");
-                conn.disconnect();
-                if (location == null || location.trim().isEmpty()) {
-                    throw new IOException("Redirect missing Location header");
-                }
-                URL resolved = new URL(url, location);
-                String nextUrl = resolved.toString();
-                if (!isSafeDownloadUrl(nextUrl)) {
-                    throw new IOException("Unsafe redirect URL");
-                }
-                if ("https".equalsIgnoreCase(url.getProtocol()) && !"https".equalsIgnoreCase(resolved.getProtocol())) {
-                    throw new IOException("Refused HTTPS to HTTP downgrade redirect");
-                }
-                currentUrl = nextUrl;
-                continue;
-            }
-            return conn;
-        }
-        throw new IOException("Too many redirects");
+        );
     }
 
     private void emitProgress(long loadedBytes, long totalBytes, int percent) {
@@ -618,23 +595,6 @@ public class AndroidApkUpdaterPlugin extends Plugin {
             }
         }
         return null;
-    }
-
-    private static boolean isSafeDownloadUrl(String rawUrl) {
-        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
-        try {
-            URL parsed = new URL(rawUrl.trim());
-            String protocol = parsed.getProtocol();
-            if (!"https".equalsIgnoreCase(protocol) && !"http".equalsIgnoreCase(protocol)) {
-                return false;
-            }
-            if (parsed.getUserInfo() != null && !parsed.getUserInfo().isEmpty()) {
-                return false;
-            }
-            return parsed.getHost() != null && !parsed.getHost().isEmpty();
-        } catch (Exception ignored) {
-            return false;
-        }
     }
 
     private static String sanitizeVersionToken(String raw) {
