@@ -772,6 +772,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onShareSession,
     onStopProject,
     onTransportConfigSaved,
+    onPendingQuestion,
     onAskAnswer,
     pendingCollapseOverlay,
   }: any) => {
@@ -850,9 +851,32 @@ vi.mock('../src/components/SessionPane.js', () => ({
       <button onClick={onStopProject}>pane-stop</button>
       <button onClick={onRenameSession}>pane-rename</button>
       {onAskAnswer && (
-        <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
-          pane-ask-inline-{session.name}
-        </button>
+        <>
+          <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
+            pane-ask-inline-{session.name}
+          </button>
+          <button onClick={() => onAskAnswer('', 'inline empty answer A', 'evt-alpha-inline-a')}>
+            pane-ask-inline-empty-a-{session.name}
+          </button>
+        </>
+      )}
+      {onPendingQuestion && (
+        <>
+          <button onClick={() => onPendingQuestion(session.name, {
+            toolUseId: '',
+            eventId: 'evt-alpha-inline-a',
+            questions: [{ question: 'Alpha inline A?', options: [{ label: 'Yes' }] }],
+          })}>
+            pane-history-ask-empty-a-{session.name}
+          </button>
+          <button onClick={() => onPendingQuestion(session.name, {
+            toolUseId: '',
+            eventId: 'evt-alpha-inline-b',
+            questions: [{ question: 'Alpha inline B?', options: [{ label: 'Yes' }] }],
+          })}>
+            pane-history-ask-empty-b-{session.name}
+          </button>
+        </>
       )}
       <button onClick={onSettings}>pane-settings</button>
       <button onClick={() => onTransportConfigSaved?.({ supervision: { mode: 'supervised' } })}>pane-config</button>
@@ -1018,7 +1042,7 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
   ),
 }));
 vi.mock('../src/components/SubSessionWindow.js', () => ({
-  SubSessionWindow: ({ sub, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit }: any) => {
+  SubSessionWindow: ({ sub, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -1081,6 +1105,29 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
       <button onClick={onToggleMaximized}>sub-window-toggle-max-{sub?.id}</button>
       <button onClick={onViewRepo}>sub-window-repo-{sub?.id}</button>
       <button onClick={() => onSettings?.({ surface: 'session' })}>sub-window-settings-{sub?.id}</button>
+      {onAskAnswer && (
+        <button onClick={() => onAskAnswer('', 'sub inline empty A', 'evt-sub-inline-a')}>
+          sub-ask-inline-empty-a-{sub?.id}
+        </button>
+      )}
+      {onPendingQuestion && (
+        <>
+          <button onClick={() => onPendingQuestion(sub.sessionName, {
+            toolUseId: '',
+            eventId: 'evt-sub-inline-a',
+            questions: [{ question: 'Sub inline A?', options: [{ label: 'Yes' }] }],
+          })}>
+            sub-history-ask-empty-a-{sub?.id}
+          </button>
+          <button onClick={() => onPendingQuestion(sub.sessionName, {
+            toolUseId: '',
+            eventId: 'evt-sub-inline-b',
+            questions: [{ question: 'Sub inline B?', options: [{ label: 'Yes' }] }],
+          })}>
+            sub-history-ask-empty-b-{sub?.id}
+          </button>
+        </>
+      )}
       <input aria-label={`sub-window-composer-${sub?.id}`} disabled={incomingViewer} />
       <button
         disabled={incomingViewer}
@@ -1409,12 +1456,20 @@ vi.mock('../src/components/SidebarPinnedPanel.js', () => ({
       <button data-testid={`pinned-unpin-${panel?.id ?? 'unknown'}`} onClick={onUnpin}>pinned-unpin</button>
       <button data-testid={`pinned-quote-${panel?.id ?? 'unknown'}`} onClick={() => ctx?.onQuote?.('quoted from pinned')}>pinned-quote</button>
       {ctx?.onAskAnswer && panel?.props?.sessionName && (
-        <button
-          data-testid={`pinned-ask-inline-${String(panel.props.sessionName)}`}
-          onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), 'toolu_pinned_inline', 'pinned inline answer')}
-        >
-          pinned-ask-inline
-        </button>
+        <>
+          <button
+            data-testid={`pinned-ask-inline-${String(panel.props.sessionName)}`}
+            onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), 'toolu_pinned_inline', 'pinned inline answer')}
+          >
+            pinned-ask-inline
+          </button>
+          <button
+            data-testid={`pinned-ask-inline-empty-${String(panel.props.sessionName)}`}
+            onClick={() => ctx.onAskAnswer(String(panel.props.sessionName), '', 'pinned empty answer A', 'evt-pinned-inline-a')}
+          >
+            pinned-ask-inline-empty
+          </button>
+        </>
       )}
     </div>
   ),
@@ -7422,6 +7477,125 @@ describe('App shell', () => {
       fireEvent.click(subCard.querySelector('button:first-of-type')!);
       await waitFor(() => expect(screen.queryByText('Sub prompt?')).toBeNull());
       expect(screen.getByText('Beta empty C?')).toBeTruthy();
+    }, 20_000);
+
+    it('does not re-surface an already submitted inline ask with empty toolUseId when history re-projects, while allowing subsequent empty-toolUseId events across main, sub-session, and pinned views', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      localStorage.setItem('rcc_viewModes', JSON.stringify({ deck_alpha_brain: 'chat' }));
+      localStorage.setItem('rcc_open_subs_deck_alpha_brain', JSON.stringify(['sub-inline-1']));
+      useSubSessionsState.subSessions = [
+        {
+          id: 'sub-1',
+          sessionName: 'deck_sub_alpha_helper',
+          parentSession: 'deck_alpha_brain',
+          label: 'Helper',
+          description: 'Helper session',
+          cwd: '/work/alpha',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+        {
+          id: 'sub-inline-1',
+          sessionName: 'deck_sub_alpha_inline',
+          parentSession: 'deck_alpha_brain',
+          label: 'Inline Sub',
+          description: 'Inline Sub',
+          cwd: '/work/alpha',
+          type: 'codex-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          serverId: 'srv-1',
+        },
+      ];
+      useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(await screen.findByTestId('sub-session-window-sub-inline-1')).toBeTruthy();
+      expect(await screen.findByText('sidebar-drop')).toBeTruthy();
+      fireEvent.click(screen.getByText('sidebar-drop'));
+      expect(await screen.findByTestId('pinned-ask-inline-empty-deck_sub_alpha_helper')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-inline-empty' });
+
+      // 1. Live empty-toolUseId ask arrives for visible main session, sub-session, and pinned panel -> suppressed as modal
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-alpha-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_alpha_brain',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Alpha inline A?' }] },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-sub-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_inline',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Sub inline A?' }] },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-pinned-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_helper',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Pinned inline A?' }] },
+          },
+        });
+      });
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+
+      // 2. Submit inline answers across SessionPane, SubSessionWindow, and SidebarPinnedPanel with eventId preserved
+      fireEvent.click(screen.getByText('pane-ask-inline-empty-a-deck_alpha_brain'));
+      fireEvent.click(screen.getByText('sub-ask-inline-empty-a-sub-inline-1'));
+      fireEvent.click(screen.getByTestId('pinned-ask-inline-empty-deck_sub_alpha_helper'));
+      expect(ws.askAnswer).toHaveBeenCalledWith('deck_alpha_brain', 'inline empty answer A', { toolUseId: '' });
+      expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_inline', 'sub inline empty A', { toolUseId: '' });
+      expect(ws.askAnswer).toHaveBeenCalledWith('deck_sub_alpha_helper', 'pinned empty answer A', { toolUseId: '' });
+
+      // 3. Open task-mode overlay so visible sessions become obscured by full-screen overlay,
+      // then re-project the exact same history events -> NONE of the already-answered inline prompts may reopen!
+      fireEvent.click(screen.getByTestId('desktop-task-mode-btn'));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('false');
+      });
+      fireEvent.click(screen.getByText('pane-history-ask-empty-a-deck_alpha_brain'));
+      fireEvent.click(screen.getByText('sub-history-ask-empty-a-sub-inline-1'));
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            eventId: 'evt-pinned-inline-a',
+            ts: Date.now(),
+            sessionId: 'deck_sub_alpha_helper',
+            type: 'ask.question',
+            payload: { toolUseId: '', waitMs: 60_000, questions: [{ question: 'Pinned inline A?' }] },
+          },
+        });
+      });
+      expect(screen.queryByText('Alpha inline A?')).toBeNull();
+      expect(screen.queryByText('Sub inline A?')).toBeNull();
+      expect(screen.queryByText('Pinned inline A?')).toBeNull();
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+
+      // 4. Subsequent independent empty-toolUseId events B MUST still surface when projected/emitted
+      fireEvent.click(screen.getByText('pane-history-ask-empty-b-deck_alpha_brain'));
+      fireEvent.click(screen.getByText('sub-history-ask-empty-b-sub-inline-1'));
+      expect(await screen.findByText('Alpha inline B?')).toBeTruthy();
+      expect(await screen.findByText('Sub inline B?')).toBeTruthy();
     }, 20_000);
   });
 

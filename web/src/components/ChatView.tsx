@@ -302,11 +302,27 @@ interface Props {
   /** Notified when target session panel consumes pending collapse intent. */
   onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Submit an inline timeline answer for a trailing pending ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
 }
 
 function parseMessagePinPreviewMode(raw: unknown): MessagePinPreviewMode | null {
   return raw === 'rendered' || raw === 'text' ? raw : null;
+}
+
+/**
+ * Invokes an upstream inline answer handler, forwarding `eventId` whenever `toolUseId` is empty
+ * while preserving the legacy 2-argument `(toolUseId, answer)` call shape for non-empty IDs.
+ */
+function forwardAskAnswer(
+  onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void,
+  toolUseId: string,
+  answer: string,
+  eventId?: string,
+): boolean | void {
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  return toolUseId.trim().length === 0 && trimmedEventId.length > 0
+    ? onAskAnswer(toolUseId, answer, trimmedEventId)
+    : onAskAnswer(toolUseId, answer);
 }
 
 const { projectAssistantEventForDisplay } = createTimelineDisplayProjectionCache(
@@ -3199,21 +3215,24 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return next;
     });
   }, []);
-  const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string) => {
+  const handleDockedAskAnswer = useCallback((toolUseId: string, answer: string, eventId?: string) => {
     if (!onAskAnswer) return false;
-    const result = onAskAnswer(toolUseId, answer);
-    if (result !== false && activeAskQuestionEventId) {
-      recordSubmittedAskAnswer(activeAskQuestionEventId, toolUseId, answer);
-      setSubmittedAskEventId(activeAskQuestionEventId);
+    const resolvedEventId = eventId ?? activeAskQuestionEventId ?? undefined;
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, resolvedEventId);
+    if (result !== false && resolvedEventId) {
+      recordSubmittedAskAnswer(resolvedEventId, toolUseId, answer);
+      if (resolvedEventId === activeAskQuestionEventId) {
+        setSubmittedAskEventId(resolvedEventId);
+      }
     }
     return result;
   }, [onAskAnswer, activeAskQuestionEventId, recordSubmittedAskAnswer]);
   const handleTimelineAskAnswer = useMemo(() => (
     onAskAnswer
-      ? (toolUseId: string, answer: string) => {
-          const result = onAskAnswer(toolUseId, answer);
+      ? (toolUseId: string, answer: string, eventId?: string) => {
+          const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, eventId);
           if (result !== false) {
-            recordSubmittedAskAnswer(undefined, toolUseId, answer);
+            recordSubmittedAskAnswer(eventId, toolUseId, answer);
           }
           return result;
         }
@@ -8202,7 +8221,7 @@ const ChatEvent = memo(function ChatEvent({
   showTime?: boolean;
   isPendingAskQuestion?: boolean;
   answeredText?: string;
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
 }) {
   const { t, i18n } = useTranslation();
   const locale = resolveI18nLocale(i18n);
@@ -8700,7 +8719,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   showTime?: boolean;
   isPending?: boolean;
   answeredText?: string;
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   questionsOverride?: AskQuestionItem[];
   toolUseIdOverride?: string;
 }) {
@@ -8744,7 +8763,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   function submitInlineAnswer() {
     if (!onAskAnswer || !isInteractive) return;
     const answer = buildAskQuestionAnswer(displayQuestions, selections, texts);
-    const result = onAskAnswer(toolUseId, answer);
+    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, event.eventId);
     if (result !== false) {
       setSubmittedState({ eventId: event.eventId, answer });
     }

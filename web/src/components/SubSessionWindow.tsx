@@ -97,7 +97,7 @@ interface Props {
   /** Report the trailing pending ask.question (or null) for dialog re-surface. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
   /** Submit an inline timeline answer for a trailing ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   /** Notify parent when this sub-session window switches between chat and terminal mode. */
   onViewModeChange?: (sessionName: string, viewMode: 'chat' | 'terminal') => void;
   idleFlashToken?: number;

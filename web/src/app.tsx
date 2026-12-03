@@ -12683,7 +12683,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       },
       t: trans,
-      onAskAnswer: (sessionName, toolUseId, answer) => submitAskQuestionAnswer(sessionName, toolUseId, answer),
+      onAskAnswer: (sessionName, toolUseId, answer, eventId) => submitAskQuestionAnswer(sessionName, toolUseId, answer, eventId),
       updatePanelProps: updatePinnedPanelProps,
     };
     return visiblePinnedPanels.map((panel) => (
@@ -13726,7 +13726,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 key={`${selectedServerId ?? ''}:${s.name}`}
                 serverId={selectedServerId ?? ''}
                 onPendingQuestion={surfaceAskQuestionFromHistory}
-                onAskAnswer={(toolUseId, answer) => submitAskQuestionAnswer(s.name, toolUseId, answer)}
+                onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(s.name, toolUseId, answer, eventId)}
                 session={paneSession}
                 canManageFileShares={canManageServerFileShares && !isShareScopedState(s.sharedState)}
                 sessions={quickDelegationSessions}
@@ -15012,7 +15012,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 });
               } : undefined}
               onPendingQuestion={surfaceAskQuestionFromHistory}
-              onAskAnswer={(toolUseId, answer) => submitAskQuestionAnswer(sub.sessionName, toolUseId, answer)}
+              onAskAnswer={(toolUseId, answer, eventId) => submitAskQuestionAnswer(sub.sessionName, toolUseId, answer, eventId)}
               onViewModeChange={handleSubSessionViewModeChange}
               idleFlashToken={idleFlashTokens.get(sub.sessionName) ?? 0}
               onDiff={registerDiffApplyer}

@@ -152,7 +152,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           onQuote={ctx.onQuote}
           agentType={liveSub.type}
           messagePinsEnabled={false}
-          onAskAnswer={ctx.onAskAnswer ? (toolUseId, answer) => ctx.onAskAnswer!(sessionName, toolUseId, answer) : undefined}
+          onAskAnswer={ctx.onAskAnswer ? (toolUseId, answer, eventId) => ctx.onAskAnswer!(sessionName, toolUseId, answer, eventId) : undefined}
         />
       )}
       {(lastUsage || activeThinkingTs || activeToolCall || activeTimelineTurn || statusText || liveSessionState === 'running' || liveSessionState === 'idle' || liveSub.planLabel || liveSub.quotaLabel || liveSub.quotaUsageLabel || liveSub.quotaMeta) && (

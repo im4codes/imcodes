@@ -68,7 +68,7 @@ export interface SessionPaneProps {
    *  re-surface it in the dedicated question dialog from history. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
   /** Submit an inline timeline answer for a trailing ask.question event. */
-  onAskAnswer?: (toolUseId: string, answer: string) => boolean | void;
+  onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   session: SessionInfo;
   sessions: SessionInfo[];
   subSessions: Array<{

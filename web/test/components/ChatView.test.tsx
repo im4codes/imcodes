@@ -4361,4 +4361,49 @@ describe('ChatView', () => {
     expect(container.querySelector('[data-delegation-dispatch="dsp_out_of_window"]')?.getAttribute('data-assignment-status'))
       .toBe('validated');
   });
+
+  it('forwards event.eventId alongside empty toolUseId when submitting an inline ask answer from ChatView', () => {
+    const onAskAnswer = vi.fn(() => true);
+    const events = [
+      {
+        eventId: 'evt-cv-empty-1',
+        type: 'ask.question',
+        ts: 1_700_000_040_000,
+        epoch: 1,
+        seq: 1,
+        sessionId: 'deck_inline_cv',
+        source: 'daemon',
+        confidence: 'high',
+        payload: {
+          toolUseId: '',
+          questions: [
+            {
+              header: 'Env',
+              question: 'Pick inline target?',
+              options: [{ label: 'Staging' }, { label: 'Prod' }],
+            },
+          ],
+        },
+      },
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events as any}
+        loading={false}
+        sessionId="deck_inline_cv"
+        onAskAnswer={onAskAnswer}
+      />,
+    );
+
+    const firstRadio = container.querySelector('.ask-question-timeline-card input[type="radio"]') as HTMLInputElement;
+    expect(firstRadio).toBeTruthy();
+    fireEvent.click(firstRadio);
+    const submitBtn = container.querySelector('.ask-question-timeline-card button.ask-btn-submit') as HTMLButtonElement;
+    expect(submitBtn).toBeTruthy();
+    fireEvent.click(submitBtn);
+
+    expect(onAskAnswer).toHaveBeenCalledTimes(1);
+    expect(onAskAnswer).toHaveBeenCalledWith('', '[Env] Staging', 'evt-cv-empty-1');
+  });
 });
