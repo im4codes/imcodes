@@ -16,7 +16,7 @@ import { inventoryAgentSkillPackage } from '../../src/capability/agent-skill-pac
 import { scanAgentSkillPackage } from '../../src/capability/skill-scanner.js';
 import { authorizedManagedBindings } from '../capability/capability-authorization-fixture.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
-import { TransportSessionRuntime, type PendingTransportMessage } from '../../src/agent/transport-session-runtime.js';
+import { TransportSessionRuntime as BaseTransportSessionRuntime, type PendingTransportMessage } from '../../src/agent/transport-session-runtime.js';
 import { RUNTIME_TYPES } from '../../src/agent/session-runtime.js';
 import { PROVIDER_ACTIVE_TURN_DELIVERY_KINDS, PROVIDER_CANCEL_ORIGINS, PROVIDER_ERROR_CODES, SDK_TURN_LOST_RECOVERY_STATUS, type TransportProvider, type ProviderError, type SessionConfig, type ProviderStatusUpdate, type ProviderUsageUpdate, type ToolCallEvent } from '../../src/agent/transport-provider.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
@@ -314,6 +314,15 @@ const waitForBootstrapResolverCount = async (resolvers: Array<() => void>, count
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
+const trackedRuntimes = new Set<BaseTransportSessionRuntime>();
+
+class TransportSessionRuntime extends BaseTransportSessionRuntime {
+  constructor(...args: ConstructorParameters<typeof BaseTransportSessionRuntime>) {
+    super(...args);
+    trackedRuntimes.add(this);
+  }
+}
+
 describe('TransportSessionRuntime', () => {
   let mock: ReturnType<typeof makeMockProvider>;
   let runtime: TransportSessionRuntime;
@@ -333,11 +342,14 @@ describe('TransportSessionRuntime', () => {
     await runtime.initialize(defaultConfig);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    vi.useRealTimers();
+    const runtimes = [...trackedRuntimes];
+    trackedRuntimes.clear();
+    await Promise.allSettled(runtimes.map((rt) => rt.kill()));
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
     vi.unstubAllEnvs();
-    vi.useRealTimers();
   });
 
   it('type is transport', () => {
@@ -5791,6 +5803,12 @@ describe('TransportSessionRuntime', () => {
       code: 'SHARED_CONTEXT_RETRY_SCHEDULED',
       recoverable: true,
     });
+  });
+
+  it('does not leak shared-context recoverable retry timers past afterEach teardown', async () => {
+    collectRecentSummarySyncCandidatesMock.mockClear();
+    await sleep(1_150);
+    expect(collectRecentSummarySyncCandidatesMock).not.toHaveBeenCalled();
   });
 
 
