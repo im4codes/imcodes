@@ -17,6 +17,8 @@ import {
 import {
   compareControlledNodeArtifactPairs,
   CONTROLLED_NODE_MINT_ERRORS,
+  CONTROLLED_NODE_REMOTE_LINKS_PATH,
+  CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
   CONTROLLED_NODE_TICKET_DELIVERY,
   controlledNodeArtifactKey,
   isCanonicalControlledNodePair,
@@ -28,6 +30,8 @@ import {
   type ControlledNodeArtifactArch,
   type ControlledNodeArtifactPair,
   type ControlledNodeOs,
+  type ControlledNodeRemoteLinkMetadata,
+  type ControlledNodeRemoteLinkTeamStatus,
   type ControlledNodeTicketDelivery,
 } from '@shared/controlled-node-artifacts.js';
 import {
@@ -717,29 +721,77 @@ export async function mintControlledNodeRemoteInstallLink(
   };
 }
 
-/** Explicitly revoke the stable remote link for one owner/artifact/host binding. */
+const REMOTE_LINK_TEAM_STATUS_VALUES = new Set<string>(
+  Object.values(CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS),
+);
+
+function isRemoteLinkMetadata(value: unknown): value is ControlledNodeRemoteLinkMetadata {
+  return isRecord(value)
+    && typeof value.ticketId === 'string'
+    && typeof value.os === 'string'
+    && typeof value.arch === 'string'
+    && typeof value.abiProfile === 'string'
+    && (value.hostServerId === null || typeof value.hostServerId === 'string')
+    && (value.targetTeamId === null || typeof value.targetTeamId === 'string')
+    && (value.teamName === null || typeof value.teamName === 'string')
+    && typeof value.teamStatus === 'string'
+    && REMOTE_LINK_TEAM_STATUS_VALUES.has(value.teamStatus)
+    && typeof value.createdAt === 'number';
+}
+
+export async function listControlledNodeRemoteInstallLinks(
+  hostServerId?: string,
+): Promise<ControlledNodeRemoteLinkMetadata[]> {
+  const query = hostServerId?.trim()
+    ? `?hostServerId=${encodeURIComponent(hostServerId.trim())}`
+    : '';
+  const response = await apiFetch<unknown>(`${CONTROLLED_NODE_REMOTE_LINKS_PATH}${query}`, { method: 'GET' });
+  if (!isRecord(response) || !Array.isArray(response.links)) {
+    throw new Error('invalid_ticket_response');
+  }
+  return response.links.filter(isRemoteLinkMetadata) as ControlledNodeRemoteLinkMetadata[];
+}
+
+export type { ControlledNodeRemoteLinkMetadata, ControlledNodeRemoteLinkTeamStatus };
+
+/** Explicitly revoke the stable remote link for one owner/artifact/host binding or specific ticketId. */
 export async function revokeControlledNodeRemoteInstallLink(
   selection: ControlledNodeArtifactSelection,
   hostServerId?: string,
   teamId?: string,
+  ticketId?: string,
 ): Promise<boolean> {
   if (!isCanonicalControlledNodePair(selection.os, selection.arch, selection.abiProfile)) {
     throw new Error('controlled_node_non_canonical_pair');
   }
+  const trimmedTicketId = ticketId?.trim() || undefined;
   const trimmedTeamId = teamId?.trim() || undefined;
   const response = await apiFetch<unknown>(ENROLL_V2_TICKET_PATH, {
     method: 'DELETE',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      version: 2,
-      os: selection.os,
-      arch: selection.arch,
-      ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
-        ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
-      delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
-      ...(hostServerId ? { hostServerId } : {}),
-      ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
-    }),
+    body: JSON.stringify(
+      trimmedTicketId
+        ? {
+          version: 2,
+          os: selection.os,
+          arch: selection.arch,
+          ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
+            ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(hostServerId ? { hostServerId } : {}),
+          ticketId: trimmedTicketId,
+        }
+        : {
+          version: 2,
+          os: selection.os,
+          arch: selection.arch,
+          ...(selection.abiProfile && selection.abiProfile !== CONTROLLED_NODE_ABI_MODERN
+            ? { [CONTROLLED_NODE_ABI_PROFILE_FIELD]: selection.abiProfile } : {}),
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(hostServerId ? { hostServerId } : {}),
+          ...(trimmedTeamId ? { teamId: trimmedTeamId } : {}),
+        },
+    ),
   });
   if (!isRecord(response) || typeof response.revoked !== 'boolean') {
     throw new Error('invalid_ticket_response');

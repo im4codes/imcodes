@@ -4048,12 +4048,25 @@ export async function createControlledNodeRemoteInstallLink(
     : mintControlledNodeRemoteInstallLink(selection, hostServerId);
 }
 
+export type ControlledNodeRemoteLinkMetadata = import('./api/machines.js').ControlledNodeRemoteLinkMetadata;
+
+export async function listControlledNodeRemoteInstallLinks(
+  hostServerId?: string,
+): Promise<import('./api/machines.js').ControlledNodeRemoteLinkMetadata[]> {
+  const machines = await import('./api/machines.js');
+  return machines.listControlledNodeRemoteInstallLinks(hostServerId);
+}
+
 export async function revokeControlledNodeRemoteInstallLink(
   selection: import('./api/machines.js').ControlledNodeArtifactSelection,
   hostServerId?: string,
   teamId?: string,
+  ticketId?: string,
 ): Promise<boolean> {
   const machines = await import('./api/machines.js');
+  if (ticketId) {
+    return machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, undefined, ticketId);
+  }
   return teamId
     ? machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId, teamId)
     : machines.revokeControlledNodeRemoteInstallLink(selection, hostServerId);

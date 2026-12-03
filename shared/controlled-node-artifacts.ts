@@ -494,6 +494,32 @@ export const CONTROLLED_NODE_ENROLL_AUDIT_ACTION = {
   TICKET_REVOKE: 'enroll.v2.ticket.revoke',
 } as const;
 
+/** Mount-relative and full API paths for listing active stable remote-link bindings (metadata only). */
+export const CONTROLLED_NODE_REMOTE_LINKS_SUBPATH = '/v2/tickets/remote-links';
+export const CONTROLLED_NODE_REMOTE_LINKS_PATH = '/api/enroll/v2/tickets/remote-links';
+
+export const CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS = {
+  UNGROUPED: 'ungrouped',
+  ACTIVE: 'active',
+  DELETED: 'deleted',
+  UNAUTHORIZED: 'unauthorized',
+} as const;
+
+export type ControlledNodeRemoteLinkTeamStatus =
+  (typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS)[keyof typeof CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS];
+
+export interface ControlledNodeRemoteLinkMetadata {
+  ticketId: string;
+  os: string;
+  arch: string;
+  abiProfile: string;
+  hostServerId: string | null;
+  targetTeamId: string | null;
+  teamName: string | null;
+  teamStatus: ControlledNodeRemoteLinkTeamStatus;
+  createdAt: number;
+}
+
 /**
  * Download budget for a delivery mode, validated for the same reason as the
  * TTL. `null` is the explicit no-count-limit contract for a remote link.

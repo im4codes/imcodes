@@ -1,6 +1,11 @@
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { createPortal } from 'preact/compat';
-import { CONTROLLED_NODE_ABI_GLIBC217 } from '@shared/controlled-node-abi.js';
+import { CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE_ABI_MODERN, type ControlledNodeAbiProfile } from '@shared/controlled-node-abi.js';
+import {
+  CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS,
+  isControlledNodeArtifactArch,
+  isControlledNodeOs,
+} from '@shared/controlled-node-artifacts.js';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
@@ -9,8 +14,10 @@ import {
   createControlledNodeInstallCommand,
   downloadControlledNodeExecutable,
   beginControlledNodeDesktopDownload,
+  listControlledNodeRemoteInstallLinks,
   listMintableDesks,
   revokeControlledNodeRemoteInstallLink,
+  type ControlledNodeRemoteLinkMetadata,
   type TeamSummary,
 } from '../api.js';
 import {
@@ -230,6 +237,8 @@ export function ControlledNodesPanel({
   const [connectionSummaries, setConnectionSummaries] = useState<readonly RemoteDesktopConnectionSummary[]>([]);
   const [manageableGroups, setManageableGroups] = useState<TeamSummary[]>([]);
   const [selectedInstallTeamId, setSelectedInstallTeamId] = useState('');
+  const [remoteLinks, setRemoteLinks] = useState<ControlledNodeRemoteLinkMetadata[]>([]);
+  const [revokingStaleTicketId, setRevokingStaleTicketId] = useState<string | null>(null);
 
   useEffect(() => {
     if (tab !== 'install') return;
@@ -244,6 +253,13 @@ export function ControlledNodesPanel({
       if (!active) return;
       setManageableGroups([]);
       setSelectedInstallTeamId('');
+    });
+    void listControlledNodeRemoteInstallLinks().then((links) => {
+      if (!active) return;
+      setRemoteLinks(links);
+    }).catch(() => {
+      if (!active) return;
+      setRemoteLinks([]);
     });
     return () => { active = false; };
   }, [tab]);
@@ -684,6 +700,7 @@ export function ControlledNodesPanel({
         setCopiedKey(null);
         copiedTimerRef.current = null;
       }, 4000);
+      void listControlledNodeRemoteInstallLinks().then(setRemoteLinks).catch(() => {});
     } catch (err) {
       const errorKey = controlledNodeDownloadErrorKey(err);
       setDownloadError(t(errorKey === 'controlled_nodes.download_error'
@@ -696,12 +713,12 @@ export function ControlledNodesPanel({
 
   const onRevokeInstallLink = async (target: ControlledNodeArtifactSelection) => {
     const key = artifactSelectionKey(target);
-    if (revokingLinkKey) return;
+    if (revokingLinkKey || revokingStaleTicketId) return;
     if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
     setRevokingLinkKey(key);
     setDownloadError(null);
     try {
-      await (selectedInstallTeamId
+      const revoked = await (selectedInstallTeamId
         ? revokeControlledNodeRemoteInstallLink(target, undefined, selectedInstallTeamId)
         : revokeControlledNodeRemoteInstallLink(target));
       // Revocation targets the durable binding, never a bearer held in Web
@@ -712,16 +729,59 @@ export function ControlledNodesPanel({
         return next;
       });
       setCopiedKey((current) => current === key ? null : current);
-      setRevokedLinkKey(key);
-      if (revokedTimerRef.current) clearTimeout(revokedTimerRef.current);
-      revokedTimerRef.current = setTimeout(() => {
-        setRevokedLinkKey(null);
-        revokedTimerRef.current = null;
-      }, 4000);
+      if (!revoked) {
+        setRevokedLinkKey((current) => current === key ? null : current);
+        setDownloadError(t('controlled_nodes.revoke_install_link_none'));
+      } else {
+        setRevokedLinkKey(key);
+        if (revokedTimerRef.current) clearTimeout(revokedTimerRef.current);
+        revokedTimerRef.current = setTimeout(() => {
+          setRevokedLinkKey(null);
+          revokedTimerRef.current = null;
+        }, 4000);
+      }
+      void listControlledNodeRemoteInstallLinks().then(setRemoteLinks).catch(() => {});
     } catch {
       setDownloadError(t('controlled_nodes.revoke_install_link_error'));
     } finally {
       setRevokingLinkKey(null);
+    }
+  };
+
+  const staleRemoteLinks = useMemo(
+    () => remoteLinks.filter((link) => (
+      link.teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.DELETED
+      || link.teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.UNAUTHORIZED
+    )),
+    [remoteLinks],
+  );
+
+  const onRevokeStaleInstallLink = async (link: ControlledNodeRemoteLinkMetadata) => {
+    if (revokingLinkKey || revokingStaleTicketId) return;
+    if (!isControlledNodeOs(link.os) || !isControlledNodeArtifactArch(link.arch)) return;
+    if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
+    setRevokingStaleTicketId(link.ticketId);
+    setDownloadError(null);
+    try {
+      const abi = link.abiProfile === CONTROLLED_NODE_ABI_GLIBC217
+        ? CONTROLLED_NODE_ABI_GLIBC217
+        : CONTROLLED_NODE_ABI_MODERN;
+      const revoked = await revokeControlledNodeRemoteInstallLink(
+        { os: link.os, arch: link.arch, abiProfile: abi as ControlledNodeAbiProfile },
+        link.hostServerId ?? undefined,
+        undefined,
+        link.ticketId,
+      );
+      if (!revoked) {
+        setDownloadError(t('controlled_nodes.revoke_install_link_none'));
+      } else {
+        setRemoteLinks((prev) => prev.filter((item) => item.ticketId !== link.ticketId));
+      }
+      void listControlledNodeRemoteInstallLinks().then(setRemoteLinks).catch(() => {});
+    } catch {
+      setDownloadError(t('controlled_nodes.revoke_install_link_error'));
+    } finally {
+      setRevokingStaleTicketId(null);
     }
   };
 
@@ -1740,6 +1800,40 @@ export function ControlledNodesPanel({
             );
           })}
         </div>
+        {staleRemoteLinks.length > 0 && (
+          <div class="controlled-nodes-stale-links" data-testid="controlled-nodes-stale-links">
+            <p class="controlled-nodes-stale-links-title">{t('controlled_nodes.stale_links_title')}</p>
+            <div class="controlled-nodes-stale-links-list">
+              {staleRemoteLinks.map((link) => {
+                const platformOs = isControlledNodeOs(link.os) ? link.os : null;
+                const platformName = platformOs
+                  ? `${PLATFORM_PRESENTATION[platformOs].name} (${link.arch})`
+                  : `${link.os} (${link.arch})`;
+                const label = link.teamStatus === CONTROLLED_NODE_REMOTE_LINK_TEAM_STATUS.DELETED || !link.teamName
+                  ? t('controlled_nodes.stale_link_deleted', { platform: platformName })
+                  : t('controlled_nodes.stale_link_unauthorized', { platform: platformName, group: link.teamName });
+                const isBusy = revokingStaleTicketId === link.ticketId;
+                return (
+                  <div key={link.ticketId} class="controlled-nodes-stale-link-row">
+                    <div class="controlled-nodes-stale-link-copy">
+                      <strong>{label}</strong>
+                      <span class="controlled-nodes-muted">{t('controlled_nodes.stale_link_hint')}</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="controlled-nodes-revoke-stale-link-btn"
+                      data-testid={`controlled-nodes-revoke-stale-link-${link.ticketId}`}
+                      disabled={Boolean(revokingLinkKey || revokingStaleTicketId)}
+                      onClick={() => void onRevokeStaleInstallLink(link)}
+                    >
+                      {isBusy ? t('controlled_nodes.revoke_install_link_pending') : t('controlled_nodes.revoke_install_link')}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
         {availableOses.includes('win') && (
           <div class="controlled-nodes-win-notice" role="note" data-testid="controlled-nodes-win-security-notice">
             <span class="controlled-nodes-win-notice-tag">

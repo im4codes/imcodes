@@ -136,7 +136,18 @@ const createControlledNodeRemoteInstallLink = vi.fn(async () => ({
   expiresAt: null,
   ticketId: 'tid-remote-1',
 }));
-const revokeControlledNodeRemoteInstallLink = vi.fn(async () => true);
+const revokeControlledNodeRemoteInstallLink = vi.fn(async (..._a: unknown[]) => true);
+const listControlledNodeRemoteInstallLinks = vi.fn(async () => [] as Array<{
+  ticketId: string;
+  os: string;
+  arch: string;
+  abiProfile: string;
+  hostServerId: string | null;
+  targetTeamId: string | null;
+  teamName: string | null;
+  teamStatus: 'ungrouped' | 'active' | 'deleted' | 'unauthorized';
+  createdAt: number;
+}>);
 // Platform-faithful: these tests click the Windows row, so the fixture must be
 // the command the server actually mints for Windows. A curl fixture behind a
 // Windows click would assert clipboard behaviour against a string that platform
@@ -164,6 +175,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
     downloadControlledNodeExecutable: (...a: unknown[]) => downloadControlledNodeExecutable(...a),
     createControlledNodeRemoteInstallLink: (...a: unknown[]) => createControlledNodeRemoteInstallLink(...a),
     revokeControlledNodeRemoteInstallLink: (...a: unknown[]) => revokeControlledNodeRemoteInstallLink(...a),
+    listControlledNodeRemoteInstallLinks: () => listControlledNodeRemoteInstallLinks(),
     createControlledNodeInstallCommand: (...a: unknown[]) => createControlledNodeInstallCommand(...a),
     beginControlledNodeDesktopDownload: () => beginControlledNodeDesktopDownload(),
     listMintableDesks: () => listMintableDesks(),
@@ -216,6 +228,10 @@ beforeEach(() => {
   localStorage.clear();
   savedRemoteDevices = [];
   listMintableDesks.mockResolvedValue([TEST_DESK]);
+  listControlledNodeRemoteInstallLinks.mockClear();
+  listControlledNodeRemoteInstallLinks.mockResolvedValue([]);
+  revokeControlledNodeRemoteInstallLink.mockClear();
+  revokeControlledNodeRemoteInstallLink.mockResolvedValue(true);
   createTeam.mockClear();
   listTeams.mockClear();
   listTeams.mockResolvedValue([]);
@@ -2770,5 +2786,99 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     await waitFor(() => expect(listMintableDesks).toHaveBeenCalled());
     await waitFor(() => expect(container.querySelector('.controlled-nodes-download-item.is-win')).toBeTruthy());
     expect(container.querySelector('#controlled-nodes-auto-group-select')).toBeNull();
+  });
+
+  it('shows honest error when revoke returns false instead of claiming Link revoked', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    revokeControlledNodeRemoteInstallLink.mockResolvedValueOnce(false);
+    const { container } = renderInstallTab();
+    const btn = await waitFor(() => {
+      const found = container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn');
+      if (!found) throw new Error('revoke btn not rendered');
+      return found;
+    });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(container.querySelector('.controlled-nodes-error')?.textContent).toContain('controlled_nodes.revoke_install_link_none');
+    });
+    expect(btn.textContent).not.toContain('controlled_nodes.revoke_install_link_done');
+  });
+
+  it('lists surviving deleted/unauthorized group remote links and lets issuer revoke by ticketId', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    listControlledNodeRemoteInstallLinks.mockResolvedValue([
+      {
+        ticketId: '11111111-1111-4111-8111-111111111111',
+        os: 'win',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'deleted',
+        createdAt: 1700000000000,
+      },
+      {
+        ticketId: '22222222-2222-4222-8222-222222222222',
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: 'team-demoted',
+        teamName: 'Old Group',
+        teamStatus: 'unauthorized',
+        createdAt: 1700000001000,
+      },
+      {
+        ticketId: '33333333-3333-4333-8333-333333333333',
+        os: 'mac',
+        arch: 'arm64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: null,
+        teamName: null,
+        teamStatus: 'ungrouped',
+        createdAt: 1700000002000,
+      },
+    ]);
+    const { container } = renderInstallTab();
+    const staleBox = await waitFor(() => {
+      const el = container.querySelector('[data-testid="controlled-nodes-stale-links"]');
+      if (!el) throw new Error('stale links box not rendered');
+      return el;
+    });
+    expect(staleBox.textContent).toContain('controlled_nodes.stale_link_deleted');
+    expect(staleBox.textContent).toContain('controlled_nodes.stale_link_unauthorized');
+    expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-33333333-3333-4333-8333-333333333333"]')).toBeNull();
+
+    const revokeDeletedBtn = container.querySelector(
+      '[data-testid="controlled-nodes-revoke-stale-link-11111111-1111-4111-8111-111111111111"]',
+    ) as HTMLButtonElement;
+    listControlledNodeRemoteInstallLinks.mockResolvedValue([
+      {
+        ticketId: '22222222-2222-4222-8222-222222222222',
+        os: 'linux',
+        arch: 'x64',
+        abiProfile: 'modern',
+        hostServerId: null,
+        targetTeamId: 'team-demoted',
+        teamName: 'Old Group',
+        teamStatus: 'unauthorized',
+        createdAt: 1700000001000,
+      },
+    ]);
+    fireEvent.click(revokeDeletedBtn);
+    await waitFor(() => {
+      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
+        { os: 'win', arch: 'x64', abiProfile: 'modern' },
+        undefined,
+        undefined,
+        '11111111-1111-4111-8111-111111111111',
+      );
+    });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-11111111-1111-4111-8111-111111111111"]')).toBeNull();
+    });
+    expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-22222222-2222-4222-8222-222222222222"]')).toBeTruthy();
   });
 });

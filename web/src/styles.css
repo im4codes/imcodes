@@ -7240,6 +7240,51 @@ html.native-ios-mac .chat-dl-btn {
   font-size: 11px;
   margin: 0;
 }
+.controlled-nodes-stale-links {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  border-radius: 9px;
+  background: rgba(245, 158, 11, 0.06);
+}
+.controlled-nodes-stale-links-title {
+  margin: 0 0 8px;
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 600;
+}
+.controlled-nodes-stale-links-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.controlled-nodes-stale-link-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.controlled-nodes-stale-link-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+.controlled-nodes-revoke-stale-link-btn {
+  padding: 5px 10px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: 7px;
+  background: rgba(127, 29, 29, 0.28);
+  color: #fecaca;
+  font-size: 12px;
+  cursor: pointer;
+}
+.controlled-nodes-revoke-stale-link-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 .controlled-nodes-download-item {
   position: relative;
   display: flex;

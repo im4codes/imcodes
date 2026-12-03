@@ -464,7 +464,7 @@ describe('POST /api/enroll/v2/ticket (artifact manifest → enrollments_v2 row)'
       ticket_expires_at: string | null; max_consumes: number | null;
       encrypted_ticket: string | null; delivery: string; matching_rows: string;
     }>(
-      `SELECT ticket_expires_at, max_consumes, encrypted_ticket, delivery,
+      `SELECT ticket_expires_at, max_consumes, COALESCE(encrypted_ticket, encrypted_group_ticket) AS encrypted_ticket, delivery,
               (SELECT COUNT(*)::text FROM controlled_node_enrollments_v2
                 WHERE owner_user_id = $2 AND os = 'linux' AND arch = 'x64'
                   AND delivery = 'remote_link' AND revoked_at IS NULL) AS matching_rows
@@ -4148,10 +4148,25 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       const dlB = await app.request('/api/enroll/v2/download', {
         headers: { authorization: `Bearer ${(await mintB.json() as { ticket: string }).ticket}` },
       });
+      expect(dlB.status).toBe(200);
       const trailerB = decodeEnrollmentTrailer(Buffer.from(await dlB.arrayBuffer()))!;
+
+      // Mint ticket C before plugin starts denying/failing so we exercise redeem-time SAVEPOINT rollback
+      const mintC = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(actorUser, actorAuth),
+        body: JSON.stringify({ version: 2, teamId: teamEnterprise, os: 'linux', arch: 'x64' }),
+      });
+      expect(mintC.status).toBe(200);
+      const dlC = await app.request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${(await mintC.json() as { ticket: string }).ticket}` },
+      });
+      expect(dlC.status).toBe(200);
+      const trailerC = decodeEnrollmentTrailer(Buffer.from(await dlC.arrayBuffer()))!;
 
       __setLoadedEnterpriseServerPluginForTests({
         name: 'test-deny-binding',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 99 },
         applyMachineDeskBindingInTx: async () => ({ allowed: false, status: 403, error: 'enterprise_quota_full' }),
       });
       const redeemB = await app.request('/api/enroll/v2/redeem', {
@@ -4173,17 +4188,9 @@ describe('Unlimited install_command migration & auto-assign target group (real P
       expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [srvB])).toBeNull();
 
       // Now simulate an exception inside plugin TX hook (tests PostgreSQL SAVEPOINT rollback isolation)
-      const mintC = await app.request('/api/enroll/v2/ticket', {
-        method: 'POST',
-        headers: ticketHeaders(actorUser, actorAuth),
-        body: JSON.stringify({ version: 2, teamId: teamEnterprise, os: 'linux', arch: 'x64' }),
-      });
-      const dlC = await app.request('/api/enroll/v2/download', {
-        headers: { authorization: `Bearer ${(await mintC.json() as { ticket: string }).ticket}` },
-      });
-      const trailerC = decodeEnrollmentTrailer(Buffer.from(await dlC.arrayBuffer()))!;
       __setLoadedEnterpriseServerPluginForTests({
         name: 'test-throw-binding',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 99 },
         applyMachineDeskBindingInTx: async (tx) => {
           // Cause a SQL error in the transaction to verify SAVEPOINT isolates it cleanly
           await tx.execute('SELECT * FROM nonexistent_table_for_savepoint_test');
@@ -4267,7 +4274,7 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     expect(byId.get(nativeUngrouped.ticketId)).toEqual({
       id: nativeUngrouped.ticketId,
       target_team_id: null,
-      stable_remote_binding_team_key: '',
+      stable_remote_binding_team_key: null,
     });
     expect(byId.get(groupALink.ticketId)).toEqual({
       id: groupALink.ticketId,
@@ -4348,5 +4355,501 @@ describe('Unlimited install_command migration & auto-assign target group (real P
     expect((await app.request('/api/enroll/v2/download', {
       headers: { authorization: `Bearer ${groupCLink.ticket}` },
     })).status).toBe(401);
+  });
+
+  it('keeps baseline 4-column ungrouped ON CONFLICT SQL working for rolling old replicas alongside grouped and deleted-group links', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const teamA = `grp_roll_a_${hex(4)}`;
+    const teamB = `grp_roll_b_${hex(4)}`;
+    await createTeamWithRole(teamA, userId, userId, 'owner');
+    await createTeamWithRole(teamB, userId, userId, 'owner');
+
+    // Create grouped links first, then delete teamA so a deleted-group row also exists.
+    const mintGroup = async (teamId: string) => {
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          teamId,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        }),
+      });
+      expect(res.status).toBe(200);
+      return await res.json() as { ticket: string; ticketId: string };
+    };
+    const linkA = await mintGroup(teamA);
+    const linkB = await mintGroup(teamB);
+    await db.execute('DELETE FROM teams WHERE id = $1', [teamA]);
+
+    // Simulate an older replica executing the exact pre-135 4-column ungrouped ON CONFLICT INSERT.
+    const oldTicket1 = hex(32);
+    const { encryptBotConfig, decryptBotConfig } = await import('../src/security/crypto.js');
+    const encCode1 = encryptBotConfig({ enrollCode: hex(32), codeHash: sha256(hex(32)), os: 'linux', arch: 'x64', serverUrl: 'http://localhost' }, TEST_ENCRYPTION_KEY);
+    const encTicket1 = encryptBotConfig({ ticket: oldTicket1 }, TEST_ENCRYPTION_KEY);
+    const legacySql = `
+      INSERT INTO controlled_node_enrollments_v2
+        (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+         encrypted_code, encrypted_ticket, delivery, consumed_count,
+         max_consumes, ticket_expires_at, expires_at, reusable, created_at,
+         host_server_id, install_code_hash, abi_profile, abi_variants)
+      VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL, NULL, NULL, TRUE, $7, NULL, NULL, 'modern', '{}'::jsonb)
+      ON CONFLICT (owner_user_id, os, arch, (COALESCE(host_server_id, '')))
+        WHERE delivery = 'remote_link'
+          AND revoked_at IS NULL
+          AND encrypted_ticket IS NOT NULL
+      DO UPDATE SET owner_user_id = EXCLUDED.owner_user_id,
+          abi_variants = controlled_node_enrollments_v2.abi_variants || EXCLUDED.abi_variants
+      RETURNING id, ticket_hash, encrypted_ticket
+    `;
+    const firstOldInsert = await db.queryOne<{ id: string; ticket_hash: string; encrypted_ticket: string }>(
+      legacySql,
+      [sha256(oldTicket1), sha256(hex(32)), userId, sha256(FAKE_BINARY), encCode1, encTicket1, Date.now()],
+    );
+    expect(firstOldInsert?.id).toBeTruthy();
+    expect(new Set([firstOldInsert!.id, linkA.ticketId, linkB.ticketId]).size).toBe(3);
+
+    // Repeating baseline ON CONFLICT SQL or calling new ungrouped mint returns that exact row.
+    const secondOldInsert = await db.queryOne<{ id: string; encrypted_ticket: string }>(
+      legacySql,
+      [sha256(hex(32)), sha256(hex(32)), userId, sha256(FAKE_BINARY), encCode1, encryptBotConfig({ ticket: hex(32) }, TEST_ENCRYPTION_KEY), Date.now()],
+    );
+    expect(secondOldInsert?.id).toBe(firstOldInsert!.id);
+    expect(decryptBotConfig(secondOldInsert!.encrypted_ticket, TEST_ENCRYPTION_KEY).ticket).toBe(oldTicket1);
+
+    const newUngrouped = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(userId, o),
+      body: JSON.stringify({
+        version: 2,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+      }),
+    });
+    expect(newUngrouped.status).toBe(200);
+    const newUngroupedBody = await newUngrouped.json() as { ticketId: string; ticket: string };
+    expect(newUngroupedBody.ticketId).toBe(firstOldInsert!.id);
+    expect(newUngroupedBody.ticket).toBe(oldTicket1);
+  });
+
+  it('normalizes empty/blank/null teamId as omitted and enforces enterprise authorization at mint', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+    const teamId = `grp_norm_${hex(4)}`;
+    await createTeamWithRole(teamId, userId, userId, 'owner');
+
+    for (const emptyValue of ['', '   ', '\t\n', null] as const) {
+      for (const delivery of [
+        CONTROLLED_NODE_TICKET_DELIVERY.BROWSER,
+        CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      ]) {
+        const res = await app.request('/api/enroll/v2/ticket', {
+          method: 'POST',
+          headers: ticketHeaders(userId, o),
+          body: JSON.stringify({ version: 2, os: 'linux', arch: 'x64', delivery, teamId: emptyValue }),
+        });
+        expect(res.status).toBe(200);
+        const body = await res.json() as { targetTeamId: string | null };
+        expect(body.targetTeamId).toBeNull();
+      }
+      const rev = await app.request('/api/enroll/v2/ticket', {
+        method: 'DELETE',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          teamId: emptyValue,
+        }),
+      });
+      expect(rev.status).toBe(200);
+      expect(await rev.json()).toEqual({ revoked: true });
+    }
+
+    // Enterprise preflight denies mint across all 3 deliveries without persisting rows
+    const { __setLoadedEnterpriseServerPluginForTests } = await import('../src/enterprise-host.js');
+    try {
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-mint-deny',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 99 },
+        applyMachineDeskBindingInTx: async () => ({
+          allowed: false,
+          status: 403,
+          error: 'enterprise_cross_tenant_binding_forbidden',
+        }),
+      });
+      for (const delivery of [
+        CONTROLLED_NODE_TICKET_DELIVERY.BROWSER,
+        CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND,
+      ]) {
+        const beforeCount = await db.queryOne<{ n: string }>('SELECT COUNT(*)::text AS n FROM controlled_node_enrollments_v2 WHERE target_team_id = $1', [teamId]);
+        const denied = await app.request('/api/enroll/v2/ticket', {
+          method: 'POST',
+          headers: ticketHeaders(userId, o),
+          body: JSON.stringify({ version: 2, teamId, os: 'linux', arch: 'x64', delivery }),
+        });
+        expect(denied.status).toBe(403);
+        expect(await denied.json()).toEqual({ error: 'enterprise_cross_tenant_binding_forbidden' });
+        const afterCount = await db.queryOne<{ n: string }>('SELECT COUNT(*)::text AS n FROM controlled_node_enrollments_v2 WHERE target_team_id = $1', [teamId]);
+        expect(afterCount?.n).toBe(beforeCount?.n);
+      }
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
+  });
+
+  it('allows browser and install_command to redeem ungrouped after group delete and serializes concurrent delete/demote vs redeem without deadlock', async () => {
+    const { teamRoutes } = await import('../src/routes/team.js');
+    const app = buildApp();
+    const ownerUser = `u_${hex(4)}`;
+    const adminUser = `u_${hex(4)}`;
+    await createUser(db, ownerUser);
+    await createUser(db, adminUser);
+    const ownerAuth = await owner(ownerUser);
+    const adminAuth = await owner(adminUser);
+
+    // 1. Deleted group still allows browser and install_command to redeem ungrouped
+    const deletedTeam = `grp_del_deliv_${hex(4)}`;
+    await createTeamWithRole(deletedTeam, ownerUser, ownerUser, 'owner');
+    for (const delivery of [CONTROLLED_NODE_TICKET_DELIVERY.BROWSER, CONTROLLED_NODE_TICKET_DELIVERY.INSTALL_COMMAND]) {
+      const mint = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(ownerUser, ownerAuth),
+        body: JSON.stringify({ version: 2, teamId: deletedTeam, os: 'linux', arch: 'x64', delivery }),
+      });
+      expect(mint.status).toBe(200);
+      const { ticket } = await mint.json() as { ticket: string };
+      const dl = await app.request('/api/enroll/v2/download', { headers: { authorization: `Bearer ${ticket}` } });
+      expect(dl.status).toBe(200);
+      const trailer = decodeEnrollmentTrailer(Buffer.from(await dl.arrayBuffer()))!;
+      await db.execute('DELETE FROM teams WHERE id = $1', [deletedTeam]);
+      const red = await app.request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: 2,
+          installId: `inst-del-${delivery}-${hex(6)}`,
+          nodeTokenHash: sha256(hex(32)),
+          hostname: `host-del-${delivery}`,
+          os: 'linux',
+          arch: 'x64',
+          enrollToken: trailer.enrollToken,
+        }),
+      });
+      expect(red.status).toBe(200);
+      const { serverId } = await red.json() as { serverId: string };
+      expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [serverId])).toBeNull();
+      await createTeamWithRole(deletedTeam, ownerUser, ownerUser, 'owner');
+    }
+
+    // Helper wrapping a Database pool with a TX query/execute barrier across real connections
+    const withBarrier = (inner: Database, predicate: (sql: string) => boolean) => {
+      let markReached!: () => void;
+      let release!: () => void;
+      const reached = new Promise<void>((r) => { markReached = r; });
+      const gate = new Promise<void>((r) => { release = r; });
+      let fired = false;
+      const wrapTx = (tx: Database): Database => {
+        const wrapped = Object.create(Object.getPrototypeOf(tx)) as Database;
+        Object.assign(wrapped, tx, {
+          query: tx.query.bind(tx),
+          exec: tx.exec.bind(tx),
+          close: tx.close.bind(tx),
+          hasPool: tx.hasPool.bind(tx),
+          isDedicatedConnection: tx.isDedicatedConnection.bind(tx),
+          withConnection: tx.withConnection.bind(tx),
+          transaction: async <T>(fn: (nested: Database) => Promise<T>) => fn(wrapTx(tx)),
+          queryOne: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+            const res = await tx.queryOne<T>(sql, params);
+            if (!fired && predicate(sql)) {
+              fired = true;
+              markReached();
+              await gate;
+            }
+            return res;
+          },
+          execute: async (sql: string, params?: unknown[]) => {
+            const res = await tx.execute(sql, params);
+            if (!fired && predicate(sql)) {
+              fired = true;
+              markReached();
+              await gate;
+            }
+            return res;
+          },
+        });
+        return wrapped;
+      };
+      const wrappedDb = Object.create(Object.getPrototypeOf(inner)) as Database;
+      Object.assign(wrappedDb, inner, {
+        query: inner.query.bind(inner),
+        queryOne: inner.queryOne.bind(inner),
+        execute: inner.execute.bind(inner),
+        exec: inner.exec.bind(inner),
+        close: inner.close.bind(inner),
+        hasPool: inner.hasPool.bind(inner),
+        isDedicatedConnection: inner.isDedicatedConnection.bind(inner),
+        withConnection: inner.withConnection.bind(inner),
+        transaction: async <T>(fn: (tx: Database) => Promise<T>) => inner.transaction((tx) => fn(wrapTx(tx))),
+      });
+      return { db: wrappedDb, reached, release };
+    };
+    const buildAppWith = (dbOverride: Database) => {
+      const custom = new Hono();
+      custom.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          DB: dbOverride,
+          BOT_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+          JWT_SIGNING_KEY: 'unused',
+          SERVER_URL: 'http://localhost',
+          DATABASE_URL: 'unused',
+          NODE_ENV: process.env.NODE_ENV,
+        };
+        await next();
+      });
+      custom.route('/api/enroll', createEnrollRoutes(artifactCatalog));
+      custom.route('/api/team', teamRoutes);
+      return custom;
+    };
+
+    // 2. Two-connection deadlock test: DELETE /api/team/:id grabs teams FOR UPDATE first,
+    //    concurrent redeem waits cleanly on teams FOR KEY SHARE, delete finishes, redeem commits ungrouped.
+    const raceDelTeam = `grp_racedel_${hex(4)}`;
+    await createTeamWithRole(raceDelTeam, ownerUser, ownerUser, 'owner');
+    const raceDelMint = await app.request('/api/enroll/v2/ticket', {
+      method: 'POST',
+      headers: ticketHeaders(ownerUser, ownerAuth),
+      body: JSON.stringify({ version: 2, teamId: raceDelTeam, os: 'linux', arch: 'x64' }),
+    });
+    const raceDelDl = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${(await raceDelMint.json() as { ticket: string }).ticket}` },
+    });
+    const raceDelTrailer = decodeEnrollmentTrailer(Buffer.from(await raceDelDl.arrayBuffer()))!;
+
+    const conn1 = createDatabase(process.env.TEST_DATABASE_URL!);
+    const conn2 = createDatabase(process.env.TEST_DATABASE_URL!);
+    try {
+      const delBarrier = withBarrier(conn1, (sql) => sql.includes('SELECT id FROM teams WHERE id = $1 FOR UPDATE'));
+      const delPromise = buildAppWith(delBarrier.db).request(`/api/team/${raceDelTeam}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${ownerAuth.accountToken}` },
+      });
+      await delBarrier.reached;
+
+      const redeemPromise = buildAppWith(conn2).request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: 2,
+          installId: `inst-racedel-${hex(6)}`,
+          nodeTokenHash: sha256(hex(32)),
+          hostname: 'host-racedel',
+          os: 'linux',
+          arch: 'x64',
+          enrollToken: raceDelTrailer.enrollToken,
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      delBarrier.release();
+
+      const [delRes, redRes] = await Promise.all([delPromise, redeemPromise]);
+      expect(delRes.status).toBe(200);
+      expect(redRes.status).toBe(200);
+      const { serverId } = await redRes.json() as { serverId: string };
+      expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [serverId])).toBeNull();
+
+      // 3. Reverse concurrency order + role demotion race:
+      //    Redeem acquires teams -> team_members -> enrollments_v2 first and pauses before binding;
+      //    concurrent PUT /role waits cleanly on team_members update without deadlock,
+      //    redeem commits machine_groups while still admin, then PUT commits member demotion.
+      const raceDemoteTeam = `grp_racedemote_${hex(4)}`;
+      await createTeamWithRole(raceDemoteTeam, ownerUser, adminUser, 'admin');
+      const raceDemoteMint = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(adminUser, adminAuth),
+        body: JSON.stringify({ version: 2, teamId: raceDemoteTeam, os: 'linux', arch: 'x64' }),
+      });
+      const raceDemoteDl = await app.request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${(await raceDemoteMint.json() as { ticket: string }).ticket}` },
+      });
+      const raceDemoteTrailer = decodeEnrollmentTrailer(Buffer.from(await raceDemoteDl.arrayBuffer()))!;
+
+      const redeemBarrier = withBarrier(conn2, (sql) => sql.includes('INSERT INTO controlled_node_enrollment_installs'));
+      const redeemFirst = buildAppWith(redeemBarrier.db).request('/api/enroll/v2/redeem', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          version: 2,
+          installId: `inst-racedemote-${hex(6)}`,
+          nodeTokenHash: sha256(hex(32)),
+          hostname: 'host-racedemote',
+          os: 'linux',
+          arch: 'x64',
+          enrollToken: raceDemoteTrailer.enrollToken,
+        }),
+      });
+      await redeemBarrier.reached;
+
+      const demotePromise = buildAppWith(conn1).request(`/api/team/${raceDemoteTeam}/member/${adminUser}/role`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${ownerAuth.accountToken}` },
+        body: JSON.stringify({ role: 'member' }),
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      redeemBarrier.release();
+
+      const [red2Res, dem2Res] = await Promise.all([redeemFirst, demotePromise]);
+      expect(red2Res.status).toBe(200);
+      expect(dem2Res.status).toBe(200);
+      const { serverId: srvDemote } = await red2Res.json() as { serverId: string };
+      expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1 AND team_id = $2', [srvDemote, raceDemoteTeam]))
+        .toEqual({ team_id: raceDemoteTeam });
+    } finally {
+      await conn1.close();
+      await conn2.close();
+    }
+  });
+
+  it('lists owner remote-link metadata without bearers and lets issuer revoke deleted or demoted links by ticketId cleanly', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    const otherUser = `u_${hex(4)}`;
+    const groupOwner = `u_${hex(4)}`;
+    await createUser(db, userId);
+    await createUser(db, otherUser);
+    await createUser(db, groupOwner);
+    const o = await owner(userId);
+    const otherAuth = await owner(otherUser);
+
+    const activeTeam = `grp_act_${hex(4)}`;
+    const deletedTeam = `grp_del_${hex(4)}`;
+    const demotedTeam = `grp_dem_${hex(4)}`;
+    await createTeamWithRole(activeTeam, userId, userId, 'owner');
+    await createTeamWithRole(deletedTeam, userId, userId, 'owner');
+    await createTeamWithRole(demotedTeam, groupOwner, userId, 'admin');
+
+    const mintRemote = async (teamId?: string) => {
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ...(teamId ? { teamId } : {}),
+        }),
+      });
+      expect(res.status).toBe(200);
+      return await res.json() as { ticket: string; ticketId: string };
+    };
+
+    const ungrouped = await mintRemote();
+    const activeLink = await mintRemote(activeTeam);
+    const deletedLink = await mintRemote(deletedTeam);
+    const demotedLink = await mintRemote(demotedTeam);
+
+    // Delete deletedTeam and demote userId on demotedTeam
+    await db.execute('DELETE FROM teams WHERE id = $1', [deletedTeam]);
+    await db.execute("UPDATE team_members SET role = 'member' WHERE team_id = $1 AND user_id = $2", [demotedTeam, userId]);
+
+    const listRes = await app.request('/api/enroll/v2/tickets/remote-links', {
+      headers: { authorization: `Bearer ${o.accountToken}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listText = await listRes.text();
+    // Never expose any bearer secret or hash in list metadata
+    for (const secret of [ungrouped.ticket, activeLink.ticket, deletedLink.ticket, demotedLink.ticket]) {
+      expect(listText).not.toContain(secret);
+    }
+    expect(listText).not.toContain('encrypted_ticket');
+    expect(listText).not.toContain('encrypted_group_ticket');
+
+    const { links } = JSON.parse(listText) as {
+      links: Array<{ ticketId: string; teamStatus: string; targetTeamId: string | null }>;
+    };
+    const byId = new Map(links.map((l) => [l.ticketId, l]));
+    expect(byId.get(ungrouped.ticketId)?.teamStatus).toBe('ungrouped');
+    expect(byId.get(activeLink.ticketId)?.teamStatus).toBe('active');
+    expect(byId.get(deletedLink.ticketId)?.teamStatus).toBe('deleted');
+    expect(byId.get(demotedLink.ticketId)?.teamStatus).toBe('unauthorized');
+
+    // Before revocation, deleted-group link can still redeem ungrouped
+    const dlDel = await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${deletedLink.ticket}` },
+    });
+    expect(dlDel.status).toBe(200);
+    const trDel = decodeEnrollmentTrailer(Buffer.from(await dlDel.arrayBuffer()))!;
+    const redDel = await app.request('/api/enroll/v2/redeem', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        version: 2,
+        installId: `inst-stale-red-${hex(6)}`,
+        nodeTokenHash: sha256(hex(32)),
+        hostname: 'host-stale-red',
+        os: 'linux',
+        arch: 'x64',
+        enrollToken: trDel.enrollToken,
+      }),
+    });
+    expect(redDel.status).toBe(200);
+    const { serverId: srvDel } = await redDel.json() as { serverId: string };
+    expect(await db.queryOne('SELECT team_id FROM machine_groups WHERE server_id = $1', [srvDel])).toBeNull();
+
+    // Another user cannot revoke issuer's stale link
+    const foreignRevoke = await app.request('/api/enroll/v2/ticket', {
+      method: 'DELETE',
+      headers: ticketHeaders(otherUser, otherAuth),
+      body: JSON.stringify({
+        version: 2,
+        os: 'linux',
+        arch: 'x64',
+        delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        ticketId: deletedLink.ticketId,
+      }),
+    });
+    expect(foreignRevoke.status).toBe(200);
+    expect(await foreignRevoke.json()).toEqual({ revoked: false });
+
+    // Issuer revokes deletedLink and demotedLink by ticketId -> leaves ungrouped and activeLink intact!
+    for (const staleId of [deletedLink.ticketId, demotedLink.ticketId]) {
+      const rev = await app.request('/api/enroll/v2/ticket', {
+        method: 'DELETE',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+          ticketId: staleId,
+        }),
+      });
+      expect(rev.status).toBe(200);
+      expect(await rev.json()).toEqual({ revoked: true });
+    }
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${deletedLink.ticket}` },
+    })).status).toBe(401);
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${demotedLink.ticket}` },
+    })).status).toBe(401);
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${ungrouped.ticket}` },
+    })).status).toBe(200);
+    expect((await app.request('/api/enroll/v2/download', {
+      headers: { authorization: `Bearer ${activeLink.ticket}` },
+    })).status).toBe(200);
   });
 });
