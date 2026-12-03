@@ -574,7 +574,12 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
       hookCredential: 'cred-swap-old',
       contextNamespace: { scope: 'user_private', userId: 'user-old' },
     };
-    getSessionMock.mockImplementation((name: string) => (name === 'deck_swap_w1' ? currentSession : undefined));
+    let onSwapSessionLookup: (() => void) | null = null;
+    getSessionMock.mockImplementation((name: string) => {
+      if (name !== 'deck_swap_w1') return undefined;
+      onSwapSessionLookup?.();
+      return currentSession;
+    });
     listSessionsMock.mockImplementation(() => [currentSession]);
 
     const invokedCallers: Array<{ sessionName: string | null; userId: string }> = [];
@@ -593,67 +598,131 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     });
     cleanups.push(() => closeHookServer(server).catch(() => {}));
 
-    const client = new Client({ name: 'swap-client', version: '1' });
-    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
-      requestInit: {
-        headers: {
-          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
-          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-swap-old',
-          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-swap-old',
-        },
-      },
-    });
-    cleanups.unshift(() => client.close().catch(() => {}));
-    await client.connect(transport);
-    const sid = transport.sessionId!;
-
-    // Helper: send POST whose headers validate against inst-old, then swap session before body completes.
-    const postAfterSwap = async (toolName: string, args: Record<string, unknown>, reqId: number) => {
-      const payload = JSON.stringify({
-        jsonrpc: '2.0',
-        id: reqId,
-        method: 'tools/call',
-        params: { name: toolName, arguments: args },
-      });
-      const splitAt = Math.floor(payload.length / 2);
-      return new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = http.request({
-          agent: false,
-          hostname: '127.0.0.1',
-          port,
-          path: MEMORY_MCP_HTTP_PATH,
-          method: 'POST',
+    const connectSwapClient = async (tag: string) => {
+      const cl = new Client({ name: `swap-client-${tag}`, version: '1' });
+      const tr = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
+        requestInit: {
           headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json, text/event-stream',
-            'Content-Length': String(Buffer.byteLength(payload)),
             [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
-            [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-swap-old',
-            [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-swap-old',
-            'mcp-session-id': sid,
+            [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: String(currentSession.sessionInstanceId),
+            [HOOK_SESSION_CREDENTIAL_HEADER]: String(currentSession.hookCredential),
           },
-        }, (res) => {
-          let body = '';
-          res.on('data', (chunk) => { body += chunk; });
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
-        });
-        req.on('error', reject);
-        req.write(payload.slice(0, splitAt));
-        setTimeout(() => {
-          currentSession = {
-            ...currentSession,
-            sessionInstanceId: 'inst-swap-new',
-            runtimeEpoch: 'epoch-swap-new',
-            hookCredential: 'cred-swap-new',
-            contextNamespace: { scope: 'user_private', userId: 'user-new' },
-          };
-          req.end(payload.slice(splitAt));
-        }, 25);
+        },
       });
+      cleanups.unshift(() => cl.close().catch(() => {}));
+      await cl.connect(tr);
+      return { cl, tr };
     };
 
+    // Shared helper: wait deterministically for server header validation (`getSession('deck_swap_w1')`
+    // on this exact POST) before replacing `currentSession` and finishing the request body.
+    const postAndSwapMidRequest = async (opts: {
+      sid: string;
+      instHeader: string;
+      credHeader: string;
+      reqId: number;
+      params: Record<string, unknown>;
+      replacement: Record<string, unknown>;
+    }): Promise<{ status: number; body: string }> => {
+      const payload = JSON.stringify({
+        jsonrpc: '2.0',
+        id: opts.reqId,
+        method: 'tools/call',
+        params: opts.params,
+      });
+      const splitAt = Math.floor(payload.length / 2);
+
+      let postArrived = false;
+      let headerLookupSeen = false;
+      let resolveReady!: () => void;
+      const readyToSwap = new Promise<void>((resolve) => { resolveReady = resolve; });
+      const checkReady = () => {
+        if (postArrived && headerLookupSeen) resolveReady();
+      };
+      const onServerRequest = (incoming: http.IncomingMessage) => {
+        if (
+          incoming.method === 'POST'
+          && incoming.url === MEMORY_MCP_HTTP_PATH
+          && incoming.headers['mcp-session-id'] === opts.sid
+        ) {
+          postArrived = true;
+          checkReady();
+        }
+      };
+
+      onSwapSessionLookup = () => {
+        headerLookupSeen = true;
+        checkReady();
+      };
+      server.on('request', onServerRequest);
+
+      let req: http.ClientRequest | undefined;
+      let settled = false;
+      try {
+        const responsePromise = new Promise<{ status: number; body: string }>((resolve, reject) => {
+          req = http.request({
+            agent: false,
+            hostname: '127.0.0.1',
+            port,
+            path: MEMORY_MCP_HTTP_PATH,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'application/json, text/event-stream',
+              'Content-Length': String(Buffer.byteLength(payload)),
+              [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
+              [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: opts.instHeader,
+              [HOOK_SESSION_CREDENTIAL_HEADER]: opts.credHeader,
+              'mcp-session-id': opts.sid,
+            },
+          }, (res) => {
+            let body = '';
+            res.on('data', (chunk) => { body += chunk; });
+            res.on('end', () => {
+              settled = true;
+              resolve({ status: res.statusCode ?? 0, body });
+            });
+          });
+          req.on('error', (err) => {
+            settled = true;
+            reject(err);
+          });
+          req.write(payload.slice(0, splitAt));
+        });
+
+        await Promise.race([readyToSwap, responsePromise]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (!settled) {
+          currentSession = {
+            ...currentSession,
+            ...opts.replacement,
+          };
+          req!.end(payload.slice(splitAt));
+        }
+        return await responsePromise;
+      } finally {
+        onSwapSessionLookup = null;
+        server.removeListener('request', onServerRequest);
+      }
+    };
+
+    const s1 = await connectSwapClient('1');
+    const sid = s1.tr.sessionId!;
+
     // Mid-POST replacement before search_memory tool execution runs: must close connection & never invoke replacement identity!
-    const swapRes1 = await postAfterSwap('search_memory', { query: 'hi' }, 50);
+    const swapRes1 = await postAndSwapMidRequest({
+      sid,
+      instHeader: 'inst-swap-old',
+      credHeader: 'cred-swap-old',
+      reqId: 50,
+      params: { name: 'search_memory', arguments: { query: 'hi' } },
+      replacement: {
+        sessionInstanceId: 'inst-swap-new',
+        runtimeEpoch: 'epoch-swap-new',
+        hookCredential: 'cred-swap-new',
+        contextNamespace: { scope: 'user_private', userId: 'user-new' },
+      },
+    });
     expect(swapRes1.body).not.toContain('user-new');
     expect(swapRes1.body === '' || swapRes1.body.includes('daemon_memory_worker_identity_unavailable')).toBe(true);
     expect(invokedCallers).toHaveLength(0);
@@ -675,132 +744,37 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     expect(followUp.status).toBe(404);
 
     // Repeat the same mid-POST replacement specifically against loopback-forwarded tool `session_model`.
-    const client2 = new Client({ name: 'swap-client-2', version: '1' });
-    const transport2 = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
-      requestInit: {
-        headers: {
-          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
-          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-swap-new',
-          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-swap-new',
-        },
+    const s2 = await connectSwapClient('2');
+    const swapRes2 = await postAndSwapMidRequest({
+      sid: s2.tr.sessionId!,
+      instHeader: 'inst-swap-new',
+      credHeader: 'cred-swap-new',
+      reqId: 52,
+      params: { name: 'session_model', arguments: {} },
+      replacement: {
+        sessionInstanceId: 'inst-swap-v3',
+        runtimeEpoch: 'epoch-swap-v3',
+        hookCredential: 'cred-swap-v3',
       },
-    });
-    cleanups.unshift(() => client2.close().catch(() => {}));
-    await client2.connect(transport2);
-    const sid2 = transport2.sessionId!;
-    const modelPayload = JSON.stringify({
-      jsonrpc: '2.0', id: 52, method: 'tools/call', params: { name: 'session_model', arguments: {} },
-    });
-    const split2 = Math.floor(modelPayload.length / 2);
-    const swapRes2 = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const req = http.request({
-        agent: false,
-        hostname: '127.0.0.1',
-        port,
-        path: MEMORY_MCP_HTTP_PATH,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json, text/event-stream',
-          'Content-Length': String(Buffer.byteLength(modelPayload)),
-          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
-          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-swap-new',
-          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-swap-new',
-          'mcp-session-id': sid2,
-        },
-      }, (res) => {
-        let body = '';
-        res.on('data', (chunk) => { body += chunk; });
-        res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
-      });
-      req.on('error', reject);
-      req.write(modelPayload.slice(0, split2));
-      setTimeout(() => {
-        currentSession = {
-          ...currentSession,
-          sessionInstanceId: 'inst-swap-v3',
-          runtimeEpoch: 'epoch-swap-v3',
-          hookCredential: 'cred-swap-v3',
-        };
-        req.end(modelPayload.slice(split2));
-      }, 25);
     });
     expect(swapRes2.body === '' || swapRes2.body.includes('daemon_memory_worker_identity_unavailable')).toBe(true);
     expect(listSessionModels).not.toHaveBeenCalled();
 
     // Repeat mid-POST replacement against direct registered tool `session_runtime_identity_get`
     // and against `mcp_tool_search` `fallbackCall`, verifying replacement `inst-swap-v4` is never leaked.
-    const connectNextSwap = async (tag: string) => {
-      const cl = new Client({ name: `swap-client-${tag}`, version: '1' });
-      const tr = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
-        requestInit: {
-          headers: {
-            [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
-            [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: String(currentSession.sessionInstanceId),
-            [HOOK_SESSION_CREDENTIAL_HEADER]: String(currentSession.hookCredential),
-          },
-        },
-      });
-      cleanups.unshift(() => cl.close().catch(() => {}));
-      await cl.connect(tr);
-      return { cl, tr };
-    };
-    const sendSwapPost = async (
-      sidTarget: string,
-      instHeader: string,
-      credHeader: string,
-      reqId: number,
-      params: Record<string, unknown>,
-      nextInst: string,
-      nextCred: string,
-    ) => {
-      const payload = JSON.stringify({ jsonrpc: '2.0', id: reqId, method: 'tools/call', params });
-      const split = Math.floor(payload.length / 2);
-      return new Promise<{ status: number; body: string }>((resolve, reject) => {
-        const req = http.request({
-          agent: false,
-          hostname: '127.0.0.1',
-          port,
-          path: MEMORY_MCP_HTTP_PATH,
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json, text/event-stream',
-            'Content-Length': String(Buffer.byteLength(payload)),
-            [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_swap_w1',
-            [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: instHeader,
-            [HOOK_SESSION_CREDENTIAL_HEADER]: credHeader,
-            'mcp-session-id': sidTarget,
-          },
-        }, (res) => {
-          let body = '';
-          res.on('data', (chunk) => { body += chunk; });
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
-        });
-        req.on('error', reject);
-        req.write(payload.slice(0, split));
-        setTimeout(() => {
-          currentSession = {
-            ...currentSession,
-            sessionInstanceId: nextInst,
-            runtimeEpoch: `epoch-${nextInst}`,
-            hookCredential: nextCred,
-          };
-          req.end(payload.slice(split));
-        }, 25);
-      });
-    };
-
-    const s3 = await connectNextSwap('direct');
-    const directRes = await sendSwapPost(
-      s3.tr.sessionId!,
-      'inst-swap-v3',
-      'cred-swap-v3',
-      53,
-      { name: 'session_runtime_identity_get', arguments: {} },
-      'inst-swap-v4',
-      'cred-swap-v4',
-    );
+    const s3 = await connectSwapClient('direct');
+    const directRes = await postAndSwapMidRequest({
+      sid: s3.tr.sessionId!,
+      instHeader: 'inst-swap-v3',
+      credHeader: 'cred-swap-v3',
+      reqId: 53,
+      params: { name: 'session_runtime_identity_get', arguments: {} },
+      replacement: {
+        sessionInstanceId: 'inst-swap-v4',
+        runtimeEpoch: 'epoch-inst-swap-v4',
+        hookCredential: 'cred-swap-v4',
+      },
+    });
     expect(directRes.body).not.toContain('inst-swap-v4');
     expect(directRes.body === '' || directRes.body.includes('daemon_memory_worker_identity_unavailable')).toBe(true);
     const directFollowUp = await rawHttpRequest({
@@ -817,16 +791,19 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     });
     expect(directFollowUp.status).toBe(404);
 
-    const s4 = await connectNextSwap('fallback');
-    const fallbackRes = await sendSwapPost(
-      s4.tr.sessionId!,
-      'inst-swap-v4',
-      'cred-swap-v4',
-      55,
-      { name: 'mcp_tool_search', arguments: { query: 'session_runtime_identity_get', fallbackCall: { name: 'session_runtime_identity_get', arguments: {} } } },
-      'inst-swap-v5',
-      'cred-swap-v5',
-    );
+    const s4 = await connectSwapClient('fallback');
+    const fallbackRes = await postAndSwapMidRequest({
+      sid: s4.tr.sessionId!,
+      instHeader: 'inst-swap-v4',
+      credHeader: 'cred-swap-v4',
+      reqId: 55,
+      params: { name: 'mcp_tool_search', arguments: { query: 'session_runtime_identity_get', fallbackCall: { name: 'session_runtime_identity_get', arguments: {} } } },
+      replacement: {
+        sessionInstanceId: 'inst-swap-v5',
+        runtimeEpoch: 'epoch-inst-swap-v5',
+        hookCredential: 'cred-swap-v5',
+      },
+    });
     expect(fallbackRes.body).not.toContain('inst-swap-v5');
     expect(fallbackRes.body === '' || fallbackRes.body.includes('daemon_memory_worker_identity_unavailable')).toBe(true);
   });
