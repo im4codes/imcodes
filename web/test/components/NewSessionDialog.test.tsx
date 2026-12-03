@@ -2795,4 +2795,64 @@ describe('NewSessionDialog', () => {
     expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
     expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
   });
+
+  it('warns and blocks codex/codex-sdk when an OpenAI Compatible (wireApi=chat) preset is selected while allowing openai_responses', async () => {
+    const ws = makeWs();
+    render(<NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />);
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: listReq.requestId,
+      presets: [
+        {
+          name: 'ChatPreset',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: { OPENAI_BASE_URL: 'https://chat.example.com/v1', OPENAI_MODEL: 'deepseek-chat' },
+        },
+        {
+          name: 'RespPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: { OPENAI_BASE_URL: 'https://resp.example.com/v1', OPENAI_MODEL: 'gpt-5.4' },
+        },
+      ],
+    }));
+
+    const selectAgent = (type: string) => {
+      fireEvent.click(document.querySelector(`[data-agent-type="${type}"]`) as HTMLButtonElement);
+    };
+
+    selectAgent('codex-sdk');
+    await waitFor(() => expect(screen.getByText('ChatPreset (deepseek-chat)')).toBeDefined());
+    const presetSelect = (screen.getByText('ChatPreset (deepseek-chat)').closest('select')) as HTMLSelectElement;
+    fireEvent.input(presetSelect, { target: { value: 'ChatPreset' } });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('codexChatIncompatible');
+    });
+    const startBtn = screen.getByRole('button', { name: 'start' }) as HTMLButtonElement;
+    expect(startBtn.disabled).toBe(true);
+
+    // Switching to OpenAI Responses preset clears incompatibility notice & re-enables start
+    fireEvent.input(presetSelect, { target: { value: 'RespPreset' } });
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+    expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Also blocks process codex with ChatPreset, while allowing claude-code-sdk with ChatPreset
+    fireEvent.input(presetSelect, { target: { value: 'ChatPreset' } });
+    selectAgent('codex');
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('codexChatIncompatible');
+      expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    selectAgent('claude-code-sdk');
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+  });
 });

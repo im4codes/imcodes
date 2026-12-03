@@ -81,6 +81,9 @@ export interface CcPreset {
   wireApi?: CcPresetWireApi;
   httpHeaders?: Record<string, string>;
   modelCatalogUrl?: string;
+  reviewModel?: string;
+  disableResponseStorage?: boolean;
+  requiresOpenaiAuth?: boolean;
   availableModels?: CcPresetModelInfo[];
   defaultModel?: string;
   lastDiscoveredAt?: number;
@@ -102,17 +105,26 @@ const FORBIDDEN_CC_PRESET_HEADERS = new Set([
 const VALID_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const UNSAFE_HTTP_HEADER_VALUE_RE = /[\r\n\0]/;
 
-export function validateHttpHeaderEntry(name: string, value: string): string | null {
-  const trimmedName = name.trim();
-  if (!trimmedName) return 'HTTP header name cannot be empty';
-  if (!VALID_HTTP_HEADER_NAME_RE.test(trimmedName)) {
-    return `Invalid HTTP header name "${trimmedName}"`;
+export type HttpHeaderValidationErrorCode =
+  | 'empty_header_name'
+  | 'invalid_header_name'
+  | 'forbidden_header'
+  | 'invalid_header_value';
+
+/**
+ * Validates raw HTTP header name & value WITHOUT trimming the header name first so
+ * leading/trailing whitespace or control characters in header names are always rejected.
+ */
+export function validateHttpHeaderEntry(name: string, value: string): HttpHeaderValidationErrorCode | null {
+  if (!name || !name.trim()) return 'empty_header_name';
+  if (!VALID_HTTP_HEADER_NAME_RE.test(name)) {
+    return 'invalid_header_name';
   }
-  if (FORBIDDEN_CC_PRESET_HEADERS.has(trimmedName.toLowerCase())) {
-    return `Forbidden HTTP header "${trimmedName.toLowerCase()}"`;
+  if (FORBIDDEN_CC_PRESET_HEADERS.has(name.toLowerCase())) {
+    return 'forbidden_header';
   }
   if (UNSAFE_HTTP_HEADER_VALUE_RE.test(value)) {
-    return `HTTP header "${trimmedName}" value contains forbidden control characters`;
+    return 'invalid_header_value';
   }
   return null;
 }
@@ -123,16 +135,15 @@ export function sanitizeCcPresetHttpHeaders(raw: unknown): Record<string, string
   const seenLower = new Set<string>();
   for (const [rawKey, rawVal] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof rawVal !== 'string') continue;
-    const key = rawKey.trim();
-    if (!key || validateHttpHeaderEntry(key, rawVal) !== null) continue;
-    const lower = key.toLowerCase();
+    if (validateHttpHeaderEntry(rawKey, rawVal) !== null) continue;
+    const lower = rawKey.toLowerCase();
     if (seenLower.has(lower)) {
       for (const existingKey of Object.keys(out)) {
         if (existingKey.toLowerCase() === lower) delete out[existingKey];
       }
     }
     seenLower.add(lower);
-    out[key] = rawVal.trim();
+    out[rawKey] = rawVal.trim();
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
@@ -147,6 +158,77 @@ export function normalizeCcPresetModelCatalogUrl(raw: unknown): string | undefin
     return trimmed;
   } catch {
     return undefined;
+  }
+}
+
+export function hasCcPresetDiscoveryEndpoint(
+  baseUrl: string | undefined,
+  modelCatalogUrl: string | undefined,
+): boolean {
+  return Boolean(baseUrl?.trim() || normalizeCcPresetModelCatalogUrl(modelCatalogUrl));
+}
+
+export function hasCcPresetDiscoveryCredentials(
+  apiKey: string | undefined,
+  httpHeaders?: Record<string, string> | ReadonlyArray<{ key: string; value: string }>,
+): boolean {
+  if (apiKey?.trim()) return true;
+  if (!httpHeaders) return false;
+  const entries = Array.isArray(httpHeaders)
+    ? httpHeaders.map((row) => [row.key, row.value] as const)
+    : Object.entries(httpHeaders);
+  return entries.some(([k, v]) => (
+    typeof v === 'string'
+    && v.trim().length > 0
+    && validateHttpHeaderEntry(k, v) === null
+    && (k.toLowerCase() === 'authorization' || k.toLowerCase() === 'x-api-key')
+  ));
+}
+
+/**
+ * Strips protocol request endpoint suffixes (`/chat/completions`, `/responses`,
+ * `/v1/messages`, `/messages`) while preserving user path prefixes and `/v1`.
+ */
+export function normalizeCcPresetBaseUrlForProtocol(
+  rawBaseUrl: string,
+  protocol: CcPresetProtocol,
+): string {
+  const trimmed = rawBaseUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const lowerPath = cleanPath.toLowerCase();
+    let strippedPath = cleanPath;
+    if (protocol === 'openai_compatible' && lowerPath.endsWith('/chat/completions')) {
+      strippedPath = cleanPath.slice(0, -'/chat/completions'.length);
+    } else if (protocol === 'openai_responses' && lowerPath.endsWith('/responses')) {
+      strippedPath = cleanPath.slice(0, -'/responses'.length);
+    } else if (protocol === 'anthropic') {
+      if (lowerPath.endsWith('/v1/messages')) {
+        strippedPath = cleanPath.slice(0, -'/v1/messages'.length);
+      } else if (lowerPath.endsWith('/messages')) {
+        strippedPath = cleanPath.slice(0, -'/messages'.length);
+      }
+    }
+    if (strippedPath !== cleanPath) {
+      parsed.pathname = strippedPath || '/';
+      return parsed.toString().replace(/\/+$/, '');
+    }
+    return trimmed;
+  } catch {
+    const lower = trimmed.toLowerCase();
+    if (protocol === 'openai_compatible' && lower.endsWith('/chat/completions')) {
+      return trimmed.slice(0, -'/chat/completions'.length).replace(/\/+$/, '');
+    }
+    if (protocol === 'openai_responses' && lower.endsWith('/responses')) {
+      return trimmed.slice(0, -'/responses'.length).replace(/\/+$/, '');
+    }
+    if (protocol === 'anthropic') {
+      if (lower.endsWith('/v1/messages')) return trimmed.slice(0, -'/v1/messages'.length).replace(/\/+$/, '');
+      if (lower.endsWith('/messages')) return trimmed.slice(0, -'/messages'.length).replace(/\/+$/, '');
+    }
+    return trimmed;
   }
 }
 
@@ -200,6 +282,12 @@ export function inferCcPresetProtocol(
 ): CcPresetProtocol {
   if (inferCcPresetAuthType(preset) === 'anthropic') return 'anthropic';
   return preset.wireApi === 'responses' ? 'openai_responses' : 'openai_compatible';
+}
+
+export function isCodexCompatibleCcPreset(
+  preset: Pick<CcPreset, 'env'> & Partial<Pick<CcPreset, 'authType' | 'wireApi'>>,
+): boolean {
+  return !(inferCcPresetAuthType(preset) === 'openai' && preset.wireApi === 'chat');
 }
 
 export function piAiApiForCcPresetAuthType(

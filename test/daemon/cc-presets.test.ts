@@ -1034,7 +1034,7 @@ describe('cc presets', () => {
       ], after1.version);
 
       rejectFetch(new Error('old token unauthorized'));
-      await expect(discoverAnthropic).rejects.toThrow('old token unauthorized');
+      await expect(discoverAnthropic).rejects.toThrow('Model discovery request failed');
 
       const after2 = await loadPresetsWithVersion();
       const dualAnth = after2.presets.find((p) => p.name === 'DualAnthropic')!;
@@ -1182,12 +1182,16 @@ describe('cc presets', () => {
       expect(loaded?.modelCatalogUrl).toBe('https://relay.example.com/catalog/models');
     });
 
-    it('forwards wireApi, httpHeaders, and modelCatalogUrl to Codex transport and Pi/DSH routes without leaking secrets', async () => {
+    it('rejects wireApi=chat on Codex, forwards Codex fields & Responses protocol, and strips protocol endpoint suffixes without leaking secrets', async () => {
       const {
+        CodexUnsupportedPresetProtocolError,
         savePresets,
+        resolvePresetEnv,
         getCodexPresetTransportConfig,
         getDshPresetTransportConfig,
         getPiPresetTransportConfig,
+        getKimiPresetTransportConfig,
+        getHermesPresetTransportConfig,
       } = await import('../../src/daemon/cc-presets.js');
 
       await savePresets([
@@ -1198,7 +1202,7 @@ describe('cc presets', () => {
           modelCatalogUrl: 'https://chat.example.com/catalog/models',
           httpHeaders: { 'X-Relay-Header': 'secret-hdr-val' },
           env: {
-            OPENAI_BASE_URL: 'https://chat.example.com/v1',
+            OPENAI_BASE_URL: 'https://chat.example.com/v1/chat/completions',
             OPENAI_API_KEY: 'sk-chat-secret',
             OPENAI_MODEL: 'gpt-chat-1',
           },
@@ -1207,26 +1211,29 @@ describe('cc presets', () => {
           name: 'codex-responses-relay',
           authType: 'openai',
           wireApi: 'responses',
+          reviewModel: 'gpt-5.4-mini',
+          disableResponseStorage: true,
+          requiresOpenaiAuth: true,
           httpHeaders: { 'X-Resp-Header': 'resp-val' },
           env: {
-            OPENAI_BASE_URL: 'https://resp.example.com/v1',
+            OPENAI_BASE_URL: 'https://resp.example.com/v1/responses',
             OPENAI_API_KEY: 'sk-resp-secret',
             OPENAI_MODEL: 'gpt-5.4',
           },
         },
       ]);
 
-      const chatCodex = await getCodexPresetTransportConfig('codex-chat-relay');
-      expect(chatCodex.codexModelProvider).toEqual({
-        providerId: 'codex-chat-relay',
-        baseUrl: 'https://chat.example.com/v1',
-        apiKey: 'sk-chat-secret',
-        wireApi: 'chat',
-        httpHeaders: { 'X-Relay-Header': 'secret-hdr-val' },
-        modelCatalogUrl: 'https://chat.example.com/catalog/models',
-      });
-      expect(chatCodex.systemPrompt).not.toContain('secret-hdr-val');
-      expect(chatCodex.systemPrompt).not.toContain('sk-chat-secret');
+      await expect(getCodexPresetTransportConfig('codex-chat-relay')).rejects.toThrow(CodexUnsupportedPresetProtocolError);
+
+      const chatEnv = await resolvePresetEnv('codex-chat-relay');
+      expect(chatEnv.OPENAI_BASE_URL).toBe('https://chat.example.com/v1');
+      const dshChat = await getDshPresetTransportConfig('codex-chat-relay');
+      expect(dshChat.llm?.baseUrl).toBe('https://chat.example.com/v1');
+      expect(dshChat.llm?.wireApi).toBe('chat');
+      const kimiChat = await getKimiPresetTransportConfig('codex-chat-relay');
+      expect(kimiChat.kimiLlm?.baseUrl).toBe('https://chat.example.com/v1');
+      const hermesChat = await getHermesPresetTransportConfig('codex-chat-relay');
+      expect(hermesChat.hermesPreset?.baseUrl).toBe('https://chat.example.com/v1');
 
       const respCodex = await getCodexPresetTransportConfig('codex-responses-relay');
       expect(respCodex.codexModelProvider).toEqual({
@@ -1235,12 +1242,59 @@ describe('cc presets', () => {
         apiKey: 'sk-resp-secret',
         wireApi: 'responses',
         httpHeaders: { 'X-Resp-Header': 'resp-val' },
+        reviewModel: 'gpt-5.4-mini',
+        disableResponseStorage: true,
+        requiresOpenaiAuth: true,
       });
+      expect(respCodex.systemPrompt).not.toContain('resp-val');
+      expect(respCodex.systemPrompt).not.toContain('sk-resp-secret');
 
       const dshResp = await getDshPresetTransportConfig('codex-responses-relay');
       expect(dshResp.llm?.wireApi).toBe('responses');
+      expect(dshResp.llm?.baseUrl).toBe('https://resp.example.com/v1');
       const piResp = await getPiPresetTransportConfig('codex-responses-relay');
       expect(piResp.piLlm?.wireApi).toBe('responses');
+    });
+
+    it('supports header-only auth & modelCatalogUrl discovery and sanitizes upstream statusText / fetch errors', async () => {
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ data: [{ id: 'header-only-model' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 502,
+          statusText: 'Bad Gateway sk-upstream-leak https://internal.secret/v1',
+        })
+        .mockRejectedValueOnce(new TypeError('fetch failed: Bearer sk-network-leak https://secret.gateway'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { savePresets, discoverPresetModels, refreshPresetModels, getPreset } = await import('../../src/daemon/cc-presets.js');
+      await savePresets([
+        {
+          name: 'header-only-catalog',
+          authType: 'openai',
+          wireApi: 'responses',
+          modelCatalogUrl: 'https://catalog.example.com/models',
+          httpHeaders: { 'x-api-key': 'hdr-secret-key' },
+          env: {},
+        },
+      ]);
+
+      const preset = await getPreset('header-only-catalog');
+      const discovered = await discoverPresetModels(preset!);
+      expect(discovered.availableModels).toEqual([{ id: 'header-only-model' }]);
+
+      await expect(refreshPresetModels('header-only-catalog')).rejects.toThrow('HTTP 502 Bad Gateway');
+      const afterHttpErr = await getPreset('header-only-catalog');
+      expect(afterHttpErr?.modelDiscoveryError).toBe('HTTP 502 Bad Gateway');
+      expect(afterHttpErr?.modelDiscoveryError).not.toContain('sk-upstream-leak');
+
+      await expect(refreshPresetModels('header-only-catalog')).rejects.toThrow('Model discovery request failed');
+      const afterNetErr = await getPreset('header-only-catalog');
+      expect(afterNetErr?.modelDiscoveryError).toBe('Model discovery request failed');
+      expect(afterNetErr?.modelDiscoveryError).not.toContain('sk-network-leak');
     });
 
     it('prioritizes modelCatalogUrl and attaches custom httpHeaders during discoverPresetModels without clobbering Authorization', async () => {

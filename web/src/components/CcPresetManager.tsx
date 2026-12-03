@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   getCcPresetEffectiveModel,
+  hasCcPresetDiscoveryCredentials,
+  hasCcPresetDiscoveryEndpoint,
   normalizeCcPresetName,
   type CcPreset,
   type CcPresetProtocol,
 } from '@shared/cc-presets.js';
-import { parseProviderConfigImport } from '@shared/provider-config-import.js';
+import { parseProviderConfigImport, ProviderConfigImportError } from '@shared/provider-config-import.js';
 import {
   CC_PRESET_ERR_CONFLICT,
   CC_PRESET_ERR_DISCOVER_FAILED,
@@ -54,6 +56,14 @@ function formatPresetError(t: (key: string) => string, raw: string): string {
   if (raw === CC_PRESET_ERR_TIMEOUT) return t('ccPreset.timeoutError');
   if (raw === CC_PRESET_ERR_SAVE_FAILED) return t('ccPreset.saveFailed');
   if (raw === CC_PRESET_ERR_DISCOVER_FAILED) return t('ccPreset.discoverFailed');
+  if (
+    raw === 'ccPreset.errorHeaderMissingName'
+    || raw === 'ccPreset.errorHeaderName'
+    || raw === 'ccPreset.errorHeaderForbidden'
+    || raw === 'ccPreset.errorHeaderValue'
+  ) {
+    return t(raw);
+  }
   return raw;
 }
 
@@ -197,7 +207,12 @@ export function CcPresetEditorPanel({
       onClearError();
       return true;
     } catch (err) {
-      onError(err instanceof Error && err.message ? err.message : t('new_session.api_provider_import_error'));
+      if (err instanceof ProviderConfigImportError) {
+        const msg = t(`ccPreset.importError.${err.code}`);
+        onError(err.line ? `${msg} (L${err.line})` : msg);
+      } else {
+        onError(t('new_session.api_provider_import_error'));
+      }
       return false;
     }
   };
@@ -238,6 +253,11 @@ export function CcPresetEditorPanel({
   };
 
   const handleDiscover = async () => {
+    const headerErr = validateDraftHttpHeaders(draft.httpHeaders);
+    if (headerErr) {
+      onError(headerErr);
+      return;
+    }
     const sentPresetKey = normalizeCcPresetName(draft.name);
     const sentModel = draft.model;
     const preset = buildCcPresetFromDraft(draft);
@@ -273,6 +293,15 @@ export function CcPresetEditorPanel({
   const activeProtocol: CcPresetProtocol = isOpenAi
     ? (draft.wireApi === 'responses' ? 'openai_responses' : 'openai_compatible')
     : 'anthropic';
+  const showCodexOptions = activeProtocol === 'openai_responses'
+    || Boolean(draft.reviewModel?.trim())
+    || typeof draft.disableResponseStorage === 'boolean'
+    || typeof draft.requiresOpenaiAuth === 'boolean';
+  const canDiscover = Boolean(
+    draft.name.trim()
+    && hasCcPresetDiscoveryEndpoint(draft.baseUrl, draft.modelCatalogUrl)
+    && hasCcPresetDiscoveryCredentials(draft.token, draft.httpHeaders),
+  );
   const headerRows = draft.httpHeaders ?? [];
   const normalizedDraftName = draft.name.trim() ? normalizeCcPresetName(draft.name) : '';
 
@@ -489,7 +518,7 @@ export function CcPresetEditorPanel({
                 <button
                   type="button"
                   class="cc-preset-env-remove-btn"
-                  aria-label="Remove HTTP header"
+                  aria-label={t('ccPreset.removeHttpHeaderAria')}
                   onClick={() => setField('httpHeaders', headerRows.filter((_, j) => j !== idx))}
                 >
                   ×
@@ -499,6 +528,57 @@ export function CcPresetEditorPanel({
           </div>
         )}
       </div>
+
+      {showCodexOptions && (
+        <>
+          <div class="cc-preset-field">
+            <div class="cc-preset-field-label">
+              <span>{t('ccPreset.reviewModelLabel')}</span>
+            </div>
+            <input
+              class="cc-preset-input"
+              type="text"
+              placeholder={t('ccPreset.reviewModelPlaceholder')}
+              value={draft.reviewModel ?? ''}
+              onInput={(e) => setField('reviewModel', (e.target as HTMLInputElement).value)}
+            />
+          </div>
+          <div class="cc-preset-field-row-2col">
+            <div class="cc-preset-field">
+              <div class="cc-preset-field-label">{t('ccPreset.disableResponseStorageLabel')}</div>
+              <select
+                class="cc-preset-select"
+                aria-label={t('ccPreset.disableResponseStorageLabel')}
+                value={draft.disableResponseStorage === undefined ? '' : String(draft.disableResponseStorage)}
+                onChange={(e) => {
+                  const val = (e.target as HTMLSelectElement).value;
+                  setField('disableResponseStorage', val === '' ? undefined : val === 'true');
+                }}
+              >
+                <option value="">{t('ccPreset.booleanUnset')}</option>
+                <option value="true">{t('ccPreset.booleanTrue')}</option>
+                <option value="false">{t('ccPreset.booleanFalse')}</option>
+              </select>
+            </div>
+            <div class="cc-preset-field">
+              <div class="cc-preset-field-label">{t('ccPreset.requiresOpenaiAuthLabel')}</div>
+              <select
+                class="cc-preset-select"
+                aria-label={t('ccPreset.requiresOpenaiAuthLabel')}
+                value={draft.requiresOpenaiAuth === undefined ? '' : String(draft.requiresOpenaiAuth)}
+                onChange={(e) => {
+                  const val = (e.target as HTMLSelectElement).value;
+                  setField('requiresOpenaiAuth', val === '' ? undefined : val === 'true');
+                }}
+              >
+                <option value="">{t('ccPreset.booleanUnset')}</option>
+                <option value="true">{t('ccPreset.booleanTrue')}</option>
+                <option value="false">{t('ccPreset.booleanFalse')}</option>
+              </select>
+            </div>
+          </div>
+        </>
+      )}
 
       <div class="cc-preset-env-section">
         <div class="cc-preset-env-header">
@@ -590,7 +670,7 @@ export function CcPresetEditorPanel({
         <button
           type="button"
           class="cc-preset-btn cc-preset-btn-discover"
-          disabled={saving || discovering || !draft.name.trim() || !draft.baseUrl.trim() || !draft.token.trim()}
+          disabled={saving || discovering || !canDiscover}
           onClick={() => { void handleDiscover(); }}
         >
           {discovering ? t('ccPreset.discoveringModels') : t('ccPreset.discoverModels')}

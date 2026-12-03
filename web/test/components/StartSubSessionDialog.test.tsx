@@ -2042,4 +2042,59 @@ describe('StartSubSessionDialog shell and script choices', () => {
     expect(document.querySelector('[data-agent-type="claude-code"]')).toBeNull();
     expect(document.querySelector('[data-agent-type="codex"]')).toBeNull();
   });
+
+  it('warns and disables Launch on codex/codex-sdk sub-session when selected preset uses wireApi=chat', async () => {
+    const ws = makeWs();
+    const onStart = vi.fn();
+    render(
+      <StartSubSessionDialog
+        ws={ws as any}
+        defaultCwd="/tmp"
+        isProviderConnected={() => false}
+        getRemoteSessions={() => []}
+        refreshSessions={vi.fn()}
+        onStart={onStart}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === 'cc.presets.list').at(-1)![0];
+    act(() => ws.emit({
+      type: 'cc.presets.list_response',
+      requestId: listReq.requestId,
+      presets: [
+        {
+          name: 'ChatSubPreset',
+          authType: 'openai',
+          wireApi: 'chat',
+          env: { OPENAI_BASE_URL: 'https://chat.example.com/v1', OPENAI_MODEL: 'deepseek-chat' },
+        },
+        {
+          name: 'RespSubPreset',
+          authType: 'openai',
+          wireApi: 'responses',
+          env: { OPENAI_BASE_URL: 'https://resp.example.com/v1', OPENAI_MODEL: 'gpt-5.4' },
+        },
+      ],
+    }));
+
+    fireEvent.click(document.querySelector('[data-agent-type="codex-sdk"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByText('ChatSubPreset (deepseek-chat)')).toBeDefined());
+    const presetSelect = screen.getByText('ChatSubPreset (deepseek-chat)').closest('select') as HTMLSelectElement;
+    fireEvent.input(presetSelect, { target: { value: 'ChatSubPreset' } });
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('codexChatIncompatible');
+    });
+    const launchBtn = screen.getByRole('button', { name: 'Launch' }) as HTMLButtonElement;
+    expect(launchBtn.disabled).toBe(true);
+    fireEvent.click(launchBtn);
+    expect(onStart).not.toHaveBeenCalled();
+
+    fireEvent.input(presetSelect, { target: { value: 'RespSubPreset' } });
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+    expect((screen.getByRole('button', { name: 'Launch' }) as HTMLButtonElement).disabled).toBe(false);
+  });
 });

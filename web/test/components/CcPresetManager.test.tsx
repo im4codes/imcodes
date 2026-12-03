@@ -574,4 +574,87 @@ http_headers = { "X-Relay-Client" = "imcodes" }
     });
     expect(screen.getByTestId('cc-preset-import-panel')).toBeDefined();
   });
+
+  it('validates raw headers on Discover before saving, supports header-only + catalogUrl discovery, renders Codex fields, and localizes remove aria + import errors safely', async () => {
+    const ws = makeWs(true);
+    const { container } = render(<CcPresetManagerDialog ws={ws} onClose={() => {}} />);
+    const listCall = ws.send.mock.calls.find((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST)![0];
+    act(() => {
+      ws.emit({ type: CC_PRESET_MSG.LIST_RESPONSE, requestId: listCall.requestId, presets: [], version: 'v1' });
+    });
+
+    // Import TOML with review_model, disable_response_storage, requires_openai_auth, /responses suffix, and catalog URL + header auth
+    fireEvent.click(screen.getByRole('button', { name: 'new_session.api_provider_import_json' }));
+    const importTextarea = screen.getByTestId('cc-preset-import-textarea') as HTMLTextAreaElement;
+    fireEvent.input(importTextarea, {
+      target: {
+        value: `
+model_provider = "CodexRelay"
+model = "gpt-5.4"
+review_model = "gpt-5.4-mini"
+disable_response_storage = true
+
+[model_providers.CodexRelay]
+name = "CodexRelay"
+base_url = "https://codex.example.com/v1/responses"
+model_catalog_url = "https://codex.example.com/catalog/models"
+wire_api = "responses"
+requires_openai_auth = false
+http_headers = { "x-api-key" = "hdr-auth-secret" }
+`,
+      },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.importParseButton' }));
+
+    // Localized remove header button aria-label
+    expect(screen.getByRole('button', { name: 'ccPreset.removeHttpHeaderAria' })).toBeDefined();
+    // Codex options populated without inflating .cc-preset-env-key count
+    expect(container.querySelectorAll('.cc-preset-env-key')).toHaveLength(3);
+    expect((screen.getByPlaceholderText('ccPreset.reviewModelPlaceholder') as HTMLInputElement).value).toBe('gpt-5.4-mini');
+    expect((screen.getByLabelText('ccPreset.disableResponseStorageLabel') as HTMLSelectElement).value).toBe('true');
+    expect((screen.getByLabelText('ccPreset.requiresOpenaiAuthLabel') as HTMLSelectElement).value).toBe('false');
+
+    // Discover button is enabled even with empty API key because modelCatalogUrl + x-api-key header are present
+    const discoverBtn = screen.getByRole('button', { name: 'ccPreset.discoverModels' }) as HTMLButtonElement;
+    expect(discoverBtn.disabled).toBe(false);
+
+    // Leading space in header name must fail Discover BEFORE sending SAVE or DISCOVER_MODELS
+    const headerKeyInput = screen.getByPlaceholderText('ccPreset.httpHeaderKeyPlaceholder') as HTMLInputElement;
+    fireEvent.input(headerKeyInput, { target: { value: ' x-api-key' } });
+    fireEvent.click(discoverBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('ccPreset.errorHeaderName');
+    });
+    expect(ws.send.mock.calls.some((call: any[]) => call[0]?.type === CC_PRESET_MSG.SAVE)).toBe(false);
+    expect(ws.send.mock.calls.some((call: any[]) => call[0]?.type === CC_PRESET_MSG.DISCOVER_MODELS)).toBe(false);
+
+    // Fix header name -> Save persists normalized baseUrl + Codex fields + headers
+    fireEvent.input(headerKeyInput, { target: { value: 'x-api-key' } });
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.savePresetButton' }));
+    const saveCall = ws.send.mock.calls.find((call: any[]) => call[0]?.type === CC_PRESET_MSG.SAVE)![0];
+    expect(saveCall.presets[0]).toMatchObject({
+      name: 'CodexRelay',
+      wireApi: 'responses',
+      reviewModel: 'gpt-5.4-mini',
+      disableResponseStorage: true,
+      requiresOpenaiAuth: false,
+      httpHeaders: { 'x-api-key': 'hdr-auth-secret' },
+      env: expect.objectContaining({
+        OPENAI_BASE_URL: 'https://codex.example.com/v1',
+      }),
+    });
+
+    // Invalid TOML import shows translated error code without raw input / secret echoing
+    fireEvent.click(screen.getByRole('button', { name: 'new_session.api_provider_import_json' }));
+    fireEvent.input(screen.getByTestId('cc-preset-import-textarea'), {
+      target: { value: '[model_providers.broken\nexperimental_bearer_token = "sk-leak-check-123"' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'ccPreset.importParseButton' }));
+    await waitFor(() => {
+      const alertText = screen.getByRole('alert').textContent ?? '';
+      expect(alertText).toBe('ccPreset.importError.unterminated_toml (L1)');
+      expect(alertText).not.toContain('sk-leak-check-123');
+      expect(alertText).not.toContain('broken');
+    });
+  });
 });

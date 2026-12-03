@@ -5361,9 +5361,24 @@ describe('CodexSdkProvider', () => {
     });
   });
 
-  it('forwards custom wireApi, httpHeaders, and modelCatalogUrl into model_providers config on thread/start', async () => {
+  it('forwards Codex provider options on thread/start and rejects explicit wireApi=chat before session creation', async () => {
     const provider = createCodexProvider();
     await provider.connect({ binaryPath: 'codex' });
+    await expect(
+      provider.createSession({
+        sessionKey: 'route-invalid-chat',
+        cwd: '/tmp/project',
+        agentId: 'gpt-chat',
+        settings: {
+          codexModelProvider: {
+            providerId: 'my_chat_relay',
+            baseUrl: 'https://relay.example.com/v1',
+            wireApi: 'chat',
+          },
+        },
+      }),
+    ).rejects.toThrow(/OpenAI Responses/i);
+
     await provider.createSession({
       sessionKey: 'route-custom-headers',
       cwd: '/tmp/project',
@@ -5373,9 +5388,12 @@ describe('CodexSdkProvider', () => {
           providerId: 'my_relay',
           baseUrl: 'https://relay.example.com/v1',
           apiKey: 'sk-relay',
-          wireApi: 'chat',
+          wireApi: 'responses',
           httpHeaders: { 'X-Custom-Relay': 'enabled' },
           modelCatalogUrl: 'https://relay.example.com/models',
+          reviewModel: 'gpt-5.4-mini',
+          disableResponseStorage: true,
+          requiresOpenaiAuth: true,
         },
       },
     });
@@ -5383,13 +5401,16 @@ describe('CodexSdkProvider', () => {
     const child = childProcessMock.children[0];
     const threadStartReq = child.requests.find((req) => req.method === 'thread/start');
     expect(threadStartReq?.params?.modelProvider).toBe('my_relay');
+    expect(threadStartReq?.params?.config?.review_model).toBe('gpt-5.4-mini');
+    expect(threadStartReq?.params?.config?.disable_response_storage).toBe(true);
     expect(threadStartReq?.params?.config?.model_providers?.my_relay).toEqual({
       name: 'my_relay',
       base_url: 'https://relay.example.com/v1',
       experimental_bearer_token: 'sk-relay',
-      wire_api: 'chat',
+      wire_api: 'responses',
       http_headers: { 'X-Custom-Relay': 'enabled' },
       model_catalog_url: 'https://relay.example.com/models',
+      requires_openai_auth: true,
     });
   });
 

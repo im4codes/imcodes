@@ -20,6 +20,7 @@ import {
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   getCcPresetAvailableModelIds,
   getCcPresetEffectiveModel,
+  isCodexCompatibleCcPreset,
   normalizeCcPresetName,
 } from '@shared/cc-presets.js';
 import {
@@ -345,12 +346,16 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
     ? Math.min(MAX_SUB_SESSION_LAUNCH_COUNT, Math.max(1, parseInt(countInput, 10) || 1))
     : 1;
 
+  const selectedPresetObj = ccPresets.find((p) => p.name === ccPreset);
+  const isCodexPresetIncompatible = Boolean(
+    (type === 'codex' || type === 'codex-sdk') && selectedPresetObj && !isCodexCompatibleCcPreset(selectedPresetObj),
+  );
   const canStartType = isSessionAgentTypeSelectable(type)
     && (!allowedAgentTypeSet || allowedAgentTypeSet.has(type))
     && (!customProviderSdk || isCustomProviderTransportSdk(type));
   const incognitoBlocked = incognito && (!canIncognito || !supportsSessionIncognito(type));
   const handleStart = () => {
-    if (!canStartType || incognitoBlocked) return;
+    if (!canStartType || incognitoBlocked || isCodexPresetIncompatible) return;
     const desc = description.trim() || undefined;
     if (customProviderSdk && !ccPreset) {
       setPresetError(t('new_session.custom_provider_preset_required'));
@@ -851,6 +856,11 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
                 ) : !showPresetEditor && (
                   <div style={{ fontSize: 11, color: '#475569' }}>{t('new_session.api_provider_default')}</div>
                 )}
+                {isCodexPresetIncompatible && (
+                  <div role="alert" class="cc-preset-alert" style={{ marginTop: 8 }}>
+                    {t('ccPreset.codexChatIncompatible')}
+                  </div>
+                )}
               </div>
 
               {showPresetEditor && (
@@ -1057,7 +1067,7 @@ export function StartSubSessionDialog({ ws, serverId, defaultCwd, allowedAgentTy
 
         <div class="dialog-footer">
           <button class="btn btn-secondary" onClick={onClose}>Cancel</button>
-          <button class={`btn btn-primary${incognito ? ' incognito-launch-btn' : ''}`} onClick={handleStart} disabled={!canStartType || incognitoBlocked}>Launch</button>
+          <button class={`btn btn-primary${incognito ? ' incognito-launch-btn' : ''}`} onClick={handleStart} disabled={!canStartType || incognitoBlocked || isCodexPresetIncompatible}>Launch</button>
         </div>
       </div>
     </div>

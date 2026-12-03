@@ -14,7 +14,12 @@ import { dirname, join } from 'node:path';
 import {
   getCcPresetAvailableModelIds,
   getCcPresetEffectiveModel,
+  hasCcPresetDiscoveryCredentials,
+  hasCcPresetDiscoveryEndpoint,
   inferCcPresetAuthType,
+  inferCcPresetProtocol,
+  isCodexCompatibleCcPreset,
+  normalizeCcPresetBaseUrlForProtocol,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
   normalizeCcPresetModelCatalogUrl,
@@ -60,6 +65,90 @@ export class CcPresetDiscoveryStaleError extends Error {
   }
 }
 
+export class CodexUnsupportedPresetProtocolError extends Error {
+  readonly code = 'CODEX_UNSUPPORTED_PRESET_PROTOCOL';
+  constructor(presetName: string) {
+    super(`Preset "${presetName}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
+    this.name = 'CodexUnsupportedPresetProtocolError';
+  }
+}
+
+const SAFE_HTTP_STATUS_LABELS: Record<number, string> = {
+  400: 'Bad Request',
+  401: 'Unauthorized',
+  403: 'Forbidden',
+  404: 'Not Found',
+  405: 'Method Not Allowed',
+  408: 'Request Timeout',
+  429: 'Too Many Requests',
+  500: 'Internal Server Error',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+  504: 'Gateway Timeout',
+};
+
+function formatSafeHttpStatusError(status: number): string {
+  const label = SAFE_HTTP_STATUS_LABELS[status];
+  return label ? `HTTP ${status} ${label}` : `HTTP ${status}`;
+}
+
+const KNOWN_SAFE_NETWORK_CODES = new Set([
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+export function toSafeDiscoveryErrorMessage(error: unknown): string {
+  if (error instanceof CcPresetDiscoveryStaleError) {
+    return error.message;
+  }
+  if (error instanceof Error) {
+    const msg = error.message;
+    if (/^HTTP \d{3}(?: [A-Za-z ]+)?$/.test(msg)) return msg;
+    if (
+      msg === 'Preset is missing OPENAI_BASE_URL'
+      || msg === 'Preset is missing ANTHROPIC_BASE_URL'
+      || msg === 'Preset is missing OPENAI_API_KEY'
+      || msg === 'Preset is missing ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN'
+      || msg === 'Compatible models API returned an invalid pagination cursor'
+      || msg === 'Compatible models API exceeded the pagination limit'
+      || msg === 'No models returned by compatible API'
+      || msg === 'Failed to discover models'
+    ) {
+      return msg;
+    }
+    const errWithCause = error as { code?: unknown; cause?: { code?: unknown } };
+    const code = typeof errWithCause.code === 'string'
+      ? errWithCause.code
+      : (typeof errWithCause.cause?.code === 'string' ? errWithCause.cause.code : '');
+    if (error.name === 'AbortError' || code === 'ABORT_ERR') {
+      return 'Model discovery request timed out';
+    }
+    if (code === 'ERR_INVALID_URL' || /Invalid URL/i.test(msg)) {
+      return 'Invalid models endpoint URL';
+    }
+    if (code && KNOWN_SAFE_NETWORK_CODES.has(code)) {
+      return `Model discovery network error (${code})`;
+    }
+    if (code.includes('TLS') || code.includes('CERT') || code.includes('SSL')) {
+      return 'Model discovery TLS error';
+    }
+    if (error instanceof SyntaxError) {
+      return 'Invalid JSON response from models endpoint';
+    }
+  }
+  return 'Model discovery request failed';
+}
+
 function runUnderPresetSaveMutex<T>(fn: () => Promise<T>): Promise<T> {
   const run = saveMutex.then(fn);
   saveMutex = run.then(() => undefined, () => undefined);
@@ -80,9 +169,11 @@ function getDiscoveryConnectionFields(preset: CcPreset): {
   const authType: CcPresetAuthType = preset.authType ?? (
     env['OPENAI_BASE_URL'] && !env['ANTHROPIC_BASE_URL'] ? 'openai' : 'anthropic'
   );
-  const baseUrl = authType === 'openai'
+  const protocol = inferCcPresetProtocol(preset);
+  const rawBaseUrl = authType === 'openai'
     ? (env['OPENAI_BASE_URL']?.trim() || env['ANTHROPIC_BASE_URL']?.trim() || '')
     : (env['ANTHROPIC_BASE_URL']?.trim() || env['OPENAI_BASE_URL']?.trim() || '');
+  const baseUrl = rawBaseUrl ? normalizeCcPresetBaseUrlForProtocol(rawBaseUrl, protocol) : '';
   const apiKey = authType === 'openai'
     ? (env['OPENAI_API_KEY']?.trim() || env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim() || '')
     : (env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim() || env['OPENAI_API_KEY']?.trim() || '');
@@ -169,6 +260,13 @@ function normalizePreset(raw: unknown): CcPreset | null {
     : undefined;
   const httpHeaders = sanitizeCcPresetHttpHeaders(record.httpHeaders);
   const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(record.modelCatalogUrl);
+  const reviewModel = typeof record.reviewModel === 'string' ? record.reviewModel.trim() : '';
+  const disableResponseStorage = typeof record.disableResponseStorage === 'boolean'
+    ? record.disableResponseStorage
+    : undefined;
+  const requiresOpenaiAuth = typeof record.requiresOpenaiAuth === 'boolean'
+    ? record.requiresOpenaiAuth
+    : undefined;
   return {
     name,
     env: envRecord,
@@ -181,6 +279,9 @@ function normalizePreset(raw: unknown): CcPreset | null {
     ...(wireApi ? { wireApi } : {}),
     ...(httpHeaders ? { httpHeaders } : {}),
     ...(modelCatalogUrl ? { modelCatalogUrl } : {}),
+    ...(reviewModel ? { reviewModel } : {}),
+    ...(typeof disableResponseStorage === 'boolean' ? { disableResponseStorage } : {}),
+    ...(typeof requiresOpenaiAuth === 'boolean' ? { requiresOpenaiAuth } : {}),
     ...(availableModels?.length ? { availableModels } : {}),
     ...(defaultModel ? { defaultModel } : {}),
     ...(typeof record.lastDiscoveredAt === 'number' ? { lastDiscoveredAt: record.lastDiscoveredAt } : {}),
@@ -344,6 +445,15 @@ export async function resolvePresetEnv(
   } else if (env['OPENAI_API_KEY'] && !env['ANTHROPIC_API_KEY']) {
     env['ANTHROPIC_API_KEY'] = env['OPENAI_API_KEY'];
   }
+  const primaryProtocol = inferCcPresetProtocol(preset);
+  if (env['ANTHROPIC_BASE_URL']?.trim()) {
+    const normalized = normalizeCcPresetBaseUrlForProtocol(env['ANTHROPIC_BASE_URL'], primaryProtocol);
+    if (normalized) env['ANTHROPIC_BASE_URL'] = normalized;
+  }
+  if (env['OPENAI_BASE_URL']?.trim()) {
+    const normalized = normalizeCcPresetBaseUrlForProtocol(env['OPENAI_BASE_URL'], primaryProtocol);
+    if (normalized) env['OPENAI_BASE_URL'] = normalized;
+  }
   if (env['ANTHROPIC_BASE_URL'] && !env['OPENAI_BASE_URL']) {
     env['OPENAI_BASE_URL'] = env['ANTHROPIC_BASE_URL'];
   } else if (env['OPENAI_BASE_URL'] && !env['ANTHROPIC_BASE_URL']) {
@@ -502,6 +612,9 @@ export interface CodexModelProviderConfig {
   wireApi?: 'responses' | 'chat';
   httpHeaders?: Record<string, string>;
   modelCatalogUrl?: string;
+  reviewModel?: string;
+  disableResponseStorage?: boolean;
+  requiresOpenaiAuth?: boolean;
 }
 
 export async function getCodexPresetTransportConfig(presetName: string, requestedModel?: string): Promise<{
@@ -514,13 +627,20 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
 }> {
   const preset = await getPreset(presetName);
   if (!preset) return { env: {} };
+  if (!isCodexCompatibleCcPreset(preset)) {
+    throw new CodexUnsupportedPresetProtocolError(preset.name);
+  }
 
   const availableModels = getPresetAvailableModelIds(preset);
   const model = selectPresetModel(preset, requestedModel);
   const resolvedEnv = await resolvePresetEnv(presetName, undefined, model);
-  const rawBaseUrl = resolvedEnv['OPENAI_BASE_URL']?.trim()
+  const authType = inferCcPresetAuthType(preset);
+  const rawBaseUrlCandidate = resolvedEnv['OPENAI_BASE_URL']?.trim()
     || resolvedEnv['ANTHROPIC_BASE_URL']?.trim()
     || undefined;
+  const rawBaseUrl = rawBaseUrlCandidate
+    ? (normalizeCcPresetBaseUrlForProtocol(rawBaseUrlCandidate, authType === 'openai' ? 'openai_responses' : 'anthropic') || undefined)
+    : undefined;
   const apiKey = resolvedEnv['OPENAI_API_KEY']?.trim()
     || resolvedEnv['ANTHROPIC_API_KEY']?.trim()
     || resolvedEnv['ANTHROPIC_AUTH_TOKEN']?.trim()
@@ -556,15 +676,24 @@ export async function getCodexPresetTransportConfig(presetName: string, requeste
 
   const sanitizedHttpHeaders = sanitizeCcPresetHttpHeaders(preset.httpHeaders);
   const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(preset.modelCatalogUrl);
-  const codexWireApi: 'responses' | 'chat' = preset.wireApi === 'chat' ? 'chat' : 'responses';
+  const reviewModel = preset.reviewModel?.trim() || undefined;
+  const disableResponseStorage = typeof preset.disableResponseStorage === 'boolean'
+    ? preset.disableResponseStorage
+    : undefined;
+  const requiresOpenaiAuth = typeof preset.requiresOpenaiAuth === 'boolean'
+    ? preset.requiresOpenaiAuth
+    : undefined;
 
   const codexModelProvider: CodexModelProviderConfig | undefined = normalizedBaseUrl ? {
     providerId,
     baseUrl: normalizedBaseUrl,
     ...(apiKey ? { apiKey } : {}),
-    wireApi: codexWireApi,
+    wireApi: 'responses',
     ...(sanitizedHttpHeaders ? { httpHeaders: sanitizedHttpHeaders } : {}),
     ...(modelCatalogUrl ? { modelCatalogUrl } : {}),
+    ...(reviewModel ? { reviewModel } : {}),
+    ...(typeof disableResponseStorage === 'boolean' ? { disableResponseStorage } : {}),
+    ...(typeof requiresOpenaiAuth === 'boolean' ? { requiresOpenaiAuth } : {}),
   } : undefined;
 
   const runtimeFacts = (model || normalizedBaseUrl || rawBaseUrl) ? [
@@ -707,9 +836,12 @@ export async function getKimiPresetTransportConfig(presetName: string, requested
   const resolvedEnv = await resolvePresetEnv(presetName, undefined, model);
   // Resolve protocol from explicit authType or un-normalized preset.env BEFORE resolvePresetEnv cross-populates URLs.
   const isOpenAi = resolvePresetAuthType(preset) === 'openai';
-  const baseUrl = isOpenAi
+  const rawKimiBaseUrl = isOpenAi
     ? (preset.env['OPENAI_BASE_URL']?.trim() || resolvedEnv['OPENAI_BASE_URL']?.trim() || undefined)
     : (preset.env['ANTHROPIC_BASE_URL']?.trim() || resolvedEnv['ANTHROPIC_BASE_URL']?.trim() || preset.env['OPENAI_BASE_URL']?.trim() || undefined);
+  const baseUrl = rawKimiBaseUrl
+    ? (normalizeCcPresetBaseUrlForProtocol(rawKimiBaseUrl, inferCcPresetProtocol(preset)) || undefined)
+    : undefined;
   const apiKey = isOpenAi
     ? (
         preset.env['OPENAI_API_KEY']?.trim()
@@ -785,9 +917,12 @@ export async function getHermesPresetTransportConfig(presetName: string, request
   const model = selectPresetModel(preset, requestedModel);
   const authType: CcPresetAuthType = inferCcPresetAuthType(preset);
   const resolvedEnv = await resolvePresetEnv(presetName, undefined, model);
-  const baseUrl = authType === 'openai'
+  const rawHermesBaseUrl = authType === 'openai'
     ? (preset.env['OPENAI_BASE_URL']?.trim() || resolvedEnv['OPENAI_BASE_URL']?.trim() || preset.env['ANTHROPIC_BASE_URL']?.trim() || resolvedEnv['ANTHROPIC_BASE_URL']?.trim() || undefined)
     : (preset.env['ANTHROPIC_BASE_URL']?.trim() || resolvedEnv['ANTHROPIC_BASE_URL']?.trim() || preset.env['OPENAI_BASE_URL']?.trim() || resolvedEnv['OPENAI_BASE_URL']?.trim() || undefined);
+  const baseUrl = rawHermesBaseUrl
+    ? (normalizeCcPresetBaseUrlForProtocol(rawHermesBaseUrl, inferCcPresetProtocol(preset)) || undefined)
+    : undefined;
   const apiKey = authType === 'openai'
     ? (preset.env['OPENAI_API_KEY']?.trim() || resolvedEnv['OPENAI_API_KEY']?.trim() || resolvedEnv['ANTHROPIC_API_KEY']?.trim() || resolvedEnv['ANTHROPIC_AUTH_TOKEN']?.trim() || undefined)
     : (preset.env['ANTHROPIC_API_KEY']?.trim() || preset.env['ANTHROPIC_AUTH_TOKEN']?.trim() || resolvedEnv['ANTHROPIC_API_KEY']?.trim() || resolvedEnv['ANTHROPIC_AUTH_TOKEN']?.trim() || resolvedEnv['OPENAI_API_KEY']?.trim() || undefined);
@@ -917,17 +1052,13 @@ export async function discoverPresetModels(preset: CcPreset): Promise<{
   endpoint: string;
 }> {
   const { authType, baseUrl, modelCatalogUrl, apiKey, httpHeaders } = getDiscoveryConnectionFields(preset);
-  const candidates = getDiscoveryCandidates(baseUrl, modelCatalogUrl);
-
-  if (candidates.length === 0) {
+  if (!hasCcPresetDiscoveryEndpoint(baseUrl, modelCatalogUrl)) {
     throw new Error(authType === 'openai' ? 'Preset is missing OPENAI_BASE_URL' : 'Preset is missing ANTHROPIC_BASE_URL');
   }
-  const hasHeaderAuth = Boolean(
-    httpHeaders && Object.keys(httpHeaders).some((k) => k.toLowerCase() === 'authorization' || k.toLowerCase() === 'x-api-key'),
-  );
-  if (!apiKey && !hasHeaderAuth) {
+  if (!hasCcPresetDiscoveryCredentials(apiKey, httpHeaders)) {
     throw new Error(authType === 'openai' ? 'Preset is missing OPENAI_API_KEY' : 'Preset is missing ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN');
   }
+  const candidates = getDiscoveryCandidates(baseUrl, modelCatalogUrl);
 
   let lastError: Error | null = null;
   for (const endpoint of candidates) {
@@ -947,7 +1078,7 @@ export async function discoverPresetModels(preset: CcPreset): Promise<{
         );
         const response = await fetch(url, { headers });
         if (!response.ok) {
-          const message = `HTTP ${response.status} ${response.statusText}`.trim();
+          const message = formatSafeHttpStatusError(response.status);
           if (response.status === 404 || response.status === 405) {
             throw new CompatibleModelsEndpointUnavailableError(message);
           }
@@ -977,7 +1108,7 @@ export async function discoverPresetModels(preset: CcPreset): Promise<{
           );
           const response = await fetch(url, { headers });
           if (!response.ok) {
-            const message = `HTTP ${response.status} ${response.statusText}`.trim();
+            const message = formatSafeHttpStatusError(response.status);
             if (response.status === 404 || response.status === 405) {
               throw new CompatibleModelsEndpointUnavailableError(message);
             }
@@ -1016,11 +1147,14 @@ export async function discoverPresetModels(preset: CcPreset): Promise<{
       const defaultModel = existingModel ?? availableModels[0]?.id;
       return { availableModels, defaultModel, endpoint };
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (!(error instanceof CompatibleModelsEndpointUnavailableError)) throw lastError;
+      if (error instanceof CompatibleModelsEndpointUnavailableError) {
+        lastError = error;
+        continue;
+      }
+      throw new Error(toSafeDiscoveryErrorMessage(error));
     }
   }
-  throw lastError ?? new Error('Failed to discover models');
+  throw new Error(toSafeDiscoveryErrorMessage(lastError ?? new Error('Failed to discover models')));
 }
 
 export interface CcPresetModelCatalog {
@@ -1108,7 +1242,7 @@ export async function refreshPresetModels(presetName: string): Promise<CcPresetM
     if (error instanceof CcPresetDiscoveryStaleError) {
       throw error;
     }
-    const message = error instanceof Error ? error.message : String(error);
+    const message = toSafeDiscoveryErrorMessage(error);
     await runUnderPresetSaveMutex(async () => {
       invalidateCache();
       const latestPresets = await loadPresets();
@@ -1126,7 +1260,10 @@ export async function refreshPresetModels(presetName: string): Promise<CcPresetM
         normalizeCcPresetName(item.name) === normalizedName ? updatedPreset : item
       )));
     });
-    throw error;
+    if (error instanceof Error && error.message === message) {
+      throw error;
+    }
+    throw new Error(message);
   }
 }
 

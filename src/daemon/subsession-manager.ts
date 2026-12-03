@@ -338,8 +338,12 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   };
   let presetInitMessage: string | undefined;
   if (sub.ccPreset && (agentType === 'claude-code' || agentType === 'codex')) {
-    const { resolvePresetEnv, getPreset, getPresetInitMessage, selectPresetModel, syncSessionContextWindow } = await import('./cc-presets.js');
+    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+    const { CodexUnsupportedPresetProtocolError, resolvePresetEnv, getPreset, getPresetInitMessage, selectPresetModel, syncSessionContextWindow } = await import('./cc-presets.js');
     const preset = await getPreset(sub.ccPreset);
+    if (agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
+      throw new CodexUnsupportedPresetProtocolError(preset.name);
+    }
     resolvedSubPresetModel = preset ? selectPresetModel(preset, explicitSubProcessModel) : explicitSubProcessModel;
     const presetEnv = resolvedSubPresetModel
       ? await resolvePresetEnv(sub.ccPreset, sub.ccSessionId ?? undefined, resolvedSubPresetModel)

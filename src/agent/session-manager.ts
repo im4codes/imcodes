@@ -1422,7 +1422,11 @@ async function resolveProcessPresetLaunchState(opts: {
   }
   const explicitModel = opts.requestedModel?.trim() || undefined;
   if (opts.ccPreset && (opts.agentType === 'claude-code' || opts.agentType === 'codex')) {
+    const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
     const preset = await ccPresets.getPreset(opts.ccPreset);
+    if (opts.agentType === 'codex' && preset && !isCodexCompatibleCcPreset(preset)) {
+      throw new ccPresets.CodexUnsupportedPresetProtocolError(preset.name);
+    }
     const resolvedModel = preset
       ? (typeof ccPresets.selectPresetModel === 'function'
           ? ccPresets.selectPresetModel(preset, explicitModel)

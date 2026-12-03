@@ -131,12 +131,15 @@ describe('CC preset form', () => {
     const imported = parseProviderConfigImport(`
 model_provider = "Relay"
 model = "gpt-5.4"
+review_model = "gpt-5.4-mini"
+disable_response_storage = true
 
 [model_providers.Relay]
 name = "Relay"
-base_url = "https://relay.example.com/v1"
+base_url = "https://relay.example.com/v1/responses"
 model_catalog_url = "https://relay.example.com/custom/models"
 wire_api = "responses"
+requires_openai_auth = false
 experimental_bearer_token = "sk-relay-toml"
 http_headers = { "X-Client" = "imcodes" }
 `);
@@ -146,21 +149,33 @@ http_headers = { "X-Client" = "imcodes" }
     expect(draft.wireApi).toBe('responses');
     expect(draft.baseUrl).toBe('https://relay.example.com/v1');
     expect(draft.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(draft.reviewModel).toBe('gpt-5.4-mini');
+    expect(draft.disableResponseStorage).toBe(true);
+    expect(draft.requiresOpenaiAuth).toBe(false);
     expect(draft.token).toBe('sk-relay-toml');
     expect(draft.model).toBe('gpt-5.4');
     expect(draft.httpHeaders).toEqual([{ key: 'X-Client', value: 'imcodes' }]);
 
-    const preset = buildCcPresetFromDraft(draft);
+    const preset = buildCcPresetFromDraft({ ...draft, baseUrl: 'https://relay.example.com/v1/responses' });
     expect(preset.wireApi).toBe('responses');
+    expect(preset.env.OPENAI_BASE_URL).toBe('https://relay.example.com/v1');
     expect(preset.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(preset.reviewModel).toBe('gpt-5.4-mini');
+    expect(preset.disableResponseStorage).toBe(true);
+    expect(preset.requiresOpenaiAuth).toBe(false);
     expect(preset.httpHeaders).toEqual({ 'X-Client': 'imcodes' });
 
     const reloadedDraft = createCcPresetDraftFromPreset(preset);
     expect(reloadedDraft.wireApi).toBe('responses');
     expect(reloadedDraft.modelCatalogUrl).toBe('https://relay.example.com/custom/models');
+    expect(reloadedDraft.reviewModel).toBe('gpt-5.4-mini');
+    expect(reloadedDraft.disableResponseStorage).toBe(true);
+    expect(reloadedDraft.requiresOpenaiAuth).toBe(false);
     expect(reloadedDraft.httpHeaders).toEqual([{ key: 'X-Client', value: 'imcodes' }]);
 
-    expect(validateDraftHttpHeaders([{ key: 'Host', value: 'evil.com' }])).toMatch(/Forbidden HTTP header/i);
+    expect(validateDraftHttpHeaders([{ key: 'Host', value: 'evil.com' }])).toBe('ccPreset.errorHeaderForbidden');
+    expect(validateDraftHttpHeaders([{ key: ' Authorization', value: 'Bearer x' }])).toBe('ccPreset.errorHeaderName');
+    expect(validateDraftHttpHeaders([{ key: '', value: 'orphan' }])).toBe('ccPreset.errorHeaderMissingName');
     expect(validateDraftHttpHeaders([{ key: 'X-Ok', value: 'val' }])).toBeNull();
   });
 });

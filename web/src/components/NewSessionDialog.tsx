@@ -44,6 +44,7 @@ import {
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   getCcPresetAvailableModelIds,
   getCcPresetEffectiveModel,
+  isCodexCompatibleCcPreset,
   normalizeCcPresetName,
 } from "@shared/cc-presets.js";
 import {
@@ -674,6 +675,11 @@ export function NewSessionDialog({
     if (!ccPreset && ccPresets.length > 0) setCcPreset(ccPresets[0].name);
   }, [agentType, ccPreset, ccPresets, customProviderSdk]);
 
+  const selectedPresetObj = ccPresets.find((p) => p.name === ccPreset);
+  const isCodexPresetIncompatible = Boolean(
+    (agentType === "codex" || agentType === "codex-sdk") && selectedPresetObj && !isCodexCompatibleCcPreset(selectedPresetObj),
+  );
+
   const handleRefreshAgents = () => {
     if (!ws || !ws.connected || starting || detectingAgents) return;
     setDetectingAgents(true);
@@ -721,6 +727,10 @@ export function NewSessionDialog({
     if (customProviderSdk && !ccPreset) {
       setError(t("new_session.custom_provider_preset_required"));
       setShowPresetEditor(true);
+      return;
+    }
+    if (isCodexPresetIncompatible) {
+      setError(t("ccPreset.codexChatIncompatible"));
       return;
     }
     const trimmedGitRemoteUrl = gitRemoteUrl.trim();
@@ -845,6 +855,10 @@ export function NewSessionDialog({
     if (customProviderSdk && !ccPreset) {
       setError(t("new_session.custom_provider_preset_required"));
       setShowPresetEditor(true);
+      return;
+    }
+    if (isCodexPresetIncompatible) {
+      setError(t("ccPreset.codexChatIncompatible"));
       return;
     }
     const trimmedGitRemoteUrl = gitRemoteUrl.trim();
@@ -1535,6 +1549,11 @@ export function NewSessionDialog({
 	                  ))}
                 </select>
               )}
+              {isCodexPresetIncompatible && (
+                <div role="alert" class="cc-preset-alert" style={{ marginTop: 8 }}>
+                  {t("ccPreset.codexChatIncompatible")}
+                </div>
+              )}
               {ccPresets.length === 0 && !showPresetEditor && (
                 <div
                   style={{ fontSize: 12, color: "#475569", padding: "4px 0" }}
@@ -1844,7 +1863,7 @@ export function NewSessionDialog({
           <button
             class={`btn btn-primary${incognito ? ' incognito-launch-btn' : ''}`}
             onClick={handleStart}
-            disabled={starting || awaitingDirQueryStart || !isAgentValidForFilters(agentType) || (incognito && !canIncognito)}
+            disabled={starting || awaitingDirQueryStart || !isAgentValidForFilters(agentType) || (incognito && !canIncognito) || isCodexPresetIncompatible}
           >
             {starting || awaitingDirQueryStart ? t("new_session.starting") : t("new_session.start")}
           </button>

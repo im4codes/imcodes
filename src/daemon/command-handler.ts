@@ -3514,7 +3514,14 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
     // Resolve CC env preset if specified
     let extraEnv: Record<string, string> | undefined;
     if (ccPresetName && (agentType === 'claude-code' || agentType === 'claude-code-sdk' || isClaudeCodeSdkAgentType(agentType) || agentType === 'codex' || agentType === 'codex-sdk')) {
-      const { resolvePresetEnv } = await import('./cc-presets.js');
+      const { isCodexCompatibleCcPreset } = await import('../../shared/cc-presets.js');
+      const { CodexUnsupportedPresetProtocolError, getPreset, resolvePresetEnv } = await import('./cc-presets.js');
+      if (agentType === 'codex' || agentType === 'codex-sdk') {
+        const preset = await getPreset(ccPresetName);
+        if (preset && !isCodexCompatibleCcPreset(preset)) {
+          throw new CodexUnsupportedPresetProtocolError(preset.name);
+        }
+      }
       extraEnv = await resolvePresetEnv(ccPresetName, undefined, requestedModel);
     }
 
@@ -9213,6 +9220,16 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
     } catch { /* not connected */ }
   } catch (e: unknown) {
     logger.error({ err: e, id }, 'subsession.start failed');
+    const message = describeTransportSendError(e);
+    try {
+      serverLink.send({
+        type: 'session.error',
+        project: parentSession ?? sessionName,
+        session: sessionName,
+        sessionName,
+        message,
+      });
+    } catch { /* ignore */ }
   }
 }
 
@@ -14994,8 +15011,8 @@ async function handleCcPresetsDiscoverModels(cmd: Record<string, unknown>, serve
       ...(catalog.version ? { version: catalog.version } : {}),
     });
   } catch (error) {
-    const { CcPresetDiscoveryStaleError, loadPresetsWithVersion } = await import('./cc-presets.js');
-    const message = error instanceof Error ? error.message : String(error);
+    const { CcPresetDiscoveryStaleError, loadPresetsWithVersion, toSafeDiscoveryErrorMessage } = await import('./cc-presets.js');
+    const message = toSafeDiscoveryErrorMessage(error);
     const latest = error instanceof CcPresetDiscoveryStaleError
       ? { presets: error.currentPresets, version: error.currentVersion }
       : await loadPresetsWithVersion();

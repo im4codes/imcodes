@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { parseProviderConfigImport } from '../../shared/provider-config-import.js';
+import {
+  parseProviderConfigImport,
+  PROVIDER_CONFIG_IMPORT_ERROR,
+  ProviderConfigImportError,
+} from '../../shared/provider-config-import.js';
 import { piAiApiForCcPresetAuthType } from '../../shared/cc-presets.js';
 
 describe('provider config import (Codex config.toml & CcPreset JSON)', () => {
@@ -32,6 +36,9 @@ http_headers = { "X-Relay-Client" = "imcodes", "X-Region" = "us-east" }
       modelCatalogUrl: 'https://relay.example.com/custom/models',
       apiKey: 'sk-test-token-123#with-hash',
       model: 'gpt-5.4',
+      reviewModel: 'gpt-5.4-mini',
+      disableResponseStorage: true,
+      requiresOpenaiAuth: true,
       httpHeaders: {
         'X-Relay-Client': 'imcodes',
         'X-Region': 'us-east',
@@ -68,6 +75,7 @@ http_headers = { "X-Relay-Client" = "imcodes", "X-Region" = "us-east" }
       baseUrl: 'https://gw.example.com/v1',
       apiKey: 'sk-chat-1',
       model: 'deepseek-v3',
+      reviewModel: 'deepseek-v3',
       httpHeaders: {
         'X-Team': 'core',
         'X-Env': 'staging',
@@ -162,7 +170,7 @@ experimental_bearer_token = "sk-case-1"
     });
   });
 
-  it('rejects forbidden headers, CRLF header values, and malformed configs without echoing secrets in errors', () => {
+  it('rejects forbidden headers, whitespace header names, CRLF header values, and malformed configs without echoing user input in errors', () => {
     const secretToken = 'sk-ultra-secret-must-not-echo-999';
     const forbiddenHostToml = `
 [model_providers.bad]
@@ -170,7 +178,32 @@ base_url = "https://bad.example.com/v1"
 experimental_bearer_token = "${secretToken}"
 http_headers = { "Host" = "evil.example.com" }
 `;
-    expect(() => parseProviderConfigImport(forbiddenHostToml)).toThrow(/Forbidden HTTP header "host"/);
+    let hostErr: unknown;
+    try {
+      parseProviderConfigImport(forbiddenHostToml);
+    } catch (err) {
+      hostErr = err;
+    }
+    expect(hostErr).toBeInstanceOf(ProviderConfigImportError);
+    expect((hostErr as ProviderConfigImportError).code).toBe(PROVIDER_CONFIG_IMPORT_ERROR.FORBIDDEN_HEADER);
+    expect((hostErr as Error).message).not.toContain('Host');
+    expect((hostErr as Error).message).not.toContain('host');
+    expect((hostErr as Error).message).not.toContain(secretToken);
+
+    const paddedHeaderToml = `
+[model_providers.bad]
+base_url = "https://bad.example.com/v1"
+http_headers = { " X-Spaced " = "val" }
+`;
+    let spacedErr: unknown;
+    try {
+      parseProviderConfigImport(paddedHeaderToml);
+    } catch (err) {
+      spacedErr = err;
+    }
+    expect(spacedErr).toBeInstanceOf(ProviderConfigImportError);
+    expect((spacedErr as ProviderConfigImportError).code).toBe(PROVIDER_CONFIG_IMPORT_ERROR.INVALID_HEADER_NAME);
+    expect((spacedErr as Error).message).not.toContain('X-Spaced');
 
     const crlfHeaderToml = `
 [model_providers.bad]
@@ -185,6 +218,7 @@ http_headers = { "X-Custom" = "ok\\r\\nInjected: ${secretToken}" }
       caughtMessage = (err as Error).message;
     }
     expect(caughtMessage).toMatch(/forbidden control characters/);
+    expect(caughtMessage).not.toContain('X-Custom');
     expect(caughtMessage).not.toContain(secretToken);
 
     const badSyntaxToml = `
@@ -199,10 +233,40 @@ experimental_bearer_token = "${secretToken}"
       syntaxErr = (err as Error).message;
     }
     expect(syntaxErr).toContain('TOML');
+    expect(syntaxErr).not.toContain('broken');
     expect(syntaxErr).not.toContain(secretToken);
 
     expect(() => parseProviderConfigImport('')).toThrow(/empty/i);
     expect(() => parseProviderConfigImport('{bad json')).toThrow(/Invalid JSON/);
+  });
+
+  it('strips protocol endpoint suffixes cleanly across TOML and JSON imports and preserves unset booleans', () => {
+    expect(parseProviderConfigImport(`
+[model_providers.chat_ep]
+base_url = "https://gw.example.com/v1/chat/completions"
+wire_api = "chat"
+`).baseUrl).toBe('https://gw.example.com/v1');
+
+    expect(parseProviderConfigImport(`
+[model_providers.resp_ep]
+base_url = "https://resp.example.com/v1/responses"
+wire_api = "responses"
+`).baseUrl).toBe('https://resp.example.com/v1');
+
+    expect(parseProviderConfigImport(`
+[model_providers.ant_ep]
+base_url = "https://ant.example.com/v1/messages"
+wire_api = "anthropic"
+`).baseUrl).toBe('https://ant.example.com');
+
+    const minimalResp = parseProviderConfigImport(`
+[model_providers.min]
+base_url = "https://min.example.com/v1"
+wire_api = "responses"
+`);
+    expect(minimalResp.disableResponseStorage).toBeUndefined();
+    expect(minimalResp.requiresOpenaiAuth).toBeUndefined();
+    expect(minimalResp.reviewModel).toBeUndefined();
   });
 
   it('maps Pi-AI wire API consistently across all 3 protocols', () => {

@@ -104,6 +104,7 @@ import {
   type NativeAgentFence,
 } from '../../../shared/native-collaboration-policy.js';
 import {
+  normalizeCcPresetBaseUrlForProtocol,
   normalizeCodexBaseUrl,
   normalizeCodexProviderId,
 } from '../../../shared/cc-presets.js';
@@ -1132,6 +1133,9 @@ export interface CodexModelProviderConfig {
   wireApi?: 'responses' | 'chat';
   httpHeaders?: Record<string, string>;
   modelCatalogUrl?: string;
+  reviewModel?: string;
+  disableResponseStorage?: boolean;
+  requiresOpenaiAuth?: boolean;
 }
 
 interface CodexSdkSessionState {
@@ -3094,17 +3098,21 @@ export class CodexSdkProvider implements TransportProvider {
   ): CodexModelProviderConfig | undefined {
     if (config.settings && typeof config.settings === 'object' && 'codexModelProvider' in config.settings) {
       const p = (config.settings as Record<string, unknown>).codexModelProvider as CodexModelProviderConfig | undefined;
+      if (p?.wireApi === 'chat') {
+        throw new Error(`Preset provider "${p.providerId}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
+      }
       if (p?.providerId && p?.baseUrl) return p;
     }
     const env = (config.env as Record<string, string> | undefined) ?? {};
     const rawBaseUrl = env['OPENAI_BASE_URL']?.trim() || env['CODEX_BASE_URL']?.trim() || env['ANTHROPIC_BASE_URL']?.trim();
     if (rawBaseUrl) {
+      const cleanedBaseUrl = normalizeCcPresetBaseUrlForProtocol(rawBaseUrl, 'openai_responses') || rawBaseUrl;
       const apiKey = env['OPENAI_API_KEY']?.trim() || env['CODEX_API_KEY']?.trim() || env['ANTHROPIC_API_KEY']?.trim() || env['ANTHROPIC_AUTH_TOKEN']?.trim();
       const presetName = env['IMCODES_CC_PRESET']?.trim();
       const providerId = presetName ? normalizeCodexProviderId(presetName) : (existing?.providerId ?? 'custom');
       return {
         providerId,
-        baseUrl: normalizeCodexBaseUrl(rawBaseUrl),
+        baseUrl: normalizeCodexBaseUrl(cleanedBaseUrl),
         ...(apiKey ? { apiKey } : {}),
         wireApi: 'responses',
       };
@@ -5087,18 +5095,28 @@ export class CodexSdkProvider implements TransportProvider {
     if (!provider) {
       return Object.keys(baseConfig).length > 0 ? { config: baseConfig } : {};
     }
+    if (provider.wireApi === 'chat') {
+      throw new Error(`Preset provider "${provider.providerId}" uses OpenAI Compatible (/chat/completions), which is not supported by Codex. Choose an OpenAI Responses (/responses) or Anthropic Compatible preset instead.`);
+    }
     const existingModelProviders = (baseConfig['model_providers'] as Record<string, unknown> | undefined) ?? {};
     const config = {
       ...baseConfig,
+      ...(provider.reviewModel ? { review_model: provider.reviewModel } : {}),
+      ...(typeof provider.disableResponseStorage === 'boolean'
+        ? { disable_response_storage: provider.disableResponseStorage }
+        : {}),
       model_providers: {
         ...existingModelProviders,
         [provider.providerId]: {
           name: provider.providerId,
           base_url: provider.baseUrl,
-          wire_api: provider.wireApi ?? 'responses',
+          wire_api: 'responses',
           ...(provider.apiKey ? { experimental_bearer_token: provider.apiKey } : {}),
           ...(provider.httpHeaders ? { http_headers: provider.httpHeaders } : {}),
           ...(provider.modelCatalogUrl ? { model_catalog_url: provider.modelCatalogUrl } : {}),
+          ...(typeof provider.requiresOpenaiAuth === 'boolean'
+            ? { requires_openai_auth: provider.requiresOpenaiAuth }
+            : {}),
         },
       },
     };

@@ -1,13 +1,14 @@
 import {
   DEFAULT_CC_PRESET_CONTEXT_WINDOW as DEFAULT_CC_PRESET_CONTEXT_WINDOW_VALUE,
   getCcPresetEffectiveModel,
+  normalizeCcPresetBaseUrlForProtocol,
   normalizeCcPresetContextWindow,
   normalizeCcPresetInitMessage,
   normalizeCcPresetModelCatalogUrl,
   sanitizeCcPresetHttpHeaders,
   validateHttpHeaderEntry,
 } from '@shared/cc-presets.js';
-import type { CcPreset, CcPresetAuthType, CcPresetModelInfo, CcPresetWireApi } from '@shared/cc-presets.js';
+import type { CcPreset, CcPresetAuthType, CcPresetModelInfo, CcPresetProtocol, CcPresetWireApi } from '@shared/cc-presets.js';
 import type { ProviderConfigImportResult } from '@shared/provider-config-import.js';
 
 export type CcPresetEntry = CcPreset;
@@ -18,6 +19,9 @@ export interface CcPresetDraft {
   wireApi?: CcPresetWireApi;
   baseUrl: string;
   modelCatalogUrl?: string;
+  reviewModel?: string;
+  disableResponseStorage?: boolean;
+  requiresOpenaiAuth?: boolean;
   token: string;
   model: string;
   contextWindow: string;
@@ -98,6 +102,13 @@ export function createCcPresetDraftFromPreset(preset: CcPresetEntry): CcPresetDr
     ...(wireApi ? { wireApi } : {}),
     baseUrl,
     modelCatalogUrl: preset.modelCatalogUrl?.trim() ?? '',
+    ...(preset.reviewModel?.trim() ? { reviewModel: preset.reviewModel.trim() } : {}),
+    ...(typeof preset.disableResponseStorage === 'boolean'
+      ? { disableResponseStorage: preset.disableResponseStorage }
+      : {}),
+    ...(typeof preset.requiresOpenaiAuth === 'boolean'
+      ? { requiresOpenaiAuth: preset.requiresOpenaiAuth }
+      : {}),
     token,
     model: effectiveModel,
     contextWindow: effectiveContextWindow ? String(effectiveContextWindow) : DEFAULT_CC_PRESET_CONTEXT_WINDOW,
@@ -122,6 +133,13 @@ export function createCcPresetDraftFromImport(imported: ProviderConfigImportResu
     ...(isOpenAi && imported.wireApi ? { wireApi: imported.wireApi } : {}),
     baseUrl: imported.baseUrl,
     modelCatalogUrl: imported.modelCatalogUrl ?? '',
+    ...(imported.reviewModel?.trim() ? { reviewModel: imported.reviewModel.trim() } : {}),
+    ...(typeof imported.disableResponseStorage === 'boolean'
+      ? { disableResponseStorage: imported.disableResponseStorage }
+      : {}),
+    ...(typeof imported.requiresOpenaiAuth === 'boolean'
+      ? { requiresOpenaiAuth: imported.requiresOpenaiAuth }
+      : {}),
     token: imported.apiKey,
     model: imported.model || defaultModel,
     contextWindow: imported.contextWindow ? String(imported.contextWindow) : DEFAULT_CC_PRESET_CONTEXT_WINDOW,
@@ -138,10 +156,12 @@ export function validateDraftHttpHeaders(
   headers?: ReadonlyArray<{ key: string; value: string }>,
 ): string | null {
   for (const row of headers ?? []) {
-    const trimmedKey = row.key.trim();
-    if (!trimmedKey && !row.value.trim()) continue;
-    const err = validateHttpHeaderEntry(trimmedKey, row.value);
-    if (err) return err;
+    if (row.key.length === 0 && row.value.trim().length === 0) continue;
+    const err = validateHttpHeaderEntry(row.key, row.value);
+    if (err === 'empty_header_name') return 'ccPreset.errorHeaderMissingName';
+    if (err === 'invalid_header_name') return 'ccPreset.errorHeaderName';
+    if (err === 'forbidden_header') return 'ccPreset.errorHeaderForbidden';
+    if (err === 'invalid_header_value') return 'ccPreset.errorHeaderValue';
   }
   return null;
 }
@@ -149,15 +169,22 @@ export function validateDraftHttpHeaders(
 export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
   const model = draft.model.trim();
   const authType = draft.authType ?? 'anthropic';
+  const wireApi = authType === 'openai' && (draft.wireApi === 'chat' || draft.wireApi === 'responses')
+    ? draft.wireApi
+    : undefined;
+  const activeProtocol: CcPresetProtocol = authType === 'openai'
+    ? (wireApi === 'responses' ? 'openai_responses' : 'openai_compatible')
+    : 'anthropic';
+  const normalizedBaseUrl = normalizeCcPresetBaseUrlForProtocol(draft.baseUrl, activeProtocol);
   const env: Record<string, string> = {
     CLAUDE_CODE_ATTRIBUTION_HEADER: '0',
   };
   if (authType === 'openai') {
-    env.OPENAI_BASE_URL = draft.baseUrl.trim();
+    env.OPENAI_BASE_URL = normalizedBaseUrl;
     if (draft.token.trim()) env.OPENAI_API_KEY = draft.token.trim();
     if (model) env.OPENAI_MODEL = model;
   } else {
-    env.ANTHROPIC_BASE_URL = draft.baseUrl.trim();
+    env.ANTHROPIC_BASE_URL = normalizedBaseUrl;
     if (draft.token.trim()) env.ANTHROPIC_API_KEY = draft.token.trim();
     if (model) env.ANTHROPIC_MODEL = model;
   }
@@ -165,15 +192,13 @@ export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
     if (key.trim()) env[key.trim()] = value;
   }
 
-  const wireApi = authType === 'openai' && (draft.wireApi === 'chat' || draft.wireApi === 'responses')
-    ? draft.wireApi
-    : undefined;
   const rawHeaders: Record<string, string> = {};
   for (const { key, value } of draft.httpHeaders ?? []) {
-    if (key.trim()) rawHeaders[key.trim()] = value;
+    if (key || value.trim()) rawHeaders[key] = value;
   }
   const httpHeaders = sanitizeCcPresetHttpHeaders(rawHeaders);
   const modelCatalogUrl = normalizeCcPresetModelCatalogUrl(draft.modelCatalogUrl);
+  const reviewModel = draft.reviewModel?.trim() || undefined;
 
   const preset: CcPresetEntry = {
     name: draft.name.trim(),
@@ -183,6 +208,13 @@ export function buildCcPresetFromDraft(draft: CcPresetDraft): CcPresetEntry {
     ...(wireApi ? { wireApi } : {}),
     ...(httpHeaders ? { httpHeaders } : {}),
     ...(modelCatalogUrl ? { modelCatalogUrl } : {}),
+    ...(reviewModel ? { reviewModel } : {}),
+    ...(typeof draft.disableResponseStorage === 'boolean'
+      ? { disableResponseStorage: draft.disableResponseStorage }
+      : {}),
+    ...(typeof draft.requiresOpenaiAuth === 'boolean'
+      ? { requiresOpenaiAuth: draft.requiresOpenaiAuth }
+      : {}),
   };
   const contextWindow = parseInt(draft.contextWindow, 10);
   if (contextWindow) preset.contextWindow = contextWindow;
