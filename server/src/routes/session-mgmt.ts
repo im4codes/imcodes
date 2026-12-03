@@ -30,6 +30,7 @@ import {
 } from './share-http-auth.js';
 import { buildCoversSessionPredicate, resolveCoveredSessionNames } from '../share/covered-sessions.js';
 import { buildHttpSharedActor, isWholeServerShareAccess } from '../share/http-shared-actor.js';
+import { allocateTransportConfigVersion } from './transport-config-version.js';
 import { evaluateP2pSendTargetScope } from '../share/p2p-send-scope.js';
 import { IMCODES_POD_HEADER } from '../../../shared/http-header-names.js';
 import {
@@ -431,9 +432,17 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
           auditTargetSessionName: _legacyTarget,
           auditTargetFingerprint: _legacyFingerprint,
           peerAuditPromptVersion: _legacyPrompt,
+          pairEngine: existingPairEngine,
           ...automaticSnapshot
         } = existingSnapshot;
-        return { ...automaticSnapshot, mode: proposed.mode };
+        // Turning automatic supervision OFF via the quick/Non-Dev control clears
+        // explicit pairEngine='pairs' so the daemon stops its automatic pair
+        // heartbeat while keeping manual pairs and execution pools intact.
+        // Explicit pairEngine='legacy' rollbacks remain preserved.
+        const preservePairEngine = proposed.mode === SUPERVISION_MODE.OFF && proposed.pairEngine !== 'pairs'
+          ? (existingPairEngine === 'legacy' ? { pairEngine: 'legacy' as const } : {})
+          : (existingPairEngine !== undefined ? { pairEngine: existingPairEngine } : {});
+        return { ...automaticSnapshot, ...preservePairEngine, mode: proposed.mode };
       })()
     // A session-share participant authoring a fresh configuration may only
     // reach automatic audit through the pool-routed path validated below --
@@ -475,11 +484,29 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
     ? embedSessionSupervisionSnapshot(existingTransportConfig, nextSnapshot)
     : buildTransportConfigWithSupervision(existingTransportConfig, nextSnapshot);
 
+  let committedUpdatedAt: number | undefined;
+  const dbWithOptionalTx = c.env.DB as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> };
   if (target.kind === 'subsession') {
     await updateSubSession(c.env.DB, target.subSessionId, serverId, { transport_config: nextTransportConfig });
+    committedUpdatedAt = typeof (row as { updated_at?: unknown }).updated_at === 'number'
+      ? (row as { updated_at: number }).updated_at + 1
+      : undefined;
+  } else if (typeof dbWithOptionalTx.transaction === 'function') {
+    committedUpdatedAt = await dbWithOptionalTx.transaction(async (tx) => {
+      await updateSession(tx, serverId, target.sessionName, { transport_config: nextTransportConfig });
+      const committedRow = await tx.queryOne<{ updated_at?: number }>(
+        'SELECT updated_at FROM sessions WHERE server_id = $1 AND name = $2',
+        [serverId, target.sessionName],
+      ).catch(() => null);
+      return typeof committedRow?.updated_at === 'number' ? committedRow.updated_at : undefined;
+    });
   } else {
     await updateSession(c.env.DB, serverId, target.sessionName, { transport_config: nextTransportConfig });
+    committedUpdatedAt = typeof (row as { updated_at?: unknown }).updated_at === 'number'
+      ? (row as { updated_at: number }).updated_at + 1
+      : undefined;
   }
+  const configVersion = allocateTransportConfigVersion(serverId, sessionName, committedUpdatedAt);
 
   try {
     const now = Date.now();
@@ -501,6 +528,7 @@ sessionMgmtRoutes.patch('/:id/sessions/:name/supervision', async (c) => {
         : DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName,
       transportConfig: nextTransportConfig,
+      configVersion,
       ...(sharedActor ? { sharedActor } : {}),
     }));
   } catch (err) {
@@ -840,16 +868,20 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
         auditTargetSessionName: _legacyTarget,
         auditTargetFingerprint: _legacyFingerprint,
         peerAuditPromptVersion: _legacyPrompt,
+        pairEngine: existingPairEngine,
         ...automaticSnapshot
       } = freshSnapshot;
       const existingPoolValid = evaluateAutomaticSupervisionEnablement({
         mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
         executionPools: automaticSnapshot.executionPools,
       }).ok;
+      // Leave pairEngine unset (never forcing explicit 'pairs' and stripping any
+      // legacy 'legacy') so automatic supervision follows `mode` cleanly: active
+      // when ON and inert when later switched OFF.
       return {
         ...automaticSnapshot,
         mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-        pairEngine: 'pairs',
+        ...(existingPairEngine === 'pairs' ? {} : {}),
         executionPools: existingPoolValid
           ? automaticSnapshot.executionPools
           : defaults.executionPools,
@@ -864,7 +896,6 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     }
     return parseSessionSupervisionSnapshot({
       mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-      pairEngine: 'pairs',
       backend: defaults.backend,
       model: defaults.model,
       timeoutMs: defaults.timeoutMs,
@@ -876,7 +907,7 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
   };
 
   type CommitOutcome =
-    | { outcome: 'committed'; transportConfig: Record<string, unknown> }
+    | { outcome: 'committed'; transportConfig: Record<string, unknown>; committedUpdatedAt?: number }
     | { outcome: 'conflict'; transportConfig: Record<string, unknown> | null }
     | { outcome: 'retry_cas'; transportConfig: Record<string, unknown> | null }
     | { outcome: 'not_found' }
@@ -917,10 +948,23 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
       if (!updated) {
         return { outcome: 'retry_cas', transportConfig: freshTransportConfig };
       }
-      return { outcome: 'committed', transportConfig: nextTransportConfig };
+      return {
+        outcome: 'committed',
+        transportConfig: nextTransportConfig,
+        committedUpdatedAt: Math.max(Date.now(), freshRow.updated_at + 1),
+      };
     }
     await updateSession(dbOrTx, serverId, target.sessionName, { transport_config: nextTransportConfig });
-    return { outcome: 'committed', transportConfig: nextTransportConfig };
+    const committedRow = typeof dbOrTx.queryOne === 'function'
+      ? await Promise.resolve(dbOrTx.queryOne<{ updated_at?: number }>(
+          'SELECT updated_at FROM sessions WHERE server_id = $1 AND name = $2',
+          [serverId, target.sessionName],
+        )).catch(() => null)
+      : null;
+    const committedUpdatedAt = typeof committedRow?.updated_at === 'number'
+      ? committedRow.updated_at
+      : (typeof freshRow.updated_at === 'number' ? freshRow.updated_at + 1 : undefined);
+    return { outcome: 'committed', transportConfig: nextTransportConfig, committedUpdatedAt };
   };
 
   let commitOutcome: CommitOutcome = { outcome: 'not_found' };
@@ -964,6 +1008,11 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     }, 422);
   }
   const nextTransportConfig = commitOutcome.transportConfig;
+  const configVersion = allocateTransportConfigVersion(
+    serverId,
+    target.sessionName,
+    commitOutcome.committedUpdatedAt,
+  );
   try {
     const now = Date.now();
     const actionId = typeof body.actionId === 'string' && body.actionId.trim()
@@ -982,6 +1031,7 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
       type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName,
       transportConfig: nextTransportConfig,
+      configVersion,
       ...(sharedActor ? { sharedActor } : {}),
     }));
   } catch (err) {
@@ -1268,6 +1318,9 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
       bridge.invalidateSessionAgentTypeCache?.(sessionName);
     }
   }
+  const patchedTransportConfigVersion = !shouldRestartSession && body.transportConfig !== undefined
+    ? allocateTransportConfigVersion(serverId, sessionName)
+    : undefined;
   if (!shouldRestartSession && body.label !== undefined) {
     try {
       bridge.sendToDaemon(JSON.stringify({
@@ -1287,6 +1340,7 @@ sessionMgmtRoutes.patch('/:id/sessions/:name', async (c) => {
         type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
         sessionName,
         transportConfig: body.transportConfig ?? null,
+        configVersion: patchedTransportConfigVersion,
         ...(sharedActor ? { sharedActor } : {}),
       }));
     } catch (err) {

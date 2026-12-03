@@ -1567,7 +1567,15 @@ function redactSessionRow(row: Record<string, unknown>, includeParticipantFields
   if (includeParticipantFields && Object.prototype.hasOwnProperty.call(row, 'activeDispatchId')) {
     redacted.activeDispatchId = row.activeDispatchId;
   }
-  if (includeParticipantFields) Object.assign(redacted, projectParticipantSessionTelemetry(row));
+  if (includeParticipantFields) {
+    Object.assign(redacted, projectParticipantSessionTelemetry(row));
+    if (typeof row.taskPairEngineState === 'string') {
+      redacted.taskPairEngineState = row.taskPairEngineState;
+    }
+    if (typeof row.taskPairEngineEnvDisabled === 'boolean') {
+      redacted.taskPairEngineEnvDisabled = row.taskPairEngineEnvDisabled;
+    }
+  }
   const supervisionMode = projectSharedSessionSupervisionMode(row.transportConfig);
   if (supervisionMode) redacted[SUPERVISION_MODE_PROJECTION_KEY] = supervisionMode;
   return redacted;

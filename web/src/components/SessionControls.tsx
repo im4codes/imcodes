@@ -4948,8 +4948,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     : supervisionSnapshot?.mode ?? SUPERVISION_MODE.OFF;
   const isPairEngineDisabledByDeployment = activeSession?.taskPairEngineEnvDisabled === true
     || ws?.isTaskPairEngineEnvDisabled?.() === true;
-  const isPairEngineInactive = supervisionSnapshot?.pairEngine === 'legacy'
-    || activeSession?.taskPairEngineState === 'off'
+  const activeDaemonSupervisionMode = isShareScopedSession
+    ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
+    : extractSessionSupervisionSnapshot(activeSession?.transportConfig)?.mode ?? SUPERVISION_MODE.OFF;
+  const daemonTaskPairOffWhileSupposedlyOn = quickSupervisionMode !== SUPERVISION_MODE.OFF
+    && activeSession?.taskPairEngineState === 'off'
+    && activeDaemonSupervisionMode === quickSupervisionMode;
+  const isPairEngineInactive = (quickSupervisionMode !== SUPERVISION_MODE.OFF && supervisionSnapshot?.pairEngine === 'legacy')
+    || daemonTaskPairOffWhileSupposedlyOn
     || isPairEngineDisabledByDeployment;
   const isNonDevSupervisionActive = quickSupervisionMode !== SUPERVISION_MODE.OFF
     && !isPairEngineInactive;
@@ -5009,6 +5015,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       supervisionRetryTimersRef.current.delete(sessionKey);
     }
   }, []);
+
+  useEffect(() => {
+    if (!nonDeveloperMode) return;
+    setOpenSpecAutoDetailsOpen(false);
+    setOpenSpecOpen(false);
+    setOpenSpecAutoLauncherChange(null);
+    setAutoOpen(false);
+    setP2pOpen(false);
+    setP2pConfigOpen(false);
+    setModelOpen(false);
+    setThinkingOpen(false);
+  }, [nonDeveloperMode]);
 
   useEffect(() => () => {
     for (const timer of supervisionRetryTimersRef.current.values()) clearTimeout(timer);
@@ -6031,9 +6049,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               auditTargetSessionName: _legacyTarget,
               auditTargetFingerprint: _legacyFingerprint,
               peerAuditPromptVersion: _legacyPrompt,
+              pairEngine: existingPairEngine,
               ...automaticSnapshot
             } = supervisionSnapshot;
-            return { ...automaticSnapshot, mode: SUPERVISION_MODE.OFF };
+            return {
+              ...automaticSnapshot,
+              ...(existingPairEngine === 'legacy' ? { pairEngine: 'legacy' as const } : {}),
+              mode: SUPERVISION_MODE.OFF,
+            };
           })()
         : { mode: SUPERVISION_MODE.OFF };
 
@@ -12331,7 +12354,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>,
         document.body,
       )}
-      {openSpecAutoDetailsOpen && (
+      {!nonDeveloperMode && openSpecAutoDetailsOpen && (
         <OpenSpecAutoDeliverDetailsPanel
           projection={openSpecAutoProjection}
           stopPending={openSpecAutoDeliver.stopPending}

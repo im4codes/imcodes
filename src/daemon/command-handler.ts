@@ -1357,6 +1357,21 @@ function normalizeTransportConfigUpdate(value: unknown): Record<string, unknown>
     : undefined;
 }
 
+function isStaleTransportConfigVersion(record: SessionRecord, cmd: Record<string, unknown>): { stale: boolean; incomingVersion?: number } {
+  const incomingVersion = typeof cmd.configVersion === 'number' && Number.isFinite(cmd.configVersion)
+    ? cmd.configVersion
+    : undefined;
+  if (
+    incomingVersion !== undefined
+    && typeof record.transportConfigVersion === 'number'
+    && Number.isFinite(record.transportConfigVersion)
+    && incomingVersion < record.transportConfigVersion
+  ) {
+    return { stale: true, incomingVersion };
+  }
+  return { stale: false, incomingVersion };
+}
+
 async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = cmd.sessionName as string | undefined;
   if (!sessionName) {
@@ -1366,6 +1381,14 @@ async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, 
   const record = getSession(sessionName);
   if (!record) {
     logger.warn({ sessionName }, 'session.update_transport_config: session not found in store');
+    return;
+  }
+  const versionCheck = isStaleTransportConfigVersion(record, cmd);
+  if (versionCheck.stale) {
+    logger.debug(
+      { sessionName, incomingVersion: versionCheck.incomingVersion, currentVersion: record.transportConfigVersion },
+      'session.update_transport_config: stale configVersion — ignoring',
+    );
     return;
   }
   // Distinguish "cmd did not include transportConfig" from "cmd set transportConfig=null".
@@ -1390,6 +1413,7 @@ async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, 
   const nextRecord: SessionRecord = {
     ...record,
     transportConfig: nextTransportConfig,
+    ...(versionCheck.incomingVersion !== undefined ? { transportConfigVersion: versionCheck.incomingVersion } : {}),
     updatedAt: Date.now(),
   };
   upsertSession(nextRecord);
@@ -1413,6 +1437,14 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
     logger.warn({ sessionName }, 'subsession.update_transport_config: session not found in store');
     return;
   }
+  const versionCheck = isStaleTransportConfigVersion(record, cmd);
+  if (versionCheck.stale) {
+    logger.debug(
+      { sessionName, incomingVersion: versionCheck.incomingVersion, currentVersion: record.transportConfigVersion },
+      'subsession.update_transport_config: stale configVersion — ignoring',
+    );
+    return;
+  }
   if (!('transportConfig' in cmd)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: missing transportConfig field — ignoring');
     return;
@@ -1430,6 +1462,7 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
   const nextRecord: SessionRecord = {
     ...record,
     transportConfig: nextTransportConfig,
+    ...(versionCheck.incomingVersion !== undefined ? { transportConfigVersion: versionCheck.incomingVersion } : {}),
     updatedAt: Date.now(),
   };
   upsertSession(nextRecord);
@@ -7965,7 +7998,7 @@ async function handleGetSessions(serverLink: ServerLink): Promise<void> {
       type: 'session_list',
       daemonVersion: serverLink.daemonVersion,
       sessions,
-      ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
+      taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
     });
   } catch {
     // not connected

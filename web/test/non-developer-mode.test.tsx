@@ -1194,12 +1194,15 @@ describe('Global Non-Developer UI Mode', () => {
           transportConfig: expect.objectContaining({
             supervision: expect.objectContaining({
               mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-              pairEngine: 'pairs',
             }),
           }),
         }),
       );
     });
+    const sentTransportConfig = (ws.sendSessionCommand.mock.calls.at(-1)?.[1] as {
+      transportConfig?: { supervision?: { pairEngine?: string } };
+    })?.transportConfig;
+    expect(sentTransportConfig?.supervision?.pairEngine).toBeUndefined();
     dlg.unmount();
 
     // 2) SessionControls with pairEngine=legacy on session snapshot shows Co-pilot: Off honestly until repaired,
@@ -1230,6 +1233,33 @@ describe('Global Non-Developer UI Mode', () => {
     const disabledBtn = screen.getByTestId('nondev-supervision-toggle') as HTMLButtonElement;
     expect(disabledBtn.textContent).toContain('Co-pilot: Off');
     expect(disabledBtn.disabled).toBe(true);
+
+    // Reconnecting with a fresh session_list that omits taskPairEngineEnvDisabled clears the stale disabled flag on the same page
+    const { mergeSessionListEntry } = await import('../src/session-list-merge.js');
+    const reconnectedSession = mergeSessionListEntry(
+      {
+        name: 'deck_app_brain',
+        project: 'app',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        taskPairEngineState: 'off',
+        transportConfig: null,
+      },
+      makeBrainSession({ transportConfig: legacySnapshotTransport, taskPairEngineState: 'off', taskPairEngineEnvDisabled: true }),
+    );
+    expect(reconnectedSession.taskPairEngineEnvDisabled).toBe(false);
+    envDisabledView.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-1"
+        activeSession={reconnectedSession}
+        quickData={quickData}
+      />,
+    );
+    const unlockedBtn = screen.getByTestId('nondev-supervision-toggle') as HTMLButtonElement;
+    expect(unlockedBtn.disabled).toBe(false);
     envDisabledView.unmount();
 
     // 3) Explicit toggle ON retries once on 409 non-supervision CAS race, and respects concurrent OFF on 409
@@ -1276,7 +1306,95 @@ describe('Global Non-Developer UI Mode', () => {
       expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(2);
       expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
     });
+
+    // Clicking OFF strips explicit pairEngine='pairs' so the daemon stops pair heartbeat
+    onClickView.rerender(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-1"
+        activeSession={makeBrainSession({
+          taskPairEngineState: 'pairs',
+          transportConfig: buildTransportConfigWithSupervision(null, parseSessionSupervisionSnapshot({
+            mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+            pairEngine: 'pairs',
+            backend: 'claude-code-sdk',
+            model: 'sonnet',
+            timeoutMs: 30_000,
+            promptVersion: 'supervision_decision_v1',
+            executionPools: {
+              state: 'configured',
+              primaryDevelopmentPool: { configs: [{ capabilityId: 'c1', agentType: 'claude-code-sdk', runtimeType: 'transport', providerFamily: 'anthropic', model: 'sonnet' }] },
+              economyTaskPool: { configs: [] },
+            },
+          })!),
+        })}
+        quickData={quickData}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+    await waitFor(() => {
+      expect(patchSessionSupervisionMock).toHaveBeenCalled();
+    });
+    const offSnapshotArg = patchSessionSupervisionMock.mock.calls.at(-1)?.[2] as { mode?: string; pairEngine?: string };
+    expect(offSnapshotArg.mode).toBe(SUPERVISION_MODE.OFF);
+    expect(offSnapshotArg.pairEngine).toBeUndefined();
     onClickView.unmount();
+
+    // Turning Non-Developer Mode ON closes SessionControls' own OpenSpecAutoDeliverDetailsPanel
+    __resetSharedResourcesForTests();
+    __resetPrefCacheForTests();
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER);
+    const detailHandlers = new Set<(msg: Record<string, unknown>) => void>();
+    const detailWs = {
+      ...ws,
+      onMessage: (cb: (msg: Record<string, unknown>) => void) => {
+        detailHandlers.add(cb);
+        return () => detailHandlers.delete(cb);
+      },
+      send: vi.fn(),
+    };
+    const controlsWithDetails = render(
+      <>
+        <SessionControls
+          ws={detailWs as never}
+          connected
+          serverId="srv-1"
+          activeSession={makeBrainSession({ transportConfig: null })}
+          quickData={quickData}
+        />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_app_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+    fireEvent.click(await screen.findByText('OpenSpec'));
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('@shared/openspec-auto-deliver-constants.js');
+    for (const h of detailHandlers) {
+      h({
+        type: OPENSPEC_AUTO_DELIVER_MSG.PROJECTION,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-details-1',
+          changeName: 'demo-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_app_brain',
+        },
+      });
+    }
+    fireEvent.click(await screen.findByText('openspec.auto.view'));
+    expect(await screen.findByTestId('openspec-auto-details')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('openspec-auto-details')).toBeNull();
+    });
+    controlsWithDetails.unmount();
 
     // 4) SubSessionBar keeps machine-wide Team + Auto-Deliver stop buttons visible with failed retry state
     const onStopRun = vi.fn();

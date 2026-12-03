@@ -263,9 +263,7 @@ export function mergeSessionListEntry(
     taskPairEngineState: incoming.taskPairEngineState !== undefined
       ? incoming.taskPairEngineState
       : existing?.taskPairEngineState,
-    taskPairEngineEnvDisabled: incoming.taskPairEngineEnvDisabled !== undefined
-      ? incoming.taskPairEngineEnvDisabled
-      : existing?.taskPairEngineEnvDisabled,
+    taskPairEngineEnvDisabled: incoming.taskPairEngineEnvDisabled === true,
     transportPendingMessages: nextPendingMessages,
     transportPendingMessageEntries: nextPendingEntries,
     queueEpoch: hasPendingSyncPatch ? (pendingSyncPatch.queueEpoch ?? existing?.queueEpoch) : existing?.queueEpoch,
@@ -302,6 +300,7 @@ export function mergeRestSessionEntry(
     {
       ...restEntry,
       state: nextState,
+      taskPairEngineEnvDisabled: restEntry.taskPairEngineEnvDisabled ?? existing.taskPairEngineEnvDisabled,
       ...(providerChanged
         ? {}
         : {

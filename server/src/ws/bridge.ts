@@ -7496,6 +7496,7 @@ export class WsBridge {
         this.daemonWs = null;
         this.authenticated = false;
         this.daemonAuthenticatedAt = 0;
+        this.taskPairEngineEnvDisabled = false;
         this.clearAutoBootstrapVerifyRetryTimer();
         // Audit fix (78-server reconnect-storm) — drop the auth promise
         // so the next reconnect's message handlers don't await a stale
@@ -8228,12 +8229,21 @@ export class WsBridge {
           return;
         }
         if (browserMessageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
+          const shareState = this.browserShareStates.get(ws);
+          let rows = sessionName
+            ? this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName)
+            : this.openspecAutoDeliverProjectionCache.getAllListRows();
+          if (shareState) {
+            rows = rows.filter((row) =>
+              shareStateCoversSession(shareState, row.owningMainSessionName)
+              || (row.launchedFromSessionName ? shareStateCoversSession(shareState, row.launchedFromSessionName) : false)
+              || (row.targetImplementationSessionName ? shareStateCoversSession(shareState, row.targetImplementationSessionName) : false),
+            );
+          }
           safeSend(ws, JSON.stringify({
             type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
             requestId: msg.requestId,
-            rows: sessionName
-              ? this.openspecAutoDeliverProjectionCache.getListRowsForSession(sessionName)
-              : this.openspecAutoDeliverProjectionCache.getAllListRows(),
+            rows,
           }));
           return;
         }
@@ -14760,6 +14770,7 @@ export class WsBridge {
       this.rejectAllPendingFileTransfers('daemon_disconnected');
       this.daemonWs = null;
       this.authenticated = false;
+      this.taskPairEngineEnvDisabled = false;
       this.closeAllTcpTunnels(close.code, close.reason);
       this.clearPendingDaemonTunnelAbortsForGeneration(closingGeneration);
       if (close.terminate && typeof (closingWs as { terminate?: () => void }).terminate === 'function') {
@@ -19104,8 +19115,11 @@ export class WsBridge {
     messageType: string,
   ): Promise<{ ok: true } | { ok: false }> {
     if (!sessionName) {
-      return messageType === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST
-        && !this.browserShareStates.has(ws)
+      if (messageType !== OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST) {
+        return { ok: false };
+      }
+      const shareState = this.browserShareStates.get(ws);
+      return !shareState || shareState.snapshot.target.kind === 'server'
         ? { ok: true }
         : { ok: false };
     }

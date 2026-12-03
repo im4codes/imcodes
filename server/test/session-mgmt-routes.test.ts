@@ -746,6 +746,7 @@ describe('session-mgmt persistence routes', () => {
       type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName: 'deck_proj_brain',
       transportConfig,
+      configVersion: expect.any(Number),
     });
   });
 
@@ -798,6 +799,7 @@ describe('session-mgmt persistence routes', () => {
       type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
       sessionName: 'deck_proj_brain',
       transportConfig,
+      configVersion: expect.any(Number),
     });
   });
 

@@ -257,6 +257,8 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   serviceTier?: string;
   /** Provider-specific transport settings that must not expand the top-level schema. */
   transportConfig?: Record<string, unknown>;
+  /** Monotonic server commit version last applied via transport_config updates. */
+  transportConfigVersion?: number;
   /** Parent main session name (e.g. `deck_proj_brain`) — links sub-sessions to their parent. */
   parentSession?: string;
   /** Runtime type — 'process' for tmux, 'transport' for network-backed. Defaults to 'process' for backward compat. */

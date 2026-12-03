@@ -203,7 +203,7 @@ export function createSupervisionHeartbeatProjectionSyncHandler(deps: {
             type: 'session_list',
             daemonVersion: link.daemonVersion,
             sessions,
-            ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
+            taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
           });
         }
         for (const name of names) {
@@ -1430,7 +1430,7 @@ export async function startup(): Promise<DaemonContext> {
           type: 'session_list',
           daemonVersion: serverLink.daemonVersion,
           sessions,
-          ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
+          taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
         });
       } catch { /* not connected */ }
     });

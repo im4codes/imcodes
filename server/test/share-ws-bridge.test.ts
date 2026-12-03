@@ -4497,4 +4497,95 @@ describe('WsBridge share-scoped sockets', () => {
     }
     expect(daemon.sentJson.some((m) => m.type === TRANSPORT_MSG.LIST_MODELS)).toBe(false);
   });
+
+  it('allows targetless LIST_REQUEST for whole-server shares and restricts covered rows, while requiring sessionName on concrete shares', async () => {
+    const now = 1_800_000_000_000;
+    const bridge = WsBridge.get(serverId);
+    const db = makeDb();
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db, { JWT_SIGNING_KEY: 'share-ws-openspec-list-key' } as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 't' }));
+    await flushAsync();
+
+    bridge.rememberOpenSpecAutoDeliverProjectionForTests({
+      runId: 'run-covered-a',
+      changeName: 'change-a',
+      owningMainSessionName: 'deck_app_brain',
+      targetImplementationSessionName: 'deck_app_brain',
+      projectionVersion: 1,
+      generation: 1,
+      status: 'implementation_task_loop',
+      stage: 'implementation_task_loop',
+    });
+    bridge.rememberOpenSpecAutoDeliverProjectionForTests({
+      runId: 'run-uncovered-b',
+      changeName: 'change-b',
+      owningMainSessionName: 'deck_other_brain',
+      targetImplementationSessionName: 'deck_other_brain',
+      projectionVersion: 1,
+      generation: 1,
+      status: 'implementation_task_loop',
+      stage: 'implementation_task_loop',
+    });
+
+    const serverTarget: ShareTarget = { kind: 'server', serverId };
+    const serverCov = { ...coverage(serverTarget, 'participant', now), serverParticipantAuthority: true };
+    bridge.setShareCoverageResolverForTests(async () => serverCov);
+    const serverSock = new MockWs();
+    bridge.handleShareBrowserConnection(serverSock as never, 'srv-part', db, {
+      ticketId: 'ticket-srv-part',
+      target: serverTarget,
+      snapshot: serverCov,
+    });
+    serverSock.sent.length = 0;
+
+    serverSock.emit('message', JSON.stringify({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+      requestId: 'req-srv-list',
+    }));
+    await flushAsync();
+
+    const srvResp = serverSock.sentJson.find((m) => m.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE);
+    expect(srvResp).toMatchObject({
+      requestId: 'req-srv-list',
+      rows: expect.arrayContaining([
+        expect.objectContaining({ runId: 'run-covered-a' }),
+        expect.objectContaining({ runId: 'run-uncovered-b' }),
+      ]),
+    });
+
+    const mainTarget: ShareTarget = { kind: 'main', serverId, sessionName: 'deck_app_brain' };
+    const mainCov = coverage(mainTarget, 'participant', now);
+    bridge.setShareCoverageResolverForTests(async () => mainCov);
+    const mainSock = new MockWs();
+    bridge.handleShareBrowserConnection(mainSock as never, 'main-part', db, {
+      ticketId: 'ticket-main-part',
+      target: mainTarget,
+      snapshot: mainCov,
+    });
+    mainSock.sent.length = 0;
+
+    mainSock.emit('message', JSON.stringify({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+      requestId: 'req-main-covered',
+      sessionName: 'deck_app_brain',
+    }));
+    mainSock.emit('message', JSON.stringify({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+      requestId: 'req-main-uncovered',
+      sessionName: 'deck_other_brain',
+    }));
+    await flushAsync();
+
+    expect(mainSock.sentJson).toContainEqual(expect.objectContaining({
+      type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+      requestId: 'req-main-covered',
+      rows: [expect.objectContaining({ runId: 'run-covered-a' })],
+    }));
+    expect(mainSock.sentJson).toContainEqual(expect.objectContaining({
+      type: 'error',
+      code: SHARE_REASONS.DIRECT_SURFACE_DENIED,
+      originalType: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+    }));
+  });
 });

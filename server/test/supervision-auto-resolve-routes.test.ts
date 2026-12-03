@@ -84,6 +84,17 @@ vi.mock('../src/routes/share-http-auth.js', () => ({
   resolveServerMemberAccessOrShareDeny: vi.fn(async () => ({ ok: true })),
 }));
 
+const buildHttpSharedActorMock = vi.fn(async (_db: unknown, opts: { actionId: string; origin: string; coverage: { target: unknown } }) => ({
+  origin: opts.origin,
+  actionId: opts.actionId,
+  snapshot: { target: opts.coverage.target },
+}));
+
+vi.mock('../src/share/http-shared-actor.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/share/http-shared-actor.js')>(),
+  buildHttpSharedActor: (...args: unknown[]) => buildHttpSharedActorMock(...args as Parameters<typeof buildHttpSharedActorMock>),
+}));
+
 const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
 
 function buildApp() {
@@ -117,6 +128,13 @@ function makeConfiguredDefaults() {
 describe('POST supervision/auto-resolve routes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUpdateSession.mockReset();
+    mockUpdateSessionTransportConfigCas.mockReset();
+    mockGetDbSessionByName.mockReset();
+    mockGetUserPref.mockReset();
+    mockSetUserPref.mockReset();
+    sendToDaemonMock.mockReset();
+    sendMachineConfigRequestMock.mockReset();
     bridgeState.taskPairEngineEnvDisabled = false;
     mockUpdateSessionTransportConfigCas.mockResolvedValue(true);
     mockResolveHttpShareAccess.mockResolvedValue({ actor: { kind: 'owner', userId: 'owner-user' } });
@@ -396,9 +414,9 @@ describe('POST supervision/auto-resolve routes', () => {
     });
 
     expect(res.status).toBe(200);
-    const body = await res.json() as { transportConfig: { supervision: { mode: string; pairEngine: string } } };
+    const body = await res.json() as { transportConfig: { supervision: { mode: string; pairEngine?: string } } };
     expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
-    expect(body.transportConfig.supervision.pairEngine).toBe('pairs');
+    expect(body.transportConfig.supervision.pairEngine).toBeUndefined();
   });
 
   it('returns 422 pair_engine_disabled when daemon deployment disables task pairs', async () => {
@@ -428,7 +446,6 @@ describe('POST supervision/auto-resolve routes', () => {
       customMeta: 'kept-from-tab2',
       supervision: {
         mode: SUPERVISION_MODE.OFF,
-        pairEngine: 'pairs',
         backend: 'claude-code-sdk',
         model: 'sonnet',
         timeoutMs: 30_000,
@@ -536,9 +553,124 @@ describe('POST supervision/auto-resolve routes', () => {
     });
 
     expect(mergeRes.status).toBe(200);
-    const mergeBody = await mergeRes.json() as { transportConfig: { unrelatedSetting?: string; supervision: { mode: string; pairEngine: string } } };
+    const mergeBody = await mergeRes.json() as { transportConfig: { unrelatedSetting?: string; supervision: { mode: string; pairEngine?: string } } };
     expect(mergeBody.transportConfig.unrelatedSetting).toBe('from-other-tab');
     expect(mergeBody.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
-    expect(mergeBody.transportConfig.supervision.pairEngine).toBe('pairs');
+    expect(mergeBody.transportConfig.supervision.pairEngine).toBeUndefined();
+  });
+
+  it('orders ON->OFF daemon relays with strictly monotonic configVersion when ON delays at buildHttpSharedActor while OFF publishes first, and strips pairEngine on OFF', async () => {
+    const existingDefaults = makeConfiguredDefaults();
+    mockGetUserPref.mockResolvedValue(JSON.stringify(existingDefaults));
+    const shareCoverage = {
+      target: { kind: 'server', serverId: 'srv-1' } as const,
+      effectiveRole: 'participant' as const,
+      historyCutoffAt: 0,
+      nextCoverageRecheckAt: null,
+      coveringShareIds: ['share-srv-1'],
+      primaryShareId: 'share-srv-1',
+      authorizedAt: 1_000,
+    };
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      actor: { kind: 'share', effectiveActorRole: 'participant', coverage: shareCoverage },
+    });
+
+    // Delay only the first buildHttpSharedActor call (ON commit) so OFF commits and publishes first.
+    let releaseDelayedActor!: () => void;
+    const delayedActorGate = new Promise<void>((resolve) => { releaseDelayedActor = resolve; });
+    buildHttpSharedActorMock
+      .mockImplementationOnce(async (_db, opts) => {
+        await delayedActorGate;
+        return { origin: opts.origin, actionId: opts.actionId, snapshot: { target: opts.coverage.target } };
+      })
+      .mockImplementationOnce(async (_db, opts) => ({
+        origin: opts.origin,
+        actionId: opts.actionId,
+        snapshot: { target: opts.coverage.target },
+      }));
+
+    mockGetDbSessionByName
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 500,
+        transport_config: null,
+      })
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 500,
+        transport_config: null,
+      })
+      .mockResolvedValueOnce({
+        server_id: 'srv-1',
+        name: 'deck_app_brain',
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        updated_at: 501,
+        transport_config: {
+          supervision: {
+            mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+            pairEngine: 'pairs',
+            backend: 'claude-code-sdk',
+            model: 'sonnet',
+            timeoutMs: 30_000,
+            promptVersion: 'supervision_decision_v1',
+            maxParseRetries: 2,
+            maxAutoContinueStreak: 3,
+            maxAutoContinueTotal: 10,
+            maxAuditLoops: 3,
+            taskRunPromptVersion: 'task_run_v1',
+            executionPools: existingDefaults.executionPools,
+          },
+        },
+      });
+
+    const app = buildApp();
+    const pendingOnPromise = app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+
+    await vi.waitFor(() => {
+      expect(buildHttpSharedActorMock).toHaveBeenCalledTimes(1);
+    });
+
+    const offRes = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ supervision: { mode: SUPERVISION_MODE.OFF } }),
+    });
+    expect(offRes.status).toBe(200);
+    const offBody = await offRes.json() as { transportConfig: { supervision: { mode: string; pairEngine?: string; executionPools: { state: string } } } };
+    expect(offBody.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.OFF);
+    expect(offBody.transportConfig.supervision.pairEngine).toBeUndefined();
+    expect(offBody.transportConfig.supervision.executionPools.state).toBe('configured');
+
+    releaseDelayedActor();
+    const onRes = await pendingOnPromise;
+    expect(onRes.status).toBe(200);
+
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(2);
+    const offRelay = JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0])) as {
+      type: string;
+      configVersion: number;
+      transportConfig: { supervision: { mode: string; pairEngine?: string } };
+    };
+    const delayedOnRelay = JSON.parse(String(sendToDaemonMock.mock.calls[1]?.[0])) as {
+      type: string;
+      configVersion: number;
+      transportConfig: { supervision: { mode: string } };
+    };
+    expect(offRelay.type).toBe(DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG);
+    expect(offRelay.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.OFF);
+    expect(offRelay.transportConfig.supervision.pairEngine).toBeUndefined();
+    expect(delayedOnRelay.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
+    expect(delayedOnRelay.configVersion).toBeLessThan(offRelay.configVersion);
   });
 });

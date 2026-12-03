@@ -16,6 +16,7 @@ import {
   resolveServerMemberAccessOrShareDeny,
 } from './share-http-auth.js';
 import { buildHttpSharedActor, isWholeServerShareAccess } from '../share/http-shared-actor.js';
+import { allocateTransportConfigVersion } from './transport-config-version.js';
 import { WsBridge } from '../ws/bridge.js';
 import logger from '../util/logger.js';
 import { listActiveSharesForUser } from '../db/tab-sharing.js';
@@ -668,6 +669,9 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
       bridge.invalidateSessionAgentTypeCache?.(subSessionName);
     }
   }
+  const patchedSubTransportConfigVersion = !shouldRestartSubSession && body.transportConfig !== undefined
+    ? allocateTransportConfigVersion(serverId, subSessionName)
+    : undefined;
   if (!shouldRestartSubSession && body.label !== undefined) {
     try {
       bridge.sendToDaemon(JSON.stringify({
@@ -687,6 +691,7 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
         type: DAEMON_COMMAND_TYPES.SUBSESSION_UPDATE_TRANSPORT_CONFIG,
         sessionName: subSessionName,
         transportConfig: body.transportConfig ?? null,
+        configVersion: patchedSubTransportConfigVersion,
         ...(sharedActor ? { sharedActor } : {}),
       }));
     } catch (err) {

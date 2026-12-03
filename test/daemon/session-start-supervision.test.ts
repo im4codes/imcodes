@@ -198,11 +198,139 @@ describe('handleStart initial supervision transportConfig persistence', () => {
         taskPairEngineState: 'off',
         taskPairEngineEnvDisabled: true,
       });
+
+      // Reconnecting after removing deployment env override explicitly emits taskPairEngineEnvDisabled: false
+      delete process.env[TASK_PAIR_ENGINE_ENV];
+      const clearedItems = await buildSessionList();
+      expect(clearedItems[0]).toMatchObject({
+        name: 'deck_proj_brain',
+        taskPairEngineEnvDisabled: false,
+      });
     } finally {
       if (prevEnv === undefined) delete process.env[TASK_PAIR_ENGINE_ENV];
       else process.env[TASK_PAIR_ENGINE_ENV] = prevEnv;
       vi.mocked(listSessions).mockReturnValue([]);
       vi.mocked(getSession).mockReturnValue(undefined as never);
+    }
+  });
+
+  it('turns real pair heartbeat ON->OFF across transport_config updates while preserving manual pairs and dropping stale lower-version ON after newer OFF', async () => {
+    const {
+      isPairsEngineProject,
+      isTaskPairsAvailable,
+      resolveTaskPairEngineState,
+      taskPairSupervisionStatus,
+    } = await import('../../src/daemon/task-pairs/engine.js');
+    const { DAEMON_COMMAND_TYPES } = await import('../../shared/daemon-command-types.js');
+    const { getSession, listSessions, upsertSession } = await import('../../src/store/session-store.js');
+
+    const localStore = new Map<string, Record<string, unknown>>([
+      ['deck_race_brain', {
+        name: 'deck_race_brain',
+        projectName: 'race',
+        role: 'brain',
+        agentType: 'claude-code-sdk',
+        state: 'idle',
+        projectDir: '/tmp/race',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: 100,
+        updatedAt: 100,
+      }],
+    ]);
+    vi.mocked(getSession).mockImplementation((name: string) => localStore.get(name) as never ?? null);
+    vi.mocked(listSessions).mockImplementation(() => Array.from(localStore.values()) as never[]);
+    vi.mocked(upsertSession).mockImplementation((record) => {
+      localStore.set(record.name, record as unknown as Record<string, unknown>);
+    });
+
+    try {
+      const link = makeServerLink();
+      const pools = {
+        state: 'configured' as const,
+        primaryDevelopmentPool: {
+          configs: [configFromExecutionPoolEntry({ provider: 'claude-code-sdk', model: 'sonnet', role: 'both', enabled: true })],
+        },
+        economyTaskPool: { configs: [] },
+      };
+      const onConfig = buildTransportConfigWithSupervision(null, parseSessionSupervisionSnapshot({
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        backend: 'claude-code-sdk',
+        model: 'sonnet',
+        timeoutMs: 30_000,
+        promptVersion: 'supervision_decision_v1',
+        executionPools: pools,
+      }));
+      const offConfig = buildTransportConfigWithSupervision(onConfig, parseSessionSupervisionSnapshot({
+        mode: SUPERVISION_MODE.OFF,
+        backend: 'claude-code-sdk',
+        model: 'sonnet',
+        timeoutMs: 30_000,
+        promptVersion: 'supervision_decision_v1',
+        executionPools: pools,
+      }));
+
+      // 1) Initial ON (configVersion 200) enables heartbeat
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_race_brain',
+        transportConfig: onConfig,
+        configVersion: 200,
+      }, link as never);
+      await vi.waitFor(() => {
+        expect(resolveTaskPairEngineState('race')).toBe('pairs');
+        expect(link.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'session_list' }));
+      });
+      expect(isPairsEngineProject('race')).toBe(true);
+      expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'on', heartbeat: true });
+      expect(isTaskPairsAvailable('race')).toBe(true);
+
+      // 2) Turn OFF (configVersion 201) stops heartbeat while keeping manual pairs and configured pools
+      link.send.mockClear();
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_race_brain',
+        transportConfig: offConfig,
+        configVersion: 201,
+      }, link as never);
+      await vi.waitFor(() => {
+        expect(resolveTaskPairEngineState('race')).toBe('off');
+        expect(link.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'session_list' }));
+      });
+      expect(isPairsEngineProject('race')).toBe(false);
+      expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'off', heartbeat: false });
+      expect(isTaskPairsAvailable('race')).toBe(true);
+      expect(parseSessionSupervisionSnapshot(
+        (localStore.get('deck_race_brain')?.transportConfig as Record<string, unknown> | undefined)?.supervision,
+      )?.executionPools.state).toBe('configured');
+
+      // 3) Stale delayed ON (configVersion 200 < 201) arrives late after OFF -> daemon ignores it!
+      applySnapshotUpdateMock.mockClear();
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_race_brain',
+        transportConfig: onConfig,
+        configVersion: 200,
+      }, link as never);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(applySnapshotUpdateMock).not.toHaveBeenCalled();
+      expect(resolveTaskPairEngineState('race')).toBe('off');
+      expect(localStore.get('deck_race_brain')?.transportConfigVersion).toBe(201);
+
+      // 4) Backward compatibility: unversioned frame from older server (configVersion omitted) still applies
+      handleWebCommand({
+        type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: 'deck_race_brain',
+        transportConfig: onConfig,
+      }, link as never);
+      await vi.waitFor(() => {
+        expect(resolveTaskPairEngineState('race')).toBe('pairs');
+      });
+    } finally {
+      vi.mocked(listSessions).mockReturnValue([]);
+      vi.mocked(getSession).mockReturnValue(undefined as never);
+      vi.mocked(upsertSession).mockImplementation(() => undefined);
     }
   });
 });

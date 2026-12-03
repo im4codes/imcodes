@@ -221,7 +221,7 @@ function baseItem(s: SessionRecord): SessionListItem {
     transportConfig: s.transportConfig,
     supervisionHeartbeat: getSupervisionHeartbeatProjectionForWire(s.name),
     ...(s.role === 'brain' ? { taskPairEngineState: resolveTaskPairEngineState(s.projectName) } : {}),
-    ...(isTaskPairEngineDisabledByDeploymentEnv() ? { taskPairEngineEnvDisabled: true } : {}),
+    taskPairEngineEnvDisabled: isTaskPairEngineDisabledByDeploymentEnv(),
     ...(queuePayload ?? {}),
     executionTemplateEligible: eligibility.eligible,
     ...(eligibility.eligible

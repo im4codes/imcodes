@@ -19179,4 +19179,120 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nonDevMockState.set('developer');
     view.unmount();
   }, 15000);
+
+  it('keeps cross-session Stop buttons for a shared participant switching into Non-Developer Mode on another session', async () => {
+    const { OPENSPEC_AUTO_DELIVER_MSG } = await import('../src/openspec-auto-deliver.js');
+    history.replaceState(null, '', '/#/srv-shared/deck_beta_brain?shared=share-tab-b');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+
+    const shareBeta = {
+      id: 'share-tab-b',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Beta',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_beta_brain' },
+    };
+    const shareAlpha = {
+      id: 'share-tab-a',
+      serverId: 'srv-shared',
+      serverName: 'Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      targetLabel: 'Alpha',
+      target: { kind: 'main' as const, serverId: 'srv-shared', sessionName: 'deck_alpha_brain' },
+    };
+    discoverSharedEntriesMock.mockResolvedValue([shareBeta, shareAlpha]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'srv-shared', name: 'Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+      target: shareBeta.target,
+      coverage: {
+        effectiveRole: 'participant',
+        historyCutoffAt: 0,
+        nextCoverageRecheckAt: null,
+        coveringShareIds: ['share-tab-b', 'share-tab-a'],
+        primaryShareId: 'share-tab-b',
+        authorizedAt: Date.now(),
+      },
+      sessions: [
+        { sessionName: 'deck_beta_brain', title: 'Beta', state: 'idle', agentType: 'claude-code-sdk' },
+        { sessionName: 'deck_alpha_brain', title: 'Alpha', state: 'running', agentType: 'claude-code-sdk' },
+      ],
+      subSessions: [],
+    });
+
+    const { App } = await importApp();
+    const { UsageFooter } = await import('../src/components/UsageFooter.js');
+    const view = render(
+      <>
+        <App />
+        <UsageFooter
+          usage={{ inputTokens: 0, cacheTokens: 0, contextWindow: 1000 }}
+          sessionName="deck_beta_brain"
+          agentType="claude-code-sdk"
+        />
+      </>,
+    );
+
+    await screen.findByTestId('session-pane-deck_beta_brain');
+    const sharedWs = await waitFor(() => {
+      const found = wsInstances.find((instance) => (instance.options?.shareTarget as { kind?: string } | undefined)?.kind === 'main');
+      if (!found) throw new Error('missing share ws');
+      return found;
+    });
+
+    // Participant receives active Auto-Deliver projection for authorized session alpha while viewing session beta
+    await act(async () => {
+      sharedWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STATUS_PROJECTION,
+        projection: {
+          visibility: 'full',
+          projectionVersion: 1,
+          runId: 'ad-shared-alpha',
+          changeName: 'alpha-shared-change',
+          presetId: 'standard',
+          status: 'implementation_task_loop',
+          stage: 'implementation_task_loop',
+          owningMainSessionName: 'deck_alpha_brain',
+          launchedFromSessionName: 'deck_alpha_brain',
+          targetImplementationSessionName: 'deck_alpha_brain',
+        },
+      });
+    });
+
+    // Enter Non-Developer Mode -> scoped share must NOT send targetless LIST_REQUEST that wipes alpha's run
+    sharedWs.send.mockClear();
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mock-nd-stop-auto-ad-shared-alpha')).toBeTruthy();
+    });
+    const listRequests = sharedWs.send.mock.calls
+      .map((c) => c[0] as { type?: string; sessionName?: string; requestId?: string })
+      .filter((m) => m?.type === OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST);
+    expect(listRequests.every((r) => typeof r.sessionName === 'string' && r.sessionName.length > 0)).toBe(true);
+
+    // Even if a stale targetless empty LIST_RESPONSE arrives from an older server, alpha's Stop button stays intact
+    await act(async () => {
+      sharedWs.emit({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE,
+        requestId: 'legacy-targetless',
+        rows: [],
+      });
+    });
+    const alphaStopBtn = await screen.findByTestId('mock-nd-stop-auto-ad-shared-alpha');
+    fireEvent.click(alphaStopBtn);
+    await waitFor(() => {
+      expect(sharedWs.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: OPENSPEC_AUTO_DELIVER_MSG.STOP,
+        sessionName: 'deck_alpha_brain',
+        runId: 'ad-shared-alpha',
+      }));
+    });
+
+    fireEvent.click(screen.getByTestId('nondev-mode-toggle'));
+    nonDevMockState.set('developer');
+    view.unmount();
+  }, 20000);
 });

@@ -809,7 +809,6 @@ export function NewSessionDialog({
           const uiLocale = normalizeSupervisionUiLocale(i18n?.language);
           const initialSnapshot = parseSessionSupervisionSnapshot({
             mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
-            pairEngine: 'pairs',
             backend: resolved.defaults.backend,
             model: resolved.defaults.model,
             timeoutMs: resolved.defaults.timeoutMs,

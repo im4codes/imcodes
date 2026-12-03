@@ -3253,6 +3253,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }),
     [activeSharedEntryConfirmedRevoked, deniedSharedEntryIds, effectiveMainSessions, revokedSharedTargetsForServer, selectedServerId, selectedShareCoverageRole, selectedShareTarget, sharedEntries],
   );
+  const mergedMainSessionsRef = useRef(mergedMainSessions);
+  mergedMainSessionsRef.current = mergedMainSessions;
   const navigableMainSessions = useMemo(
     () => mergedMainSessions.filter(isNavigableMainSession),
     [mergedMainSessions],
@@ -5957,6 +5959,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   type MachineAutoDeliverEntry = {
     runId: string;
     sessionName: string | null;
+    owningMainSessionName?: string | null;
+    launchedFromSessionName?: string | null;
     canStop: boolean;
     stopPending: boolean;
     failed: boolean;
@@ -5964,6 +5968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   };
   const [machineAutoDeliverRuns, setMachineAutoDeliverRuns] = useState<Map<string, MachineAutoDeliverEntry>>(() => new Map());
   const machineAutoDeliverStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const machineAutoDeliverListRequestsRef = useRef<Map<string, { sessionName: string | null }>>(new Map());
   const [nonDevStoppingDiscussionIds, setNonDevStoppingDiscussionIds] = useState<Set<string>>(() => new Set());
   const [nonDevFailedStopDiscussionIds, setNonDevFailedStopDiscussionIds] = useState<Set<string>>(() => new Set());
   const discussionStopTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -5974,6 +5979,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setMachineAutoDeliverRuns(new Map());
     for (const timer of machineAutoDeliverStopTimersRef.current.values()) clearTimeout(timer);
     machineAutoDeliverStopTimersRef.current.clear();
+    machineAutoDeliverListRequestsRef.current.clear();
     setNonDevStoppingDiscussionIds(new Set());
     setNonDevFailedStopDiscussionIds(new Set());
     for (const timer of discussionStopTimersRef.current.values()) clearTimeout(timer);
@@ -5995,17 +6001,47 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowRepoPage(false);
   }, [nonDeveloperMode, closeSupervisionTaskConsole]);
 
+  const sendScopedAutoDeliverListRequests = useCallback((ws: WsClient) => {
+    const shareTarget = selectedShareTargetRef.current;
+    if (!shareTarget || shareTarget.kind === 'server') {
+      const requestId = `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName: null });
+      ws.send({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+        requestId,
+      });
+      return;
+    }
+    const candidateSessions = new Set<string>();
+    if (shareTarget.kind === 'main' && selectedShareCoverageRoleRef.current === 'participant') {
+      candidateSessions.add(shareTarget.sessionName);
+    } else if (shareTarget.kind === 'subsession' && selectedShareCoverageRoleRef.current === 'participant') {
+      candidateSessions.add(`deck_sub_${shareTarget.subSessionId}`);
+    }
+    for (const session of mergedMainSessionsRef.current) {
+      if (session.sharedState?.effectiveRole === 'participant') {
+        candidateSessions.add(session.name);
+      }
+    }
+    for (const sessionName of candidateSessions) {
+      const requestId = `openspec-auto-list-nd-scoped-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      machineAutoDeliverListRequestsRef.current.set(requestId, { sessionName });
+      ws.send({
+        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
+        requestId,
+        sessionName,
+      });
+    }
+  }, []);
+
   useEffect(() => {
     if (!nonDeveloperMode || !connected || !wsRef.current || !selectedServerId) return;
     try {
-      wsRef.current.send({
-        type: OPENSPEC_AUTO_DELIVER_MSG.LIST_REQUEST,
-        requestId: `openspec-auto-list-nd-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      });
+      sendScopedAutoDeliverListRequests(wsRef.current);
     } catch {
       // Ignore send errors; user retries or reconnect refreshes.
     }
-  }, [connected, nonDeveloperMode, selectedServerId]);
+  }, [connected, nonDeveloperMode, selectedServerId, selectedShareTarget, sendScopedAutoDeliverListRequests]);
 
   const stopMachineAutoDeliverRun = useCallback((runId: string) => {
     const ws = wsRef.current;
@@ -6080,6 +6116,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const nonDevActiveAutoDeliverList = useMemo(() => {
     if (!nonDeveloperMode) return undefined;
+    if (selectedShareTarget && selectedShareCoverageRole !== 'participant') return [];
     const merged = new Map(machineAutoDeliverRuns);
     if (
       appOpenSpecAutoProjection
@@ -6094,6 +6131,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ?? appOpenSpecAutoProjection.launchedFromSessionName
           ?? appOpenSpecAutoProjection.owningMainSessionName
           ?? null,
+        owningMainSessionName: appOpenSpecAutoProjection.owningMainSessionName ?? null,
+        launchedFromSessionName: appOpenSpecAutoProjection.launchedFromSessionName ?? null,
         canStop: true,
         stopPending: appOpenSpecAutoDeliver.stopPending,
         failed: false,
@@ -6101,7 +6140,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     }
     return Array.from(merged.values()).filter((entry) => entry.canStop);
-  }, [appOpenSpecAutoDeliver.stopPending, appOpenSpecAutoProjection, machineAutoDeliverRuns, nonDeveloperMode]);
+  }, [appOpenSpecAutoDeliver.stopPending, appOpenSpecAutoProjection, machineAutoDeliverRuns, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget]);
   useEffect(() => {
     setAppOpenSpecAutoRunbarHiddenRunId(null);
   }, [appOpenSpecAutoProjection?.runId]);
@@ -7504,8 +7543,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     })
   )), [activeRootSession, activeSession, discussions, p2pDiscussionScopeSubSessionNames]);
   const nonDevActiveMachineDiscussions = useMemo(
-    () => (nonDeveloperMode ? discussions.filter(isBarActiveDiscussion) : undefined),
-    [discussions, nonDeveloperMode],
+    () => (
+      nonDeveloperMode
+        ? (selectedShareTarget && selectedShareCoverageRole !== 'participant'
+            ? []
+            : discussions.filter(isBarActiveDiscussion))
+        : undefined
+    ),
+    [discussions, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget],
   );
   const mobileRemoteSurfaceActive = isMobile
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
@@ -7887,8 +7932,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // the browser's settled ledger during reconnect/restore.  Feed the
         // watch projection the coalesced local row so its queue reducer keeps
         // the same settled/generation fence as the main UI.
+        const msgEnvDisabled = (msg as { taskPairEngineEnvDisabled?: boolean }).taskPairEngineEnvDisabled === true;
+        const normalizeIncomingSession = (raw: unknown): IncomingSessionListEntry => {
+          const entry = raw as IncomingSessionListEntry;
+          return {
+            ...entry,
+            taskPairEngineEnvDisabled: entry.taskPairEngineEnvDisabled !== undefined
+              ? entry.taskPairEngineEnvDisabled === true
+              : msgEnvDisabled,
+          };
+        };
         const watchSessions = msg.sessions.map((raw) => {
-          const incoming = raw as IncomingSessionListEntry;
+          const incoming = normalizeIncomingSession(raw);
           const existing = sessionsRef.current.find((session) => session.name === incoming.name);
           const merged = mergeSessionListEntry(incoming, existing);
           return {
@@ -7922,12 +7977,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           selectedServerId,
           msg.daemonVersion,
         ));
-        const newSessions = msg.sessions.filter((s) => !isSubSessionName(s.name));
+        const newSessions = msg.sessions
+          .filter((s) => !isSubSessionName(s.name))
+          .map(normalizeIncomingSession);
         const navigableNewSessions = newSessions.filter(isNavigableMainSession);
         const existingServerSessions = sessionsServerIdRef.current === selectedServerId ? sessionsRef.current : [];
         const mergedSessionList = newSessions.map((s) => {
           const existing = existingServerSessions.find((p) => p.name === s.name);
-          return mergeSessionListEntry(s as IncomingSessionListEntry, existing);
+          return mergeSessionListEntry(s, existing);
         });
         const liveIncogMain = mergedSessionList.filter((s) => s.incognito === true);
         if (liveIncogMain.length > 0) incognitoMainSessionsByServerRef.current.set(selectedServerId, liveIncogMain);
@@ -7957,7 +8014,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sessionsRef.current = mergedSessionList;
         setSessions((prev) => newSessions.map((s) => {
           const existing = prev.find((p) => p.name === s.name);
-          return mergeSessionListEntry(s as IncomingSessionListEntry, existing);
+          return mergeSessionListEntry(s, existing);
         }));
         if (
           !selectedShareTarget
@@ -8621,22 +8678,65 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       const msgType = String((msg as { type?: unknown }).type ?? '');
       if (msgType === OPENSPEC_AUTO_DELIVER_MSG.LIST_RESPONSE) {
+        const respRequestId = typeof (msg as { requestId?: unknown }).requestId === 'string'
+          ? (msg as { requestId: string }).requestId
+          : '';
+        const reqMeta = respRequestId
+          ? machineAutoDeliverListRequestsRef.current.get(respRequestId)
+          : undefined;
+        if (respRequestId) machineAutoDeliverListRequestsRef.current.delete(respRequestId);
         const rawRows = Array.isArray((msg as { rows?: unknown }).rows)
           ? (msg as unknown as { rows: unknown[] }).rows
           : [];
         const rows = rawRows
           .map(normalizeOpenSpecAutoDeliverListRow)
           .filter((row): row is NonNullable<ReturnType<typeof normalizeOpenSpecAutoDeliverListRow>> => row !== null);
+        const activeShareTarget = selectedShareTargetRef.current;
+        const activeShareRole = selectedShareCoverageRoleRef.current;
+        const canStopFromShare = !activeShareTarget || activeShareRole === 'participant';
+        // Never let a targetless empty LIST_RESPONSE from a scoped share (or an
+        // older server rejecting targetless share reads) wipe active runs from
+        // other authorized sessions.
+        if (
+          (!reqMeta || reqMeta.sessionName === null)
+          && activeShareTarget
+          && activeShareTarget.kind !== 'server'
+          && rows.length === 0
+        ) {
+          return;
+        }
         setMachineAutoDeliverRuns((prev) => {
-          const next = new Map<string, MachineAutoDeliverEntry>();
+          const scopedSession = reqMeta?.sessionName ?? null;
+          const next = scopedSession ? new Map(prev) : new Map<string, MachineAutoDeliverEntry>();
+          if (scopedSession) {
+            const activeRunIdsInResponse = new Set(
+              rows
+                .filter((r) => !isOpenSpecAutoDeliverTerminalStatus(r.status) && r.visibility !== 'conflict')
+                .map((r) => r.runId),
+            );
+            for (const [existingRunId, existingEntry] of prev) {
+              const belongsToScopedSession = existingEntry.sessionName === scopedSession
+                || existingEntry.owningMainSessionName === scopedSession
+                || existingEntry.launchedFromSessionName === scopedSession;
+              if (belongsToScopedSession && !activeRunIdsInResponse.has(existingRunId)) {
+                next.delete(existingRunId);
+              }
+            }
+          }
           for (const row of rows) {
             if (isOpenSpecAutoDeliverTerminalStatus(row.status)) continue;
             if (row.visibility === 'conflict') continue;
             const existing = prev.get(row.runId);
+            const rowSessionName = row.targetImplementationSessionName
+              ?? row.launchedFromSessionName
+              ?? row.owningMainSessionName
+              ?? null;
             next.set(row.runId, {
               runId: row.runId,
-              sessionName: row.targetImplementationSessionName ?? row.launchedFromSessionName ?? row.owningMainSessionName ?? null,
-              canStop: true,
+              sessionName: rowSessionName,
+              owningMainSessionName: row.owningMainSessionName ?? null,
+              launchedFromSessionName: row.launchedFromSessionName ?? null,
+              canStop: canStopFromShare,
               stopPending: existing?.stopPending ?? false,
               failed: existing?.failed ?? false,
               stopRequestId: existing?.stopRequestId ?? null,
@@ -8671,10 +8771,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             setMachineAutoDeliverRuns((prev) => {
               const next = new Map(prev);
               const existing = prev.get(proj.runId);
+              const canStopFromShare = !selectedShareTargetRef.current || selectedShareCoverageRoleRef.current === 'participant';
               next.set(proj.runId, {
                 runId: proj.runId,
                 sessionName: proj.targetImplementationSessionName ?? proj.launchedFromSessionName ?? proj.owningMainSessionName ?? null,
-                canStop: true,
+                owningMainSessionName: proj.owningMainSessionName ?? null,
+                launchedFromSessionName: proj.launchedFromSessionName ?? null,
+                canStop: canStopFromShare,
                 stopPending: existing?.stopPending ?? false,
                 failed: existing?.failed ?? false,
                 stopRequestId: existing?.stopRequestId ?? null,
