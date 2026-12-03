@@ -1352,6 +1352,8 @@ describe('generic i18n coverage guard', () => {
 
   it('keeps all r2_relay and upload menu keys present with full parity and no raw R2 branding in upload/download labels across all 7 locales', () => {
     const keys = [
+      'upload.take_photo',
+      'upload.photo_library',
       'upload.upload_file',
       'upload.upload_menu',
       'upload.choice_title',

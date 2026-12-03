@@ -2369,6 +2369,8 @@
     "resume": "继续"
   },
   "upload": {
+    "take_photo": "拍照",
+    "photo_library": "相册 / 图库",
     "upload_file": "上传文件",
     "upload_menu": "上传附件或中转上传",
     "uploading": "上传中...",

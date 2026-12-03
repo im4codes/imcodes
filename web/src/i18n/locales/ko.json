@@ -2369,6 +2369,8 @@
     "resume": "재개"
   },
   "upload": {
+    "take_photo": "사진 촬영",
+    "photo_library": "사진 보관함",
     "upload_file": "파일 업로드",
     "upload_menu": "파일 첨부 또는 중계 업로드",
     "uploading": "업로드 중...",

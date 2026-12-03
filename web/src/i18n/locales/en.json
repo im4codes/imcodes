@@ -2369,6 +2369,8 @@
     "resume": "Resume"
   },
   "upload": {
+    "take_photo": "Take photo",
+    "photo_library": "Photo library",
     "upload_file": "Upload file",
     "upload_menu": "Upload file or relay upload",
     "uploading": "Uploading...",

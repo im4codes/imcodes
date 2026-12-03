@@ -393,6 +393,30 @@ export function isMobilePhone(env: NativePlatformEnvironment = readNativePlatfor
 }
 
 /**
+ * Returns true when running inside the Capacitor Android app or an Android browser,
+ * so Android-specific upload options (camera capture, system gallery picker, file chooser)
+ * can be surfaced without altering iOS or desktop upload controls.
+ */
+export function isAndroidDevice(env: NativePlatformEnvironment = readNativePlatformEnvironment()): boolean {
+  if (isNativeMacDesktop(env) || isPcAppDesktop(env)) return false;
+
+  const nativePlatform = getNativePlatform(env);
+  if (nativePlatform === 'android') return true;
+  if (nativePlatform !== null) return false;
+
+  const navigatorLike = env.navigator;
+  const ua = navigatorLike?.userAgent ?? '';
+  const platform = [
+    navigatorLike?.platform,
+    navigatorLike?.userAgentData?.platform,
+  ].filter(Boolean).join(' ');
+  if (/\b(iPhone|iPad|iPod)\b/i.test(ua) || /\b(iPhone|iPad|iPod)\b/i.test(platform)) {
+    return false;
+  }
+  return /\bAndroid\b/i.test(ua) || /\bAndroid\b/i.test(platform);
+}
+
+/**
  * Legacy chat-only text inflation (`html.native-ios-mac`) is disabled in favor of uniform
  * whole-page CSS zoom via `ui-scale.ts`.
  */

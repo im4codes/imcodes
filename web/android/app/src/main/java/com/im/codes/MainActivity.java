@@ -38,6 +38,7 @@ public class MainActivity extends BridgeActivity {
         SpeechModelExtractor.warmUpAsync(this);
         // Lock OS-level accessibility font scaling so fixed-width mobile controls/cards stay proportional.
         if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().setWebChromeClient(new AndroidMediaWebChromeClient(getBridge()));
             WebSettings settings = getBridge().getWebView().getSettings();
             if (settings != null) {
                 settings.setTextZoom(100);

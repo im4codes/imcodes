@@ -2369,6 +2369,8 @@
     "resume": "繼續"
   },
   "upload": {
+    "take_photo": "拍照",
+    "photo_library": "相簿 / 圖庫",
     "upload_file": "上傳檔案",
     "upload_menu": "上傳附件或中轉上傳",
     "uploading": "上傳中...",

@@ -26,6 +26,8 @@ const { directMocks, stableT, stableI18n } = vi.hoisted(() => ({
   },
   stableI18n: { language: 'en', resolvedLanguage: 'en' },
   stableT: (key: string, opts?: Record<string, unknown>) => {
+    if (key === 'upload.take_photo') return 'Take photo';
+    if (key === 'upload.photo_library') return 'Photo library';
     if (key === 'upload.choice_title') return 'Choose upload method';
     if (key === 'upload.choice_hint') return 'Direct upload tries P2P first; relay transfers via relay service.';
     if (key === 'upload.choice_single') return `${String(opts?.name ?? '')} (${String(opts?.size ?? '')})`;
@@ -820,6 +822,157 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       expect(r2Btn.disabled).toBe(false);
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
+    }
+  });
+
+  it('shows Take photo, Photo library, and Choose files menu on Android mobile with or without R2 and routes active default transport', async () => {
+    setServerR2RelayEnabled(false);
+    const ws = makeWs();
+    const prevInnerWidth = window.innerWidth;
+    const prevUaDesc = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+    const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
+
+    try {
+      // 1. Mobile Android without R2 still opens 3-item menu (Take photo, Photo library, Upload file)
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+      });
+      const { rerender } = render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-no-r2')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      const cameraInput = screen.getByTestId('composer-camera-upload-input') as HTMLInputElement;
+      const galleryInput = screen.getByTestId('composer-gallery-upload-input') as HTMLInputElement;
+      expect(cameraInput.getAttribute('accept')).toBe('image/*');
+      expect(cameraInput.getAttribute('capture')).toBe('environment');
+      expect(galleryInput.getAttribute('accept')).toBe('image/*,video/*');
+      expect(galleryInput.multiple).toBe(true);
+
+      const menuBtn = screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement;
+      fireEvent.click(menuBtn);
+      await screen.findByTestId('composer-upload-menu');
+      expect(screen.getByTestId('composer-upload-camera-btn').textContent).toContain('Take photo');
+      expect(screen.getByTestId('composer-upload-gallery-btn').textContent).toContain('Photo library');
+      expect(screen.getByTestId('composer-upload-direct-btn').textContent).toContain('upload.upload_file');
+      expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
+
+      const camClickSpy = vi.spyOn(cameraInput, 'click');
+      fireEvent.click(screen.getByTestId('composer-upload-camera-btn'));
+      expect(camClickSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
+      // Selecting a camera photo routes through direct upload when R2 is disabled
+      Object.defineProperty(cameraInput, 'files', { configurable: true, value: [new File(['img'], 'cam.jpg', { type: 'image/jpeg' })] });
+      fireEvent(cameraInput, new Event('change', { bubbles: true }));
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
+      await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+
+      // Reopen menu and trigger Photo library
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      await screen.findByTestId('composer-upload-menu');
+      const galClickSpy = vi.spyOn(galleryInput, 'click');
+      fireEvent.click(screen.getByTestId('composer-upload-gallery-btn'));
+      expect(galClickSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Capacitor Android with R2 + saved defaultTransport='r2' STILL opens menu on tap and preserves relay routing + default toggle
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'android',
+      };
+      setServerR2RelayEnabled(true);
+      saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.R2);
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-r2-default')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      const androidR2Btn = screen.getByTestId('composer-upload-menu-btn');
+      fireEvent.click(androidR2Btn);
+      await screen.findByTestId('composer-upload-menu');
+      expect(screen.getByTestId('composer-upload-camera-btn')).toBeDefined();
+      expect(screen.getByTestId('composer-upload-gallery-btn')).toBeDefined();
+      expect(screen.getByTestId('composer-upload-direct-btn')).toBeDefined();
+      expect(screen.getByTestId('composer-r2-upload-btn')).toBeDefined();
+      expect(screen.getByTestId('composer-upload-default-toggle').textContent).toContain('Default: Relay upload');
+
+      const galleryInputR2 = screen.getByTestId('composer-gallery-upload-input') as HTMLInputElement;
+      Object.defineProperty(galleryInputR2, 'files', { configurable: true, value: [new File(['vid'], 'clip.mp4', { type: 'video/mp4' })] });
+      fireEvent(galleryInputR2, new Event('change', { bubbles: true }));
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
+        expect.objectContaining({ preferRelay: true }),
+      );
+      await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+
+      // 3. Clearing default switches Take Photo back to direct upload without removing media menu
+      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      fireEvent.click(await screen.findByTestId('composer-upload-default-toggle'));
+      expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+      const cameraInputAfterClear = screen.getByTestId('composer-camera-upload-input') as HTMLInputElement;
+      Object.defineProperty(cameraInputAfterClear, 'files', { configurable: true, value: [new File(['img2'], 'cam2.jpg', { type: 'image/jpeg' })] });
+      fireEvent(cameraInputAfterClear, new Event('change', { bubbles: true }));
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
+
+      // 4. Desktop (split) and iOS mobile do NOT render Android camera/gallery inputs or buttons
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('desktop-android-ua')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      expect(screen.queryByTestId('composer-camera-upload-input')).toBeNull();
+      expect(screen.queryByTestId('composer-gallery-upload-input')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-camera-btn')).toBeNull();
+
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+      };
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      Object.defineProperty(window.navigator, 'userAgent', {
+        configurable: true,
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
+      });
+      setServerR2RelayEnabled(false);
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('ios-mobile')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      expect(screen.queryByTestId('composer-camera-upload-input')).toBeNull();
+      expect(screen.queryByTestId('composer-gallery-upload-input')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
+      if (prevUaDesc) Object.defineProperty(window.navigator, 'userAgent', prevUaDesc);
+      if (prevCapacitor === undefined) {
+        delete (globalThis as Record<string, unknown>).Capacitor;
+      } else {
+        (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
+      }
     }
   });
 });

@@ -12,6 +12,7 @@ import {
   NATIVE_HOST_EVENT,
   applyNativePlatformClasses,
   getPcAppBridge,
+  isAndroidDevice,
   isDesignedForIpadMac,
   isMobilePhone,
   isNativeMacDesktop,
@@ -509,6 +510,34 @@ describe('native platform detection and uniform UI scaling', () => {
     expect(isMobilePhone({
       capacitor: { isNativePlatform: () => true, getPlatform: () => 'ios' },
       innerWidth: 1024,
+    })).toBe(false);
+  });
+
+  it('detects Android native and Android browsers while excluding iOS, Mac, and desktop platforms', () => {
+    expect(isAndroidDevice({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)' },
+    })).toBe(true);
+
+    expect(isAndroidDevice({
+      navigator: {
+        platform: 'Linux armv8l',
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/130.0.0.0 Mobile Safari/537.36',
+      },
+    })).toBe(true);
+
+    expect(isAndroidDevice({
+      capacitor: nativeIos,
+      navigator: { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' },
+    })).toBe(false);
+
+    expect(isAndroidDevice({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+    })).toBe(false);
+
+    expect(isAndroidDevice({
+      navigator: { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+      pcApp: { platform: 'win32', isElectron: true },
     })).toBe(false);
   });
 });

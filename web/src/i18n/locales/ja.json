@@ -2369,6 +2369,8 @@
     "resume": "再開"
   },
   "upload": {
+    "take_photo": "写真を撮る",
+    "photo_library": "フォトライブラリ",
     "upload_file": "ファイルをアップロード",
     "upload_menu": "ファイル添付・中継アップロード",
     "uploading": "アップロード中...",
