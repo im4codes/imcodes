@@ -2634,6 +2634,7 @@ export async function setControlledNodeTargetGroupRolloutState(
   params: {
     ready: boolean;
     revokeGroupedTickets?: boolean;
+    ifUninitialized?: boolean;
     now?: number;
     env?: { CONTROLLED_NODE_TARGET_GROUP_ENABLED?: string };
   },
@@ -2642,14 +2643,26 @@ export async function setControlledNodeTargetGroupRolloutState(
   // intent from the untouched migration 135 default row (updated_at = 0).
   const now = Math.max(1, params.now ?? Date.now());
   return withTransaction(db, async (tx) => {
-    await tx.execute(
-      `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
-       VALUES (1, $1, $2)
-       ON CONFLICT (id) DO UPDATE
-         SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
-             updated_at = EXCLUDED.updated_at`,
-      [params.ready, now],
-    );
+    if (params.ifUninitialized) {
+      await tx.execute(
+        `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+         VALUES (1, $1, $2)
+         ON CONFLICT (id) DO UPDATE
+           SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
+               updated_at = EXCLUDED.updated_at
+           WHERE controlled_node_rollout_state.updated_at = 0`,
+        [params.ready, now],
+      );
+    } else {
+      await tx.execute(
+        `INSERT INTO controlled_node_rollout_state (id, target_group_redeem_ready, updated_at)
+         VALUES (1, $1, $2)
+         ON CONFLICT (id) DO UPDATE
+           SET target_group_redeem_ready = EXCLUDED.target_group_redeem_ready,
+               updated_at = EXCLUDED.updated_at`,
+        [params.ready, now],
+      );
+    }
     let revokedGroupedTickets = 0;
     if (!params.ready && params.revokeGroupedTickets) {
       const revoked = await tx.query<{ id: string }>(

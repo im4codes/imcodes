@@ -7,7 +7,7 @@
  *   migrate up [--json] [--applied-by=<actor>]
  *   migrate verify [--json]
  *   migrate mark-resolved <name> [--json] [--applied-by=<actor>]
- *   migrate target-group-rollout <status|enable|disable> [--revoke-grouped-tickets] [--json]
+ *   migrate target-group-rollout <status|enable|disable> [--revoke-grouped-tickets] [--if-uninitialized] [--json]
  */
 
 import { resolve } from 'node:path';
@@ -36,6 +36,7 @@ interface ParsedCliArgs {
   requireEnterpriseMigrations?: boolean;
   appliedBy?: string;
   revokeGroupedTickets?: boolean;
+  ifUninitialized?: boolean;
 }
 
 export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
@@ -47,6 +48,7 @@ export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
   let requireEnterpriseMigrations: boolean | undefined;
   let appliedBy: string | undefined;
   let revokeGroupedTickets: boolean | undefined;
+  let ifUninitialized: boolean | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -56,6 +58,8 @@ export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
       requireEnterpriseMigrations = true;
     } else if (arg === '--revoke-grouped-tickets') {
       revokeGroupedTickets = true;
+    } else if (arg === '--if-uninitialized') {
+      ifUninitialized = true;
     } else if (arg.startsWith('--public-dir=')) {
       publicDir = arg.slice('--public-dir='.length);
     } else if (arg.startsWith('--enterprise-dir=')) {
@@ -80,6 +84,7 @@ export function parseMigrateCliArgs(argv: string[]): ParsedCliArgs {
     requireEnterpriseMigrations,
     appliedBy,
     ...(revokeGroupedTickets ? { revokeGroupedTickets } : {}),
+    ...(ifUninitialized ? { ifUninitialized } : {}),
   };
 }
 
@@ -124,7 +129,7 @@ export async function runMigrateCli(
   const command = parsed.command;
   if (!command || !['status', 'plan', 'up', 'verify', 'mark-resolved', 'target-group-rollout'].includes(command)) {
     process.stderr.write(
-      'Usage: migrate <status|plan|up|verify|mark-resolved <name>|target-group-rollout <status|enable|disable>> [--revoke-grouped-tickets] [--json] [--public-dir=...] [--enterprise-dir=...] [--require-enterprise] [--applied-by=...]\n',
+      'Usage: migrate <status|plan|up|verify|mark-resolved <name>|target-group-rollout <status|enable|disable>> [--revoke-grouped-tickets] [--if-uninitialized] [--json] [--public-dir=...] [--enterprise-dir=...] [--require-enterprise] [--applied-by=...]\n',
     );
     return 1;
   }
@@ -192,8 +197,12 @@ export async function runMigrateCli(
       const action = parsed.positional[0];
       if (!action || !['status', 'enable', 'disable'].includes(action)) {
         process.stderr.write(
-          'Usage: migrate target-group-rollout <status|enable|disable> [--revoke-grouped-tickets] [--json]\n',
+          'Usage: migrate target-group-rollout <status|enable|disable> [--revoke-grouped-tickets] [--if-uninitialized] [--json]\n',
         );
+        return 1;
+      }
+      if (parsed.ifUninitialized && action !== 'enable') {
+        process.stderr.write('--if-uninitialized is only supported with target-group-rollout enable\n');
         return 1;
       }
       if (action === 'status') {
@@ -207,10 +216,11 @@ export async function runMigrateCli(
       const result = await setControlledNodeTargetGroupRolloutState(db, {
         ready,
         revokeGroupedTickets: !ready && parsed.revokeGroupedTickets === true,
+        ...(ready && parsed.ifUninitialized ? { ifUninitialized: true } : {}),
         env,
       });
       writeOutput(parsed.json, { ok: true, ...result }, [
-        `targetGroupRedeemReady=${result.targetGroupRedeemReady} effectiveReady=${result.effectiveReady} revokedGroupedTickets=${result.revokedGroupedTickets} activeGroupedTickets=${result.activeGroupedTickets}`,
+        `targetGroupRedeemReady=${result.targetGroupRedeemReady} effectiveReady=${result.effectiveReady} revokedGroupedTickets=${result.revokedGroupedTickets} activeGroupedTickets=${result.activeGroupedTickets} updatedAt=${result.updatedAt}`,
       ]);
       return 0;
     }

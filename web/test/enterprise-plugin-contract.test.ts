@@ -47,6 +47,20 @@ vi.mock('../src/api.js', () => ({
   deleteAdminUser: (...args: unknown[]) => deleteAdminUserMock(...args),
   fetchAdminSettings: (...args: unknown[]) => fetchAdminSettingsMock(...args),
   updateAdminSettings: (...args: unknown[]) => updateAdminSettingsMock(...args),
+  fetchControlledNodeTargetGroupRollout: async () => ({
+    targetGroupRedeemReady: false,
+    effectiveReady: false,
+    updatedAt: 0,
+    activeGroupedTickets: 0,
+  }),
+  updateControlledNodeTargetGroupRollout: async (input: { ready: boolean }) => ({
+    ok: true,
+    targetGroupRedeemReady: input.ready,
+    effectiveReady: input.ready,
+    updatedAt: 1700000000001,
+    activeGroupedTickets: 0,
+    revokedGroupedTickets: 0,
+  }),
 }));
 
 vi.mock('../src/native.js', () => ({

@@ -14668,6 +14668,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           className="controlled-nodes-floating-panel"
         >
           <ControlledNodesPanel
+            isAdmin={isAdmin}
             onOpenRemoteDesktop={openRemoteDesktop}
             onOpenRemoteDesktopWall={openRemoteDesktopWall}
             onConnectById={openRemoteDesktopById}

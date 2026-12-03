@@ -2790,6 +2790,32 @@ export async function updateAdminSettings(settings: AdminSettings): Promise<void
   });
 }
 
+export interface ControlledNodeTargetGroupRolloutStatus {
+  targetGroupRedeemReady: boolean;
+  effectiveReady: boolean;
+  updatedAt: number;
+  activeGroupedTickets: number;
+}
+
+export interface UpdateControlledNodeTargetGroupRolloutResult extends ControlledNodeTargetGroupRolloutStatus {
+  ok: boolean;
+  revokedGroupedTickets: number;
+}
+
+export async function fetchControlledNodeTargetGroupRollout(): Promise<ControlledNodeTargetGroupRolloutStatus> {
+  return apiFetch<ControlledNodeTargetGroupRolloutStatus>('/api/admin/rollout/controlled-node-target-group');
+}
+
+export async function updateControlledNodeTargetGroupRollout(input: {
+  ready: boolean;
+  revokeGroupedTickets?: boolean;
+}): Promise<UpdateControlledNodeTargetGroupRolloutResult> {
+  return apiFetch<UpdateControlledNodeTargetGroupRolloutResult>('/api/admin/rollout/controlled-node-target-group', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
 // ── User preferences ───────────────────────────────────────────────────────
 
 export async function getUserPref(key: string, options: { strict?: boolean; signal?: AbortSignal } = {}): Promise<unknown | null> {

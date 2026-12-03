@@ -163,6 +163,14 @@ const listSharesForTarget = vi.fn(async () => []);
 const createShare = vi.fn(async () => ({
   id: 'share-1', targetUserId: 'user-2', role: 'viewer' as const, status: 'active' as const,
 }));
+const updateControlledNodeTargetGroupRollout = vi.fn(async (input: { ready: boolean }) => ({
+  ok: true,
+  targetGroupRedeemReady: input.ready,
+  effectiveReady: input.ready,
+  updatedAt: 1778460000001,
+  activeGroupedTickets: 0,
+  revokedGroupedTickets: 0,
+}));
 vi.mock('../src/api.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api.js')>();
   return {
@@ -189,6 +197,7 @@ vi.mock('../src/api.js', async (importOriginal) => {
     deleteTeam: (...a: unknown[]) => deleteTeam(...a),
     listSharesForTarget: (...a: unknown[]) => listSharesForTarget(...a),
     createShare: (...a: unknown[]) => createShare(...a),
+    updateControlledNodeTargetGroupRollout: (...a: unknown[]) => updateControlledNodeTargetGroupRollout(...a),
   };
 });
 
@@ -243,6 +252,15 @@ beforeEach(() => {
   deleteTeam.mockClear();
   getMachineUpgradeStatus.mockClear();
   requestMachineUpgrade.mockClear();
+  updateControlledNodeTargetGroupRollout.mockClear();
+  updateControlledNodeTargetGroupRollout.mockResolvedValue({
+    ok: true,
+    targetGroupRedeemReady: true,
+    effectiveReady: true,
+    updatedAt: 1778460000001,
+    activeGroupedTickets: 0,
+    revokedGroupedTickets: 0,
+  });
   createTeam.mockResolvedValue({ id: 'desk-new', name: 'My AI Desk', role: 'owner' as const });
 });
 
@@ -2931,5 +2949,87 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     await waitFor(() => {
       expect(readyRender.container.textContent).toContain('controlled_nodes.auto_group_rollout_pending');
     });
+  });
+
+  it('renders unboxed auto-group hint, hides admin rollout unlock from non-admins, and unlocks dropdown in-place for admins', async () => {
+    listAvailableExecutables.mockResolvedValue({
+      available: ['linux'],
+      artifacts: [
+        { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+      ],
+      targetGroupReady: false,
+    });
+
+    // Non-admin user: disabled select has tooltip, hint has no pill box class, zero admin button or calls.
+    const nonAdmin = render(<ControlledNodesPanel initialTab="install" isAdmin={false} />);
+    const nonAdminSelect = await waitFor(() => {
+      const el = nonAdmin.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      if (!el || !el.disabled) throw new Error('disabled auto-group select not rendered');
+      return el;
+    });
+    expect(nonAdminSelect.getAttribute('title')).toBe('controlled_nodes.auto_group_rollout_pending');
+    const hint = nonAdmin.container.querySelector('.controlled-nodes-auto-group-hint');
+    expect(hint?.textContent).toBe('controlled_nodes.auto_group_rollout_pending');
+    expect(hint?.classList.contains('controlled-nodes-muted')).toBe(false);
+    expect(nonAdmin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]')).toBeNull();
+    expect(updateControlledNodeTargetGroupRollout).not.toHaveBeenCalled();
+
+    // Admin user with env-kill-switch blocking effectiveReady shows env-blocked error and keeps select disabled.
+    cleanup();
+    updateControlledNodeTargetGroupRollout.mockResolvedValueOnce({
+      ok: true,
+      targetGroupRedeemReady: true,
+      effectiveReady: false,
+      updatedAt: 1778460000001,
+      activeGroupedTickets: 0,
+      revokedGroupedTickets: 0,
+    });
+    const adminBlocked = render(<ControlledNodesPanel initialTab="install" isAdmin={true} />);
+    const enableBlockedBtn = await waitFor(() => {
+      const btn = adminBlocked.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin rollout enable button not rendered');
+      return btn;
+    });
+    fireEvent.click(enableBlockedBtn);
+    await waitFor(() => {
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: true });
+      expect(adminBlocked.container.querySelector('.controlled-nodes-auto-group-error')?.textContent)
+        .toBe('controlled_nodes.auto_group_rollout_env_blocked');
+    });
+    expect((adminBlocked.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement).disabled).toBe(true);
+
+    // Admin user normal 1-click unlock enables select immediately and refreshes availability.
+    cleanup();
+    updateControlledNodeTargetGroupRollout.mockClear();
+    listAvailableExecutables.mockClear();
+    listAvailableExecutables
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [
+          { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        ],
+        targetGroupReady: false,
+      })
+      .mockResolvedValueOnce({
+        available: ['linux'],
+        artifacts: [
+          { os: 'linux', arch: 'x64', filename: 'imcodes-node-linux', sizeBytes: 1024, sha256: 'def' },
+        ],
+        targetGroupReady: true,
+      });
+    const admin = render(<ControlledNodesPanel initialTab="install" isAdmin={true} />);
+    const enableBtn = await waitFor(() => {
+      const btn = admin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]') as HTMLButtonElement | null;
+      if (!btn) throw new Error('admin rollout enable button not rendered');
+      return btn;
+    });
+    fireEvent.click(enableBtn);
+    await waitFor(() => {
+      expect(updateControlledNodeTargetGroupRollout).toHaveBeenCalledWith({ ready: true });
+      const selectAfter = admin.container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+      expect(selectAfter?.disabled).toBe(false);
+    });
+    expect(admin.container.querySelector('[data-testid="controlled-nodes-auto-group-enable-btn"]')).toBeNull();
+    expect(listAvailableExecutables).toHaveBeenCalledTimes(2);
   });
 });

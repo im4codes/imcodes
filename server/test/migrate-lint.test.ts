@@ -23,7 +23,8 @@ import {
   runMigrations,
   sortMigrations,
 } from '../src/db/migrate.js';
-import { buildCliMigrationOptions, parseMigrateCliArgs } from '../src/db/migrate-cli.js';
+import { buildCliMigrationOptions, parseMigrateCliArgs, runMigrateCli } from '../src/db/migrate-cli.js';
+import { setControlledNodeTargetGroupRolloutState } from '../src/db/queries.js';
 import {
   PUBLIC_HISTORICAL_FREEZE_NUMBER,
   lintMigrationFiles,
@@ -916,5 +917,86 @@ describe('migration zero-downtime lint & engine unit guards', () => {
     );
     expect(maxEe).toBe(1);
     expect(appliedRows).toEqual(['001_init.sql', 'ee_001_enterprise_core.sql']);
+  });
+
+  it('parses target-group-rollout --if-uninitialized and preserves explicit rollback (updated_at > 0)', async () => {
+    expect(parseMigrateCliArgs(['target-group-rollout', 'enable', '--if-uninitialized', '--json'])).toMatchObject({
+      command: 'target-group-rollout',
+      positional: ['enable'],
+      ifUninitialized: true,
+      json: true,
+    });
+
+    const disableExit = await runMigrateCli(['target-group-rollout', 'disable', '--if-uninitialized'], {
+      ...process.env,
+      DATABASE_URL: 'postgres://localhost/unused',
+    });
+    expect(disableExit).toBe(1);
+
+    let rolloutRow: { target_group_redeem_ready: boolean; updated_at: number } | null = {
+      target_group_redeem_ready: false,
+      updated_at: 0,
+    };
+    const rolloutTx = {
+      async queryOne<T = unknown>(sql: string): Promise<T | null> {
+        if (sql.includes('FROM controlled_node_rollout_state')) return (rolloutRow ? { ...rolloutRow } : null) as T | null;
+        if (sql.includes('COUNT(*)::int AS count')) return { count: 0 } as T;
+        return null;
+      },
+      async execute(sql: string, params: unknown[] = []) {
+        if (sql.includes('INSERT INTO controlled_node_rollout_state')) {
+          const ready = Boolean(params[0]);
+          const updatedAt = Number(params[1] ?? 1);
+          const guarded = sql.includes('WHERE controlled_node_rollout_state.updated_at = 0');
+          if (!rolloutRow || !guarded || rolloutRow.updated_at === 0) {
+            rolloutRow = { target_group_redeem_ready: ready, updated_at: updatedAt };
+          }
+        }
+        return { changes: 1, lastInsertRowid: 0 };
+      },
+    };
+    const rolloutDb = {
+      async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+        return fn(rolloutTx as unknown as Database);
+      },
+    } as unknown as Database;
+
+    // 1. Untouched migration row (updated_at = 0) gets unlocked cleanly by --if-uninitialized
+    const initialEnable = await setControlledNodeTargetGroupRolloutState(rolloutDb, {
+      ready: true,
+      ifUninitialized: true,
+      now: 100,
+    });
+    expect(initialEnable.targetGroupRedeemReady).toBe(true);
+    expect(initialEnable.effectiveReady).toBe(true);
+    expect(rolloutRow?.updated_at).toBe(100);
+
+    // 2. Explicit operator disable sets updated_at > 0 and target_group_redeem_ready = false
+    const rolledBack = await setControlledNodeTargetGroupRolloutState(rolloutDb, {
+      ready: false,
+      now: 200,
+    });
+    expect(rolledBack.targetGroupRedeemReady).toBe(false);
+    expect(rolloutRow?.updated_at).toBe(200);
+
+    // 3. Subsequent --if-uninitialized enable does NOT clobber explicit rollback
+    const guardedEnable = await setControlledNodeTargetGroupRolloutState(rolloutDb, {
+      ready: true,
+      ifUninitialized: true,
+      now: 300,
+    });
+    expect(guardedEnable.targetGroupRedeemReady).toBe(false);
+    expect(guardedEnable.effectiveReady).toBe(false);
+    expect(rolloutRow?.updated_at).toBe(200);
+
+    // 4. Missing row also initializes safely under --if-uninitialized
+    rolloutRow = null;
+    const missingRowEnable = await setControlledNodeTargetGroupRolloutState(rolloutDb, {
+      ready: true,
+      ifUninitialized: true,
+      now: 400,
+    });
+    expect(missingRowEnable.targetGroupRedeemReady).toBe(true);
+    expect(rolloutRow?.updated_at).toBe(400);
   });
 });

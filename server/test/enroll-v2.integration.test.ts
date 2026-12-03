@@ -5485,6 +5485,42 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
     });
     expect(cliCheck.status).toBe(200);
     expect(await cliCheck.json()).toMatchObject({ targetGroupRedeemReady: true, effectiveReady: true });
+
+    // --if-uninitialized unlocks untouched migration row (updated_at = 0) and respects explicit rollback (updated_at > 0).
+    await db.execute(
+      'UPDATE controlled_node_rollout_state SET target_group_redeem_ready = FALSE, updated_at = 0 WHERE id = 1',
+    );
+    const uninitEnableExit = await runMigrateCli(['target-group-rollout', 'enable', '--if-uninitialized', '--json'], {
+      ...process.env,
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+    });
+    expect(uninitEnableExit).toBe(0);
+    const afterUninitEnable = await db.queryOne<{ target_group_redeem_ready: boolean; updated_at: number | string }>(
+      'SELECT target_group_redeem_ready, updated_at FROM controlled_node_rollout_state WHERE id = 1',
+    );
+    expect(afterUninitEnable?.target_group_redeem_ready).toBe(true);
+    expect(Number(afterUninitEnable?.updated_at ?? 0)).toBeGreaterThan(0);
+
+    const disableExit = await runMigrateCli(['target-group-rollout', 'disable', '--json'], {
+      ...process.env,
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+    });
+    expect(disableExit).toBe(0);
+    const guardedEnableExit = await runMigrateCli(['target-group-rollout', 'enable', '--if-uninitialized', '--json'], {
+      ...process.env,
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+    });
+    expect(guardedEnableExit).toBe(0);
+    const afterGuardedEnable = await db.queryOne<{ target_group_redeem_ready: boolean }>(
+      'SELECT target_group_redeem_ready FROM controlled_node_rollout_state WHERE id = 1',
+    );
+    expect(afterGuardedEnable?.target_group_redeem_ready).toBe(false);
+
+    const invalidDisableExit = await runMigrateCli(['target-group-rollout', 'disable', '--if-uninitialized'], {
+      ...process.env,
+      DATABASE_URL: process.env.TEST_DATABASE_URL!,
+    });
+    expect(invalidDisableExit).toBe(1);
   });
 
   it('recovers INVALID concurrent indexes from an interrupted migration 135 retry so grouped remote_link ON CONFLICT succeeds', async () => {

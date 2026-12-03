@@ -17,6 +17,7 @@ import {
   listControlledNodeRemoteInstallLinks,
   listMintableDesks,
   revokeControlledNodeRemoteInstallLink,
+  updateControlledNodeTargetGroupRollout,
   type ControlledNodeRemoteLinkMetadata,
   type TeamSummary,
 } from '../api.js';
@@ -143,6 +144,7 @@ const PLATFORM_PRESENTATION: Record<ControlledNodeOs, { glyph: string; name: str
 };
 
 export interface ControlledNodesPanelProps {
+  isAdmin?: boolean;
   onOpenRemoteDesktop?(machine: MachineListItem): void;
   onOpenRemoteDesktopWall?(): void;
   onConnectById?(initialPublicNodeId?: string): void;
@@ -159,6 +161,7 @@ export interface ControlledNodesPanelProps {
 const CONTROLLED_NODES_MOBILE_ACTIONS_MAX_WIDTH = 640;
 
 export function ControlledNodesPanel({
+  isAdmin = false,
   onOpenRemoteDesktop,
   onOpenRemoteDesktopWall,
   onConnectById,
@@ -177,6 +180,8 @@ export function ControlledNodesPanel({
   const [artifacts, setArtifacts] = useState<ControlledNodeArtifactMetadata[]>([]);
   const [downloadTargets, setDownloadTargets] = useState<ControlledNodeArtifactSelection[]>([]);
   const [targetGroupReady, setTargetGroupReady] = useState(true);
+  const [enablingTargetGroupRollout, setEnablingTargetGroupRollout] = useState(false);
+  const [targetGroupEnableError, setTargetGroupEnableError] = useState<string | null>(null);
   const [availLoading, setAvailLoading] = useState(true);
   const [availError, setAvailError] = useState<string | null>(null);
 
@@ -376,11 +381,32 @@ export function ControlledNodesPanel({
       .then((res) => {
         setArtifacts(res.artifacts);
         setDownloadTargets(buildControlledNodeDownloadTargets(res));
-        setTargetGroupReady(res.targetGroupReady !== false);
+        const ready = res.targetGroupReady !== false;
+        setTargetGroupReady(ready);
+        if (ready) setTargetGroupEnableError(null);
       })
       .catch(() => setAvailError(t('controlled_nodes.availability_error')))
       .finally(() => setAvailLoading(false));
   }, [t]);
+
+  const handleEnableTargetGroupRollout = useCallback(async () => {
+    if (!isAdmin || enablingTargetGroupRollout) return;
+    setEnablingTargetGroupRollout(true);
+    setTargetGroupEnableError(null);
+    try {
+      const result = await updateControlledNodeTargetGroupRollout({ ready: true });
+      if (result.effectiveReady) {
+        setTargetGroupReady(true);
+      } else {
+        setTargetGroupEnableError(t('controlled_nodes.auto_group_rollout_env_blocked'));
+      }
+      refreshAvailability();
+    } catch {
+      setTargetGroupEnableError(t('controlled_nodes.auto_group_enable_error'));
+    } finally {
+      setEnablingTargetGroupRollout(false);
+    }
+  }, [enablingTargetGroupRollout, isAdmin, refreshAvailability, t]);
 
   useEffect(() => { refreshAvailability(); }, [refreshAvailability]);
 
@@ -1688,6 +1714,7 @@ export function ControlledNodesPanel({
               class="controlled-nodes-auto-group-select"
               value={effectiveInstallTeamId}
               disabled={!targetGroupReady}
+              title={!targetGroupReady ? t('controlled_nodes.auto_group_rollout_pending') : undefined}
               onInput={(event) => setSelectedInstallTeamId((event.target as HTMLSelectElement).value)}
               onChange={(event) => setSelectedInstallTeamId((event.target as HTMLSelectElement).value)}
             >
@@ -1696,9 +1723,27 @@ export function ControlledNodesPanel({
                 <option key={group.id} value={group.id}>{group.name}</option>
               ))}
             </select>
-            <span class="controlled-nodes-muted controlled-nodes-auto-group-hint">
-              {t(targetGroupReady ? 'controlled_nodes.auto_group_hint' : 'controlled_nodes.auto_group_rollout_pending')}
-            </span>
+            <div class="controlled-nodes-auto-group-status">
+              <span class={`controlled-nodes-auto-group-hint${targetGroupReady ? '' : ' is-pending'}`}>
+                {t(targetGroupReady ? 'controlled_nodes.auto_group_hint' : 'controlled_nodes.auto_group_rollout_pending')}
+              </span>
+              {!targetGroupReady && isAdmin && (
+                <button
+                  type="button"
+                  class="controlled-nodes-auto-group-enable"
+                  data-testid="controlled-nodes-auto-group-enable-btn"
+                  disabled={enablingTargetGroupRollout}
+                  onClick={() => { void handleEnableTargetGroupRollout(); }}
+                >
+                  {t(enablingTargetGroupRollout ? 'controlled_nodes.auto_group_enabling' : 'controlled_nodes.auto_group_enable_action')}
+                </button>
+              )}
+              {targetGroupEnableError && (
+                <span class="controlled-nodes-auto-group-error" role="alert">
+                  {targetGroupEnableError}
+                </span>
+              )}
+            </div>
           </div>
         )}
         {availLoading && <p class="controlled-nodes-muted">{t('controlled_nodes.loading_availability')}</p>}

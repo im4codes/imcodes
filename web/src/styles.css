@@ -7269,10 +7269,62 @@ html.native-ios-mac .chat-dl-btn {
   color: #e0f2fe;
   font-size: 12px;
 }
+.controlled-nodes-auto-group-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-color: rgba(100, 116, 139, 0.25);
+  color: #94a3b8;
+}
+.controlled-nodes-auto-group-status {
+  display: flex;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
 .controlled-nodes-auto-group-hint {
-  flex: 1 1 220px;
-  font-size: 11px;
+  flex: 1 1 200px;
+  min-width: 0;
   margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.controlled-nodes-auto-group-hint.is-pending {
+  color: #cbd5e1;
+}
+.controlled-nodes-auto-group-enable {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  border-radius: 7px;
+  background: rgba(8, 145, 178, 0.22);
+  color: #a5f3fc;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.controlled-nodes-auto-group-enable:hover:not(:disabled) {
+  border-color: rgba(34, 211, 238, 0.58);
+  background: rgba(8, 145, 178, 0.34);
+}
+.controlled-nodes-auto-group-enable:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.controlled-nodes-auto-group-error {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.4;
 }
 .controlled-nodes-stale-links {
   margin-top: 12px;
@@ -7724,6 +7776,14 @@ html.native-ios-mac .chat-dl-btn {
     white-space: nowrap;
   }
   .controlled-nodes-section { margin-top: 0; padding: 10px; border-radius: 11px; }
+  .controlled-nodes-auto-group {
+    align-items: stretch;
+  }
+  .controlled-nodes-auto-group-select,
+  .controlled-nodes-auto-group-status {
+    flex: 1 1 100%;
+    width: 100%;
+  }
   .controlled-nodes-machine-list { gap: 8px; }
   .controlled-nodes-machine-row {
     grid-template-columns: minmax(0, 1fr);

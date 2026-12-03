@@ -2495,4 +2495,20 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.shortcut-btn-icon\.shortcut-btn-stop\s*\{[^}]*min-width:\s*48px[^}]*width:\s*48px[^}]*min-height:\s*44px[^}]*font-size:\s*20px/);
     expect(mobileBlocks).toMatch(/\.shortcut-btn-target-machine\s*\{[^}]*max-width:\s*96px[^}]*padding:\s*0 5px/);
   });
+
+  it('keeps controlled-nodes auto-group hint unboxed and wrappable on desktop and mobile', () => {
+    const disabledSelect = cssWithoutComments.match(/\.controlled-nodes-auto-group-select:disabled\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(disabledSelect).toMatch(/opacity:\s*0\.55/);
+    expect(disabledSelect).toMatch(/cursor:\s*not-allowed/);
+
+    const hintRule = cssWithoutComments.match(/\.controlled-nodes-auto-group-hint\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(hintRule).toMatch(/padding:\s*0/);
+    expect(hintRule).toMatch(/border:\s*0/);
+    expect(hintRule).toMatch(/background:\s*transparent/);
+    expect(hintRule).toMatch(/white-space:\s*normal/);
+    expect(hintRule).toMatch(/overflow-wrap:\s*anywhere/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.controlled-nodes-auto-group-select,\s*\.controlled-nodes-auto-group-status\s*\{[^}]*flex:\s*1 1 100%[^}]*width:\s*100%/);
+  });
 });
