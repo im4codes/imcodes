@@ -62,11 +62,95 @@ export function isExplicitQuestionReplyRejection(error: unknown, httpStatus?: nu
   return error instanceof ExplicitQuestionReplyRejectionError;
 }
 
+/**
+ * Inspect a full HeyApi / OpenCode SDK response (`{ data, error, response }` or void)
+ * and throw either {@link ExplicitQuestionReplyRejectionError} for confirmed
+ * provider rejections or a non-explicit error for ambiguous transport/gateway failures.
+ */
+export function assertOpenCodeQuestionReplySucceeded(
+  res: unknown,
+  extractHttpStatus: (err: unknown) => number | undefined,
+  label: string,
+): void {
+  if (res === false) {
+    throw new ExplicitQuestionReplyRejectionError(`${label} rejected`);
+  }
+  if (res === null || typeof res !== 'object') return;
+  const obj = res as Record<string, unknown>;
+  const hasResponseProp = 'response' in obj;
+  const respObj = obj.response && typeof obj.response === 'object'
+    ? (obj.response as Record<string, unknown>)
+    : undefined;
+  const respStatus = typeof respObj?.status === 'number' && Number.isFinite(respObj.status)
+    ? respObj.status
+    : undefined;
+  const errStatus = obj.error !== undefined ? extractHttpStatus(obj.error) : undefined;
+
+  // `@opencode-ai/sdk` returns `{ error, request, response: undefined }` when fetch throws before an HTTP response arrives.
+  if (hasResponseProp && obj.response === undefined) {
+    if (obj.error !== undefined) {
+      if (isExplicitQuestionReplyRejection(obj.error, errStatus)) {
+        throw new ExplicitQuestionReplyRejectionError(`${label} rejected`, errStatus);
+      }
+      throw obj.error instanceof Error
+        ? obj.error
+        : Object.assign(new Error(`${label} transport failed`), { cause: obj.error });
+    }
+    if (obj.data === false) {
+      throw new ExplicitQuestionReplyRejectionError(`${label} rejected`);
+    }
+    return;
+  }
+
+  if (respObj) {
+    if (respStatus !== undefined && respStatus >= 400) {
+      if (isExplicitQuestionReplyRejection(obj.error, respStatus)) {
+        throw new ExplicitQuestionReplyRejectionError(`${label} rejected (HTTP ${respStatus})`, respStatus);
+      }
+      throw Object.assign(
+        new Error(`${label} ambiguous HTTP ${respStatus}`),
+        { status: respStatus, ...(obj.error !== undefined ? { cause: obj.error } : {}) },
+      );
+    }
+    if (obj.data === false) {
+      throw new ExplicitQuestionReplyRejectionError(`${label} rejected`);
+    }
+    if (obj.error !== undefined) {
+      if (errStatus !== undefined && !isExplicitQuestionReplyRejection(obj.error, errStatus)) {
+        throw Object.assign(new Error(`${label} ambiguous error (HTTP ${errStatus})`), { status: errStatus, cause: obj.error });
+      }
+      throw new ExplicitQuestionReplyRejectionError(`${label} rejected`, errStatus);
+    }
+    return;
+  }
+
+  // Legacy / minimal client mock returning `{ error }` or `{ data: false }` without a `response` field.
+  if (obj.data === false) {
+    throw new ExplicitQuestionReplyRejectionError(`${label} rejected`);
+  }
+  if (obj.error !== undefined) {
+    if (errStatus !== undefined && !isExplicitQuestionReplyRejection(obj.error, errStatus)) {
+      throw Object.assign(new Error(`${label} ambiguous error (HTTP ${errStatus})`), { status: errStatus, cause: obj.error });
+    }
+    throw new ExplicitQuestionReplyRejectionError(`${label} rejected`, errStatus);
+  }
+}
+
+export interface ResolvePendingQuestionLateMeta {
+  /** False when an external terminal event or session close already ended the original pending question. */
+  retryable?: boolean;
+}
+
 export interface ResolvePendingQuestionOptions {
   /** Called strictly after claiming the question and BEFORE settling/dispatching to the provider; return false to abort safely. */
   onBeforeSubmit?: () => boolean;
   /** Called later when an unconfirmed (timed-out / ambiguous) provider call settles (`external_terminal` stops retries without forging `accepted`). */
-  onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void;
+  onLateSettled?: (
+    outcome: 'resolved' | 'failed' | 'external_terminal',
+    meta?: ResolvePendingQuestionLateMeta,
+  ) => void;
+  /** Called when a synchronous explicit rejection knows the original pending question is no longer retryable. */
+  onSyncNonRetryableFailure?: () => void;
 }
 
 /** Daemon-facing contract a provider implements to receive AskUserQuestion answers. */

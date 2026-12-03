@@ -59,6 +59,7 @@ import {
 } from '../../../shared/agent-delegation.js';
 import {
   ExplicitQuestionReplyRejectionError,
+  assertOpenCodeQuestionReplySucceeded,
   isExplicitQuestionReplyRejection,
   type InteractiveQuestionAnswerer,
   type ResolvePendingQuestionOptions,
@@ -1117,8 +1118,9 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     cancelled: boolean;
     timedOut: boolean;
     ambiguousFailure: boolean;
-    lateSettledNotified: boolean;
-    onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void;
+    externalTerminalNotified: boolean;
+    httpTerminalNotified: boolean;
+    onLateSettled?: ResolvePendingQuestionOptions['onLateSettled'];
   }>();
   private readonly settledQuestionIds = new Map<string, Set<string>>();
   private questionReplyTimeoutMs = 7_500;
@@ -1231,8 +1233,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     this.inFlightQuestionSubmissions.clear();
     for (const entry of inFlightEntries) {
       entry.cancelled = true;
-      if ((entry.timedOut || entry.ambiguousFailure) && !entry.lateSettledNotified) {
-        entry.lateSettledNotified = true;
+      if ((entry.timedOut || entry.ambiguousFailure) && !entry.externalTerminalNotified && !entry.httpTerminalNotified) {
+        entry.externalTerminalNotified = true;
         entry.onLateSettled?.('external_terminal');
       }
     }
@@ -2146,7 +2148,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         cancelled: false,
         timedOut: false,
         ambiguousFailure: false,
-        lateSettledNotified: false,
+        externalTerminalNotified: false,
+        httpTerminalNotified: false,
       });
       return { status: 'claimed', routeId, state, pending, generation: state.generation };
     }
@@ -2177,10 +2180,19 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         this.inFlightQuestionSubmissions.delete(routeId);
       }
     };
-    const notifyLateSettled = (outcome: 'resolved' | 'failed' | 'external_terminal'): void => {
-      if (!inFlight || inFlight.lateSettledNotified) return;
-      inFlight.lateSettledNotified = true;
-      inFlight.onLateSettled?.(outcome);
+    const notifyExternalTerminal = (): void => {
+      if (!inFlight || inFlight.externalTerminalNotified || inFlight.httpTerminalNotified) return;
+      inFlight.externalTerminalNotified = true;
+      inFlight.onLateSettled?.('external_terminal');
+    };
+    const notifyHttpOutcome = (outcome: 'resolved' | 'failed', retryable?: boolean): void => {
+      if (!inFlight || inFlight.httpTerminalNotified) return;
+      inFlight.httpTerminalNotified = true;
+      if (outcome === 'failed') {
+        inFlight.onLateSettled?.('failed', { retryable });
+      } else {
+        inFlight.onLateSettled?.('resolved');
+      }
     };
     if (options?.onBeforeSubmit && !options.onBeforeSubmit()) {
       restoreIfRetryable();
@@ -2200,51 +2212,45 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         requestID: pending.requestId,
         directory: state.cwd,
         answers,
-      }, { throwOnError: true }))
+      }, { throwOnError: false, responseStyle: 'fields' }))
       .then((res: unknown) => {
-        const obj = res !== null && typeof res === 'object' ? (res as Record<string, unknown>) : null;
-        const respStatus = obj?.response && typeof obj.response === 'object'
-          ? (obj.response as Record<string, unknown>).status
-          : undefined;
-        const normalizedStatus = typeof respStatus === 'number' && Number.isFinite(respStatus) ? respStatus : undefined;
-        if (
-          obj?.error
-          || obj?.data === false
-          || (normalizedStatus !== undefined && normalizedStatus >= 400)
-        ) {
-          throw new ExplicitQuestionReplyRejectionError(
-            `OpenCode question reply rejected${normalizedStatus !== undefined ? ` (HTTP ${normalizedStatus})` : ''}`,
-            normalizedStatus,
-          );
-        }
+        assertOpenCodeQuestionReplySucceeded(res, errorHttpStatus, 'OpenCode question reply');
         this.recordSettledQuestion(routeId, pending.requestId, pending.callId);
         clearInFlight();
-        if (inFlight && (inFlight.timedOut || inFlight.ambiguousFailure)) {
-          notifyLateSettled('resolved');
+        if (inFlight && (inFlight.timedOut || inFlight.ambiguousFailure || inFlight.externalTerminalNotified)) {
+          notifyHttpOutcome('resolved');
         }
         return 'resolved' as const;
       })
       .catch((error) => {
         logger.warn({ provider: this.id, sessionId: routeId, requestId: pending.requestId, error }, 'OpenCode question reply failed');
+        if (isExplicitQuestionReplyRejection(error, errorHttpStatus(error))) {
+          restoreIfRetryable();
+          const retryable = Boolean(
+            inFlight
+            && !inFlight.settledExternally
+            && !inFlight.cancelled
+            && this.pendingQuestions.get(routeId) === pending,
+          );
+          clearInFlight();
+          if (inFlight && (inFlight.timedOut || inFlight.ambiguousFailure || inFlight.externalTerminalNotified)) {
+            notifyHttpOutcome('failed', retryable);
+          } else if (!retryable) {
+            options?.onSyncNonRetryableFailure?.();
+          }
+          return 'failed' as const;
+        }
         if (inFlight?.settledExternally) {
           clearInFlight();
           if (inFlight.timedOut || inFlight.ambiguousFailure) {
-            notifyLateSettled('external_terminal');
+            notifyExternalTerminal();
           }
           return 'unconfirmed' as const;
         }
         if (inFlight?.cancelled) {
           clearInFlight();
           if (inFlight.timedOut || inFlight.ambiguousFailure) {
-            notifyLateSettled('external_terminal');
-          }
-          return 'failed' as const;
-        }
-        if (isExplicitQuestionReplyRejection(error, errorHttpStatus(error))) {
-          restoreIfRetryable();
-          clearInFlight();
-          if (inFlight && (inFlight.timedOut || inFlight.ambiguousFailure)) {
-            notifyLateSettled('failed');
+            notifyExternalTerminal();
           }
           return 'failed' as const;
         }
@@ -2845,8 +2851,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           this.recordSettledQuestion(state.routeId, inFlight.requestId, inFlight.callId);
           if (inFlight.timedOut || inFlight.ambiguousFailure) {
             this.inFlightQuestionSubmissions.delete(state.routeId);
-            if (!inFlight.lateSettledNotified) {
-              inFlight.lateSettledNotified = true;
+            if (!inFlight.externalTerminalNotified && !inFlight.httpTerminalNotified) {
+              inFlight.externalTerminalNotified = true;
               inFlight.onLateSettled?.('external_terminal');
             }
           }
@@ -3114,8 +3120,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
       inFlight.cancelled = true;
       if (inFlight.timedOut || inFlight.ambiguousFailure) {
         this.inFlightQuestionSubmissions.delete(state.routeId);
-        if (!inFlight.lateSettledNotified) {
-          inFlight.lateSettledNotified = true;
+        if (!inFlight.externalTerminalNotified && !inFlight.httpTerminalNotified) {
+          inFlight.externalTerminalNotified = true;
           inFlight.onLateSettled?.('external_terminal');
         }
       }
@@ -3139,8 +3145,8 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     if (inFlight) {
       inFlight.cancelled = true;
       this.inFlightQuestionSubmissions.delete(state.routeId);
-      if ((inFlight.timedOut || inFlight.ambiguousFailure) && !inFlight.lateSettledNotified) {
-        inFlight.lateSettledNotified = true;
+      if ((inFlight.timedOut || inFlight.ambiguousFailure) && !inFlight.externalTerminalNotified && !inFlight.httpTerminalNotified) {
+        inFlight.externalTerminalNotified = true;
         inFlight.onLateSettled?.('external_terminal');
       }
     }

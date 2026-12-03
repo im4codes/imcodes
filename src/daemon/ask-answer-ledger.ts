@@ -28,13 +28,14 @@ interface TrackedCommandEntry {
   state: 'pending' | 'done';
   fingerprint: string;
   outcome?: AskAnswerOutcome;
+  preserveClaim?: boolean;
 }
 
 export type AskAnswerBegin =
   | { state: 'new' }
   | { state: 'pending' }
   | { state: 'conflict' }
-  | { state: 'done'; outcome: AskAnswerOutcome };
+  | { state: 'done'; outcome: AskAnswerOutcome; preserveClaim?: boolean };
 
 export function computeAskAnswerFingerprint(input: {
   sessionName: string;
@@ -75,7 +76,7 @@ export class AskAnswerLedger {
     }
     return known.state === 'pending'
       ? { state: 'pending' }
-      : { state: 'done', outcome: known.outcome! };
+      : { state: 'done', outcome: known.outcome!, preserveClaim: known.preserveClaim };
   }
 
   /**
@@ -107,6 +108,7 @@ export class AskAnswerLedger {
     commandId: string,
     expectedFingerprint: string,
     outcome: AskAnswerOutcome,
+    opts?: { preserveClaim?: boolean },
   ): boolean {
     const cur = this.outcomes.get(commandId);
     if (!cur || cur.state !== 'done' || cur.fingerprint !== expectedFingerprint) {
@@ -116,6 +118,7 @@ export class AskAnswerLedger {
       return false;
     }
     cur.outcome = outcome;
+    cur.preserveClaim = outcome.status === 'accepted' || opts?.preserveClaim === true;
     return true;
   }
 
@@ -128,13 +131,15 @@ export class AskAnswerLedger {
     opts?: { preserveClaim?: boolean },
   ): void {
     const prev = this.outcomes.get(commandId);
+    const preserveClaim = outcome.status === 'accepted' || opts?.preserveClaim === true;
     this.outcomes.set(commandId, {
       state: 'done',
       fingerprint: prev?.fingerprint ?? '',
       outcome,
+      preserveClaim,
     });
     evictOldest(this.outcomes);
-    if (outcome.status !== 'accepted' && !opts?.preserveClaim && toolUseId) {
+    if (!preserveClaim && toolUseId) {
       this.releaseQuestionClaim(sessionName, toolUseId, commandId);
     }
   }

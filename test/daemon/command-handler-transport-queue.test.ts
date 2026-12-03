@@ -1731,13 +1731,16 @@ describe('handleWebCommand transport queue behavior', () => {
     });
 
     it('upgrades settled DELIVERY_UNCONFIRMED ledger to accepted on late resolved and preserves DELIVERY_UNCONFIRMED on external_terminal', async () => {
-      let lateSettledCb: ((outcome: 'resolved' | 'failed' | 'external_terminal') => void) | undefined;
+      let lateSettledCb: ((outcome: 'resolved' | 'failed' | 'external_terminal', meta?: { retryable?: boolean }) => void) | undefined;
       const beginInPlaceAnswerOrigin = vi.fn(() => ({ commit: vi.fn(), rollback: vi.fn() }));
       const resolvePendingQuestionAsync = vi.fn(async (
         _s: string,
         _a: string,
         _id?: string,
-        opts?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void },
+        opts?: {
+          onBeforeSubmit?: () => boolean;
+          onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal', meta?: { retryable?: boolean }) => void;
+        },
       ) => {
         expect(opts?.onBeforeSubmit?.()).toBe(true);
         lateSettledCb = opts?.onLateSettled;
@@ -1759,7 +1762,8 @@ describe('handleWebCommand transport queue behavior', () => {
         effectiveActorRole: 'participant',
         origin: 'shared-tab',
       };
-      // 1. Late explicit resolution updates the settled ledger entry to accepted and replays idempotently
+      // 1. Timeout -> external SSE terminal ('external_terminal') -> late HTTP resolution ('resolved')
+      // updates settled ledger entry to accepted and replays accepted on same commandId with no second RPC
       handleWebCommand({
         type: ASK_ANSWER_COMMAND,
         sessionName: 'deck_transport_brain',
@@ -1775,6 +1779,23 @@ describe('handleWebCommand transport queue behavior', () => {
         error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
       });
 
+      lateSettledCb?.('external_terminal');
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Deploy',
+        commandId: 'ans-late-res-1',
+        toolUseId: 'toolu_late_res_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_res_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-res-1')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(1);
+
       lateSettledCb?.('resolved');
 
       handleWebCommand({
@@ -1788,12 +1809,12 @@ describe('handleWebCommand transport queue behavior', () => {
       }, serverLink as any);
       await flushAsync();
       expect(resolvePendingQuestionAsync).toHaveBeenCalledTimes(1);
-      expect(ackCalls('ans-late-res-1')[1]).toMatchObject({
+      expect(ackCalls('ans-late-res-1')[2]).toMatchObject({
         status: 'accepted',
         delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
       });
 
-      // 2. External terminal SSE settlement preserves DELIVERY_UNCONFIRMED and stops retries without forging accepted
+      // 2. External terminal SSE settlement alone preserves DELIVERY_UNCONFIRMED and stops retries without forging accepted
       lateSettledCb = undefined;
       handleWebCommand({
         type: ASK_ANSWER_COMMAND,
@@ -1836,6 +1857,93 @@ describe('handleWebCommand transport queue behavior', () => {
       }, serverLink as any);
       await flushAsync();
       expect(ackCalls('ans-ext-term-2')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      });
+
+      // 3. Late explicit rejection: converges same commandId from DELIVERY_UNCONFIRMED to DELIVERY_FAILED,
+      // releases claim only when retryable !== false, and preserves claim when retryable === false
+      lateSettledCb = undefined;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'RetryMe',
+        commandId: 'ans-late-rej-retry',
+        toolUseId: 'toolu_late_rej_retry',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_retry',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-retry')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+      lateSettledCb?.('failed', { retryable: true });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'RetryMe',
+        commandId: 'ans-late-rej-retry',
+        toolUseId: 'toolu_late_rej_retry',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_retry',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-retry')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      });
+      resolvePendingQuestionAsync.mockResolvedValueOnce('resolved' as any);
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'RetryMe',
+        commandId: 'ans-late-rej-retry-2',
+        toolUseId: 'toolu_late_rej_retry',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-retry-2')[0]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      });
+
+      // Now test non-retryable late rejection (external SSE closed pending question first)
+      lateSettledCb = undefined;
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'ClosedExt',
+        commandId: 'ans-late-rej-closed',
+        toolUseId: 'toolu_late_rej_closed',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_closed',
+      }, serverLink as any);
+      await flushAsync();
+      lateSettledCb?.('external_terminal');
+      lateSettledCb?.('failed', { retryable: false });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'ClosedExt',
+        commandId: 'ans-late-rej-closed',
+        toolUseId: 'toolu_late_rej_closed',
+        sharedActor,
+        sharedMachineAuthority: 'trg_late_rej_closed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-closed')[1]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'ClosedExt',
+        commandId: 'ans-late-rej-closed-2',
+        toolUseId: 'toolu_late_rej_closed',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-late-rej-closed-2')[0]).toMatchObject({
         status: 'error',
         error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
       });

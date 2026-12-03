@@ -9662,7 +9662,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     if (begun.state === 'done') {
       // Exact-fingerprint match: replay the SAME outcome instead of re-delivering.
       settle(begun.outcome, {
-        preserveClaim: begun.outcome.error === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+        preserveClaim: begun.preserveClaim ?? begun.outcome.error === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
       });
       return;
     }
@@ -9705,6 +9705,10 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED, { preserveClaim: true });
       return;
     }
+    if (delivery === 'delivery_failed_closed') {
+      fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED, { preserveClaim: true });
+      return;
+    }
     if (delivery === 'delivery_failed') {
       fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED);
       return;
@@ -9727,7 +9731,7 @@ async function deliverAskAnswer(
   fingerprint: string | undefined,
   serverLink: ServerLink,
   authority: ReturnType<typeof extractCommandAuthorities>,
-): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed' | 'delivery_unconfirmed'> {
+): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed' | 'delivery_failed_closed' | 'delivery_unconfirmed'> {
   // The answer's timeline echo carries the question it answers, so every other
   // open tab/device can close its copy of the card.
   const echoExtra: Record<string, unknown> = {
@@ -9772,7 +9776,8 @@ async function deliverAskAnswer(
         id?: string,
         options?: {
           onBeforeSubmit?: () => boolean;
-          onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal') => void;
+          onLateSettled?: (outcome: 'resolved' | 'failed' | 'external_terminal', meta?: { retryable?: boolean }) => void;
+          onSyncNonRetryableFailure?: () => void;
         },
       ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'>;
     } | undefined)?.resolvePendingQuestionAsync;
@@ -9819,15 +9824,30 @@ async function deliverAskAnswer(
     };
 
     let lateResolvedOnce = false;
+    let syncNonRetryableFailure = false;
     let answeredInPlace = false;
     if (typeof resolvePendingAsync === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
       const resolvedStatus = await resolvePendingAsync.call(provider, sessionName, answer, toolUseId, {
         onBeforeSubmit: bindBeforeProviderSubmit,
-        onLateSettled: (outcome) => {
+        onSyncNonRetryableFailure: () => {
+          syncNonRetryableFailure = true;
+        },
+        onLateSettled: (outcome, meta) => {
           if (!commandId) return;
-          if (outcome === 'failed' && toolUseId) {
-            askAnswerLedger.releaseQuestionClaim(sessionName, toolUseId, commandId);
+          if (outcome === 'failed') {
+            const retryable = meta?.retryable !== false;
+            if (retryable && toolUseId) {
+              askAnswerLedger.releaseQuestionClaim(sessionName, toolUseId, commandId);
+            }
+            if (fingerprint) {
+              askAnswerLedger.updateSettledOutcomeIfMatches(
+                commandId,
+                fingerprint,
+                { status: 'error', error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED },
+                { preserveClaim: !retryable },
+              );
+            }
             return;
           }
           if (outcome === 'resolved' && !lateResolvedOnce) {
@@ -9856,7 +9876,7 @@ async function deliverAskAnswer(
       }
       if (resolvedStatus === 'failed') {
         bindingRef.current?.rollback();
-        return 'delivery_failed';
+        return syncNonRetryableFailure ? 'delivery_failed_closed' : 'delivery_failed';
       }
       if (resolvedStatus === 'no_pending') {
         bindingRef.current?.rollback();

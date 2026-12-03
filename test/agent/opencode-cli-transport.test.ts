@@ -3433,7 +3433,8 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     await vi.waitFor(() => expect(lateCb).toHaveBeenCalledWith('resolved'));
     await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-2')).resolves.toBe('unconfirmed');
 
-    // Local timeout -> external SSE question.replied notifies 'external_terminal', never 'resolved'
+    // Local timeout -> external SSE question.replied notifies 'external_terminal' first,
+    // and when the original HTTP question.reply later returns { data: true }, 'resolved' STILL fires!
     v1Q.push({
       type: 'question.asked',
       properties: {
@@ -3444,7 +3445,8 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       },
     });
     await vi.waitFor(() => expect(tools).toHaveLength(4));
-    replyMock.mockImplementationOnce(() => new Promise(() => {}));
+    let resolveAfterSseV1!: (val: { data: boolean }) => void;
+    replyMock.mockImplementationOnce(() => new Promise((resolve) => { resolveAfterSseV1 = resolve; }));
     const extCb = vi.fn();
     await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-ext', { onLateSettled: extCb })).resolves.toBe('unconfirmed');
     v1Q.push({
@@ -3453,6 +3455,123 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     });
     await vi.waitFor(() => expect(extCb).toHaveBeenCalledWith('external_terminal'));
     expect(extCb).not.toHaveBeenCalledWith('resolved');
+    resolveAfterSseV1({ data: true });
+    await vi.waitFor(() => expect(extCb).toHaveBeenCalledWith('resolved'));
+
+    // Local timeout -> external SSE question.rejected first -> subsequent explicit HTTP 400 returns 'failed' with retryable=false
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-qfail',
+        id: 'qreq-v1-ext-rej',
+        tool: { callID: 'call-v1-ext-rej' },
+        questions: [{ header: 'DeployExtRej', question: 'Confirm ext rej?', options: [{ label: 'Yes' }] }],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(5));
+    let resolveExtRejV1!: (val: unknown) => void;
+    replyMock.mockImplementationOnce(() => new Promise((resolve) => { resolveExtRejV1 = resolve; }));
+    const extRejCb = vi.fn();
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-ext-rej', { onLateSettled: extRejCb })).resolves.toBe('unconfirmed');
+    v1Q.push({
+      type: 'question.rejected',
+      properties: { sessionID: 'ses-v1-qfail', requestID: 'qreq-v1-ext-rej' },
+    });
+    await vi.waitFor(() => expect(extRejCb).toHaveBeenCalledWith('external_terminal'));
+    resolveExtRejV1({ response: { status: 400 }, error: { message: 'already rejected' } });
+    await vi.waitFor(() => expect(extRejCb).toHaveBeenCalledWith('failed', { retryable: false }));
+
+    await v1.disconnect();
+  });
+
+  it('OpenCodeV1CliProvider preserves HTTP status from locked @opencode-ai/sdk/v2/client on 400 body without status field while treating { error, response: undefined } as unconfirmed', async () => {
+    const v2Sdk = await import('@opencode-ai/sdk/v2/client');
+    const fetchMock = vi.fn<typeof fetch>();
+    const sdkClient = v2Sdk.createOpencodeClient({
+      baseUrl: 'http://127.0.0.1:42039',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const root = mkTemp();
+    const v1Bin = makeFakeExecutable(join(root, 'v1sdkreal'), 'opencode', '#!/bin/sh\necho "1.18.4"\n');
+    const v1Q = createAsyncQueue<Record<string, any>>();
+    openCodeV1RuntimeHooks.start = vi.fn(async (opts) => {
+      opts.signal.addEventListener('abort', v1Q.close, { once: true });
+      return {
+        client: {
+          session: {
+            create: vi.fn(async () => ({ data: { id: 'ses-v1-realsdk' } })),
+            get: vi.fn(async () => ({ data: { id: 'ses-v1-realsdk', time: { created: Date.now() } } })),
+            list: vi.fn(async () => ({ data: [] })),
+            message: vi.fn(async () => ({ data: null })),
+            messages: vi.fn(async () => ({ data: [] })),
+            prompt: vi.fn(async () => ({ data: {} })),
+            promptAsync: vi.fn(async () => ({ data: undefined })),
+            abort: vi.fn(async () => ({ data: true })),
+          },
+          provider: { list: vi.fn(async () => ({ data: { connected: [], all: [], default: {} } })) },
+          event: { subscribe: vi.fn(async () => ({ stream: v1Q.stream })) },
+          postSessionIdPermissionsPermissionId: vi.fn(async () => ({ data: true })),
+          question: sdkClient.question,
+        } as any,
+        server: { url: 'http://127.0.0.1:42039', close: vi.fn(async () => { v1Q.close(); }) },
+      };
+    });
+
+    const v1 = new OpenCodeV1CliProvider({ binaryPath: v1Bin });
+    const tools: Array<Record<string, any>> = [];
+    v1.onToolCall((_sid, tool) => tools.push(tool as any));
+    await v1.connect({ cwd: root });
+    const routeId = await v1.createSession({
+      sessionKey: 'route-v1-realsdk',
+      sessionName: 'deck_v1_realsdk',
+      cwd: root,
+    } as any);
+    await v1.send(routeId, 'ask with real sdk');
+
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-realsdk',
+        id: 'qreq-realsdk-1',
+        tool: { callID: 'call-realsdk-1' },
+        questions: [{ header: 'RealSdk', question: 'Confirm?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(1));
+
+    // HTTP 400 JSON body WITHOUT any status field -> real SDK returns { error: { reason }, response: Response(400) }.
+    // Must classify as explicit rejection ('failed') and restore pending so retry succeeds.
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ reason: 'invalid payload' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(true), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_realsdk', 'Yes', 'call-realsdk-1')).resolves.toBe('failed');
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_realsdk', 'Yes', 'call-realsdk-1')).resolves.toBe('resolved');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Next question: fetch throws TypeError('fetch failed') -> real SDK returns { error, response: undefined }.
+    // Must classify as 'unconfirmed' and keep hold so retry does NOT re-call fetch.
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-realsdk',
+        id: 'qreq-realsdk-2',
+        tool: { callID: 'call-realsdk-2' },
+        questions: [{ header: 'RealSdk2', question: 'Confirm 2?', options: [{ label: 'Yes' }] }],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(2));
+    fetchMock.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_realsdk', 'Yes', 'call-realsdk-2')).resolves.toBe('unconfirmed');
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_realsdk', 'Yes', 'call-realsdk-2')).resolves.toBe('unconfirmed');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
 
     await v1.disconnect();
   });

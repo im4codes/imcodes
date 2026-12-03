@@ -2254,7 +2254,8 @@ describe('OpenCodeSdkProvider', () => {
     harness.queue.push({ type: 'form.replied', data: { sessionID: 'oc-session-1', id: 'form-async-timeout', answer: { confirm: true } } });
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1')).resolves.toBe('unconfirmed');
 
-    // External SSE settlement on timed-out submission invokes 'external_terminal', never 'resolved'
+    // External SSE settlement on timed-out submission invokes 'external_terminal' first,
+    // yet if the original HTTP form.reply later succeeds, 'resolved' still fires too!
     harness.queue.push({
       type: 'form.created',
       data: {
@@ -2267,12 +2268,41 @@ describe('OpenCodeSdkProvider', () => {
       },
     });
     await vi.waitFor(() => expect(tools).toHaveLength(4));
-    harness.client.session.form.reply.mockImplementationOnce(() => new Promise<void>(() => {}));
+    let resolveAfterSse!: () => void;
+    harness.client.session.form.reply.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveAfterSse = resolve;
+    }));
     const onExternalSettled = vi.fn();
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-ext-1', { onLateSettled: onExternalSettled })).resolves.toBe('unconfirmed');
-    harness.queue.push({ type: 'form.cancelled', data: { sessionID: 'oc-session-1', id: 'form-async-ext' } });
+    harness.queue.push({ type: 'form.replied', data: { sessionID: 'oc-session-1', id: 'form-async-ext' } });
     await vi.waitFor(() => expect(onExternalSettled).toHaveBeenCalledWith('external_terminal'));
     expect(onExternalSettled).not.toHaveBeenCalledWith('resolved');
+    resolveAfterSse();
+    await vi.waitFor(() => expect(onExternalSettled).toHaveBeenCalledWith('resolved'));
+
+    // External SSE settlement on timed-out submission followed by explicit HTTP 400 rejection -> 'failed' with retryable=false
+    harness.queue.push({
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'form-async-ext-rej',
+          sessionID: 'oc-session-1',
+          metadata: { callID: 'call-ext-rej-1' },
+          fields: [{ key: 'confirm', type: 'boolean', title: 'External SSE reject test?', options: [{ label: 'true' }] }],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(5));
+    let resolveExtRej!: (val: unknown) => void;
+    harness.client.session.form.reply.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveExtRej = resolve;
+    }));
+    const onExtRej = vi.fn();
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-ext-rej-1', { onLateSettled: onExtRej })).resolves.toBe('unconfirmed');
+    harness.queue.push({ type: 'form.cancelled', data: { sessionID: 'oc-session-1', id: 'form-async-ext-rej' } });
+    await vi.waitFor(() => expect(onExtRej).toHaveBeenCalledWith('external_terminal'));
+    resolveExtRej({ response: { status: 400 }, error: { message: 'form already closed' } });
+    await vi.waitFor(() => expect(onExtRej).toHaveBeenCalledWith('failed', { retryable: false }));
     await provider.disconnect();
   });
 
