@@ -113,8 +113,8 @@ if (!distReady && distRequired) {
         import { handleWebCommand } from ${JSON.stringify(`file://${distCommandHandlerPath}`)};
         import { shutdownDefaultPreviewReadCoordinatorForDaemon } from ${JSON.stringify(`file://${distCoordinatorPath}`)};
         import { shutdownDefaultFsListWorkerPoolForDaemon } from ${JSON.stringify(`file://${distFsListPoolPath}`)};
-        const startedAt = Date.now();
-        const responses = [];
+        let startedAt = 0;
+        let responses = [];
         const serverLink = {
           send(message) {
             responses.push({ ...message, at: Date.now() - startedAt });
@@ -134,10 +134,21 @@ if (!distReady && distRequired) {
           };
           poll();
         });
+        // Warm up DefaultFsListWorkerPool before timing so cold worker_thread spawn does not race delayed preview workers.
+        handleWebCommand({ type: 'fs.ls', path: process.env.PROJECT_DIR, requestId: 'ls-warmup', includeFiles: true }, serverLink);
+        const warmup = await waitFor(
+          () => responses.find((message) => message.type === 'fs.ls_response' && message.requestId === 'ls-warmup'),
+          'fs.ls warmup',
+        );
+        if (warmup.status !== 'ok') {
+          throw new Error('fs.ls warmup failed: ' + JSON.stringify(warmup));
+        }
+        responses = [];
+        startedAt = Date.now();
         handleWebCommand({ type: 'fs.read', path: process.env.FILE_ONE, requestId: 'read-1' }, serverLink);
         handleWebCommand({ type: 'fs.read', path: process.env.FILE_TWO, requestId: 'read-2' }, serverLink);
         handleWebCommand({ type: 'fs.ls', path: process.env.PROJECT_DIR, requestId: 'ls-1', includeFiles: true }, serverLink);
-        await waitFor(() => responses.find((message) => message.type === 'fs.ls_response'), 'fs.ls');
+        await waitFor(() => responses.find((message) => message.type === 'fs.ls_response' && message.requestId === 'ls-1'), 'fs.ls');
         await waitFor(() => responses.filter((message) => message.type === 'fs.read_response').length >= 2, 'fs.read responses');
         await shutdownDefaultPreviewReadCoordinatorForDaemon();
         await shutdownDefaultFsListWorkerPoolForDaemon();
@@ -166,6 +177,7 @@ if (!distReady && distRequired) {
       const readResponses = responses.filter((response) => response.type === 'fs.read_response');
       const firstReadAt = Math.min(...readResponses.map((response) => Number(response.at)));
 
+      expect(responses.some((response) => response.requestId === 'ls-warmup')).toBe(false);
       expect(listing).toMatchObject({ requestId: 'ls-1', status: 'ok' });
       expect(readResponses).toHaveLength(2);
       expect(Number(listing?.at)).toBeLessThan(firstReadAt);
