@@ -1972,6 +1972,54 @@ function detachInlineVoiceRobotHost(host: HTMLSpanElement | null): void {
   }
 }
 
+function resolveInlineVoiceRangeRect(
+  root: HTMLElement,
+  targetNode?: Node | null,
+  caretOffsetInNode = 0,
+  caretTextOffset?: number,
+): DOMRect | null {
+  if (targetNode && targetNode.isConnected) {
+    if (targetNode.nodeType === Node.ELEMENT_NODE) {
+      const rect = (targetNode as HTMLElement).getBoundingClientRect?.();
+      if (rect && rect.height > 0.5) return rect;
+    } else if (typeof document !== 'undefined' && typeof document.createRange === 'function') {
+      try {
+        const range = document.createRange();
+        const maxLen = (targetNode.textContent ?? '').length;
+        range.setStart(targetNode, Math.max(0, Math.min(caretOffsetInNode, maxLen)));
+        range.collapse(true);
+        const rect = getRangeClientRects(range)[0] ?? range.getBoundingClientRect?.();
+        if (rect && rect.height > 0.5) return rect;
+      } catch {
+        // Fall through to text-offset range resolution.
+      }
+    }
+  }
+  if (
+    caretTextOffset !== undefined
+    && typeof document !== 'undefined'
+    && typeof document.createRange === 'function'
+  ) {
+    const boundary = resolveComposerBoundaryAtOffset(root, Math.max(0, caretTextOffset));
+    if (boundary) {
+      try {
+        const range = document.createRange();
+        if (boundary.kind === 'text') {
+          range.setStart(boundary.node, Math.min(boundary.offset, boundary.node.data.length));
+        } else {
+          range.setStartBefore(boundary.node);
+        }
+        range.collapse(true);
+        const rect = getRangeClientRects(range)[0] ?? range.getBoundingClientRect?.();
+        if (rect && rect.height > 0.5) return rect;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 function scrollComposerToInlineVoiceTail(
   root: HTMLElement,
   targetNode?: Node | null,
@@ -1983,31 +2031,7 @@ function scrollComposerToInlineVoiceTail(
     root.scrollTop = root.scrollHeight;
     return;
   }
-  let targetRect: DOMRect | null = null;
-  if (targetNode && targetNode.isConnected) {
-    if (targetNode.nodeType === Node.ELEMENT_NODE) {
-      const rect = (targetNode as HTMLElement).getBoundingClientRect?.();
-      if (rect && rect.height > 0.5) targetRect = rect;
-    } else if (typeof document !== 'undefined' && typeof document.createRange === 'function') {
-      try {
-        const range = document.createRange();
-        const maxLen = (targetNode.textContent ?? '').length;
-        range.setStart(targetNode, Math.max(0, Math.min(caretOffsetInNode, maxLen)));
-        range.collapse(true);
-        targetRect = getRangeClientRects(range)[0] ?? null;
-      } catch {
-        targetRect = null;
-      }
-    }
-  } else if (caretTextOffset !== undefined && typeof document !== 'undefined' && typeof document.createRange === 'function') {
-    const sel = typeof window !== 'undefined' ? window.getSelection() : null;
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      if (root.contains(range.startContainer)) {
-        targetRect = getRangeClientRects(range)[0] ?? null;
-      }
-    }
-  }
+  const targetRect = resolveInlineVoiceRangeRect(root, targetNode, caretOffsetInNode, caretTextOffset);
   const rootRect = root.getBoundingClientRect?.();
   if (rootRect && rootRect.height > 0 && targetRect && targetRect.height > 0) {
     if (targetRect.bottom > rootRect.bottom - 4) {
@@ -2015,10 +2039,6 @@ function scrollComposerToInlineVoiceTail(
     } else if (targetRect.top < rootRect.top + 4) {
       root.scrollTop = Math.max(0, root.scrollTop - (rootRect.top - targetRect.top + 8));
     }
-    return;
-  }
-  if (root.scrollHeight > root.clientHeight) {
-    root.scrollTop = root.scrollHeight;
   }
 }
 
@@ -2088,6 +2108,7 @@ function writeInlineVoiceSegmentDom(
     robotHost ?? beforeNode,
     beforeNode ? Math.min(cleanBefore.length, beforeNode.data.length) : 0,
     cleanAfter.length === 0,
+    cleanBefore.length,
   );
 }
 
@@ -7992,7 +8013,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           target,
           inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
           0,
-          seg.suffix.length === 0,
+          newBeforeLen >= currentEditing.length,
+          newBeforeLen,
         );
       },
       (listening) => {
@@ -9463,26 +9485,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!inlineVoiceActive && !inlineVoiceExpanded) return;
     const target = divRef.current;
     if (!target) return;
-    const seg = inlineVoiceSegmentRef.current;
-    const atEnd = seg.suffix.length === 0;
-    scrollComposerToInlineVoiceTail(
-      target,
-      inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
-      0,
-      atEnd,
-      seg.caretAfterSegment,
-    );
+    const scrollForCurrentSegment = (root: HTMLElement) => {
+      const liveSeg = inlineVoiceSegmentRef.current;
+      const currentText = readComposerElementText(root, { preserveEditingLines: true });
+      const atEnd = inlineVoiceActiveRef.current
+        ? liveSeg.suffix.length === 0
+        : liveSeg.caretAfterSegment >= currentText.length;
+      scrollComposerToInlineVoiceTail(
+        root,
+        inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
+        0,
+        atEnd,
+        liveSeg.caretAfterSegment,
+      );
+    };
+    scrollForCurrentSegment(target);
     if (typeof requestAnimationFrame !== 'function') return;
     const rafId = requestAnimationFrame(() => {
       if (!mountedRef.current || !divRef.current) return;
-      const liveSeg = inlineVoiceSegmentRef.current;
-      scrollComposerToInlineVoiceTail(
-        divRef.current,
-        inlineVoiceActiveRef.current ? inlineVoiceRobotHostRef.current : null,
-        0,
-        liveSeg.suffix.length === 0,
-        liveSeg.caretAfterSegment,
-      );
+      scrollForCurrentSegment(divRef.current);
     });
     return () => {
       if (typeof cancelAnimationFrame === 'function') {

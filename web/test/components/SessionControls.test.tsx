@@ -13838,5 +13838,74 @@ afterEach(() => {
       await waitFor(() => expect(mobileMic.classList.contains('btn-voice-inline-active')).toBe(false));
       expect(document.body.textContent).toContain('network_error_stopped');
     });
+
+    it('scrolls to caretAfterSegment rather than suffix end during unfocused stop and draining results when a long multi-line suffix exists', () => {
+      const ws = makeWs();
+      const longSuffix = Array.from({ length: 12 }, (_, i) => `suffix-line-${i}`).join('\n');
+      render(
+        <SessionControls
+          ws={ws as any}
+          connected
+          activeSession={makeSession({ name: 'deck_brain', state: 'idle' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      const fullInitial = `prefix ${longSuffix}`;
+      input.textContent = fullInitial;
+      fireEvent.input(input);
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => 600 });
+      Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 120 });
+      vi.spyOn(input, 'getBoundingClientRect').mockReturnValue({
+        top: 100, bottom: 220, left: 0, right: 300, width: 300, height: 120, x: 0, y: 100, toJSON: () => ({}),
+      } as DOMRect);
+
+      // Place caret after "prefix " (offset 7, before long multi-line suffix)
+      act(() => input.focus());
+      const sel = window.getSelection()!;
+      const initRange = document.createRange();
+      initRange.setStart(input.firstChild as Text, 7);
+      initRange.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(initRange);
+
+      const origGetClientRects = Range.prototype.getClientRects;
+      Range.prototype.getClientRects = function () {
+        const containerText = this.startContainer.textContent ?? '';
+        // When measuring near the end of dictated segment (before long suffix), report rect below root bottom (260..280)
+        if (this.startOffset > 7 && this.startOffset < containerText.indexOf('suffix-line-0') + 2) {
+          const top = 260 - input.scrollTop;
+          const bottom = 280 - input.scrollTop;
+          return [{ top, bottom, left: 10, right: 20, width: 10, height: 20, x: 10, y: top, toJSON: () => ({}) }] as unknown as DOMRectList;
+        }
+        return origGetClientRects.call(this);
+      };
+
+      try {
+        const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+        fireEvent.click(mic);
+        act(() => {
+          voiceOverlayMock.onResult?.('dictated middle', false);
+        });
+
+        // Blur, stop (entering drain), and receive a draining trailing update -> must stay anchored at dictated position (~68), NOT jump to scrollHeight (600)
+        act(() => input.blur());
+        sel.removeAllRanges();
+        input.scrollTop = 0;
+        fireEvent.click(mic);
+        expect(input.scrollTop).toBe(68);
+
+        input.scrollTop = 0;
+        act(() => {
+          voiceOverlayMock.onResult?.('dictated middle final', true);
+        });
+        expect(input.scrollTop).toBe(68);
+        expect(input.scrollTop).toBeLessThan(200);
+        expect(sel.rangeCount).toBe(0);
+      } finally {
+        Range.prototype.getClientRects = origGetClientRects;
+      }
+    });
   });
 });

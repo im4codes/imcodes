@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import type { RemoteVoiceProvidersSnapshot } from '@shared/remote-voice.js';
 
 const { streamingBridge, platformBridge, apiMocks } = vi.hoisted(() => {
@@ -22,7 +22,7 @@ const { streamingBridge, platformBridge, apiMocks } = vi.hoisted(() => {
     streamingBridge: make(),
     platformBridge: make(),
     apiMocks: {
-      fetchRemoteVoiceWsTicket: vi.fn<() => Promise<{ ticket: string }>>(),
+      fetchRemoteVoiceWsTicket: vi.fn<(opts?: { signal?: AbortSignal }) => Promise<{ ticket: string }>>(),
       fetchRemoteVoiceProviders: vi.fn<(opts?: { signal?: AbortSignal }) => Promise<RemoteVoiceProvidersSnapshot>>(),
       savePrimaryRemoteVoiceProvider: vi.fn<(id: string | null) => Promise<{ ok: boolean; primaryDeviceId: string | null }>>(),
       saveRemoteVoiceProviderNickname: vi.fn<(id: string, nick: string | null) => Promise<{ ok: boolean; deviceId: string; nickname: string | null }>>(),
@@ -2532,7 +2532,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     expect(fallbackInfo?.bufferedPcm?.length).toBe(480_000);
     expect(fallbackInfo?.bufferedPcm?.[479_999]).toBe(16384);
 
-    // 4. Transcript delivered: partial preserves rolling PCM; isFinal clears finalized PCM; mid-session error still invokes onFallback and falls back to onError only if unhandled.
+    // 4. Transcript delivered: isFinal trims older finalized audio down to bounded recent overlap tail while preserving unfinalized speech; mid-session error invokes onFallback and falls back to onError only if unhandled.
     FakeWebSocket.instances.length = 0;
     const onFallbackAfterTx = vi.fn(() => false);
     const onErrorAfterTx = vi.fn();
@@ -2550,9 +2550,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const s2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
     ws2.emitMessage({ type: 'voice.session.ready', sessionId: s2.sessionId });
     await expect(session2P).resolves.toMatchObject({ ok: true });
-    audio.emitSamples(new Float32Array(1_600).fill(0.2));
+    audio.emitSamples(new Float32Array(100_000).fill(0.2));
     ws2.emitMessage({ type: 'voice.session.result', sessionId: s2.sessionId, text: '已出字', isFinal: true });
-    // Subsequent unfinalized speech continues buffering up to MAX_FALLBACK_PCM_SAMPLES
+    // Subsequent unfinalized speech appends onto bounded overlap tail (5s = 80,000 samples)
     audio.emitSamples(new Float32Array(800).fill(0.4));
     ws2.emitMessage({ type: 'voice.session.error', sessionId: s2.sessionId, code: 'provider_offline' });
     expect(onFallbackAfterTx).toHaveBeenCalledTimes(1);
@@ -2560,7 +2560,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       bufferedPcm: expect.any(Int16Array),
       stoppedByCaller: false,
     });
-    expect((onFallbackAfterTx.mock.calls[0]?.[1] as { bufferedPcm?: Int16Array } | undefined)?.bufferedPcm?.length).toBe(800);
+    expect((onFallbackAfterTx.mock.calls[0]?.[1] as { bufferedPcm?: Int16Array } | undefined)?.bufferedPcm?.length).toBe(80_800);
     expect(onErrorAfterTx).toHaveBeenCalledWith('provider_offline');
 
     // 5. Explicit abort cancels without invoking onFallback.
@@ -5929,7 +5929,12 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const nativeListeners: Record<string, (ev: any) => void> = {};
 
     try {
-      // 1. fetchTicket hanging exceeds readyTimeoutMs -> fails with ws_ticket_timeout and returns primed PCM
+      // 1. Production fetchRemoteVoiceWsTicket boundary receives AbortSignal and aborts actual request on ws_ticket_timeout (and pre-ready offline/cancel)
+      const receivedSignals: AbortSignal[] = [];
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementationOnce((opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) receivedSignals.push(opts.signal);
+        return new Promise(() => {});
+      });
       expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
       await vi.advanceTimersByTimeAsync(10);
       audio.emitSamples(new Float32Array([0.1, -0.1]));
@@ -5937,17 +5942,94 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         targetDeviceId: 'pc-1',
         readyTimeoutMs: 120,
         onResult: () => {},
-        fetchTicket: () => new Promise(() => {}),
         getWsBaseUrl: () => 'https://relay.example',
         createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
       });
       await vi.advanceTimersByTimeAsync(150);
       const ticketHangRes = await ticketHangP;
       expect(ticketHangRes.ok).toBe(false);
+      expect(receivedSignals).toHaveLength(1);
+      expect(receivedSignals[0]!.aborted).toBe(true);
       if (!ticketHangRes.ok) {
         expect(ticketHangRes.reason).toBe('ws_ticket_timeout');
         expect(ticketHangRes.bufferedPcm?.length).toBeGreaterThanOrEqual(2);
       }
+      // Also verify real api.ts fetchRemoteVoiceWsTicket passes AbortSignal directly to fetch()
+      const actualApi = await vi.importActual<typeof import('../src/api.js')>('../src/api.js');
+      const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ticket: 't-real' }), { status: 200 }));
+      const prevFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', fetchSpy);
+      try {
+        const directCtrl = new AbortController();
+        await actualApi.fetchRemoteVoiceWsTicket({ signal: directCtrl.signal });
+        expect(fetchSpy).toHaveBeenCalledWith(
+          expect.stringContaining('/api/voice/ws-ticket'),
+          expect.objectContaining({ method: 'POST', signal: directCtrl.signal }),
+        );
+      } finally {
+        vi.stubGlobal('fetch', prevFetch);
+      }
+
+      // 1b. P0 #3 counterexample: pre-ready PCM + initial flush throw OR bufferedAmount stall during voice.session.ready settles readyPromise cleanly without double callback
+      FakeWebSocket.instances.length = 0;
+      const initFailFb = vi.fn();
+      const initFailErr = vi.fn();
+      const initThrowP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 500,
+        onResult: () => {},
+        onFallback: initFailFb,
+        onError: initFailErr,
+        fetchTicket: async () => ({ ticket: 't-init-throw' }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsInitThrow = FakeWebSocket.instances[0]!;
+      wsInitThrow.emitOpen();
+      const sInitThrow = JSON.parse(wsInitThrow.sent[0]!) as { sessionId: string };
+      audio.emitSamples(new Float32Array(2_000).fill(0.2));
+      const origSend = wsInitThrow.send.bind(wsInitThrow);
+      wsInitThrow.send = (data: string) => {
+        if (data.includes('voice.session.audio')) throw new Error('socket_broken');
+        origSend(data);
+      };
+      wsInitThrow.emitMessage({ type: 'voice.session.ready', sessionId: sInitThrow.sessionId });
+      const initThrowRes = await initThrowP;
+      expect(initThrowRes.ok).toBe(false);
+      if (!initThrowRes.ok) {
+        expect(initThrowRes.reason).toBe('ws_send_failed');
+        expect(initThrowRes.bufferedPcm?.length).toBe(2_000);
+      }
+      expect(initFailFb).not.toHaveBeenCalled();
+      expect(initFailErr).not.toHaveBeenCalled();
+
+      FakeWebSocket.instances.length = 0;
+      const initStallFb = vi.fn();
+      const initStallP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 500,
+        maxBufferedBytes: 1_024,
+        onResult: () => {},
+        onFallback: initStallFb,
+        fetchTicket: async () => ({ ticket: 't-init-stall' }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const wsInitStall = FakeWebSocket.instances[0]!;
+      wsInitStall.emitOpen();
+      const sInitStall = JSON.parse(wsInitStall.sent[0]!) as { sessionId: string };
+      audio.emitSamples(new Float32Array(2_000).fill(0.2));
+      wsInitStall.bufferedAmount = 2_048;
+      wsInitStall.emitMessage({ type: 'voice.session.ready', sessionId: sInitStall.sessionId });
+      const initStallRes = await initStallP;
+      expect(initStallRes.ok).toBe(false);
+      if (!initStallRes.ok) {
+        expect(initStallRes.reason).toBe('ws_send_stalled');
+        expect(initStallRes.bufferedPcm?.length).toBe(2_000);
+      }
+      expect(initStallFb).not.toHaveBeenCalled();
 
       // 2. Post-ready ping/pong keeps WS alive; missing pong triggers ws_heartbeat_timeout + onFallback
       FakeWebSocket.instances.length = 0;
@@ -6054,7 +6136,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
       FakeWebSocket.instances.length = 0;
       const viResults: Array<{ text: string; isFinal: boolean }> = [];
@@ -6068,17 +6150,19 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       wsVi.emitMessage({ type: 'voice.session.ready', sessionId: sVi.sessionId });
       expect(await viStartP).toBe(true);
 
-      // Finalized utterance + trailing audio, then offline -> must preserve '第一句。' and merge '第二句' without losing '第一句。'
+      // P0 #4 counterexample: record Sentence 1 AND Sentence 2 (sent + queued) BEFORE Sentence 1's async final arrives, then immediately go offline
+      wsVi.emitMessage({ type: 'voice.session.result', sessionId: sVi.sessionId, text: '第一句', isFinal: false });
+      audio.emitSamples(new Float32Array(1_600).fill(0.25)); // flushed sent tail of Sentence 2
+      audio.emitSamples(new Float32Array(400).fill(0.35)); // unsent remainder in pcmQueue of Sentence 2
       wsVi.emitMessage({ type: 'voice.session.result', sessionId: sVi.sessionId, text: '第一句。', isFinal: true });
-      audio.emitSamples(new Float32Array(800).fill(0.25));
       window.dispatchEvent(new Event('offline'));
       await vi.advanceTimersByTimeAsync(20);
       expect(streamingBridge.start).toHaveBeenCalledTimes(1);
-      expect(streamingBridge.start.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
-        initialPcmBase64: expect.any(String),
-      }));
+      const initialB64 = (streamingBridge.start.mock.calls[0]?.[0] as { initialPcmBase64?: string } | undefined)?.initialPcmBase64;
+      expect(initialB64).toBeTruthy();
+      expect(atob(initialB64!).length).toBeGreaterThanOrEqual(4_000); // >= 2000 Int16 samples preserved across async final
       nativeListeners.listeningState?.({ status: 'started' });
-      nativeListeners.partialResults?.({ matches: ['第二句'], isFinal: true });
+      nativeListeners.partialResults?.({ matches: ['第一句。第二句'], isFinal: true });
       expect(viResults[viResults.length - 1]).toEqual({ text: '第一句。第二句', isFinal: true });
 
       // Empty preFallbackText after ready -> mid-session network drop still hands off to local
@@ -6086,7 +6170,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
-        fetchedAt: 0,
+        fetchedAt: Date.now(),
       });
       FakeWebSocket.instances.length = 0;
       const emptyResults: Array<{ text: string; isFinal: boolean }> = [];
@@ -6105,6 +6189,84 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       nativeListeners.listeningState?.({ status: 'started' });
       nativeListeners.partialResults?.({ matches: ['本地兜底继续识别'], isFinal: true });
       expect(emptyResults[emptyResults.length - 1]).toEqual({ text: '本地兜底继续识别', isFinal: true });
+
+      // 6. P0 #5 counterexample: real SessionControls + real VoiceInput when local fallback is UNAVAILABLE -> mid-session drop auto-stops, keeps transcript, and displays network warning
+      await VoiceInput.stopListening({ abort: true });
+      vi.stubGlobal('Capacitor', { isNativePlatform: () => false, getPlatform: () => 'web', isPluginAvailable: () => false });
+      vi.stubGlobal('SpeechRecognition', undefined);
+      vi.stubGlobal('webkitSpeechRecognition', undefined);
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      FakeWebSocket.instances.length = 0;
+      const realWs = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const realView = render(
+        <SessionControls
+          ws={realWs}
+          activeSession={{
+            name: 'deck_brain',
+            project: 'proj',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            state: 'idle',
+            runtimeType: 'transport',
+            projectDir: '/tmp/project',
+          } as any}
+          quickData={{
+            data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
+            loaded: true,
+            recordHistory: vi.fn(),
+            addCommand: vi.fn(),
+            addPhrase: vi.fn(),
+            removeCommand: vi.fn(),
+            removePhrase: vi.fn(),
+            removeHistory: vi.fn(),
+            removeSessionHistory: vi.fn(),
+            clearHistory: vi.fn(),
+            clearSessionHistory: vi.fn(),
+          } as any}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      try {
+        const realInput = realView.getByRole('textbox') as HTMLDivElement;
+        act(() => realInput.focus());
+        const realMic = realView.container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+        expect(realMic).toBeTruthy();
+        fireEvent.click(realMic);
+        for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
+          await vi.advanceTimersByTimeAsync(5);
+        }
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        const wsReal = FakeWebSocket.instances[0]!;
+        wsReal.emitOpen();
+        const sReal = JSON.parse(wsReal.sent[0]!) as { sessionId: string };
+        wsReal.emitMessage({ type: 'voice.session.ready', sessionId: sReal.sessionId });
+        await vi.advanceTimersByTimeAsync(10);
+        wsReal.emitMessage({ type: 'voice.session.result', sessionId: sReal.sessionId, text: '远程识别前半句', isFinal: true });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(realInput.textContent).toBe('远程识别前半句');
+
+        await act(async () => {
+          wsReal.close(1006, 'drop');
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(VoiceInput.getLastError()).toBe('ws_closed');
+        expect(realView.container.textContent).toContain('voice.network_error_stopped');
+        expect(realMic.isConnected).toBe(true);
+        expect(realMic.classList.contains('btn-voice-inline-active')).toBe(false);
+        expect(realMic.getAttribute('aria-pressed')).toBe('false');
+        expect(realInput.textContent).toBe('远程识别前半句');
+        expect(realMic.getAttribute('aria-pressed')).toBe('false');
+        expect(realInput.textContent).toBe('远程识别前半句');
+        expect(realView.container.textContent).toContain('voice.network_error_stopped');
+      } finally {
+        realView.unmount();
+      }
     } finally {
       await VoiceInput.stopListening({ abort: true });
       streamingBridge.addListener.mockImplementation(prevAddListener);

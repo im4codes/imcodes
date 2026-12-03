@@ -5667,9 +5667,12 @@ export async function synthesizeServerTtsSpeech(
 
 // ── Shared Remote Voice Recognition ──────────────────────────────────────────
 
-export async function fetchRemoteVoiceWsTicket(): Promise<{ ticket: string }> {
+export async function fetchRemoteVoiceWsTicket(
+  options: { signal?: AbortSignal } = {},
+): Promise<{ ticket: string }> {
   return apiFetch<{ ticket: string }>(`${REMOTE_VOICE_API_PREFIX}/ws-ticket`, {
     method: 'POST',
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 }
 

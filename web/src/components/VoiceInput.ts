@@ -3867,6 +3867,10 @@ export async function startListening(
         if (!isVoiceHotwordsScopeValid(sessionCtx.scope)) {
           return false;
         }
+        const localAvail = isLocalAvailable();
+        if (!localAvail) {
+          return false;
+        }
         const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
         if (_activeRemoteSession?.generation === generation) {
           _activeRemoteSession = null;
@@ -3874,13 +3878,8 @@ export async function startListening(
         setRemoteVoiceFallbackNotice(reason);
         _generation++;
         const hadNotified = Boolean(owner.notifiedListening);
-        const localAvail = isLocalAvailable();
         _listening = false;
-        retireOwner(owner, !localAvail, hadNotified && localAvail);
-        if (!localAvail) {
-          reportOwnerError(owner, reason || 'provider_offline');
-          return false;
-        }
+        retireOwner(owner, false, hadNotified);
         void startLocalListening(
           onResult,
           onListeningChange,
@@ -4142,20 +4141,19 @@ export async function startListening(
       owner.resolvePreReadyWait?.();
       const hadNotifiedListening = Boolean(eager.listeningNotified || owner.notifiedListening);
       const localAvail = isLocalAvailable();
-      _listening = false;
-      retireOwner(owner, !localAvail, hadNotifiedListening && localAvail);
       setRemoteVoiceFallbackNotice(res.reason || 'provider_offline');
       if (!localAvail) {
-        if (hadNotifiedListening) {
-          onListeningChange?.(false);
-        }
         const msg = res.reason || 'provider_offline';
         _lastError = msg;
         (onError ?? _onError)?.(msg);
+        _listening = false;
+        retireOwner(owner, true, false);
         eager.resolveHandoff();
         eager.resolveDone();
         return false;
       }
+      _listening = false;
+      retireOwner(owner, false, hadNotifiedListening);
       eager.resolveHandoff();
       eager.resolveDone();
       return startLocalListening(
