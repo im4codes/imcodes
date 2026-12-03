@@ -695,4 +695,57 @@ describe('AskQuestionDialog', () => {
     fireEvent.click(container.querySelector('button.ask-btn-submit') as HTMLButtonElement);
     expect(submit1).toHaveBeenCalledWith('[Auth] card-1-kept');
   });
+
+  it('isolates radio groups across cards sharing toolUseId and preserves active card selection when background cards join or leave', () => {
+    const mk = (sessionName: string, toolUseId: string, header: string): AskQuestionDeckItem => ({
+      pending: {
+        sessionName,
+        toolUseId,
+        waitMs: 60_000,
+        questions: [{
+          header,
+          question: `Question for ${sessionName}`,
+          options: [{ label: 'Opt 1' }, { label: 'Opt 2' }],
+        }],
+      },
+      sourceLabel: sessionName,
+      onSubmit: vi.fn(),
+      onDismiss: vi.fn(),
+    });
+
+    const cardA = mk('deck_alpha_brain', 'dup-id', 'Alpha');
+    const cardB = mk('deck_beta_brain', 'dup-id', 'Beta');
+    const cardC = mk('deck_gamma_brain', 'dup-id', 'Gamma');
+
+    const { container, rerender } = render(<AskQuestionDialogDeck items={[cardA, cardB]} />);
+    expect(container.querySelector('.ask-deck-pager .ask-pager-counter')?.textContent).toBe('1 / 2');
+
+    // Select radio in cardA AND cardB -> must not uncheck each other despite identical toolUseId
+    const dialogs = container.querySelectorAll('.ask-dialog');
+    const cardARadio = dialogs[0]!.querySelector('input[type="radio"]') as HTMLInputElement;
+    const cardBRadio = dialogs[1]!.querySelector('input[type="radio"]') as HTMLInputElement;
+    fireEvent.click(cardARadio);
+    fireEvent.click(cardBRadio);
+    expect(cardARadio.checked).toBe(true);
+    expect(cardBRadio.checked).toBe(true);
+
+    // Move pager to card B ('2 / 2')
+    const nextBtn = container.querySelector('.ask-deck-pager .ask-pager-btn.is-next') as HTMLButtonElement;
+    fireEvent.click(nextBtn);
+    expect(container.querySelector('.ask-deck-pager .ask-pager-counter')?.textContent).toBe('2 / 2');
+
+    // Card C arrives in background while user is viewing card B -> counter stays on B ('2 / 3'), both Prev & Next enabled
+    rerender(<AskQuestionDialogDeck items={[cardA, cardB, cardC]} />);
+    const prevBtnAfter = container.querySelector('.ask-deck-pager .ask-pager-btn.is-prev') as HTMLButtonElement;
+    const nextBtnAfter = container.querySelector('.ask-deck-pager .ask-pager-btn.is-next') as HTMLButtonElement;
+    expect(container.querySelector('.ask-deck-pager .ask-pager-counter')?.textContent).toBe('2 / 3');
+    expect(container.querySelector('.ask-deck-track')?.getAttribute('data-active-index')).toBe('1');
+    expect(prevBtnAfter.disabled).toBe(false);
+    expect(nextBtnAfter.disabled).toBe(false);
+
+    // Card A disappears in background -> active card shifts cleanly to B at index 0 ('1 / 2')
+    rerender(<AskQuestionDialogDeck items={[cardB, cardC]} />);
+    expect(container.querySelector('.ask-deck-pager .ask-pager-counter')?.textContent).toBe('1 / 2');
+    expect(container.querySelector('.ask-deck-track')?.getAttribute('data-active-index')).toBe('0');
+  });
 });

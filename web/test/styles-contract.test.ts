@@ -2320,11 +2320,15 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.ask-option:has\(input:focus-visible\)/);
 
     expect(cssWithoutComments).toMatch(/\.ask-dialog\.is-multi-questions\s*\{[^}]*max-width:/s);
+    expect(cssWithoutComments).toMatch(/\.ask-deck-track\s*>\s*\.ask-dialog\.is-multi-questions\s*\{/);
+    expect(cssWithoutComments).not.toMatch(/\.ask-dialog\.in-deck\s+\.ask-questions-grid\.is-multi\s*\{/);
     expect(cssWithoutComments).toMatch(/\.ask-questions-grid\.is-multi\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
     expect(cssWithoutComments).toMatch(/\.ask-deck-track\s*\{[^}]*overflow-x:\s*auto/s);
     const mobileMultiBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*767px\)/).join('\n');
     expect(mobileMultiBlocks).toMatch(/\.ask-pager-controls\s*\{[^}]*display:\s*flex/s);
     expect(mobileMultiBlocks).toMatch(/scroll-snap-type:\s*x\s+mandatory/);
+    expect(mobileMultiBlocks).toMatch(/overscroll-behavior-x:\s*auto/);
+    expect(mobileMultiBlocks).toMatch(/overscroll-behavior-y:\s*contain/);
   });
 
   it('styles pc-app-update-banner as a normal-flow row inside .main above tabs without overlapping overlays', () => {

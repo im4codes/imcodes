@@ -123,6 +123,8 @@ describe('ask.question option clickability & real computed styles in Chromium', 
                         options: [
                           { label: 'Unit', description: 'Fast component checks' },
                           { label: 'Browser', description: 'Real Chromium geometry check' },
+                          { label: 'Lint', description: 'Style and localization parity checks' },
+                          { label: 'Security', description: 'Boundary and sanitization audit checks' },
                         ],
                       },
                     ],

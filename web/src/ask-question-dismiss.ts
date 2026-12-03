@@ -15,6 +15,11 @@ export interface PendingQuestionDismissRef {
   askedAt: number;
 }
 
+/** Canonical per-session composite identity key for pending AskUserQuestion cards. */
+export function getPendingQuestionKey(sessionName: string, toolUseId: string): string {
+  return `${sessionName}\0${toolUseId}`;
+}
+
 /**
  * Grace after showing the question before a session-idle event can dismiss it.
  * Guards against an idle that fires the instant the AskUserQuestion tool call

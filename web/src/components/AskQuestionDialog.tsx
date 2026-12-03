@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { ASK_QUESTION_WAIT_MS, ASK_QUESTION_RETENTION_MS } from '@shared/ask-question-timing.js';
 import { getAskQuestionSignature, getDefaultAskQuestionSelections, type AskOption, type AskQuestionItem } from '@shared/ask-question-normalize.js';
 import { fallbackReadableSessionDisplay, isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
+import { getPendingQuestionKey } from '../ask-question-dismiss.js';
 import { isSubSessionName } from '../session-list-merge.js';
 
 export type { AskOption, AskQuestionItem };
+export { getPendingQuestionKey };
 
 export interface PendingQuestion {
   sessionName: string;
@@ -302,29 +304,78 @@ export function useAskQuestionFormState(
 }
 
 /**
- * Synchronized horizontal scroll-snap pager hook for multi-question cards and multi-card decks.
- * Clamps index synchronously during render so removing items never points out of range.
+ * Synchronized horizontal scroll-snap pager hook keyed by stable per-item IDs.
+ * - Preserves the currently viewed item when background items are appended or removed.
+ * - Clamps to the nearest surviving item when the currently viewed item disappears.
+ * - Keeps DOM track scrollLeft in sync with activeIndex whenever itemKeys membership changes.
  */
-export function useHorizontalPager(count: number, resetKey: string) {
-  const [pagerState, setPagerState] = useState<{ resetKey: string; index: number }>({ resetKey, index: 0 });
+export function useHorizontalPager(itemKeys: ReadonlyArray<string>, scopeKey: string) {
+  const [pagerState, setPagerState] = useState<{
+    scopeKey: string;
+    activeItemKey: string | null;
+    fallbackIndex: number;
+  }>(() => ({
+    scopeKey,
+    activeItemKey: itemKeys[0] ?? null,
+    fallbackIndex: 0,
+  }));
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const rawIndex = pagerState.resetKey === resetKey ? pagerState.index : 0;
-  const maxIndex = Math.max(0, count - 1);
-  const activeIndex = Math.min(Math.max(0, rawIndex), maxIndex);
+  const keysSig = itemKeys.join('\0');
+  const prevKeysSigRef = useRef(keysSig);
+  const prevScopeKeyRef = useRef(scopeKey);
+  const maxIndex = Math.max(0, itemKeys.length - 1);
+
+  let activeIndex = 0;
+  let resolvedItemKey: string | null = itemKeys[0] ?? null;
+  if (itemKeys.length > 0 && pagerState.scopeKey === scopeKey) {
+    const matchedIdx = pagerState.activeItemKey !== null ? itemKeys.indexOf(pagerState.activeItemKey) : -1;
+    if (matchedIdx >= 0) {
+      activeIndex = matchedIdx;
+      resolvedItemKey = itemKeys[matchedIdx]!;
+    } else {
+      activeIndex = Math.min(Math.max(0, pagerState.fallbackIndex), maxIndex);
+      resolvedItemKey = itemKeys[activeIndex] ?? null;
+    }
+  }
 
   useEffect(() => {
     setPagerState((prev) => {
-      if (prev.resetKey === resetKey) {
-        const clamped = Math.min(Math.max(0, prev.index), maxIndex);
-        return clamped === prev.index ? prev : { resetKey, index: clamped };
+      if (
+        prev.scopeKey === scopeKey
+        && prev.activeItemKey === resolvedItemKey
+        && prev.fallbackIndex === activeIndex
+      ) {
+        return prev;
       }
-      return { resetKey, index: 0 };
+      return {
+        scopeKey,
+        activeItemKey: resolvedItemKey,
+        fallbackIndex: activeIndex,
+      };
     });
-  }, [resetKey, maxIndex]);
+  }, [scopeKey, resolvedItemKey, activeIndex]);
+
+  useLayoutEffect(() => {
+    const membershipChanged = prevKeysSigRef.current !== keysSig || prevScopeKeyRef.current !== scopeKey;
+    prevKeysSigRef.current = keysSig;
+    prevScopeKeyRef.current = scopeKey;
+    if (!membershipChanged) return;
+    const track = trackRef.current;
+    if (track && track.clientWidth > 0) {
+      const targetLeft = activeIndex * track.clientWidth;
+      if (Math.abs(track.scrollLeft - targetLeft) > 1) {
+        track.scrollLeft = targetLeft;
+      }
+    }
+  }, [keysSig, scopeKey, activeIndex]);
 
   function scrollToIndex(nextIndex: number) {
     const clamped = Math.min(Math.max(0, nextIndex), maxIndex);
-    setPagerState({ resetKey, index: clamped });
+    setPagerState({
+      scopeKey,
+      activeItemKey: itemKeys[clamped] ?? null,
+      fallbackIndex: clamped,
+    });
     const track = trackRef.current;
     if (track && track.clientWidth > 0) {
       if (typeof track.scrollTo === 'function') {
@@ -339,10 +390,11 @@ export function useHorizontalPager(count: number, resetKey: string) {
     const track = trackRef.current;
     if (!track || track.clientWidth <= 0) return;
     const nextIdx = Math.min(Math.max(0, Math.round(track.scrollLeft / track.clientWidth)), maxIndex);
+    const nextKey = itemKeys[nextIdx] ?? null;
     setPagerState((prev) => (
-      prev.resetKey === resetKey && prev.index === nextIdx
+      prev.scopeKey === scopeKey && prev.activeItemKey === nextKey && prev.fallbackIndex === nextIdx
         ? prev
-        : { resetKey, index: nextIdx }
+        : { scopeKey, activeItemKey: nextKey, fallbackIndex: nextIdx }
     ));
   }
 
@@ -443,12 +495,13 @@ function AskQuestionCard({
   // After that, the card auto-dismisses.
   const waitMs = typeof pending.waitMs === 'number' && pending.waitMs > 0 ? pending.waitMs : ASK_QUESTION_WAIT_MS;
   const totalMs = waitMs + ASK_QUESTION_RETENTION_MS;
+  const cardKey = getPendingQuestionKey(pending.sessionName, pending.toolUseId);
   const startedAtRef = useRef(Date.now());
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     startedAtRef.current = Date.now();
     setNow(Date.now());
-  }, [pending.toolUseId]);
+  }, [cardKey]);
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
@@ -462,7 +515,7 @@ function AskQuestionCard({
   const waitRemainSec = Math.max(0, Math.ceil((waitMs - elapsed) / 1000));
   const retentionRemainSec = Math.max(0, Math.ceil((totalMs - elapsed) / 1000));
 
-  const resetKey = `${pending.toolUseId}\0${questionsSignature}`;
+  const resetKey = `${cardKey}\0${questionsSignature}`;
   const {
     selections,
     texts,
@@ -471,7 +524,11 @@ function AskQuestionCard({
     toggleMultiOption,
     setQuestionText,
   } = useAskQuestionFormState(resetKey, displayQuestions);
-  const questionPager = useHorizontalPager(displayQuestions.length, resetKey);
+  const questionKeys = useMemo(
+    () => displayQuestions.map((_, idx) => String(idx)),
+    [displayQuestions],
+  );
+  const questionPager = useHorizontalPager(questionKeys, resetKey);
 
   function buildAnswer(): string {
     return buildAskQuestionAnswer(displayQuestions, selections, texts);
@@ -491,7 +548,7 @@ function AskQuestionCard({
                   label={opt.label}
                   description={opt.description}
                   multiSelect={q.multiSelect}
-                  name={`ask-modal-${pending.toolUseId}-${qi}`}
+                  name={`ask-modal-${pending.sessionName}-${pending.toolUseId}-${qi}`}
                   selected={Boolean(selections[qi]?.has(oi))}
                   onChange={() => {
                     if (q.multiSelect) toggleMultiOption(qi, oi);
@@ -532,11 +589,11 @@ function AskQuestionCard({
   const dialogClasses = [
     'ask-dialog',
     isDeckMulti ? 'in-deck' : '',
-    !isDeckMulti && isMultiQuestions ? 'is-multi-questions' : '',
+    isMultiQuestions ? 'is-multi-questions' : '',
   ].filter(Boolean).join(' ');
 
   return (
-    <div class={dialogClasses} data-tool-use-id={pending.toolUseId}>
+    <div class={dialogClasses} data-tool-use-id={pending.toolUseId} data-card-key={cardKey}>
       {(fullSourceName || onJumpToSession) && (
         <div class="ask-source-bar">
           {fullSourceName && (
@@ -624,8 +681,11 @@ export function AskQuestionDialog(props: Props) {
       onJumpToSession: props.onJumpToSession,
     }];
   const isMultiCards = items.length > 1;
-  const deckKey = items.map((i) => i.pending.toolUseId).join('\0');
-  const deckPager = useHorizontalPager(items.length, deckKey);
+  const deckItemKeys = useMemo(
+    () => items.map((i) => getPendingQuestionKey(i.pending.sessionName, i.pending.toolUseId)),
+    [items],
+  );
+  const deckPager = useHorizontalPager(deckItemKeys, 'deck');
   const dismissActive = () => {
     (items[deckPager.activeIndex] ?? items[0])?.onDismiss();
   };
@@ -658,9 +718,12 @@ export function AskQuestionDialog(props: Props) {
           onScroll={isMultiCards ? deckPager.handleTrackScroll : undefined}
           onClick={isMultiCards ? ((e) => { if (e.target === e.currentTarget) dismissActive(); }) : undefined}
         >
-          {items.map((item) => (
-            <AskQuestionCard key={item.pending.toolUseId} item={item} isDeckMulti={isMultiCards} />
-          ))}
+          {items.map((item) => {
+            const cardKey = getPendingQuestionKey(item.pending.sessionName, item.pending.toolUseId);
+            return (
+              <AskQuestionCard key={cardKey} item={item} isDeckMulti={isMultiCards} />
+            );
+          })}
         </div>
       </div>
     </div>

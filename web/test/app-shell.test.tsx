@@ -7230,7 +7230,7 @@ describe('App shell', () => {
             sessionId: 'deck_beta_brain',
             type: 'ask.question',
             payload: {
-              toolUseId: 'toolu_beta_concurrent',
+              toolUseId: 'shared-call-1',
               waitMs: 60_000,
               questions: [{ question: 'Beta prompt?' }],
             },
@@ -7244,7 +7244,7 @@ describe('App shell', () => {
             sessionId: 'deck_sub_alpha_hidden',
             type: 'ask.question',
             payload: {
-              toolUseId: 'toolu_sub_concurrent',
+              toolUseId: 'shared-call-1',
               waitMs: 60_000,
               questions: [{ question: 'Sub prompt?' }],
             },
@@ -7253,22 +7253,95 @@ describe('App shell', () => {
       });
 
       expect(await screen.findByTestId('ask-question-deck')).toBeTruthy();
-      const cards = screen.getAllByTestId('ask-question-dialog');
+      let cards = screen.getAllByTestId('ask-question-dialog');
       expect(cards.length).toBe(2);
       expect(screen.getByText('Beta prompt?')).toBeTruthy();
       expect(screen.getByText('Sub prompt?')).toBeTruthy();
 
-      // Dismiss Beta card only -> Sub card stays visible
-      const betaCard = cards.find((el) => el.getAttribute('data-tool-use-id') === 'toolu_beta_concurrent')!;
-      fireEvent.click(betaCard.querySelector('button:last-child')!);
+      // Cross-device user.message echo with shared toolUseId for Beta closes ONLY Beta card
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-echo',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'user.message',
+            payload: { text: 'answered elsewhere', askToolUseId: 'shared-call-1' },
+          },
+        });
+      });
       await waitFor(() => {
         expect(screen.queryByText('Beta prompt?')).toBeNull();
         expect(screen.getByText('Sub prompt?')).toBeTruthy();
       });
 
-      // Jump to hidden sub-session -> closes remaining Sub card and opens sub-session window
-      fireEvent.click(screen.getByText('ask-jump'));
-      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+      // Tool.call arrives for Beta -> user dismisses -> canonical ask.question for same (Beta, call-tc-canon) must NOT reopen!
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-tc',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'tool.call',
+            payload: {
+              tool: 'Run ask_question',
+              toolCallId: 'call-tc-canon',
+              input: { question: 'Beta canon question?' },
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta canon question?')).toBeTruthy();
+      cards = screen.getAllByTestId('ask-question-dialog');
+      const betaCanonCard = cards.find((el) => el.getAttribute('data-tool-use-id') === 'call-tc-canon')!;
+      fireEvent.click(betaCanonCard.querySelector('button:last-child')!);
+      await waitFor(() => expect(screen.queryByText('Beta canon question?')).toBeNull());
+
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-canon-dup',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'call-tc-canon',
+              waitMs: 60_000,
+              questions: [{ question: 'Beta canon question?' }],
+            },
+          },
+        });
+      });
+      expect(screen.queryByText('Beta canon question?')).toBeNull();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Empty toolUseId across Beta (empty) alongside Sub also stays distinct
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-beta-empty',
+            ts: Date.now(),
+            sessionId: 'deck_beta_brain',
+            type: 'ask.question',
+            payload: {
+              waitMs: 60_000,
+              questions: [{ question: 'Beta empty id?' }],
+            },
+          },
+        });
+      });
+      expect(await screen.findByText('Beta empty id?')).toBeTruthy();
+      expect(screen.getByText('Sub prompt?')).toBeTruthy();
+
+      // Dismiss remaining cards -> jump closes Sub card cleanly
+      const subCard = screen.getAllByTestId('ask-question-dialog').find((el) => el.textContent?.includes('Sub prompt?'))!;
+      fireEvent.click(subCard.querySelector('button:first-of-type')!);
+      await waitFor(() => expect(screen.queryByText('Sub prompt?')).toBeNull());
+      expect(screen.getByText('Beta empty id?')).toBeTruthy();
     }, 20_000);
   });
 

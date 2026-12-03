@@ -8726,7 +8726,11 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
     toggleMultiOption,
     setQuestionText,
   } = useAskQuestionFormState(resetKey, displayQuestions);
-  const questionPager = useHorizontalPager(displayQuestions.length, resetKey);
+  const questionKeys = useMemo(
+    () => displayQuestions.map((_, idx) => String(idx)),
+    [displayQuestions],
+  );
+  const questionPager = useHorizontalPager(questionKeys, resetKey);
   const [submittedState, setSubmittedState] = useState<{ eventId: string; answer: string } | null>(null);
   const submitted = submittedState?.eventId === event.eventId;
   const submittedAnswer = submitted ? submittedState.answer : null;
