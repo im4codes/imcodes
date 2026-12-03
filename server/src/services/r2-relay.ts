@@ -28,13 +28,25 @@ export function r2StagingKey(filename: string, now = Date.now()): string {
   const safeName = Array.from(Buffer.from(filename, 'utf8').toString('utf8').replace(/[\x00-\x1f/\\]/g, '_')).slice(0, 160).join('') || 'file';
   return `${R2_RELAY_LIMITS.PREFIX}${new Date(now).toISOString().slice(0, 10)}/${randomBytes(16).toString('hex')}-${safeName}`;
 }
+function buildR2PathAndQuery(
+  config: R2RelayConfig,
+  key: string,
+  query: Record<string, string>,
+): { host: string; pathname: string; qs: string } {
+  const host = `${config.accountId}.r2.cloudflarestorage.com`;
+  const pathname = `/${config.bucket}/${key.split('/').map(encode).join('/')}`;
+  const qs = Object.keys(query)
+    .sort()
+    .map((k) => `${encode(k)}=${encode(query[k]!)}`)
+    .join('&');
+  return { host, pathname, qs };
+}
 function signR2PresignedUrl(config: R2RelayConfig, method: string, key: string,
   query: Record<string, string> = {}, now = Date.now(),
   headers: Record<string, string> = {}, ttlSeconds: number = R2_RELAY_LIMITS.URL_TTL_SECONDS): string {
-  const host = `${config.accountId}.r2.cloudflarestorage.com`;
+  const { host, pathname } = buildR2PathAndQuery(config, key, {});
   const date = new Date(now).toISOString().replace(/[:-]|\.\d{3}/g, '');
   const day = date.slice(0, 8); const scope = `${day}/auto/s3/aws4_request`;
-  const pathname = `/${config.bucket}/${key.split('/').map(encode).join('/')}`;
 
   const allHeaders: Record<string, string> = { host };
   for (const [k, v] of Object.entries(headers)) {
@@ -57,9 +69,9 @@ function signR2PresignedUrl(config: R2RelayConfig, method: string, key: string,
 /** S3 SigV4 query signing, credentials remain server-only. */
 export function presignR2(config: R2RelayConfig, method: string, key: string,
   query: Record<string, string> = {}, now = Date.now(),
-  headers: Record<string, string> = {}): string {
+  headers: Record<string, string> = {}, ttlSeconds: number = R2_RELAY_LIMITS.URL_TTL_SECONDS): string {
   if (key && !isR2StagingKey(key)) throw new Error('invalid_staging_key');
-  return signR2PresignedUrl(config, method, key, query, now, headers);
+  return signR2PresignedUrl(config, method, key, query, now, headers, ttlSeconds);
 }
 export function presignR2Artifact(config: R2RelayConfig, key: string, ttlSeconds = 300, now = Date.now()): string {
   if (!isR2ArtifactKey(key)) throw new Error('invalid_artifact_key');
@@ -74,6 +86,47 @@ export interface R2MultipartPartInfo {
 export interface R2RequestOptions {
   body?: string;
   headers?: Record<string, string>;
+  signal?: AbortSignal;
+}
+
+export function signR2Request(
+  config: R2RelayConfig,
+  method: string,
+  key: string,
+  query: Record<string, string> = {},
+  options: Pick<R2RequestOptions, 'body' | 'headers'> = {},
+  now = Date.now(),
+): { url: string; headers: Record<string, string> } {
+  if (key && !isR2StagingKey(key)) throw new Error('invalid_staging_key');
+  const { host, pathname, qs } = buildR2PathAndQuery(config, key, query);
+  const date = new Date(now).toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const day = date.slice(0, 8);
+  const scope = `${day}/auto/s3/aws4_request`;
+  const payloadHash = hash(options.body ?? '');
+
+  const normalizedHeaders: Record<string, string> = {
+    host,
+    'x-amz-content-sha256': payloadHash,
+    'x-amz-date': date,
+  };
+  for (const [k, v] of Object.entries(options.headers ?? {})) {
+    normalizedHeaders[k.toLowerCase()] = v.trim();
+  }
+  const headerKeys = Object.keys(normalizedHeaders).sort();
+  const signedHeaders = headerKeys.join(';');
+  const canonicalHeaders = headerKeys.map((k) => `${k}:${normalizedHeaders[k]}\n`).join('');
+  const canonical = `${method}\n${pathname}\n${qs}\n${canonicalHeaders}\n${signedHeaders}\n${payloadHash}`;
+  const signingKey = hmac(hmac(hmac(hmac(`AWS4${config.secretAccessKey}`, day), 'auto'), 's3'), 'aws4_request');
+  const signature = hmac(signingKey, `AWS4-HMAC-SHA256\n${date}\n${scope}\n${hash(canonical)}`).toString('hex');
+
+  const requestHeaders: Record<string, string> = {};
+  for (const k of headerKeys) {
+    if (k !== 'host') requestHeaders[k] = normalizedHeaders[k]!;
+  }
+  requestHeaders['authorization'] = `AWS4-HMAC-SHA256 Credential=${config.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  const url = `https://${host}${pathname}${qs ? `?${qs}` : ''}`;
+  return { url, headers: requestHeaders };
 }
 
 const xmlEncode = (v: string) =>
@@ -111,13 +164,12 @@ export async function r2Request(
   query: Record<string, string> = {},
   options: R2RequestOptions = {},
 ): Promise<Response> {
-  const headers = options.headers ?? {};
-  const url = presignR2(config, method, key, query, Date.now(), headers);
+  const { url, headers } = signR2Request(config, method, key, query, options);
   const response = await fetch(url, {
     method,
-    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    headers,
     ...(options.body !== undefined ? { body: options.body } : {}),
-    signal: AbortSignal.timeout(30_000),
+    signal: options.signal ?? AbortSignal.timeout(30_000),
   });
   if (!response.ok) { await response.body?.cancel(); throw new Error(`r2_status_${response.status}`); }
   return response;
@@ -140,6 +192,7 @@ export async function listR2MultipartParts(
   config: R2RelayConfig,
   key: string,
   s3UploadId: string,
+  signal?: AbortSignal,
 ): Promise<R2MultipartPartInfo[]> {
   const parts: R2MultipartPartInfo[] = [];
   let marker = '';
@@ -148,7 +201,7 @@ export async function listR2MultipartParts(
     const response = await r2Request(config, 'GET', key, {
       uploadId: s3UploadId,
       ...(marker ? { 'part-number-marker': marker } : {}),
-    });
+    }, signal ? { signal } : {});
     const xml = await response.text();
     for (const block of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
       const partNumber = Number(/<PartNumber>(\d+)<\/PartNumber>/.exec(block[1]!)?.[1] ?? '');
@@ -233,8 +286,8 @@ export async function sweepR2Staging(config: R2RelayConfig, now = Date.now()): P
     });
     const xml = await response.text();
     for (const block of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {
-      const key = xmlDecode(/<Key>([\s\S]*?)<\/Key>/.exec(block[1]!)?.[1]?.trim() ?? '');
-      const uploadId = xmlDecode(/<UploadId>([\s\S]*?)<\/UploadId>/.exec(block[1]!)?.[1]?.trim() ?? '');
+      const key = xmlDecode(/<Key>([\s\S]*?)<\/Key>/.exec(block[1]!)?.[1] ?? '');
+      const uploadId = xmlDecode(/<UploadId>([\s\S]*?)<\/UploadId>/.exec(block[1]!)?.[1] ?? '');
       const initiated = Date.parse(/<Initiated>(.*?)<\/Initiated>/.exec(block[1]!)?.[1] ?? '');
       if (isR2StagingKey(key) && uploadId && Number.isFinite(initiated) && now - initiated >= R2_RELAY_LIMITS.OBJECT_TTL_MS) {
         try {
@@ -246,8 +299,8 @@ export async function sweepR2Staging(config: R2RelayConfig, now = Date.now()): P
       }
     }
     const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
-    const nextKey = xmlDecode(/<NextKeyMarker>([\s\S]*?)<\/NextKeyMarker>/.exec(xml)?.[1]?.trim() ?? '');
-    const nextUploadId = xmlDecode(/<NextUploadIdMarker>([\s\S]*?)<\/NextUploadIdMarker>/.exec(xml)?.[1]?.trim() ?? '');
+    const nextKey = xmlDecode(/<NextKeyMarker>([\s\S]*?)<\/NextKeyMarker>/.exec(xml)?.[1] ?? '');
+    const nextUploadId = xmlDecode(/<NextUploadIdMarker>([\s\S]*?)<\/NextUploadIdMarker>/.exec(xml)?.[1] ?? '');
     if (!isTruncated || !nextKey) break;
     const pageKey = `${nextKey}\0${nextUploadId}`;
     if (seenMultipart.has(pageKey)) throw new Error('r2_repeated_page');

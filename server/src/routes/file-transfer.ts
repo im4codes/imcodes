@@ -2201,13 +2201,84 @@ type R2UploadTicket = {
   partSize?: number;
   totalParts?: number;
   completedInR2?: boolean;
+  completePromise?: Promise<void>;
   committedAttachment?: AttachmentRef;
   commitPromise?: Promise<AttachmentRef>;
   progressListeners?: Set<(loaded: number, total: number) => void>;
   aborted?: boolean;
+  cancelPromise?: Promise<void>;
+};
+type R2InFlightStage = {
+  id: string;
+  key: string;
+  serverId: string;
+  userId: string;
+  sessionName?: string;
+  filename: string;
+  size: number;
+  clientUploadId: string;
+  aborted: boolean;
+  waiters: number;
+  promise: Promise<{ id: string; ticket: R2UploadTicket }>;
 };
 const r2UploadTickets = new Map<string, R2UploadTicket>();
+const r2StagingInFlight = new Map<string, R2InFlightStage>();
+const R2_COMMIT_PREFLIGHT_TIMEOUT_MS = 15_000;
 fileTransferRoutes.use(`/:id/${R2_RELAY_API.ROOT}/*`, authMiddleware);
+
+function r2DaemonFetchTtlSeconds(sizeBytes: number): number {
+  const budgetMs = fileTransferUploadTimeoutMs(sizeBytes);
+  if (budgetMs <= FILE_TRANSFER_LIMITS.UPLOAD_TIMEOUT_MS) {
+    return R2_RELAY_LIMITS.URL_TTL_SECONDS;
+  }
+  return Math.min(
+    Math.floor(R2_RELAY_LIMITS.OBJECT_TTL_MS / 1000),
+    Math.max(R2_RELAY_LIMITS.URL_TTL_SECONDS, Math.ceil((budgetMs + 15 * 60_000) / 1000)),
+  );
+}
+
+async function headR2StagingObject(
+  config: NonNullable<ReturnType<typeof r2RelayConfig>>,
+  key: string,
+  expectedSize: number,
+  signal?: AbortSignal,
+): Promise<'match' | 'mismatch' | 'missing'> {
+  try {
+    const head = await r2Request(config, 'HEAD', key, {}, signal ? { signal } : {});
+    return Number(head.headers.get('content-length')) === expectedSize ? 'match' : 'mismatch';
+  } catch (err) {
+    if (err instanceof Error && err.message === 'r2_status_404') return 'missing';
+    throw err;
+  }
+}
+
+async function abortR2Ticket(
+  config: NonNullable<ReturnType<typeof r2RelayConfig>>,
+  uploadIdParam: string,
+  ticket: R2UploadTicket,
+): Promise<void> {
+  ticket.aborted = true;
+  r2UploadTickets.delete(uploadIdParam);
+  if (!ticket.cancelPromise) {
+    ticket.cancelPromise = (async () => {
+      if (ticket.completePromise) {
+        await ticket.completePromise.catch(() => {});
+      }
+      if (ticket.mode === R2_RELAY_UPLOAD_MODE.MULTIPART && ticket.s3UploadId && !ticket.completedInR2) {
+        let abortHit404 = false;
+        await abortR2MultipartUpload(config, ticket.key, ticket.s3UploadId).catch((err) => {
+          if (err instanceof Error && err.message === 'r2_status_404') abortHit404 = true;
+        });
+        if (abortHit404) {
+          await r2Request(config, 'DELETE', ticket.key).then((res) => res.body?.cancel()).catch(() => {});
+        }
+      } else {
+        await r2Request(config, 'DELETE', ticket.key).then((res) => res.body?.cancel()).catch(() => {});
+      }
+    })();
+  }
+  await ticket.cancelPromise;
+}
 
 function isOwnedR2UploadTicket(
   ticket: R2UploadTicket | undefined,
@@ -2259,26 +2330,42 @@ function findReusableMultipartTicket(
   return null;
 }
 
-async function r2RouteAccess(c: Context, mode: SharedFileAccessMode) {
+async function r2ControlPlaneAccess(c: Context, mode: SharedFileAccessMode) {
   const serverId = c.req.param('id')!;
   const userId = c.get('userId' as never) as string;
   const access = await authorizeSessionFileAccess(c, serverId, userId, mode);
   if (!access.ok) return { response: c.json({ error: 'forbidden' }, 403) } as const;
   const config = r2RelayConfig(c.env);
   const target = await c.env.DB.queryOne('SELECT node_role FROM servers WHERE id = $1', [serverId]) as { node_role?: string } | null;
-  const bridge = WsBridge.get(serverId);
   // Controlled nodes keep their established handle/authority path unchanged.
-  if (!config || !target || target.node_role === 'controlled' || !bridge.hasDaemonCapability(R2_RELAY_CAPABILITY)) {
+  if (!config || !target || target.node_role === 'controlled') {
+    return { response: c.body(null, 204) } as const;
+  }
+  return { config, serverId, userId, sessionName: access.sessionName, sharedActor: access.sharedActor } as const;
+}
+
+async function r2RouteAccess(c: Context, mode: SharedFileAccessMode) {
+  const control = await r2ControlPlaneAccess(c, mode);
+  if ('response' in control) return { response: control.response } as const;
+  const bridge = WsBridge.get(control.serverId);
+  if (!bridge.hasDaemonCapability(R2_RELAY_CAPABILITY)) {
     return { response: c.body(null, 204) } as const;
   }
   if (!bridge.isDaemonConnected()) {
-    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    daemonPodRebalancer.requestDaemonRebalance(control.serverId, c.env.DB);
     return { response: c.json({ error: 'daemon_offline' }, 503) } as const;
   }
-  if (access.sharedActor && !hasSharedActorCapability(bridge)) {
+  if (control.sharedActor && !hasSharedActorCapability(bridge)) {
     return { response: c.json({ error: 'capability_unavailable' }, 409) } as const;
   }
-  return { config, bridge, serverId, userId, sessionName: access.sessionName, sharedActor: access.sharedActor } as const;
+  return {
+    config: control.config,
+    bridge,
+    serverId: control.serverId,
+    userId: control.userId,
+    sessionName: control.sessionName,
+    sharedActor: control.sharedActor,
+  } as const;
 }
 fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, async (c) => {
   const access = await r2RouteAccess(c, 'write'); if ('response' in access) return access.response;
@@ -2301,13 +2388,16 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
 
   const fileSize = size as number;
   if (multipart === true && fileSize > R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES) {
-    const reusable = findReusableMultipartTicket(access, filename, fileSize, clientUploadId, resumeUploadId, now);
-    if (reusable) {
-      const [existingId, existing] = reusable;
+    const respondWithTicket = async (existingId: string, existing: R2UploadTicket) => {
+      if (existing.aborted) return null;
       const partSize = existing.partSize!;
       const totalParts = existing.totalParts!;
+      if (existing.completePromise) {
+        await existing.completePromise.catch(() => {});
+      }
+      if (existing.aborted) return null;
       if (existing.completedInR2) {
-        existing.expiresAt = now + R2_RELAY_LIMITS.OBJECT_TTL_MS;
+        existing.expiresAt = Date.now() + R2_RELAY_LIMITS.OBJECT_TTL_MS;
         return c.json({
           id: existingId,
           mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
@@ -2323,7 +2413,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
         const uploadedParts = parts
           .filter((p) => p.size === expectedR2PartSize(fileSize, partSize, p.partNumber, totalParts))
           .map((p) => p.partNumber);
-        existing.expiresAt = now + R2_RELAY_LIMITS.OBJECT_TTL_MS;
+        existing.expiresAt = Date.now() + R2_RELAY_LIMITS.OBJECT_TTL_MS;
         return c.json({
           id: existingId,
           mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
@@ -2334,9 +2424,75 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
         });
       } catch (err) {
         if (err instanceof Error && err.message === 'r2_status_404') {
-          r2UploadTickets.delete(existingId);
-        } else {
-          return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+          const headStatus = await headR2StagingObject(access.config, existing.key, fileSize).catch(() => null);
+          if (headStatus === 'match') {
+            existing.completedInR2 = true;
+            existing.expiresAt = Date.now() + R2_RELAY_LIMITS.OBJECT_TTL_MS;
+            return c.json({
+              id: existingId,
+              mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
+              partSize,
+              totalParts,
+              uploadedParts: Array.from({ length: totalParts }, (_, i) => i + 1),
+              resumed: true,
+              completed: true,
+            });
+          }
+          if (headStatus === 'missing' || headStatus === 'mismatch') {
+            r2UploadTickets.delete(existingId);
+            return undefined;
+          }
+        }
+        return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+      }
+    };
+
+    const reusable = findReusableMultipartTicket(access, filename, fileSize, clientUploadId, resumeUploadId, now);
+    if (reusable) {
+      const reusedResponse = await respondWithTicket(reusable[0], reusable[1]);
+      if (reusedResponse === null) return c.json({ error: 'upload_canceled' }, 409);
+      if (reusedResponse) return reusedResponse;
+    }
+
+    const stageIdentityKey = typeof clientUploadId === 'string' && clientUploadId
+      ? `${access.serverId}\0${access.userId}\0${access.sessionName ?? ''}\0${clientUploadId}\0${filename}\0${fileSize}`
+      : '';
+    const existingInFlight = stageIdentityKey ? r2StagingInFlight.get(stageIdentityKey) : undefined;
+    if (existingInFlight && !existingInFlight.aborted) {
+      existingInFlight.waiters += 1;
+      const reqSignal = c.req.raw.signal;
+      let decremented = false;
+      const onJoinerAbort = () => {
+        if (!decremented) {
+          decremented = true;
+          existingInFlight.waiters = Math.max(0, existingInFlight.waiters - 1);
+          if (existingInFlight.waiters === 0) existingInFlight.aborted = true;
+        }
+      };
+      reqSignal?.addEventListener('abort', onJoinerAbort, { once: true });
+      try {
+        const joined = await existingInFlight.promise;
+        if (existingInFlight.aborted || joined.ticket.aborted || reqSignal?.aborted) {
+          return c.json({ error: 'upload_canceled' }, 409);
+        }
+        return c.json({
+          id: joined.id,
+          mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
+          partSize: joined.ticket.partSize!,
+          totalParts: joined.ticket.totalParts!,
+          uploadedParts: [],
+          resumed: false,
+        });
+      } catch {
+        if (existingInFlight.aborted || reqSignal?.aborted) {
+          return c.json({ error: 'upload_canceled' }, 409);
+        }
+        return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+      } finally {
+        reqSignal?.removeEventListener('abort', onJoinerAbort);
+        if (!decremented) {
+          decremented = true;
+          existingInFlight.waiters = Math.max(0, existingInFlight.waiters - 1);
         }
       }
     }
@@ -2346,15 +2502,44 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
     const key = r2StagingKey(filename);
     const partSize = computeR2MultipartPartSize(fileSize);
     const totalParts = Math.ceil(fileSize / partSize);
-    try {
+    const reqSignal = c.req.raw.signal;
+
+    const inFlight: R2InFlightStage = {
+      id,
+      key,
+      serverId: access.serverId,
+      userId: access.userId,
+      sessionName: access.sessionName,
+      filename,
+      size: fileSize,
+      clientUploadId: typeof clientUploadId === 'string' ? clientUploadId : '',
+      aborted: Boolean(reqSignal?.aborted),
+      waiters: 1,
+      promise: null as never,
+    };
+    let ownerDecremented = false;
+    const onOwnerAbort = () => {
+      if (!ownerDecremented) {
+        ownerDecremented = true;
+        inFlight.waiters = Math.max(0, inFlight.waiters - 1);
+        if (inFlight.waiters === 0) inFlight.aborted = true;
+      }
+    };
+    reqSignal?.addEventListener('abort', onOwnerAbort, { once: true });
+
+    const createPromise = (async () => {
       const s3UploadId = await createR2MultipartUpload(access.config, key);
-      r2UploadTickets.set(id, {
+      if (inFlight.aborted || inFlight.waiters <= 0) {
+        await abortR2MultipartUpload(access.config, key, s3UploadId).catch(() => {});
+        throw new Error('upload_canceled');
+      }
+      const ticket: R2UploadTicket = {
         serverId: access.serverId,
         userId: access.userId,
         key,
         filename,
         size: fileSize,
-        expiresAt: now + R2_RELAY_LIMITS.OBJECT_TTL_MS,
+        expiresAt: Date.now() + R2_RELAY_LIMITS.OBJECT_TTL_MS,
         sessionName: access.sessionName,
         mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
         s3UploadId,
@@ -2363,17 +2548,41 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, asy
         completedInR2: false,
         ...(access.sharedActor ? { sharedActor: access.sharedActor } : {}),
         ...(typeof clientUploadId === 'string' ? { clientUploadId } : {}),
-      });
+      };
+      r2UploadTickets.set(id, ticket);
+      return { id, ticket };
+    })();
+    inFlight.promise = createPromise;
+    if (stageIdentityKey) r2StagingInFlight.set(stageIdentityKey, inFlight);
+
+    try {
+      const created = await createPromise;
+      if (inFlight.aborted || created.ticket.aborted || reqSignal?.aborted) {
+        await abortR2Ticket(access.config, created.id, created.ticket);
+        return c.json({ error: 'upload_canceled' }, 409);
+      }
       return c.json({
-        id,
+        id: created.id,
         mode: R2_RELAY_UPLOAD_MODE.MULTIPART,
         partSize,
         totalParts,
         uploadedParts: [],
         resumed: false,
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.message === 'upload_canceled') {
+        return c.json({ error: 'upload_canceled' }, 409);
+      }
       return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
+    } finally {
+      reqSignal?.removeEventListener('abort', onOwnerAbort);
+      if (!ownerDecremented) {
+        ownerDecremented = true;
+        inFlight.waiters = Math.max(0, inFlight.waiters - 1);
+      }
+      if (stageIdentityKey && r2StagingInFlight.get(stageIdentityKey) === inFlight) {
+        r2StagingInFlight.delete(stageIdentityKey);
+      }
     }
   }
 
@@ -2419,21 +2628,39 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
   ticket.expiresAt = now + R2_RELAY_LIMITS.OBJECT_TTL_MS;
   return c.json({ parts });
 });
+fileTransferRoutes.delete(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, async (c) => {
+  const access = await r2ControlPlaneAccess(c, 'write'); if ('response' in access) return access.response;
+  const clientUploadId = c.req.query('clientUploadId');
+  if (!clientUploadId || !isDirectFileTransferClientUploadId(clientUploadId)) {
+    return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+  }
+  for (const entry of r2StagingInFlight.values()) {
+    if (entry.serverId === access.serverId && entry.userId === access.userId
+      && entry.sessionName === access.sessionName && entry.clientUploadId === clientUploadId) {
+      entry.aborted = true;
+    }
+  }
+  const matching: Array<[string, R2UploadTicket]> = [];
+  for (const [id, ticket] of r2UploadTickets) {
+    if (ticket.serverId === access.serverId && ticket.userId === access.userId
+      && ticket.sessionName === access.sessionName && ticket.clientUploadId === clientUploadId) {
+      matching.push([id, ticket]);
+    }
+  }
+  for (const [id, ticket] of matching) {
+    await abortR2Ticket(access.config, id, ticket);
+  }
+  return c.json({ ok: true });
+});
 fileTransferRoutes.delete(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId`, async (c) => {
-  const access = await r2RouteAccess(c, 'write'); if ('response' in access) return access.response;
+  const access = await r2ControlPlaneAccess(c, 'write'); if ('response' in access) return access.response;
   const uploadIdParam = c.req.param('uploadId')!;
   const ticket = r2UploadTickets.get(uploadIdParam);
   if (ticket) {
     if (ticket.serverId !== access.serverId || ticket.userId !== access.userId || ticket.sessionName !== access.sessionName) {
       return c.json({ error: 'forbidden' }, 403);
     }
-    ticket.aborted = true;
-    r2UploadTickets.delete(uploadIdParam);
-    if (ticket.mode === R2_RELAY_UPLOAD_MODE.MULTIPART && ticket.s3UploadId && !ticket.completedInR2) {
-      await abortR2MultipartUpload(access.config, ticket.key, ticket.s3UploadId).catch(() => {});
-    } else {
-      await r2Request(access.config, 'DELETE', ticket.key).then((res) => res.body?.cancel()).catch(() => {});
-    }
+    await abortR2Ticket(access.config, uploadIdParam, ticket);
   }
   return c.json({ ok: true });
 });
@@ -2450,44 +2677,126 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
   const wantsStream = (c.req.header('accept') ?? '').toLowerCase().includes('application/x-ndjson');
 
   try {
-    if (!ticket.committedAttachment) {
+    let preflightParts: R2MultipartPartInfo[] | null = null;
+    if (!ticket.committedAttachment && !ticket.completedInR2) {
       if (ticket.mode === R2_RELAY_UPLOAD_MODE.MULTIPART) {
         if (!ticket.s3UploadId || !ticket.partSize || !ticket.totalParts) {
           return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
         }
-        if (!ticket.completedInR2) {
-          const listed = await listR2MultipartParts(access.config, ticket.key, ticket.s3UploadId);
-          const byPart = new Map<number, R2MultipartPartInfo>();
-          for (const part of listed) byPart.set(part.partNumber, part);
-          const missingParts: number[] = [];
-          const verifiedParts: R2MultipartPartInfo[] = [];
-          for (let partNumber = 1; partNumber <= ticket.totalParts; partNumber++) {
-            const expectedLen = expectedR2PartSize(ticket.size, ticket.partSize, partNumber, ticket.totalParts);
-            const found = byPart.get(partNumber);
-            if (!found || found.size !== expectedLen) {
-              missingParts.push(partNumber);
+        if (!ticket.completePromise) {
+          try {
+            const listed = await listR2MultipartParts(
+              access.config,
+              ticket.key,
+              ticket.s3UploadId,
+              AbortSignal.timeout(R2_COMMIT_PREFLIGHT_TIMEOUT_MS),
+            );
+            const byPart = new Map<number, R2MultipartPartInfo>();
+            for (const part of listed) byPart.set(part.partNumber, part);
+            const missingParts: number[] = [];
+            const verifiedParts: R2MultipartPartInfo[] = [];
+            for (let partNumber = 1; partNumber <= ticket.totalParts; partNumber++) {
+              const expectedLen = expectedR2PartSize(ticket.size, ticket.partSize, partNumber, ticket.totalParts);
+              const found = byPart.get(partNumber);
+              if (!found || found.size !== expectedLen) {
+                missingParts.push(partNumber);
+              } else {
+                verifiedParts.push(found);
+              }
+            }
+            if (missingParts.length > 0) {
+              return c.json({ error: R2_RELAY_ERROR.INCOMPLETE, missingParts }, 409);
+            }
+            preflightParts = verifiedParts;
+          } catch (err) {
+            if (err instanceof Error && err.message === 'r2_status_404') {
+              const headStatus = await headR2StagingObject(
+                access.config,
+                ticket.key,
+                ticket.size,
+                AbortSignal.timeout(R2_COMMIT_PREFLIGHT_TIMEOUT_MS),
+              );
+              if (headStatus === 'match') {
+                ticket.completedInR2 = true;
+              } else {
+                r2UploadTickets.delete(uploadIdParam);
+                return c.json({ error: R2_RELAY_ERROR.EXPIRED }, 403);
+              }
             } else {
-              verifiedParts.push(found);
+              throw err;
             }
           }
-          if (missingParts.length > 0) {
-            return c.json({ error: R2_RELAY_ERROR.INCOMPLETE, missingParts }, 409);
-          }
-          await completeR2MultipartUpload(access.config, ticket.key, ticket.s3UploadId, verifiedParts);
-          ticket.completedInR2 = true;
         }
       } else {
-        const head = await r2Request(access.config, 'HEAD', ticket.key);
-        if (Number(head.headers.get('content-length')) !== ticket.size) return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+        const headStatus = await headR2StagingObject(
+          access.config,
+          ticket.key,
+          ticket.size,
+          AbortSignal.timeout(R2_COMMIT_PREFLIGHT_TIMEOUT_MS),
+        );
+        if (headStatus !== 'match') {
+          return c.json({ error: R2_RELAY_ERROR.INVALID }, 400);
+        }
       }
     }
 
+    const ensureCompletedInR2 = async (): Promise<void> => {
+      if (ticket.completedInR2) return;
+      if (ticket.completePromise) {
+        await ticket.completePromise;
+        return;
+      }
+      const completeP = (async () => {
+        if (ticket.aborted) throw new Error('upload_canceled');
+        let partsToComplete = preflightParts;
+        if (!partsToComplete) {
+          const listed = await listR2MultipartParts(access.config, ticket.key, ticket.s3UploadId!);
+          const byPart = new Map<number, R2MultipartPartInfo>();
+          for (const part of listed) byPart.set(part.partNumber, part);
+          const missing: number[] = [];
+          const verified: R2MultipartPartInfo[] = [];
+          for (let partNumber = 1; partNumber <= ticket.totalParts!; partNumber++) {
+            const expectedLen = expectedR2PartSize(ticket.size, ticket.partSize!, partNumber, ticket.totalParts!);
+            const found = byPart.get(partNumber);
+            if (!found || found.size !== expectedLen) missing.push(partNumber);
+            else verified.push(found);
+          }
+          if (missing.length > 0) {
+            throw Object.assign(new Error(R2_RELAY_ERROR.INCOMPLETE), { missingParts: missing });
+          }
+          partsToComplete = verified;
+        }
+        try {
+          await completeR2MultipartUpload(access.config, ticket.key, ticket.s3UploadId!, partsToComplete);
+          ticket.completedInR2 = true;
+        } catch (err) {
+          const headStatus = await headR2StagingObject(
+            access.config,
+            ticket.key,
+            ticket.size,
+            AbortSignal.timeout(R2_COMMIT_PREFLIGHT_TIMEOUT_MS),
+          ).catch(() => null);
+          if (headStatus === 'match') {
+            ticket.completedInR2 = true;
+            return;
+          }
+          throw err;
+        }
+      })().finally(() => {
+        if (ticket.completePromise === completeP) ticket.completePromise = undefined;
+      });
+      ticket.completePromise = completeP;
+      await completeP;
+    };
+
     const startOrJoinDaemonPull = (): Promise<AttachmentRef> => {
+      if (ticket.aborted) return Promise.reject(new Error('upload_canceled'));
       if (ticket.committedAttachment) return Promise.resolve(ticket.committedAttachment);
       if (ticket.commitPromise) return ticket.commitPromise;
       const wsUploadId = randomHex(16);
       const sharedActor = access.sharedActor ?? ticket.sharedActor;
       const promise = (async () => {
+        if (ticket.aborted) throw new Error('upload_canceled');
         const result = await access.bridge.sendFileTransferRequest(wsUploadId, {
           type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
           relayMode: FILE_RELAY_MODE.R2,
@@ -2496,7 +2805,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
           originalName: ticket.filename,
           mime: 'application/octet-stream',
           size: ticket.size,
-          downloadUrl: presignR2(access.config, 'GET', ticket.key),
+          downloadUrl: presignR2(access.config, 'GET', ticket.key, {}, Date.now(), {}, r2DaemonFetchTtlSeconds(ticket.size)),
           clientUploadId: ticket.clientUploadId ?? uploadIdParam,
           ...(ticket.destinationDirectory ? { destinationDirectory: ticket.destinationDirectory } : {}),
           ...(ticket.sessionName ? { sessionName: ticket.sessionName } : {}),
@@ -2531,8 +2840,18 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
       return promise;
     };
 
+    const ensureCompleteAndPull = async (): Promise<AttachmentRef> => {
+      if (ticket.aborted) throw new Error('upload_canceled');
+      if (ticket.committedAttachment) return ticket.committedAttachment;
+      if (ticket.mode === R2_RELAY_UPLOAD_MODE.MULTIPART) {
+        await ensureCompletedInR2();
+      }
+      if (ticket.aborted) throw new Error('upload_canceled');
+      return await startOrJoinDaemonPull();
+    };
+
     if (!wantsStream) {
-      const attachment = await startOrJoinDaemonPull();
+      const attachment = await ensureCompleteAndPull();
       if (ticket.mode === R2_RELAY_UPLOAD_MODE.SINGLE) r2UploadTickets.delete(uploadIdParam);
       return c.json({ ok: true, attachment });
     }
@@ -2554,7 +2873,7 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
         };
         ticket.progressListeners ??= new Set();
         ticket.progressListeners.add(listener);
-        // Send initial NDJSON frame immediately so reverse proxies do not time out waiting for headers/bytes.
+        // Send initial NDJSON frame immediately before R2 Complete/daemon pull so proxies see live headers + bytes.
         write(tracker(0));
         const heartbeat = setInterval(() => {
           if (Date.now() - lastFrameAt >= R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS) {
@@ -2564,13 +2883,15 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
         }, Math.min(R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS, 2_000));
         heartbeat.unref?.();
         try {
-          const attachment = await startOrJoinDaemonPull();
+          const attachment = await ensureCompleteAndPull();
           write({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const code = (err as { code?: unknown } | null)?.code;
           if (msg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || code === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
             write({ phase: R2_RELAY_PHASE.ERROR, error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN });
+          } else if (msg === 'upload_canceled') {
+            write({ phase: R2_RELAY_PHASE.ERROR, error: 'upload_canceled' });
           } else {
             write({ phase: R2_RELAY_PHASE.ERROR, error: R2_RELAY_ERROR.FAILED });
           }
@@ -2581,12 +2902,21 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uplo
         }
       },
       cancel() { canceled = true; },
-    }), { headers: { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' } });
+    }), {
+      headers: {
+        'Content-Type': 'application/x-ndjson; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store, no-transform',
+        'X-Accel-Buffering': 'no',
+      },
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const code = (err as { code?: unknown } | null)?.code;
     if (msg === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN || code === FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN) {
       return c.json({ error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }, 403);
+    }
+    if (msg === 'upload_canceled') {
+      return c.json({ error: 'upload_canceled' }, 409);
     }
     return c.json({ error: R2_RELAY_ERROR.FAILED }, 502);
   }

@@ -1854,4 +1854,59 @@ describe('file-transfer local handle hardening', () => {
     const written = await readFile(done!.attachment.daemonPath);
     expect(written.equals(payload)).toBe(true);
   });
+
+  it('continues Range recovery past the old 900s URL window when server grants transfer-scaled X-Amz-Expires', async () => {
+    const transfer = await import('../../src/daemon/file-transfer-handler.js');
+    await transfer.initFileTransfer();
+    const { serverLink, sent } = createServerLinkMock();
+
+    const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    const splitAt = 20;
+    const issuedAtSec = 1_700_000_000;
+    let simulatedNowSec = issuedAtSec + 100;
+    let attempt = 0;
+
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      attempt += 1;
+      const url = new URL(input);
+      const expiresSec = Number(url.searchParams.get('X-Amz-Expires') ?? '0');
+      if (simulatedNowSec > issuedAtSec + expiresSec) {
+        return new Response('Request has expired', { status: 403 });
+      }
+      if (attempt === 1) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(payload.subarray(0, splitAt));
+            // Advance simulated clock past legacy 900s URL expiry before dropping mid-stream
+            simulatedNowSec = issuedAtSec + 950;
+            setTimeout(() => controller.error(new Error('long_transfer_drop')), 10);
+          },
+        }), { status: 200, headers: { 'content-length': String(payload.length) } });
+      }
+      expect(new Headers(init?.headers).get('range')).toBe(`bytes=${splitAt}-`);
+      return new Response(payload.subarray(splitAt), {
+        status: 206,
+        headers: {
+          'content-length': String(payload.length - splitAt),
+          'content-range': `bytes ${splitAt}-${payload.length - 1}/${payload.length}`,
+        },
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await transfer.handleFileUploadFetch({
+      type: FILE_TRANSFER_MSG.UPLOAD_FETCH,
+      uploadId: 'up-long-ttl-recover',
+      clientUploadId: 'cid-long-ttl-recover',
+      filename: `${'8'.repeat(32)}.bin`,
+      originalName: 'long.bin',
+      mime: 'application/octet-stream',
+      size: payload.length,
+      downloadUrl: 'https://r2.example/staged.bin?X-Amz-Expires=2224',
+    }, serverLink);
+
+    expect(attempt).toBe(2);
+    const done = sent.find((m: any) => m.type === FILE_TRANSFER_MSG.UPLOAD_DONE) as { attachment: { daemonPath: string } } | undefined;
+    expect((await readFile(done!.attachment.daemonPath)).equals(payload)).toBe(true);
+  });
 });

@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   presignR2,
   presignR2PartUpload,
+  signR2Request,
   createR2MultipartUpload,
   listR2MultipartParts,
   completeR2MultipartUpload,
@@ -137,13 +139,48 @@ describe('R2 signing and lifecycle', () => {
       { partNumber: 2, etag: '"e2"', size: 5 },
     ]);
     await completeR2MultipartUpload(config, mpKey, 's3-mp-99', [parts[1]!, parts[0]!]);
+    const createUrl = new URL(fetch.mock.calls[0]![0]);
+    const createInit = fetch.mock.calls[0]![1] as RequestInit;
+    const createHeaders = createInit.headers as Record<string, string>;
+    expect(createUrl.searchParams.has('X-Amz-Signature')).toBe(false);
+    expect(createHeaders['authorization']).toMatch(/^AWS4-HMAC-SHA256 Credential=access-test\//);
+    expect(createHeaders['x-amz-content-sha256']).toBe(createHash('sha256').update('').digest('hex'));
+
+    const completeUrl = new URL(fetch.mock.calls[3]![0]);
     const completeInit = fetch.mock.calls[3]![1] as RequestInit;
-    expect(completeInit.method).toBe('POST');
-    expect(String(completeInit.body)).toBe(
-      '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;e1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;e2&quot;</ETag></Part></CompleteMultipartUpload>',
-    );
+    const completeHeaders = completeInit.headers as Record<string, string>;
+    const expectedXml = '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;e1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;e2&quot;</ETag></Part></CompleteMultipartUpload>';
+    expect(String(completeInit.body)).toBe(expectedXml);
+    expect(completeUrl.searchParams.has('X-Amz-Signature')).toBe(false);
+    expect(completeHeaders['authorization']).toMatch(/^AWS4-HMAC-SHA256 Credential=access-test\//);
+    expect(completeHeaders['x-amz-content-sha256']).toBe(createHash('sha256').update(expectedXml).digest('hex'));
+    const signedA = signR2Request(config, 'POST', mpKey, { uploadId: 's3-mp-99' }, { body: expectedXml, headers: { 'content-type': 'application/xml' } }, now);
+    const signedB = signR2Request(config, 'POST', mpKey, { uploadId: 's3-mp-99' }, { body: expectedXml.replace('&quot;e2&quot;', '&quot;e3&quot;'), headers: { 'content-type': 'application/xml' } }, now);
+    expect(signedB.headers['x-amz-content-sha256']).not.toBe(signedA.headers['x-amz-content-sha256']);
+    expect(signedB.headers['authorization']).not.toBe(signedA.headers['authorization']);
+
     await abortR2MultipartUpload(config, mpKey, 's3-mp-99');
     expect(fetch.mock.calls[4]![1]).toMatchObject({ method: 'DELETE' });
+  });
+  it('preserves trailing spaces in expired multipart keys and opaque pagination cursors during sweep', async () => {
+    const trailingKey = `staging/2026-11-12/${'f'.repeat(32)}-archive `;
+    const nextKeyCursor = `staging/2026-11-12/${'f'.repeat(32)}-next `;
+    const nextUploadCursor = 'up-cursor ';
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response('<ListBucketResult></ListBucketResult>'))
+      .mockResolvedValueOnce(new Response(
+        `<ListMultipartUploadsResult><Upload><Key>${trailingKey}</Key><UploadId>up-space-1</UploadId><Initiated>${new Date(now - R2_RELAY_LIMITS.OBJECT_TTL_MS).toISOString()}</Initiated></Upload><IsTruncated>true</IsTruncated><NextKeyMarker>${nextKeyCursor}</NextKeyMarker><NextUploadIdMarker>${nextUploadCursor}</NextUploadIdMarker></ListMultipartUploadsResult>`,
+      ))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response('<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'));
+    vi.stubGlobal('fetch', fetch);
+
+    expect(await sweepR2Staging(config, now)).toBe(1);
+    const deleteUrl = new URL(fetch.mock.calls[2]![0]);
+    expect(decodeURIComponent(deleteUrl.pathname)).toBe(`/${config.bucket}/${trailingKey}`);
+    const page2Url = new URL(fetch.mock.calls[3]![0]);
+    expect(page2Url.searchParams.get('key-marker')).toBe(nextKeyCursor);
+    expect(page2Url.searchParams.get('upload-id-marker')).toBe(nextUploadCursor);
   });
   it('uses EWMA, clamps monotonic byte counts, handles zero-size and unknown initial ETA', () => {
     const progress = createR2Progress(1000, 0);

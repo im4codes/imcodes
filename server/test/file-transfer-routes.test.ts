@@ -7,6 +7,7 @@ import { Hono } from 'hono';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import {
   FILE_TRANSFER_LIMITS,
+  fileTransferUploadTimeoutMs,
   FILE_TRANSFER_DIRECTORY_CAPABILITY,
   FILE_TRANSFER_DIRECTORY_QUERY_CAPABILITY,
   FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
@@ -2566,6 +2567,313 @@ describe('F1 sharedActor server->daemon propagation and capability gating', () =
       });
       expect(delRes.status).toBe(200);
       expect(fetchMock.mock.calls.at(-1)![1]).toMatchObject({ method: 'DELETE' });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('coalesces concurrent multipart stage/commit, recovers lost Complete responses via HEAD, and disables proxy buffering during streaming heartbeat', async () => {
+    const app = makeApp('http://localhost', true);
+    const largeSize = R2_RELAY_LIMITS.MULTIPART_THRESHOLD_BYTES + 256;
+    const part1Size = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const part2Size = 256;
+
+    // 1) Coalesced concurrent stage: single CreateMultipartUpload even under concurrent identical callers
+    let resolveCreate!: (res: Response) => void;
+    let createCalls = 0;
+    const fetchMock = vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+        createCalls += 1;
+        return new Promise<Response>((resolve) => { resolveCreate = resolve; });
+      }
+      if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+        return Promise.resolve(new Response(
+          `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+        ));
+      }
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const stageReq = () => app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'race.zip', size: largeSize, clientUploadId: 'cid-race-1', multipart: true }),
+      });
+      const p1 = stageReq();
+      const p2 = stageReq();
+      await vi.waitFor(() => expect(createCalls).toBe(1));
+      resolveCreate(new Response('<InitiateMultipartUploadResult><UploadId>s3-coal-1</UploadId></InitiateMultipartUploadResult>'));
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      const b1 = await r1.json() as { id: string };
+      const b2 = await r2.json() as { id: string };
+      expect(b1.id).toBe(b2.id);
+      expect(createCalls).toBe(1);
+
+      // 2) Lost Complete response + retry NoSuchUpload (ListParts 404) recovers via HEAD without recreating upload
+      let stagePhase: 'complete_dropped' | 'lost_404' = 'complete_dropped';
+      let completeCalls = 0;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          if (stagePhase === 'lost_404') return Promise.resolve(new Response('NoSuchUpload', { status: 404 }));
+          return Promise.resolve(new Response(
+            `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+          ));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          completeCalls += 1;
+          stagePhase = 'lost_404';
+          return Promise.reject(new Error('socket hang up'));
+        }
+        if (init?.method === 'HEAD') {
+          return Promise.resolve(new Response(null, { status: 200, headers: { 'content-length': String(largeSize) } }));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      // First commit hits dropped Complete socket, falls back to HEAD -> object exists -> proceeds directly to daemon pull
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'att-head-rec', source: 'upload', serverId: '', daemonPath: '/uploads/race.zip', originalName: 'race.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true },
+      });
+      const recCommit = await app.request(`/api/server/srv-1/r2-relay/uploads/${b1.id}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      expect(recCommit.status).toBe(200);
+      expect(completeCalls).toBe(1);
+
+      // Re-staging same upload after R2 completion sees completed: true via HEAD (never deletes ticket)
+      const stageCompleted = await stageReq();
+      expect(stageCompleted.status).toBe(200);
+      expect(await stageCompleted.json()).toMatchObject({ id: b1.id, resumed: true, completed: true });
+
+      // 3) Concurrent commits join single Complete + single daemon pull, AND NDJSON emits immediate frame + heartbeat while pending
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          return Promise.resolve(new Response('<InitiateMultipartUploadResult><UploadId>s3-hb-1</UploadId></InitiateMultipartUploadResult>'));
+        }
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response(
+            `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+          ));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          completeCalls += 1;
+          return new Promise<Response>(() => {});
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      completeCalls = 0;
+      sendFileTransferRequestMock.mockReset();
+
+      const stageHb = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'hb.zip', size: largeSize, clientUploadId: 'cid-hb-1', multipart: true }),
+      });
+      const { id: hbId } = await stageHb.json() as { id: string };
+
+      let resolveComplete!: (res: Response) => void;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response(
+            `<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>"e1"</ETag><Size>${part1Size}</Size></Part><Part><PartNumber>2</PartNumber><ETag>"e2"</ETag><Size>${part2Size}</Size></Part></ListPartsResult>`,
+          ));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          completeCalls += 1;
+          return new Promise<Response>((resolve) => { resolveComplete = resolve; });
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+
+      vi.useFakeTimers();
+      try {
+        const streamRes = await app.request(`/api/server/srv-1/r2-relay/uploads/${hbId}/commit?sessionName=deck_project_brain`, {
+          method: 'POST', headers: { Authorization: 'Bearer test', Accept: 'application/x-ndjson' },
+        });
+        expect(streamRes.status).toBe(200);
+        expect(streamRes.headers.get('x-accel-buffering')).toBe('no');
+        expect(streamRes.headers.get('cache-control')).toContain('no-transform');
+
+        // Frame #1 arrives immediately while CompleteMultipartUpload is STILL pending!
+        const reader = streamRes.body!.getReader();
+        const decoder = new TextDecoder();
+        const firstRead = await reader.read();
+        const frame1 = JSON.parse(decoder.decode(firstRead.value).trim());
+        expect(frame1).toMatchObject({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 0, totalBytes: largeSize });
+
+        // Concurrent commit joins same in-flight Complete without issuing a second CompleteMultipartUpload
+        const joinCommit = app.request(`/api/server/srv-1/r2-relay/uploads/${hbId}/commit?sessionName=deck_project_brain`, {
+          method: 'POST', headers: { Authorization: 'Bearer test' },
+        });
+        await vi.waitFor(() => expect(completeCalls).toBe(1));
+
+        // Silent heartbeat arrives during pending Complete/daemon pull BEFORE settling
+        await vi.advanceTimersByTimeAsync(R2_RELAY_LIMITS.COMMIT_HEARTBEAT_MS + 50);
+        const secondRead = await reader.read();
+        const frame2 = JSON.parse(decoder.decode(secondRead.value).trim());
+        expect(frame2).toMatchObject({ phase: R2_RELAY_PHASE.PREPARING, loadedBytes: 0 });
+
+        let resolveDaemon!: (v: unknown) => void;
+        sendFileTransferRequestMock.mockImplementationOnce(() => new Promise((r) => { resolveDaemon = r; }));
+        resolveComplete(new Response('<CompleteMultipartUploadResult><ETag>"final"</ETag></CompleteMultipartUploadResult>'));
+        await vi.waitFor(() => expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1));
+        resolveDaemon({
+          type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+          attachment: { id: 'att-hb', source: 'upload', serverId: '', daemonPath: '/uploads/hb.zip', originalName: 'hb.zip', size: largeSize, createdAt: new Date().toISOString(), downloadable: true },
+        });
+
+        const restText = decoder.decode((await reader.read()).value);
+        expect(JSON.parse(restText.trim())).toMatchObject({ phase: R2_RELAY_PHASE.DONE, ok: true, attachment: { id: 'att-hb' } });
+        const joinedJson = await (await joinCommit).json() as { ok: boolean; attachment: { id: string } };
+        expect(joinedJson).toMatchObject({ ok: true, attachment: { id: 'att-hb' } });
+        expect(completeCalls).toBe(1);
+        expect(sendFileTransferRequestMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('supports daemon-offline cancel, pre-stage/in-flight-commit cancel coordination, and scales daemon staging GET TTL for 1–2 GiB uploads', async () => {
+    const app = makeApp('http://localhost', true);
+    const size1GiB = 1024 * 1024 * 1024;
+    const partSize = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const partsXml = (total: number) => {
+      const items: string[] = [];
+      for (let p = 1; p <= total; p++) {
+        const len = p < total ? partSize : (size1GiB % partSize || partSize);
+        items.push(`<Part><PartNumber>${p}</PartNumber><ETag>"e${p}"</ETag><Size>${len}</Size></Part>`);
+      }
+      return `<ListPartsResult><IsTruncated>false</IsTruncated>${items.join('')}</ListPartsResult>`;
+    };
+
+    // 1) Daemon offline DELETE aborts R2 multipart upload without 503
+    let abortCount = 0;
+    let resolvePendingComplete!: (r: Response) => void;
+    let deletedKeys = 0;
+    const fetchMock = vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+        return Promise.resolve(new Response('<InitiateMultipartUploadResult><UploadId>s3-cancel-race</UploadId></InitiateMultipartUploadResult>'));
+      }
+      if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+        return Promise.resolve(new Response(partsXml(Math.ceil(size1GiB / partSize))));
+      }
+      if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+        return new Promise<Response>((resolve) => { resolvePendingComplete = resolve; });
+      }
+      if (init?.method === 'DELETE' && url.searchParams.has('uploadId')) {
+        abortCount += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      if (init?.method === 'DELETE') {
+        deletedKeys += 1;
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(new Response(null, { status: 204 }));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const stOffline = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'offline.zip', size: size1GiB, clientUploadId: 'cid-offline-del', multipart: true }),
+      });
+      const { id: offId } = await stOffline.json() as { id: string };
+      isDaemonConnectedMock.mockReturnValue(false);
+      const offlineDel = await app.request(`/api/server/srv-1/r2-relay/uploads/${offId}?sessionName=deck_project_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      expect(offlineDel.status).toBe(200);
+      expect(abortCount).toBe(1);
+
+      // 2) Cancel during pending Complete blocks any daemon pull and cleans completed R2 object
+      isDaemonConnectedMock.mockReturnValue(true);
+      sendFileTransferRequestMock.mockReset();
+      const stRace = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'commit-cancel.zip', size: size1GiB, clientUploadId: 'cid-commit-cancel', multipart: true }),
+      });
+      const { id: raceId } = await stRace.json() as { id: string };
+      const pendingCommit = app.request(`/api/server/srv-1/r2-relay/uploads/${raceId}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      });
+      await vi.waitFor(() => expect(resolvePendingComplete).toBeTypeOf('function'));
+      const cancelDuringCommit = app.request(`/api/server/srv-1/r2-relay/uploads/${raceId}?sessionName=deck_project_brain`, {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      resolvePendingComplete(new Response('<CompleteMultipartUploadResult><ETag>"done"</ETag></CompleteMultipartUploadResult>'));
+      expect((await cancelDuringCommit).status).toBe(200);
+      expect((await pendingCommit).status).toBe(409);
+      expect(sendFileTransferRequestMock).not.toHaveBeenCalled();
+      expect(deletedKeys).toBe(1);
+
+      // 3) Pre-stage cancel by clientUploadId aborts in-flight CreateMultipartUpload
+      let resolvePreCreate!: (r: Response) => void;
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          return new Promise<Response>((resolve) => { resolvePreCreate = resolve; });
+        }
+        if (init?.method === 'DELETE' && url.searchParams.has('uploadId')) {
+          abortCount += 1;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      const preStageReq = app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: 'pre.zip', size: size1GiB, clientUploadId: 'cid-pre-cancel', multipart: true }),
+      });
+      await vi.waitFor(() => expect(resolvePreCreate).toBeTypeOf('function'));
+      const preDel = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain&clientUploadId=cid-pre-cancel', {
+        method: 'DELETE', headers: { Authorization: 'Bearer test' },
+      });
+      expect(preDel.status).toBe(200);
+      resolvePreCreate(new Response('<InitiateMultipartUploadResult><UploadId>s3-pre-abort</UploadId></InitiateMultipartUploadResult>'));
+      expect((await preStageReq).status).toBe(409);
+      expect(abortCount).toBe(2);
+
+      // 4) Large 1 GiB commit mints staging GET URL TTL covering daemon timeout budget (> 900s)
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        if (init?.method === 'POST' && url.searchParams.has('uploads')) {
+          return Promise.resolve(new Response('<InitiateMultipartUploadResult><UploadId>s3-1g</UploadId></InitiateMultipartUploadResult>'));
+        }
+        if (init?.method === 'GET' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response(partsXml(Math.ceil(size1GiB / partSize))));
+        }
+        if (init?.method === 'POST' && url.searchParams.has('uploadId')) {
+          return Promise.resolve(new Response('<CompleteMultipartUploadResult><ETag>"1g"</ETag></CompleteMultipartUploadResult>'));
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      });
+      sendFileTransferRequestMock.mockResolvedValueOnce({
+        type: FILE_TRANSFER_MSG.UPLOAD_DONE,
+        attachment: { id: 'att-1g', source: 'upload', serverId: '', daemonPath: '/uploads/1g.zip', originalName: '1g.zip', size: size1GiB, createdAt: new Date().toISOString(), downloadable: true },
+      });
+      const st1g = await app.request('/api/server/srv-1/r2-relay/uploads?sessionName=deck_project_brain', {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+        body: JSON.stringify({ filename: '1g.zip', size: size1GiB, clientUploadId: 'cid-1gib-test', multipart: true }),
+      });
+      expect(st1g.status).toBe(200);
+      const { id: id1g } = await st1g.json() as { id: string };
+      expect((await app.request(`/api/server/srv-1/r2-relay/uploads/${id1g}/commit?sessionName=deck_project_brain`, {
+        method: 'POST', headers: { Authorization: 'Bearer test' },
+      })).status).toBe(200);
+      const uploadFetchCmd = sendFileTransferRequestMock.mock.calls[0]![1] as { downloadUrl: string };
+      const expiresSec = Number(new URL(uploadFetchCmd.downloadUrl).searchParams.get('X-Amz-Expires'));
+      expect(expiresSec).toBeGreaterThan(R2_RELAY_LIMITS.URL_TTL_SECONDS);
+      expect(expiresSec).toBeGreaterThanOrEqual(Math.ceil(fileTransferUploadTimeoutMs(size1GiB) / 1000));
+      expect(expiresSec).toBeLessThanOrEqual(R2_RELAY_LIMITS.OBJECT_TTL_MS / 1000);
     } finally {
       vi.unstubAllGlobals();
     }

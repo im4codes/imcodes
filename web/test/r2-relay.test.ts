@@ -1069,4 +1069,104 @@ describe('auditor round 2 R2 resume boundaries', () => {
       expect(fetchMock.mock.calls.some(([u, init]) => String(u).includes('/r2-relay/uploads/mp-abort-1') && init?.method === 'DELETE')).toBe(true);
     });
   });
+
+  it('aborts sibling workers before rejecting on terminal part error and cleans pre-stage abort by clientUploadId', async () => {
+    saveFileRelayMode('user-a', FILE_RELAY_MODE.R2);
+    const partSize = R2_RELAY_LIMITS.MULTIPART_PART_SIZE_BYTES;
+    const totalParts = 4;
+    const bigFile = new File([new Uint8Array(partSize * 3 + 123)], 'barrier.bin');
+
+    // 1) Shared failure barrier: part 1 fails with 400 while parts 2/3 are inflight; part 4 never starts after reject, resume state preserved
+    let resumeCreated = true;
+    const launchedParts: number[] = [];
+    const abortedParts: number[] = [];
+    const pendingHandles = new Map<number, { onload?: () => void; onabort?: () => void }>();
+
+    fetchMock.mockReset().mockImplementation(async (input: string) => {
+      if (input.endsWith('/r2-relay/uploads')) {
+        if (resumeCreated) {
+          resumeCreated = false;
+          return Response.json({ id: 'mp-bar-1', mode: 'multipart', partSize, totalParts, uploadedParts: [], resumed: false });
+        }
+        return Response.json({ id: 'mp-bar-1', mode: 'multipart', partSize, totalParts, uploadedParts: [2], resumed: true });
+      }
+      if (input.includes('/parts')) {
+        const { partNumbers } = JSON.parse(String((fetchMock.mock.calls.at(-1)?.[1] as RequestInit | undefined)?.body ?? '{}')) as { partNumbers: number[] };
+        return Response.json({
+          parts: partNumbers.map((partNumber) => ({
+            partNumber,
+            url: `https://r2.example/bar-part-${partNumber}`,
+            contentLength: partNumber < totalParts ? partSize : 123,
+          })),
+        });
+      }
+      if (input.includes('/commit')) {
+        return Response.json({ ok: true, attachment: { id: 'att-bar-ok' } });
+      }
+      return Response.json({});
+    });
+
+    class BarrierXhr {
+      upload = {};
+      status = 0;
+      onload?: () => void;
+      onabort?: () => void;
+      private url = '';
+      private partNum = 0;
+      open = vi.fn((_m: string, url: string) => {
+        this.url = url;
+        this.partNum = Number(url.split('-').pop());
+      });
+      setRequestHeader = vi.fn();
+      abort = vi.fn(() => {
+        abortedParts.push(this.partNum);
+        this.onabort?.();
+      });
+      send() {
+        launchedParts.push(this.partNum);
+        if (this.partNum === 1) {
+          queueMicrotask(() => {
+            this.status = 400;
+            this.onload?.();
+          });
+          return;
+        }
+        pendingHandles.set(this.partNum, this);
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', BarrierXhr);
+
+    await expect(tryUploadR2File(
+      'srv', bigFile, undefined, 'cid-bar-1', undefined, undefined, undefined, { retryBaseDelayMs: 1 },
+    )).rejects.toMatchObject({ status: 400 });
+
+    // Sibling in-flight workers were cleanly stopped BEFORE rejection, and part 4 never started
+    expect(launchedParts.includes(4)).toBe(false);
+    expect(abortedParts.sort()).toEqual([2, 3]);
+    expect(launchedParts.filter((n) => n === 4)).toHaveLength(0);
+
+    // Next attempt resumes using persisted mp-bar-1 and skips R2-confirmed part 2
+    launchedParts.length = 0;
+    class SucceedXhr {
+      upload = {}; status = 200; onload?: () => void; open = vi.fn((_m: string, u: string) => { launchedParts.push(Number(u.split('-').pop())); });
+      setRequestHeader = vi.fn(); abort = vi.fn(); send() { queueMicrotask(() => this.onload?.()); }
+    }
+    vi.stubGlobal('XMLHttpRequest', SucceedXhr);
+    await expect(tryUploadR2File(
+      'srv', bigFile, undefined, 'cid-bar-1', undefined, undefined, undefined, { retryBaseDelayMs: 1 },
+    )).resolves.toMatchObject({ ok: true, attachment: { id: 'att-bar-ok' } });
+    expect(launchedParts.sort()).toEqual([1, 3, 4]);
+
+    // 2) Abort during pre-stage POST sends DELETE ?clientUploadId=... and clears resume storage
+    const ac = new AbortController();
+    fetchMock.mockReset().mockImplementation(async (_input: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE') return Response.json({ ok: true });
+      ac.abort();
+      throw new DOMException('upload_canceled', 'AbortError');
+    });
+    await expect(tryUploadR2File('srv', bigFile, undefined, 'cid-pre-abort', ac.signal)).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.waitFor(() => {
+      expect(fetchMock.mock.calls.some(([u, init]) => String(u).includes('/r2-relay/uploads?clientUploadId=cid-pre-abort') && init?.method === 'DELETE')).toBe(true);
+    });
+  });
 });

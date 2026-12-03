@@ -437,15 +437,24 @@ export async function executeResumableR2Upload<TAttachment>(
     });
   };
 
-  let stage = await stageUpload(savedResumeId);
-  if (!stage) return null;
-
   const cancelRemoteUpload = (uploadId: string) => {
     const deleteUrl = deps.withSessionName(`${basePath}/${encodeURIComponent(uploadId)}`, sessionName);
     void deps.rawFetch(deleteUrl, { method: 'DELETE', keepalive: true }).catch(() => undefined);
   };
+  const cancelRemoteUploadByClient = (cid: string) => {
+    const deleteUrl = deps.withSessionName(
+      `${basePath}?clientUploadId=${encodeURIComponent(cid)}`,
+      sessionName,
+    );
+    void deps.rawFetch(deleteUrl, { method: 'DELETE', keepalive: true }).catch(() => undefined);
+  };
 
+  let stage: R2RelayUploadStageResponse | null = null;
   try {
+    stage = await stageUpload(savedResumeId);
+    if (!stage) return null;
+    throwIfAborted(signal);
+
     if (stage.mode !== R2_RELAY_UPLOAD_MODE.MULTIPART) {
       let currentStage = stage;
       await runWithR2TransientRetry(deps, signal, R2_RELAY_LIMITS.PART_MAX_RETRIES, true, async (attempt, prevErr) => {
@@ -480,15 +489,15 @@ export async function executeResumableR2Upload<TAttachment>(
         emitMultipartProgress();
       }
 
-      const fetchPartSpecs = async (partNumbers: number[]): Promise<Map<number, R2MultipartPartSpec>> => {
+      const fetchPartSpecs = async (partNumbers: number[], batchSignal: AbortSignal): Promise<Map<number, R2MultipartPartSpec>> => {
         const partsUrl = deps.withSessionName(
           `${basePath}/${encodeURIComponent(multipartStage.id)}/parts`,
           sessionName,
         );
-        const result = await runWithR2TransientRetry(deps, signal, R2_RELAY_LIMITS.PART_MAX_RETRIES, false, async () => {
+        const result = await runWithR2TransientRetry(deps, batchSignal, R2_RELAY_LIMITS.PART_MAX_RETRIES, false, async () => {
           const res = await deps.rawFetch(partsUrl, {
             method: 'POST',
-            signal,
+            signal: batchSignal,
             body: JSON.stringify({ partNumbers }),
           });
           if (!res.ok) throw deps.createError(res.status, await res.text());
@@ -501,24 +510,44 @@ export async function executeResumableR2Upload<TAttachment>(
 
       const uploadPartList = async (partNumbers: number[]): Promise<void> => {
         if (partNumbers.length === 0) return;
+        const batchController = new AbortController();
+        const batchSignal = batchController.signal;
+        const onExternalAbort = () => batchController.abort();
+        if (signal) {
+          if (signal.aborted) batchController.abort();
+          else signal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+
         const queue = [...partNumbers];
         const prefetched = new Map<number, R2MultipartPartSpec>();
         let prefetchPromise: Promise<void> | null = null;
         let adaptiveConcurrency: number = R2_RELAY_LIMITS.MULTIPART_CONCURRENCY;
+        let failed = false;
+        let firstFailure: unknown = null;
+
+        const recordFailure = (err: unknown) => {
+          if (!failed) {
+            failed = true;
+            firstFailure = err;
+          }
+          batchController.abort();
+        };
 
         const nextPartSpec = async (forceRefreshFor?: number): Promise<R2MultipartPartSpec | null> => {
+          throwIfAborted(batchSignal);
           if (forceRefreshFor !== undefined) {
-            const refreshed = await fetchPartSpecs([forceRefreshFor]);
+            const refreshed = await fetchPartSpecs([forceRefreshFor], batchSignal);
             const spec = refreshed.get(forceRefreshFor);
             if (!spec) throw deps.createError(502, R2_RELAY_ERROR.FAILED);
             return spec;
           }
+          if (failed || batchSignal.aborted) return null;
           const partNumber = queue.shift();
           if (partNumber === undefined) return null;
           if (!prefetched.has(partNumber)) {
             if (!prefetchPromise) {
               const batch = [partNumber, ...queue.slice(0, PART_URL_PREFETCH_BATCH - 1)];
-              prefetchPromise = fetchPartSpecs(batch)
+              prefetchPromise = fetchPartSpecs(batch, batchSignal)
                 .then((map) => {
                   for (const [k, v] of map) prefetched.set(k, v);
                 })
@@ -528,47 +557,57 @@ export async function executeResumableR2Upload<TAttachment>(
             }
             await prefetchPromise;
           }
+          throwIfAborted(batchSignal);
           const spec = prefetched.get(partNumber);
           prefetched.delete(partNumber);
           if (spec) return spec;
-          const fallback = await fetchPartSpecs([partNumber]);
+          const fallback = await fetchPartSpecs([partNumber], batchSignal);
           const single = fallback.get(partNumber);
           if (!single) throw deps.createError(502, R2_RELAY_ERROR.FAILED);
           return single;
         };
 
         const runWorker = async (workerIndex: number): Promise<void> => {
-          while (queue.length > 0 && workerIndex < adaptiveConcurrency) {
-            throwIfAborted(signal);
-            const initialSpec = await nextPartSpec();
-            if (!initialSpec) return;
-            const partNumber = initialSpec.partNumber;
-            const startOffset = (partNumber - 1) * partSize;
-            const endOffset = Math.min(file.size, startOffset + partSize);
-            const slice = file.slice(startOffset, endOffset, file.type);
-            let currentSpec = initialSpec;
+          while (!failed && !batchSignal.aborted && queue.length > 0 && workerIndex < adaptiveConcurrency) {
+            let partNumber: number | null = null;
             try {
-              await runWithR2TransientRetry(deps, signal, R2_RELAY_LIMITS.PART_MAX_RETRIES, true, async (attempt) => {
+              const initialSpec = await nextPartSpec();
+              if (!initialSpec || failed || batchSignal.aborted) return;
+              partNumber = initialSpec.partNumber;
+              const startOffset = (partNumber - 1) * partSize;
+              const endOffset = Math.min(file.size, startOffset + partSize);
+              const slice = file.slice(startOffset, endOffset, file.type);
+              let currentSpec = initialSpec;
+              await runWithR2TransientRetry(deps, batchSignal, R2_RELAY_LIMITS.PART_MAX_RETRIES, true, async (attempt) => {
+                throwIfAborted(batchSignal);
                 if (attempt > 1) {
                   adaptiveConcurrency = 1;
-                  currentSpec = (await nextPartSpec(partNumber))!;
+                  currentSpec = (await nextPartSpec(partNumber!))!;
                 }
-                await uploadBlobViaXhr(currentSpec.url, slice, signal, stallTimeoutMs, deps.createError, (loaded) => {
-                  partBytes.set(partNumber, loaded);
+                await uploadBlobViaXhr(currentSpec.url, slice, batchSignal, stallTimeoutMs, deps.createError, (loaded) => {
+                  partBytes.set(partNumber!, loaded);
                   emitMultipartProgress();
                 });
               }, true);
               partBytes.set(partNumber, slice.size);
               emitMultipartProgress();
             } catch (err) {
-              partBytes.set(partNumber, 0);
-              throw err;
+              if (partNumber !== null) partBytes.set(partNumber, 0);
+              recordFailure(err);
+              return;
             }
           }
         };
 
-        const workerCount = Math.min(R2_RELAY_LIMITS.MULTIPART_CONCURRENCY, partNumbers.length);
-        await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)));
+        try {
+          const workerCount = Math.min(R2_RELAY_LIMITS.MULTIPART_CONCURRENCY, partNumbers.length);
+          await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)));
+        } finally {
+          signal?.removeEventListener('abort', onExternalAbort);
+        }
+
+        if (signal?.aborted) throw createAbortError();
+        if (failed) throw firstFailure;
       };
 
       if (!multipartStage.completed) {
@@ -632,9 +671,14 @@ export async function executeResumableR2Upload<TAttachment>(
     emitProgress(100);
     return result;
   } catch (err) {
-    if (signal?.aborted && stage.mode === R2_RELAY_UPLOAD_MODE.MULTIPART) {
+    if (signal?.aborted && (wantsMultipart || stage?.mode === R2_RELAY_UPLOAD_MODE.MULTIPART)) {
       clearSavedR2UploadId(storageKey);
-      cancelRemoteUpload(stage.id);
+      const targetId = stage?.id ?? savedResumeId;
+      if (targetId) {
+        cancelRemoteUpload(targetId);
+      } else if (clientUploadId) {
+        cancelRemoteUploadByClient(clientUploadId);
+      }
     }
     throw err;
   }
