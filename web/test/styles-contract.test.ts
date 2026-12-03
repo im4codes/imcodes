@@ -191,7 +191,7 @@ describe('styles.css regression contracts', () => {
     const shareRule = cssWithoutComments.match(/\.subsession-card\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0];
     expect(shareRule).toBeTruthy();
     expect(shareRule).toMatch(/position:\s*absolute/);
-    expect(shareRule).toMatch(/top:\s*-8px/);
+    expect(shareRule).toMatch(/top:\s*-7px/);
     expect(shareRule).toMatch(/right:\s*-6px/);
     expect(shareRule).toMatch(/z-index:\s*4/);
     expect(shareRule).toMatch(/margin-left:\s*0/);
@@ -200,29 +200,24 @@ describe('styles.css regression contracts', () => {
     expect(shareRule).not.toMatch(/top:\s*2px/);
     expect(shareRule).not.toMatch(/right:\s*2px/);
 
-    const railShareRule = cssWithoutComments.match(/\.subsession-card-rail\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0];
-    expect(railShareRule).toBeTruthy();
-    expect(railShareRule).toMatch(/top:\s*-7px/);
-    expect(railShareRule).toMatch(/right:\s*-6px/);
-
     const barRule = cssWithoutComments.match(/^\.subsession-bar\s*\{[^}]*\}/m)?.[0];
-    expect(barRule).toMatch(/padding:\s*9px\s+10px\s+calc\(8px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
+    expect(barRule).toMatch(/padding:\s*10px\s+10px\s+calc\(8px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
 
     const mobile640Blocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/);
     const mobileSubBarBlock = mobile640Blocks.find((b) => b.includes('.subsession-bar'));
     const mobileSubBarRule = extractDirectStyleRule(mobileSubBarBlock!, /\.subsession-bar\s*/);
     expect(mobileSubBarRule).toMatch(/gap:\s*7px/);
-    expect(mobileSubBarRule).toMatch(/padding:\s*8px\s+10px\s+4px/);
+    expect(mobileSubBarRule).toMatch(/padding:\s*9px\s+10px\s+4px/);
 
     const mobileCardBarSubBarRule = cssWithoutComments.match(/\.subcard-bar-mobile\s+\.subsession-bar\s*\{[^}]*\}/)?.[0];
     expect(mobileCardBarSubBarRule).toMatch(/gap:\s*7px/);
-    expect(mobileCardBarSubBarRule).toMatch(/padding:\s*8px\s+10px\s+4px/);
+    expect(mobileCardBarSubBarRule).toMatch(/padding:\s*9px\s+10px\s+4px/);
 
     const androidSubBarRule = cssWithoutComments.match(
       /html\[data-native-platform="android"\]\s+\.subsession-bar,\s*html\[data-native-platform="android"\]\s+\.subcard-bar-mobile\s+\.subsession-bar\s*\{[^}]*\}/,
     )?.[0];
     expect(androidSubBarRule).toMatch(/gap:\s*7px/);
-    expect(androidSubBarRule).toMatch(/padding:\s*8px\s+9px\s+calc\(4px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
+    expect(androidSubBarRule).toMatch(/padding:\s*9px\s+9px\s+calc\(4px\s*\+\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
 
     const bottomCardRule = cssWithoutComments.match(/\.subsession-card\s*\{[^}]*\}/)?.[0];
     expect(bottomCardRule).toMatch(/min-height:\s*54px/);

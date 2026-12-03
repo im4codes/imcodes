@@ -10606,7 +10606,7 @@ html.mobile-nav-gesture-active .chat-view {
 
 
 /* ── Sub-session collapsed bar (mobile compact buttons) ──────────────────── */
-.subsession-bar { display: flex; flex-wrap: nowrap; gap: 7px; padding: 9px 10px calc(8px + env(safe-area-inset-bottom, 0px)); background: linear-gradient(180deg, #0a1220 0%, #080d16 100%); border-top: 1px solid rgba(34,211,238,0.18); transition: max-height 0.2s, padding 0.2s, opacity 0.2s; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: pan-x; overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }
+.subsession-bar { display: flex; flex-wrap: nowrap; gap: 7px; padding: 10px 10px calc(8px + env(safe-area-inset-bottom, 0px)); background: linear-gradient(180deg, #0a1220 0%, #080d16 100%); border-top: 1px solid rgba(34,211,238,0.18); transition: max-height 0.2s, padding 0.2s, opacity 0.2s; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: pan-x; overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }
 .subsession-bar::-webkit-scrollbar { display: none; }
 /* Mobile: when input/terminal gets focus, hide elements below input.
    .input-focused is toggled instantly on focusin/focusout (no viewport delay).
@@ -10632,7 +10632,7 @@ html.mobile-nav-gesture-active .chat-view {
 .subsession-context-menu { min-width: 180px; padding: 5px; border: 1px solid rgba(125,211,252,0.28); border-radius: 9px; background: rgba(15,23,42,0.98); box-shadow: 0 12px 30px rgba(0,0,0,0.45); display: flex; flex-direction: column; gap: 2px; }
 .subsession-context-menu button { appearance: none; border: 0; border-radius: 6px; background: transparent; color: #dbeafe; cursor: pointer; font: inherit; padding: 8px 10px; text-align: left; white-space: nowrap; }
 .subsession-context-menu button:hover, .subsession-context-menu button:focus-visible { background: rgba(56,189,248,0.16); outline: none; }
-.subsession-card > .share-state-indicator { position: absolute; top: -8px; right: -6px; z-index: 4; margin-left: 0; width: 14px; height: 14px; min-width: 14px; }
+.subsession-card > .share-state-indicator { position: absolute; top: -7px; right: -6px; z-index: 4; margin-left: 0; width: 14px; height: 14px; min-width: 14px; }
 .subsession-card > .share-state-indicator .share-state-icon { font-size: 8.5px; line-height: 1; }
 .subsession-card > .share-state-indicator .share-state-icon-return { width: 8.5px; height: 8.5px; }
 .subsession-card::before { content: ''; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(135deg, rgba(34,211,238,0.12), transparent 38%, rgba(52,211,153,0.08)); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
@@ -10657,7 +10657,7 @@ html.mobile-nav-gesture-active .chat-view {
 
 @media (max-width: 640px) {
   .subsession-card:not(.subsession-card-rail) { min-height: 42px; gap: 1px; padding: 2px 1px; }
-  .subsession-bar { gap: 7px; padding: 8px 10px 4px; }
+  .subsession-bar { gap: 7px; padding: 9px 10px 4px; }
 }
 .subcard-bar-mobile .subcard-toolbar { padding: 0 8px; gap: 6px; }
 .subcard-bar-mobile .subcard-toolbar-btn { padding: 0 6px; line-height: 1.25; }
@@ -10685,7 +10685,7 @@ html.mobile-nav-gesture-active .chat-view {
   line-height: 1.05;
 }
 .subcard-bar-mobile .subsession-close-all-strip { min-height: 30px; margin: 1px 0 1px 8px; }
-.subcard-bar-mobile .subsession-bar { gap: 7px; padding: 8px 10px 4px; }
+.subcard-bar-mobile .subsession-bar { gap: 7px; padding: 9px 10px 4px; }
 .subcard-bar-mobile .subcard-scroll { padding: 3px 10px 2px; }
 .subcard-bar-mobile-expanded .subcard {
   max-height: calc(var(--subcard-h, 250px) - max(0px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) - 18px)));
@@ -10770,7 +10770,6 @@ html.mobile-nav-gesture-active .chat-view {
 .subsession-card-rail { width: 100%; min-width: 0; min-height: 48px; box-sizing: border-box; flex-direction: column; justify-content: center; gap: 1px; padding: 4px 1px 5px; text-align: center; }
 .subsession-card-rail .subsession-card-seq { left: -2px; }
 .subsession-card-rail .subsession-card-team { right: -2px; }
-.subsession-card-rail > .share-state-indicator { top: -7px; right: -6px; }
 .subsession-card-rail.open { transform: scale(1.02); }
 .subsession-card-rail .subsession-card-icon { flex: 0 0 auto; }
 .subsession-card-rail .subsession-card-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -27851,7 +27850,7 @@ html.native-mac-desktop .remote-desktop-window-blocked {
   html[data-native-platform="android"] .subsession-bar,
   html[data-native-platform="android"] .subcard-bar-mobile .subsession-bar {
     gap: 7px;
-    padding: 8px 9px calc(4px + env(safe-area-inset-bottom, 0px));
+    padding: 9px 9px calc(4px + env(safe-area-inset-bottom, 0px));
   }
 
   html[data-native-platform="android"] .subsession-card:not(.subsession-card-rail) {

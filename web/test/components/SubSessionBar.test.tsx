@@ -3174,7 +3174,6 @@ describe('SubSessionBar', () => {
       css.match(/\.subsession-card-pin\s*\{[^}]*\}/)?.[0],
       css.match(/\.subsession-card\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0],
       css.match(/\.subsession-card-rail\s*\{[^}]*\}/)?.[0],
-      css.match(/\.subsession-card-rail\s*>\s*\.share-state-indicator\s*\{[^}]*\}/)?.[0],
     ].filter(Boolean).join('\n');
     const styleEl = document.createElement('style');
     styleEl.textContent = cardCssRules;
@@ -3208,7 +3207,7 @@ describe('SubSessionBar', () => {
         expect(shareBadge.classList.contains('share-state-indicator-icon-only')).toBe(true);
         const shareStyle = window.getComputedStyle(shareBadge);
         expect(shareStyle.position).toBe('absolute');
-        expect(shareStyle.top).toBe('-8px');
+        expect(shareStyle.top).toBe('-7px');
         expect(shareStyle.right).toBe('-6px');
         expect(shareStyle.zIndex).toBe('4');
         expect(shareStyle.marginLeft).toBe('0px');

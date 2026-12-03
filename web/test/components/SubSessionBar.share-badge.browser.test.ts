@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 describe('SubSessionBar share badge real Chromium geometry', () => {
-  it('straddles the top-right corner outside card bounds without clipping or badge collision across rail, desktop bar, and mobile bar', { timeout: 45000 }, async () => {
+  it('straddles the top-right corner outside card bounds with positive unclipped clearance across rail, desktop bar, mobile bar, and Android bar including tall open cards', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     if (!existsSync(chromium.executablePath())) {
@@ -99,9 +99,10 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
       sessionName: `deck_sub_${idx + 1}`,
       type: idx % 2 === 0 ? 'claude-code-sdk' : 'codex-sdk',
       label: `w-${idx + 1}`,
-      state: 'idle',
+      state: idx === 0 ? 'starting' : idx === 2 ? 'running' : 'idle',
       cwd: '/tmp/repo',
       activeModel: 'opus',
+      ccPresetId: idx === 0 || idx === 2 ? 'custom-preset' : undefined,
     }));
 
     const browser = await chromium.launch({ headless: true });
@@ -119,15 +120,19 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
       const sharedEntries = [
         ['sub-1', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
         ['sub-2', { outgoing: false, effectiveRole: 'viewer', status: 'active' }],
+        ['sub-3', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
         ['sub-12', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
       ];
-      const pinnedIds = ['sub-1', 'sub-2', 'sub-12'];
-      const p2pNames = ['deck_sub_1', 'deck_sub_2', 'deck_sub_12'];
+      const pinnedIds = ['sub-1', 'sub-2', 'sub-3', 'sub-12'];
+      const p2pNames = ['deck_sub_1', 'deck_sub_2', 'deck_sub_3', 'deck_sub_12'];
 
       const inspectGeometry = async (containerSelector: string, ids: string[]) =>
         page.evaluate(({ containerSelector: sel, ids: targetIds }) => {
           const container = document.querySelector(sel) as HTMLElement;
           const containerRect = container.getBoundingClientRect();
+          const containerStyle = getComputedStyle(container);
+          const containerTopClipEdge = containerRect.top + (Number.parseFloat(containerStyle.borderTopWidth) || 0);
+          const containerRightClipEdge = containerRect.right - (Number.parseFloat(containerStyle.borderRightWidth) || 0);
           const rectsOverlap = (a: DOMRect, b: DOMRect) =>
             !(a.right <= b.left + 0.25 || a.left >= b.right - 0.25 || a.bottom <= b.top + 0.25 || a.top >= b.bottom - 0.25);
           return targetIds.map((id) => {
@@ -145,20 +150,13 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
             const ir = icon?.getBoundingClientRect() ?? null;
             return {
               id,
-              cardTop: cr.top,
-              cardRight: cr.right,
-              shareTop: sr.top,
-              shareRight: sr.right,
-              shareBottom: sr.bottom,
-              shareLeft: sr.left,
-              containerTop: containerRect.top,
-              containerRight: containerRect.right,
-              containerScrollWidth: container.scrollWidth,
-              containerClientWidth: container.clientWidth,
+              cardUnscaledHeight: card.offsetHeight,
               overhangTop: cr.top - sr.top,
               overhangRight: sr.right - cr.right,
-              clippedTop: sr.top < containerRect.top - 0.5,
-              clippedRight: sr.right > containerRect.right + 0.5,
+              topClearance: sr.top - containerTopClipEdge,
+              rightClearance: containerRightClipEdge - sr.right,
+              containerScrollWidth: container.scrollWidth,
+              containerClientWidth: container.clientWidth,
               overlapsPin: pr ? rectsOverlap(sr, pr) : false,
               overlapsSeq: qr ? rectsOverlap(sr, qr) : false,
               overlapsTeam: tr ? rectsOverlap(sr, tr) : false,
@@ -167,43 +165,63 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
           });
         }, { containerSelector, ids });
 
-      // 1. Vertical rail (includes scrollable overflow + first/open + last cards)
+      const assertUnclippedAndSeparated = (
+        label: string,
+        metrics: Array<{
+          id: string;
+          overhangTop: number;
+          overhangRight: number;
+          topClearance: number;
+          rightClearance: number;
+          overlapsPin: boolean;
+          overlapsSeq: boolean;
+          overlapsTeam: boolean;
+          overlapsIcon: boolean;
+        }>,
+        minTopOverhang: number,
+        minRightOverhang: number,
+      ) => {
+        for (const m of metrics) {
+          expect(m.overhangTop, `${label} ${m.id} straddles above top border`).toBeGreaterThanOrEqual(minTopOverhang);
+          expect(m.overhangRight, `${label} ${m.id} straddles past right border`).toBeGreaterThanOrEqual(minRightOverhang);
+          expect(m.topClearance, `${label} ${m.id} positive top clearance`).toBeGreaterThan(0);
+          expect(m.rightClearance, `${label} ${m.id} positive right clearance`).toBeGreaterThan(0);
+          expect(m.overlapsPin, `${label} ${m.id} pin overlap`).toBe(false);
+          expect(m.overlapsSeq, `${label} ${m.id} seq overlap`).toBe(false);
+          expect(m.overlapsTeam, `${label} ${m.id} team overlap`).toBe(false);
+          expect(m.overlapsIcon, `${label} ${m.id} icon overlap`).toBe(false);
+        }
+      };
+
+      // 1. Vertical rail (tall starting/running + model + ccPresetId + open + scrolled last)
       await page.evaluate(async (payload) => {
         const w = window as unknown as { __mountShareBar: (p: unknown) => Promise<void> };
         await w.__mountShareBar(payload);
       }, {
         mode: 'rail',
         subs,
-        openIds: ['sub-1'],
+        openIds: ['sub-1', 'sub-3'],
         focusedSubId: 'sub-1',
         pinnedIds,
         p2pNames,
         sharedEntries,
       });
-      const railMetrics = await inspectGeometry('[data-testid="subsession-vertical-rail-scroll"]', ['sub-1', 'sub-2']);
+      const railMetrics = await inspectGeometry('[data-testid="subsession-vertical-rail-scroll"]', ['sub-1', 'sub-2', 'sub-3']);
+      assertUnclippedAndSeparated('rail', railMetrics, 2, 2);
       for (const m of railMetrics) {
-        expect(m.overhangTop, `rail ${m.id} straddles above top border`).toBeGreaterThanOrEqual(2);
-        expect(m.overhangRight, `rail ${m.id} straddles past right border`).toBeGreaterThanOrEqual(2);
-        expect(m.clippedTop, `rail ${m.id} top clipped`).toBe(false);
-        expect(m.clippedRight, `rail ${m.id} right clipped`).toBe(false);
         expect(m.containerScrollWidth, `rail ${m.id} no horizontal scrollbar`).toBeLessThanOrEqual(m.containerClientWidth + 0.5);
-        expect(m.overlapsPin, `rail ${m.id} pin overlap`).toBe(false);
-        expect(m.overlapsSeq, `rail ${m.id} seq overlap`).toBe(false);
-        expect(m.overlapsTeam, `rail ${m.id} team overlap`).toBe(false);
-        expect(m.overlapsIcon, `rail ${m.id} icon overlap`).toBe(false);
       }
 
-      // Scroll rail to bottom to verify last card is also unclipped
       await page.evaluate(() => {
         const scroller = document.querySelector('[data-testid="subsession-vertical-rail-scroll"]') as HTMLElement;
         scroller.scrollTop = scroller.scrollHeight;
       });
-      const [railLast] = await inspectGeometry('[data-testid="subsession-vertical-rail-scroll"]', ['sub-12']);
-      expect(railLast.clippedRight).toBe(false);
-      expect(railLast.overhangTop).toBeGreaterThanOrEqual(2);
-      expect(railLast.overhangRight).toBeGreaterThanOrEqual(2);
+      const railLast = await inspectGeometry('[data-testid="subsession-vertical-rail-scroll"]', ['sub-12']);
+      expect(railLast[0].rightClearance, 'rail sub-12 right clearance').toBeGreaterThan(0);
+      expect(railLast[0].overhangTop).toBeGreaterThanOrEqual(2);
+      expect(railLast[0].overhangRight).toBeGreaterThanOrEqual(2);
 
-      // 2. Desktop horizontal bar (first open/focused card + last open card)
+      // 2. Desktop horizontal bar (tall starting/running + model + ccPresetId + open/focused cards)
       await page.evaluate(async (payload) => {
         const w = window as unknown as { __mountShareBar: (p: unknown) => Promise<void> };
         await w.__mountShareBar(payload);
@@ -214,25 +232,12 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
         focusedSubId: 'sub-1',
         pinnedIds: ['sub-1', 'sub-2', 'sub-3'],
         p2pNames: ['deck_sub_1', 'deck_sub_2', 'deck_sub_3'],
-        sharedEntries: [
-          ['sub-1', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
-          ['sub-2', { outgoing: false, effectiveRole: 'viewer', status: 'active' }],
-          ['sub-3', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
-        ],
+        sharedEntries: sharedEntries.slice(0, 3),
       });
       const desktopMetrics = await inspectGeometry('.subsession-bar', ['sub-1', 'sub-2', 'sub-3']);
-      for (const m of desktopMetrics) {
-        expect(m.overhangTop, `desktop ${m.id} straddles above top border`).toBeGreaterThanOrEqual(3);
-        expect(m.overhangRight, `desktop ${m.id} straddles past right border`).toBeGreaterThanOrEqual(3);
-        expect(m.clippedTop, `desktop ${m.id} top clipped`).toBe(false);
-        expect(m.clippedRight, `desktop ${m.id} right clipped`).toBe(false);
-        expect(m.overlapsPin, `desktop ${m.id} pin overlap`).toBe(false);
-        expect(m.overlapsSeq, `desktop ${m.id} seq overlap`).toBe(false);
-        expect(m.overlapsTeam, `desktop ${m.id} team overlap`).toBe(false);
-        expect(m.overlapsIcon, `desktop ${m.id} icon overlap`).toBe(false);
-      }
+      assertUnclippedAndSeparated('desktop', desktopMetrics, 2, 2);
 
-      // 3. Mobile (<=640px) horizontal bar with overflow-y: hidden
+      // 3. Mobile (390x844, overflow-y: hidden) horizontal bar with tall starting & running .open cards
       await page.setViewportSize({ width: 390, height: 844 });
       await page.evaluate(async (payload) => {
         const w = window as unknown as { __mountShareBar: (p: unknown) => Promise<void> };
@@ -244,26 +249,21 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
         focusedSubId: 'sub-1',
         pinnedIds: ['sub-1', 'sub-2', 'sub-3'],
         p2pNames: ['deck_sub_1', 'deck_sub_2', 'deck_sub_3'],
-        sharedEntries: [
-          ['sub-1', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
-          ['sub-2', { outgoing: false, effectiveRole: 'viewer', status: 'active' }],
-          ['sub-3', { outgoing: true, effectiveRole: 'participant', status: 'active' }],
-        ],
+        sharedEntries: sharedEntries.slice(0, 3),
       });
       const mobileMetrics = await inspectGeometry('.subsession-bar', ['sub-1', 'sub-2', 'sub-3']);
-      for (const m of mobileMetrics) {
-        expect(m.overhangTop, `mobile ${m.id} straddles above top border`).toBeGreaterThanOrEqual(3);
-        expect(m.overhangRight, `mobile ${m.id} straddles past right border`).toBeGreaterThanOrEqual(3);
-        expect(m.clippedTop, `mobile ${m.id} top clipped`).toBe(false);
-        expect(m.clippedRight, `mobile ${m.id} right clipped`).toBe(false);
-        expect(m.overlapsPin, `mobile ${m.id} pin overlap`).toBe(false);
-        expect(m.overlapsSeq, `mobile ${m.id} seq overlap`).toBe(false);
-        expect(m.overlapsTeam, `mobile ${m.id} team overlap`).toBe(false);
-        expect(m.overlapsIcon, `mobile ${m.id} icon overlap`).toBe(false);
-      }
+      assertUnclippedAndSeparated('mobile', mobileMetrics, 2, 2);
 
-      // 4. Shared-in variant SVG icon also straddles cleanly
+      // 4. Android native (390x844, data-native-platform="android") with tall starting & running .open cards
       await page.evaluate(() => {
+        document.documentElement.dataset.nativePlatform = 'android';
+      });
+      const androidMetrics = await inspectGeometry('.subsession-bar', ['sub-1', 'sub-2', 'sub-3']);
+      assertUnclippedAndSeparated('android', androidMetrics, 2, 2);
+
+      // 5. Shared-in variant SVG icon also straddles cleanly
+      await page.evaluate(() => {
+        delete document.documentElement.dataset.nativePlatform;
         const w = window as unknown as { __mountSharedInCard: (v: string) => void };
         w.__mountSharedInCard('shared-in');
       });
