@@ -60,10 +60,12 @@ remoteVoiceRoutes.post('/ws-ticket', async (c) => {
   const nowMs = Date.now();
   const nowSec = Math.floor(nowMs / 1000);
   const jti = randomHex(16);
+  const authKind: 'api_key' | 'browser_session' = c.get('keyId' as never) ? 'api_key' : 'browser_session';
   const ticket = signJwt(
     {
       sub: userId,
       type: REMOTE_VOICE_WS_TICKET_TYPE,
+      authKind,
       jti,
       iat: alignedSessionIssuedAt(access!.sessionsValidAfter, nowMs),
       exp: nowSec + 30,
@@ -263,7 +265,7 @@ remoteVoiceRoutes.put('/server-shared-providers', async (c) => {
       : filtered;
   });
 
-  const ip = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? 'unknown';
+  const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
   await logAudit(
     {
       userId,
@@ -370,7 +372,7 @@ remoteVoiceRoutes.post('/server-asr-services', async (c) => {
   const next = [...current, created];
   await setSetting(c.env.DB, REMOTE_VOICE_SERVER_ASR_SERVICES_SETTING_KEY, JSON.stringify(next));
 
-  const ip = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? 'unknown';
+  const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
   await logAudit(
     {
       userId: auth.userId,
@@ -454,7 +456,7 @@ remoteVoiceRoutes.put('/server-asr-services/:id', async (c) => {
   const next = current.map((svc, i) => (i === idx ? updated : svc));
   await setSetting(c.env.DB, REMOTE_VOICE_SERVER_ASR_SERVICES_SETTING_KEY, JSON.stringify(next));
 
-  const ip = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? 'unknown';
+  const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
   await logAudit(
     {
       userId: auth.userId,
@@ -506,7 +508,7 @@ remoteVoiceRoutes.delete('/server-asr-services/:id', async (c) => {
   const next = current.filter((svc) => svc.id !== id);
   await setSetting(c.env.DB, REMOTE_VOICE_SERVER_ASR_SERVICES_SETTING_KEY, JSON.stringify(next));
 
-  const ip = c.req.header('cf-connecting-ip') ?? c.req.header('x-forwarded-for') ?? 'unknown';
+  const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
   await logAudit(
     {
       userId: auth.userId,

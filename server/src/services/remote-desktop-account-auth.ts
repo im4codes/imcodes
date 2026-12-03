@@ -45,8 +45,8 @@ export type AccountSession = {
 };
 
 export type AccountSessionResolution =
-  | { session: AccountSession; denied?: undefined }
-  | { session: null; denied?: AuthErrorCode };
+  | { session: AccountSession; denied?: undefined; identityChanged?: undefined }
+  | { session: null; denied?: AuthErrorCode; identityChanged?: boolean };
 
 /**
  * Bind the mobile app's account API key to the same step-up/session model used

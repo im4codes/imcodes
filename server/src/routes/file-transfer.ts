@@ -29,9 +29,11 @@ import {
  */
 import { isUserActive } from '../security/user-status.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { Hono, type Context } from 'hono';
 import type { Env } from '../env.js';
-import { requireAuth } from '../security/authorization.js';
+import { requireAuth, resolveAuthOutcomeFresh } from '../security/authorization.js';
 import { resolveHttpShareAccess, resolveHttpShareAccessForCoveredSession, resolveServerMemberAccessOrShareDeny } from './share-http-auth.js';
 import { shareTargetFromSessionName } from '../db/tab-sharing.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -2959,9 +2961,35 @@ fileTransferRoutes.post(`/:id/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:at
           }
           throw new Error(R2_RELAY_ERROR.FAILED);
         }
+        // Re-verify fresh credentials AND resource access after daemon staging completes,
+        // before signing or returning an R2 GET URL, so mid-staging revocation/role loss fails closed.
+        const freshAuth = await resolveAuthOutcomeFresh(c);
+        if (
+          !freshAuth.auth
+          || freshAuth.auth.userId !== access.userId
+          || freshAuth.auth.nodeRole === NODE_ROLE.CONTROLLED
+          || freshAuth.auth.scope === 'doc_collaborator'
+        ) {
+          void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
+          write({
+            phase: R2_RELAY_PHASE.ERROR,
+            error: freshAuth.identityChanged ? AUTH_IDENTITY_ERRORS.CHANGED : 'forbidden',
+          });
+          return;
+        }
+        const freshControl = await r2ControlPlaneAccess(c, 'read');
+        if ('response' in freshControl) {
+          void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
+          write({ phase: R2_RELAY_PHASE.ERROR, error: 'forbidden' });
+          return;
+        }
+        if (canceled) {
+          void r2Request(access.config, 'DELETE', key).then((res) => res.body?.cancel()).catch(() => {});
+          return;
+        }
         // Include a signed disposition so cross-origin native/browser navigation saves, not renders, the file.
         const filename = String(result.filename || 'download');
-        const url = presignR2(access.config, 'GET', key, {
+        const url = presignR2(freshControl.config, 'GET', key, {
           'response-content-disposition': attachmentContentDisposition('attachment', filename),
         });
         write({ phase: R2_RELAY_PHASE.READY, url });

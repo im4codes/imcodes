@@ -1595,17 +1595,25 @@ export class GlobalTaskHub {
     for (const sub of this.clients.values()) {
       if (sub.ws.readyState === WebSocket.OPEN) out.add(sub.userId);
     }
+    for (const sub of this.docWsClients.values()) {
+      if (sub.ws.readyState === WebSocket.OPEN && sub.claims.userId) {
+        out.add(sub.claims.userId);
+      }
+    }
   }
 
   hasLiveUserSocket(userId: string): boolean {
     for (const sub of this.clients.values()) {
       if (sub.ws.readyState === WebSocket.OPEN && sub.userId === userId) return true;
     }
+    for (const sub of this.docWsClients.values()) {
+      if (sub.ws.readyState === WebSocket.OPEN && sub.claims.userId === userId) return true;
+    }
     return false;
   }
 
   /**
-   * Immediately close live Global Task Mode sockets belonging to disabled/inactive accounts.
+   * Immediately close live Global Task Mode and doc WS sockets belonging to disabled/inactive accounts.
    */
   closeInactiveUserSockets(inactiveUserIds: ReadonlySet<string>): number {
     if (inactiveUserIds.size === 0) return 0;
@@ -1617,11 +1625,17 @@ export class GlobalTaskHub {
       closed += 1;
       try { ws.close(1008, 'account_inactive'); } catch { /* ignore */ }
     }
+    for (const [ws, sub] of [...this.docWsClients]) {
+      if (!sub.claims.userId || !inactiveUserIds.has(sub.claims.userId)) continue;
+      this.docWsClients.delete(ws);
+      closed += 1;
+      try { ws.close(1008, 'account_inactive'); } catch { /* ignore */ }
+    }
     return closed;
   }
 
   /**
-   * Close Global Task Mode sockets minted before `userValidAfter.get(userId)` (e.g. password reset/change).
+   * Close Global Task Mode and authenticated doc WS sockets minted before `userValidAfter.get(userId)` (e.g. password reset/change).
    */
   closeBrowserSocketsForSessionReset(userValidAfter: ReadonlyMap<string, number>, reason = 'session_revoked'): number {
     if (userValidAfter.size === 0) return 0;
@@ -1632,6 +1646,21 @@ export class GlobalTaskHub {
       if (sub.sessionEpoch >= minValidAfter) continue;
       this.clearClientExpiryTimer(sub);
       this.clients.delete(ws);
+      closed += 1;
+      try { ws.close(4003, reason); } catch { /* ignore */ }
+    }
+    for (const [ws, sub] of [...this.docWsClients]) {
+      const userId = sub.claims.userId;
+      if (!userId) continue;
+      const minValidAfter = userValidAfter.get(userId);
+      if (minValidAfter === undefined || minValidAfter <= 0) continue;
+      const svaEpoch = typeof sub.claims.sva === 'number' ? sub.claims.sva : null;
+      const iatMs = typeof sub.claims.iat === 'number' ? sub.claims.iat * 1000 : null;
+      const isStale = svaEpoch !== null
+        ? svaEpoch < minValidAfter
+        : iatMs !== null && iatMs < minValidAfter;
+      if (!isStale) continue;
+      this.docWsClients.delete(ws);
       closed += 1;
       try { ws.close(4003, reason); } catch { /* ignore */ }
     }

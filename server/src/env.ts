@@ -122,6 +122,8 @@ export interface EnvConfig {
    * Required in production. If unset and NODE_ENV=development, all origins are allowed.
    * Example: https://imcodes.example.com */
   ALLOWED_ORIGINS?: string;
+  /** Optional comma-separated explicit browser origins allowed for doc-share relay callbacks (strictly decoupled from ALLOWED_ORIGINS). */
+  DOC_SHARE_RELAY_ORIGINS?: string;
 
   /** Comma-separated trusted proxy CIDRs for X-Forwarded-For IP extraction.
    * Example: 10.0.0.0/8,172.16.0.0/12 */
@@ -371,6 +373,7 @@ export function loadEnv(): EnvConfig {
     EMAIL_AUTH_ENABLED: process.env.EMAIL_AUTH_ENABLED,
     SERVER_URL: process.env.SERVER_URL ?? `http://localhost:${process.env.PORT ?? 19138}`,
     ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
+    DOC_SHARE_RELAY_ORIGINS: process.env.DOC_SHARE_RELAY_ORIGINS,
     TRUSTED_PROXIES: process.env.TRUSTED_PROXIES,
     REAL_IP_HEADER: process.env.REAL_IP_HEADER,
     ORIGINAL_HOST_HEADER: process.env.ORIGINAL_HOST_HEADER,

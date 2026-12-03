@@ -1678,7 +1678,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   }
 
   const outcome = await resolveAuthOutcome(c);
-  if (outcome.denied) {
+  if (outcome.identityChanged || outcome.denied) {
     return authFailureResponse(c, outcome);
   }
   const auth = outcome.auth;
@@ -3130,7 +3130,7 @@ onlyofficeRoutes.get('/onlyoffice/doc-state', async (c): Promise<Response> => {
   }
 
   const outcome = await resolveAuthOutcome(c);
-  if (outcome.denied) {
+  if (outcome.identityChanged || outcome.denied) {
     return authFailureResponse(c, outcome);
   }
   const auth = outcome.auth;
@@ -3270,7 +3270,7 @@ onlyofficeRoutes.post('/onlyoffice/doc-ws-ticket', async (c): Promise<Response> 
   }
 
   const outcome = await resolveAuthOutcome(c);
-  if (outcome.denied) {
+  if (outcome.identityChanged || outcome.denied) {
     return authFailureResponse(c, outcome);
   }
   const auth = outcome.auth;

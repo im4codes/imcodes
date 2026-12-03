@@ -18,7 +18,7 @@ import {
 } from '../db/queries.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword, verifyPassword } from '../security/crypto.js';
 import { checkAuthLockout, rateLimiter, recordAuthFailure } from '../security/lockout.js';
-import { authFailureResponse, DOC_COLLABORATOR_SCOPE_REFUSAL, requireAuth, resolveAuthOutcome, resolveServerWebSocketAccess } from '../security/authorization.js';
+import { authFailureResponse, DOC_COLLABORATOR_SCOPE_REFUSAL, hasChangedClientIdentity, requireAuth, resolveAuthOutcome, resolveServerWebSocketAccess, type ResolveAuthOptions } from '../security/authorization.js';
 import {
   buildDesktopSetupCallbackRedirectUrl,
   DESKTOP_SETUP_CALLBACK_QUERY_PARAM,
@@ -40,6 +40,7 @@ import {
   type AccountCookieSlot,
 } from './account-slots.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
 import { validatePasswordComplexity, USERNAME_REGEX } from '../../../shared/password-rules.js';
 import { EMAIL_AUTH_PURPOSE } from '../../../shared/email-auth.js';
@@ -92,7 +93,7 @@ authRoutes.use('/*', async (c, next): Promise<Response | void> => {
     path.includes('/github') ||
     path.includes('/google');
   if (!isDocCollabAllowedAuthPath) {
-    const resolution = await resolveAuthOutcome(c);
+    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
     if (resolution.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
       return authFailureResponse(c, resolution);
     }
@@ -108,7 +109,25 @@ authRoutes.use('/*', async (c, next): Promise<Response | void> => {
 // ── Shared auth helper ────────────────────────────────────────────────────
 // Resolves the authenticated user ID from cookie (browser) or Bearer token (API key / CLI).
 // Accepts any Hono Context with Bindings: Env — Variables generic is intentionally widened.
-type AnyAuthContext = { req: { header(name: string): string | undefined }; env: Env; get?: (key: string) => unknown };
+type AnyAuthContext = { req: { header(name: string): string | undefined }; env: Env; get?: (key: string) => unknown; json?: (data: unknown, status?: number) => Response };
+
+async function resolveAccountAuth(
+  c: AnyAuthContext,
+  options?: ResolveAuthOptions,
+): Promise<{ ok: true; userId: string } | { ok: false; response: Response }> {
+  // The ONE credential resolver (security/authorization.ts): login cookie / bearer JWT / API key, each followed by the account check, so a
+  // disabled or pending user holds no identity here either. A daemon server-token is not an account credential for these routes.
+  const h = c as unknown as Parameters<typeof resolveAuthOutcome>[0] & Pick<import('hono').Context, 'json'>;
+  const resolution = await resolveAuthOutcome(h, options);
+  if (resolution.identityChanged) {
+    return { ok: false, response: authFailureResponse(h, resolution) };
+  }
+  const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
+  if (!userId) {
+    return { ok: false, response: h.json({ error: 'unauthorized' }, 401) };
+  }
+  return { ok: true, userId };
+}
 
 type AuthAuditEntry = {
   userId?: string;
@@ -124,13 +143,6 @@ type AuthRequestMetadata = {
   appVersion: string;
   bundleVersion: string;
 };
-
-async function resolveUserId(c: AnyAuthContext): Promise<string | null> {
-  // The ONE credential resolver (security/authorization.ts): login cookie / bearer JWT / API key, each followed by the account check, so a
-  // disabled or pending user holds no identity here either. A daemon server-token is not an account credential for these routes.
-  const resolution = await resolveAuthOutcome(c as unknown as Parameters<typeof resolveAuthOutcome>[0]);
-  return resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
-}
 
 function toClientUser(
   user: Awaited<ReturnType<typeof getUserById>>,
@@ -299,6 +311,7 @@ authRoutes.post('/register', async (c) => {
 // NOTE: must be registered before /user/:id to avoid Hono matching id='me'
 authRoutes.get('/user/me', async (c) => {
   const resolution = await resolveAuthOutcome(c);
+  if (resolution.identityChanged) return authFailureResponse(c, resolution);
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) return c.json({ error: 'unauthorized' }, 401);
   const user = await getUserById(c.env.DB, userId);
@@ -321,8 +334,9 @@ authRoutes.get('/user/me', async (c) => {
 
 // GET /api/auth/user/:id — requires auth, only accessible for own user ID
 authRoutes.get('/user/:id', async (c) => {
-  const authedUserId = await resolveUserId(c);
-  if (!authedUserId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const authedUserId = authed.userId;
 
   const requestedId = c.req.param('id');
   if (authedUserId !== requestedId) return c.json({ error: 'forbidden' }, 403);
@@ -334,8 +348,9 @@ authRoutes.get('/user/:id', async (c) => {
 
 // POST /api/user/:id/rotate-key — generate new API key, 24-hour grace for old key
 authRoutes.post('/user/:id/rotate-key', async (c) => {
-  const authedUserId = await resolveUserId(c);
-  if (!authedUserId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const authedUserId = authed.userId;
 
   const userId = c.req.param('id');
   if (authedUserId !== userId) return c.json({ error: 'forbidden' }, 403);
@@ -366,8 +381,9 @@ authRoutes.post('/user/:id/rotate-key', async (c) => {
 
 // DELETE /api/user/:id/key — revoke all API keys immediately
 authRoutes.delete('/user/:id/key', async (c) => {
-  const authedUserId = await resolveUserId(c);
-  if (!authedUserId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const authedUserId = authed.userId;
 
   const userId = c.req.param('id');
   if (authedUserId !== userId) return c.json({ error: 'forbidden' }, 403);
@@ -390,8 +406,9 @@ authRoutes.delete('/user/:id/key', async (c) => {
 
 // POST /api/auth/user/me/keys — create a new API key for the authenticated user
 authRoutes.post('/user/me/keys', async (c) => {
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
   const label = typeof body.label === 'string' ? body.label : null;
@@ -414,8 +431,9 @@ authRoutes.post('/user/me/keys', async (c) => {
 
 // GET /api/auth/user/me/keys — list all API keys for the authenticated user (no raw key)
 authRoutes.get('/user/me/keys', async (c) => {
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const results = await c.env.DB.query<{ id: string; label: string | null; created_at: number; revoked_at: number | null }>(
     'SELECT id, label, created_at, revoked_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
@@ -435,7 +453,9 @@ authRoutes.get('/user/me/keys', async (c) => {
 // DELETE /api/auth/user/me/keys/:keyId — revoke a specific API key
 authRoutes.delete('/user/me/keys/:keyId', async (c) => {
   const keyId = c.req.param('keyId');
-  const userId = await resolveUserId(c);
+  const resolution = await resolveAuthOutcome(c);
+  if (resolution.identityChanged) return authFailureResponse(c, resolution);
+  const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) {
     // Allow an already-revoked/disabled key holder presenting the exact matching raw key + keyId
     // to confirm idempotently that this specific key is inactive on the server.
@@ -514,6 +534,7 @@ const wsTicketSchema = z.object({ serverId: z.string() });
 
 authRoutes.post('/ws-ticket', async (c) => {
   const resolution = await resolveAuthOutcome(c);
+  if (resolution.identityChanged) return authFailureResponse(c, resolution);
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) return c.json({ error: 'unauthorized' }, 401);
 
@@ -683,6 +704,9 @@ authRoutes.post('/refresh', async (c) => {
     logger.warn({ hashPrefix: tokenHash.slice(0, 8) }, '[refresh] token not found, already used, or expired');
     return c.json({ error: 'invalid_token' }, 401);
   }
+  if (hasChangedClientIdentity(c, peek.user_id)) {
+    return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  }
 
   // A valid refresh token is not a brute-force attempt. In particular, never
   // consult a shared IP bucket here: one user's password failures must not
@@ -788,8 +812,9 @@ authRoutes.post('/refresh', async (c) => {
 
 // DELETE /api/auth/user/me — permanently delete the authenticated user and all associated data
 authRoutes.delete('/user/me', async (c) => {
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'not_found' }, 404);
@@ -873,8 +898,9 @@ authRoutes.post('/email/send-code', async (c) => {
     if (requiresCookieCsrfCheck()) {
       return c.json({ error: 'csrf_rejected', reason: 'token_mismatch' }, 403);
     }
-    const authedUserId = await resolveUserId(c);
-    if (!authedUserId) return c.json({ error: 'unauthorized' }, 401);
+    const authed = await resolveAccountAuth(c);
+    if (!authed.ok) return authed.response;
+    const authedUserId = authed.userId;
 
     userId = authedUserId;
     if (purpose === EMAIL_AUTH_PURPOSE.PASSWORD_CHANGE) {
@@ -945,8 +971,9 @@ authRoutes.post('/email/bind', async (c) => {
   if (!isEmailAuthEnabled(c.env)) {
     return c.json({ error: AUTH_ERROR_CODES.EMAIL_AUTH_DISABLED }, 403);
   }
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const userLockout = await checkAuthLockout(c.env.DB, `user:${userId}`);
   if (userLockout.locked) {
@@ -1435,8 +1462,9 @@ const patchMeSchema = z.object({
 });
 
 authRoutes.patch('/user/me', async (c) => {
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const body = await c.req.json().catch(() => null);
   const parsed = patchMeSchema.safeParse(body);
@@ -1563,8 +1591,9 @@ const passwordChangeSchema = z.object({
 });
 
 authRoutes.post('/password/change', async (c) => {
-  const userId = await resolveUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const userLockout = await checkAuthLockout(c.env.DB, `user:${userId}`);
   if (userLockout.locked) {
@@ -1794,11 +1823,16 @@ async function revokeVerifiedSlotFamiliesTx(
 
 // POST /api/auth/logout — clear session cookies + invalidate refresh tokens (single account by default, or all)
 authRoutes.post('/logout', async (c) => {
-  const activeUserId = await resolveUserId(c);
   const rawBody = await c.req.json().catch(() => undefined);
   const parsedBody = logoutSchema.safeParse(rawBody);
   const logoutAll = parsedBody.success && parsedBody.data?.all === true;
   const targetUserId = parsedBody.success ? parsedBody.data?.userId : undefined;
+  const allowChangedClientIdentity = Boolean(logoutAll || targetUserId);
+  const authResolution = await resolveAuthOutcome(c, { allowChangedClientIdentity });
+  if (!allowChangedClientIdentity && authResolution.identityChanged) {
+    return authFailureResponse(c, authResolution);
+  }
+  const activeUserId = authResolution.auth && !authResolution.auth.serverId ? authResolution.auth.userId : null;
   const isSecure = isSecureCookieRequest(c);
   const existingSlots = parseAccountSlotsCookie(getCookie(c, COOKIE_ACCOUNTS));
   const cookieRefresh = getCookie(c, 'rcc_refresh');
@@ -1822,6 +1856,22 @@ authRoutes.post('/logout', async (c) => {
     }
     const remaining = removeAccountSlotCookie(c, targetUserId, isSecure);
     return c.json({ ok: true, remainingAccounts: remaining.length });
+  }
+
+  // Verify ordinary single-account refresh ownership BEFORE revoking or deleting cookies
+  // so a stale-tab logout cannot revoke another active account's browser session.
+  let cookieRefreshUserId: string | null = null;
+  if (!logoutAll && !activeUserId && cookieRefresh) {
+    const row = await c.env.DB.queryOne<{ user_id: string }>(
+      'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
+      [sha256Hex(cookieRefresh), Date.now()],
+    );
+    if (row) {
+      if (!allowChangedClientIdentity && hasChangedClientIdentity(c, row.user_id)) {
+        return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+      }
+      cookieRefreshUserId = row.user_id;
+    }
   }
 
   // The access JWT remains cryptographically valid after its cookie is removed.
@@ -1852,14 +1902,7 @@ authRoutes.post('/logout', async (c) => {
   }
 
   // Single-account logout: determine current account safely via active JWT or verified refresh token
-  let loggedOutUserId = activeUserId;
-  if (!loggedOutUserId && cookieRefresh) {
-    const row = await c.env.DB.queryOne<{ user_id: string }>(
-      'SELECT user_id FROM refresh_tokens WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2',
-      [sha256Hex(cookieRefresh), Date.now()],
-    );
-    if (row) loggedOutUserId = row.user_id;
-  }
+  const loggedOutUserId = activeUserId ?? cookieRefreshUserId;
 
   if (cookieRefresh) {
     await revokeVerifiedSlotFamiliesTx(c.env.DB, [{ expectedUserId: loggedOutUserId, token: cookieRefresh }]);
@@ -1892,7 +1935,8 @@ authRoutes.post('/logout', async (c) => {
 authRoutes.get('/accounts', async (c) => {
   const db = c.env.DB;
   const isSecure = isSecureCookieRequest(c);
-  const activeUserId = await resolveUserId(c);
+  const activeRes = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
+  const activeUserId = activeRes.auth && !activeRes.auth.serverId ? activeRes.auth.userId : null;
   const rawAccountsCookie = getCookie(c, COOKIE_ACCOUNTS);
   let slots = parseAccountSlotsCookie(rawAccountsCookie);
   const now = Date.now();
@@ -2151,10 +2195,7 @@ authRoutes.post('/switch-account', async (c) => {
 
 const DOC_SHARE_RELAY_CALLBACK_PATH = '/api/doc-shares/auth-relay/callback';
 
-function isAllowedDocRelayOrigin(
-  env: { SERVER_URL: string; ALLOWED_ORIGINS?: string },
-  rawOrigin: string,
-): string | null {
+function parseExactHttpOrigin(rawOrigin: string): string | null {
   const trimmed = rawOrigin.trim().replace(/\/$/, '');
   if (!trimmed) return null;
   let parsed: URL;
@@ -2164,17 +2205,34 @@ function isAllowedDocRelayOrigin(
     return null;
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  if (parsed.origin !== trimmed) return null;
+  if (parsed.origin === 'null' || parsed.origin !== trimmed) return null;
+  return parsed.origin;
+}
 
-  const configured = (env.ALLOWED_ORIGINS ?? '')
-    .split(',')
-    .map((s) => s.trim().replace(/\/$/, ''))
-    .filter(Boolean);
-  if (configured.length > 0) {
-    const allowed = new Set([env.SERVER_URL.replace(/\/$/, ''), ...configured]);
-    if (!allowed.has(trimmed)) return null;
+function isAllowedDocRelayOrigin(
+  env: { SERVER_URL: string; DOC_SHARE_RELAY_ORIGINS?: string },
+  rawOrigin: string,
+): string | null {
+  const targetOrigin = parseExactHttpOrigin(rawOrigin);
+  if (!targetOrigin) return null;
+
+  let canonicalServerOrigin: string | null = null;
+  try {
+    const serverUrl = new URL((env.SERVER_URL ?? '').trim());
+    if ((serverUrl.protocol === 'http:' || serverUrl.protocol === 'https:') && serverUrl.origin !== 'null') {
+      canonicalServerOrigin = serverUrl.origin;
+    }
+  } catch {
+    canonicalServerOrigin = null;
   }
-  return trimmed;
+  if (!canonicalServerOrigin) return null;
+
+  const allowed = new Set<string>([canonicalServerOrigin]);
+  for (const entry of (env.DOC_SHARE_RELAY_ORIGINS ?? '').split(',')) {
+    const parsed = parseExactHttpOrigin(entry);
+    if (parsed) allowed.add(parsed);
+  }
+  return allowed.has(targetOrigin) ? targetOrigin : null;
 }
 
 async function handleCentralDocRelayStart(

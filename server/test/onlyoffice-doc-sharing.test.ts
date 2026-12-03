@@ -1436,6 +1436,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       makeEnv(centralStore.db, {
         JWT_SIGNING_KEY: CENTRAL_JWT_KEY,
         SERVER_URL: 'https://app.im.codes',
+        DOC_SHARE_RELAY_ORIGINS: 'https://im.example.com',
         GOOGLE_CLIENT_ID: 'central-google-client-id',
         GOOGLE_CLIENT_SECRET: 'central-google-client-secret',
         GITHUB_CLIENT_ID: 'central-github-client-id',

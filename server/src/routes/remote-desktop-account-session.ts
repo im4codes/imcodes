@@ -1,7 +1,8 @@
 import type { Context } from 'hono';
 import type { Env } from '../env.js';
 import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
-import { resolveBearerOutcome } from '../security/authorization.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { hasChangedClientIdentity, resolveBearerOutcome } from '../security/authorization.js';
 import {
   createBearerAccountSession,
   nativeShellIssuer,
@@ -30,6 +31,9 @@ export async function resolveRemoteDesktopAccountSessionOutcome(
       Date.now(),
       (code) => { denied = code; },
     );
+    if (session && hasChangedClientIdentity(c, session.userId)) {
+      return { session: null, identityChanged: true };
+    }
     return session ? { session } : { session: null, ...(denied ? { denied } : {}) };
   }
 
@@ -40,10 +44,16 @@ export async function resolveRemoteDesktopAccountSessionOutcome(
     Date.now(),
     (code) => { denied = code; },
   );
-  if (signedShell) return { session: signedShell };
+  if (signedShell) {
+    if (hasChangedClientIdentity(c, signedShell.userId)) {
+      return { session: null, identityChanged: true };
+    }
+    return { session: signedShell };
+  }
   if (denied) return { session: null, denied };
 
   const bearerOutcome = await resolveBearerOutcome(c);
+  if (bearerOutcome.identityChanged) return { session: null, identityChanged: true };
   if (bearerOutcome.denied) return { session: null, denied: bearerOutcome.denied };
   const bearer = bearerOutcome.auth;
   if (!bearer || bearer.nodeRole) return { session: null };
@@ -87,6 +97,12 @@ export async function requireRemoteDesktopAccountSession(
   },
 ): Promise<{ ok: true; session: AccountSession } | { ok: false; response: Response }> {
   const outcome = await resolveRemoteDesktopAccountSessionOutcome(c);
+  if (outcome.identityChanged) {
+    return {
+      ok: false,
+      response: c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409),
+    };
+  }
   if (outcome.denied === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED) {
     return {
       ok: false,

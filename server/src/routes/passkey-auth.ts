@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { resolveAuthOutcome } from '../security/authorization.js';
+import { authFailureResponse, hasChangedClientIdentity, resolveAuthOutcome } from '../security/authorization.js';
 import { Hono } from 'hono';
-import { setCookie } from 'hono/cookie';
+import { getCookie, setCookie } from 'hono/cookie';
 import type { Context } from 'hono';
 import {
   generateRegistrationOptions,
@@ -11,11 +11,13 @@ import {
 } from '@simplewebauthn/server';
 import type { Env } from '../env.js';
 import { createUser, getUserById, getUserByUsername, withTransaction } from '../db/queries.js';
-import { randomHex, sha256Hex, signJwt, hashPassword } from '../security/crypto.js';
+import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword } from '../security/crypto.js';
 import { alignedSessionIssuedAt, evaluateUserAccess } from '../security/user-status.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
+import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
+import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 import {
   buildDesktopPasskeyCallbackRedirectUrl,
   decodeDesktopPasskeyExchangeToken,
@@ -59,10 +61,19 @@ function getRpInfo(c: Context<HonoEnv>): { rpId: string; origin: string } {
   return resolveWebAuthnRpInfo(c);
 }
 
-async function resolveAuthedUserId(c: Context<HonoEnv>): Promise<string | null> {
+async function resolveAuthedUser(
+  c: Context<HonoEnv>,
+): Promise<{ ok: true; userId: string } | { ok: false; identityChanged: boolean; response: Response }> {
   // The ONE credential resolver (security/authorization.ts). It used to accept a login of a DISABLED user here (no status check at all).
   const resolution = await resolveAuthOutcome(c);
-  return resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
+  if (resolution.identityChanged) {
+    return { ok: false, identityChanged: true, response: authFailureResponse(c, resolution) };
+  }
+  const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
+  if (!userId) {
+    return { ok: false, identityChanged: false, response: c.json({ error: 'unauthorized' }, 401) };
+  }
+  return { ok: true, userId };
 }
 
 function setSessionCookies(c: Context<HonoEnv>, userId: string, accessToken: string, refreshToken: string): void {
@@ -351,7 +362,15 @@ passkeyRoutes.post('/register/begin', async (c) => {
   // an unrelated signed-in web session. `newAccount: true` ensures we create a fresh user
   // instead of silently adding a credential to whatever account happens to be signed in there.
   const forceNewAccount = parsed.data?.newAccount === true;
-  const existingUserId = forceNewAccount ? null : await resolveAuthedUserId(c);
+  let existingUserId: string | null = null;
+  if (!forceNewAccount) {
+    const authed = await resolveAuthedUser(c);
+    if (!authed.ok) {
+      if (authed.identityChanged) return authed.response;
+    } else {
+      existingUserId = authed.userId;
+    }
+  }
 
   // Check if registration is enabled (skip for existing users adding a new passkey)
   if (!existingUserId) {
@@ -411,8 +430,9 @@ passkeyRoutes.post('/register/begin', async (c) => {
 
 // ── POST /api/auth/passkey/verify/begin ───────────────────────────────────
 passkeyRoutes.post('/verify/begin', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'user_not_found' }, 404);
   if (user.status !== 'active') {
@@ -516,6 +536,20 @@ passkeyRoutes.post('/register/complete', async (c) => {
     if (user.status !== 'active') {
       return failRegister(403, user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
     }
+    if (hasChangedClientIdentity(c, userId)) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    const currentOutcome = await resolveAuthOutcome(c);
+    if (currentOutcome.identityChanged || (currentOutcome.auth && currentOutcome.auth.userId !== userId)) {
+      return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+    }
+    const sessionCookie = getCookie(c, COOKIE_SESSION);
+    if (sessionCookie && c.env.JWT_SIGNING_KEY) {
+      const cookiePayload = verifyJwt(sessionCookie, c.env.JWT_SIGNING_KEY);
+      if (isAccountSessionJwt(cookiePayload) && typeof cookiePayload.sub === 'string' && cookiePayload.sub !== userId) {
+        return failRegister(409, AUTH_IDENTITY_ERRORS.CHANGED);
+      }
+    }
   }
 
   const now = Date.now();
@@ -546,6 +580,12 @@ passkeyRoutes.post('/register/complete', async (c) => {
   }
   if (validatedCallback?.kind === 'mobile') {
     return issueNativeAuthRedirect(c, userId, validatedCallback.href, { keyLabel: 'mobile-app' });
+  }
+
+  // Adding a passkey to an existing authenticated account must not overwrite
+  // browser cookies (or clobber another tab's active account).
+  if (pending.userId) {
+    return c.json({ ok: true, userId });
   }
 
   const sessionRes = await issueBrowserSessionForUser(c, userId);
@@ -780,8 +820,9 @@ const passwordSetupSchema = z.object({
 });
 
 passkeyRoutes.post('/password/setup', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
 
   const rawNativeCallback = c.req.query('native_callback');
   const nativeCallback = validateNativeCallbackUrl(rawNativeCallback);
@@ -914,8 +955,9 @@ passkeyRoutes.post('/password/setup', async (c) => {
 
 // ── GET /api/auth/passkey/credentials ─────────────────────────────────────
 passkeyRoutes.get('/credentials', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'user_not_found' }, 404);
   if (user.status !== 'active') {
@@ -1218,8 +1260,9 @@ run('auto');
 
 // ── DELETE /api/auth/passkey/credentials/:credId ──────────────────────────
 passkeyRoutes.delete('/credentials/:credId', async (c) => {
-  const userId = await resolveAuthedUserId(c);
-  if (!userId) return c.json({ error: 'unauthorized' }, 401);
+  const authed = await resolveAuthedUser(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
   const user = await getUserById(c.env.DB, userId);
   if (!user) return c.json({ error: 'user_not_found' }, 404);
   if (user.status !== 'active') {

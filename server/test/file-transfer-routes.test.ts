@@ -59,6 +59,16 @@ vi.mock('../src/security/authorization.js', () => ({
     }
     return next();
   },
+  resolveAuthOutcomeFresh: async (c: { req: { header: (name: string) => string | undefined } }) => {
+    if (!c.req.header('Authorization')) return { auth: null };
+    return {
+      auth: {
+        userId: 'user-1',
+        role: 'owner',
+        ...(c.req.header('X-Server-Id') ? { nodeRole: 'full', serverId: c.req.header('X-Server-Id')! } : {}),
+      },
+    };
+  },
   resolveServerRole: vi.fn().mockResolvedValue('owner'),
 }));
 

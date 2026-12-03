@@ -408,7 +408,7 @@ documentSharingRoutes.post('/doc-shares/external/:token/verify', async (c): Prom
   }
 
   const authOutcome = await resolveAuthOutcome(c);
-  if (authOutcome.denied) {
+  if (authOutcome.identityChanged || authOutcome.denied) {
     return authFailureResponse(c, authOutcome);
   }
   const auth = authOutcome.auth;
@@ -479,7 +479,7 @@ documentSharingRoutes.get('/doc-shares/external/:token/browse', async (c): Promi
   }
 
   const authOutcome = await resolveAuthOutcome(c);
-  if (authOutcome.denied) {
+  if (authOutcome.identityChanged || authOutcome.denied) {
     return authFailureResponse(c, authOutcome);
   }
   const auth = authOutcome.auth;
@@ -917,7 +917,7 @@ documentSharingRoutes.post('/doc-shares/magic-invite/:token/redeem', async (c): 
   const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : '';
   const accessCode = typeof body.accessCode === 'string' ? body.accessCode : null;
   const authOutcome = await resolveAuthOutcome(c);
-  if (authOutcome.denied) {
+  if (authOutcome.identityChanged || authOutcome.denied) {
     return authFailureResponse(c, authOutcome);
   }
   const auth = authOutcome.auth;
@@ -967,7 +967,7 @@ documentSharingRoutes.get('/server/:id/doc-shares/browse', async (c): Promise<Re
   }
 
   const authOutcome = await resolveAuthOutcome(c);
-  if (authOutcome.denied) {
+  if (authOutcome.identityChanged || authOutcome.denied) {
     return authFailureResponse(c, authOutcome);
   }
   const auth = authOutcome.auth;
@@ -1088,7 +1088,7 @@ documentSharingRoutes.post('/server/:id/doc-shares/create-item', async (c): Prom
   }
 
   const authOutcome = await resolveAuthOutcome(c);
-  if (authOutcome.denied) {
+  if (authOutcome.identityChanged || authOutcome.denied) {
     return authFailureResponse(c, authOutcome);
   }
   const auth = authOutcome.auth;

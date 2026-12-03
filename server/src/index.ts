@@ -1115,7 +1115,7 @@ async function authenticateUserWsTicketUpgrade(
   url: URL,
   env: Env,
   expectedTicketType: string,
-): Promise<{ userId: string; sessionsValidAfter: number } | null> {
+): Promise<{ userId: string; sessionsValidAfter: number; authKind: 'api_key' | 'browser_session' } | null> {
   const origin = req.headers['origin'] ?? '';
   if (!validateOrigin(origin, env)) {
     socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -1164,7 +1164,11 @@ async function authenticateUserWsTicketUpgrade(
     socket.destroy();
     return null;
   }
-  return { userId: payload.sub, sessionsValidAfter };
+  return {
+    userId: payload.sub,
+    sessionsValidAfter,
+    authKind: payload.authKind === 'api_key' ? 'api_key' : 'browser_session',
+  };
 }
 
 export function setupWebSocketUpgrade(server: import('node:http').Server, env: Env) {
@@ -1244,7 +1248,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       const wsAuth = await authenticateUserWsTicketUpgrade(req, socket, url, env, REMOTE_VOICE_WS_TICKET_TYPE);
       if (!wsAuth) return;
       wss.handleUpgrade(req, socket, head, (ws) => {
-        remoteVoiceHub.handleConnection(ws, wsAuth.userId, env.DB, env, wsAuth.sessionsValidAfter);
+        remoteVoiceHub.handleConnection(ws, wsAuth.userId, env.DB, env, wsAuth.sessionsValidAfter, wsAuth.authKind);
       });
       return;
     }

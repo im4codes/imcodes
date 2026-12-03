@@ -52,12 +52,23 @@ export interface AuthContext {
  * sessions ended) -- why it was refused. A credential that is simply unknown or invalid is `{ auth: null }` with no reason: saying
  * "disabled" would confirm to a stranger that the credential was once real.
  */
+export interface ResolveAuthOptions {
+  /**
+   * Opt out of default `X-IMCodes-Expected-User-Id` enforcement only on explicit
+   * multi-account discovery, switch, login, registration, and explicit slot/all logout endpoints.
+   */
+  allowChangedClientIdentity?: boolean;
+}
+
 export type AuthResolution =
-  | { auth: AuthContext; denied?: undefined; passwordMustChangeAuth?: undefined }
-  | { auth: null; denied?: AuthErrorCode; passwordMustChangeAuth?: AuthContext };
+  | { auth: AuthContext; denied?: undefined; identityChanged?: undefined; passwordMustChangeAuth?: undefined }
+  | { auth: null; denied?: AuthErrorCode; identityChanged?: boolean; passwordMustChangeAuth?: AuthContext };
 
 /** The response a middleware sends for a refused resolution. */
 export function authFailureResponse(c: Pick<Context, 'json'>, resolution: AuthResolution): Response {
+  if (resolution.identityChanged) {
+    return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  }
   return resolution.denied
     ? c.json({ error: resolution.denied }, 403)
     : c.json({ error: 'unauthorized' }, 401);
@@ -131,7 +142,7 @@ async function computeAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 'req' | 'e
   // outcome (prevents bogus-Bearer CSRF bypass and credential-downgrade smuggling).
   const authHeader = c.req.header('Authorization');
   if (authHeader && authHeader.trim().length > 0) {
-    return resolveBearerOutcome(c);
+    return computeBearerOutcome(c);
   }
 
   // Try HttpOnly session cookie (browser sessions)
@@ -146,7 +157,24 @@ async function computeAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 'req' | 'e
   return { auth: null };
 }
 
-export async function resolveAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>): Promise<AuthResolution> {
+function applyChangedClientIdentity(
+  c: Pick<Context<{ Bindings: Env }>, 'req'>,
+  resolution: AuthResolution,
+  options?: ResolveAuthOptions,
+): AuthResolution {
+  if (options?.allowChangedClientIdentity) return resolution;
+  const resolvedUserId = resolution.auth?.userId ?? resolution.passwordMustChangeAuth?.userId;
+  if (!resolvedUserId) return resolution;
+  if (hasChangedClientIdentity(c, resolvedUserId)) {
+    return { auth: null, identityChanged: true };
+  }
+  return resolution;
+}
+
+export async function resolveAuthOutcome(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthResolution> {
   const rawReq = (c.req as { raw?: unknown }).raw;
   const cacheKey: object = rawReq && typeof rawReq === 'object' ? rawReq : (c as object);
   const cookieHeader = c.req.header('Cookie') ?? '';
@@ -168,9 +196,11 @@ export async function resolveAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 're
     && cached.db === db
     && cached.signingKey === signingKey
   ) {
-    return cached.promise;
+    return applyChangedClientIdentity(c, await cached.promise, options);
   }
 
+  // Cache only credential resolution, never the identity-mismatch check, so an
+  // opt-out pre-middleware never poisons or masks downstream enforcement.
   const promise = computeAuthOutcome(c);
   authOutcomeRequestCache.set(cacheKey, {
     cookieHeader,
@@ -182,17 +212,21 @@ export async function resolveAuthOutcome(c: Pick<Context<{ Bindings: Env }>, 're
     signingKey,
     promise,
   });
-  return promise;
+  return applyChangedClientIdentity(c, await promise, options);
 }
 
 export async function resolveAuthOutcomeFresh(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
 ): Promise<AuthResolution> {
-  return computeAuthOutcome(c);
+  return applyChangedClientIdentity(c, await computeAuthOutcome(c), options);
 }
 
-export async function resolveAuth(c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>): Promise<AuthContext | null> {
-  return (await resolveAuthOutcome(c)).auth;
+export async function resolveAuth(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthContext | null> {
+  return (await resolveAuthOutcome(c, options)).auth;
 }
 
 async function resolveLoginTokenUser(
@@ -234,11 +268,19 @@ async function resolveLoginTokenUser(
  */
 export async function resolveBearerAuth(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
 ): Promise<AuthContext | null> {
-  return (await resolveBearerOutcome(c)).auth;
+  return (await resolveBearerOutcome(c, options)).auth;
 }
 
 export async function resolveBearerOutcome(
+  c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
+  options?: ResolveAuthOptions,
+): Promise<AuthResolution> {
+  return applyChangedClientIdentity(c, await computeBearerOutcome(c), options);
+}
+
+async function computeBearerOutcome(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
 ): Promise<AuthResolution> {
   const authHeader = c.req.header('Authorization');
@@ -339,13 +381,12 @@ export function getCookieFromHeader(cookieHeader: string | undefined, name: stri
  * The header remains optional here for non-browser/legacy API clients. Routes
  * that mint durable credentials may additionally require it.
  */
-function rejectChangedClientIdentity(
-  c: Context<{ Bindings: Env }>,
+export function hasChangedClientIdentity(
+  c: Pick<Context, 'req'>,
   authenticatedUserId: string,
-): Response | null {
+): boolean {
   const expectedUserId = c.req.header(EXPECTED_USER_ID_HEADER)?.trim();
-  if (!expectedUserId || expectedUserId === authenticatedUserId) return null;
-  return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  return Boolean(expectedUserId && expectedUserId !== authenticatedUserId);
 }
 
 // ── Permission matrix ─────────────────────────────────────────────────────────
@@ -389,11 +430,15 @@ export interface RequireAuthOptions {
    * Allow a user with `password_must_change = true` to access this route even when not on the global auth allowlist.
    */
   allowPasswordMustChange?: boolean;
+  /**
+   * Opt out of default `X-IMCodes-Expected-User-Id` enforcement only for explicit multi-account routes.
+   */
+  allowChangedClientIdentity?: boolean;
 }
 
 export function requireAuth(options: RequireAuthOptions = {}) {
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
-    const resolution = await resolveAuthOutcome(c);
+    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
     const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
     if (!auth) return authFailureResponse(c, resolution);
     if (options.refuseDaemonCredential && auth.serverId) {
@@ -402,8 +447,6 @@ export function requireAuth(options: RequireAuthOptions = {}) {
     if (auth.scope === 'doc_collaborator' && !options.allowDocCollaborator) {
       return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
     }
-    const identityMismatch = rejectChangedClientIdentity(c, auth.userId);
-    if (identityMismatch) return identityMismatch;
     // Global default-deny: a controlled-node credential may ONLY reach the WS
     // presence/heartbeat + MACHINE_EXEC_RESULT surface, never a normal REST API (10.2).
     if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
@@ -430,7 +473,7 @@ export function requireRole(minRole: Role, options: RequireAuthOptions = {}) {
     : 'read';
 
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
-    const resolution = await resolveAuthOutcome(c);
+    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
     const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
     if (!auth) return authFailureResponse(c, resolution);
     if (options.refuseDaemonCredential && auth.serverId) {
@@ -439,8 +482,6 @@ export function requireRole(minRole: Role, options: RequireAuthOptions = {}) {
     if (auth.scope === 'doc_collaborator' && !options.allowDocCollaborator) {
       return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
     }
-    const identityMismatch = rejectChangedClientIdentity(c, auth.userId);
-    if (identityMismatch) return identityMismatch;
     if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
       return c.json({ error: 'forbidden', reason: NODE_ROLE_REFUSAL.CONTROLLED_NODE }, 403);
     }
@@ -486,7 +527,7 @@ export function requireTeamRole(
   options: RequireAuthOptions = {},
 ) {
   return async (c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> => {
-    const resolution = await resolveAuthOutcome(c);
+    const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
     const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
     if (!auth) return authFailureResponse(c, resolution);
     if (options.refuseDaemonCredential && auth.serverId) {
@@ -495,8 +536,6 @@ export function requireTeamRole(
     if (auth.scope === 'doc_collaborator') {
       return c.json({ error: 'forbidden', reason: DOC_COLLABORATOR_SCOPE_REFUSAL }, 403);
     }
-    const identityMismatch = rejectChangedClientIdentity(c, auth.userId);
-    if (identityMismatch) return identityMismatch;
     if (auth.nodeRole === NODE_ROLE.CONTROLLED) {
       return c.json({ error: 'forbidden', reason: NODE_ROLE_REFUSAL.CONTROLLED_NODE }, 403);
     }

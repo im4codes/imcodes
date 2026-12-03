@@ -246,6 +246,7 @@ export class RemoteVoiceHub {
 
   private readonly userSockets = new Map<string, Set<WebSocket>>();
   private readonly socketSessionEpochs = new Map<WebSocket, number>();
+  private readonly socketAuthKinds = new Map<WebSocket, 'api_key' | 'browser_session'>();
   private readonly socketProviderKeys = new Map<WebSocket, { userId: string; deviceId: string }>();
   private readonly providers = new Map<string, Map<string, ProviderConnection>>();
   private readonly sessions = new Map<string, ActiveVoiceSession>();
@@ -610,7 +611,7 @@ export class RemoteVoiceHub {
       const sockets = this.userSockets.get(userId);
       if (!sockets) continue;
       for (const ws of [...sockets]) {
-        if (this.socketProviderKeys.has(ws)) continue;
+        if (this.socketAuthKinds.get(ws) === 'api_key') continue;
         const socketEpoch = this.socketSessionEpochs.get(ws) ?? 0;
         if (socketEpoch >= minValidAfter) continue;
         this.teardownSocket(ws, userId, REMOTE_VOICE_ERROR_CODES.UNAUTHORIZED);
@@ -653,6 +654,8 @@ export class RemoteVoiceHub {
       }
     }
     this.userSockets.clear();
+    this.socketSessionEpochs.clear();
+    this.socketAuthKinds.clear();
     this.providers.clear();
     this.socketProviderKeys.clear();
     this.sessions.clear();
@@ -663,7 +666,14 @@ export class RemoteVoiceHub {
     this.db = undefined;
   }
 
-  handleConnection(ws: WebSocket, userId: string, db?: Database, env?: ServerAsrEnvInput, sessionEpoch = 0): void {
+  handleConnection(
+    ws: WebSocket,
+    userId: string,
+    db?: Database,
+    env?: ServerAsrEnvInput,
+    sessionEpoch = 0,
+    authKind: 'api_key' | 'browser_session' = 'browser_session',
+  ): void {
     if (db) {
       this.db = db;
     }
@@ -678,6 +688,7 @@ export class RemoteVoiceHub {
       }
     }
     this.socketSessionEpochs.set(ws, sessionEpoch);
+    this.socketAuthKinds.set(ws, authKind);
     let sockets = this.userSockets.get(userId);
     if (!sockets) {
       sockets = new Set<WebSocket>();
@@ -1351,6 +1362,7 @@ export class RemoteVoiceHub {
 
   private teardownSocket(ws: WebSocket, userId: string, disconnectErrorCode: RemoteVoiceErrorCode): void {
     this.socketSessionEpochs.delete(ws);
+    this.socketAuthKinds.delete(ws);
     const sockets = this.userSockets.get(userId);
     if (sockets) {
       sockets.delete(ws);
