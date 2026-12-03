@@ -6936,13 +6936,13 @@ html.native-ios-mac .chat-dl-btn {
 .controlled-node-quick-groups {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 8px;
-  padding: 10px 12px 2px;
+  gap: 5px;
+  padding: 8px 10px 2px;
 }
 
 .controlled-node-quick-groups .controlled-nodes-team-chip {
-  min-height: 26px;
-  padding: 3px 9px;
+  min-height: 24px;
+  padding: 2px 7px;
   font-size: 11px;
 }
 
@@ -6961,72 +6961,81 @@ html.native-ios-mac .chat-dl-btn {
 .controlled-nodes-group-filter {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 8px;
+  gap: 5px 6px;
   padding-top: 4px;
   margin-bottom: 10px;
 }
 
 .controls-machine-group-filter {
-  gap: 6px 8px;
-  padding: 8px 12px 4px;
-  margin-bottom: 4px;
+  gap: 5px;
+  padding: 4px 6px;
+  margin-bottom: 2px;
 }
 
 .controls-machine-group-filter .controlled-nodes-team-chip {
-  min-height: 26px;
-  padding: 3px 9px;
+  min-height: 24px;
+  padding: 2px 7px;
   font-size: 11px;
 }
 
-.controlled-nodes-team-switch { display: flex; flex-wrap: wrap; gap: 6px; }
+.controlled-nodes-team-switch { display: flex; flex-wrap: wrap; gap: 5px; }
 
 .controlled-nodes-team-chip {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 4px 10px;
-  border: 1px solid rgba(125, 211, 252, 0.18);
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.58);
+  gap: 5px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 6px;
+  background: rgba(30, 41, 59, 0.52);
   color: #94a3b8;
-  font: 650 11.5px/1.3 var(--imcodes-app-font-family);
+  font: 500 11.5px/1.25 var(--imcodes-app-font-family);
+  white-space: nowrap;
   cursor: pointer;
   transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
 }
 
 .controlled-nodes-team-chip:hover {
-  border-color: rgba(103, 232, 249, 0.36);
-  color: #e0f2fe;
+  border-color: rgba(56, 189, 248, 0.36);
+  background: rgba(30, 41, 59, 0.78);
+  color: #e2e8f0;
+}
+
+.controlled-nodes-team-chip:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.5);
+  outline-offset: 1px;
 }
 
 .controlled-nodes-team-chip.is-active {
-  border-color: rgba(34, 211, 238, 0.52);
-  background: rgba(8, 145, 178, 0.22);
-  color: #cffafe;
+  border-color: rgba(56, 189, 248, 0.56);
+  background: rgba(14, 116, 144, 0.24);
+  color: #e0f2fe;
 }
 
 .controlled-nodes-team-chip-count {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
+  min-width: 0;
+  height: auto;
+  padding: 1px 5px;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 999px;
-  background: rgba(148, 163, 184, 0.16);
-  color: #cbd5e1;
-  font: 700 10px/1 var(--imcodes-app-font-family);
+  flex-shrink: 0;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  font: 600 10px/1.2 var(--imcodes-app-font-family);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
   pointer-events: none;
 }
 
 .controlled-nodes-team-chip.is-active .controlled-nodes-team-chip-count {
-  background: rgba(34, 211, 238, 0.26);
-  color: #ecfeff;
+  background: rgba(56, 189, 248, 0.18);
+  color: #bae6fd;
 }
 
 .controlled-nodes-filter-bar {
@@ -7816,7 +7825,7 @@ html.native-ios-mac .chat-dl-btn {
   .controlled-nodes-machines-actions > .controlled-nodes-refresh { flex: 0 0 auto; padding-inline: 8px; }
   .controlled-nodes-panel .controlled-nodes-group-filter {
     flex-wrap: nowrap;
-    gap: 6px;
+    gap: 5px;
     padding-top: 0;
     margin-bottom: 7px;
     overflow-x: auto;
@@ -7827,8 +7836,8 @@ html.native-ios-mac .chat-dl-btn {
   .controlled-nodes-panel .controlled-nodes-group-filter::-webkit-scrollbar { display: none; }
   .controlled-nodes-panel .controlled-nodes-group-filter .controlled-nodes-team-chip {
     flex: 0 0 auto;
-    min-height: 26px;
-    padding: 3px 9px;
+    min-height: 25px;
+    padding: 2px 8px;
     font-size: 11px;
     white-space: nowrap;
   }

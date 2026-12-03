@@ -2511,4 +2511,43 @@ describe('styles.css regression contracts', () => {
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
     expect(mobileBlocks).toMatch(/\.controlled-nodes-auto-group-select,\s*\.controlled-nodes-auto-group-status\s*\{[^}]*flex:\s*1 1 100%[^}]*width:\s*100%/);
   });
+
+  it('styles machine group filter chips as compact 6px-radius tags with subtle numeric badges and flush alignment', () => {
+    const chipRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(chipRule).toMatch(/border-radius:\s*6px/);
+    expect(chipRule).not.toMatch(/border-radius:\s*999px/);
+    expect(chipRule).toMatch(/min-height:\s*26px/);
+    expect(chipRule).toMatch(/white-space:\s*nowrap/);
+
+    const activeChipRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip\.is-active\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(activeChipRule).toMatch(/border-color:\s*rgba\(56,\s*189,\s*248,\s*0\.56\)/);
+    expect(activeChipRule).toMatch(/background:\s*rgba\(14,\s*116,\s*144,\s*0\.24\)/);
+
+    const focusRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip:focus-visible\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(focusRule).toMatch(/outline:\s*2px solid rgba\(56,\s*189,\s*248,\s*0\.5\)/);
+
+    const countRule = cssWithoutComments.match(/^\.controlled-nodes-team-chip-count\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(countRule).toMatch(/border-radius:\s*4px/);
+    expect(countRule).not.toMatch(/border-radius:\s*999px/);
+    expect(countRule).toMatch(/height:\s*auto/);
+    expect(countRule).toMatch(/min-width:\s*0/);
+    expect(countRule).toMatch(/padding:\s*1px 5px/);
+    expect(countRule).toMatch(/font-variant-numeric:\s*tabular-nums/);
+
+    const menuFilterRule = cssWithoutComments.match(/^\.controls-machine-group-filter\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(menuFilterRule).toMatch(/padding:\s*4px 6px/);
+    expect(menuFilterRule).toMatch(/gap:\s*5px/);
+
+    const menuChipRule = cssWithoutComments.match(/^\.controls-machine-group-filter \.controlled-nodes-team-chip\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(menuChipRule).toMatch(/min-height:\s*24px/);
+    expect(menuChipRule).toMatch(/padding:\s*2px 7px/);
+
+    const quickGroupsRule = cssWithoutComments.match(/^\.controlled-node-quick-groups\s*\{[^}]*\}/m)?.[0] ?? '';
+    expect(quickGroupsRule).toMatch(/padding:\s*8px 10px 2px/);
+    expect(quickGroupsRule).toMatch(/gap:\s*5px/);
+
+    const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
+    expect(mobileBlocks).toMatch(/\.controlled-nodes-panel \.controlled-nodes-group-filter\s*\{[^}]*flex-wrap:\s*nowrap[^}]*overflow-x:\s*auto/);
+    expect(mobileBlocks).toMatch(/\.controlled-nodes-panel \.controlled-nodes-group-filter \.controlled-nodes-team-chip\s*\{[^}]*flex:\s*0 0 auto[^}]*white-space:\s*nowrap/);
+  });
 });
