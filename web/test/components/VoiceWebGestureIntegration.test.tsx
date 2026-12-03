@@ -1648,4 +1648,107 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     expect(document.querySelector('.btn-send-embedded-compact')).toBeNull();
     expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
   });
+
+  it('rescues baseText + partial transcript into composer without auto-sending on browser and native local stop drain timeouts', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+
+    // 1. Browser Web Speech stop drain timeout with baseText + unfinalized interim -> restores once into composer, zero send
+    const webView = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const webInput = document.querySelector('.controls-input') as HTMLElement;
+    webInput.textContent = 'Fix bug:';
+    fireEvent.input(webInput);
+    webInput.blur();
+    fireEvent.blur(webInput);
+    await vi.advanceTimersByTimeAsync(0);
+
+    inUserGesture = true;
+    fireEvent(webInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    inUserGesture = false;
+    await vi.advanceTimersByTimeAsync(240);
+    const webRec = instances[0]!;
+    webRec.onstart?.();
+    webRec.onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'check browser timeout' }, isFinal: false } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent(webInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 91, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS + 100);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(webInput.textContent).toBe('Fix bug: check browser timeout');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    webView.unmount();
+
+    // 2. Capacitor native stop timeout (hung recognition.stop()) with baseText + partial -> restores once into composer, zero send
+    for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+    nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+    nativeBridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.start.mockReset().mockResolvedValue(undefined);
+    nativeBridge.stop.mockReset().mockImplementation(() => new Promise<void>(() => {}));
+    nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+    nativeBridge.performHaptic.mockReset().mockResolvedValue(undefined);
+    nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+      nativeListeners[eventName] = handler;
+      return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+    });
+
+    const origCap = (globalThis as any).Capacitor;
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: () => true,
+    };
+    try {
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const nativeInput = document.querySelector('.controls-input') as HTMLElement;
+      nativeInput.textContent = 'Native draft:';
+      fireEvent.input(nativeInput);
+      nativeInput.blur();
+      fireEvent.blur(nativeInput);
+      await vi.advanceTimersByTimeAsync(0);
+
+      fireEvent(nativeInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 92, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(240);
+      await vi.advanceTimersByTimeAsync(0);
+      nativeListeners.partialResults?.({ matches: ['hung native stop'], isFinal: false });
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent(nativeInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 92, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(20_500);
+
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      expect(nativeInput.textContent).toBe('Native draft: hung native stop');
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

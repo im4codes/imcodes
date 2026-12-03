@@ -5626,7 +5626,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         return { remove: vi.fn() };
       });
 
-      // Case 1: Remote already delivered partial text, then hits voice.session.error -> delivered text stays intact alongside error
+      // Case 1: Remote already delivered partial text, then WS closes abnormally after caller stop without voice.session.end ->
+      // never triggers onEnd (must surface ws_closed via onError so partial speech is rescued instead of auto-sent)
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
         providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
@@ -5646,11 +5647,38 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       wsA.emitMessage({ type: 'voice.session.ready', sessionId: sA.sessionId });
       await expect(pDelivered).resolves.toBe(true);
       wsA.emitMessage({ type: 'voice.session.result', sessionId: sA.sessionId, text: '已出字前缀', isFinal: false });
-      wsA.emitMessage({ type: 'voice.session.error', sessionId: sA.sessionId, code: 'provider_offline' });
-      await waitFor(() => expect(eDelivered).toEqual(['provider_offline']));
+      const stopDeliveredP = VoiceInput.stopListening({ abort: false });
+      await waitFor(() => expect(wsA.sent.some((raw) => JSON.parse(raw).type === 'voice.session.stop')).toBe(true));
+      wsA.close(1006, 'unexpected_drop');
+      await stopDeliveredP;
+      expect(eDelivered).toEqual(['ws_closed']);
       expect(rDelivered).toEqual([{ text: '已出字前缀', isFinal: false }]);
 
-      // Case 2: Mid-session fallback switches to live local capture -> empty local interim/final cannot erase non-empty local speech
+      // Direct startRemoteVoiceSession close without voice.session.end also triggers onError('ws_closed') instead of onEnd
+      FakeWebSocket.instances.length = 0;
+      const directEnd = vi.fn();
+      const directErr = vi.fn();
+      const directP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        onResult: () => {},
+        onEnd: directEnd,
+        onError: directErr,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const wsDirect = FakeWebSocket.instances[0]!;
+      wsDirect.emitOpen();
+      const sDirect = JSON.parse(wsDirect.sent[0]!) as { sessionId: string };
+      wsDirect.emitMessage({ type: 'voice.session.ready', sessionId: sDirect.sessionId });
+      await expect(directP).resolves.toMatchObject({ ok: true });
+      wsDirect.emitMessage({ type: 'voice.session.result', sessionId: sDirect.sessionId, text: '半截远程转写', isFinal: false });
+      wsDirect.close(1006, 'drop');
+      await waitFor(() => expect(directErr).toHaveBeenCalledWith('ws_closed'));
+      expect(directEnd).not.toHaveBeenCalled();
+
+      // Case 2: Real FakeWebSocket -> VoiceInput -> mid-hold provider failure after remote partial hands off seamlessly to live local capture,
+      // deduplicates seam overlap ('系统设置'), ignores empty updates, and preserves merged text across subsequent local recognitionError
       await VoiceInput.stopListening({ abort: true });
       resetRemoteVoiceClientForTesting({
         primaryDeviceId: 'pc-1',
@@ -5659,10 +5687,11 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       });
       FakeWebSocket.instances.length = 0;
       const results: Array<{ text: string; isFinal: boolean }> = [];
+      const listeningStates: boolean[] = [];
       const errors: string[] = [];
       const startP = VoiceInput.startListening(
         (text, isFinal) => results.push({ text, isFinal }),
-        undefined,
+        (listening) => listeningStates.push(listening),
         (err) => errors.push(err),
       );
       await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
@@ -5673,21 +5702,25 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await expect(startP).resolves.toBe(true);
 
       audio.emitSamples(new Float32Array(800).fill(0.2));
+      ws.emitMessage({ type: 'voice.session.result', sessionId: s.sessionId, text: '打开系统设置', isFinal: false });
       ws.emitMessage({ type: 'voice.session.error', sessionId: s.sessionId, code: 'provider_offline' });
 
       await waitFor(() => expect(streamingBridge.start).toHaveBeenCalledTimes(1));
+      expect(listeningStates).toEqual([true]);
       nativeListeners.listeningState?.({ status: 'started' });
-      nativeListeners.partialResults?.({ matches: ['fallback live speech'], isFinal: false });
-      expect(results).toEqual([{ text: 'fallback live speech', isFinal: false }]);
 
-      // Empty local interim & empty local final must NOT erase non-empty local speech
+      // Empty local interim must NOT erase '打开系统设置'
       nativeListeners.partialResults?.({ matches: [''], isFinal: false });
-      expect(results).toEqual([{ text: 'fallback live speech', isFinal: false }]);
+      expect(results).toEqual([{ text: '打开系统设置', isFinal: false }]);
 
-      nativeListeners.partialResults?.({ matches: [''], isFinal: true });
-      expect(results[results.length - 1]).toEqual({ text: 'fallback live speech', isFinal: true });
-      await VoiceInput.stopListening();
-      expect(errors).toEqual([]);
+      // Local suffix overlaps prefix tail ('系统设置') -> stripped at seam cleanly
+      nativeListeners.partialResults?.({ matches: ['系统设置里的网络选项'], isFinal: false });
+      expect(results[results.length - 1]).toEqual({ text: '打开系统设置里的网络选项', isFinal: false });
+
+      // Subsequent local failure preserves merged text in results and notifies error cleanly
+      nativeListeners.recognitionError?.({ message: 'local_decoder_failed' });
+      expect(errors).toEqual(['local_decoder_failed']);
+      expect(results[results.length - 1]).toEqual({ text: '打开系统设置里的网络选项', isFinal: false });
     } finally {
       await VoiceInput.stopListening({ abort: true });
       streamingBridge.addListener.mockImplementation(prevAddListener);

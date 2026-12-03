@@ -371,6 +371,7 @@ interface CaptureOwner {
   lastTrustedRealText?: string;
   lastNonEmptyText?: string;
   preFallbackText?: string;
+  replacePreFallbackOnNonEmpty?: boolean;
   emittedPendingSingleHotword?: boolean;
   notifiedListening?: boolean;
   normalStopRequested?: boolean;
@@ -1032,6 +1033,8 @@ async function finalizeBufferedSpeechOnOwner(
     if (raced.ok) {
       if (raced.text.trim()) {
         emitOwnerResult(owner, raced.text, true);
+      } else if (owner.lastNonEmptyText ?? owner.lastTrustedRealText) {
+        emitOwnerResult(owner, '', true);
       }
     } else if (!raced.unimplemented) {
       reportOwnerError(owner, raced.error);
@@ -1104,16 +1107,42 @@ function mergeVoiceFallbackTranscript(prev: string, next: string): string {
   const n = next.trim();
   if (!p) return next;
   if (!n) return prev;
-  const pClean = p.toLowerCase().replace(/[,.!?;:，。！？；：、]+$/u, '');
+  const pClean = p.replace(/[,.!?;:，。！？；：、]+$/u, '');
+  const pLower = p.toLowerCase();
+  const pCleanLower = pClean.toLowerCase();
   const nLower = n.toLowerCase();
-  if (nLower === pClean || nLower.startsWith(p.toLowerCase())) {
+  if (nLower === pCleanLower || nLower.startsWith(pLower)) {
     return next;
   }
-  if (pClean && nLower.startsWith(pClean)) {
+  if (pCleanLower && nLower.startsWith(pCleanLower)) {
     const tailChar = n.charAt(pClean.length);
     const endsWithCjk = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/u.test(pClean.slice(-1));
     if (endsWithCjk || !tailChar || !/[a-z0-9]/i.test(tailChar)) {
       return next;
+    }
+  }
+  if (pCleanLower.endsWith(nLower)) {
+    const beforeOverlap = pClean.slice(0, pClean.length - n.length);
+    const leftOk = beforeOverlap === ''
+      || !/[a-z0-9]/i.test(beforeOverlap.slice(-1))
+      || !/[a-z0-9]/i.test(n.charAt(0));
+    if (leftOk) {
+      return prev;
+    }
+  }
+  const maxOverlap = Math.min(pClean.length, n.length);
+  for (let len = maxOverlap; len >= 2; len--) {
+    if (pCleanLower.slice(-len) !== nLower.slice(0, len)) continue;
+    const beforeLeft = pClean.slice(0, pClean.length - len);
+    const afterRight = n.slice(len);
+    const leftOk = beforeLeft === ''
+      || !/[a-z0-9]/i.test(beforeLeft.slice(-1))
+      || !/[a-z0-9]/i.test(n.charAt(0));
+    const rightOk = afterRight === ''
+      || !/[a-z0-9]/i.test(afterRight.charAt(0))
+      || !/[a-z0-9]/i.test(n.charAt(len - 1));
+    if (leftOk && rightOk) {
+      return `${beforeLeft}${n}`;
     }
   }
   const prevLast = p.slice(-1);
@@ -1124,14 +1153,18 @@ function mergeVoiceFallbackTranscript(prev: string, next: string): string {
   return cjkOrPunctBoundary ? `${p}${n}` : `${p} ${n}`;
 }
 
+function resolveOwnerMergedText(owner: CaptureOwner, text: string): string {
+  if (!owner.preFallbackText) return text;
+  if (owner.replacePreFallbackOnNonEmpty) return text;
+  return mergeVoiceFallbackTranscript(owner.preFallbackText, text);
+}
+
 function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: boolean): void {
   if (!isOwnerCurrent(owner)) return;
   const currentOwner = owner!;
   if (!currentOwner.hotwords) {
     if (text.trim().length > 0) {
-      const resolved = currentOwner.preFallbackText
-        ? mergeVoiceFallbackTranscript(currentOwner.preFallbackText, text)
-        : text;
+      const resolved = resolveOwnerMergedText(currentOwner, text);
       currentOwner.lastNonEmptyText = resolved;
       currentOwner.onResult?.(resolved, isFinal);
       return;
@@ -1172,9 +1205,7 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     processed.trim().length > 0
     && stripVoiceHotwordHallucination(processed, currentOwner.hotwords, { silentAudio: true }).length > 0;
   if (hasNonHotwordContent) {
-    const resolved = currentOwner.preFallbackText
-      ? mergeVoiceFallbackTranscript(currentOwner.preFallbackText, filtered)
-      : filtered;
+    const resolved = resolveOwnerMergedText(currentOwner, filtered);
     currentOwner.lastTrustedRealText = resolved;
     currentOwner.lastNonEmptyText = resolved;
     currentOwner.emittedPendingSingleHotword = false;
@@ -1192,8 +1223,8 @@ function emitOwnerResult(owner: CaptureOwner | null, text: string, isFinal: bool
     }
     currentOwner.emittedPendingSingleHotword = false;
   }
-  const resolved = filtered.trim().length > 0 && currentOwner.preFallbackText
-    ? mergeVoiceFallbackTranscript(currentOwner.preFallbackText, filtered)
+  const resolved = filtered.trim().length > 0
+    ? resolveOwnerMergedText(currentOwner, filtered)
     : filtered;
   if (resolved.trim().length > 0 && !currentOwner.emittedPendingSingleHotword) {
     currentOwner.lastNonEmptyText = resolved;
@@ -3340,14 +3371,24 @@ function stopWebListening(abort = false): Promise<void> {
   rec.onaudiostart = markDrainCaptureStarted;
   return new Promise((resolve) => {
     let finished = false;
-    const finish = (): void => {
+    const finish = (timedOut = false): void => {
       if (finished) return;
       finished = true;
       clearTimeout(timer);
       if (_webDrainCancel === finish) _webDrainCancel = null;
+      const shouldReportTimeout =
+        !abort
+        && timedOut
+        && session.captureStarted
+        && Boolean(session.lastText)
+        && !session.emittedFinal
+        && isOwnerCurrent(session.owner);
       if (!abort && session.captureStarted && session.lastText && !session.emittedFinal && isOwnerCurrent(session.owner)) {
         session.emittedFinal = true;
         emitOwnerResult(session.owner, session.lastText, true);
+      }
+      if (shouldReportTimeout) {
+        reportOwnerError(session.owner, 'stop_drain_timeout');
       }
       session.ended = true;
       session.retired = true;
@@ -3363,16 +3404,16 @@ function stopWebListening(abort = false): Promise<void> {
     };
     _webDrainCancel = finish;
     const timer = setTimeout(() => {
-      // Browser failed to fire onend after stop(); clean up silently without surfacing a timeout error.
-      console.warn('[voice] web final drain missing onend; cleaning up silently');
-      finish();
+      // Browser failed to fire onend after stop(); preserve interim text and surface timeout error if no final arrived.
+      console.warn('[voice] web final drain missing onend; releasing session');
+      finish(true);
       try { rec.abort?.(); } catch { /* already ended */ }
     }, WEB_FINAL_DRAIN_MS);
     // Keep onresult and its generation alive until onend: stop() asks the
     // browser for the remaining final hypothesis, abort() would discard it.
-    rec.onend = finish;
+    rec.onend = () => finish(false);
     try { rec.stop(); } catch {
-      finish();
+      finish(false);
       try { rec.abort?.(); } catch { /* already ended */ }
     }
   });
@@ -3760,6 +3801,42 @@ export async function startListening(
           ...(liveAllowShared ? { allowSharedHotwords: true } : {}),
         };
       };
+      const handoffRemoteOwnerToLocal = (
+        reason: string,
+        bufferedPcm?: Int16Array,
+      ): boolean => {
+        if (!isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+          return false;
+        }
+        const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
+        if (_activeRemoteSession?.generation === generation) {
+          _activeRemoteSession = null;
+        }
+        setRemoteVoiceFallbackNotice(reason);
+        _generation++;
+        const hadNotified = Boolean(owner.notifiedListening);
+        const localAvail = isLocalAvailable();
+        _listening = false;
+        retireOwner(owner, !localAvail, hadNotified && localAvail);
+        if (!localAvail) {
+          reportOwnerError(owner, reason || 'provider_offline');
+          return false;
+        }
+        void startLocalListening(
+          onResult,
+          onListeningChange,
+          onError,
+          startIntent,
+          true,
+          hadNotified,
+          bufferedPcm && bufferedPcm.length > 0 ? bufferedPcm : undefined,
+          compiledHotwords,
+          sessionCtx,
+          false,
+          preFallbackText,
+        );
+        return true;
+      };
       const initialStartPayload = buildRemoteStartPayload();
       const res = failedPermissionReason
         ? (cancelRemoteVoiceCapturePrime(), { ok: false as const, cancelled: false, reason: failedPermissionReason })
@@ -3833,6 +3910,17 @@ export async function startListening(
               _activeRemoteSession?.generation === generation
               || (generation === _generation && isOwnerCurrent(owner))
             ) {
+              const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
+              const canMidHoldHandoff = !owner.normalStopRequested
+                && !owner.retired
+                && isOwnerCurrent(owner)
+                && Boolean(preFallbackText)
+                && isLocalAvailable()
+                && isVoiceHotwordsScopeValid(sessionCtx.scope);
+              if (canMidHoldHandoff) {
+                handoffRemoteOwnerToLocal(code, undefined);
+                return;
+              }
               if (_activeRemoteSession?.generation === generation) {
                 _activeRemoteSession = null;
               }
@@ -3849,12 +3937,12 @@ export async function startListening(
             const isActiveMidSession = _activeRemoteSession?.generation === generation && isOwnerCurrent(owner);
             const isPostStopFallback = Boolean(info?.stoppedByCaller) && isOwnerCurrent(owner);
             if (!isActiveMidSession && !isPostStopFallback) return false;
-            if (_activeRemoteSession?.generation === generation) {
-              _activeRemoteSession = null;
-            }
-            setRemoteVoiceFallbackNotice(reason);
             const bufferedPcm = info?.bufferedPcm;
             if (info?.stoppedByCaller) {
+              if (_activeRemoteSession?.generation === generation) {
+                _activeRemoteSession = null;
+              }
+              setRemoteVoiceFallbackNotice(reason);
               if (!isLocalAvailable() || !bufferedPcm || bufferedPcm.length === 0 || !canFinalizeBufferedPcm()) {
                 return false;
               }
@@ -3871,30 +3959,7 @@ export async function startListening(
               owner.pendingFallback = { promise: finalizePromise, abort: abortFinalize };
               return true;
             }
-            const preFallbackText = owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '';
-            _generation++;
-            const hadNotified = Boolean(owner.notifiedListening);
-            const localAvail = isLocalAvailable();
-            _listening = false;
-            retireOwner(owner, !localAvail, hadNotified && localAvail);
-            if (!localAvail) {
-              reportOwnerError(owner, reason || 'provider_offline');
-              return false;
-            }
-            void startLocalListening(
-              onResult,
-              onListeningChange,
-              onError,
-              startIntent,
-              true,
-              hadNotified,
-              bufferedPcm && bufferedPcm.length > 0 ? bufferedPcm : undefined,
-              compiledHotwords,
-              sessionCtx,
-              false,
-              preFallbackText,
-            );
-            return true;
+            return handoffRemoteOwnerToLocal(reason, bufferedPcm);
           },
         });
 
@@ -4354,6 +4419,7 @@ async function startLocalListening(
   const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope);
   if (preFallbackText) {
     owner.preFallbackText = preFallbackText;
+    owner.replacePreFallbackOnNonEmpty = isNative() && Boolean(initialPcm && initialPcm.length > 0);
   }
   if (alreadyNotifiedListening) {
     owner.notifiedListening = true;
@@ -4615,6 +4681,9 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       } catch (err) {
         if (err instanceof VoiceTimeoutError) {
           console.warn('[voice] native stop timed out; releasing session');
+          if (!stopFailure) {
+            stopFailure = 'Speech recognition stop timed out';
+          }
         } else {
           console.warn('[voice] stop failed:', err);
           const msg = err instanceof Error && err.message.trim() ? err.message.trim() : String(err ?? '');

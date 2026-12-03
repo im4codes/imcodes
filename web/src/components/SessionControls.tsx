@@ -8482,9 +8482,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         //    without an arbitrary timeout so delayed final tails are preserved and
         //    delivered once, while keeping voiceHoldTxRef non-null against overlapping holds.
         // 3. For failed outcomes, bound recovery with VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS.
-        const stopTask = Promise.resolve(
-          VoiceInput.stopListening(abortMode ? { abort: true } : undefined),
-        ).catch(() => {});
+        let stopRejected = false;
+        const handleStopRejection = (err: unknown) => {
+          stopRejected = true;
+          if (tx.error === null) {
+            tx.error = (err instanceof Error && err.message.trim()) || 'stop_failed';
+            tx.phase = 'failed';
+            if (mountedRef.current) {
+              setVoiceHoldError(tx.error);
+            }
+          }
+        };
+        let stopTask: Promise<void>;
+        try {
+          stopTask = Promise.resolve(
+            VoiceInput.stopListening(abortMode ? { abort: true } : undefined),
+          ).catch(handleStopRejection);
+        } catch (err) {
+          handleStopRejection(err);
+          stopTask = Promise.resolve();
+        }
         if (!tx.startPromise) {
           await Promise.resolve();
         }
@@ -8519,6 +8536,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const spoken = tx.transcript.trim() || tx.lastNonEmptyTranscript.trim();
         if (
           timedOut
+          || stopRejected
           || tx.settled
           || outcome === 'failed'
           || tx.phase === 'failed'
@@ -8530,7 +8548,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           rescueVoiceHoldToComposer(tx);
           if (
             !didPreRecordingFallback
-            && (!started || !tx.didStartRecording || tx.error !== null || timedOut)
+            && (!started || !tx.didStartRecording || tx.error !== null || timedOut || stopRejected)
             && !tx.didStartRecording
             && mountedRef.current
           ) {
@@ -8566,6 +8584,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             if (!tx.settled && mountedRef.current) {
               rescueVoiceHoldToComposer(tx);
             }
+            closeVoiceHoldHud();
             return;
           }
           tx.settled = true;

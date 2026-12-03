@@ -2394,10 +2394,10 @@ export async function startRemoteVoiceSession(
           const bufferedPcm = consumeFallbackPcm();
           const handled = opts.onFallback?.('ws_closed', { bufferedPcm, stoppedByCaller });
           if (!opts.onFallback || handled === false) {
-            opts.onEnd?.();
+            opts.onError?.('ws_closed');
           }
         } else {
-          opts.onEnd?.();
+          opts.onError?.('ws_closed');
         }
       });
     });

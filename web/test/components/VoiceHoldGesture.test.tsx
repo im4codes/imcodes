@@ -1330,6 +1330,37 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect((document.querySelector('.controls-input') as HTMLElement).textContent).toBe('');
   });
 
+  it('rescues baseText + spoken transcript into composer once when VoiceInput.stopListening rejects', async () => {
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    input.textContent = 'Draft:';
+    fireEvent.input(input);
+    input.blur();
+
+    voiceMock.stopListening.mockRejectedValueOnce(new Error('native_stop_rejected'));
+    dispatchPointer(input, 'pointerdown', 180);
+    await vi.advanceTimersByTimeAsync(240);
+    voiceMock.partialHandler?.('partial spoken words');
+    await vi.advanceTimersByTimeAsync(0);
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    expect(input.textContent).toBe('Draft: partial spoken words');
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+  });
+
   it('disables animations/transitions under prefers-reduced-motion, fits all 7 locales safely, and stacks above isolated session activity strips in chromium', { timeout: 60000 }, async () => {
     vi.useRealTimers();
     const require = createRequire(import.meta.url);

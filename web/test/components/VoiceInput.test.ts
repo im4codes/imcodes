@@ -3232,4 +3232,58 @@ describe('Web Mobile final drain', () => {
     }
   });
 
+  it('surfaces stop_drain_timeout for unfinalized browser interim and Speech recognition stop timed out on native stop timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Browser Web Speech stop expires with unfinalized interim -> emits interim text + stop_drain_timeout error
+      const instances = browser();
+      const webResults: Array<[string, boolean]> = [];
+      const webErrors: string[] = [];
+      await VoiceInput.startListening(
+        (text, isFinal) => webResults.push([text, isFinal]),
+        undefined,
+        (err) => webErrors.push(err),
+      );
+      instances[0].onresult?.({
+        results: {
+          length: 1,
+          0: { 0: { transcript: 'unfinalized web interim' }, isFinal: false },
+        },
+      });
+      const webStopP = VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(VoiceInput.WEB_FINAL_DRAIN_MS);
+      await webStopP;
+      expect(webResults).toEqual([
+        ['unfinalized web interim', false],
+        ['unfinalized web interim', true],
+      ]);
+      expect(webErrors).toEqual(['stop_drain_timeout']);
+      expect(VoiceInput.getLastError()).toBe('stop_drain_timeout');
+
+      // 2. Native stop() exceeds NATIVE_STOP_DRAIN_MS -> surfaces Speech recognition stop timed out error
+      vi.unstubAllGlobals();
+      vi.stubGlobal('Capacitor', { isNativePlatform: () => true });
+      const nativeErrors: string[] = [];
+      speechApi.available.mockResolvedValue({ available: true });
+      speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      speechApi.start.mockResolvedValue({});
+      speechApi.stop.mockImplementationOnce(() => new Promise(() => {}));
+      await expect(VoiceInput.startListening(
+        vi.fn(),
+        undefined,
+        (err) => nativeErrors.push(err),
+      )).resolves.toBe(true);
+      const nativeStopP = VoiceInput.stopListening();
+      await vi.advanceTimersByTimeAsync(20_500);
+      await nativeStopP;
+      expect(nativeErrors).toEqual(['Speech recognition stop timed out']);
+      expect(VoiceInput.getLastError()).toBe('Speech recognition stop timed out');
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
 });
