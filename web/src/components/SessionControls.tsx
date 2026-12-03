@@ -693,6 +693,56 @@ export function computeVoiceHoldBottomClearancePx(
   return Number.isFinite(clearance) && clearance > 0 ? clearance : null;
 }
 
+/**
+ * Compute fixed-position geometry for `.target-machine-dropdown`, giving desktop
+ * viewports taller vertical breathing room while clamping strictly to available space.
+ */
+export function computeTargetMachineDropdownStyle(
+  rect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>,
+  viewportWidth: number,
+  viewportHeight: number,
+): JSX.CSSProperties {
+  const isDesktop = viewportWidth > 640;
+  const maxViewportWidth = viewportWidth > 16 ? viewportWidth - 16 : 240;
+  const width = isDesktop
+    ? Math.min(400, Math.max(320, maxViewportWidth))
+    : Math.min(340, maxViewportWidth);
+  let left = rect.left;
+  if (left + width > viewportWidth - 8) left = rect.right - width;
+  left = Math.max(8, Math.min(left, Math.max(8, viewportWidth - width - 8)));
+
+  const spaceAbove = Math.max(0, rect.top - 12);
+  const spaceBelow = Math.max(0, viewportHeight - rect.bottom - 12);
+  const preferredMaxHeight = isDesktop
+    ? Math.min(760, Math.max(520, Math.round(viewportHeight * 0.72)))
+    : 420;
+  const resolveMaxHeight = (available: number) => (
+    available > 0
+      ? Math.min(preferredMaxHeight, available)
+      : Math.min(preferredMaxHeight, 140)
+  );
+
+  if (spaceAbove >= spaceBelow) {
+    return {
+      position: 'fixed',
+      left,
+      bottom: Math.max(8, viewportHeight - rect.top + 6),
+      width,
+      maxHeight: resolveMaxHeight(spaceAbove),
+      zIndex: 1200,
+    };
+  }
+
+  return {
+    position: 'fixed',
+    left,
+    top: Math.min(Math.max(8, rect.bottom + 6), Math.max(8, viewportHeight - Math.min(160, spaceBelow + 8))),
+    width,
+    maxHeight: resolveMaxHeight(spaceBelow),
+    zIndex: 1200,
+  };
+}
+
 function computeVoiceHoldDropOffsetPx(
   transcriptEl: HTMLElement | null,
   composerEl: HTMLElement | null,
@@ -5788,34 +5838,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const updateTargetMachineDropdownPosition = useCallback(() => {
     const anchor = targetMachineButtonRef.current;
     if (!anchor || typeof window === 'undefined') return;
-    const rect = anchor.getBoundingClientRect();
-    const viewportWidth = window.innerWidth;
-    const viewportHeight = window.innerHeight;
-    const width = Math.min(340, Math.max(240, viewportWidth - 16));
-    let left = rect.left;
-    if (left + width > viewportWidth - 8) left = rect.right - width;
-    left = Math.max(8, Math.min(left, viewportWidth - width - 8));
-    const spaceAbove = Math.max(0, rect.top - 12);
-    const spaceBelow = Math.max(0, viewportHeight - rect.bottom - 12);
-    if (spaceAbove >= spaceBelow) {
-      setTargetMachineDropdownStyle({
-        position: 'fixed',
-        left,
-        bottom: Math.max(8, viewportHeight - rect.top + 6),
-        width,
-        maxHeight: Math.min(380, Math.max(140, spaceAbove)),
-        zIndex: 1200,
-      });
-    } else {
-      setTargetMachineDropdownStyle({
-        position: 'fixed',
-        left,
-        top: Math.min(rect.bottom + 6, Math.max(8, viewportHeight - 160)),
-        width,
-        maxHeight: Math.min(380, Math.max(140, spaceBelow)),
-        zIndex: 1200,
-      });
-    }
+    setTargetMachineDropdownStyle(
+      computeTargetMachineDropdownStyle(
+        anchor.getBoundingClientRect(),
+        window.innerWidth,
+        window.innerHeight,
+      ),
+    );
   }, []);
 
   useLayoutEffect(() => {

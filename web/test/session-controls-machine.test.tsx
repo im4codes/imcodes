@@ -61,7 +61,7 @@ vi.mock('../src/hooks/useMachines.js', async (importOriginal) => {
   };
 });
 
-import { SessionControls } from '../src/components/SessionControls.js';
+import { SessionControls, computeTargetMachineDropdownStyle } from '../src/components/SessionControls.js';
 import { loadMachineGroup, saveMachineGroup } from '../src/machine-grouping.js';
 
 const quickData: UseQuickDataResult = {
@@ -1071,5 +1071,123 @@ describe('Target Machine button & pinned entries', () => {
     expect(container.querySelector('.controls-machine-picker')).toBeNull();
     // Target Machine selector itself stays on Agent (not locked).
     expect(container.querySelector('[data-testid="target-machine-btn"]')?.textContent).not.toContain('Late Local PC');
+  });
+
+  it('gives desktop target-machine-dropdown taller responsive maxHeight and balanced width while clamping short and mobile viewports', async () => {
+    const desktopStandard = computeTargetMachineDropdownStyle(
+      { left: 180, right: 290, top: 890, bottom: 922 },
+      1280,
+      960,
+    );
+    expect(desktopStandard.width).toBe(400);
+    expect(desktopStandard.maxHeight).toBe(691);
+    expect(Number(desktopStandard.maxHeight)).toBeGreaterThan(500);
+    expect(desktopStandard.bottom).toBe(76);
+
+    const desktopLarge = computeTargetMachineDropdownStyle(
+      { left: 1100, right: 1220, top: 1130, bottom: 1162 },
+      1920,
+      1200,
+    );
+    expect(desktopLarge.width).toBe(400);
+    expect(desktopLarge.maxHeight).toBe(760);
+    expect(desktopLarge.left).toBe(1100);
+
+    const desktopRightEdge = computeTargetMachineDropdownStyle(
+      { left: 1100, right: 1260, top: 890, bottom: 922 },
+      1280,
+      960,
+    );
+    expect(desktopRightEdge.left).toBe(860);
+    expect(Number(desktopRightEdge.left) + Number(desktopRightEdge.width)).toBeLessThanOrEqual(1280 - 8);
+
+    // Short desktop viewport: anchor near bottom uses 520 cap within spaceAbove (618).
+    const shortBottom = computeTargetMachineDropdownStyle(
+      { left: 100, right: 220, top: 630, bottom: 662 },
+      1280,
+      700,
+    );
+    expect(shortBottom.maxHeight).toBe(520);
+
+    // Short desktop viewport: anchor near middle clamps strictly to spaceAbove (328) without overflowing top.
+    const shortMiddle = computeTargetMachineDropdownStyle(
+      { left: 100, right: 220, top: 340, bottom: 372 },
+      1280,
+      700,
+    );
+    expect(shortMiddle.maxHeight).toBe(328);
+    expect(700 - Number(shortMiddle.bottom) - Number(shortMiddle.maxHeight)).toBeGreaterThanOrEqual(6);
+
+    // Short desktop viewport: anchor near top opens below within spaceBelow without overflowing bottom.
+    const shortTop = computeTargetMachineDropdownStyle(
+      { left: 100, right: 220, top: 30, bottom: 62 },
+      1280,
+      700,
+    );
+    expect(shortTop.top).toBe(68);
+    expect(shortTop.maxHeight).toBe(520);
+    expect(Number(shortTop.top) + Number(shortTop.maxHeight)).toBeLessThanOrEqual(700);
+
+    // Mobile <= 640px keeps compact width and height strictly clamped.
+    const mobileStandard = computeTargetMachineDropdownStyle(
+      { left: 12, right: 110, top: 770, bottom: 802 },
+      390,
+      844,
+    );
+    expect(mobileStandard.width).toBe(340);
+    expect(Number(mobileStandard.width)).toBeLessThanOrEqual(390 - 16);
+    expect(mobileStandard.maxHeight).toBe(420);
+
+    const mobileNarrowAbove = computeTargetMachineDropdownStyle(
+      { left: 20, right: 120, top: 280, bottom: 312 },
+      320,
+      560,
+    );
+    expect(mobileNarrowAbove.width).toBe(304);
+    expect(mobileNarrowAbove.left).toBe(8);
+    expect(mobileNarrowAbove.maxHeight).toBe(268);
+
+    const mobileNarrowBelow = computeTargetMachineDropdownStyle(
+      { left: 20, right: 120, top: 260, bottom: 292 },
+      320,
+      560,
+    );
+    expect(mobileNarrowBelow.width).toBe(304);
+    expect(mobileNarrowBelow.left).toBe(8);
+    expect(mobileNarrowBelow.maxHeight).toBe(256);
+
+    // End-to-end DOM check: rendered target-machine-menu applies tall desktop style via window/anchor geometry.
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    try {
+      Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true, writable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 960, configurable: true, writable: true });
+      const { container } = renderControls({ serverId: 'srv-host-1' });
+      const targetBtn = container.querySelector('[data-testid="target-machine-btn"]') as HTMLButtonElement;
+      vi.spyOn(targetBtn, 'getBoundingClientRect').mockReturnValue({
+        left: 200,
+        right: 320,
+        top: 890,
+        bottom: 922,
+        width: 120,
+        height: 32,
+        x: 200,
+        y: 890,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+      fireEvent.click(targetBtn);
+      const menu = await waitFor(() => {
+        const el = document.body.querySelector('[data-testid="target-machine-menu"]') as HTMLElement | null;
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      expect(menu.style.width).toBe('400px');
+      expect(menu.style.maxHeight).toBe('691px');
+      expect(menu.style.bottom).toBe('76px');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: prevWidth, configurable: true, writable: true });
+      Object.defineProperty(window, 'innerHeight', { value: prevHeight, configurable: true, writable: true });
+    }
   });
 });
