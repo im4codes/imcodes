@@ -35,7 +35,7 @@ import type { WsClient } from '../ws-client.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
-import type { SessionSwitchBaseline, SessionSwitchComparable } from '../session-state-updates.js';
+import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { isShareScopedState, type SharedStateSummary } from '../tab-sharing-ui.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
 import { extractLatestUsage } from '../usage-data.js';
@@ -947,17 +947,21 @@ export function SubSessionWindow({
   }, [focusInactiveDesktopWindow, onClose, restoreBeforeClosing]);
 
   // Usage tracking
-  const lastUsage = useMemo(() => extractLatestUsage(events), [events]);
+  const matchingUsageEvents = useMemo(
+    () => events.filter((e) => e.type === 'usage.update' && doesTimelineEventMatchSessionInstance(e, effectiveSub)),
+    [effectiveSub, events],
+  );
+  const lastUsage = useMemo(() => extractLatestUsage(matchingUsageEvents), [matchingUsageEvents]);
 
   // Model may appear in any usage.update event — not only ones with inputTokens
   const detectedModel = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].type === 'usage.update' && events[i].payload.model) {
-        return String(events[i].payload.model);
+    for (let i = matchingUsageEvents.length - 1; i >= 0; i--) {
+      if (matchingUsageEvents[i].payload.model) {
+        return String(matchingUsageEvents[i].payload.model);
       }
     }
     return undefined;
-  }, [events]);
+  }, [matchingUsageEvents]);
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSub, detectedModel, detectedModelHint, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? detectedModelHint ?? legacyCodexModel ?? undefined;
 

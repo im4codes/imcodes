@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyPendingDaemonModelSwitches,
   collectSwitchedSubSessionModels,
+  doesTimelineEventMatchSessionInstance,
   markSessionRunningIfNeeded,
   reconcilePendingDaemonModelSwitches,
   recordPendingDaemonModelSwitch,
@@ -185,5 +186,35 @@ describe('sub-session model switch usage and cache reconciliation', () => {
       [{ ...sub, sessionInstanceId: 'inst-2' }],
     );
     expect(replaced.size).toBe(0);
+  });
+
+  it('rejects timeline events from mismatched sessionInstanceId/runtimeEpoch while preserving missing-field compatibility', () => {
+    const target = { sessionInstanceId: 'inst-2', runtimeEpoch: 2 };
+    expect(doesTimelineEventMatchSessionInstance({ sessionInstanceId: 'inst-2', runtimeEpoch: 2 }, target)).toBe(true);
+    expect(doesTimelineEventMatchSessionInstance({ sessionInstanceId: 'inst-2', runtimeEpoch: '2' }, target)).toBe(true);
+    expect(doesTimelineEventMatchSessionInstance({ sessionInstanceId: 'inst-1', runtimeEpoch: 1 }, target)).toBe(false);
+    expect(doesTimelineEventMatchSessionInstance({ sessionInstanceId: 'inst-1' }, target)).toBe(false);
+    expect(doesTimelineEventMatchSessionInstance({ runtimeEpoch: 1 }, target)).toBe(false);
+    // Legacy frames omitting instance metadata stay compatible
+    expect(doesTimelineEventMatchSessionInstance({}, target)).toBe(true);
+    expect(doesTimelineEventMatchSessionInstance({ sessionInstanceId: 'inst-1' }, { sessionInstanceId: null, runtimeEpoch: null })).toBe(true);
+
+    // recordPendingDaemonModelSwitch ignores mismatched instance events
+    const sub = {
+      sessionName: 'deck_sub_byok1',
+      sessionInstanceId: 'inst-2',
+      runtimeEpoch: 2,
+      activeModel: 'gpt-6.2-astra',
+      requestedModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+    };
+    const rejected = recordPendingDaemonModelSwitch(
+      new Map(),
+      'deck_sub_byok1',
+      'gpt-6.2-sol',
+      sub,
+      { sessionInstanceId: 'inst-1', runtimeEpoch: 1 },
+    );
+    expect(rejected.size).toBe(0);
   });
 });

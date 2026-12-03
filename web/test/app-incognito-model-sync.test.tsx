@@ -364,6 +364,8 @@ describe('App incognito sub-session model sync UI', () => {
       event: {
         eventId: 'inc-byok-usage-2',
         sessionId: 'deck_sub_incByokSub',
+        sessionInstanceId: 'inst-byok-1',
+        runtimeEpoch: 1,
         epoch: 1,
         seq: 2,
         ts: Date.now() + 10,
@@ -413,14 +415,76 @@ describe('App incognito sub-session model sync UI', () => {
       expect(footerModel?.getAttribute('title') ?? '').toBe('gpt-6.2-astra');
     });
 
-    // Reverse order switch back: ONLY subsession.created arrives first (before usage.update).
+    // Replaced instance + late stale-instance frame guard:
+    // Replace the session with inst-byok-2 (gpt-6.2-astra), then deliver a late
+    // usage.update carrying inst-byok-1 (gpt-6.2-sol). Both controls MUST stay on gpt-6.2-astra.
+    ws1.emit({
+      type: 'subsession.created',
+      id: 'incByokSub',
+      sessionName: 'deck_sub_incByokSub',
+      sessionInstanceId: 'inst-byok-2',
+      runtimeEpoch: 2,
+      sessionType: 'codex-sdk',
+      runtimeType: 'transport',
+      providerId: 'codex-sdk',
+      ccPresetId: 'byok-preset-1',
+      codexAvailableModels: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      requestedModel: 'gpt-6.2-astra',
+      activeModel: 'gpt-6.2-astra',
+      modelDisplay: 'gpt-6.2-astra',
+      label: 'BYOK Incog',
+      parentSession: 'deck_alpha_brain',
+      state: 'idle',
+      incognito: true,
+    });
+    ws1.emit({
+      type: 'timeline.event',
+      event: {
+        eventId: 'inc-byok-stale-inst-1',
+        sessionId: 'deck_sub_incByokSub',
+        sessionInstanceId: 'inst-byok-1',
+        runtimeEpoch: 1,
+        epoch: 1,
+        seq: 3,
+        ts: Date.now() + 15,
+        type: 'usage.update',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { contextWindow: 258_000, model: 'gpt-6.2-sol', incognito: true },
+      },
+    });
+    ws1.emit({
+      type: 'timeline.event',
+      event: {
+        eventId: 'inc-byok-stale-inst-1-tokens',
+        sessionId: 'deck_sub_incByokSub',
+        sessionInstanceId: 'inst-byok-1',
+        runtimeEpoch: 1,
+        epoch: 1,
+        seq: 4,
+        ts: Date.now() + 16,
+        type: 'usage.update',
+        source: 'daemon',
+        confidence: 'high',
+        payload: { inputTokens: 800, cacheTokens: 100, contextWindow: 258_000, model: 'gpt-6.2-sol', incognito: true },
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(screen.getByTestId('session-model-trigger').textContent ?? '').toContain('6.2-astra');
+    expect(screen.getByTestId('session-model-trigger').getAttribute('title') ?? '').toBe('Model: gpt-6.2-astra');
+    expect(document.querySelector('.session-usage-model')?.textContent ?? '').toContain('6.2-astra');
+    expect(document.querySelector('.session-usage-model')?.getAttribute('title') ?? '').toBe('gpt-6.2-astra');
+
+    // Reverse order switch back on the active instance (inst-byok-2):
+    // ONLY subsession.created arrives first (before usage.update).
     // Both controls must immediately update to gpt-6.2-sol without sticking on the prior usage.update.
     ws1.emit({
       type: 'subsession.created',
       id: 'incByokSub',
       sessionName: 'deck_sub_incByokSub',
-      sessionInstanceId: 'inst-byok-1',
-      runtimeEpoch: 1,
+      sessionInstanceId: 'inst-byok-2',
+      runtimeEpoch: 2,
       sessionType: 'codex-sdk',
       runtimeType: 'transport',
       providerId: 'codex-sdk',
@@ -448,8 +512,10 @@ describe('App incognito sub-session model sync UI', () => {
       event: {
         eventId: 'inc-byok-usage-3',
         sessionId: 'deck_sub_incByokSub',
-        epoch: 1,
-        seq: 3,
+        sessionInstanceId: 'inst-byok-2',
+        runtimeEpoch: 2,
+        epoch: 2,
+        seq: 1,
         ts: Date.now() + 20,
         type: 'usage.update',
         source: 'daemon',

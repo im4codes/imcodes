@@ -221,14 +221,58 @@ function samePendingSwitchInstance(
     && (session?.runtimeEpoch ?? null) === pending.runtimeEpoch;
 }
 
+export interface TimelineEventIdentityLike {
+  sessionInstanceId?: string | null;
+  runtimeEpoch?: number | string | null;
+  payload?: Record<string, unknown> | null;
+}
+
+function normalizeInstanceToken(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+/**
+ * Reject a timeline event when both the event and target session carry explicit
+ * per-instance identity (`sessionInstanceId` or `runtimeEpoch`) and they differ.
+ * Missing fields remain compatible for legacy daemons/fixtures.
+ */
+export function doesTimelineEventMatchSessionInstance(
+  event: TimelineEventIdentityLike | null | undefined,
+  target: Pick<PendingDaemonModelTarget, 'sessionInstanceId' | 'runtimeEpoch'> | null | undefined,
+): boolean {
+  if (!event || !target) return true;
+  const eventInstanceId = normalizeInstanceToken(event.sessionInstanceId ?? event.payload?.sessionInstanceId);
+  const targetInstanceId = normalizeInstanceToken(target.sessionInstanceId);
+  if (eventInstanceId !== null && targetInstanceId !== null && eventInstanceId !== targetInstanceId) {
+    return false;
+  }
+  const eventRuntimeEpoch = normalizeInstanceToken(event.runtimeEpoch ?? event.payload?.runtimeEpoch);
+  const targetRuntimeEpoch = normalizeInstanceToken(target.runtimeEpoch);
+  if (eventRuntimeEpoch !== null && targetRuntimeEpoch !== null && eventRuntimeEpoch !== targetRuntimeEpoch) {
+    return false;
+  }
+  return true;
+}
+
 export function recordPendingDaemonModelSwitch(
   prev: ReadonlyMap<string, PendingDaemonModelSwitch>,
   sessionName: string,
   model: string,
   currentSession: PendingDaemonModelTarget | null | undefined,
+  eventIdentity?: TimelineEventIdentityLike | null,
 ): Map<string, PendingDaemonModelSwitch> {
   const nextModel = model.trim();
   if (!sessionName || !nextModel) return prev instanceof Map ? prev : new Map(prev);
+  if (eventIdentity && !doesTimelineEventMatchSessionInstance(eventIdentity, currentSession)) {
+    return prev instanceof Map ? prev : new Map(prev);
+  }
   const existing = prev.get(sessionName);
   if (currentSession && resolveEffectiveSessionModel(currentSession) === nextModel) {
     if (!existing) return prev instanceof Map ? prev : new Map(prev);
@@ -236,8 +280,12 @@ export function recordPendingDaemonModelSwitch(
     next.delete(sessionName);
     return next;
   }
-  const sessionInstanceId = currentSession?.sessionInstanceId ?? null;
-  const runtimeEpoch = currentSession?.runtimeEpoch ?? null;
+  const sessionInstanceId = currentSession
+    ? (currentSession.sessionInstanceId ?? null)
+    : (normalizeInstanceToken(eventIdentity?.sessionInstanceId ?? eventIdentity?.payload?.sessionInstanceId) ?? null);
+  const runtimeEpoch = currentSession
+    ? (currentSession.runtimeEpoch ?? null)
+    : (eventIdentity?.runtimeEpoch ?? (typeof eventIdentity?.payload?.runtimeEpoch === 'number' || typeof eventIdentity?.payload?.runtimeEpoch === 'string' ? eventIdentity.payload.runtimeEpoch : null));
   if (
     existing
     && existing.model === nextModel

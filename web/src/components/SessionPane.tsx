@@ -35,7 +35,7 @@ import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { loadLegacyCodexModelPreferenceForModelessSession } from '../codex-model-preference.js';
 import type { FileBrowserPreviewRequest } from './file-browser-lazy.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
-import type { SessionSwitchBaseline, SessionSwitchComparable } from '../session-state-updates.js';
+import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
 import { isShareScopedState } from '../tab-sharing-ui.js';
 import { focusComposerElement } from '../keyboard-shortcuts.js';
@@ -343,7 +343,12 @@ export function SessionPane({
   }, [markOptimisticFailed, retryOptimisticMessage, serverId, sessionName, ws]);
 
   // ── Usage & thinking state ──────────────────────────────────────────────────
-  const lastUsage = useMemo(() => extractLatestUsage(timelineEvents), [timelineEvents]);
+  const effectiveSession = usePendingDaemonModelSwitch(session, timelineEvents);
+  const matchingUsageEvents = useMemo(
+    () => timelineEvents.filter((e) => e.type === 'usage.update' && doesTimelineEventMatchSessionInstance(e, effectiveSession)),
+    [effectiveSession, timelineEvents],
+  );
+  const lastUsage = useMemo(() => extractLatestUsage(matchingUsageEvents), [matchingUsageEvents]);
 
   const lastCostEvent = useMemo(() => {
     for (let i = timelineEvents.length - 1; i >= 0; i--) {
@@ -402,7 +407,6 @@ export function SessionPane({
   const effectiveRuntimeType = resolveSessionInfoRuntimeType(session);
   const isTransportSession = effectiveRuntimeType === 'transport';
   const effectiveViewMode: ViewMode = isTransportSession ? 'chat' : viewMode;
-  const effectiveSession = usePendingDaemonModelSwitch(session, timelineEvents);
   const controlsSession = useMemo<SessionInfo>(() => {
     if (!isTransportSession || !liveSessionState || liveSessionState === effectiveSession.state) return effectiveSession;
     return { ...effectiveSession, state: liveSessionState as SessionInfo['state'] };

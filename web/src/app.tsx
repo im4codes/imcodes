@@ -542,6 +542,7 @@ import {
 import {
   applyPendingDaemonModelSwitches,
   collectSwitchedSubSessionModels,
+  doesTimelineEventMatchSessionInstance,
   isDaemonModelSwitchUsagePayload,
   isSessionSwitchSupersededBySync,
   looselyEqual,
@@ -7891,55 +7892,57 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (liveState) watchProjectionStore.updateSessionState(event.sessionId, liveState);
         }
         if (event.type === 'usage.update') {
-          const payload = event.payload as { inputTokens?: number; cacheTokens?: number; outputTokens?: number; contextWindow?: number; contextWindowSource?: UsageContextWindowSource; model?: string };
-          // Model detection
-          if (payload.model) {
-            const rawModel = String(payload.model);
-            const modelStr = rawModel.toLowerCase();
-            // Preserve the full Claude id (e.g. "claude-opus-4-8") so the ctx-bar
-            // label can surface the version ("opus-4.8"). The model picker still
-            // normalizes this to its canonical option via
-            // normalizeClaudeCodeModelId, so selection is unaffected.
-            const claudeM: string | null =
-              (modelStr.includes('opus') || modelStr.includes('sonnet') || modelStr.includes('haiku'))
-                ? rawModel
-                : null;
-            const gptM = modelStr.match(/\b(gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*)\b/);
-            const gemM = modelStr.match(/\b(gemini[- ]\d[\w.-]*)\b/);
-            const det = claudeM
-              ?? (gptM ? gptM[1] : null)
-              ?? (gemM ? gemM[1] : null)
-              ?? (isDaemonModelSwitchUsagePayload(payload) ? rawModel.trim() : null);
-            if (det) {
-              recordDetectedModel(event.sessionId, det);
+          const currentRawTarget = event.sessionId.startsWith('deck_sub_')
+            ? rawSubSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId)
+            : sessionsRef.current.find((candidate) => candidate.name === event.sessionId);
+          if (doesTimelineEventMatchSessionInstance(event, currentRawTarget)) {
+            const payload = event.payload as { inputTokens?: number; cacheTokens?: number; outputTokens?: number; contextWindow?: number; contextWindowSource?: UsageContextWindowSource; model?: string };
+            // Model detection
+            if (payload.model) {
+              const rawModel = String(payload.model);
+              const modelStr = rawModel.toLowerCase();
+              // Preserve the full Claude id (e.g. "claude-opus-4-8") so the ctx-bar
+              // label can surface the version ("opus-4.8"). The model picker still
+              // normalizes this to its canonical option via
+              // normalizeClaudeCodeModelId, so selection is unaffected.
+              const claudeM: string | null =
+                (modelStr.includes('opus') || modelStr.includes('sonnet') || modelStr.includes('haiku'))
+                  ? rawModel
+                  : null;
+              const gptM = modelStr.match(/\b(gpt-\d+(?:\.\d+)?(?:-[a-z0-9]+)*)\b/);
+              const gemM = modelStr.match(/\b(gemini[- ]\d[\w.-]*)\b/);
+              const det = claudeM
+                ?? (gptM ? gptM[1] : null)
+                ?? (gemM ? gemM[1] : null)
+                ?? (isDaemonModelSwitchUsagePayload(payload) ? rawModel.trim() : null);
+              if (det) {
+                recordDetectedModel(event.sessionId, det);
+              }
+              if (isDaemonModelSwitchUsagePayload(payload)) {
+                setPendingDaemonModelSwitches((prev) =>
+                  recordPendingDaemonModelSwitch(prev, event.sessionId, rawModel, currentRawTarget, event),
+                );
+              }
             }
-            if (isDaemonModelSwitchUsagePayload(payload)) {
-              const currentTarget = event.sessionId.startsWith('deck_sub_')
-                ? rawSubSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId)
-                : sessionsRef.current.find((candidate) => candidate.name === event.sessionId);
-              setPendingDaemonModelSwitches((prev) =>
-                recordPendingDaemonModelSwitch(prev, event.sessionId, rawModel, currentTarget),
+            // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
+            if (event.sessionId.startsWith('deck_sub_')) {
+              const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
+              const detectedModel = detectedModelsRef.current.get(event.sessionId);
+              const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, payload.model);
+              const effectiveModel = resolveSubUsageUpdateDisplayModel(
+                payload,
+                sub,
+                detectedModel,
+                payload.model,
+                legacyCodexModel,
               );
+              const displayPayload = effectiveModel && payload.model !== effectiveModel
+                ? { ...payload, model: effectiveModel }
+                : payload;
+              // Token usage arrives at up to 25 Hz per session; commit it in one
+              // batch per interval instead of re-rendering the app per frame.
+              subUsageBatcherRef.current?.push(event.sessionId, (current) => mergeUsageUpdate(current, displayPayload as Record<string, unknown>));
             }
-          }
-          // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
-          if (event.sessionId.startsWith('deck_sub_')) {
-            const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
-            const detectedModel = detectedModelsRef.current.get(event.sessionId);
-            const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, payload.model);
-            const effectiveModel = resolveSubUsageUpdateDisplayModel(
-              payload,
-              sub,
-              detectedModel,
-              payload.model,
-              legacyCodexModel,
-            );
-            const displayPayload = effectiveModel && payload.model !== effectiveModel
-              ? { ...payload, model: effectiveModel }
-              : payload;
-            // Token usage arrives at up to 25 Hz per session; commit it in one
-            // batch per interval instead of re-rendering the app per frame.
-            subUsageBatcherRef.current?.push(event.sessionId, (current) => mergeUsageUpdate(current, displayPayload as Record<string, unknown>));
           }
         }
       }

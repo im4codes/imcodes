@@ -2,16 +2,18 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import {
   applyPendingDaemonModelSwitch,
+  doesTimelineEventMatchSessionInstance,
   isDaemonModelSwitchUsagePayload,
   recordPendingDaemonModelSwitch,
   type PendingDaemonModelSwitch,
   type PendingDaemonModelTarget,
+  type TimelineEventIdentityLike,
 } from '../session-state-updates.js';
 
-interface UsageTimelineEventLike {
+type UsageTimelineEventLike = TimelineEventIdentityLike & {
   type: string;
   payload?: Record<string, unknown>;
-}
+};
 
 /**
  * Fallback live-event convergence for standalone SessionPane / SubSessionWindow
@@ -55,8 +57,9 @@ export function usePendingDaemonModelSwitch<T extends PendingDaemonModelTarget>(
           model?: string;
         };
         if (!isDaemonModelSwitchUsagePayload(payload)) continue;
+        if (!doesTimelineEventMatchSessionInstance(event, target)) continue;
         const prevMap = nextPending ? new Map([[sessionKey, nextPending]]) : new Map<string, PendingDaemonModelSwitch>();
-        const updatedMap = recordPendingDaemonModelSwitch(prevMap, sessionKey, payload.model!, target);
+        const updatedMap = recordPendingDaemonModelSwitch(prevMap, sessionKey, payload.model!, target, event);
         nextPending = updatedMap.get(sessionKey);
       }
     }
