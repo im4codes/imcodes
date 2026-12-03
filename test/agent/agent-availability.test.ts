@@ -16,6 +16,7 @@ import {
   resolveOpenCodeCliBinary,
   resolveOpenCodeTransport,
 } from '../../src/agent/providers/opencode-cli.js';
+import { assertEmbeddedOpenCodeSdkNodeSupport } from '../../src/agent/providers/opencode-sdk.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import { SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
@@ -919,5 +920,64 @@ describe('detectInstalledAgents()', () => {
       env: { PATH: pathDir, OPENCODE_BIN: invalidExplicit },
       homeDir: tempRoot,
     })).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CONFIG_ERROR });
+
+    // 7) Precedence combinations:
+    // a) Node 22 + IMCODES_OPENCODE_TRANSPORT=embedded + valid executable OPENCODE_BIN:
+    //    runtime chooses embedded (explicit-embedded) and rejects Node 22 -> availability MUST report false.
+    const explicitEmbeddedEnv = {
+      PATH: pathDir,
+      IMCODES_OPENCODE_TRANSPORT: 'embedded',
+      OPENCODE_BIN: pathOpencode,
+    };
+    const explicitEmbeddedAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '22.12.0',
+        env: explicitEmbeddedEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        resolvePackageRoot: () => '/opt/imcodes/node_modules/@opencode/sdk',
+        isProviderConnected: () => false,
+      },
+    });
+    const explicitEmbeddedRuntime = await resolveOpenCodeTransport({
+      hookOverridden: false,
+      env: explicitEmbeddedEnv,
+      homeDir: tempRoot,
+      nodeVersion: '22.12.0',
+      resolvePackageRoot: () => '/opt/imcodes/node_modules/@opencode/sdk',
+    });
+    expect(explicitEmbeddedRuntime).toEqual({ mode: 'embedded', reason: 'explicit-embedded' });
+    expect(() => assertEmbeddedOpenCodeSdkNodeSupport('22.12.0')).toThrow();
+    expect(explicitEmbeddedAvail['opencode-sdk']?.installed).toBe(false);
+    expect(explicitEmbeddedAvail['opencode-sdk']?.reason).toContain('Node.js >= 24');
+
+    // b) Node 24 with @opencode/sdk + IMCODES_OPENCODE_DB_PATH + invalid OPENCODE_BIN:
+    //    runtime chooses embedded (database-path) without using OPENCODE_BIN -> availability MUST report true.
+    const dbPathEmbeddedEnv = {
+      PATH: '/usr/bin',
+      IMCODES_OPENCODE_DB_PATH: path.join(tempRoot, 'opencode.db'),
+      OPENCODE_BIN: invalidExplicit,
+    };
+    const dbPathAvail = await detectInstalledAgents({
+      forceRefresh: true,
+      deps: {
+        nodeVersion: '24.16.0',
+        env: dbPathEmbeddedEnv,
+        homeDir: tempRoot,
+        imcodesHomeDir: path.join(tempRoot, '.imcodes'),
+        isElevated: false,
+        isProviderConnected: () => false,
+      },
+    });
+    const dbPathRuntime = await resolveOpenCodeTransport({
+      hookOverridden: false,
+      env: dbPathEmbeddedEnv,
+      homeDir: tempRoot,
+      nodeVersion: '24.16.0',
+    });
+    expect(dbPathRuntime).toEqual({ mode: 'embedded', reason: 'database-path' });
+    expect(dbPathAvail['opencode-sdk']?.installed).toBe(true);
   });
 });

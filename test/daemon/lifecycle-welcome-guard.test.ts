@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as agentAvailability from '../../src/agent/agent-availability.js';
@@ -11,6 +11,10 @@ import {
   reconcileRuntimesAfterWorkerSessionSync,
   runWelcomeBootstrapNonBlocking,
 } from '../../src/daemon/lifecycle.js';
+import {
+  WELCOME_SENTINEL_FILENAME,
+  maybeBootstrapWelcomeSession,
+} from '../../src/daemon/welcome-session-bootstrap.js';
 import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { WORKER_SESSION_SYNC_STATUS } from '../../shared/worker-session-snapshot.js';
 
@@ -153,5 +157,91 @@ describe('lifecycle welcome bootstrap test-mode guard', () => {
     triggerBgDone({ status: 'no_available_sdk' });
     await new Promise((r) => setTimeout(r, 50));
     expect(activeInstallBootstrap).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers via single delayed retry in lifecycle when background install succeeds but initial OpenCode probe or refresh fails transiently', async () => {
+    for (const mode of ['probe_transient_fail', 'refresh_transient_fail'] as const) {
+      __resetWelcomeBootstrapRetryForTests();
+      const stateDir = mkdtempSync(join(tmpdir(), `imcodes-lifecycle-bg-recovery-${mode}-`));
+      try {
+        let installed = false;
+        let resolveInstall!: (v: { status: string; path?: string }) => void;
+        const installGate = new Promise<{ status: string; path?: string }>((resolve) => {
+          resolveInstall = resolve;
+        });
+        let detectAttempt = 0;
+        let probeAttempt = 0;
+        const createdSessions: Array<{ name: string }> = [];
+        const sentMessages: Array<Record<string, unknown>> = [];
+        const fakeLink = {
+          daemonVersion: '0.1.2',
+          send: (msg: Record<string, unknown>) => { sentMessages.push(msg); },
+        } as unknown as Parameters<typeof runWelcomeBootstrapNonBlocking>[0];
+
+        const launchSession = vi.fn(async () => {
+          createdSessions.push({ name: 'deck_welcome_brain' });
+        });
+
+        // 1) Initial startup runs real maybeBootstrapWelcomeSession -> starts install and returns immediately while install is pending
+        const initRes = await runWelcomeBootstrapNonBlocking(
+          fakeLink,
+          true,
+          { status: WORKER_SESSION_SYNC_STATUS.APPLIED, remoteSessionCount: 0, remoteSubSessionCount: 0 },
+          `srv-${mode}`,
+          {
+            allowInTest: true,
+            retryDelayMs: 20,
+            listSessionsFn: () => createdSessions,
+            bootstrapFn: (deps) => maybeBootstrapWelcomeSession({
+              ...deps,
+              stateDir,
+              env: {},
+              listSessions: () => createdSessions,
+              detectInstalledAgents: async () => {
+                detectAttempt += 1;
+                if (mode === 'refresh_transient_fail' && detectAttempt === 2) {
+                  throw new Error('transient refresh error');
+                }
+                return { 'opencode-sdk': { installed } };
+              },
+              installOpenCodeCli: async () => await installGate,
+              ensureProviderConnected: async () => {
+                probeAttempt += 1;
+                if (mode === 'probe_transient_fail' && probeAttempt === 1) {
+                  throw new Error('transient catalog error');
+                }
+                return {
+                  listModels: async () => ({
+                    isAuthenticated: true,
+                    models: [{ id: 'opencode/big-pickle', name: 'Big Pickle' }],
+                  }),
+                };
+              },
+              launchSession,
+              emitTimelineNotice: vi.fn(),
+            }),
+          },
+        );
+        expect(initRes).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+        expect(launchSession).not.toHaveBeenCalled();
+
+        // Wait past retryDelayMs while install is STILL pending -> retry must NOT fire yet!
+        await new Promise((r) => setTimeout(r, 40));
+        expect(detectAttempt).toBe(1);
+        expect(launchSession).not.toHaveBeenCalled();
+
+        // Finish install -> hits transient error once -> hands off cleanly to schedule ONE delayed retry -> Welcome created once!
+        installed = true;
+        resolveInstall({ status: 'installed', path: '/home/u/.opencode/bin/opencode' });
+        await vi.waitFor(() => {
+          expect(launchSession).toHaveBeenCalledTimes(1);
+        }, { timeout: 2_000 });
+        expect(existsSync(join(stateDir, WELCOME_SENTINEL_FILENAME))).toBe(true);
+        expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe(`srv-${mode}`);
+        expect(sentMessages.some((m) => m.type === 'session_list')).toBe(true);
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
+      }
+    }
   });
 });

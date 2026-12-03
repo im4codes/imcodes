@@ -1079,4 +1079,66 @@ describe('welcome-session-bootstrap', () => {
     expect(launchSession).toHaveBeenCalledTimes(1);
     expect(JSON.parse(readFileSync(join(stateDir, WELCOME_SENTINEL_FILENAME), 'utf8')).serverId).toBe('srv-interleave');
   });
+
+  it('hands off clean no_available_sdk (without backgroundInstallActive) after background install hits transient probe or refresh errors', async () => {
+    // 1) Install succeeds, follow-up OpenCode probe transiently fails -> final callback receives clean { status: 'no_available_sdk' }
+    const transientDir = makeStateDir();
+    let installed = false;
+    const bgResults1: Array<Record<string, unknown>> = [];
+    let bgDone1Resolve!: () => void;
+    const bgDone1 = new Promise<void>((resolve) => { bgDone1Resolve = resolve; });
+
+    const r1 = await maybeBootstrapWelcomeSession({
+      stateDir: transientDir,
+      serverId: 'srv-bg-probe-err',
+      allowInTest: true,
+      env: {},
+      listSessions: () => [],
+      detectInstalledAgents: async () => ({ 'opencode-sdk': { installed } }),
+      installOpenCodeCli: async () => {
+        installed = true;
+        return { status: 'installed', path: '/home/u/.opencode/bin/opencode' };
+      },
+      ensureProviderConnected: async () => {
+        throw new Error('transient catalog fetch timeout');
+      },
+      onBackgroundBootstrapResult: (res) => {
+        bgResults1.push(res as unknown as Record<string, unknown>);
+        bgDone1Resolve();
+      },
+      launchSession: vi.fn(async () => {}),
+    });
+    expect(r1).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+    await bgDone1;
+    expect(bgResults1).toEqual([{ status: 'no_available_sdk' }]);
+
+    // 2) Install succeeds, detectInstalledAgents throws on refresh -> final callback STILL runs with clean { status: 'no_available_sdk' }
+    const refreshErrDir = makeStateDir();
+    let detectCalls = 0;
+    const bgResults2: Array<Record<string, unknown>> = [];
+    let bgDone2Resolve!: () => void;
+    const bgDone2 = new Promise<void>((resolve) => { bgDone2Resolve = resolve; });
+
+    const r2 = await maybeBootstrapWelcomeSession({
+      stateDir: refreshErrDir,
+      serverId: 'srv-bg-refresh-err',
+      allowInTest: true,
+      env: {},
+      listSessions: () => [],
+      detectInstalledAgents: async () => {
+        detectCalls += 1;
+        if (detectCalls === 1) return { 'opencode-sdk': { installed: false } };
+        throw new Error('transient detect refresh error');
+      },
+      installOpenCodeCli: async () => ({ status: 'installed', path: '/home/u/.opencode/bin/opencode' }),
+      onBackgroundBootstrapResult: (res) => {
+        bgResults2.push(res as unknown as Record<string, unknown>);
+        bgDone2Resolve();
+      },
+      launchSession: vi.fn(async () => {}),
+    });
+    expect(r2).toEqual({ status: 'no_available_sdk', backgroundInstallActive: true });
+    await bgDone2;
+    expect(bgResults2).toEqual([{ status: 'no_available_sdk' }]);
+  });
 });

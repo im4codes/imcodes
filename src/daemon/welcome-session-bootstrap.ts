@@ -362,7 +362,7 @@ function scheduleBackgroundOpenCodeInstall(
   });
   let bgTask!: Promise<void>;
   bgTask = (async () => {
-    let installSucceeded = false;
+    let finalResult: WelcomeBootstrapResult = { status: 'no_available_sdk' };
     try {
       const installRes = await installFn();
       if (installRes.status !== 'installed' && installRes.status !== 'existing') {
@@ -372,7 +372,6 @@ function scheduleBackgroundOpenCodeInstall(
         );
         return;
       }
-      installSucceeded = true;
 
       let refreshedAgents: Partial<AgentAvailabilityMap>;
       let checkedAt: number;
@@ -397,7 +396,7 @@ function scheduleBackgroundOpenCodeInstall(
       const readSessions = deps?.listSessions ?? (() => listSessions());
       const localCount = readSessions().length;
       if (localCount > 0) {
-        await deps?.onBackgroundBootstrapResult?.({ status: 'skipped_existing_sessions' });
+        finalResult = { status: 'skipped_existing_sessions' };
         return;
       }
 
@@ -410,7 +409,7 @@ function scheduleBackgroundOpenCodeInstall(
         deps?.workerSyncOutcome,
       );
       if (blocking) {
-        await deps?.onBackgroundBootstrapResult?.({ status: blocking });
+        finalResult = { status: blocking };
         return;
       }
 
@@ -421,16 +420,20 @@ function scheduleBackgroundOpenCodeInstall(
         allowBackgroundInstall: false,
         preDetectedAgents: refreshedAgents,
       });
-      await deps?.onBackgroundBootstrapResult?.(followUpResult);
+      // Because this background task owns the install lock through its follow-up probe, normalize
+      // a still-unusable no_available_sdk result without backgroundInstallActive so lifecycle can
+      // schedule its bounded retry after the lock clears in `finally`.
+      finalResult = followUpResult.status === 'no_available_sdk'
+        ? { status: 'no_available_sdk' }
+        : followUpResult;
     } catch (err) {
       logger.warn({ err }, 'welcome bootstrap: background OpenCode CLI install failed (non-fatal)');
+      finalResult = { status: 'no_available_sdk' };
     } finally {
       if (openCodeInstallInFlight.get(stateDir) === bgTask) {
         openCodeInstallInFlight.delete(stateDir);
       }
-      if (!installSucceeded) {
-        await deps?.onBackgroundBootstrapResult?.({ status: 'no_available_sdk' })?.catch?.(() => undefined);
-      }
+      await Promise.resolve(deps?.onBackgroundBootstrapResult?.(finalResult)).catch(() => undefined);
     }
   })();
   openCodeInstallInFlight.set(stateDir, bgTask);

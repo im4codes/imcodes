@@ -557,6 +557,58 @@ export async function probeOpenCodeCli(
   }
 }
 
+export type OpenCodeTransportPolicyDecision =
+  | { kind: 'embedded'; reason: 'explicit-embedded' | 'database-path' }
+  | { kind: 'cli_search'; cliForced: boolean; explicitBinary?: string; explicitTransport?: string }
+  | { kind: 'invalid_config'; message: string };
+
+export function evaluateOpenCodeTransportPolicy(options: {
+  config?: ProviderConfig;
+  env?: NodeJS.ProcessEnv;
+  nodeVersion?: string;
+  resolvePackageRoot?: (specifier: string, packageName?: string) => string | null;
+} = {}): OpenCodeTransportPolicyDecision {
+  const env = options.env ?? process.env;
+  const explicitTransport = (
+    safeString(options.config?.transport) ?? safeString(env.IMCODES_OPENCODE_TRANSPORT)
+  )?.toLowerCase();
+
+  if (explicitTransport === 'embedded') {
+    return { kind: 'embedded', reason: 'explicit-embedded' };
+  }
+  const databasePath = safeString(options.config?.databasePath) ?? safeString(env.IMCODES_OPENCODE_DB_PATH);
+  const embeddedSupported = isEmbeddedOpenCodeRuntimeSupported({
+    nodeVersion: options.nodeVersion,
+    resolvePackageRoot: options.resolvePackageRoot,
+  });
+  if (databasePath && (!explicitTransport || explicitTransport === 'auto') && embeddedSupported) {
+    return { kind: 'embedded', reason: 'database-path' };
+  }
+  if (
+    explicitTransport
+    && explicitTransport !== 'auto'
+    && explicitTransport !== 'cli'
+    && explicitTransport !== OPENCODE_TRANSPORT_MODES.V1_CLI
+    && explicitTransport !== OPENCODE_TRANSPORT_MODES.V2_CLI
+  ) {
+    return { kind: 'invalid_config', message: `Unsupported OpenCode transport setting: ${explicitTransport}` };
+  }
+
+  const explicitBinary = safeString(options.config?.binaryPath) ?? safeString(env.OPENCODE_BIN);
+  const cliForced = Boolean(
+    explicitBinary
+    || explicitTransport === 'cli'
+    || explicitTransport === OPENCODE_TRANSPORT_MODES.V1_CLI
+    || explicitTransport === OPENCODE_TRANSPORT_MODES.V2_CLI,
+  );
+  return {
+    kind: 'cli_search',
+    cliForced,
+    ...(explicitBinary ? { explicitBinary } : {}),
+    ...(explicitTransport ? { explicitTransport } : {}),
+  };
+}
+
 export async function resolveOpenCodeTransport(options: {
   hookOverridden: boolean;
   config?: ProviderConfig;
@@ -574,38 +626,19 @@ export async function resolveOpenCodeTransport(options: {
     return { mode: OPENCODE_TRANSPORT_MODES.HOOK_OVERRIDE, reason: 'runtime-hook-override' };
   }
   const env = options.env ?? process.env;
-  const explicitTransport = (
-    safeString(options.config?.transport) ?? safeString(env.IMCODES_OPENCODE_TRANSPORT)
-  )?.toLowerCase();
-
-  const databasePath = safeString(options.config?.databasePath) ?? safeString(env.IMCODES_OPENCODE_DB_PATH);
-  if (explicitTransport === 'embedded') {
-    return { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'explicit-embedded' };
-  }
-  const embeddedSupported = isEmbeddedOpenCodeRuntimeSupported({
+  const policy = evaluateOpenCodeTransportPolicy({
+    config: options.config,
+    env,
     nodeVersion: options.nodeVersion,
     resolvePackageRoot: options.resolvePackageRoot,
   });
-  if (databasePath && (!explicitTransport || explicitTransport === 'auto') && embeddedSupported) {
-    return { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: 'database-path' };
+  if (policy.kind === 'embedded') {
+    return { mode: OPENCODE_TRANSPORT_MODES.EMBEDDED, reason: policy.reason };
   }
-  if (
-    explicitTransport
-    && explicitTransport !== 'auto'
-    && explicitTransport !== 'cli'
-    && explicitTransport !== OPENCODE_TRANSPORT_MODES.V1_CLI
-    && explicitTransport !== OPENCODE_TRANSPORT_MODES.V2_CLI
-  ) {
-    throw configError(`Unsupported OpenCode transport setting: ${explicitTransport}`);
+  if (policy.kind === 'invalid_config') {
+    throw configError(policy.message);
   }
-
-  const explicitBinary = safeString(options.config?.binaryPath) ?? safeString(env.OPENCODE_BIN);
-  const cliForced = Boolean(
-    explicitBinary
-    || explicitTransport === 'cli'
-    || explicitTransport === OPENCODE_TRANSPORT_MODES.V1_CLI
-    || explicitTransport === OPENCODE_TRANSPORT_MODES.V2_CLI,
-  );
+  const { explicitBinary, explicitTransport, cliForced } = policy;
 
   const launchPlan = resolveOpenCodeCliLaunchPlan({
     binaryPath: safeString(options.config?.binaryPath),

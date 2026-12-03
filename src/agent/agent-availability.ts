@@ -15,6 +15,7 @@ import { GROK_CLI_BINARY, GROK_CLI_PATH_ENV } from './providers/grok-sdk.js';
 import { canUseOpenCodeHomeFallbackAsync, resolveOpenCodeCliAsync } from './opencode-cli-path.js';
 import {
   MIN_EMBEDDED_OPENCODE_NODE_MAJOR,
+  evaluateOpenCodeTransportPolicy,
   isEmbeddedOpenCodeRuntimeSupported,
   parseNodeMajorVersion,
   resolveOpenCodeCliAsyncForSdk,
@@ -437,47 +438,33 @@ async function probeOpenCode(deps: AgentAvailabilityProbeDeps, requireSdkPackage
   const nodeVersion = deps.nodeVersion ?? process.versions.node;
   const nodeMajor = parseNodeMajorVersion(nodeVersion);
   const rootMain = deps.resolvePackageRoot('@opencode/sdk', '@opencode/sdk');
-  const explicitBin = deps.env.OPENCODE_BIN?.trim();
-  const explicitTransport = deps.env.IMCODES_OPENCODE_TRANSPORT?.trim().toLowerCase();
-  const cliForced = Boolean(
-    explicitBin
-    || explicitTransport === 'cli'
-    || explicitTransport === 'v1-cli'
-    || explicitTransport === 'v2-cli',
-  );
-
-  // Authoritative explicit OPENCODE_BIN / CLI transport: match resolveOpenCodeTransport() directly.
-  if (cliForced) {
-    const resolvedExplicit = await resolveOpenCodeCliAsyncForSdk({
-      env: deps.env,
-      platform: deps.platform,
-      homeDir: deps.homeDir,
-      ...(deps.isElevated !== undefined ? { isElevated: deps.isElevated } : {}),
-      isExecutableFile: deps.isExecutableFile,
-    });
-    if (resolvedExplicit) return { installed: true };
-    return {
-      installed: false,
-      reason: explicitBin
-        ? `Configured OPENCODE_BIN was not found or is not executable: ${explicitBin}`
-        : 'opencode CLI transport requested, but opencode CLI not found',
-    };
-  }
-
-  if (isEmbeddedOpenCodeRuntimeSupported({
+  const policy = evaluateOpenCodeTransportPolicy({
+    env: deps.env,
     nodeVersion,
     resolvePackageRoot: deps.resolvePackageRoot,
-  })) {
-    return { installed: true };
+  });
+
+  if (policy.kind === 'invalid_config') {
+    return { installed: false, reason: policy.message };
   }
 
-  if (explicitTransport === 'embedded') {
+  if (policy.kind === 'embedded') {
+    if (isEmbeddedOpenCodeRuntimeSupported({ nodeVersion, resolvePackageRoot: deps.resolvePackageRoot })) {
+      return { installed: true };
+    }
     return {
       installed: false,
       reason: !rootMain
         ? '@opencode/sdk package not installed'
         : `Embedded @opencode/sdk requires Node.js >= ${MIN_EMBEDDED_OPENCODE_NODE_MAJOR} (current: v${nodeVersion})`,
     };
+  }
+
+  if (!policy.cliForced && isEmbeddedOpenCodeRuntimeSupported({
+    nodeVersion,
+    resolvePackageRoot: deps.resolvePackageRoot,
+  })) {
+    return { installed: true };
   }
 
   const resolvedCli = await resolveOpenCodeCliAsyncForSdk({
@@ -491,6 +478,15 @@ async function probeOpenCode(deps: AgentAvailabilityProbeDeps, requireSdkPackage
     return { installed: true };
   }
 
+  if (policy.explicitBinary) {
+    return {
+      installed: false,
+      reason: `Configured OPENCODE_BIN was not found or is not executable: ${policy.explicitBinary}`,
+    };
+  }
+  if (policy.cliForced) {
+    return { installed: false, reason: 'opencode CLI transport requested, but opencode CLI not found' };
+  }
   if (!rootMain) {
     return { installed: false, reason: '@opencode/sdk package not installed and opencode CLI not found' };
   }
