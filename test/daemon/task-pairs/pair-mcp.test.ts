@@ -1522,6 +1522,209 @@ describe('pair MCP projections', () => {
       await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
         taskId: explicitId, verdict: 'REWORK', blocking: 'P0', p0: 1, idempotencyKey: 'fixed-explicit-key',
       })).resolves.toMatchObject({ status: 'ok', idempotentReplay: true });
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: explicitId, action: 'done', force: true, idempotencyKey: 'close-explicit' });
+
+      // 5. Counterexample (P0 #1): rejected NEXT_ROUND after READY_FOR_AUDIT and rejected PAIR_CLOSE before PASS never consume canonical default keys.
+      const rejectedPoisonId = 'tsk_rejected_poison_guard';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(rejectedPoisonId, 'in_audit'),
+        round: 1,
+        material: { worktree: '/tmp/wt-poison', head: '111aaaa', at: 10 },
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: rejectedPoisonId, action: 'done',
+      })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: rejectedPoisonId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: rejectedPoisonId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', effect: 'next_round' });
+
+      // Executor opens Delivery Round 2 READY_FOR_AUDIT; a late pair_next_round retry while in_audit is rejected WITHOUT poisoning Delivery Round 2->3.
+      const poisonReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: rejectedPoisonId, attrs: { worktree: '/tmp/wt-poison', head: '222bbbb' } },
+        source: 'marker',
+        eventId: 'evt-poison-ready-2',
+      });
+      if (poisonReady2.settled) await poisonReady2.settled;
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: rejectedPoisonId,
+      })).resolves.toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: rejectedPoisonId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: rejectedPoisonId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, rejectedPoisonId)?.state.deliveryRound).toBe(3);
+
+      // Same-attrs PAIR_CLOSE after Delivery Round 3 PASS closes cleanly instead of replaying the earlier pre-PASS rejection.
+      const poisonReady3 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: rejectedPoisonId, attrs: { worktree: '/tmp/wt-poison', head: '333cccc' } },
+        source: 'marker',
+        eventId: 'evt-poison-ready-3',
+      });
+      if (poisonReady3.settled) await poisonReady3.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: rejectedPoisonId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
+        taskId: rejectedPoisonId, action: 'done',
+      })).resolves.toMatchObject({ status: 'ok', state: 'done', effect: 'status', idempotentReplay: false });
+
+      // 6. Counterexample (P0 #2): pre-upgrade legacy default keys replay within the same round, while never swallowing new rounds or cross-round toggles.
+      const legacyPassId = 'tsk_legacy_pass_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyPassId, 'passed'),
+        round: 1,
+        passRound: 1,
+        material: { worktree: '/tmp/wt-legacy-pass', head: 'aaa1111', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-pass:${PROJECT}:${legacyPassId}:[]`,
+        project: PROJECT,
+        taskId: legacyPassId,
+        writer: AUD,
+        role: 'auditor',
+        verb: 'PASS',
+        attrs: { __round: '1', __head: 'aaa1111' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'passed',
+        at: 10,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyPassId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', idempotentReplay: true });
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyPassId, action: 'done', force: true, idempotencyKey: 'close-legacy-pass' });
+
+      const legacyReworkId = 'tsk_legacy_rework_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyReworkId, 'rework'),
+        round: 1,
+        material: { worktree: '/tmp/wt-legacy-rw', head: 'aaa1111', at: 10 },
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-rework:${PROJECT}:${legacyReworkId}:[["blocking","P0"],["p0","1"]]`,
+        project: PROJECT,
+        taskId: legacyReworkId,
+        writer: AUD,
+        role: 'auditor',
+        verb: 'REWORK',
+        attrs: { blocking: 'P0', p0: '1', __round: '1', __head: 'aaa1111' },
+        effect: 'verdict',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'in_audit',
+        toStatus: 'rework',
+        at: 10,
+      });
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyReworkId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', idempotentReplay: true });
+      const legacyRwReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: legacyReworkId, attrs: { worktree: '/tmp/wt-legacy-rw', head: 'bbb2222' } },
+        source: 'marker',
+        eventId: 'evt-legacy-rw-ready-2',
+      });
+      if (legacyRwReady2.settled) await legacyRwReady2.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyReworkId, verdict: 'REWORK', blocking: 'P0', p0: 1,
+      })).resolves.toMatchObject({ status: 'ok', state: 'rework', effect: 'verdict', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, legacyReworkId)?.state.lastVerdict?.round).toBe(2);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyReworkId, action: 'done', force: true, idempotencyKey: 'close-legacy-rw' });
+
+      const legacyNextId = 'tsk_legacy_next_round_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyNextId, 'working'),
+        round: 1,
+        deliveryRound: 2,
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-next_round:${PROJECT}:${legacyNextId}:[]`,
+        project: PROJECT,
+        taskId: legacyNextId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'NEXT_ROUND',
+        attrs: {},
+        effect: 'next_round',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'passed',
+        toStatus: 'working',
+        at: 10,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: legacyNextId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', idempotentReplay: true });
+      const legacyNextReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: legacyNextId, attrs: { worktree: '/tmp/wt-legacy-next', head: 'ccc3333' } },
+        source: 'marker',
+        eventId: 'evt-legacy-next-ready-2',
+      });
+      if (legacyNextReady2.settled) await legacyNextReady2.settled;
+      await expect(auditorHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_VERDICT]({
+        taskId: legacyNextId, verdict: 'PASS',
+      })).resolves.toMatchObject({ status: 'ok', state: 'passed', effect: 'verdict' });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_NEXT_ROUND]({
+        taskId: legacyNextId,
+      })).resolves.toMatchObject({ status: 'ok', state: 'working', effect: 'next_round', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, legacyNextId)?.state.deliveryRound).toBe(3);
+      await brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({ taskId: legacyNextId, action: 'done', force: true, idempotencyKey: 'close-legacy-next' });
+
+      const legacyReassignId = 'tsk_legacy_reassign_upgrade';
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        ...pair(legacyReassignId, 'working'),
+        executor: altExec,
+        round: 1,
+      });
+      getTaskPairStore().recordEvent({
+        id: `mcp:pair-reassign:${PROJECT}:${legacyReassignId}:[["executor","${altExec}"]]`,
+        project: PROJECT,
+        taskId: legacyReassignId,
+        writer: BRAIN,
+        role: 'brain',
+        verb: 'REASSIGN',
+        attrs: { executor: altExec },
+        effect: 'reassigned',
+        unusual: false,
+        source: 'mcp',
+        fromStatus: 'working',
+        toStatus: 'working',
+        at: 10,
+      });
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+        taskId: legacyReassignId, executor: altExec,
+      })).resolves.toMatchObject({ status: 'ok', idempotentReplay: true });
+      expect(getTaskPairStore().listEvents(PROJECT, legacyReassignId).filter((event) => event.verb === 'REASSIGN')).toHaveLength(1);
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+        taskId: legacyReassignId, executor: EXEC,
+      })).resolves.toMatchObject({ status: 'ok', effect: 'reassigned', idempotentReplay: false });
+      const legacyReassignReady2 = taskPairService.applyMarker({
+        project: PROJECT,
+        writer: EXEC,
+        marker: { verb: 'READY_FOR_AUDIT', knownVerb: 'READY_FOR_AUDIT', taskId: legacyReassignId, attrs: {} },
+        source: 'marker',
+        eventId: 'evt-legacy-reassign-ready-2',
+        now: 20,
+      });
+      if (legacyReassignReady2.settled) await legacyReassignReady2.settled;
+      await expect(brainHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_REASSIGN]({
+        taskId: legacyReassignId, executor: altExec,
+      })).resolves.toMatchObject({ status: 'ok', effect: 'reassigned', idempotentReplay: false });
+      expect(getTaskPairStore().getPair(PROJECT, legacyReassignId)?.state.executor).toBe(altExec);
     } finally {
       await taskPairService.waitForIdle();
       setTaskPairDeliveryDepsForTests(undefined);

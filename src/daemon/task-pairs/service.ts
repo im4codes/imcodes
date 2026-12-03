@@ -1034,8 +1034,13 @@ export class TaskPairService {
     const eventAttrs = input.trustedEventAttrs
       ? { ...baseEventAttrs, ...input.trustedEventAttrs }
       : baseEventAttrs;
+    // Never let a rejected structured MCP attempt consume the canonical
+    // idempotency key of a future valid transition in the same round.
+    const storedEventId = input.source === 'mcp' && transition.unusual && transition.effect === 'recorded'
+      ? `${input.eventId}:rejected:${now}:${randomUUID()}`
+      : input.eventId;
     const event: Parameters<typeof store.recordEvent>[0] = {
-      id: input.eventId,
+      id: storedEventId,
       project: input.project,
       taskId: taskId ?? input.marker.taskId,
       writer: input.writer,
