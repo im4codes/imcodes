@@ -51,7 +51,11 @@ vi.mock('../../src/api.js', () => ({
   fetchSessionSupervisorExecutionPoolCatalog: (...args: unknown[]) => fetchExecutionPoolCatalogMock(...args),
   saveSessionSupervisorDefaults: (_serverId: string, _sessionName: string, value: unknown) => saveSupervisorDefaultsMock(value),
   saveSupervisorDefaults: (...args: unknown[]) => saveSupervisorDefaultsMock(...args),
-  getUserPref: () => fetchSupervisorDefaultsMock(),
+  getUserPref: (key?: string) => (
+    key === 'non_developer_mode' || key === 'non_dev_supervision_disabled_sessions'
+      ? Promise.resolve(null)
+      : fetchSupervisorDefaultsMock()
+  ),
   saveUserPref: (_key: string, value: unknown) => saveSupervisorDefaultsMock(value),
   onUserPrefChanged: () => () => undefined,
   fetchSessionIdentityProfile: (...args: unknown[]) => fetchSessionIdentityProfileMock(...args),
