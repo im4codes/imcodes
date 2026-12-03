@@ -21,8 +21,8 @@ describe('process shared machine authority: wiring', () => {
 
   it('all process input and send paths bind through the same function', async () => {
     const handler = await readSourceAsync(new URL('src/daemon/command-handler.ts', root));
-    // Fast reset send path, regular send path, and raw input path.
-    expect(handler.match(/bindProcessSharedMachineCommand\(/g)?.length).toBe(3);
+    // Fast reset send path, regular send path, raw input path, and ask.answer process/TUI path.
+    expect(handler.match(/bindProcessSharedMachineCommand\(/g)?.length).toBe(4);
     expect(handler).not.toContain('bindProcessSharedMachineAuthority');
   });
 });
