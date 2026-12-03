@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import http from 'node:http';
@@ -14,6 +15,7 @@ import { createPcAppShell } from '../src/shell.js';
 import type { PcAppIpcFrameLike, PcAppIpcInvokeEventLike, PcAppIpcMainLike } from '../src/voice-ipc.js';
 import {
   DESKTOP_PASSKEY_CALLBACK_PATH as SHARED_CALLBACK_PATH,
+  decodeDesktopPasskeyExchangeToken,
   parseDesktopPasskeyCallbackUrl,
 } from '../../../shared/passkey-desktop.js';
 
@@ -59,9 +61,8 @@ describe('PC App passkey loopback auth IPC', () => {
     expect(DESKTOP_PASSKEY_CALLBACK_PATH).toBe(SHARED_CALLBACK_PATH);
   });
 
-  it('launches system browser with validated loopback callback, enforces timing-safe state, ignores probe noise, focuses window, and cleans up', async () => {
+  it('launches system browser with validated loopback callback + PKCE S256 challenge, enforces timing-safe state, combines verifier on callback, and closes port', async () => {
     const { ipcMain, handlers } = createMockIpcMain();
-    const openedUrls: string[] = [];
     let focusedCount = 0;
     let openWaiter: ((url: string) => void) | null = null;
 
@@ -69,7 +70,6 @@ describe('PC App passkey loopback auth IPC', () => {
       isTrustedSender: () => true,
       getCurrentTrustedOrigin: () => 'https://app.im.codes',
       openExternal: (url) => {
-        openedUrls.push(url);
         openWaiter?.(url);
       },
       focusWindow: () => {
@@ -98,11 +98,16 @@ describe('PC App passkey loopback auth IPC', () => {
     expect(launchedUrl.searchParams.get('desktop')).toBe('1');
     expect(launchedUrl.searchParams.get('displayName')).toBe('Alice Mac');
     expect(launchedUrl.searchParams.get('deviceName')).toBe('MacBook Pro');
+    expect(launchedUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    const codeChallenge = launchedUrl.searchParams.get('code_challenge')!;
+    expect(codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
 
     const cbRaw = launchedUrl.searchParams.get('callback')!;
     const parsedCb = parseDesktopPasskeyCallbackUrl(cbRaw);
     expect(parsedCb).not.toBeNull();
     expect(parsedCb!.state).toMatch(/^[a-f0-9]{64}$/);
+    // Callback URL sent to system browser never carries PKCE verifier
+    expect(cbRaw).not.toContain('verifier');
 
     // Browser noise (/favicon.ico) and state mismatches must NOT break the pending ceremony
     const faviconRes = await httpGet(`${parsedCb!.origin}/favicon.ico`);
@@ -110,15 +115,21 @@ describe('PC App passkey loopback auth IPC', () => {
     const badStateRes = await httpGet(`${parsedCb!.origin}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=wrong-state-value-123456&nonce=evil`);
     expect(badStateRes.status).toBe(400);
 
-    // Valid callback with matching state resolves nonce and renders localized HTML
+    // Valid callback with matching state resolves rawNonce.verifier whose SHA-256 equals code_challenge
+    const rawNonce = 'a'.repeat(64);
     const okRes = await httpGet(
-      `${parsedCb!.origin}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(parsedCb!.state!)}&nonce=nonce-abc-123&userId=user-42`,
+      `${parsedCb!.origin}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(parsedCb!.state!)}&nonce=${rawNonce}&userId=user-42`,
     );
     expect(okRes.status).toBe(200);
     expect(okRes.body).toContain('验证成功');
 
     const result = await resultPromise;
-    expect(result).toEqual({ ok: true, nonce: 'nonce-abc-123', userId: 'user-42' });
+    expect(result.ok).toBe(true);
+    expect(result.userId).toBe('user-42');
+    const decoded = decodeDesktopPasskeyExchangeToken(result.nonce);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.nonce).toBe(rawNonce);
+    expect(createHash('sha256').update(decoded!.verifier, 'utf8').digest('base64url')).toBe(codeChallenge);
     expect(focusedCount).toBe(1);
 
     // Loopback server must be closed immediately after callback
@@ -130,7 +141,7 @@ describe('PC App passkey loopback auth IPC', () => {
     expect(handlers.has(PC_APP_AUTH_CHANNELS.cancelPasskey)).toBe(false);
   });
 
-  it('rejects untrusted senders/origins without calling openExternal, and tears down cleanly on cancel, supersede, and timeout', async () => {
+  it('rejects untrusted senders/origins and handles synchronous back-to-back starts, pre-bind cancel/dispose, timeout, and hanging openExternal without leaking ports', async () => {
     const { ipcMain, handlers } = createMockIpcMain();
     let trustedSender = false;
     let trustedOrigin: string | null = 'https://app.im.codes';
@@ -161,56 +172,78 @@ describe('PC App passkey loopback auth IPC', () => {
     expect(await startHandler({ sender: { id: 1 } }, { action: 'login' })).toEqual({ ok: false, error: 'untrusted_origin' });
     expect(openedUrls).toEqual([]);
 
-    // 3. Explicit cancel tears down the ephemeral loopback port
+    // 3. Synchronous back-to-back starts in the same tick cancel #1 before binding and only open #2
     trustedOrigin = 'https://app.im.codes';
-    const firstOpened = new Promise<string>((resolveUrl) => {
-      onOpen = resolveUrl;
-    });
-    const firstPromise = startHandler({ sender: { id: 1 } }, { action: 'login' });
-    const firstCb = new URL(await firstOpened).searchParams.get('callback')!;
+    openedUrls.length = 0;
+    const secondOpened = new Promise<string>((r) => { onOpen = r; });
+    const backToBack1 = startHandler({ sender: { id: 1 } }, { action: 'login' });
+    const backToBack2 = startHandler({ sender: { id: 1 } }, { action: 'register', displayName: 'Second' });
+    expect(await backToBack1).toEqual({ ok: false, error: 'cancelled' });
+    const secondUrl = new URL(await secondOpened);
+    expect(openedUrls).toHaveLength(1);
+    expect(secondUrl.searchParams.get('action')).toBe('register');
     expect(await cancelHandler({ sender: { id: 1 } })).toBe(true);
-    expect(await firstPromise).toEqual({ ok: false, error: 'cancelled' });
-    await expect(httpGet(firstCb)).rejects.toThrow();
+    expect(await backToBack2).toEqual({ ok: false, error: 'cancelled' });
+    await expect(httpGet(secondUrl.searchParams.get('callback')!)).rejects.toThrow();
 
-    // 4. Timeout tears down cleanly
-    const timedOutOpened = new Promise<string>((resolveUrl) => {
-      onOpen = resolveUrl;
+    // 4. Cancel / dispose during pending bind resolves immediately without calling openExternal or leaking listener
+    openedUrls.length = 0;
+    onOpen = null;
+    const preBindStart = startHandler({ sender: { id: 1 } }, { action: 'login' });
+    await cancelHandler({ sender: { id: 1 } });
+    expect(await preBindStart).toEqual({ ok: false, error: 'cancelled' });
+    expect(openedUrls).toEqual([]);
+
+    const disposeCtrl = createPcAppAuthController({
+      isTrustedSender: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      openExternal: (url) => openedUrls.push(url),
+      timeoutMs: 10_000,
     });
+    const { ipcMain: ipc2, handlers: h2 } = createMockIpcMain();
+    disposeCtrl.registerIpc(ipc2);
+    const preDisposeStart = h2.get(PC_APP_AUTH_CHANNELS.startPasskey)!({ sender: { id: 1 } }, { action: 'login' });
+    await disposeCtrl.dispose();
+    expect(await preDisposeStart).toEqual({ ok: false, error: 'cancelled' });
+    expect(openedUrls).toEqual([]);
+
+    // 5. Timeout tears down cleanly
+    const timedOutOpened = new Promise<string>((r) => { onOpen = r; });
     const timedOutPromise = startHandler({ sender: { id: 1 } }, { action: 'login' });
     const timedOutCb = new URL(await timedOutOpened).searchParams.get('callback')!;
     expect(await timedOutPromise).toEqual({ ok: false, error: 'timeout' });
     await expect(httpGet(timedOutCb)).rejects.toThrow();
 
-    // 5. Concurrent start supersedes the earlier ceremony and closes the earlier socket
+    // 6. Hanging openExternal does not block cancel or timeout from settling IPC
+    const hangingCtrl = createPcAppAuthController({
+      isTrustedSender: () => true,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      openExternal: () => new Promise<void>(() => {}),
+      timeoutMs: 70,
+    });
+    const { ipcMain: ipcHang, handlers: hHang } = createMockIpcMain();
+    hangingCtrl.registerIpc(ipcHang);
+    const hangStart = hHang.get(PC_APP_AUTH_CHANNELS.startPasskey)!({ sender: { id: 1 } }, { action: 'login' });
+    expect(await hangStart).toEqual({ ok: false, error: 'timeout' });
+    await hangingCtrl.dispose();
+
+    // 7. Error callback resolves cleanly
     const longController = createPcAppAuthController({
       isTrustedSender: () => true,
       getCurrentTrustedOrigin: () => 'https://app.im.codes',
-      openExternal: (url) => {
-        openedUrls.push(url);
-        onOpen?.(url);
-      },
+      openExternal: (url) => { onOpen?.(url); },
       timeoutMs: 10_000,
     });
-    longController.registerIpc(ipcMain);
-    const startLong = handlers.get(PC_APP_AUTH_CHANNELS.startPasskey)!;
-    const p1Opened = new Promise<string>((r) => { onOpen = r; });
-    const p1 = startLong({ sender: { id: 1 } }, { action: 'login' });
-    const cb1 = new URL(await p1Opened).searchParams.get('callback')!;
-
-    const p2Opened = new Promise<string>((r) => { onOpen = r; });
-    const p2 = startLong({ sender: { id: 1 } }, { action: 'login' });
-    const cb2 = new URL(await p2Opened).searchParams.get('callback')!;
-
-    expect(await p1).toEqual({ ok: false, error: 'cancelled' });
-    await expect(httpGet(cb1)).rejects.toThrow();
-
-    // Callback with error cancels cleanly too
-    const cb2Parsed = parseDesktopPasskeyCallbackUrl(cb2)!;
+    const { ipcMain: ipc3, handlers: h3 } = createMockIpcMain();
+    longController.registerIpc(ipc3);
+    const errOpened = new Promise<string>((r) => { onOpen = r; });
+    const errPromise = h3.get(PC_APP_AUTH_CHANNELS.startPasskey)!({ sender: { id: 1 } }, { action: 'login' });
+    const errCb = parseDesktopPasskeyCallbackUrl(new URL(await errOpened).searchParams.get('callback')!)!;
     const errCallbackRes = await httpGet(
-      `${cb2Parsed.origin}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(cb2Parsed.state!)}&error=account_disabled`,
+      `${errCb.origin}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(errCb.state!)}&error=account_disabled`,
     );
     expect(errCallbackRes.status).toBe(200);
-    expect(await p2).toEqual({ ok: false, error: 'account_disabled' });
+    expect(await errPromise).toEqual({ ok: false, error: 'account_disabled' });
 
     await longController.dispose();
   });

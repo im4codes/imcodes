@@ -212,9 +212,10 @@ export async function issueAuthNonce(
 export async function issueDesktopPasskeyNonce(
   db: Database,
   userId: string,
+  codeChallenge: string,
 ): Promise<string> {
   return issueAuthNonce(db, {
-    apiKey: '',
+    apiKey: codeChallenge,
     userId,
     keyId: DESKTOP_PASSKEY_NONCE_KEY_ID,
   });

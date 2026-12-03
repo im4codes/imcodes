@@ -104,13 +104,15 @@ function closeServer(server: http.Server): Promise<void> {
  * RFC 8252 ephemeral loopback OAuth/Passkey ceremony controller for Electron PC App.
  * Opens the trusted server's `/api/auth/passkey/native` page in the OS system browser
  * so native platform Passkey managers (macOS Passwords / Touch ID, Windows Hello, etc.)
- * can run, then receives the single-use session nonce on a local `127.0.0.1:0` callback.
+ * can run, then receives the single-use PKCE-bound nonce on a local `127.0.0.1:0` callback.
  */
 export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppAuthController {
   const timeoutMs = Math.max(50, deps.timeoutMs ?? PC_APP_PASSKEY_DEFAULT_TIMEOUT_MS);
   let registeredIpc: PcAppIpcMainLike | null = null;
+  let latestCeremonyId = 0;
 
   interface ActiveCeremony {
+    id: number;
     cancel: (error?: string) => Promise<void>;
   }
   let activeCeremony: ActiveCeremony | null = null;
@@ -128,8 +130,8 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
     if (!deps.isTrustedSender(event)) {
       return { ok: false, error: 'untrusted_sender' };
     }
-    const trustedOrigin = deps.getCurrentTrustedOrigin();
-    if (!trustedOrigin) {
+    const initialTrustedOrigin = deps.getCurrentTrustedOrigin();
+    if (!initialTrustedOrigin) {
       return { ok: false, error: 'untrusted_origin' };
     }
 
@@ -140,46 +142,89 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
     const displayName = typeof opts.displayName === 'string' ? opts.displayName.trim().slice(0, 100) : '';
     const deviceName = typeof opts.deviceName === 'string' ? opts.deviceName.trim().slice(0, 100) : '';
 
-    await cancelActive('cancelled');
+    // Synchronously reserve this generation and invalidate any previous in-flight ceremony
+    // BEFORE awaiting anything so concurrent clicks/IPC invokes can never overwrite/leak sockets.
+    const ceremonyId = ++latestCeremonyId;
+    const prevCeremony = activeCeremony;
 
     const state = crypto.randomBytes(32).toString('hex');
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
 
     let server: http.Server | null = null;
     let settled = false;
+    let listenStarted = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let cleanupPromise: Promise<void> | null = null;
+    let bindSettled = false;
+    let resolveBind!: () => void;
+    const bindPromise = new Promise<void>((resolve) => {
+      resolveBind = resolve;
+    });
+    const markBindSettled = () => {
+      if (!bindSettled) {
+        bindSettled = true;
+        resolveBind();
+      }
+    };
+
     let resolveResult!: (result: PcAppPasskeyResult) => void;
     const resultPromise = new Promise<PcAppPasskeyResult>((resolve) => {
       resolveResult = resolve;
     });
 
-    const cleanup = async (result: PcAppPasskeyResult): Promise<void> => {
-      if (settled) return;
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
+    const cleanup = (result: PcAppPasskeyResult): Promise<void> => {
+      if (!settled) {
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (activeCeremony === ceremony) {
+          activeCeremony = null;
+        }
+        resolveResult(result);
       }
-      if (activeCeremony === ceremony) {
-        activeCeremony = null;
+      if (!listenStarted) {
+        markBindSettled();
       }
-      const srv = server;
-      server = null;
-      if (srv) {
-        await closeServer(srv);
+      if (!cleanupPromise) {
+        cleanupPromise = (async () => {
+          await bindPromise;
+          const srv = server;
+          server = null;
+          if (srv) {
+            await closeServer(srv);
+          }
+        })();
       }
-      resolveResult(result);
+      return cleanupPromise;
     };
 
     const ceremony: ActiveCeremony = {
-      cancel: async (error = 'cancelled') => {
-        await cleanup({ ok: false, error });
-      },
+      id: ceremonyId,
+      cancel: (error = 'cancelled') => cleanup({ ok: false, error }),
     };
     activeCeremony = ceremony;
 
+    if (prevCeremony) {
+      await prevCeremony.cancel('cancelled');
+    }
+
+    if (settled || ceremonyId !== latestCeremonyId) {
+      await cleanup({ ok: false, error: 'cancelled' });
+      return resultPromise;
+    }
+
+    const trustedOrigin = deps.getCurrentTrustedOrigin();
+    if (!trustedOrigin) {
+      await cleanup({ ok: false, error: 'untrusted_origin' });
+      return resultPromise;
+    }
+
     try {
-      server = http.createServer((req, res) => {
-        const address = server?.address();
+      const srv = http.createServer((req, res) => {
+        const address = srv.address();
         const port = address && typeof address === 'object' ? address.port : 0;
         let reqUrl: URL;
         try {
@@ -204,9 +249,9 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
         }
 
         const error = reqUrl.searchParams.get('error')?.trim() || '';
-        const nonce = reqUrl.searchParams.get('nonce')?.trim() || '';
+        const rawNonce = reqUrl.searchParams.get('nonce')?.trim() || '';
         const userId = reqUrl.searchParams.get('userId')?.trim() || '';
-        const success = !error && Boolean(nonce);
+        const success = !error && Boolean(rawNonce);
 
         const html = renderCallbackHtml(deps.getLocale?.(), success);
         res.writeHead(200, {
@@ -218,36 +263,56 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
 
         const outcome: PcAppPasskeyResult = error
           ? { ok: false, error }
-          : nonce
-            ? { ok: true, nonce, ...(userId ? { userId } : {}) }
+          : rawNonce
+            ? { ok: true, nonce: `${rawNonce}.${verifier}`, ...(userId ? { userId } : {}) }
             : { ok: false, error: 'missing_nonce' };
 
         void cleanup(outcome).then(() => {
           void Promise.resolve(deps.focusWindow?.()).catch(() => {});
         });
       });
+      server = srv;
 
       const port = await new Promise<number>((resolve, reject) => {
-        const srv = server!;
-        const onError = (err: Error) => reject(err);
-        srv.once('error', onError);
+        listenStarted = true;
+        const onBindError = (err: Error) => {
+          markBindSettled();
+          reject(err);
+        };
+        srv.once('error', onBindError);
         srv.listen(0, '127.0.0.1', () => {
-          srv.off('error', onError);
-          const addr = srv.address();
-          if (!addr || typeof addr !== 'object' || addr.port <= 0) {
-            reject(new Error('Failed to bind loopback passkey listener'));
+          srv.off('error', onBindError);
+          if (settled || ceremonyId !== latestCeremonyId) {
+            void closeServer(srv).finally(() => {
+              markBindSettled();
+              reject(new Error('Ceremony cancelled during bind'));
+            });
             return;
           }
+          const addr = srv.address();
+          if (!addr || typeof addr !== 'object' || addr.port <= 0) {
+            void closeServer(srv).finally(() => {
+              markBindSettled();
+              reject(new Error('Failed to bind loopback passkey listener'));
+            });
+            return;
+          }
+          markBindSettled();
           resolve(addr.port);
         });
       });
 
-      // Handle unexpected listener errors after startup without hanging
-      server.on('error', () => {
+      srv.on('error', () => {
         void cleanup({ ok: false, error: 'loopback_error' });
       });
 
-      if (settled) {
+      const activeOrigin = deps.getCurrentTrustedOrigin();
+      if (settled || ceremonyId !== latestCeremonyId) {
+        await cleanup({ ok: false, error: 'cancelled' });
+        return resultPromise;
+      }
+      if (!activeOrigin) {
+        await cleanup({ ok: false, error: 'untrusted_origin' });
         return resultPromise;
       }
 
@@ -257,10 +322,12 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
       timer.unref?.();
 
       const callbackUrl = `http://127.0.0.1:${port}${DESKTOP_PASSKEY_CALLBACK_PATH}?state=${encodeURIComponent(state)}`;
-      const launchUrl = new URL('/api/auth/passkey/native', trustedOrigin);
+      const launchUrl = new URL('/api/auth/passkey/native', activeOrigin);
       launchUrl.searchParams.set('callback', callbackUrl);
       launchUrl.searchParams.set('action', action);
       launchUrl.searchParams.set('desktop', '1');
+      launchUrl.searchParams.set('code_challenge', codeChallenge);
+      launchUrl.searchParams.set('code_challenge_method', 'S256');
       if (action === 'register' && displayName) {
         launchUrl.searchParams.set('displayName', displayName);
       }
@@ -268,9 +335,14 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
         launchUrl.searchParams.set('deviceName', deviceName);
       }
 
-      await Promise.resolve(deps.openExternal(launchUrl.toString()));
+      // Do NOT let a slow/hanging openExternal prevent timeout or explicit cancellation from settling IPC.
+      Promise.resolve()
+        .then(() => deps.openExternal(launchUrl.toString()))
+        .catch(() => {
+          void cleanup({ ok: false, error: 'open_external_failed' });
+        });
     } catch {
-      await cleanup({ ok: false, error: 'open_external_failed' });
+      await cleanup({ ok: false, error: settled ? 'cancelled' : 'open_external_failed' });
     }
 
     return resultPromise;
@@ -304,6 +376,7 @@ export function createPcAppAuthController(deps: PcAppAuthControllerDeps): PcAppA
   };
 
   const dispose = async (): Promise<void> => {
+    latestCeremonyId += 1;
     await cancelActive('cancelled');
   };
 

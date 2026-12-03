@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { resolveAuthOutcome } from '../security/authorization.js';
 import { Hono } from 'hono';
 import { setCookie } from 'hono/cookie';
@@ -17,6 +18,8 @@ import { COOKIE_SESSION } from '../../../shared/cookie-names.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import {
   buildDesktopPasskeyCallbackRedirectUrl,
+  decodeDesktopPasskeyExchangeToken,
+  isValidDesktopPasskeyCodeChallenge,
   parseDesktopPasskeyCallbackUrl,
   type ParsedDesktopPasskeyCallback,
 } from '../../../shared/passkey-desktop.js';
@@ -77,24 +80,49 @@ function setSessionCookies(c: Context<HonoEnv>, userId: string, accessToken: str
 }
 
 /**
- * Validate and canonicalize native callback URLs to either `imcodes://<host>...`
- * (mobile Capacitor) or strict desktop loopback `http://127.0.0.1:<port>/auth/callback`.
+ * Validate and canonicalize mobile native callback URLs strictly to `imcodes://<host>...`.
+ * Desktop loopback callbacks are explicitly NOT accepted here so endpoints like
+ * `/password/setup` remain mobile-only.
  */
 export function validateNativeCallbackUrl(raw: string | undefined): string | null {
-  if (!raw) return null;
-  if (raw.startsWith('imcodes://')) {
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-    } catch {
-      return null;
-    }
-    if (parsed.protocol !== 'imcodes:' || !parsed.hostname || parsed.username || parsed.password) {
-      return null;
-    }
-    return parsed.toString();
+  if (!raw || !raw.startsWith('imcodes://')) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
   }
-  return parseDesktopPasskeyCallbackUrl(raw)?.href ?? null;
+  if (parsed.protocol !== 'imcodes:' || !parsed.hostname || parsed.username || parsed.password) {
+    return null;
+  }
+  return parsed.toString();
+}
+
+type ValidatedPasskeyCallback =
+  | { kind: 'mobile'; href: string }
+  | { kind: 'desktop'; href: string; desktop: ParsedDesktopPasskeyCallback };
+
+/**
+ * Validate login/register passkey callback URLs supporting BOTH mobile `imcodes://`
+ * and strict desktop loopback `http://127.0.0.1:<1025..65535>/auth/callback`.
+ */
+export function validatePasskeyCallbackUrl(raw: string | undefined): ValidatedPasskeyCallback | null {
+  const mobile = validateNativeCallbackUrl(raw);
+  if (mobile) return { kind: 'mobile', href: mobile };
+  const desktop = parseDesktopPasskeyCallbackUrl(raw);
+  if (desktop) return { kind: 'desktop', href: desktop.href, desktop };
+  return null;
+}
+
+function parseDesktopCodeChallenge(c: Context<HonoEnv>): string | null {
+  const method = c.req.query('code_challenge_method');
+  const challenge = c.req.query('code_challenge');
+  if (method !== 'S256' || !isValidDesktopPasskeyCodeChallenge(challenge)) return null;
+  return challenge;
+}
+
+function computePkceS256Challenge(verifier: string): string {
+  return createHash('sha256').update(verifier, 'utf8').digest('base64url');
 }
 
 async function issueBrowserSessionForUser(
@@ -133,8 +161,9 @@ async function issueDesktopPasskeyRedirect(
   c: Context<HonoEnv>,
   userId: string,
   callback: ParsedDesktopPasskeyCallback,
+  codeChallenge: string,
 ): Promise<Response> {
-  const nonce = await issueDesktopPasskeyNonce(c.env.DB, userId);
+  const nonce = await issueDesktopPasskeyNonce(c.env.DB, userId, codeChallenge);
   return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(callback, { nonce, userId }), 302);
 }
 
@@ -155,10 +184,11 @@ function escapeRefreshAttrUrl(value: string): string {
     .replace(/>/g, '%3E');
 }
 
-function setNativePageSecurityHeaders(c: Context<HonoEnv>, nonce: string): void {
+function setNativePageSecurityHeaders(c: Context<HonoEnv>, nonce: string, allowedFormOrigin?: string): void {
+  const formAction = allowedFormOrigin ? `'self' ${allowedFormOrigin}` : `'self'`;
   c.header(
     'Content-Security-Policy',
-    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`,
+    `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
   );
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
@@ -317,10 +347,17 @@ async function issueNativeAuthRedirect(
 // ── POST /api/auth/passkey/register/begin ─────────────────────────────────
 const registerBeginSchema = z.object({
   displayName: z.string().min(1).max(100).optional(),
+  newAccount: z.boolean().optional(),
 });
 
 passkeyRoutes.post('/register/begin', async (c) => {
-  const existingUserId = await resolveAuthedUserId(c);
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  const parsed = registerBeginSchema.safeParse(body);
+  // Desktop loopback sign-up runs in the user's system browser, which may already hold
+  // an unrelated signed-in web session. `newAccount: true` ensures we create a fresh user
+  // instead of silently adding a credential to whatever account happens to be signed in there.
+  const forceNewAccount = parsed.data?.newAccount === true;
+  const existingUserId = forceNewAccount ? null : await resolveAuthedUserId(c);
 
   // Check if registration is enabled (skip for existing users adding a new passkey)
   if (!existingUserId) {
@@ -330,8 +367,6 @@ passkeyRoutes.post('/register/begin', async (c) => {
       return c.json({ error: AUTH_ERROR_CODES.REGISTRATION_DISABLED }, 403);
     }
   }
-  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-  const parsed = registerBeginSchema.safeParse(body);
   let displayName = parsed.data?.displayName;
   let existingUser = null as Awaited<ReturnType<typeof getUserById>> | null;
 
@@ -414,11 +449,15 @@ const registerCompleteSchema = z.object({
 
 passkeyRoutes.post('/register/complete', async (c) => {
   const rawNativeCallback = c.req.query('native_callback');
-  const nativeCallback = validateNativeCallbackUrl(rawNativeCallback);
-  if (rawNativeCallback !== undefined && !nativeCallback) {
+  const validatedCallback = validatePasskeyCallbackUrl(rawNativeCallback);
+  if (rawNativeCallback !== undefined && !validatedCallback) {
     return c.json({ error: 'invalid_callback' }, 400);
   }
-  const desktopCallback = nativeCallback ? parseDesktopPasskeyCallbackUrl(nativeCallback) : null;
+  const desktopCallback = validatedCallback?.kind === 'desktop' ? validatedCallback.desktop : null;
+  const codeChallenge = desktopCallback ? parseDesktopCodeChallenge(c) : null;
+  if (desktopCallback && !codeChallenge) {
+    return c.json({ error: 'invalid_code_challenge' }, 400);
+  }
   const failRegister = (status: 400 | 403 | 404 | 409, error: string): Response => {
     if (desktopCallback) {
       return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(desktopCallback, { error }), 302);
@@ -507,12 +546,12 @@ passkeyRoutes.post('/register/complete', async (c) => {
     return c.json({ ok: true, pending: true });
   }
 
-  // Native callback: issue nonce + redirect (desktop loopback uses cookie-exchange nonce without minting an API key)
-  if (desktopCallback) {
-    return issueDesktopPasskeyRedirect(c, userId, desktopCallback);
+  // Native callback: issue nonce + redirect (desktop loopback uses PKCE-bound cookie-exchange nonce without minting an API key)
+  if (desktopCallback && codeChallenge) {
+    return issueDesktopPasskeyRedirect(c, userId, desktopCallback, codeChallenge);
   }
-  if (nativeCallback) {
-    return issueNativeAuthRedirect(c, userId, nativeCallback, { keyLabel: 'mobile-app' });
+  if (validatedCallback?.kind === 'mobile') {
+    return issueNativeAuthRedirect(c, userId, validatedCallback.href, { keyLabel: 'mobile-app' });
   }
 
   const sessionRes = await issueBrowserSessionForUser(c, userId);
@@ -548,11 +587,15 @@ const loginCompleteSchema = z.object({
 
 passkeyRoutes.post('/login/complete', async (c) => {
   const rawNativeCallback = c.req.query('native_callback');
-  const nativeCallback = validateNativeCallbackUrl(rawNativeCallback);
-  if (rawNativeCallback !== undefined && !nativeCallback) {
+  const validatedCallback = validatePasskeyCallbackUrl(rawNativeCallback);
+  if (rawNativeCallback !== undefined && !validatedCallback) {
     return c.json({ error: 'invalid_callback' }, 400);
   }
-  const desktopCallback = nativeCallback ? parseDesktopPasskeyCallbackUrl(nativeCallback) : null;
+  const desktopCallback = validatedCallback?.kind === 'desktop' ? validatedCallback.desktop : null;
+  const codeChallenge = desktopCallback ? parseDesktopCodeChallenge(c) : null;
+  if (desktopCallback && !codeChallenge) {
+    return c.json({ error: 'invalid_code_challenge' }, 400);
+  }
   const failLogin = (status: 400 | 403 | 409, error: string): Response => {
     if (desktopCallback) {
       return c.redirect(buildDesktopPasskeyCallbackRedirectUrl(desktopCallback, { error }), 302);
@@ -625,16 +668,16 @@ passkeyRoutes.post('/login/complete', async (c) => {
 
   const isNativeReq = c.req.query('native') === '1';
 
-  if (isNativeReq || nativeCallback) {
-    if (desktopCallback) {
-      return issueDesktopPasskeyRedirect(c, user.id, desktopCallback);
+  if (isNativeReq || validatedCallback) {
+    if (desktopCallback && codeChallenge) {
+      return issueDesktopPasskeyRedirect(c, user.id, desktopCallback, codeChallenge);
     }
     // Native app: return a persistent API key instead of setting session cookies.
     // The client stores this key in biometric-protected storage.
-    if (nativeCallback) {
+    if (validatedCallback?.kind === 'mobile') {
       // If native_callback is provided, redirect via HTTP 302 so ASWebAuthenticationSession
       // detects the custom-scheme navigation (JS window.location.href is unreliable).
-      return issueNativeAuthRedirect(c, user.id, nativeCallback, { keyLabel: 'mobile-app' });
+      return issueNativeAuthRedirect(c, user.id, validatedCallback.href, { keyLabel: 'mobile-app' });
     }
 
     const rawKey = `deck_${randomHex(32)}`;
@@ -660,7 +703,7 @@ passkeyRoutes.post('/login/complete', async (c) => {
 
 // ── POST /api/auth/passkey/desktop/exchange ────────────────────────────────
 const desktopExchangeSchema = z.object({
-  nonce: z.string().min(1).max(256),
+  nonce: z.string().min(1).max(512),
 });
 
 passkeyRoutes.post('/desktop/exchange', async (c) => {
@@ -671,10 +714,24 @@ passkeyRoutes.post('/desktop/exchange', async (c) => {
     return c.json({ error: 'invalid_body' }, 400);
   }
 
+  const decoded = decodeDesktopPasskeyExchangeToken(parsed.data.nonce);
+  if (!decoded) {
+    await logAuthAudit(c, {
+      action: 'auth.passkey.desktop_exchange',
+      ip,
+      outcomeCode: 'desktop_exchange_failed',
+      details: { reason: 'missing_or_invalid_verifier' },
+    }, c.env.DB);
+    return c.json({ error: 'invalid_or_expired_nonce' }, 401);
+  }
+
+  const expectedChallenge = computePkceS256Challenge(decoded.verifier);
   const now = Date.now();
+  // Match BOTH nonce AND expectedChallenge atomically so a caller with a stolen nonce
+  // and wrong verifier cannot consume the legitimate PC App instance's exchange opportunity.
   const nonceRow = await c.env.DB.queryOne<{ user_id: string }>(
-    'DELETE FROM auth_nonces WHERE nonce = $1 AND expires_at > $2 AND key_id = $3 RETURNING user_id',
-    [parsed.data.nonce, now, DESKTOP_PASSKEY_NONCE_KEY_ID],
+    'DELETE FROM auth_nonces WHERE nonce = $1 AND expires_at > $2 AND key_id = $3 AND api_key = $4 RETURNING user_id',
+    [decoded.nonce, now, DESKTOP_PASSKEY_NONCE_KEY_ID, expectedChallenge],
   );
   if (!nonceRow) {
     await logAuthAudit(c, {
@@ -890,15 +947,19 @@ passkeyRoutes.get('/credentials', async (c) => {
 // Lightweight self-contained HTML page for native iOS passkey auth.
 // Replaces loading the full SPA bundle in ASWebAuthenticationSession.
 passkeyRoutes.get('/native', async (c) => {
-  const validatedCallback = validateNativeCallbackUrl(c.req.query('callback'));
+  const validatedCallback = validatePasskeyCallbackUrl(c.req.query('callback'));
   const action = c.req.query('action') === 'register' ? 'register' : 'login';
 
   if (!validatedCallback) {
     return c.text('Invalid callback URL', 400);
   }
 
-  const desktopCallback = parseDesktopPasskeyCallbackUrl(validatedCallback);
-  const isDesktop = c.req.query('desktop') === '1' || desktopCallback !== null;
+  const desktopCallback = validatedCallback.kind === 'desktop' ? validatedCallback.desktop : null;
+  const codeChallenge = desktopCallback ? parseDesktopCodeChallenge(c) : null;
+  if (desktopCallback && !codeChallenge) {
+    return c.text('Invalid code challenge', 400);
+  }
+  const isDesktop = desktopCallback !== null;
   const rawDisplayName = c.req.query('displayName')?.trim();
   const displayName = rawDisplayName
     ? rawDisplayName.slice(0, 100)
@@ -916,7 +977,7 @@ passkeyRoutes.get('/native', async (c) => {
   }
 
   const nonce = randomHex(16);
-  setNativePageSecurityHeaders(c, nonce);
+  setNativePageSecurityHeaders(c, nonce, desktopCallback?.origin);
 
   const tapHintZh = isDesktop
     ? '请点击下方按钮以调起系统通行密钥弹窗'
@@ -954,9 +1015,10 @@ body{background:#111;color:#e0e0e0;font-family:-apple-system,system-ui,sans-seri
 <button class="r" id="rt" type="button">Continue with Passkey</button>
 </div>
 <script nonce="${nonce}">
-var CB=${safeInlineJson(validatedCallback)};
+var CB=${safeInlineJson(validatedCallback.href)};
 var ACTION=${safeInlineJson(action)};
 var IS_DESKTOP=${safeInlineJson(isDesktop)};
+var CODE_CHALLENGE=${safeInlineJson(codeChallenge ?? '')};
 var DISPLAY_NAME=${safeInlineJson(displayName)};
 var DEVICE_NAME=${safeInlineJson(deviceName)};
 var INITIAL_OPTS=${safeInlineJson(initialOptions)};
@@ -1005,9 +1067,9 @@ var inFlight=false;
 async function fetchBeginOptions(){
 var csrf=gc('rcc_csrf');
 var h={'Content-Type':'application/json'};
-if(csrf)h['X-CSRF-Token']=csrf;
+if(csrf&&!(IS_DESKTOP&&ACTION==='register'))h['X-CSRF-Token']=csrf;
 var beginUrl=ACTION==='register'?'/api/auth/passkey/register/begin':'/api/auth/passkey/login/begin';
-var r=await fetch(beginUrl,{method:'POST',headers:h,credentials:'include',body:ACTION==='register'?JSON.stringify({displayName:DISPLAY_NAME}):'{}'});
+var r=await fetch(beginUrl,{method:'POST',headers:h,credentials:(IS_DESKTOP&&ACTION==='register')?'omit':'include',body:ACTION==='register'?JSON.stringify(IS_DESKTOP?{displayName:DISPLAY_NAME,newAccount:true}:{displayName:DISPLAY_NAME}):'{}'});
 if(!r.ok){
 var b=await r.json().catch(function(){return null;});
 throw new Error((b&&b.error)?String(b.error):('Server error: '+r.status));
@@ -1061,7 +1123,7 @@ var cred=ACTION==='register'
 :await navigator.credentials.get({publicKey:current.publicKey});
 if(!cred)throw new Error('NotAllowedError');
 var cbEnc=encodeURIComponent(CB);
-var completeUrl=(ACTION==='register'?'/api/auth/passkey/register/complete':'/api/auth/passkey/login/complete')+'?native=1&native_callback='+cbEnc;
+var completeUrl=(ACTION==='register'?'/api/auth/passkey/register/complete':'/api/auth/passkey/login/complete')+'?native=1&native_callback='+cbEnc+(CODE_CHALLENGE?('&code_challenge='+encodeURIComponent(CODE_CHALLENGE)+'&code_challenge_method=S256'):'');
 var bodyObj={challengeId:current.challengeId,response:credToJSON(cred)};
 if(ACTION==='register'&&DEVICE_NAME)bodyObj.deviceName=DEVICE_NAME;
 var payload=JSON.stringify(bodyObj);
