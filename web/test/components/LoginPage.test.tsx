@@ -625,12 +625,15 @@ describe('LoginPage completionMode', () => {
       href: window.location.href,
     } as Partial<Location>);
     vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
   });
 
   afterEach(() => {
     cleanup();
     localStorage.clear();
     sessionStorage.clear();
+    Reflect.deleteProperty(navigator, 'credentials');
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -739,14 +742,24 @@ describe('LoginPage completionMode', () => {
       expect(screen.getByRole('button', { name: 'login.passkey_create' })).toBeTruthy();
       nativeView.unmount();
 
-      // 3. Web browser without WebAuthn and not native
+      // 3. Web browser without WebAuthn on HTTPS keeps buttons hidden, renders unsupported notice, and leaves password sign-in usable
       nativeState.value = false;
+      vi.stubGlobal('isSecureContext', true);
       vi.stubGlobal('PublicKeyCredential', undefined);
       const unsupportedView = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
       expect(screen.queryByRole('button', { name: 'login.passkey_signin' })).toBeNull();
       expect(screen.queryByRole('button', { name: 'login.passkey_create' })).toBeNull();
+      expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_unsupported');
       expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeTruthy();
       unsupportedView.unmount();
+
+      // 4. Web browser on insecure HTTP without PublicKeyCredential shows HTTPS notice and keeps password sign-in usable
+      vi.stubGlobal('isSecureContext', false);
+      const insecureHttpView = render(<LoginPage serverUrl="http://custom.example.com" onLogin={vi.fn()} />);
+      expect(screen.queryByRole('button', { name: 'login.passkey_signin' })).toBeNull();
+      expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_https_required');
+      expect(screen.getByRole('button', { name: 'login.password_signin' })).toBeTruthy();
+      insecureHttpView.unmount();
     } finally {
       vi.unstubAllGlobals();
       nativeState.value = true;
@@ -759,8 +772,10 @@ describe('LoginPage completionMode', () => {
     // 1. Non-HTTPS insecure context fails preflight before passkeyLoginBegin
     vi.stubGlobal('isSecureContext', false);
     const insecureView = render(<LoginPage serverUrl="http://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_https_required');
     fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
-    expect(await screen.findByText('login.passkey_https_required')).toBeDefined();
+    expect(await screen.findByRole('alert')).toBeDefined();
+    expect(screen.getByRole('alert').textContent).toBe('login.passkey_https_required');
     expect(passkeyLoginBeginMock).not.toHaveBeenCalled();
     insecureView.unmount();
 
@@ -796,5 +811,63 @@ describe('LoginPage completionMode', () => {
     fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
     expect(await screen.findByText('login.passkey_not_supported_error')).toBeDefined();
     regView.unmount();
+
+    // 5. PublicKeyCredential exists but navigator.credentials methods are absent -> shows unsupported without /begin
+    Reflect.deleteProperty(navigator, 'credentials');
+    passkeyLoginBeginMock.mockClear();
+    passkeyRegisterBeginMock.mockClear();
+    const partialView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    expect(screen.getByTestId('passkey-unavailable-notice').textContent).toBe('login.passkey_unsupported');
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByRole('alert')).toBeDefined();
+    expect(screen.getByRole('alert').textContent).toBe('login.passkey_unsupported');
+    expect(passkeyLoginBeginMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Bob' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    expect(screen.getByRole('alert').textContent).toBe('login.passkey_unsupported');
+    expect(passkeyRegisterBeginMock).not.toHaveBeenCalled();
+    partialView.unmount();
+  });
+
+  it('shows localized slow-prompt notice when web passkey login or registration stays pending and cleans up on settle/unmount', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.stubGlobal('isSecureContext', true);
+
+    // 1. Pending login ceremony
+    let resolveAuth!: (v: unknown) => void;
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c-pend-1', challenge: 'abc' });
+    startAuthenticationMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveAuth = resolve;
+    }));
+    const onLogin = vi.fn();
+    const loginView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={onLogin} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    await waitFor(() => expect(startAuthenticationMock).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByTestId('passkey-slow-prompt-notice')).toBeNull();
+    vi.advanceTimersByTime(7000);
+    await waitFor(() => expect(screen.getByTestId('passkey-slow-prompt-notice').textContent).toBe('login.passkey_slow_prompt'));
+
+    resolveAuth({ id: 'cred-ok' });
+    await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByTestId('passkey-slow-prompt-notice')).toBeNull());
+    loginView.unmount();
+
+    // 2. Pending registration ceremony -> notice appears after 7s, unmount clears timer safely
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c-pend-2', challenge: 'abc' });
+    startRegistrationMock.mockImplementationOnce(() => new Promise(() => {}));
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={onLogin} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    await waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+
+    vi.advanceTimersByTime(7000);
+    await waitFor(() => expect(screen.getByTestId('passkey-slow-prompt-notice').textContent).toBe('login.passkey_slow_prompt'));
+    regView.unmount();
+
+    // Advancing timers after unmount does not throw or leak
+    vi.advanceTimersByTime(10_000);
   });
 });

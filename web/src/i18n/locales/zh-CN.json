@@ -1715,7 +1715,8 @@
     "passkey_not_supported_error": "当前设备或浏览器无法完成此 Passkey 操作（请检查锁屏/生物识别或改用系统浏览器），或使用密码登录。",
     "passkey_cancelled": "Passkey 验证已取消或超时。若未弹出系统提示，请检查设备通行密钥 / iCloud 钥匙串设置，或改用密码登录。",
     "passkey_invalid_state": "此设备上已存在该账号的 Passkey，或密钥状态无效。请直接登录或改用密码登录。",
-    "passkey_server_url_invalid": "服务器地址缺失或格式无效，无法启动 Passkey 登录。请检查服务器地址后重试。"
+    "passkey_server_url_invalid": "服务器地址缺失或格式无效，无法启动 Passkey 登录。请检查服务器地址后重试。",
+    "passkey_slow_prompt": "正在等待系统 Passkey 弹窗…若长时间无响应，请检查设备通行密钥 / iCloud 钥匙串与自动填充设置，或改用系统浏览器 / 密码登录。"
   },
   "serverSetup": {
     "title": "选择服务器",

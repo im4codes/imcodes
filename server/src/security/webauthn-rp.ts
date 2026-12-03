@@ -52,15 +52,32 @@ export function extractHostname(hostOrAuthority: string | null | undefined): str
 function normalizeConfiguredRpId(configuredRpId: string | null | undefined): string | null {
   const trimmed = (configuredRpId ?? '').trim().toLowerCase();
   if (!trimmed) return null;
-  // Reject values with schemes, paths, whitespace, empty labels, leading dots, or IP literals
-  if (/[:/\s\\?#]/.test(trimmed) || trimmed.startsWith('.')) {
+  // Reject schemes, paths, whitespace, double dots, or invalid authority punctuation
+  if (/[:/\s\\?#]/.test(trimmed) || trimmed.includes('..')) {
     return '';
   }
-  const normalized = trimmed.replace(/\.+$/, '');
-  if (!normalized || normalized.includes('..') || isIP(normalized) !== 0) {
+  const normalized = trimmed.replace(/^\.+|\.+$/g, '');
+  if (!normalized || isIP(normalized) !== 0) {
     return '';
   }
   return normalized;
+}
+
+function buildCanonicalOrigin(scheme: 'http' | 'https', rawHost: string): { origin: string; hostname: string } {
+  const trimmed = rawHost.trim();
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  const isBareIpv6 = trimmed !== '' && !trimmed.startsWith('[') && firstColon !== -1 && firstColon !== lastColon;
+  const authority = isBareIpv6 ? `[${trimmed}]` : (trimmed || 'localhost');
+  try {
+    const parsed = new URL(`${scheme}://${authority}`);
+    const hostname = extractHostname(parsed.hostname);
+    return { origin: parsed.origin, hostname };
+  } catch {
+    const hostname = extractHostname(trimmed);
+    const formattedHost = hostname.includes(':') ? `[${hostname}]` : hostname;
+    return { origin: `${scheme}://${formattedHost}`, hostname };
+  }
 }
 
 /**
@@ -152,15 +169,16 @@ export function resolveWebAuthnRpInfo(c: {
     || 'localhost';
   const isSecure = c.env.NODE_ENV === 'production';
   const scheme = isSecure ? 'https' : 'http';
-  const host = resolvedHost;
+  const canonical = buildCanonicalOrigin(scheme, resolvedHost);
   const configuredRpId = c.env.WEBAUTHN_RP_ID;
-  const resolved = resolveWebAuthnRpId(configuredRpId, host);
+  const resolved = resolveWebAuthnRpId(configuredRpId, canonical.hostname);
 
   if (resolved.fallbackReason) {
     logger.warn(
       {
         configuredRpId,
-        visitingHost: host,
+        visitingHost: resolvedHost,
+        canonicalOrigin: canonical.origin,
         fallbackRpId: resolved.rpId,
         reason: resolved.fallbackReason,
       },
@@ -170,7 +188,7 @@ export function resolveWebAuthnRpInfo(c: {
 
   return {
     rpId: resolved.rpId,
-    origin: `${scheme}://${host}`,
+    origin: canonical.origin,
     matchedConfigured: resolved.matchedConfigured,
     fallbackReason: resolved.fallbackReason,
   };

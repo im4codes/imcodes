@@ -155,6 +155,7 @@ describe('previously uncovered component surfaces', () => {
 
   it('manages passkeys through list, add, delete, and error paths', async () => {
     vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
     try {
       const { PasskeyManager } = await import('../../src/components/PasskeyManager.js');
       listPasskeysMock
@@ -183,6 +184,7 @@ describe('previously uncovered component surfaces', () => {
         'Work laptop',
       ));
     } finally {
+      Reflect.deleteProperty(navigator, 'credentials');
       vi.unstubAllGlobals();
     }
   });

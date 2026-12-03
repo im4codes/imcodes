@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'preact/hooks';
+import { useState, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { startRegistration } from '@simplewebauthn/browser';
 import { listPasskeys, deletePasskey, passkeyRegisterBegin, passkeyRegisterComplete } from '../api.js';
 import type { PasskeyCredential } from '../api.js';
-import { checkBrowserWebAuthnSupport, classifyPasskeyError } from '../passkey-errors.js';
+import { PASSKEY_SLOW_PROMPT_MS, checkBrowserWebAuthnSupport, classifyPasskeyError } from '../passkey-errors.js';
 
 export function PasskeyManager() {
   const { t } = useTranslation();
@@ -12,7 +12,18 @@ export function PasskeyManager() {
   const [adding, setAdding] = useState(false);
   const [deviceName, setDeviceName] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [slowNotice, setSlowNotice] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
+  const slowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  const clearSlowWatchdog = (clearNotice = true) => {
+    if (slowTimerRef.current !== null) {
+      clearTimeout(slowTimerRef.current);
+      slowTimerRef.current = null;
+    }
+    if (clearNotice && mountedRef.current) setSlowNotice(null);
+  };
 
   const load = async () => {
     try {
@@ -25,7 +36,13 @@ export function PasskeyManager() {
     }
   };
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    return () => {
+      mountedRef.current = false;
+      clearSlowWatchdog(false);
+    };
+  }, []);
 
   const handleAdd = async () => {
     const supportError = checkBrowserWebAuthnSupport();
@@ -35,17 +52,25 @@ export function PasskeyManager() {
     }
     setAdding(true);
     setError(null);
+    clearSlowWatchdog(true);
     try {
       const beginRes = await passkeyRegisterBegin();
       const { challengeId, ...options } = beginRes;
+      if (!mountedRef.current) return;
+      slowTimerRef.current = setTimeout(() => {
+        slowTimerRef.current = null;
+        if (mountedRef.current) setSlowNotice(t('login.passkey_slow_prompt'));
+      }, PASSKEY_SLOW_PROMPT_MS);
       const regResponse = await startRegistration(options as never);
+      clearSlowWatchdog(true);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
       setDeviceName('');
       await load();
     } catch (err: unknown) {
-      setError(t(classifyPasskeyError(err, 'passkey.add_error')));
+      if (mountedRef.current) setError(t(classifyPasskeyError(err, 'passkey.add_error')));
     } finally {
-      setAdding(false);
+      clearSlowWatchdog(true);
+      if (mountedRef.current) setAdding(false);
     }
   };
 
@@ -73,6 +98,11 @@ export function PasskeyManager() {
 
       {error && (
         <div class="dashboard-error">{error}</div>
+      )}
+      {slowNotice && (
+        <div role="status" class="dashboard-muted" style={{ color: '#fbbf24', marginBottom: 10 }}>
+          {slowNotice}
+        </div>
       )}
 
       {loading ? (

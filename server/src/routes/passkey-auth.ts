@@ -1183,7 +1183,7 @@ prepared=current;
 }else if(current){
 prefetchNext();
 }
-showButton(ACTION==='register'?TXT.ctaRegister:TXT.ctaLogin,TXT.tapHint,'');
+showButton(ACTION==='register'?TXT.ctaRegister:TXT.ctaLogin,TXT.tapHint,TXT.tapBlockedGuide);
 }else if(isNotAllowed){
 if(current)prefetchNext();
 showButton(TXT.retry,TXT.tapBlockedTitle,TXT.tapBlockedGuide);

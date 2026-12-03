@@ -33,6 +33,7 @@ import {
 } from '@shared/email-auth.js';
 import { LOGIN_SESSION_NOT_STUCK_KEY } from '../login-session-not-stuck.js';
 import {
+  PASSKEY_SLOW_PROMPT_MS,
   checkBrowserWebAuthnSupport,
   classifyPasskeyError,
   isNativeAuthSheetCancellation,
@@ -249,8 +250,30 @@ export function LoginPage({
   const [passkeySupported] = useState(
     () => isNative() || !!getPcAppAuthBridge() || (typeof window !== 'undefined' && !!window.PublicKeyCredential),
   );
+  const [webPasskeyUnavailableReason] = useState(
+    () => (isNative() || getPcAppAuthBridge()) ? null : checkBrowserWebAuthnSupport(),
+  );
+  const [passkeySlowNotice, setPasskeySlowNotice] = useState<string | null>(null);
+  const passkeySlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearPasskeySlowWatchdog = (clearNotice = true) => {
+    if (passkeySlowTimerRef.current !== null) {
+      clearTimeout(passkeySlowTimerRef.current);
+      passkeySlowTimerRef.current = null;
+    }
+    if (clearNotice) setPasskeySlowNotice(null);
+  };
+  const startPasskeySlowWatchdog = (attempt: { isCurrent: () => boolean }) => {
+    clearPasskeySlowWatchdog(true);
+    passkeySlowTimerRef.current = setTimeout(() => {
+      passkeySlowTimerRef.current = null;
+      if (attempt.isCurrent()) {
+        setPasskeySlowNotice(t('login.passkey_slow_prompt'));
+      }
+    }, PASSKEY_SLOW_PROMPT_MS);
+  };
   const desktopPasskeyInFlightRef = useRef(false);
   useEffect(() => () => {
+    clearPasskeySlowWatchdog(false);
     if (desktopPasskeyInFlightRef.current) {
       desktopPasskeyInFlightRef.current = false;
       void getPcAppAuthBridge()?.cancelPasskeyAuth?.().catch(() => {});
@@ -545,10 +568,14 @@ export function LoginPage({
     if (!attempt) return;
     setLoading(true);
     setError(null);
+    clearPasskeySlowWatchdog(true);
     try {
       const beginRes = await passkeyLoginBegin();
       const { challengeId, ...options } = beginRes;
+      if (!attempt.isCurrent()) return;
+      startPasskeySlowWatchdog(attempt);
       const authResponse = await startAuthentication(options as never);
+      clearPasskeySlowWatchdog(true);
       await passkeyLoginComplete(challengeId, authResponse);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
@@ -563,6 +590,7 @@ export function LoginPage({
         setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
+      clearPasskeySlowWatchdog(attempt.isCurrent());
       attempt.finish();
       if (attempt.isCurrent()) setLoading(false);
     }
@@ -582,10 +610,14 @@ export function LoginPage({
     if (!attempt) return;
     setLoading(true);
     setError(null);
+    clearPasskeySlowWatchdog(true);
     try {
       const beginRes = await passkeyRegisterBegin(displayName.trim());
       const { challengeId, ...options } = beginRes;
+      if (!attempt.isCurrent()) return;
+      startPasskeySlowWatchdog(attempt);
       const regResponse = await startRegistration(options as never);
+      clearPasskeySlowWatchdog(true);
       await passkeyRegisterComplete(challengeId, regResponse, deviceName.trim() || undefined);
       if (!attempt.isCurrent()) return;
       completeWebLogin();
@@ -593,6 +625,7 @@ export function LoginPage({
       if (!attempt.isCurrent()) return;
       setError(t(classifyPasskeyError(err, 'login.passkey_error')));
     } finally {
+      clearPasskeySlowWatchdog(attempt.isCurrent());
       attempt.finish();
       if (attempt.isCurrent()) setLoading(false);
     }
@@ -937,6 +970,15 @@ export function LoginPage({
             {error || quickSwitchError}
           </div>
         )}
+        {passkeySlowNotice && (
+          <div
+            role="status"
+            data-testid="passkey-slow-prompt-notice"
+            style={{ color: '#fbbf24', marginBottom: 16, textAlign: 'center', fontSize: 13, lineHeight: 1.5 }}
+          >
+            {passkeySlowNotice}
+          </div>
+        )}
         {resetSuccessMsg && (
           <div style={{ color: '#4ade80', marginBottom: 16, textAlign: 'center', fontSize: 14 }}>
             {resetSuccessMsg}
@@ -945,6 +987,26 @@ export function LoginPage({
 
         {mode === 'buttons' && (
           <>
+            {webPasskeyUnavailableReason && (
+              <div
+                role="status"
+                data-testid="passkey-unavailable-notice"
+                style={{
+                  color: '#fbbf24',
+                  background: 'rgba(251, 191, 36, 0.08)',
+                  border: '1px solid rgba(251, 191, 36, 0.25)',
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  marginBottom: 14,
+                  fontSize: 13,
+                  lineHeight: 1.5,
+                  textAlign: 'center',
+                }}
+              >
+                {t(webPasskeyUnavailableReason)}
+              </div>
+            )}
+
             {passkeySupported && (
               <>
                 <button

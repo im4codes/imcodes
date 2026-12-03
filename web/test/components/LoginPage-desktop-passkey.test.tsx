@@ -158,18 +158,26 @@ describe('LoginPage Electron PC App passkey bridge flow', () => {
       writable: true,
       value: function MockPublicKeyCredential() {},
     });
-    vi.mocked(startAuthentication).mockResolvedValueOnce({ id: 'cred-1' } as never);
-    const fetchMock = vi.fn(async (url: RequestInfo | URL) => {
-      if (String(url).includes('/login/begin')) return jsonResponse({ challengeId: 'ch-1', challenge: 'abc' });
-      return jsonResponse({ ok: true });
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: { get: vi.fn(), create: vi.fn() },
     });
-    vi.stubGlobal('fetch', fetchMock);
-    const onLogin = vi.fn();
+    try {
+      vi.mocked(startAuthentication).mockResolvedValueOnce({ id: 'cred-1' } as never);
+      const fetchMock = vi.fn(async (url: RequestInfo | URL) => {
+        if (String(url).includes('/login/begin')) return jsonResponse({ challengeId: 'ch-1', challenge: 'abc' });
+        return jsonResponse({ ok: true });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const onLogin = vi.fn();
 
-    render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} completionMode="callback" onLogin={onLogin} />);
-    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+      render(<LoginPage serverUrl="https://app.im.codes" emailAuthEnabled={false} completionMode="callback" onLogin={onLogin} />);
+      fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
 
-    await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));
-    expect(startAuthentication).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(onLogin).toHaveBeenCalledTimes(1));
+      expect(startAuthentication).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(navigator, 'credentials');
+    }
   });
 });

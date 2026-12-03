@@ -1,6 +1,9 @@
+export const PASSKEY_SLOW_PROMPT_MS = 7000;
+
 export type PasskeyErrorTranslationKey =
   | 'login.passkey_https_required'
   | 'login.passkey_unsupported'
+  | 'login.passkey_slow_prompt'
   | 'login.passkey_security_error'
   | 'login.passkey_not_supported_error'
   | 'login.passkey_cancelled'
@@ -62,7 +65,8 @@ export function checkBrowserWebAuthnSupport(): PasskeyErrorTranslationKey | null
   if (!window.PublicKeyCredential) {
     return 'login.passkey_unsupported';
   }
-  if (typeof navigator !== 'undefined' && 'credentials' in navigator && !navigator.credentials) {
+  const creds = typeof navigator !== 'undefined' ? navigator.credentials : undefined;
+  if (!creds || typeof creds.get !== 'function' || typeof creds.create !== 'function') {
     return 'login.passkey_unsupported';
   }
   return null;

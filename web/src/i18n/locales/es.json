@@ -1715,7 +1715,8 @@
     "passkey_not_supported_error": "Este dispositivo o navegador no puede completar la solicitud de passkey (revisa el bloqueo de pantalla/biometría o usa el navegador del sistema).",
     "passkey_cancelled": "La solicitud de passkey fue cancelada o expiró. Si no apareció el aviso, revisa la configuración de passkeys / Llavero de iCloud o usa contraseña.",
     "passkey_invalid_state": "Ya existe una passkey para esta cuenta en este dispositivo o su estado no es válido. Intenta iniciar sesión directamente o con contraseña.",
-    "passkey_server_url_invalid": "Falta la dirección del servidor o no es válida para iniciar sesión con passkey. Verifica la URL e inténtalo de nuevo."
+    "passkey_server_url_invalid": "Falta la dirección del servidor o no es válida para iniciar sesión con passkey. Verifica la URL e inténtalo de nuevo.",
+    "passkey_slow_prompt": "Esperando el aviso de passkey del sistema… Si no aparece, revisa los ajustes de passkeys / Llavero de iCloud, usa el navegador del sistema o inicia sesión con contraseña."
   },
   "serverSetup": {
     "title": "Elegir servidor",

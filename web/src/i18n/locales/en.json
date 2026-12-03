@@ -1715,7 +1715,8 @@
     "passkey_not_supported_error": "This device or browser cannot complete the Passkey request (check screen lock/biometrics or use system browser), or sign in with password.",
     "passkey_cancelled": "Passkey prompt was cancelled or timed out. If no prompt appeared, check device Passkeys / iCloud Keychain settings or sign in with password.",
     "passkey_invalid_state": "A Passkey for this account already exists on this device or is invalid. Try signing in with your Passkey or password.",
-    "passkey_server_url_invalid": "Server address is missing or invalid for Passkey login. Please check the server URL and try again."
+    "passkey_server_url_invalid": "Server address is missing or invalid for Passkey login. Please check the server URL and try again.",
+    "passkey_slow_prompt": "Still waiting for the system Passkey prompt… If nothing appears, check device Passkeys / iCloud Keychain settings, try your system browser, or sign in with password."
   },
   "serverSetup": {
     "title": "Choose a Server",

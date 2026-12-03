@@ -1715,7 +1715,8 @@
     "passkey_not_supported_error": "此裝置或瀏覽器無法完成 Passkey 操作（請檢查螢幕鎖定/生物辨識或改用系統瀏覽器），或使用密碼登入。",
     "passkey_cancelled": "Passkey 驗證已取消或逾時。若未彈出系統提示，請檢查裝置通行密鑰 / iCloud 鑰匙圈設定，或改用密碼登入。",
     "passkey_invalid_state": "此裝置上已存在該帳號的 Passkey，或金鑰狀態無效。請直接登入或改用密碼登入。",
-    "passkey_server_url_invalid": "伺服器位址遺失或格式無效，無法啟動 Passkey 登入。請檢查伺服器位址後重試。"
+    "passkey_server_url_invalid": "伺服器位址遺失或格式無效，無法啟動 Passkey 登入。請檢查伺服器位址後重試。",
+    "passkey_slow_prompt": "正在等待系統 Passkey 彈窗…若長時間無回應，請檢查裝置通行密鑰 / iCloud 鑰匙圈與自動填入設定，或改用系統瀏覽器 / 密碼登入。"
   },
   "serverSetup": {
     "title": "選擇伺服器",

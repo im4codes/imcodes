@@ -136,6 +136,7 @@ function runNativePageScript(
     publicKeyCredentialDefined?: boolean;
     setTimeoutImpl?: (fn: () => void, ms: number) => number;
     clearTimeoutImpl?: (id: number) => void;
+    nowImpl?: () => number;
     credentialsGet?: (arg: { publicKey: Record<string, unknown> }) => Promise<unknown>;
     credentialsCreate?: (arg: { publicKey: Record<string, unknown> }) => Promise<unknown>;
     fetchImpl?: (url: string, init?: RequestInit) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
@@ -207,7 +208,7 @@ function runNativePageScript(
     String,
     Error,
     Promise,
-    Date,
+    Date: opts.nowImpl ? { now: opts.nowImpl } : Date,
     encodeURIComponent,
     decodeURIComponent,
   };
@@ -319,12 +320,14 @@ describe('passkey native iOS ASWebAuthenticationSession flow', () => {
     });
     await flushMicrotasks();
 
-    // Auto-start blocked by iOS WebKit -> clean tap prompt, NEVER "Cancelled", zero network calls
+    // Auto-start blocked by iOS WebKit -> clean tap prompt with localized iCloud Keychain + alternate login guide, NEVER "Cancelled", zero network calls
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(elements.get('st')!.textContent).toBe('请轻触下方按钮以调起系统通行密钥弹窗');
     expect(elements.get('rt')!.style.display).toBe('inline-block');
     expect(elements.get('rt')!.textContent).toBe('使用通行密钥登录');
-    expect(elements.get('gd')!.style.display).toBe('none');
+    expect(elements.get('gd')!.style.display).toBe('block');
+    expect(elements.get('gd')!.textContent).toContain('密码与钥匙串');
+    expect(elements.get('gd')!.textContent).toContain('使用密码');
 
     // User taps CTA button -> navigator.credentials.get MUST fire synchronously in the click call stack before any await/fetch
     elements.get('rt')!.click();
@@ -621,5 +624,143 @@ describe('passkey native iOS ASWebAuthenticationSession flow', () => {
     await vi.waitFor(() => expect(submittedForms).toHaveLength(1));
     expect(els2.get('gd')!.textContent).toBe('');
     expect(clearedIds.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('preserves localized Keychain & alternate-login guide and clears timer on delayed auto NotAllowedError after watchdog (login & register)', async () => {
+    const store = makeNativeTestDb();
+    const app = buildApp(makeEnv(store.db));
+
+    // 1. Login auto NotAllowedError AFTER 7s watchdog fires (en-US)
+    const loginRes = await app.request('/api/auth/passkey/native?callback=imcodes%3A%2F%2Fauth&action=login');
+    const loginHtml = await loginRes.text();
+    const loginNonce = (loginRes.headers.get('content-security-policy') ?? '').match(/script-src 'nonce-([a-f0-9]+)'/)![1]!;
+
+    let nowMs = 1_000_000;
+    const timers = new Map<number, () => void>();
+    const clearedIds: number[] = [];
+    let tid = 0;
+    let rejectLoginAuto!: (err: Error) => void;
+    let getCalls = 0;
+
+    const fetchLoginSpy = vi.fn(async () => {
+      const beginRes = await app.request('/api/auth/passkey/login/begin', { method: 'POST' });
+      const data = await beginRes.json();
+      return { ok: true, status: 200, json: async () => data };
+    });
+
+    const { elements: loginEls, submittedForms: loginForms } = runNativePageScript(loginHtml, loginNonce, {
+      language: 'en-US',
+      isSecureContext: true,
+      publicKeyCredentialDefined: true,
+      nowImpl: () => nowMs,
+      fetchImpl: fetchLoginSpy,
+      setTimeoutImpl: (fn) => {
+        tid += 1;
+        timers.set(tid, fn);
+        return tid;
+      },
+      clearTimeoutImpl: (id) => {
+        clearedIds.push(id);
+        timers.delete(id);
+      },
+      credentialsGet: () => {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return new Promise((_, reject) => { rejectLoginAuto = reject; });
+        }
+        return Promise.resolve({
+          id: 'cred-after-delayed-auto',
+          rawId: new Uint8Array([1]).buffer,
+          type: 'public-key',
+          response: {
+            authenticatorData: new Uint8Array([2]).buffer,
+            clientDataJSON: new Uint8Array([3]).buffer,
+            signature: new Uint8Array([4]).buffer,
+            userHandle: null,
+          },
+          getClientExtensionResults: () => ({}),
+        });
+      },
+    });
+    await flushMicrotasks();
+
+    // Watchdog fires at 7s -> shows slow prompt guide
+    nowMs += 7500;
+    timers.get(1)?.();
+    expect(loginEls.get('gd')!.style.display).toBe('block');
+    expect(loginEls.get('gd')!.textContent).toContain('iCloud Keychain');
+
+    // Delayed auto NotAllowedError -> timer cleared, Keychain + password guide STILL visible (not wiped to '')
+    const naErr = new Error('Timed out');
+    naErr.name = 'NotAllowedError';
+    rejectLoginAuto(naErr);
+    await flushMicrotasks();
+
+    expect(clearedIds).toContain(1);
+    expect(loginEls.get('st')!.textContent).toBe('Tap below to open the system Passkey prompt');
+    expect(loginEls.get('gd')!.style.display).toBe('block');
+    expect(loginEls.get('gd')!.textContent).toContain('Passwords & Keychain');
+    expect(loginEls.get('gd')!.textContent).toContain('sign in with password');
+    await vi.waitFor(() => expect(loginEls.get('rt')!.disabled).toBe(false));
+    expect(loginEls.get('rt')!.textContent).toBe('Continue with Passkey');
+
+    // Subsequent tap invokes credentials.get synchronously using prefetched challenge (no extra fetch on click)
+    const fetchCountBeforeTap = fetchLoginSpy.mock.calls.length;
+    loginEls.get('rt')!.click();
+    expect(getCalls).toBe(2);
+    expect(fetchLoginSpy).toHaveBeenCalledTimes(fetchCountBeforeTap);
+    await vi.waitFor(() => expect(loginForms).toHaveLength(1));
+
+    // 2. Register auto NotAllowedError immediate (<500ms) & tap (zh-CN) keeps #gd guide & challenge reuse
+    const regRes = await app.request('/api/auth/passkey/native?callback=imcodes%3A%2F%2Fauth&action=register');
+    const regHtml = await regRes.text();
+    const regNonce = (regRes.headers.get('content-security-policy') ?? '').match(/script-src 'nonce-([a-f0-9]+)'/)![1]!;
+    let createCalls = 0;
+    const regFetch = vi.fn(async () => {
+      const beginRes = await app.request('/api/auth/passkey/register/begin', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Test User' }),
+      });
+      const data = await beginRes.json();
+      return { ok: true, status: 200, json: async () => data };
+    });
+
+    const { elements: regEls, submittedForms: regForms } = runNativePageScript(regHtml, regNonce, {
+      language: 'zh-CN',
+      isSecureContext: true,
+      publicKeyCredentialDefined: true,
+      fetchImpl: regFetch,
+      setTimeoutImpl: (fn) => { tid += 1; timers.set(tid, fn); return tid; },
+      clearTimeoutImpl: (id) => { clearedIds.push(id); timers.delete(id); },
+      credentialsCreate: () => {
+        createCalls += 1;
+        if (createCalls === 1) {
+          const err = new Error('NotAllowedError');
+          err.name = 'NotAllowedError';
+          return Promise.reject(err);
+        }
+        return Promise.resolve({
+          id: 'reg-cred-after-auto',
+          rawId: new Uint8Array([1]).buffer,
+          type: 'public-key',
+          response: {
+            attestationObject: new Uint8Array([2]).buffer,
+            clientDataJSON: new Uint8Array([3]).buffer,
+          },
+          getClientExtensionResults: () => ({}),
+        });
+      },
+    });
+    await vi.waitFor(() => expect(regEls.get('rt')!.style.display).toBe('inline-block'));
+    expect(regEls.get('st')!.textContent).toBe('请轻触下方按钮以调起系统通行密钥弹窗');
+    expect(regEls.get('gd')!.style.display).toBe('block');
+    expect(regEls.get('gd')!.textContent).toContain('密码与钥匙串');
+    expect(regEls.get('gd')!.textContent).toContain('使用密码');
+
+    regEls.get('rt')!.click();
+    expect(createCalls).toBe(2);
+    expect(regFetch).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(regForms).toHaveLength(1));
   });
 });

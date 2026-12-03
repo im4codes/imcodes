@@ -40,6 +40,8 @@ import { PasskeyManager } from '../src/components/PasskeyManager.js';
 
 describe('passkey-errors helpers', () => {
   afterEach(() => {
+    Reflect.deleteProperty(navigator, 'credentials');
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -64,6 +66,7 @@ describe('passkey-errors helpers', () => {
   it('detects insecure context and missing WebAuthn support', () => {
     vi.stubGlobal('isSecureContext', false);
     vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
     expect(checkBrowserWebAuthnSupport()).toBe('login.passkey_https_required');
 
     vi.stubGlobal('isSecureContext', true);
@@ -71,6 +74,15 @@ describe('passkey-errors helpers', () => {
     expect(checkBrowserWebAuthnSupport()).toBe('login.passkey_unsupported');
 
     vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
+    // Missing navigator.credentials altogether
+    Reflect.deleteProperty(navigator, 'credentials');
+    expect(checkBrowserWebAuthnSupport()).toBe('login.passkey_unsupported');
+
+    // Present navigator.credentials without get/create methods
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn() }, configurable: true });
+    expect(checkBrowserWebAuthnSupport()).toBe('login.passkey_unsupported');
+
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
     expect(checkBrowserWebAuthnSupport()).toBeNull();
   });
 
@@ -113,10 +125,13 @@ describe('PasskeyManager error reporting', () => {
     startRegistrationMock.mockReset();
     vi.stubGlobal('PublicKeyCredential', function PublicKeyCredential() {});
     vi.stubGlobal('isSecureContext', true);
+    Object.defineProperty(navigator, 'credentials', { value: { get: vi.fn(), create: vi.fn() }, configurable: true });
   });
 
   afterEach(() => {
     cleanup();
+    Reflect.deleteProperty(navigator, 'credentials');
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -147,5 +162,27 @@ describe('PasskeyManager error reporting', () => {
     fireEvent.click(addBtn2);
     expect(await screen.findByText('login.passkey_cancelled')).toBeDefined();
     v2.unmount();
+  });
+
+  it('shows slow-prompt notice when PasskeyManager registration hangs and clears on settle', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let resolveReg!: (v: unknown) => void;
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c3', challenge: 'abc' });
+    startRegistrationMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveReg = resolve;
+    }));
+
+    const view = render(<PasskeyManager />);
+    await vi.waitFor(() => expect(screen.getByRole('button', { name: 'passkey.add' })).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'passkey.add' }));
+    await vi.waitFor(() => expect(startRegistrationMock).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByText('login.passkey_slow_prompt')).toBeNull();
+    vi.advanceTimersByTime(7000);
+    expect(await screen.findByText('login.passkey_slow_prompt')).toBeDefined();
+
+    resolveReg({ id: 'new-cred' });
+    await vi.waitFor(() => expect(screen.queryByText('login.passkey_slow_prompt')).toBeNull());
+    view.unmount();
   });
 });

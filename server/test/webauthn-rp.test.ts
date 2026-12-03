@@ -84,6 +84,18 @@ describe('resolveWebAuthnRpId', () => {
       fallbackReason: null,
       visitingHostname: 'app.im.codes',
     });
+    expect(resolveWebAuthnRpId('.im.codes', 'hk.im.codes')).toEqual({
+      rpId: 'im.codes',
+      matchedConfigured: true,
+      fallbackReason: null,
+      visitingHostname: 'hk.im.codes',
+    });
+    expect(resolveWebAuthnRpId(' .im.codes. ', 'hk.im.codes')).toEqual({
+      rpId: 'im.codes',
+      matchedConfigured: true,
+      fallbackReason: null,
+      visitingHostname: 'hk.im.codes',
+    });
   });
 
   it('falls back to visiting hostname when visiting via a custom domain or suffix lookalike', () => {
@@ -123,6 +135,12 @@ describe('resolveWebAuthnRpId', () => {
       visitingHostname: '::1',
     });
     expect(resolveWebAuthnRpId('https://im.codes', 'hk.im.codes')).toEqual({
+      rpId: 'hk.im.codes',
+      matchedConfigured: false,
+      fallbackReason: 'invalid_configured_rp_id',
+      visitingHostname: 'hk.im.codes',
+    });
+    expect(resolveWebAuthnRpId('..im.codes', 'hk.im.codes')).toEqual({
       rpId: 'hk.im.codes',
       matchedConfigured: false,
       fallbackReason: 'invalid_configured_rp_id',
@@ -187,6 +205,66 @@ describe('resolveWebAuthnRpInfo & passkey route integration', () => {
       matchedConfigured: true,
       fallbackReason: null,
     });
+
+    // Uppercase hostnames and explicit default ports (:443 / :80) canonicalize to browser-matching URL.origin
+    const rUpperPort = await app.fetch(
+      new Request('http://localhost/with-host/rp', { headers: { 'x-test-host': 'APP.IM.CODES:8443' } }),
+      { NODE_ENV: 'production', WEBAUTHN_RP_ID: '.im.codes' },
+    );
+    const upperInfo = await rUpperPort.json() as { rpId: string; origin: string };
+    expect(upperInfo).toMatchObject({
+      rpId: 'im.codes',
+      origin: 'https://app.im.codes:8443',
+      matchedConfigured: true,
+      fallbackReason: null,
+    });
+
+    const rDefaultHttps = await app.fetch(
+      new Request('http://localhost/with-host/rp', { headers: { 'x-test-host': 'CUSTOM.EXAMPLE.COM:443' } }),
+      { NODE_ENV: 'production', WEBAUTHN_RP_ID: 'im.codes' },
+    );
+    expect(await rDefaultHttps.json()).toMatchObject({
+      rpId: 'custom.example.com',
+      origin: 'https://custom.example.com',
+      matchedConfigured: false,
+      fallbackReason: 'domain_mismatch',
+    });
+
+    const rDefaultHttp = await app.fetch(
+      new Request('http://localhost/with-host/rp', { headers: { 'x-test-host': 'LOCALHOST:80' } }),
+      { NODE_ENV: 'development', WEBAUTHN_RP_ID: undefined },
+    );
+    expect(await rDefaultHttp.json()).toMatchObject({
+      rpId: 'localhost',
+      origin: 'http://localhost',
+      matchedConfigured: false,
+      fallbackReason: null,
+    });
+
+    // Verify canonical origin passes real @simplewebauthn/server origin check for browser clientDataJSON
+    const realSimpleWebAuthn = await vi.importActual<typeof import('@simplewebauthn/server')>('@simplewebauthn/server');
+    const clientDataJSON = Buffer.from(JSON.stringify({
+      type: 'webauthn.get',
+      challenge: 'dGVzdC1jaGFsbGVuZ2U',
+      origin: new URL('https://APP.IM.CODES:8443').origin,
+    })).toString('base64url');
+    await expect(realSimpleWebAuthn.verifyAuthenticationResponse({
+      response: {
+        id: 'cred-1',
+        rawId: 'cred-1',
+        type: 'public-key',
+        clientExtensionResults: {},
+        response: {
+          clientDataJSON,
+          authenticatorData: Buffer.alloc(37).toString('base64url'),
+          signature: Buffer.alloc(64).toString('base64url'),
+        },
+      },
+      expectedChallenge: 'dGVzdC1jaGFsbGVuZ2U',
+      expectedOrigin: upperInfo.origin,
+      expectedRPID: upperInfo.rpId,
+      credential: { id: 'cred-1', publicKey: new Uint8Array([1, 2, 3]), counter: 0 },
+    })).rejects.not.toThrow(/origin/i);
   });
 
   it('uses fallback rpId in /api/auth/passkey/login/begin and register/begin when visiting custom domain', async () => {
