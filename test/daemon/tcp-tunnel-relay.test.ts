@@ -4,8 +4,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';
 import {
   TCP_TUNNEL_CLOSE_ABORT,
+  TCP_TUNNEL_CLOSE_DRAINED,
   TCP_TUNNEL_OP,
   isTcpTunnelAbortClose,
+  isTcpTunnelDrainedClose,
   packDaemonTcpTunnelCloseAbortFrame,
   packDaemonTcpTunnelFrame,
   packDaemonTcpTunnelOpenFrame,
@@ -319,6 +321,91 @@ describe('daemon tcp-tunnel-relay', () => {
     await fake.waitForFrame((f) => f.streamId === 32 && f.op === TCP_TUNNEL_OP.OPENED);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(1);
     cleanupTcpTunnelsForLink(fake.link);
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
+  });
+
+  it('retains dual-FIN draining sockets until slow reader finishes or server ABORT evicts them', async () => {
+    const serverSockets: net.Socket[] = [];
+    const slowServer = net.createServer((sock) => {
+      sock.pause();
+      serverSockets.push(sock);
+      // Half-close server write side immediately while keeping read side paused.
+      sock.end();
+    });
+    await new Promise<void>((resolve) => slowServer.listen(0, '127.0.0.1', resolve));
+    const port = (slowServer.address() as net.AddressInfo).port;
+    const fake = createFakeLink();
+    cleanups.push(async () => {
+      cleanupTcpTunnelsForLink(fake.link);
+      for (const s of serverSockets) s.destroy();
+      await new Promise<void>((resolve) => slowServer.close(() => resolve()));
+    });
+
+    // Case A: dual-FIN socket remains tracked and is destroyed on ABORT while draining.
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(41, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 41 && f.op === TCP_TUNNEL_OP.OPENED);
+    await fake.waitForFrame((f) => f.streamId === 41 && f.op === TCP_TUNNEL_OP.CLOSE);
+
+    // Push enough queued payload that kernel buffers fill and Node keeps writableLength > 0 (< 4 MiB queue cap).
+    const bigChunk = Buffer.alloc(64 * 1024, 0x61);
+    const totalChunks = 85;
+    for (let i = 0; i < totalChunks; i++) {
+      handleTcpTunnelBinaryFrame(
+        Buffer.from(packDaemonTcpTunnelFrame(41, TCP_TUNNEL_OP.DATA, bigChunk)),
+        fake.link,
+      );
+      if (i % 16 === 15) await new Promise((r) => setTimeout(r, 2));
+    }
+    // Client half-close after daemon already saw localReadEnded -> enters dual-FIN draining state.
+    handleTcpTunnelBinaryFrame(
+      Buffer.from(packDaemonTcpTunnelFrame(41, TCP_TUNNEL_OP.CLOSE)),
+      fake.link,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(1);
+
+    const closedSockA = new Promise<void>((resolve) => {
+      serverSockets[0]!.once('close', () => resolve());
+    });
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelCloseAbortFrame(41)), fake.link);
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
+    // Resume server sock after abort to observe socket closure promptly.
+    serverSockets[0]!.resume();
+    await closedSockA;
+
+    // Case B: slow reader drains cleanly -> emits CLOSE([0x02]) and drops count to 0.
+    handleTcpTunnelBinaryFrame(Buffer.from(packDaemonTcpTunnelOpenFrame(42, port)), fake.link);
+    await fake.waitForFrame((f) => f.streamId === 42 && f.op === TCP_TUNNEL_OP.OPENED);
+    await fake.waitForFrame((f) => f.streamId === 42 && f.op === TCP_TUNNEL_OP.CLOSE);
+    for (let i = 0; i < totalChunks; i++) {
+      handleTcpTunnelBinaryFrame(
+        Buffer.from(packDaemonTcpTunnelFrame(42, TCP_TUNNEL_OP.DATA, bigChunk)),
+        fake.link,
+      );
+      if (i % 16 === 15) await new Promise((r) => setTimeout(r, 2));
+    }
+    handleTcpTunnelBinaryFrame(
+      Buffer.from(packDaemonTcpTunnelFrame(42, TCP_TUNNEL_OP.CLOSE)),
+      fake.link,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(1);
+
+    let drainedBytes = 0;
+    const serverEndPromise = new Promise<void>((resolve) => {
+      serverSockets[1]!.on('end', () => resolve());
+    });
+    serverSockets[1]!.on('data', (d) => {
+      drainedBytes += d.length;
+    });
+    serverSockets[1]!.resume();
+
+    const drainedFrame = await fake.waitForFrame(
+      (f) => f.streamId === 42 && f.op === TCP_TUNNEL_OP.CLOSE && isTcpTunnelDrainedClose(f.payload),
+    );
+    await serverEndPromise;
+    expect(Array.from(drainedFrame.payload)).toEqual([TCP_TUNNEL_CLOSE_DRAINED]);
+    expect(drainedBytes).toBe(totalChunks * 64 * 1024);
     expect(getActiveTcpTunnelCountForLink(fake.link)).toBe(0);
   });
 });

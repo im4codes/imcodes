@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   TCP_TUNNEL_CLIENT_HEADER_BYTES,
   TCP_TUNNEL_CLOSE_ABORT,
+  TCP_TUNNEL_CLOSE_DRAINED,
   TCP_TUNNEL_DAEMON_HEADER_BYTES,
   TCP_TUNNEL_DAEMON_MAGIC,
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
   isTcpTunnelAbortClose,
+  isTcpTunnelDrainedClose,
   isValidTcpTunnelPort,
   packClientTcpTunnelCloseAbortFrame,
   packClientTcpTunnelFrame,
   packDaemonTcpTunnelCloseAbortFrame,
+  packDaemonTcpTunnelCloseDrainedFrame,
   packDaemonTcpTunnelFrame,
   packDaemonTcpTunnelOpenFrame,
   parseClientTcpTunnelFrame,
@@ -137,6 +140,10 @@ describe('local-tcp-tunnel protocol', () => {
     expect(Array.from(packDaemonTcpTunnelCloseAbortFrame(123456))).toEqual(Array.from(rawDaemonCloseAbort));
     expect(isTcpTunnelAbortClose(parseDaemonTcpTunnelFrame(rawDaemonCloseAbort)!.payload)).toBe(true);
 
+    const rawDaemonCloseDrained = new Uint8Array([0x05, 0x04, 0x00, 0x01, 0xe2, 0x40, TCP_TUNNEL_CLOSE_DRAINED]);
+    expect(Array.from(packDaemonTcpTunnelCloseDrainedFrame(123456))).toEqual(Array.from(rawDaemonCloseDrained));
+    expect(isTcpTunnelDrainedClose(parseDaemonTcpTunnelFrame(rawDaemonCloseDrained)!.payload)).toBe(true);
+
     const rawDaemonPing = new Uint8Array([0x05, 0x05, 0x00, 0x00, 0x00, 0x00]);
     expect(parseDaemonTcpTunnelFrame(rawDaemonPing)).toEqual({ op: 5, streamId: 0, payload: new Uint8Array(0) });
     expect(Array.from(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PING))).toEqual(Array.from(rawDaemonPing));
@@ -165,7 +172,7 @@ describe('local-tcp-tunnel protocol', () => {
     expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.PONG, 0, 0, 0, 0, 0x00]))).toBeNull();
 
     // CLOSE with unsupported payload rejected
-    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.CLOSE, 0, 0, 0, 1, 0x02]))).toBeNull();
+    expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.CLOSE, 0, 0, 0, 1, 0x03]))).toBeNull();
     expect(parseClientTcpTunnelFrame(new Uint8Array([TCP_TUNNEL_OP.CLOSE, 0, 0, 0, 1, 0x01, 0x01]))).toBeNull();
 
     // DATA with empty payload or oversize rejected

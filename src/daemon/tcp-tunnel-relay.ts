@@ -5,6 +5,7 @@ import {
   TCP_TUNNEL_OP,
   isTcpTunnelAbortClose,
   packDaemonTcpTunnelCloseAbortFrame,
+  packDaemonTcpTunnelCloseDrainedFrame,
   packDaemonTcpTunnelFrame,
   parseDaemonTcpTunnelFrame,
   parseDaemonTcpTunnelOpenPort,
@@ -27,11 +28,13 @@ type DaemonTcpStream = {
   socket: net.Socket;
   connected: boolean;
   closed: boolean;
+  draining: boolean;
   localReadEnded: boolean;
   remoteWriteEnded: boolean;
   pausedByBackpressure: boolean;
   connectTimer?: ReturnType<typeof setTimeout>;
   drainTimer?: ReturnType<typeof setTimeout>;
+  drainDeadlineTimer?: ReturnType<typeof setTimeout>;
 };
 
 const activeTunnelsByLink = new WeakMap<TcpTunnelLink, Map<number, DaemonTcpStream>>();
@@ -54,6 +57,10 @@ function clearStreamTimers(stream: DaemonTcpStream): void {
     clearTimeout(stream.drainTimer);
     stream.drainTimer = undefined;
   }
+  if (stream.drainDeadlineTimer) {
+    clearTimeout(stream.drainDeadlineTimer);
+    stream.drainDeadlineTimer = undefined;
+  }
 }
 
 function toBuffer(frame: Uint8Array): Buffer {
@@ -67,6 +74,7 @@ function sendFrame(link: TcpTunnelLink, frame: Uint8Array): boolean {
 function abortStream(stream: DaemonTcpStream, notifyServer: boolean): void {
   if (stream.closed) return;
   stream.closed = true;
+  stream.draining = false;
   clearStreamTimers(stream);
   const streams = activeTunnelsByLink.get(stream.link);
   if (streams?.get(stream.streamId) === stream) {
@@ -82,16 +90,33 @@ function abortStream(stream: DaemonTcpStream, notifyServer: boolean): void {
   }
 }
 
-function maybeCompleteStream(stream: DaemonTcpStream): void {
-  if (stream.closed) return;
-  if (stream.localReadEnded && stream.remoteWriteEnded) {
-    stream.closed = true;
-    clearStreamTimers(stream);
-    const streams = activeTunnelsByLink.get(stream.link);
-    if (streams?.get(stream.streamId) === stream) {
-      streams.delete(stream.streamId);
-    }
+function enterDrainingStateIfHalfClosed(stream: DaemonTcpStream): void {
+  if (stream.closed || stream.draining) return;
+  if (!stream.localReadEnded || !stream.remoteWriteEnded) return;
+  // Keep the socket registered while socket.end() flushes queued writes to a slow local reader
+  // so link disconnect, eviction/ABORT, stream caps, and bounded drain timeout still own it.
+  stream.draining = true;
+  if (stream.connectTimer) {
+    clearTimeout(stream.connectTimer);
+    stream.connectTimer = undefined;
   }
+  if (stream.drainTimer) {
+    clearTimeout(stream.drainTimer);
+    stream.drainTimer = undefined;
+  }
+  const timer = setTimeout(() => {
+    stream.drainDeadlineTimer = undefined;
+    if (!stream.closed) {
+      logger.debug({ streamId: stream.streamId, port: stream.port }, 'tcp-tunnel: half-close drain timeout');
+      abortStream(stream, true);
+    }
+  }, TCP_TUNNEL_LIMITS.HALF_CLOSE_DRAIN_TIMEOUT_MS);
+  try {
+    (timer as { unref?: () => void }).unref?.();
+  } catch {
+    // ignore
+  }
+  stream.drainDeadlineTimer = timer;
 }
 
 function scheduleBackpressureResume(stream: DaemonTcpStream): void {
@@ -174,6 +199,7 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
     socket,
     connected: false,
     closed: false,
+    draining: false,
     localReadEnded: false,
     remoteWriteEnded: false,
     pausedByBackpressure: false,
@@ -219,7 +245,7 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
       stream.drainTimer = undefined;
     }
     sendFrame(stream.link, packDaemonTcpTunnelFrame(stream.streamId, TCP_TUNNEL_OP.CLOSE));
-    maybeCompleteStream(stream);
+    enterDrainingStateIfHalfClosed(stream);
   });
 
   socket.on('error', (err) => {
@@ -231,11 +257,13 @@ function openTcpStream(streamId: number, port: number, link: TcpTunnelLink): voi
     if (stream.closed) return;
     if (!hadError && stream.localReadEnded && stream.remoteWriteEnded) {
       stream.closed = true;
+      stream.draining = false;
       clearStreamTimers(stream);
       const map = activeTunnelsByLink.get(stream.link);
       if (map?.get(stream.streamId) === stream) {
         map.delete(stream.streamId);
       }
+      sendFrame(stream.link, packDaemonTcpTunnelCloseDrainedFrame(stream.streamId));
       return;
     }
     abortStream(stream, true);
@@ -273,7 +301,7 @@ function closeStreamFromClient(stream: DaemonTcpStream, abort: boolean): void {
     abortStream(stream, true);
     return;
   }
-  maybeCompleteStream(stream);
+  enterDrainingStateIfHalfClosed(stream);
 }
 
 /**

@@ -372,6 +372,7 @@ import {
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
   isTcpTunnelAbortClose,
+  isTcpTunnelDrainedClose,
   packClientTcpTunnelCloseAbortFrame,
   packClientTcpTunnelFrame,
   packDaemonTcpTunnelCloseAbortFrame,
@@ -1459,6 +1460,18 @@ interface TcpTunnelRuntimeLimits {
   bridgeWsHardCapBytes: number;
 }
 
+export interface PendingTcpTunnelRegistration {
+  userId: string;
+  sessionEpoch: number;
+  revoked: boolean;
+  revokedHttpStatus: '401 Unauthorized' | '403 Forbidden' | '503 Service Unavailable';
+  revokedBody?: string;
+  revokedCloseCode: number;
+  revokedReason: string;
+}
+
+type TcpTunnelFramePriority = 'normal' | 'close';
+
 interface TcpTunnelSessionState {
   ws: WebSocket;
   userId: string;
@@ -1472,6 +1485,7 @@ interface TcpTunnelSessionState {
   uplinkDrainTimer: ReturnType<typeof setTimeout> | null;
   expiryTimer: ReturnType<typeof setTimeout> | null;
   connToStream: Map<number, number>;
+  drainingStreams: Set<number>;
 }
 
 interface TcpTunnelStreamState {
@@ -1480,6 +1494,7 @@ interface TcpTunnelStreamState {
   session: TcpTunnelSessionState;
   clientFin: boolean;
   daemonFin: boolean;
+  finCompleted: boolean;
 }
 
 type PendingHttpTimelineRequest = {
@@ -3180,6 +3195,7 @@ export class WsBridge {
   private readonly machineConfigRequests = new DaemonRequestTracker();
   private readonly cloudDocSummaryAckRequests = new DaemonRequestTracker();
 
+  private readonly pendingTcpTunnelRegistrations = new Set<PendingTcpTunnelRegistration>();
   private readonly tcpTunnelSessions = new Set<TcpTunnelSessionState>();
   private readonly tcpTunnelStreams = new Map<number, TcpTunnelStreamState>();
   private nextTcpTunnelStreamId = 1;
@@ -7650,6 +7666,12 @@ export class WsBridge {
         this.cleanupBrowserSocket(ws);
         try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
       }
+      this.revokePendingTcpTunnelRegistrations(
+        () => true,
+        '403 Forbidden',
+        1008,
+        'machine_group_authority_unavailable',
+      );
       this.closeAllTcpTunnels(1008, 'machine_group_authority_unavailable');
     }
   }
@@ -14595,10 +14617,18 @@ export class WsBridge {
   collectLiveUserIds(into: Set<string>): void {
     for (const userId of this.browserUserIds.values()) into.add(userId);
     for (const session of this.tcpTunnelSessions) into.add(session.userId);
+    for (const pending of this.pendingTcpTunnelRegistrations) into.add(pending.userId);
     if (this.daemonWs && this.daemonOwnerUserId) into.add(this.daemonOwnerUserId);
   }
 
   closeTcpTunnelsForUsers(userIds: ReadonlySet<string>, code: number, reason: string): number {
+    this.revokePendingTcpTunnelRegistrations(
+      (p) => userIds.has(p.userId),
+      code === ACCOUNT_WS_CLOSE_CODE && reason === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED ? '403 Forbidden' : '401 Unauthorized',
+      code,
+      reason,
+      reason === AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED ? JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }) : undefined,
+    );
     let closed = 0;
     for (const session of [...this.tcpTunnelSessions]) {
       if (!userIds.has(session.userId)) continue;
@@ -14613,6 +14643,12 @@ export class WsBridge {
    * Close code 4003 with the account's error code as the reason (the same code a revoked credential gets, which clients back off on).
    */
   closeConnectionsOfUsers(userIds: ReadonlySet<string>, reason: string): { browserSockets: number; daemon: boolean } {
+    this.revokePendingTcpTunnelRegistrations(
+      (p) => userIds.has(p.userId),
+      '401 Unauthorized',
+      ACCOUNT_WS_CLOSE_CODE,
+      reason,
+    );
     let browserSockets = 0;
     for (const [ws, userId] of [...this.browserUserIds]) {
       if (!userIds.has(userId)) continue;
@@ -14643,6 +14679,17 @@ export class WsBridge {
       closed += 1;
       this.cleanupBrowserSocket(ws);
       try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
+    }
+    for (const pending of this.pendingTcpTunnelRegistrations) {
+      const minValidAfter = userValidAfter.get(pending.userId);
+      if (minValidAfter === undefined || minValidAfter <= 0) continue;
+      if (pending.sessionEpoch >= minValidAfter) continue;
+      if (!pending.revoked) {
+        pending.revoked = true;
+        pending.revokedHttpStatus = '401 Unauthorized';
+        pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+        pending.revokedReason = reason;
+      }
     }
     for (const session of [...this.tcpTunnelSessions]) {
       const minValidAfter = userValidAfter.get(session.userId);
@@ -16277,12 +16324,112 @@ export class WsBridge {
     return 0;
   }
 
-  private sendDaemonTcpFrame(frame: Uint8Array, expectedGeneration?: number): boolean {
+  beginPendingTcpTunnelRegistration(userId: string, sessionEpoch: number): PendingTcpTunnelRegistration {
+    const pending: PendingTcpTunnelRegistration = {
+      userId,
+      sessionEpoch,
+      revoked: false,
+      revokedHttpStatus: '401 Unauthorized',
+      revokedCloseCode: ACCOUNT_WS_CLOSE_CODE,
+      revokedReason: 'session_revoked',
+    };
+    this.pendingTcpTunnelRegistrations.add(pending);
+    return pending;
+  }
+
+  endPendingTcpTunnelRegistration(pending: PendingTcpTunnelRegistration): void {
+    if (this.pendingTcpTunnelRegistrations.delete(pending)) {
+      this.maybeCleanup();
+    }
+  }
+
+  hasPendingTcpTunnelRegistrations(): boolean {
+    return this.pendingTcpTunnelRegistrations.size > 0;
+  }
+
+  private revokePendingTcpTunnelRegistrations(
+    predicate: (pending: PendingTcpTunnelRegistration) => boolean,
+    httpStatus: PendingTcpTunnelRegistration['revokedHttpStatus'],
+    closeCode: number,
+    reason: string,
+    body?: string,
+  ): void {
+    for (const pending of this.pendingTcpTunnelRegistrations) {
+      if (pending.revoked || !predicate(pending)) continue;
+      pending.revoked = true;
+      pending.revokedHttpStatus = httpStatus;
+      pending.revokedCloseCode = closeCode;
+      pending.revokedReason = reason;
+      if (body !== undefined) pending.revokedBody = body;
+    }
+  }
+
+  private getEffectiveTcpFrameBudget(limits: TcpTunnelRuntimeLimits, priority: TcpTunnelFramePriority): number {
+    if (priority === 'close') return limits.bridgeWsHardCapBytes;
+    const headroom = Math.min(TCP_TUNNEL_LIMITS.CLOSE_HEADROOM_BYTES, Math.floor(limits.bridgeWsHardCapBytes / 4));
+    return Math.max(0, limits.bridgeWsHardCapBytes - headroom);
+  }
+
+  private sendClientTcpFrame(
+    session: TcpTunnelSessionState,
+    frame: Uint8Array,
+    priority: TcpTunnelFramePriority = 'normal',
+  ): boolean {
+    if (session.ws.readyState !== WebSocket.OPEN) return false;
+    const limits = this.getTcpTunnelLimits();
+    const buffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
+    const budget = this.getEffectiveTcpFrameBudget(limits, priority);
+    if (buffered + frame.byteLength > budget) {
+      if (!session.closed) {
+        this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+      }
+      return false;
+    }
+    try {
+      session.ws.send(frame);
+      return true;
+    } catch {
+      this.cleanupTcpTunnelSession(session);
+      return false;
+    }
+  }
+
+  private sendDaemonTcpFrameBudgeted(
+    session: TcpTunnelSessionState | null,
+    frame: Uint8Array,
+    priority: TcpTunnelFramePriority = 'normal',
+    expectedGeneration?: number,
+  ): boolean {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
       return false;
     }
     if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) {
       return false;
+    }
+    const limits = this.getTcpTunnelLimits();
+    const daemonBuffered = typeof this.daemonWs.bufferedAmount === 'number' ? this.daemonWs.bufferedAmount : 0;
+    const budget = this.getEffectiveTcpFrameBudget(limits, priority);
+    if (daemonBuffered + frame.byteLength > budget) {
+      if (session && !session.closed) {
+        this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
+      }
+      return false;
+    }
+    if (
+      session
+      && !session.closed
+      && priority === 'normal'
+      && daemonBuffered >= limits.bridgeWsHighWaterBytes
+      && !session.pausedUplink
+      && typeof (session.ws as { pause?: () => void }).pause === 'function'
+    ) {
+      session.pausedUplink = true;
+      try {
+        (session.ws as { pause?: () => void }).pause?.();
+      } catch {
+        // ignore
+      }
+      this.scheduleTcpTunnelUplinkResume(session);
     }
     try {
       this.daemonWs.send(frame);
@@ -16291,6 +16438,19 @@ export class WsBridge {
       logger.warn({ serverId: this.serverId, err }, 'Failed to send daemon tcp-tunnel frame');
       return false;
     }
+  }
+
+  private moveStreamToDraining(stream: TcpTunnelStreamState): void {
+    if (stream.finCompleted) return;
+    stream.finCompleted = true;
+    stream.session.connToStream.delete(stream.connId);
+    stream.session.drainingStreams.add(stream.streamId);
+  }
+
+  private releaseStreamCompletely(stream: TcpTunnelStreamState): void {
+    stream.session.connToStream.delete(stream.connId);
+    stream.session.drainingStreams.delete(stream.streamId);
+    this.tcpTunnelStreams.delete(stream.streamId);
   }
 
   private armTcpTunnelSessionExpiryTimer(session: TcpTunnelSessionState): void {
@@ -16367,8 +16527,13 @@ export class WsBridge {
     port: number,
     sessionEpoch: number,
     db?: Database,
+    pendingRegistration?: PendingTcpTunnelRegistration,
   ): void {
     if (db && !this.db) this.db = db;
+    if (pendingRegistration?.revoked) {
+      try { ws.close(pendingRegistration.revokedCloseCode, pendingRegistration.revokedReason); } catch { /* ignore */ }
+      return;
+    }
     if (!this.isDaemonConnected()) {
       try { ws.close(1001, 'daemon_disconnected'); } catch { /* ignore */ }
       return;
@@ -16396,6 +16561,7 @@ export class WsBridge {
       uplinkDrainTimer: null,
       expiryTimer: null,
       connToStream: new Map(),
+      drainingStreams: new Set(),
     };
     this.tcpTunnelSessions.add(session);
     this.armTcpTunnelSessionExpiryTimer(session);
@@ -16440,13 +16606,7 @@ export class WsBridge {
       }
 
       if (parsed.op === TCP_TUNNEL_OP.PING) {
-        try {
-          if (ws.readyState === WebSocket.OPEN && !session.closed) {
-            ws.send(packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG));
-          }
-        } catch {
-          this.cleanupTcpTunnelSession(session);
-        }
+        this.sendClientTcpFrame(session, packClientTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), 'normal');
         return;
       }
 
@@ -16468,27 +16628,15 @@ export class WsBridge {
           return;
         }
         if (
-          session.connToStream.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION
+          (session.connToStream.size + session.drainingStreams.size) >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION
           || this.tcpTunnelStreams.size >= TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_BRIDGE
         ) {
-          try {
-            if (ws.readyState === WebSocket.OPEN && !session.closed) {
-              ws.send(packClientTcpTunnelCloseAbortFrame(parsed.connId));
-            }
-          } catch {
-            // ignore
-          }
+          this.sendClientTcpFrame(session, packClientTcpTunnelCloseAbortFrame(parsed.connId), 'close');
           return;
         }
         const streamId = this.allocateTcpTunnelStreamId();
         if (streamId === 0) {
-          try {
-            if (ws.readyState === WebSocket.OPEN && !session.closed) {
-              ws.send(packClientTcpTunnelCloseAbortFrame(parsed.connId));
-            }
-          } catch {
-            // ignore
-          }
+          this.sendClientTcpFrame(session, packClientTcpTunnelCloseAbortFrame(parsed.connId), 'close');
           return;
         }
         session.connToStream.set(parsed.connId, streamId);
@@ -16498,16 +16646,21 @@ export class WsBridge {
           session,
           clientFin: false,
           daemonFin: false,
+          finCompleted: false,
         });
         if (
-          !this.sendDaemonTcpFrame(
+          !this.sendDaemonTcpFrameBudgeted(
+            session,
             packDaemonTcpTunnelOpenFrame(streamId, session.port),
+            'normal',
             session.daemonGeneration,
           )
         ) {
           session.connToStream.delete(parsed.connId);
           this.tcpTunnelStreams.delete(streamId);
-          this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+          if (!session.closed) {
+            this.closeTcpTunnelSession(session, 1001, 'daemon_disconnected');
+          }
         }
         return;
       }
@@ -16515,51 +16668,36 @@ export class WsBridge {
       const streamId = session.connToStream.get(parsed.connId);
       if (streamId === undefined) return;
       const stream = this.tcpTunnelStreams.get(streamId);
-      if (!stream) return;
+      if (!stream || stream.finCompleted) return;
 
       if (parsed.op === TCP_TUNNEL_OP.DATA) {
         if (stream.clientFin) return;
         const daemonFrame = packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.DATA, parsed.payload);
-        const daemonBuffered = this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number'
-          ? this.daemonWs.bufferedAmount
-          : 0;
-        if (daemonBuffered + daemonFrame.byteLength > limits.bridgeWsHardCapBytes) {
-          this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
-          return;
-        }
-        if (
-          daemonBuffered >= limits.bridgeWsHighWaterBytes
-          && !session.pausedUplink
-          && typeof (session.ws as { pause?: () => void }).pause === 'function'
-        ) {
-          session.pausedUplink = true;
-          try {
-            (session.ws as { pause?: () => void }).pause?.();
-          } catch {
-            // ignore
-          }
-          this.scheduleTcpTunnelUplinkResume(session);
-        }
-        this.sendDaemonTcpFrame(daemonFrame, session.daemonGeneration);
+        this.sendDaemonTcpFrameBudgeted(session, daemonFrame, 'normal', session.daemonGeneration);
         return;
       }
 
       if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
         if (isTcpTunnelAbortClose(parsed.payload)) {
-          session.connToStream.delete(parsed.connId);
-          this.tcpTunnelStreams.delete(streamId);
-          this.sendDaemonTcpFrame(packDaemonTcpTunnelCloseAbortFrame(streamId), session.daemonGeneration);
+          this.releaseStreamCompletely(stream);
+          this.sendDaemonTcpFrameBudgeted(
+            session,
+            packDaemonTcpTunnelCloseAbortFrame(streamId),
+            'close',
+            session.daemonGeneration,
+          );
           return;
         }
         if (stream.clientFin) return;
         stream.clientFin = true;
-        this.sendDaemonTcpFrame(
+        this.sendDaemonTcpFrameBudgeted(
+          session,
           packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE),
+          'close',
           session.daemonGeneration,
         );
         if (stream.daemonFin) {
-          session.connToStream.delete(parsed.connId);
-          this.tcpTunnelStreams.delete(streamId);
+          this.moveStreamToDraining(stream);
         }
       }
     });
@@ -16577,7 +16715,7 @@ export class WsBridge {
     const parsed = parseDaemonTcpTunnelFrame(data);
     if (!parsed) return;
     if (parsed.op === TCP_TUNNEL_OP.PING) {
-      this.sendDaemonTcpFrame(packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), this.daemonGeneration);
+      this.sendDaemonTcpFrameBudgeted(null, packDaemonTcpTunnelFrame(0, TCP_TUNNEL_OP.PONG), 'normal', this.daemonGeneration);
       return;
     }
     if (parsed.op === TCP_TUNNEL_OP.PONG || parsed.op === TCP_TUNNEL_OP.OPEN) {
@@ -16603,53 +16741,39 @@ export class WsBridge {
     }
 
     if (parsed.op === TCP_TUNNEL_OP.OPENED) {
-      try {
-        session.ws.send(packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.OPENED));
-      } catch {
-        this.cleanupTcpTunnelSession(session);
-      }
+      if (stream.finCompleted) return;
+      this.sendClientTcpFrame(session, packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.OPENED), 'normal');
       return;
     }
 
     if (parsed.op === TCP_TUNNEL_OP.DATA) {
-      if (stream.daemonFin) return;
+      if (stream.daemonFin || stream.finCompleted) return;
       const clientFrame = packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.DATA, parsed.payload);
-      const clientBuffered = typeof session.ws.bufferedAmount === 'number' ? session.ws.bufferedAmount : 0;
-      if (clientBuffered + clientFrame.byteLength > limits.bridgeWsHardCapBytes) {
-        this.closeTcpTunnelSession(session, 1008, 'backpressure_limit_exceeded');
-        return;
-      }
-      try {
-        session.ws.send(clientFrame);
-      } catch {
-        this.cleanupTcpTunnelSession(session);
-      }
+      this.sendClientTcpFrame(session, clientFrame, 'normal');
       return;
     }
 
     if (parsed.op === TCP_TUNNEL_OP.CLOSE) {
       const isAbort = isTcpTunnelAbortClose(parsed.payload);
+      const isDrained = isTcpTunnelDrainedClose(parsed.payload);
       if (isAbort) {
-        session.connToStream.delete(stream.connId);
-        this.tcpTunnelStreams.delete(parsed.streamId);
-        try {
-          session.ws.send(packClientTcpTunnelCloseAbortFrame(stream.connId));
-        } catch {
-          // ignore
+        const wasFinCompleted = stream.finCompleted;
+        this.releaseStreamCompletely(stream);
+        if (!wasFinCompleted) {
+          this.sendClientTcpFrame(session, packClientTcpTunnelCloseAbortFrame(stream.connId), 'close');
         }
         return;
       }
-      if (stream.daemonFin) return;
+      if (isDrained) {
+        this.releaseStreamCompletely(stream);
+        return;
+      }
+      if (stream.daemonFin || stream.finCompleted) return;
       stream.daemonFin = true;
       if (stream.clientFin) {
-        session.connToStream.delete(stream.connId);
-        this.tcpTunnelStreams.delete(parsed.streamId);
+        this.moveStreamToDraining(stream);
       }
-      try {
-        session.ws.send(packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.CLOSE));
-      } catch {
-        // ignore
-      }
+      this.sendClientTcpFrame(session, packClientTcpTunnelFrame(stream.connId, TCP_TUNNEL_OP.CLOSE), 'close');
     }
   }
 
@@ -16677,13 +16801,23 @@ export class WsBridge {
       this.isDaemonConnected()
       && session.daemonGeneration === this.daemonGeneration
       && this.daemonNodeRole !== NODE_ROLE.CONTROLLED;
-    for (const [, streamId] of session.connToStream) {
+    const activeAndDraining = new Set<number>([
+      ...session.connToStream.values(),
+      ...session.drainingStreams,
+    ]);
+    for (const streamId of activeAndDraining) {
       this.tcpTunnelStreams.delete(streamId);
       if (canNotifyDaemon) {
-        this.sendDaemonTcpFrame(packDaemonTcpTunnelCloseAbortFrame(streamId), session.daemonGeneration);
+        this.sendDaemonTcpFrameBudgeted(
+          session,
+          packDaemonTcpTunnelCloseAbortFrame(streamId),
+          'close',
+          session.daemonGeneration,
+        );
       }
     }
     session.connToStream.clear();
+    session.drainingStreams.clear();
     this.maybeCleanup();
   }
 
@@ -16697,6 +16831,12 @@ export class WsBridge {
   }
 
   private closeAllTcpTunnels(code: number, reason: string): void {
+    this.revokePendingTcpTunnelRegistrations(
+      () => true,
+      code === 1008 ? '403 Forbidden' : '503 Service Unavailable',
+      code,
+      reason,
+    );
     for (const session of [...this.tcpTunnelSessions]) {
       this.closeTcpTunnelSession(session, code, reason);
     }
@@ -16706,9 +16846,16 @@ export class WsBridge {
     const activeDb = dbOverride ?? this.db;
     if (!activeDb) return 0;
     const candidates = [...this.tcpTunnelSessions].filter((s) => !s.closed && (!userId || s.userId === userId));
-    if (candidates.length === 0) return 0;
+    const pendingCandidates = [...this.pendingTcpTunnelRegistrations].filter((p) => !p.revoked && (!userId || p.userId === userId));
+    if (candidates.length === 0 && pendingCandidates.length === 0) return 0;
 
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      this.revokePendingTcpTunnelRegistrations(
+        (p) => !userId || p.userId === userId,
+        '403 Forbidden',
+        1008,
+        'controlled_node_denied',
+      );
       for (const session of candidates) {
         this.closeTcpTunnelSession(session, 1008, 'controlled_node_denied');
       }
@@ -16716,7 +16863,7 @@ export class WsBridge {
     }
 
     let closedCount = 0;
-    const uniqueUsers = [...new Set(candidates.map((s) => s.userId))];
+    const uniqueUsers = [...new Set([...candidates.map((s) => s.userId), ...pendingCandidates.map((p) => p.userId)])];
     for (const uid of uniqueUsers) {
       try {
         const userAccess = await loadUserAccess(activeDb, uid);
@@ -16725,6 +16872,31 @@ export class WsBridge {
           serverId: this.serverId,
           userId: uid,
         });
+        for (const pending of pendingCandidates) {
+          if (pending.userId !== uid || pending.revoked) continue;
+          if (!decision.ok) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '401 Unauthorized';
+            pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+            pending.revokedReason = decision.code;
+          } else if (userAccess?.passwordMustChange) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '403 Forbidden';
+            pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+            pending.revokedReason = AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED;
+            pending.revokedBody = JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED });
+          } else if (userAccess && userAccess.sessionsValidAfter > pending.sessionEpoch) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '401 Unauthorized';
+            pending.revokedCloseCode = ACCOUNT_WS_CLOSE_CODE;
+            pending.revokedReason = 'session_revoked';
+          } else if (!tunnelAccess.ok) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '403 Forbidden';
+            pending.revokedCloseCode = 1008;
+            pending.revokedReason = 'access_revoked';
+          }
+        }
         for (const session of candidates) {
           if (session.userId !== uid || session.closed) continue;
           if (!decision.ok) {
@@ -16742,6 +16914,14 @@ export class WsBridge {
           }
         }
       } catch {
+        for (const pending of pendingCandidates) {
+          if (pending.userId === uid && !pending.revoked) {
+            pending.revoked = true;
+            pending.revokedHttpStatus = '403 Forbidden';
+            pending.revokedCloseCode = 1008;
+            pending.revokedReason = 'revalidation_failed';
+          }
+        }
         for (const session of candidates) {
           if (session.userId === uid && !session.closed) {
             closedCount += 1;
@@ -18581,6 +18761,7 @@ export class WsBridge {
       && !this.graceTimer
       && this.browserSockets.size === 0
       && this.tcpTunnelSessions.size === 0
+      && this.pendingTcpTunnelRegistrations.size === 0
       && this.tcpTunnelStreams.size === 0
       && !this.hasPendingAutoBootstrapWork()
     ) {

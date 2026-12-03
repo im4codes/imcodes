@@ -33,8 +33,9 @@ export const TCP_TUNNEL_OP = {
 
 export type TcpTunnelOp = (typeof TCP_TUNNEL_OP)[keyof typeof TCP_TUNNEL_OP];
 
-/** Optional 1-byte CLOSE payload marker distinguishing forced RST/abort from orderly TCP FIN. */
+/** Optional 1-byte CLOSE payload markers: 0x01 = abort/RST; 0x02 = socket actually closed after dual-FIN drain. */
 export const TCP_TUNNEL_CLOSE_ABORT = 0x01;
+export const TCP_TUNNEL_CLOSE_DRAINED = 0x02;
 
 export const TCP_TUNNEL_CLIENT_HEADER_BYTES = 5;
 export const TCP_TUNNEL_DAEMON_HEADER_BYTES = 6;
@@ -57,6 +58,8 @@ export const TCP_TUNNEL_LIMITS = {
   MAX_BRIDGE_WS_HARD_CAP_BYTES: 4 * 1024 * 1024,
   TICKET_TTL_MS: 60_000,
   CONNECT_TIMEOUT_MS: 10_000,
+  HALF_CLOSE_DRAIN_TIMEOUT_MS: 30_000,
+  CLOSE_HEADROOM_BYTES: 4096,
   IDLE_TIMEOUT_MS: 10 * 60_000,
   MAX_LIFETIME_MS: 60 * 60_000,
   PING_INTERVAL_MS: 30_000,
@@ -123,6 +126,10 @@ export function isTcpTunnelAbortClose(payload: Uint8Array): boolean {
   return payload.byteLength === 1 && payload[0] === TCP_TUNNEL_CLOSE_ABORT;
 }
 
+export function isTcpTunnelDrainedClose(payload: Uint8Array): boolean {
+  return payload.byteLength === 1 && payload[0] === TCP_TUNNEL_CLOSE_DRAINED;
+}
+
 function isValidStreamOrConnId(id: number): boolean {
   return Number.isInteger(id) && id > 0 && id <= 0xffff_ffff;
 }
@@ -136,7 +143,7 @@ function isValidHeaderId(op: TcpTunnelOp, id: number): boolean {
 function isValidClosePayload(payload: Uint8Array): boolean {
   return (
     payload.byteLength === 0
-    || (payload.byteLength === 1 && payload[0] === TCP_TUNNEL_CLOSE_ABORT)
+    || (payload.byteLength === 1 && (payload[0] === TCP_TUNNEL_CLOSE_ABORT || payload[0] === TCP_TUNNEL_CLOSE_DRAINED))
   );
 }
 
@@ -263,6 +270,10 @@ export function packDaemonTcpTunnelFrame(
 
 export function packDaemonTcpTunnelCloseAbortFrame(streamId: number): Uint8Array {
   return packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE, new Uint8Array([TCP_TUNNEL_CLOSE_ABORT]));
+}
+
+export function packDaemonTcpTunnelCloseDrainedFrame(streamId: number): Uint8Array {
+  return packDaemonTcpTunnelFrame(streamId, TCP_TUNNEL_OP.CLOSE, new Uint8Array([TCP_TUNNEL_CLOSE_DRAINED]));
 }
 
 /** Encode a Server -> Daemon OPEN frame with server-authoritative targetPort: `[0x05][0x01][u32be streamId][u16be port]`. */

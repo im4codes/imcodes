@@ -5,6 +5,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import {
   TCP_TUNNEL_CLIENT_HEADER_BYTES,
   TCP_TUNNEL_CLOSE_ABORT,
+  TCP_TUNNEL_CLOSE_DRAINED,
   TCP_TUNNEL_LIMITS,
   TCP_TUNNEL_OP,
   isTcpTunnelAbortClose,
@@ -15,6 +16,7 @@ import {
 import {
   PC_APP_TCP_TUNNEL_CHANNELS,
   PC_APP_TCP_TUNNEL_CLOSE_ABORT,
+  PC_APP_TCP_TUNNEL_CLOSE_DRAINED,
   PC_APP_TCP_TUNNEL_HEADER_BYTES,
   PC_APP_TCP_TUNNEL_MAX_CHUNK_BYTES,
   PC_APP_TCP_TUNNEL_MAX_STREAMS,
@@ -39,6 +41,7 @@ describe('pc-app tcp-tunnel-ipc', () => {
   it('keeps wire constants aligned with shared/local-tcp-tunnel.ts', () => {
     expect(PC_APP_TCP_TUNNEL_OP).toEqual(TCP_TUNNEL_OP);
     expect(PC_APP_TCP_TUNNEL_CLOSE_ABORT).toBe(TCP_TUNNEL_CLOSE_ABORT);
+    expect(PC_APP_TCP_TUNNEL_CLOSE_DRAINED).toBe(TCP_TUNNEL_CLOSE_DRAINED);
     expect(PC_APP_TCP_TUNNEL_HEADER_BYTES).toBe(TCP_TUNNEL_CLIENT_HEADER_BYTES);
     expect(PC_APP_TCP_TUNNEL_MAX_CHUNK_BYTES).toBe(TCP_TUNNEL_LIMITS.MAX_CHUNK_BYTES);
     expect(PC_APP_TCP_TUNNEL_MAX_STREAMS).toBe(TCP_TUNNEL_LIMITS.MAX_STREAMS_PER_SESSION);
@@ -423,5 +426,98 @@ describe('pc-app tcp-tunnel-ipc', () => {
     });
     expect(fwdOk).toBe(true);
     expect(previewSubExec).toHaveBeenCalledWith('window.history.forward()', true);
+  });
+
+  it('retains dual-FIN draining sockets in tunnel.sockets and destroys them on tunnel close', async () => {
+    const handlers = new Map<string, (ev: PcAppIpcInvokeEventLike, arg: unknown) => Promise<unknown>>();
+    let serverWs: WebSocket | null = null;
+    let firstConnId = 0;
+    let openedSent = false;
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const port = (wss.address() as net.AddressInfo).port;
+    cleanups.push(async () => {
+      serverWs?.close();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    });
+
+    const openedConnPromise = new Promise<number>((resolve) => {
+      wss.on('connection', (ws) => {
+        serverWs = ws;
+        ws.on('message', (raw) => {
+          const parsed = parseClientTcpTunnelFrame(new Uint8Array(Buffer.from(raw as Buffer)));
+          if (!parsed) return;
+          if (parsed.op === TCP_TUNNEL_OP.OPEN && !openedSent) {
+            openedSent = true;
+            firstConnId = parsed.connId;
+            ws.send(packClientTcpTunnelFrame(parsed.connId, TCP_TUNNEL_OP.OPENED));
+            resolve(parsed.connId);
+          }
+        });
+      });
+    });
+
+    const origin = `http://127.0.0.1:${port}`;
+    const controller = createPcAppTcpTunnelController({
+      isTrustedSender: () => true,
+      getActiveOrigin: () => origin,
+      getTrustedOrigins: () => new Set([origin]),
+      createWebSocket: (url) => new WebSocket(url) as unknown as TcpTunnelWebSocketLike,
+    });
+    controller.registerIpc({
+      handle: (ch, fn) => handlers.set(ch, fn),
+      removeHandler: (ch) => handlers.delete(ch),
+    });
+    cleanups.push(() => controller.dispose());
+
+    const res = (await handlers.get(PC_APP_TCP_TUNNEL_CHANNELS.open)!(
+      { sender: { id: 'w1' } } as unknown as PcAppIpcInvokeEventLike,
+      { wsUrl: `ws://127.0.0.1:${port}/api/server/srv-1/tcp-tunnel?ticket=t1` },
+    )) as PcAppTcpTunnelOpenResult;
+
+    const sock = net.createConnection({ host: '127.0.0.1', port: res.localPort });
+    sock.pause();
+    sock.on('error', () => {});
+    cleanups.push(() => sock.destroy());
+
+    const connId = await openedConnPromise;
+    expect(connId).toBe(firstConnId);
+
+    // Send client half-close (localReadEnded = true) while reading stays paused.
+    sock.end();
+
+    // Wait briefly for daemon-side CLOSE from client FIN to reach serverWs, then push enough DATA + CLOSE (remoteWriteEnded = true)
+    // so Node keeps writableLength > 0 behind the paused local reader.
+    const chunk = Buffer.alloc(64 * 1024, 0x62);
+    for (let i = 0; i < 85; i++) {
+      serverWs!.send(packClientTcpTunnelFrame(connId, TCP_TUNNEL_OP.DATA, chunk));
+      if (i % 16 === 15) await new Promise((r) => setTimeout(r, 2));
+    }
+    serverWs!.send(packClientTcpTunnelFrame(connId, TCP_TUNNEL_OP.CLOSE));
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    let sockClosed = false;
+    const sockClosePromise = new Promise<void>((resolve) => {
+      sock.once('close', () => {
+        sockClosed = true;
+        resolve();
+      });
+    });
+    expect(sockClosed).toBe(false);
+    let drainedBytes = 0;
+    sock.on('data', (d) => {
+      drainedBytes += d.length;
+    });
+
+    // Closing the tunnel must destroy the tracked draining socket immediately instead of leaving all 85 chunks to drain.
+    await handlers.get(PC_APP_TCP_TUNNEL_CHANNELS.close)!(
+      { sender: { id: 'w1' } } as unknown as PcAppIpcInvokeEventLike,
+      { tunnelId: res.tunnelId },
+    );
+    sock.resume();
+    await sockClosePromise;
+    expect(drainedBytes).toBeLessThan(85 * 64 * 1024);
+    expect(controller.getActiveTunnelCount()).toBe(0);
   });
 });

@@ -13,6 +13,7 @@ export const PC_APP_TCP_TUNNEL_OP = {
 } as const;
 
 export const PC_APP_TCP_TUNNEL_CLOSE_ABORT = 0x01;
+export const PC_APP_TCP_TUNNEL_CLOSE_DRAINED = 0x02;
 
 export const PC_APP_TCP_TUNNEL_HEADER_BYTES = 5;
 export const PC_APP_TCP_TUNNEL_MAX_CHUNK_BYTES = 64 * 1024;
@@ -23,6 +24,7 @@ export const PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 export const PC_APP_TCP_TUNNEL_MAX_WS_HARD_CAP_BYTES = 4 * 1024 * 1024;
 export const PC_APP_TCP_TUNNEL_MAX_SOCKET_WRITE_QUEUE_BYTES = 4 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT_MS = 10_000;
+const HALF_CLOSE_DRAIN_TIMEOUT_MS = 30_000;
 const BACKPRESSURE_RESUME_BYTES = Math.floor(PC_APP_TCP_TUNNEL_MAX_WS_BUFFERED_BYTES / 2);
 const BACKPRESSURE_POLL_MS = 20;
 
@@ -212,9 +214,11 @@ interface LocalSocketEntry {
   opened: boolean;
   localReadEnded: boolean;
   remoteWriteEnded: boolean;
+  draining: boolean;
   pausedByBackpressure: boolean;
   connectTimer?: ReturnType<typeof setTimeout>;
   drainTimer?: ReturnType<typeof setTimeout>;
+  drainDeadlineTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
 }
 
@@ -277,6 +281,10 @@ export function createPcAppTcpTunnelController(
       clearTimeout(entry.drainTimer);
       entry.drainTimer = undefined;
     }
+    if (entry.drainDeadlineTimer) {
+      clearTimeout(entry.drainDeadlineTimer);
+      entry.drainDeadlineTimer = undefined;
+    }
   };
 
   const abortLocalSocketEntry = (
@@ -286,6 +294,7 @@ export function createPcAppTcpTunnelController(
   ): void => {
     if (entry.closed) return;
     entry.closed = true;
+    entry.draining = false;
     clearSocketTimers(entry);
     tunnel.sockets.delete(entry.connId);
     if (sendRemoteAbort && !tunnel.closed && tunnel.ws && tunnel.ws.readyState === 1) {
@@ -302,13 +311,30 @@ export function createPcAppTcpTunnelController(
     }
   };
 
-  const maybeCompleteEntry = (tunnel: ActiveTunnel, entry: LocalSocketEntry): void => {
-    if (entry.closed) return;
-    if (entry.localReadEnded && entry.remoteWriteEnded) {
-      entry.closed = true;
-      clearSocketTimers(entry);
-      tunnel.sockets.delete(entry.connId);
+  const enterDrainingStateIfHalfClosed = (tunnel: ActiveTunnel, entry: LocalSocketEntry): void => {
+    if (entry.closed || entry.draining) return;
+    if (!entry.localReadEnded || !entry.remoteWriteEnded) return;
+    entry.draining = true;
+    if (entry.connectTimer) {
+      clearTimeout(entry.connectTimer);
+      entry.connectTimer = undefined;
     }
+    if (entry.drainTimer) {
+      clearTimeout(entry.drainTimer);
+      entry.drainTimer = undefined;
+    }
+    const deadlineTimer = setTimeout(() => {
+      entry.drainDeadlineTimer = undefined;
+      if (!entry.closed) {
+        abortLocalSocketEntry(tunnel, entry, true);
+      }
+    }, HALF_CLOSE_DRAIN_TIMEOUT_MS);
+    try {
+      (deadlineTimer as { unref?: () => void }).unref?.();
+    } catch {
+      // ignore
+    }
+    entry.drainDeadlineTimer = deadlineTimer;
   };
 
   const scheduleBackpressureResume = (tunnel: ActiveTunnel, entry: LocalSocketEntry): void => {
@@ -564,6 +590,7 @@ export function createPcAppTcpTunnelController(
           opened: false,
           localReadEnded: false,
           remoteWriteEnded: false,
+          draining: false,
           pausedByBackpressure: false,
           closed: false,
         };
@@ -634,7 +661,7 @@ export function createPcAppTcpTunnelController(
               // ignore
             }
           }
-          maybeCompleteEntry(tunnel, entry);
+          enterDrainingStateIfHalfClosed(tunnel, entry);
         });
 
         socket.on('error', () => {
@@ -645,6 +672,7 @@ export function createPcAppTcpTunnelController(
           if (entry.closed) return;
           if (!hadError && entry.localReadEnded && entry.remoteWriteEnded) {
             entry.closed = true;
+            entry.draining = false;
             clearSocketTimers(entry);
             tunnel.sockets.delete(entry.connId);
             return;
@@ -721,7 +749,7 @@ export function createPcAppTcpTunnelController(
             abortLocalSocketEntry(tunnel, entry, false);
             return;
           }
-          maybeCompleteEntry(tunnel, entry);
+          enterDrainingStateIfHalfClosed(tunnel, entry);
         }
       };
 

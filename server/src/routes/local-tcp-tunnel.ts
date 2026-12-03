@@ -8,7 +8,9 @@ import { TCP_TUNNEL_LIMITS, parseTcpTunnelPort } from '../../../shared/local-tcp
 import { requireAuth } from '../security/authorization.js';
 import { randomHex } from '../security/crypto.js';
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
+import { getAccountRevocationPodEpoch } from '../ws/account-watch.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
+import { getMachineGroupInvalidationPodEpoch } from '../ws/machine-group-revalidation.js';
 import { WsBridge } from '../ws/bridge.js';
 import { resolveStandardServerTunnelAccess } from './share-http-auth.js';
 
@@ -56,39 +58,62 @@ localTcpTunnelRoutes.post(
   requireAuth({ refuseDaemonCredential: true }),
   async (c) => {
     const userId = c.get('userId' as never) as string;
+    const authIssuedAt = c.get('authIssuedAt' as never) as number | undefined;
+    const authSva = c.get('authSessionsValidAfter' as never) as number | undefined;
     const serverId = c.req.param('id')!;
-
-    const access = await resolveStandardServerTunnelAccess(c.env.DB, { serverId, userId });
-    if (!access.ok) {
-      const status = access.reason === 'server_not_found' ? 404 : 403;
-      return c.json({ error: access.reason === 'controlled_node_denied' ? 'controlled_node_denied' : 'forbidden', reason: access.reason }, status);
-    }
 
     const body = (await c.req.json().catch(() => null)) as { port?: unknown } | null;
     const port = parseTcpTunnelPort(body?.port);
-    if (port === null) {
-      return c.json({ error: 'invalid_port' }, 400);
-    }
 
-    const userAccess = await loadUserAccess(c.env.DB, userId);
-    const decision = evaluateUserAccess(userAccess);
-    if (!decision.ok) {
-      return c.json({ error: decision.code }, 401);
-    }
-    if (userAccess?.passwordMustChange) {
-      return c.json({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }, 403);
-    }
+    let ticketSva = 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const beforeGroupEpoch = getMachineGroupInvalidationPodEpoch();
+      const beforeAccountEpoch = getAccountRevocationPodEpoch();
 
-    const bridge = WsBridge.get(serverId);
-    if (!bridge.isDaemonConnected()) {
-      daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
-      return c.json({ error: 'daemon_offline' }, 503);
-    }
-    if (bridge.isControlledNode()) {
-      return c.json({ error: 'controlled_node_denied', reason: 'controlled_node_denied' }, 403);
-    }
-    if (!bridge.hasTcpTunnelCapacity(userId)) {
-      return c.json({ error: 'tunnel_limit_exceeded' }, 429);
+      const access = await resolveStandardServerTunnelAccess(c.env.DB, { serverId, userId });
+      if (!access.ok) {
+        const status = access.reason === 'server_not_found' ? 404 : 403;
+        return c.json({ error: access.reason === 'controlled_node_denied' ? 'controlled_node_denied' : 'forbidden', reason: access.reason }, status);
+      }
+
+      if (port === null) {
+        return c.json({ error: 'invalid_port' }, 400);
+      }
+
+      const userAccess = await loadUserAccess(c.env.DB, userId);
+      const decision = evaluateUserAccess(userAccess, authIssuedAt);
+      if (!decision.ok) {
+        return c.json({ error: decision.code }, 401);
+      }
+      if (authSva !== undefined && userAccess && userAccess.sessionsValidAfter > authSva) {
+        return c.json({ error: 'session_revoked' }, 401);
+      }
+      if (userAccess?.passwordMustChange) {
+        return c.json({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }, 403);
+      }
+
+      const bridge = WsBridge.get(serverId);
+      if (!bridge.isDaemonConnected()) {
+        daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+        return c.json({ error: 'daemon_offline' }, 503);
+      }
+      if (bridge.isControlledNode()) {
+        return c.json({ error: 'controlled_node_denied', reason: 'controlled_node_denied' }, 403);
+      }
+      if (!bridge.hasTcpTunnelCapacity(userId)) {
+        return c.json({ error: 'tunnel_limit_exceeded' }, 429);
+      }
+
+      if (
+        getMachineGroupInvalidationPodEpoch() !== beforeGroupEpoch
+        || getAccountRevocationPodEpoch() !== beforeAccountEpoch
+      ) {
+        if (attempt === 0) continue;
+        return c.json({ error: 'session_revoked' }, 401);
+      }
+
+      ticketSva = Math.max(authSva ?? 0, userAccess?.sessionsValidAfter ?? 0);
+      break;
     }
 
     const now = Date.now();
@@ -102,8 +127,8 @@ localTcpTunnelRoutes.post(
     ticketStore.set(ticket, {
       userId,
       serverId,
-      port,
-      sessionsValidAfter: userAccess?.sessionsValidAfter ?? 0,
+      port: port!,
+      sessionsValidAfter: ticketSva,
       expiresAt,
     });
 
@@ -112,7 +137,7 @@ localTcpTunnelRoutes.post(
       ok: true,
       ticket,
       serverId,
-      port,
+      port: port!,
       wsPath: `/api/server/${encodeURIComponent(serverId)}/tcp-tunnel`,
       expiresAt,
     });
@@ -164,67 +189,115 @@ export async function handleTcpTunnelWsUpgrade(
     return;
   }
 
+  const bridge = WsBridge.get(serverId);
+  const pending = bridge.beginPendingTcpTunnelRegistration(entry.userId, entry.sessionsValidAfter);
+  let pendingReleased = false;
+  const releasePending = () => {
+    if (!pendingReleased) {
+      pendingReleased = true;
+      bridge.endPendingTcpTunnelRegistration(pending);
+    }
+  };
+  const rejectAndRelease = (statusLine: string, body?: string) => {
+    releasePending();
+    rejectUpgrade(socket, statusLine, body);
+  };
+  socket.once?.('close', releasePending);
+
   let currentSva = entry.sessionsValidAfter;
   try {
-    const userAccess = await loadUserAccess(env.DB, entry.userId);
-    const decision = evaluateUserAccess(userAccess);
-    if (!decision.ok || (userAccess && userAccess.sessionsValidAfter > entry.sessionsValidAfter)) {
-      rejectUpgrade(socket, '401 Unauthorized');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (pending.revoked) {
+        rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
+        return;
+      }
+      const beforeGroupEpoch = getMachineGroupInvalidationPodEpoch();
+      const beforeAccountEpoch = getAccountRevocationPodEpoch();
+
+      const userAccess = await loadUserAccess(env.DB, entry.userId);
+      if (pending.revoked) {
+        rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
+        return;
+      }
+      const decision = evaluateUserAccess(userAccess);
+      if (!decision.ok || (userAccess && userAccess.sessionsValidAfter > entry.sessionsValidAfter)) {
+        rejectAndRelease('401 Unauthorized');
+        return;
+      }
+      if (userAccess?.passwordMustChange) {
+        rejectAndRelease(
+          '403 Forbidden',
+          JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }),
+        );
+        return;
+      }
+      currentSva = Math.max(entry.sessionsValidAfter, userAccess?.sessionsValidAfter ?? 0);
+
+      const access = await resolveStandardServerTunnelAccess(env.DB, {
+        serverId,
+        userId: entry.userId,
+      });
+      if (pending.revoked) {
+        rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
+        return;
+      }
+      if (!access.ok) {
+        rejectAndRelease('403 Forbidden');
+        return;
+      }
+
+      if (
+        getMachineGroupInvalidationPodEpoch() !== beforeGroupEpoch
+        || getAccountRevocationPodEpoch() !== beforeAccountEpoch
+      ) {
+        if (attempt === 0) continue;
+        rejectAndRelease('401 Unauthorized');
+        return;
+      }
+      break;
+    }
+
+    if (pending.revoked) {
+      rejectAndRelease(pending.revokedHttpStatus, pending.revokedBody);
       return;
     }
-    if (userAccess?.passwordMustChange) {
-      rejectUpgrade(
-        socket,
-        '403 Forbidden',
-        JSON.stringify({ error: AUTH_ERROR_CODES.PASSWORD_CHANGE_REQUIRED }),
-      );
+    if (!bridge.isDaemonConnected()) {
+      daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
+      rejectAndRelease('503 Service Unavailable');
       return;
     }
-    currentSva = userAccess?.sessionsValidAfter ?? entry.sessionsValidAfter;
-
-    const access = await resolveStandardServerTunnelAccess(env.DB, {
-      serverId,
-      userId: entry.userId,
-    });
-    if (!access.ok) {
-      rejectUpgrade(socket, '403 Forbidden');
+    if (bridge.isControlledNode()) {
+      rejectAndRelease('403 Forbidden');
       return;
     }
-  } catch {
-    rejectUpgrade(socket, '500 Internal Server Error');
-    return;
-  }
+    if (!bridge.hasTcpTunnelCapacity(entry.userId)) {
+      rejectAndRelease('429 Too Many Requests');
+      return;
+    }
 
-  const bridge = WsBridge.get(serverId);
-  if (!bridge.isDaemonConnected()) {
-    daemonPodRebalancer.requestDaemonRebalance(serverId, env.DB);
-    rejectUpgrade(socket, '503 Service Unavailable');
-    return;
-  }
-  if (bridge.isControlledNode()) {
-    rejectUpgrade(socket, '403 Forbidden');
-    return;
-  }
-  if (!bridge.hasTcpTunnelCapacity(entry.userId)) {
-    rejectUpgrade(socket, '429 Too Many Requests');
-    return;
-  }
-
-  try {
     wss.handleUpgrade(req, socket, head, (ws) => {
-      bridge.registerTcpTunnelSession(
-        ws as unknown as import('ws').WebSocket,
-        entry.userId,
-        entry.port,
-        currentSva,
-        env.DB,
-      );
+      try {
+        if (pending.revoked) {
+          try {
+            ws.close(pending.revokedCloseCode, pending.revokedReason);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        bridge.registerTcpTunnelSession(
+          ws as unknown as import('ws').WebSocket,
+          entry.userId,
+          entry.port,
+          currentSva,
+          env.DB,
+          pending,
+        );
+      } finally {
+        releasePending();
+      }
     });
   } catch {
-    try {
-      socket.destroy();
-    } catch {
-      // ignore
-    }
+    rejectAndRelease('500 Internal Server Error');
   }
 }

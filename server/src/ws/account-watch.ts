@@ -33,6 +33,18 @@ const LISTEN_RECONNECT_MAX_MS = 30_000;
 const IDENTITY_STRIP_PUSH_TIMEOUT_MS = 2_000;
 const IDENTITY_STRIP_CONCURRENCY = 8;
 
+let accountRevocationPodEpoch = 0;
+
+/** Monotonic pod-local counter incremented whenever any account revocation or session reset starts on this replica. */
+export function getAccountRevocationPodEpoch(): number {
+  return accountRevocationPodEpoch;
+}
+
+export function bumpAccountRevocationPodEpoch(): number {
+  accountRevocationPodEpoch += 1;
+  return accountRevocationPodEpoch;
+}
+
 function hasOnlineFullDaemonForUser(
   userId: string,
   bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
@@ -142,6 +154,7 @@ function closeAllUserConnectionsLocally(
   reason: string = userStatusDenialCode(USER_STATUS.DISABLED),
 ): AccountWatchResult {
   if (!userId) return { inactiveUsers: 0, browserSockets: 0, daemons: 0 };
+  bumpAccountRevocationPodEpoch();
   const closed = closeInactiveUserConnectionsForSet(new Set([userId]), [...bridges], reason);
   return { inactiveUsers: 1, ...closed };
 }
@@ -157,6 +170,7 @@ export function evictStaleUserBrowserSockets(
   reason = 'session_revoked',
 ): number {
   if (!userId || sessionsValidAfter <= 0) return 0;
+  bumpAccountRevocationPodEpoch();
   const epochMap = new Map([[userId, sessionsValidAfter]]);
   let closed = 0;
   closed += globalTaskHub.closeBrowserSocketsForSessionReset(epochMap, reason);
@@ -224,6 +238,7 @@ export async function revokeAccountEverywhere(
   options: RevokeAccountEverywhereOptions,
 ): Promise<void> {
   if (!userId) return;
+  bumpAccountRevocationPodEpoch();
   if (options.kind === 'disable' || options.kind === 'delete') {
     if (
       typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
@@ -302,6 +317,7 @@ export async function closeConnectionsOfInactiveUsers(
   const inactive = await findInactiveUsers(db, liveIds);
   const result: AccountWatchResult = { inactiveUsers: inactive.size, browserSockets: 0, daemons: 0 };
   if (inactive.size > 0) {
+    bumpAccountRevocationPodEpoch();
     const reason = userStatusDenialCode(USER_STATUS.DISABLED);
     const hasCompose = typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function';
     const daemonUsers = hasCompose
@@ -360,6 +376,7 @@ export async function closeConnectionsOfInactiveUsers(
   const activeLiveIds = liveIds.filter((id) => !inactive.has(id));
   const sessionValidAfters = await loadUserSessionValidAfters(db, activeLiveIds);
   if (sessionValidAfters.size > 0) {
+    bumpAccountRevocationPodEpoch();
     let evicted = 0;
     evicted += globalTaskHub.closeBrowserSocketsForSessionReset(sessionValidAfters);
     evicted += pushStreamHub.closeSubscriptionsForSessionReset(sessionValidAfters);
@@ -374,7 +391,7 @@ export async function closeConnectionsOfInactiveUsers(
   }
 
   for (const bridge of all) {
-    if (bridge.getActiveTcpTunnelSessionCount() > 0) {
+    if (bridge.getActiveTcpTunnelSessionCount() > 0 || bridge.hasPendingTcpTunnelRegistrations()) {
       result.browserSockets += await bridge.revalidateTcpTunnelSessions(undefined, db);
     }
   }
@@ -382,6 +399,7 @@ export async function closeConnectionsOfInactiveUsers(
 }
 
 export function handleAccountNotifyPayload(db: Database, payloadRaw?: string): void {
+  bumpAccountRevocationPodEpoch();
   if (!payloadRaw) {
     void closeConnectionsOfInactiveUsers(db).catch(() => {});
     return;
