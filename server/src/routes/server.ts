@@ -1564,12 +1564,82 @@ async function executeSharedContextProjectionReplication(
             user_id = excluded.user_id,
             project_id = excluded.project_id,
             projection_class = excluded.projection_class,
-            source_event_ids_json = excluded.source_event_ids_json,
+            source_event_ids_json = COALESCE(
+              (
+                WITH prior_elems AS (
+                  SELECT val, ord::bigint AS seq
+                  FROM jsonb_array_elements_text(
+                    CASE
+                      WHEN jsonb_typeof(shared_context_projections.source_event_ids_json) = 'array'
+                        THEN shared_context_projections.source_event_ids_json
+                      ELSE '[]'::jsonb
+                    END
+                  ) WITH ORDINALITY AS t(val, ord)
+                  WHERE val <> ''
+                ),
+                prior_dedup AS (
+                  SELECT val, MIN(seq) AS first_seq
+                  FROM prior_elems
+                  GROUP BY val
+                ),
+                prior_numbered AS (
+                  SELECT val, ROW_NUMBER() OVER (ORDER BY first_seq ASC) AS p_idx
+                  FROM prior_dedup
+                ),
+                incoming_elems AS (
+                  SELECT val, ord::bigint AS seq
+                  FROM jsonb_array_elements_text(
+                    CASE
+                      WHEN jsonb_typeof(excluded.source_event_ids_json) = 'array'
+                        THEN excluded.source_event_ids_json
+                      ELSE '[]'::jsonb
+                    END
+                  ) WITH ORDINALITY AS t(val, ord)
+                  WHERE val <> ''
+                ),
+                incoming_dedup AS (
+                  SELECT val, MIN(seq) AS first_seq
+                  FROM incoming_elems
+                  WHERE NOT EXISTS (SELECT 1 FROM prior_dedup p WHERE p.val = incoming_elems.val)
+                  GROUP BY val
+                ),
+                head AS (
+                  SELECT val, 0 AS grp, p_idx AS pos
+                  FROM prior_numbered
+                  WHERE p_idx <= 10
+                ),
+                tail_all AS (
+                  SELECT val, 1 AS grp, p_idx AS pos
+                  FROM prior_numbered
+                  WHERE p_idx > 10
+                  UNION ALL
+                  SELECT val, 2 AS grp, first_seq AS pos
+                  FROM incoming_dedup
+                ),
+                tail_kept AS (
+                  SELECT val, grp, pos
+                  FROM (
+                    SELECT val, grp, pos,
+                           ROW_NUMBER() OVER (ORDER BY grp DESC, pos DESC) AS rev_pos
+                    FROM tail_all
+                  ) sub
+                  WHERE rev_pos <= GREATEST(0, 200 - (SELECT COUNT(*) FROM head))
+                ),
+                merged AS (
+                  SELECT val, grp, pos FROM head
+                  UNION ALL
+                  SELECT val, grp, pos FROM tail_kept
+                )
+                SELECT jsonb_agg(val ORDER BY grp ASC, pos ASC)
+                FROM merged
+              ),
+              '[]'::jsonb
+            ),
             summary = excluded.summary,
             content_json = excluded.content_json,
             content_hash = excluded.content_hash,
             origin = excluded.origin,
-            created_at = excluded.created_at,
+            created_at = LEAST(shared_context_projections.created_at, excluded.created_at),
             updated_at = excluded.updated_at,
             replicated_at = excluded.replicated_at
           WHERE COALESCE(shared_context_projections.status, 'active') = 'active'

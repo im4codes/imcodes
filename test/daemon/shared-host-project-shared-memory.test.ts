@@ -67,6 +67,7 @@ import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '.
 import { registerMemoryShortRef } from '../../src/context/memory-short-ref.js';
 import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
 import { serializeContextNamespace } from '../../src/context/context-keys.js';
+import { mergeSourceIds } from '../../src/store/source-id-merge.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
@@ -287,6 +288,13 @@ function createSharedHostTestServer() {
         if (existing && existing.server_id !== String(params[1])) {
           return { changes: 0 };
         }
+        const mergedSourceIds = existing
+          ? mergeSourceIds(
+              JSON.parse(existing.source_event_ids_json) as string[],
+              JSON.parse(String(params[8])) as string[],
+            )
+          : (JSON.parse(String(params[8])) as string[]);
+        const mergedCreatedAt = existing ? Math.min(existing.created_at, Number(params[13])) : Number(params[13]);
         projections.set(id, {
           id,
           server_id: String(params[1]),
@@ -296,12 +304,12 @@ function createSharedHostTestServer() {
           user_id: params[5] != null ? String(params[5]) : null,
           project_id: String(params[6]),
           projection_class: String(params[7]),
-          source_event_ids_json: String(params[8]),
+          source_event_ids_json: JSON.stringify(mergedSourceIds),
           summary: String(params[9]),
           content_json: String(params[10]),
           content_hash: String(params[11]),
           origin: params[12] != null ? String(params[12]) : null,
-          created_at: Number(params[13]),
+          created_at: mergedCreatedAt,
           updated_at: Number(params[14]),
           replicated_at: Number(params[15]),
           status: 'active',
@@ -1187,7 +1195,7 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
       simulateLostAck = false;
       const recoveredRes = await postRpc(ownerSession, {
         tool: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
-        input: { content: 'Lost ACK recovery note', targetScope: 'project_shared', turnId: 'turn-lost-1' },
+        input: { content: 'Lost ACK recovery note', targetScope: 'project_shared', turnId: 'turn-lost-2' },
       });
       expect(recoveredRes.status).toBe(200);
       expect(recoveredRes.body).toMatchObject({
@@ -1195,7 +1203,11 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
         result: { status: 'ok', projectionId: lostAckSentIds[0], scope: 'project_shared', state: 'active' },
       });
       expect(lostAckSentIds[1]).toBe(lostAckSentIds[0]);
-      expect(getProcessedProjectionById(lostAckSentIds[0]!)?.sourceEventIds).toEqual(['turn-lost-1']);
+      expect(JSON.parse(testServer.projections.get(lostAckSentIds[0]!)!.source_event_ids_json)).toEqual([
+        'turn-lost-1',
+        'turn-lost-2',
+      ]);
+      expect(getProcessedProjectionById(lostAckSentIds[0]!)?.sourceEventIds).toEqual(['turn-lost-2']);
     } finally {
       fetchSpy.mockRestore();
     }
@@ -1274,6 +1286,9 @@ describe('shared/contributed host project_shared publishing via daemon RPC and H
     expect(concId1).toBe(concId2);
     expect(listProcessedProjections(legacyNs).filter((p) => p.id === concId1)).toHaveLength(1);
     expect(getProcessedProjectionById(concId1)?.sourceEventIds).toEqual(expect.arrayContaining(['conc-e2e-1', 'conc-e2e-2']));
+    expect(JSON.parse(testServer.projections.get(concId1)!.source_event_ids_json)).toEqual(
+      expect.arrayContaining(['conc-e2e-1', 'conc-e2e-2']),
+    );
 
     // 6. Upgrade retry boundary: atomic supersede committed with pre-upgrade `supersede:<target>:<fingerprint>` formula
     // and lost ACK retries cleanly through upgraded daemon (no 409 target_not_active).

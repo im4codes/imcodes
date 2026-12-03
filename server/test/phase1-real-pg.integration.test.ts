@@ -2172,4 +2172,101 @@ describe('Phase 1 real PostgreSQL migrations, retirement, PREPARE recall, Cloud 
       WsBridge.getAll().delete(SRV_SHARED);
     }
   });
+
+  it('Round 5 P0: real PostgreSQL ON CONFLICT merges & deduplicates source_event_ids_json (sticky=10, cap=200) across concurrent writes and lost-ACK retries', async () => {
+    const sharedProjId = `proj-pg-merge-${tag}`;
+    const ns = {
+      scope: 'project_shared' as const,
+      enterpriseId: ENT_ID,
+      workspaceId: WS_ALLOWED,
+      projectId: REPO_KEY,
+      userId: OWNER,
+    };
+    const turnHeaders = daemonHeaders(SRV_SHARED, TOK_SHARED, OWNER);
+    const postShared = (sourceEventIds: string[], createdAt: number, updatedAt: number, headers = turnHeaders) =>
+      app.request(`/api/server/${SRV_SHARED}/shared-context/processed`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          namespace: ns,
+          projections: [{
+            id: sharedProjId,
+            namespace: ns,
+            class: 'durable_memory_candidate',
+            origin: 'user_note',
+            sourceEventIds,
+            summary: 'Concurrent PG source merge invariant',
+            content: { text: 'Concurrent PG source merge invariant', createdByUserId: OWNER },
+            contentHash: 'h-pg-merge',
+            createdAt,
+            updatedAt,
+          }],
+        }),
+      });
+
+    // 1. Concurrent first-publishes racing on the same new projection ID with distinct sources A and B
+    const [resA, resB] = await Promise.all([
+      postShared(['pg-src-a'], 1000, 1001),
+      postShared(['pg-src-b'], 2000, 2002),
+    ]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+
+    const rowAfterConc = await db.queryOne<{ source_event_ids_json: string[] | string; created_at: number | string }>(
+      'SELECT source_event_ids_json, created_at FROM shared_context_projections WHERE id = $1',
+      [sharedProjId],
+    );
+    expect(rowAfterConc).not.toBeNull();
+    const concSources = Array.isArray(rowAfterConc!.source_event_ids_json)
+      ? rowAfterConc!.source_event_ids_json
+      : JSON.parse(String(rowAfterConc!.source_event_ids_json));
+    expect(concSources).toHaveLength(2);
+    expect(concSources).toEqual(expect.arrayContaining(['pg-src-a', 'pg-src-b']));
+    expect(Number(rowAfterConc!.created_at)).toBe(1000);
+
+    // 2. Subsequent write (simulating lost-ACK followed by new event C + duplicate pg-src-a): retains A & B and appends C cleanly
+    const resC = await postShared(['pg-src-a', 'pg-src-c'], 3000, 3003);
+    expect(resC.status).toBe(200);
+    const rowAfterC = await db.queryOne<{ source_event_ids_json: string[] | string; created_at: number | string }>(
+      'SELECT source_event_ids_json, created_at FROM shared_context_projections WHERE id = $1',
+      [sharedProjId],
+    );
+    const sourcesAfterC = Array.isArray(rowAfterC!.source_event_ids_json)
+      ? rowAfterC!.source_event_ids_json
+      : JSON.parse(String(rowAfterC!.source_event_ids_json));
+    expect(sourcesAfterC).toHaveLength(3);
+    expect(sourcesAfterC.slice(0, 2)).toEqual(concSources);
+    expect(sourcesAfterC[2]).toBe('pg-src-c');
+    expect(Number(rowAfterC!.created_at)).toBe(1000);
+
+    // 3. Sticky=10 + cap=200 bound:
+    // 3a. Initial overflow from 3 prior items keeps the 3 prior items in head + newest 197 incoming tail items
+    const batch205 = Array.from({ length: 205 }, (_, i) => `pg-overflow-${i}`);
+    const resOverflow = await postShared(batch205, 4000, 4004);
+    expect(resOverflow.status).toBe(200);
+    const rowAfterOverflow = await db.queryOne<{ source_event_ids_json: string[] | string }>(
+      'SELECT source_event_ids_json FROM shared_context_projections WHERE id = $1',
+      [sharedProjId],
+    );
+    const overflowSources = Array.isArray(rowAfterOverflow!.source_event_ids_json)
+      ? rowAfterOverflow!.source_event_ids_json
+      : JSON.parse(String(rowAfterOverflow!.source_event_ids_json));
+    expect(overflowSources).toHaveLength(200);
+    expect(overflowSources).toEqual([...sourcesAfterC, ...batch205.slice(8)]);
+
+    // 3b. Subsequent overflow preserves the first 10 sticky prior items and evicts oldest non-sticky tail items
+    const batchExtra = Array.from({ length: 20 }, (_, i) => `pg-extra-${i}`);
+    const resExtra = await postShared(batchExtra, 5000, 5005);
+    expect(resExtra.status).toBe(200);
+    const rowAfterExtra = await db.queryOne<{ source_event_ids_json: string[] | string }>(
+      'SELECT source_event_ids_json FROM shared_context_projections WHERE id = $1',
+      [sharedProjId],
+    );
+    const extraSources = Array.isArray(rowAfterExtra!.source_event_ids_json)
+      ? rowAfterExtra!.source_event_ids_json
+      : JSON.parse(String(rowAfterExtra!.source_event_ids_json));
+    expect(extraSources).toHaveLength(200);
+    expect(extraSources.slice(0, 10)).toEqual(overflowSources.slice(0, 10));
+    expect(extraSources.slice(10)).toEqual([...overflowSources.slice(30), ...batchExtra]);
+  });
 });
