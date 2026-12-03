@@ -1708,7 +1708,14 @@
     "native_status_logging_in": "正在登入…",
     "desktop_callback_completing": "正在完成桌面端登入…",
     "desktop_callback_error": "無法將登入資訊回傳到桌面端，請重試。",
-    "desktop_callback_retry": "重試"
+    "desktop_callback_retry": "重試",
+    "passkey_https_required": "Passkey 需要受信任的 HTTPS 連線。請檢查網站或伺服器位址是否使用有效 HTTPS，或改用密碼登入。",
+    "passkey_unsupported": "目前瀏覽器或系統環境不支援 Passkey，請改用系統瀏覽器或使用密碼登入。",
+    "passkey_security_error": "Passkey 安全驗證失敗（網域與 RP ID 不符或 HTTPS 憑證不受信任）。請透過正確的 HTTPS 網域存取，或改用密碼登入。",
+    "passkey_not_supported_error": "此裝置或瀏覽器無法完成 Passkey 操作（請檢查螢幕鎖定/生物辨識或改用系統瀏覽器），或使用密碼登入。",
+    "passkey_cancelled": "Passkey 驗證已取消或逾時。若未彈出系統提示，請檢查裝置通行密鑰 / iCloud 鑰匙圈設定，或改用密碼登入。",
+    "passkey_invalid_state": "此裝置上已存在該帳號的 Passkey，或金鑰狀態無效。請直接登入或改用密碼登入。",
+    "passkey_server_url_invalid": "伺服器位址遺失或格式無效，無法啟動 Passkey 登入。請檢查伺服器位址後重試。"
   },
   "serverSetup": {
     "title": "選擇伺服器",

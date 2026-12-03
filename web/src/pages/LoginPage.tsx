@@ -32,6 +32,12 @@ import {
   isValidEmailOtp,
 } from '@shared/email-auth.js';
 import { LOGIN_SESSION_NOT_STUCK_KEY } from '../login-session-not-stuck.js';
+import {
+  checkBrowserWebAuthnSupport,
+  classifyPasskeyError,
+  isNativeAuthSheetCancellation,
+  validateNativePasskeyServerUrl,
+} from '../passkey-errors.js';
 
 export interface LoginAuthAttempt {
   isCurrent: () => boolean;
@@ -386,30 +392,47 @@ export function LoginPage({
   // redirect to imcodes://auth?key=...&userId=...&keyId=... → session auto-closes.
   // Works with ANY server domain — no hardcoding.
   const handleNativeAuth = async (action?: string) => {
-    if (!serverUrl) return;
+    const serverCheck = validateNativePasskeyServerUrl(serverUrl);
+    if (!serverCheck.valid) {
+      setError(t(serverCheck.key));
+      return;
+    }
+    const targetServerUrl = serverUrl!;
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
     setError(null);
     try {
       const AuthSession = (await import('../plugins/auth-session.js')).default;
-      let url = `${serverUrl}/api/auth/passkey/native?callback=${encodeURIComponent('imcodes://auth')}&_t=${Date.now()}`;
+      let url = `${targetServerUrl}/api/auth/passkey/native?callback=${encodeURIComponent('imcodes://auth')}&_t=${Date.now()}`;
       if (action) url += `&action=${action}`;
-      const result = await AuthSession.start({ url, callbackScheme: 'imcodes' });
+      const result = await AuthSession.start({ url, callbackScheme: 'imcodes', prefersEphemeral: false });
       if (!attempt.isCurrent()) return;
       const parsed = new URL(result.url);
+      const cbError = parsed.searchParams.get('error');
+      if (cbError) {
+        if (cbError === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+          setError(t('login.account_pending'));
+        } else if (cbError === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+          setError(t('login.account_disabled'));
+        } else {
+          setError(t(classifyPasskeyError(cbError, 'login.passkey_error')));
+        }
+        return;
+      }
       const nonce = parsed.searchParams.get('nonce');
       const key = parsed.searchParams.get('key');
       const userId = parsed.searchParams.get('userId');
       const keyId = parsed.searchParams.get('keyId');
       // Try nonce exchange first (secure path), fall back to legacy direct key
       let resolved = false;
+      let nonceExchangeFailed = false;
       if (nonce) {
         try {
-          const exchanged = await exchangeNonceWithRetry(serverUrl, nonce);
+          const exchanged = await exchangeNonceWithRetry(targetServerUrl, nonce);
           if (!attempt.isCurrent()) return;
           await submitNativeCredentials({
-            serverUrl,
+            serverUrl: targetServerUrl,
             userId: exchanged.userId,
             apiKey: exchanged.apiKey,
             keyId: exchanged.keyId,
@@ -417,24 +440,26 @@ export function LoginPage({
           resolved = true;
         } catch {
           // Nonce exchange failed — fall through to legacy key path
+          nonceExchangeFailed = true;
         }
       }
       if (!resolved && key && userId && keyId) {
         if (!attempt.isCurrent()) return;
         await submitNativeCredentials({
-          serverUrl,
+          serverUrl: targetServerUrl,
           userId,
           apiKey: key,
           keyId,
         });
         resolved = true;
       }
-      if (!resolved) setError(t('login.nonce_exchange_failed'));
+      if (!resolved) {
+        setError(t(nonceExchangeFailed || !nonce ? 'login.nonce_exchange_failed' : 'login.passkey_error'));
+      }
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes('cancel')) {
-        setError(t('login.nonce_exchange_failed'));
+      if (!isNativeAuthSheetCancellation(err)) {
+        setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
       attempt.finish();
@@ -475,7 +500,7 @@ export function LoginPage({
         } else if (errCode === 'wrong_passkey') {
           setError(t('login.passkey_not_found'));
         } else {
-          setError(t('login.passkey_error'));
+          setError(t(classifyPasskeyError(errCode, 'login.passkey_error')));
         }
         return;
       }
@@ -498,7 +523,7 @@ export function LoginPage({
       } else if (code === 'invalid_or_expired_nonce') {
         setError(t('login.nonce_exchange_failed'));
       } else {
-        setError(t('login.passkey_error'));
+        setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
       desktopPasskeyInFlightRef.current = false;
@@ -511,6 +536,11 @@ export function LoginPage({
     if (isNative()) return handleNativeAuth();
     const pcAuth = getPcAppAuthBridge();
     if (pcAuth) return handleDesktopPasskeyAuth(pcAuth, 'login');
+    const supportError = checkBrowserWebAuthnSupport();
+    if (supportError) {
+      setError(t(supportError));
+      return;
+    }
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
@@ -524,11 +554,13 @@ export function LoginPage({
       completeWebLogin();
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('NotAllowedError') || msg.toLowerCase().includes('not allowed')) {
-        setError(t('login.passkey_not_found'));
-      } else if (!msg.toLowerCase().includes('cancel')) {
-        setError(t('login.passkey_error'));
+      const { code } = extractAuthErrorDetails(err);
+      if (code === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+        setError(t('login.account_pending'));
+      } else if (code === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+        setError(t('login.account_disabled'));
+      } else {
+        setError(t(classifyPasskeyError(err, 'login.passkey_error')));
       }
     } finally {
       attempt.finish();
@@ -541,6 +573,11 @@ export function LoginPage({
     if (!displayName.trim()) return;
     const pcAuth = getPcAppAuthBridge();
     if (pcAuth) return handleDesktopPasskeyAuth(pcAuth, 'register');
+    const supportError = checkBrowserWebAuthnSupport();
+    if (supportError) {
+      setError(t(supportError));
+      return;
+    }
     const attempt = startAuthAttempt();
     if (!attempt) return;
     setLoading(true);
@@ -554,10 +591,7 @@ export function LoginPage({
       completeWebLogin();
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.toLowerCase().includes('cancel')) {
-        setError(t('login.passkey_error'));
-      }
+      setError(t(classifyPasskeyError(err, 'login.passkey_error')));
     } finally {
       attempt.finish();
       if (attempt.isCurrent()) setLoading(false);

@@ -1708,7 +1708,14 @@
     "native_status_logging_in": "로그인 중…",
     "desktop_callback_completing": "데스크톱 앱 로그인을 완료하는 중…",
     "desktop_callback_error": "데스크톱 앱으로 로그인을 전달하지 못했습니다. 다시 시도하세요.",
-    "desktop_callback_retry": "다시 시도"
+    "desktop_callback_retry": "다시 시도",
+    "passkey_https_required": "패스키를 사용하려면 신뢰할 수 있는 HTTPS 연결이 필요합니다. 사이트 또는 서버 URL이 올바른 HTTPS인지 확인하거나 비밀번호로 로그인하세요.",
+    "passkey_unsupported": "현재 브라우저 또는 OS 환경에서는 패스키가 지원되지 않습니다. 시스템 브라우저를 사용하거나 비밀번호로 로그인하세요.",
+    "passkey_security_error": "패스키 보안 확인에 실패했습니다(도메인/RP ID 불일치 또는 신뢰할 수 없는 HTTPS). 올바른 HTTPS 도메인으로 접속하거나 비밀번호로 로그인하세요.",
+    "passkey_not_supported_error": "이 기기 또는 브라우저에서 패스키 요청을 완료할 수 없습니다(화면 잠금/생체 인증 확인 또는 시스템 브라우저 사용).",
+    "passkey_cancelled": "패스키 인증이 취소되었거나 시간 초과되었습니다. 창이 뜨지 않으면 기기의 패스키 / iCloud 키체인 설정을 확인하거나 비밀번호로 로그인하세요.",
+    "passkey_invalid_state": "이 계정의 패스키가 이미 이 기기에 존재하거나 유효하지 않습니다. 패스키 또는 비밀번호로 로그인해 보세요.",
+    "passkey_server_url_invalid": "패스키 로그인을 위한 서버 주소가 없거나 잘못되었습니다. 서버 URL을 확인하고 다시 시도하세요."
   },
   "serverSetup": {
     "title": "서버 선택",

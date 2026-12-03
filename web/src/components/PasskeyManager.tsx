@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { startRegistration } from '@simplewebauthn/browser';
 import { listPasskeys, deletePasskey, passkeyRegisterBegin, passkeyRegisterComplete } from '../api.js';
 import type { PasskeyCredential } from '../api.js';
+import { checkBrowserWebAuthnSupport, classifyPasskeyError } from '../passkey-errors.js';
 
 export function PasskeyManager() {
   const { t } = useTranslation();
@@ -27,6 +28,11 @@ export function PasskeyManager() {
   useEffect(() => { void load(); }, []);
 
   const handleAdd = async () => {
+    const supportError = checkBrowserWebAuthnSupport();
+    if (supportError) {
+      setError(t(supportError));
+      return;
+    }
     setAdding(true);
     setError(null);
     try {
@@ -37,10 +43,7 @@ export function PasskeyManager() {
       setDeviceName('');
       await load();
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!msg.includes('cancelled') && !msg.includes('NotAllowedError')) {
-        setError(t('passkey.add_error'));
-      }
+      setError(t(classifyPasskeyError(err, 'passkey.add_error')));
     } finally {
       setAdding(false);
     }

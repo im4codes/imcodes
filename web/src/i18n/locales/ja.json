@@ -1708,7 +1708,14 @@
     "native_status_logging_in": "ログイン中…",
     "desktop_callback_completing": "デスクトップアプリへのサインインを完了しています…",
     "desktop_callback_error": "デスクトップアプリにサインインを引き継げませんでした。もう一度お試しください。",
-    "desktop_callback_retry": "再試行"
+    "desktop_callback_retry": "再試行",
+    "passkey_https_required": "パスキーには信頼された HTTPS 接続が必要です。サイトまたはサーバー URL が有効な HTTPS か確認するか、パスワードでログインしてください。",
+    "passkey_unsupported": "このブラウザまたは OS 環境ではパスキーがサポートされていません。システムブラウザを使うか、パスワードでログインしてください。",
+    "passkey_security_error": "パスキーのセキュリティ検証に失敗しました（ドメイン/RP ID 不一致または信頼されていない HTTPS）。正しい HTTPS ドメインでアクセスするか、パスワードでログインしてください。",
+    "passkey_not_supported_error": "このデバイスまたはブラウザではパスキー要求を完了できません（画面ロック/生体認証を確認するか、システムブラウザを使用してください）。",
+    "passkey_cancelled": "パスキーの確認がキャンセルまたはタイムアウトしました。プロンプトが表示されない場合はデバイスのパスキー/iCloud キーチェーン設定を確認してください。",
+    "passkey_invalid_state": "このアカウントのパスキーはすでにこのデバイスに存在するか無効です。パスキーまたはパスワードでログインしてください。",
+    "passkey_server_url_invalid": "パスキーログイン用のサーバー URL が見つからないか無効です。サーバー URL を確認して再試行してください。"
   },
   "serverSetup": {
     "title": "サーバーを選択",

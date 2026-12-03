@@ -6,6 +6,7 @@ import type { Env } from '../env.js';
 import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js';
 import { MemoryRateLimiter } from '../ws/rate-limiter.js';
 import { authFailureResponse, requireAuth, resolveAuthOutcome, resolveServerMembershipRole } from '../security/authorization.js';
+import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { createUser, getUserByPlatformId, upsertPlatformIdentity } from '../db/queries.js';
 import { ACCOUNT_SESSION_JWT_TYPE } from '../../../shared/auth-token-types.js';
@@ -415,10 +416,8 @@ documentSharingRoutes.post('/doc-shares/external/:token/verify', async (c): Prom
     (typeof body.deviceToken === 'string' && body.deviceToken.trim()) ||
     extractDeviceToken(c);
 
-  const resolvedHost = (c.get('resolvedHost' as never) as string | null) ?? 'localhost';
   const isSecure = c.env.NODE_ENV === 'production';
-  const rpId = c.env.WEBAUTHN_RP_ID ?? resolvedHost.split(':')[0];
-  const origin = `${isSecure ? 'https' : 'http'}://${resolvedHost}`;
+  const { rpId, origin } = resolveWebAuthnRpInfo(c);
 
   const result = await verifyAndBindExternalShareDevice(c.env.DB, {
     rawToken,

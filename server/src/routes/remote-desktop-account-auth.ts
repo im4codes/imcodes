@@ -30,6 +30,7 @@ import {
   issueNativeAuthorizationCode,
 } from '../services/remote-desktop-account-auth.js';
 import { resolveRemoteDesktopAccountSessionOutcome } from './remote-desktop-account-session.js';
+import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 
 type RouteEnv = { Bindings: Env };
 
@@ -93,13 +94,7 @@ function toWebAuthnCredential(credential: StoredCredential) {
 }
 
 function webAuthnRpInfo(c: Context<RouteEnv>): { rpId: string; origin: string } {
-  const resolvedHost = (c.get('resolvedHost' as never) as string | null) ?? '';
-  const scheme = c.env.NODE_ENV === 'production' ? 'https' : 'http';
-  const host = resolvedHost || 'localhost';
-  return {
-    rpId: c.env.WEBAUTHN_RP_ID ?? host.split(':')[0],
-    origin: `${scheme}://${host}`,
-  };
+  return resolveWebAuthnRpInfo(c);
 }
 
 async function browserSessionOutcome(c: Context<RouteEnv>): Promise<AccountSessionResolution> {

@@ -1708,7 +1708,14 @@
     "native_status_logging_in": "Logging in…",
     "desktop_callback_completing": "Signing in to desktop app…",
     "desktop_callback_error": "Could not hand off sign-in to the desktop app. Please try again.",
-    "desktop_callback_retry": "Try Again"
+    "desktop_callback_retry": "Try Again",
+    "passkey_https_required": "Passkeys require a trusted HTTPS connection. Check that the site or server URL uses valid HTTPS, or sign in with password.",
+    "passkey_unsupported": "Passkeys are not supported in this browser or OS environment. Try your system browser or sign in with password.",
+    "passkey_security_error": "Passkey security check failed (domain/RP ID mismatch or untrusted HTTPS origin). Please access via a valid HTTPS domain or sign in with password.",
+    "passkey_not_supported_error": "This device or browser cannot complete the Passkey request (check screen lock/biometrics or use system browser), or sign in with password.",
+    "passkey_cancelled": "Passkey prompt was cancelled or timed out. If no prompt appeared, check device Passkeys / iCloud Keychain settings or sign in with password.",
+    "passkey_invalid_state": "A Passkey for this account already exists on this device or is invalid. Try signing in with your Passkey or password.",
+    "passkey_server_url_invalid": "Server address is missing or invalid for Passkey login. Please check the server URL and try again."
   },
   "serverSetup": {
     "title": "Choose a Server",

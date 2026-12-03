@@ -34,6 +34,7 @@ import {
 import { isSecureCookieRequest, upsertAccountSlotCookie } from './account-slots.js';
 import { z } from 'zod';
 import logger from '../util/logger.js';
+import { resolveWebAuthnRpInfo } from '../security/webauthn-rp.js';
 
 type HonoEnv = { Bindings: Env };
 
@@ -55,14 +56,7 @@ passkeyRoutes.use('/*', async (c, next) => {
  * irrelevant here (it's for webhooks/callbacks, not for WebAuthn).
  */
 function getRpInfo(c: Context<HonoEnv>): { rpId: string; origin: string } {
-  const resolvedHost = (c.get('resolvedHost' as never) as string | null) ?? '';
-  const isSecure = c.env.NODE_ENV === 'production';
-  const scheme = isSecure ? 'https' : 'http';
-  const host = resolvedHost || 'localhost';
-  // WEBAUTHN_RP_ID lets multiple subdomains share passkeys (e.g. im.codes for
-  // both app.im.codes and hk.im.codes). Must be a suffix of the visiting origin.
-  const rpId = c.env.WEBAUTHN_RP_ID ?? host.split(':')[0];
-  return { rpId, origin: `${scheme}://${host}` };
+  return resolveWebAuthnRpInfo(c);
 }
 
 async function resolveAuthedUserId(c: Context<HonoEnv>): Promise<string | null> {
@@ -985,12 +979,18 @@ passkeyRoutes.get('/native', async (c) => {
   const tapBlockedGuideZh = isDesktop
     ? '若未弹出系统通行密钥窗口，请检查系统浏览器及系统的通行密钥 / Touch ID / Windows Hello 设置，或返回桌面应用使用密码或其他方式登录。'
     : '若未弹出 Face ID / 通行密钥窗口，请检查 iPhone「设置 → Apple ID → iCloud → 密码与钥匙串」及「设置 → 通用 → 自动填充与密码」是否已开启，或返回使用密码 / 其他方式登录。';
+  const slowPromptZh = isDesktop
+    ? '正在等待系统通行密钥响应…若长时间无弹窗，请检查系统浏览器或安全钥匙串权限，或返回桌面应用改用密码登录。'
+    : '正在等待系统或 iCloud 钥匙串响应…若长时间无弹窗，请确认 iCloud「密码与钥匙串」和「自动填充与密码」已开启，或返回改用密码登录。';
   const tapHintEn = isDesktop
     ? 'Click below to open the system Passkey prompt'
     : 'Tap below to open the system Passkey prompt';
   const tapBlockedGuideEn = isDesktop
     ? 'If the system Passkey prompt did not appear, check your OS Passkey / Touch ID / Windows Hello or browser settings, or return to the desktop app and sign in with password/OAuth.'
     : 'If the Passkey prompt did not appear, check iPhone Settings → Apple ID → iCloud → Passwords & Keychain and Settings → General → AutoFill & Passwords, or go back and sign in with password/OAuth.';
+  const slowPromptEn = isDesktop
+    ? 'Still waiting for the system Passkey prompt… If nothing appears, check your browser/authenticator window or return and sign in with password.'
+    : 'Still waiting for iOS / iCloud Keychain… If no prompt appears, check iCloud Passwords & Keychain and AutoFill settings, or return and sign in with password.';
 
   const html = `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1032,6 +1032,12 @@ ctaRegister:'创建通行密钥',
 tapHint:${safeInlineJson(tapHintZh)},
 tapBlockedTitle:'未能打开通行密钥弹窗',
 tapBlockedGuide:${safeInlineJson(tapBlockedGuideZh)},
+slowPrompt:${safeInlineJson(slowPromptZh)},
+httpsRequired:'通行密钥需要受信任的 HTTPS 连接。请检查服务器地址是否使用有效 HTTPS 证书，或改用密码登录。',
+unsupported:'当前浏览器或系统环境不支持通行密钥，请改用系统浏览器或密码登录。',
+securityError:'通行密钥安全校验失败（域名与 RP ID 不匹配或 TLS 证书不受信任）。请确认通过正确的 HTTPS 域名访问，或改用密码登录。',
+notSupportedError:'当前设备或浏览器无法完成此通行密钥操作（可能缺少安全锁屏/生物识别或浏览器受限），请改用密码登录。',
+invalidStateError:'当前设备已存在该账号的通行密钥，或密钥状态无效。请尝试直接登录或改用密码登录。',
 retry:'重试通行密钥'
 }:{
 auth:'Opening passkey\\u2026',
@@ -1042,6 +1048,12 @@ ctaRegister:'Create Passkey',
 tapHint:${safeInlineJson(tapHintEn)},
 tapBlockedTitle:'Unable to open Passkey prompt',
 tapBlockedGuide:${safeInlineJson(tapBlockedGuideEn)},
+slowPrompt:${safeInlineJson(slowPromptEn)},
+httpsRequired:'Passkeys require a trusted HTTPS connection. Please verify your server URL uses valid HTTPS or sign in with password.',
+unsupported:'Passkeys are not supported in this browser or OS environment. Try the system browser or sign in with password.',
+securityError:'Passkey security check failed (domain/RP ID mismatch or untrusted HTTPS origin). Please access via a valid HTTPS domain or sign in with password.',
+notSupportedError:'This device or browser cannot complete the Passkey request (check screen lock/biometrics or use system browser), or sign in with password.',
+invalidStateError:'A Passkey for this account already exists on this device or is invalid. Try signing in directly or with password.',
 retry:'Retry Passkey'
 };
 function gc(n){var m=document.cookie.match(new RegExp('(?:^|;\\\\s*)'+n+'=([^;]+)'));return m?decodeURIComponent(m[1]):'';}
@@ -1064,6 +1076,21 @@ return {challengeId:cid,publicKey:pk,createdAt:Date.now()};
 var prepared=prepareOptions(INITIAL_OPTS);
 var prefetchInFlight=null;
 var inFlight=false;
+var slowPromptTimer=null;
+function clearSlowPromptTimer(){
+if(slowPromptTimer!==null&&typeof clearTimeout==='function'){clearTimeout(slowPromptTimer);slowPromptTimer=null;}
+}
+function checkWebAuthnEnvironment(){
+if(typeof window!=='undefined'&&'isSecureContext' in window&&window.isSecureContext===false){
+return TXT.httpsRequired;
+}
+var hasCredentials=typeof navigator!=='undefined'&&navigator.credentials&&typeof navigator.credentials.create==='function'&&typeof navigator.credentials.get==='function';
+var hasPk=typeof window==='undefined'?hasCredentials:(typeof PublicKeyCredential!=='undefined'&&hasCredentials);
+if(!hasPk){
+return TXT.unsupported;
+}
+return null;
+}
 async function fetchBeginOptions(){
 var csrf=gc('rcc_csrf');
 var h={'Content-Type':'application/json'};
@@ -1107,8 +1134,10 @@ if(inFlight)return;
 inFlight=true;
 var webAuthnStartedAt=0;
 var current=null;
-$('sp').style.display='block';$('er').textContent='';$('gd').style.display='none';$('rt').style.display='none';$('st').textContent=TXT.auth;
+$('sp').style.display='block';$('er').textContent='';$('gd').textContent='';$('gd').style.display='none';$('rt').style.display='none';$('st').textContent=TXT.auth;
 try{
+var envErr=checkWebAuthnEnvironment();
+if(envErr){err(envErr);return;}
 if(prepared&&(Date.now()-prepared.createdAt)<240000){
 current=prepared;
 prepared=null;
@@ -1118,9 +1147,18 @@ current=prefetchInFlight?(await prefetchInFlight):(await fetchBeginOptions());
 }
 if(!current)throw new Error('Failed to load passkey options');
 webAuthnStartedAt=Date.now();
+if(typeof setTimeout==='function'){
+slowPromptTimer=setTimeout(function(){
+if(inFlight&&$('gd')&&!$('gd').textContent){
+$('gd').textContent=TXT.slowPrompt;
+$('gd').style.display='block';
+}
+},7000);
+}
 var cred=ACTION==='register'
 ?await navigator.credentials.create({publicKey:current.publicKey})
 :await navigator.credentials.get({publicKey:current.publicKey});
+clearSlowPromptTimer();
 if(!cred)throw new Error('NotAllowedError');
 var cbEnc=encodeURIComponent(CB);
 var completeUrl=(ACTION==='register'?'/api/auth/passkey/register/complete':'/api/auth/passkey/login/complete')+'?native=1&native_callback='+cbEnc+(CODE_CHALLENGE?('&code_challenge='+encodeURIComponent(CODE_CHALLENGE)+'&code_challenge_method=S256'):'');
@@ -1132,9 +1170,13 @@ var f=document.createElement('form');f.method='POST';f.action=completeUrl;
 var inp=document.createElement('input');inp.type='hidden';inp.name='json';inp.value=payload;
 f.appendChild(inp);document.body.appendChild(f);f.submit();
 }catch(e){
+clearSlowPromptTimer();
 var name=(e&&e.name)?String(e.name):'';
 var m=(e&&e.message)?String(e.message):String(e);
 var isNotAllowed=name==='NotAllowedError'||m.indexOf('NotAllowedError')!==-1||m.toLowerCase().indexOf('cancel')!==-1;
+var isSecurity=name==='SecurityError'||m.indexOf('SecurityError')!==-1;
+var isNotSupported=name==='NotSupportedError'||m.indexOf('NotSupportedError')!==-1;
+var isInvalidState=name==='InvalidStateError'||m.indexOf('InvalidStateError')!==-1;
 if(source==='auto'&&isNotAllowed){
 if(current&&webAuthnStartedAt>0&&(Date.now()-webAuthnStartedAt)<500){
 prepared=current;
@@ -1145,11 +1187,21 @@ showButton(ACTION==='register'?TXT.ctaRegister:TXT.ctaLogin,TXT.tapHint,'');
 }else if(isNotAllowed){
 if(current)prefetchNext();
 showButton(TXT.retry,TXT.tapBlockedTitle,TXT.tapBlockedGuide);
+}else if(isSecurity){
+if(current)prefetchNext();
+err(TXT.securityError);
+}else if(isNotSupported){
+if(current)prefetchNext();
+err(TXT.notSupportedError);
+}else if(isInvalidState){
+if(current)prefetchNext();
+err(TXT.invalidStateError);
 }else{
 if(current)prefetchNext();
 err(m);
 }
 }finally{
+clearSlowPromptTimer();
 inFlight=false;
 }}
 function base64ToBuffer(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var b=atob(s),a=new Uint8Array(b.length);for(var i=0;i<b.length;i++)a[i]=b.charCodeAt(i);return a.buffer;}

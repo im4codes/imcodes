@@ -170,6 +170,43 @@ describe('LoginPage native auth nonce exchange', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
 
     expect(await screen.findByText('login.nonce_exchange_failed')).toBeDefined();
+    expect(authSessionStartMock).toHaveBeenCalledWith(expect.objectContaining({
+      callbackScheme: 'imcodes',
+      prefersEphemeral: false,
+    }));
+  });
+
+  it('surfaces explicit native Passkey validation, HTTPS, callback error, and sheet launch errors instead of failing silently', async () => {
+    authSessionStartMock.mockClear();
+
+    // 1. Missing serverUrl shows explicit error
+    const view1 = render(<LoginPage onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_server_url_invalid')).toBeDefined();
+    expect(authSessionStartMock).not.toHaveBeenCalled();
+    view1.unmount();
+
+    // 2. Non-localhost http:// serverUrl requires HTTPS
+    const view2 = render(<LoginPage serverUrl="http://custom.example.com" onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_https_required')).toBeDefined();
+    expect(authSessionStartMock).not.toHaveBeenCalled();
+    view2.unmount();
+
+    // 3. Callback ?error=SecurityError maps to specific security error
+    authSessionStartMock.mockResolvedValueOnce({ url: 'imcodes://auth?error=SecurityError' });
+    const view3 = render(<LoginPage serverUrl="https://custom.example.com" onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_security_error')).toBeDefined();
+    view3.unmount();
+
+    // 4. Non-cancel AuthSession.start failure maps to passkey error rather than nonce_exchange_failed
+    authSessionStartMock.mockRejectedValueOnce(new Error('Failed to start authentication session'));
+    const view4 = render(<LoginPage serverUrl="https://custom.example.com" onLoginSuccess={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_error')).toBeDefined();
+    expect(screen.queryByText('login.nonce_exchange_failed')).toBeNull();
+    view4.unmount();
   });
 
   it('rejects a second native password attempt while Secure Storage is pending', async () => {
@@ -714,5 +751,50 @@ describe('LoginPage completionMode', () => {
       vi.unstubAllGlobals();
       nativeState.value = true;
     }
+  });
+
+  it('surfaces localized HTTPS preflight, SecurityError, NotSupportedError, and NotAllowedError messages on web passkey flows', async () => {
+    passkeyLoginBeginMock.mockClear();
+
+    // 1. Non-HTTPS insecure context fails preflight before passkeyLoginBegin
+    vi.stubGlobal('isSecureContext', false);
+    const insecureView = render(<LoginPage serverUrl="http://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_https_required')).toBeDefined();
+    expect(passkeyLoginBeginMock).not.toHaveBeenCalled();
+    insecureView.unmount();
+
+    // 2. SecurityError maps to passkey_security_error
+    vi.stubGlobal('isSecureContext', true);
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c1', challenge: 'abc' });
+    const secErr = new Error('RP ID mismatch');
+    secErr.name = 'SecurityError';
+    startAuthenticationMock.mockRejectedValueOnce(secErr);
+    const secView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_security_error')).toBeDefined();
+    secView.unmount();
+
+    // 3. NotAllowedError maps to passkey_cancelled (not falsely passkey_not_found)
+    passkeyLoginBeginMock.mockResolvedValueOnce({ challengeId: 'c2', challenge: 'abc' });
+    const notAllowed = new Error('Operation timed out or not allowed');
+    notAllowed.name = 'NotAllowedError';
+    startAuthenticationMock.mockRejectedValueOnce(notAllowed);
+    const cancelView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_signin' }));
+    expect(await screen.findByText('login.passkey_cancelled')).toBeDefined();
+    cancelView.unmount();
+
+    // 4. NotSupportedError during registration maps to passkey_not_supported_error
+    passkeyRegisterBeginMock.mockResolvedValueOnce({ challengeId: 'c3', challenge: 'abc' });
+    const notSup = new Error('NotSupportedError');
+    notSup.name = 'NotSupportedError';
+    startRegistrationMock.mockRejectedValueOnce(notSup);
+    const regView = render(<LoginPage serverUrl="https://custom.example.com" completionMode="callback" onLogin={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_create' }));
+    fireEvent.input(screen.getByPlaceholderText('login.display_name_placeholder'), { target: { value: 'Alice' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.passkey_register_btn' }));
+    expect(await screen.findByText('login.passkey_not_supported_error')).toBeDefined();
+    regView.unmount();
   });
 });
