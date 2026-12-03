@@ -1416,4 +1416,134 @@ describe('pending_setup disposition when unbound without credential or trailer',
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('consecutive pre-enrollment crashes (A->B post-journal crash, then B->C pre-journal crash) preserve B identity so B still resumes once', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-consecutive-abc-crash-'));
+    try {
+      const identityPath = join(dir, 'install-identity.json');
+      const pendingPath = join(dir, 'pending-install-identity.json');
+      const journalPath = join(dir, 'install-journal.json');
+      const artA = { sha256: 'a'.repeat(64), size: 4096 };
+      const artB = { sha256: 'b'.repeat(64), size: 8192 };
+      const artC = { sha256: 'c'.repeat(64), size: 12288 };
+      const idA: PendingInstallIdentity = {
+        installId: 'inst-A',
+        nodeToken: 'tok-A-secret',
+        nodeTokenHash: createHash('sha256').update('tok-A-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/pkg-A/imcodes-node',
+      };
+      const idB: PendingInstallIdentity = {
+        installId: 'inst-B',
+        nodeToken: 'tok-B-secret',
+        nodeTokenHash: createHash('sha256').update('tok-B-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/pkg-B/imcodes-node',
+      };
+      const idC: PendingInstallIdentity = {
+        installId: 'inst-C',
+        nodeToken: 'tok-C-secret',
+        nodeTokenHash: createHash('sha256').update('tok-C-secret', 'utf8').digest('hex'),
+        sourceExePath: '/tmp/pkg-C/imcodes-node',
+      };
+      await persistInstallIdentity(idA, identityPath);
+      let j = await realWriteInstallPhase(journalPath, 'elevated', { now: 10 });
+      j = await realWriteInstallPhase(journalPath, 'credential_prepared', {
+        now: 11,
+        previous: j,
+        installId: idA.installId,
+        nodeTokenHash: idA.nodeTokenHash,
+        sourceExePath: idA.sourceExePath,
+        sourceArtifact: artA,
+      });
+
+      const sharedRedeem = vi.fn(async () => CRED);
+
+      // Crash 1 (A -> B): commits journal for B, fails BEFORE persistInstallIdentity(idB) promotes B to primary!
+      let failPromoteB = true;
+      await expect(bootstrapControlledNodeWithDisposition(makeDeps({
+        journalPath,
+        enrollmentBlob: BLOB,
+        sourceExecutablePath: idB.sourceExePath,
+        inspectSourceArtifact: vi.fn(async () => artB),
+        generateInstallIdentity: vi.fn(() => ({ ...idB })),
+        loadInstallIdentity: () => loadInstallIdentity(identityPath),
+        persistInstallIdentity: async (id) => {
+          if (failPromoteB) {
+            failPromoteB = false;
+            throw new Error('crash_after_journal_B_before_promote');
+          }
+          await persistInstallIdentity(id, identityPath);
+        },
+        loadPendingInstallIdentity: () => loadPendingInstallIdentity(pendingPath),
+        persistPendingInstallIdentity: (id) => persistPendingInstallIdentity(id, pendingPath),
+        removePendingInstallIdentity: () => removePendingInstallIdentity(pendingPath),
+        loadInstallJournal: vi.fn(async () => j),
+        writeInstallPhase: vi.fn(async (p, phase, extra) => {
+          j = await realWriteInstallPhase(p, phase, extra);
+          return j;
+        }),
+        redeemEnrollmentV2: sharedRedeem,
+      }))).rejects.toThrow(/crash_after_journal_B_before_promote/);
+      expect(j.installId).toBe('inst-B');
+      expect(await loadInstallIdentity(identityPath)).toEqual(idA);
+      expect(await loadPendingInstallIdentity(pendingPath)).toEqual(idB);
+      expect(sharedRedeem).not.toHaveBeenCalled();
+
+      // Crash 2 (B -> C): promotes B to install-identity.json FIRST, writes C to pending, then crashes BEFORE journal C write!
+      let failJournalC = true;
+      await expect(bootstrapControlledNodeWithDisposition(makeDeps({
+        journalPath,
+        enrollmentBlob: BLOB,
+        sourceExecutablePath: idC.sourceExePath,
+        inspectSourceArtifact: vi.fn(async () => artC),
+        generateInstallIdentity: vi.fn(() => ({ ...idC })),
+        loadInstallIdentity: () => loadInstallIdentity(identityPath),
+        persistInstallIdentity: (id) => persistInstallIdentity(id, identityPath),
+        loadPendingInstallIdentity: () => loadPendingInstallIdentity(pendingPath),
+        persistPendingInstallIdentity: (id) => persistPendingInstallIdentity(id, pendingPath),
+        removePendingInstallIdentity: () => removePendingInstallIdentity(pendingPath),
+        loadInstallJournal: vi.fn(async () => j),
+        writeInstallPhase: vi.fn(async (p, phase, extra) => {
+          if (failJournalC && extra.resetPreEnrollment) {
+            failJournalC = false;
+            throw new Error('crash_before_journal_C');
+          }
+          j = await realWriteInstallPhase(p, phase, extra);
+          return j;
+        }),
+        redeemEnrollmentV2: sharedRedeem,
+      }))).rejects.toThrow(/crash_before_journal_C/);
+
+      // Journal STILL binds B, B is now safely preserved in install-identity.json, pending has uncommitted C, ZERO redeem!
+      expect(j.installId).toBe('inst-B');
+      expect(await loadInstallIdentity(identityPath)).toEqual(idB);
+      expect(await loadPendingInstallIdentity(pendingPath)).toEqual(idC);
+      expect(sharedRedeem).not.toHaveBeenCalled();
+
+      // Now re-run package B: recovers cleanly with idB, deletes orphaned pending C, and redeems idB ONCE!
+      const resB = await bootstrapControlledNodeWithDisposition(makeDeps({
+        journalPath,
+        enrollmentBlob: BLOB,
+        sourceExecutablePath: idB.sourceExePath,
+        inspectSourceArtifact: vi.fn(async () => artB),
+        loadInstallIdentity: () => loadInstallIdentity(identityPath),
+        persistInstallIdentity: (id) => persistInstallIdentity(id, identityPath),
+        loadPendingInstallIdentity: () => loadPendingInstallIdentity(pendingPath),
+        persistPendingInstallIdentity: (id) => persistPendingInstallIdentity(id, pendingPath),
+        removePendingInstallIdentity: () => removePendingInstallIdentity(pendingPath),
+        loadInstallJournal: vi.fn(async () => j),
+        writeInstallPhase: vi.fn(async (p, phase, extra) => {
+          j = await realWriteInstallPhase(p, phase, extra);
+          return j;
+        }),
+        redeemEnrollmentV2: sharedRedeem,
+      }));
+      expect(resB.disposition).toBe('handoff_complete');
+      expect(await loadInstallIdentity(identityPath)).toEqual(idB);
+      expect(await loadPendingInstallIdentity(pendingPath)).toBeNull();
+      expect(sharedRedeem).toHaveBeenCalledTimes(1);
+      expect(sharedRedeem).toHaveBeenCalledWith(BLOB, idB);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

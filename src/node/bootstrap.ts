@@ -548,12 +548,47 @@ async function ensureIdentityPrepared(
   const abiMismatch = phaseIndex(journal.phase) >= phaseIndex('credential_prepared')
     && normalizeControlledNodeAbiProfile(journal.abiProfile) !== targetAbiProfile;
 
+  let identity = await deps.loadInstallIdentity();
+  const pendingCandidate = await loadPendingCandidateIdentity(deps);
+  const pendingMatchesJournal = Boolean(
+    pendingCandidate
+    && journal.installId !== undefined
+    && pendingCandidate.installId === journal.installId
+    && journal.nodeTokenHash !== undefined
+    && pendingCandidate.nodeTokenHash === journal.nodeTokenHash,
+  );
+  const primaryMatchesJournal = Boolean(
+    identity
+    && journal.installId !== undefined
+    && identity.installId === journal.installId
+    && journal.nodeTokenHash !== undefined
+    && identity.nodeTokenHash === journal.nodeTokenHash,
+  );
+
+  if (pendingMatchesJournal && !primaryMatchesJournal) {
+    // Journal already committed to `pendingCandidate` in a previous interrupted rotation.
+    // If no fresh stdin rotation is authorizing a newer artifact/ABI, keep refusing any
+    // mismatch BEFORE promoting `pendingCandidate`; otherwise promote `pendingCandidate`
+    // into `install-identity.json` first so a subsequent rotation never overwrites the
+    // only copy of the journal's committed identity.
+    if (artifactMismatch && !canRestartPreEnrollmentInstall(deps, journal)) {
+      throw new Error('controlled node install source executable does not match the journal source artifact');
+    }
+    await deps.persistInstallIdentity(pendingCandidate!);
+    await removePendingCandidateIdentity(deps);
+    identity = pendingCandidate;
+  } else if (pendingCandidate && primaryMatchesJournal) {
+    // Either crash happened before journal reset (old package resumed cleanly) or
+    // after promote before cleanup: remove orphaned/completed candidate file.
+    await removePendingCandidateIdentity(deps);
+  }
+
   // When a prior install abandoned BEFORE enrolling (no credential.json and journal
   // <= files_staged) and an explicit fresh stdin enrollment invokes a newer package
   // or different ABI profile, reset via journal-first two-phase promotion:
   //   1. Persist candidate identity in protected pending-install-identity.json
-  //      (install-identity.json remains untouched so an interrupt here leaves the
-  //      old installer package 100% recoverable).
+  //      (only after any previously committed candidate was promoted above, so
+  //      install-identity.json ALWAYS retains the current journal's identity).
   //   2. Atomically reset install-journal.json to credential_prepared pointing at
   //      the candidate identity + fresh artifact + current deps.now timeline.
   //   3. Promote candidate identity into install-identity.json, then clean up pending.
@@ -576,37 +611,6 @@ async function ensureIdentityPrepared(
     await deps.persistInstallIdentity(freshIdentity);
     await removePendingCandidateIdentity(deps);
     return { journal: resetJournal, identity: freshIdentity };
-  }
-
-  let identity = await deps.loadInstallIdentity();
-  const pendingCandidate = await loadPendingCandidateIdentity(deps);
-  if (
-    pendingCandidate
-    && journal.installId !== undefined
-    && pendingCandidate.installId === journal.installId
-    && journal.nodeTokenHash !== undefined
-    && pendingCandidate.nodeTokenHash === journal.nodeTokenHash
-    && (!identity
-      || identity.installId !== pendingCandidate.installId
-      || identity.nodeTokenHash !== pendingCandidate.nodeTokenHash)
-  ) {
-    // Post-journal crash during pre-enrollment rotation: verify sourceArtifact
-    // first so tampered retries fail closed, then promote committed candidate.
-    if (artifactMismatch) {
-      throw new Error('controlled node install source executable does not match the journal source artifact');
-    }
-    await deps.persistInstallIdentity(pendingCandidate);
-    await removePendingCandidateIdentity(deps);
-    identity = pendingCandidate;
-  } else if (
-    pendingCandidate
-    && identity
-    && journal.installId === identity.installId
-    && journal.nodeTokenHash === identity.nodeTokenHash
-  ) {
-    // Either crash happened before journal reset (old package resumed cleanly) or
-    // after promote before cleanup: remove orphaned/completed candidate file.
-    await removePendingCandidateIdentity(deps);
   }
 
   const identityAlreadyRequired = phaseIndex(journal.phase) >= phaseIndex('credential_prepared');
