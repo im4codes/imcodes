@@ -29,7 +29,7 @@ import {
   buildMacosRemoteDesktopManifest,
   verifyBuiltMacosRemoteDesktopComponent,
 } from './macos-remote-desktop-build.mjs';
-import { notarizeExecutable } from './macos-release-signing.mjs';
+import { notarizeExecutable, runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 import { isModuleEntry } from './module-entry.mjs';
 // From the packaging module, not the TypeScript originals: this runs as
 // `node scripts/build-macos-remote-desktop-release.mjs` on a build machine,
@@ -92,7 +92,6 @@ export function compileComponents(input, dependencies = {}) {
  * the same identifier would each satisfy the other's designated requirement.
  */
 export function signComponent(component, executablePath, dependencies = {}) {
-  const execute = dependencies.run ?? run;
   const entitlementsPath = join(
     repositoryRoot, 'native', 'macos-remote-desktop', component.entitlementsFile,
   );
@@ -108,7 +107,7 @@ export function signComponent(component, executablePath, dependencies = {}) {
   if (!resolved.includes(entitlementsPath)) {
     throw new Error(`codesign arguments for ${component.kind} carry no entitlements path to resolve`);
   }
-  execute(tool, [...resolved, executablePath]);
+  return runCodesignWithTimestampRetry(tool, [...resolved, executablePath], {}, dependencies);
 }
 
 /**

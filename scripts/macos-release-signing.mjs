@@ -6,7 +6,7 @@
 // decide something are pure functions so they can be tested without an Apple
 // account; the shell calls around them stay thin on purpose.
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -329,9 +329,13 @@ const NOTARIZATION_TRANSPORT_FAILURE =
  * there are seven sleeps and therefore eight total staple attempts.
  */
 export const MACOS_STAPLE_RETRY_DELAYS_SECONDS = Object.freeze([5, 10, 20, 30, 45, 60, 60]);
+export const MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS = Object.freeze([2, 5]);
 
 const STAPLER_TRANSIENT_FAILURE =
   /HTTPClientError\.(?:connectTimeout|connectionLost|deadlineExceeded)|NSURLErrorDomain|(?:request|operation|connection|network) (?:timed out|was lost)|Could not connect to the server|CloudKit query .* failed|The staple and validate action failed! Error (?:65|73)\b/iu;
+
+const CODESIGN_TIMESTAMP_TRANSIENT_FAILURE =
+  /A timestamp was expected but was not found|timestamp (?:service|server)|Could not resolve.*timestamp|The timestamp authority could not be reached|(?:connection|request).*timed out/iu;
 
 function errorText(error) {
   return `${error?.stderr ?? ''}${error?.stdout ?? ''}${error?.message ?? ''}`;
@@ -339,6 +343,79 @@ function errorText(error) {
 
 export function isTransientStaplerFailure(error) {
   return STAPLER_TRANSIENT_FAILURE.test(errorText(error));
+}
+
+export function isTransientCodesignTimestampFailure(error) {
+  return CODESIGN_TIMESTAMP_TRANSIENT_FAILURE.test(errorText(error));
+}
+
+function defaultSleepSeconds(seconds) {
+  if (seconds > 0) execFileSync('sleep', [String(seconds)]);
+}
+
+function defaultRunCodesign(tool, args, options = {}) {
+  const result = spawnSync(tool, [...args], {
+    ...options,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const stdout = typeof result.stdout === 'string' ? result.stdout : String(result.stdout ?? '');
+  const stderr = typeof result.stderr === 'string' ? result.stderr : String(result.stderr ?? '');
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  if (result.error) {
+    result.error.stdout = stdout;
+    result.error.stderr = stderr;
+    throw result.error;
+  }
+  if (result.status !== 0) {
+    const detail = stderr.trim() || stdout.trim() || `exit status ${result.status ?? result.signal ?? 'unknown'}`;
+    const err = new Error(`${tool} ${args.join(' ')} failed (${result.status ?? result.signal}): ${detail}`);
+    err.status = result.status;
+    err.signal = result.signal;
+    err.stdout = stdout;
+    err.stderr = stderr;
+    throw err;
+  }
+  return stdout;
+}
+
+/**
+ * Run `codesign` with bounded retry when `--timestamp` encounters a transient
+ * Apple Timestamp Authority error (for example `A timestamp was expected but
+ * was not found`). Captures stderr while forwarding streams to CI logs, and
+ * fails immediately on non-timestamp errors or invocations without `--timestamp`.
+ */
+export function runCodesignWithTimestampRetry(tool, args, options = {}, dependencies = {}) {
+  const argList = Array.isArray(args) ? [...args] : [];
+  const hasTimestamp = argList.includes('--timestamp');
+  const delays = hasTimestamp
+    ? (dependencies.retryDelaysSeconds ?? MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS)
+    : [];
+  const attempts = hasTimestamp ? (dependencies.attempts ?? delays.length + 1) : 1;
+  const execute = dependencies.run ?? defaultRunCodesign;
+  const sleepSeconds = dependencies.sleep ?? defaultSleepSeconds;
+  const hasOptions = options && Object.keys(options).length > 0;
+
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return hasOptions ? execute(tool, argList, options) : execute(tool, argList);
+    } catch (error) {
+      lastError = error;
+      if (!hasTimestamp || attempt >= attempts || !isTransientCodesignTimestampFailure(error)) {
+        throw error;
+      }
+      const delay = delays[attempt - 1] ?? delays.at(-1) ?? 0;
+      process.stderr.write(`[macOS codesign] transient TSA failure; retry ${attempt + 1}/${attempts} in ${delay}s\n`);
+      try {
+        if (delay > 0) sleepSeconds(delay);
+      } catch {
+        // ignore sleep error
+      }
+    }
+  }
+  throw lastError;
 }
 
 function submitForNotarization(input) {

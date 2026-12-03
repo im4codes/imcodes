@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import {
   buildMacosRemoteDesktopRelease,
@@ -209,6 +209,57 @@ describe('macOS remote-desktop release driver', () => {
       expect(value.startsWith('/')).toBe(true);
       expect(value.endsWith(component.entitlementsFile)).toBe(true);
     }
+  });
+
+  it('retries transient TSA timestamp failures in signComponent and succeeds on retry', async () => {
+    const plan = await buildMacosRemoteDesktopBuildPlan({
+      arch: 'arm64', teamId: TEAM_ID, signingIdentity: SIGNING_IDENTITY, workerVersion: WORKER_VERSION,
+    });
+    const component = plan.components[0];
+    let calls = 0;
+    const sleeps: number[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      signComponent(component, '/release/component', {
+        retryDelaysSeconds: [2, 5],
+        sleep: (seconds: number) => { sleeps.push(seconds); },
+        run: () => {
+          calls += 1;
+          if (calls === 1) {
+            const err = new Error('codesign failed') as Error & { stderr?: string };
+            err.stderr = '/release/component: A timestamp was expected but was not found.\n';
+            throw err;
+          }
+        },
+      });
+      expect(calls).toBe(2);
+      expect(sleeps).toEqual([2]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('fails immediately in signComponent on permanent codesign errors without retrying', async () => {
+    const plan = await buildMacosRemoteDesktopBuildPlan({
+      arch: 'arm64', teamId: TEAM_ID, signingIdentity: SIGNING_IDENTITY, workerVersion: WORKER_VERSION,
+    });
+    const component = plan.components[0];
+    let calls = 0;
+    const sleeps: number[] = [];
+    expect(() =>
+      signComponent(component, '/release/component', {
+        retryDelaysSeconds: [0, 0],
+        sleep: (seconds: number) => { sleeps.push(seconds); },
+        run: () => {
+          calls += 1;
+          const err = new Error('codesign failed') as Error & { stderr?: string };
+          err.stderr = 'errSecInternalComponent\n';
+          throw err;
+        },
+      }),
+    ).toThrow(/codesign failed/);
+    expect(calls).toBe(1);
+    expect(sleeps).toEqual([]);
   });
 
   it('emits a manifest the shared strict validator accepts', async () => {

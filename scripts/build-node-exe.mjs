@@ -32,6 +32,7 @@ import {
 } from './node-exe-artifacts.mjs';
 
 import { CONTROLLED_NODE_ABI_PROFILES, ABI_MODERN, resolveNodeExeAbiProfile, verifyCompatNodeArtifact } from './controlled-node-abi.mjs';
+import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 
 const ABI_PROFILE = resolveNodeExeAbiProfile(process.env.NODE_EXE_ABI_PROFILE, process.platform, process.arch);
 const compat = ABI_PROFILE === ABI_MODERN ? null : CONTROLLED_NODE_ABI_PROFILES.GLIBC217;
@@ -81,7 +82,7 @@ function runMacosReleaseSigning(artifactPath) {
     // certificates and the release must pin the exact one.
     throw new Error('IMCODES_MACOS_SIGNING_IDENTITY must be a SHA-1 fingerprint');
   }
-  sh('codesign', [
+  runCodesignWithTimestampRetry('codesign', [
     '--force',
     '--timestamp',
     '--options', 'runtime',

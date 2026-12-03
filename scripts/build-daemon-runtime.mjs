@@ -51,6 +51,7 @@ import {
   sha256File,
   verifyOfficialNodeArtifact,
 } from './node-exe-artifacts.mjs';
+import { runCodesignWithTimestampRetry } from './macos-release-signing.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
@@ -496,7 +497,7 @@ function signMacosBundle(stageDir) {
     if (!identity) {
       sh('codesign', ['--force', '--sign', '-', binary]);
     } else {
-      sh('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
+      runCodesignWithTimestampRetry('codesign', ['--force', '--timestamp', '--options', 'runtime', '--sign', identity, binary]);
     }
   }
 
@@ -505,7 +506,7 @@ function signMacosBundle(stageDir) {
     return undefined;
   }
 
-  sh('codesign', [
+  runCodesignWithTimestampRetry('codesign', [
     '--force',
     '--timestamp',
     '--options', 'runtime',
