@@ -649,9 +649,11 @@ import type { QueueSnapshot } from '../../../shared/transport-queue-types.js';
 const AUTH_TIMEOUT_MS = 5000;
 const MAX_QUEUE_SIZE = 100;
 export const DAEMON_QUEUE_MAX_SIZE = MAX_QUEUE_SIZE;
+export const DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE = 200;
 export type AutoBootstrapStartOutcome = 'sent' | 'queued' | 'rejected';
 const AUTO_BOOTSTRAP_DELIVERED_TTL_MS = 5 * 60 * 1000;
 const AUTO_BOOTSTRAP_DELIVERED_MAX = 1_000;
+const AUTO_BOOTSTRAP_VERIFY_RETRY_MS = 250;
 /**
  * A command buffered while the daemon was unreachable is only meaningful for a
  * short outage. Replaying it after a long one re-executes an intent the user
@@ -2766,9 +2768,16 @@ export class WsBridge {
    */
   private consoleSubscriptions = new Map<WebSocket, Map<string, { subscriptionId: string; projectName: string; coordinatorSessionName: string }>>();
   private mobileSockets = new Set<WebSocket>();
-  private queue: Array<{ message: string; queuedAt: number }> = [];
-  private queuedAutoBootstrapStarts = new Set<string>();
+  private queue: Array<{
+    message: string;
+    queuedAt: number;
+    autoBootstrapSubSessionId?: string;
+    cancelled?: boolean;
+  }> = [];
+  private deferredAutoBootstrapStarts = new Map<string, { message: string; queuedAt: number }>();
   private deliveredAutoBootstrapStarts = new Map<string, number>();
+  private cancelledAutoBootstrapIds = new Set<string>();
+  private autoBootstrapVerifyRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private authTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Audit fix (78-server reconnect-storm investigation, 2026-05-11) —
@@ -6841,62 +6850,43 @@ export class WsBridge {
         // Replay queued messages, skipping terminal.subscribe/unsubscribe — refs replay below is authoritative
         const queuedBatch = this.queue;
         this.queue = [];
-        const pendingAutoIdsToVerify = [...this.queuedAutoBootstrapStarts];
-        let openSubSessionIds: Set<string> | null = null;
-        if (pendingAutoIdsToVerify.length > 0) {
-          const verified = new Set<string>();
-          let lookupUnavailable = false;
-          for (const subId of pendingAutoIdsToVerify) {
-            try {
-              const row = await getSubSessionById(db, subId, this.serverId);
-              if (!isCurrentAuthConnection()) {
-                this.queue = [...queuedBatch, ...this.queue].slice(0, MAX_QUEUE_SIZE);
-                finishLocalAuth();
-                return;
-              }
-              if (row === undefined) {
-                lookupUnavailable = true;
-                break;
-              }
-              if (row && !row.closed_at) {
-                verified.add(subId);
-              }
-            } catch {
-              lookupUnavailable = true;
-              break;
-            }
-          }
-          openSubSessionIds = lookupUnavailable ? null : verified;
-        }
-        const finalQueuedBatch = this.queue.length > 0 ? [...queuedBatch, ...this.queue] : queuedBatch;
-        this.queue = [];
+        const deferredBatch = [...this.deferredAutoBootstrapStarts.entries()].map(([subId, entry]) => ({
+          subId,
+          message: entry.message,
+          queuedAt: entry.queuedAt,
+        }));
+        this.deferredAutoBootstrapStarts.clear();
         const replayNow = Date.now();
         let staleDropped = 0;
         const replayedSubSessionStartIds = new Set<string>();
-        for (const { message: queued, queuedAt } of finalQueuedBatch) {
+        const autoBootstrapEntriesToVerify: Array<{ subId: string; message: string; queuedAt: number }> = [];
+        const seenAutoBootstrapIds = new Set<string>();
+        for (const item of queuedBatch) {
           try {
-            const parsed = JSON.parse(queued) as { type?: string; id?: unknown; commandId?: unknown };
-            if (replayNow - queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
-              staleDropped += 1;
-              if (parsed.type === 'subsession.start' && typeof parsed.id === 'string') {
-                this.queuedAutoBootstrapStarts.delete(parsed.id);
+            if (item.cancelled) continue;
+            if (item.autoBootstrapSubSessionId) {
+              const subId = item.autoBootstrapSubSessionId;
+              if (this.cancelledAutoBootstrapIds.has(subId)) continue;
+              if (replayNow - item.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+                staleDropped += 1;
+                continue;
+              }
+              if (!seenAutoBootstrapIds.has(subId)) {
+                seenAutoBootstrapIds.add(subId);
+                autoBootstrapEntriesToVerify.push({ subId, message: item.message, queuedAt: item.queuedAt });
               }
               continue;
             }
+            if (replayNow - item.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+              staleDropped += 1;
+              continue;
+            }
+            const parsed = JSON.parse(item.message) as { type?: string; id?: unknown; commandId?: unknown };
             if (parsed.type === 'subsession.start' && typeof parsed.id === 'string') {
               const subId = parsed.id;
-              const isAutoBootstrapQueued = this.queuedAutoBootstrapStarts.has(subId);
-              if (isAutoBootstrapQueued) {
-                this.queuedAutoBootstrapStarts.delete(subId);
-                if (openSubSessionIds !== null && !openSubSessionIds.has(subId)) {
-                  continue;
-                }
-              }
+              if (this.cancelledAutoBootstrapIds.has(subId)) continue;
               if (replayedSubSessionStartIds.has(subId)) continue;
               replayedSubSessionStartIds.add(subId);
-              if (isAutoBootstrapQueued) {
-                this.recordDeliveredAutoBootstrapStart(subId);
-              }
             }
             // A session.send still tracked as inflight is replayed (once, with the
             // bridge-retry marker) by replayInflightToDaemon below; sending the raw
@@ -6911,19 +6901,43 @@ export class WsBridge {
             if (parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
               || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
               || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL) continue;
-              if (parsed.type === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
-                this.requestDaemonUpgrade({
-                  targetVersion: (parsed as { targetVersion?: unknown }).targetVersion,
-                  source: 'replay',
-                  isStillCurrent: () => this.daemonWs === ws && this.authenticated,
-                });
-                continue;
-              }
-              ws.send(this.adaptOutgoingDaemonMessage(queued));
+            if (parsed.type === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
+              this.requestDaemonUpgrade({
+                targetVersion: (parsed as { targetVersion?: unknown }).targetVersion,
+                source: 'replay',
+                isStillCurrent: () => this.daemonWs === ws && this.authenticated,
+              });
+              continue;
+            }
+            ws.send(this.adaptOutgoingDaemonMessage(item.message));
           } catch { /* ignore */ }
+        }
+        for (const deferred of deferredBatch) {
+          if (this.cancelledAutoBootstrapIds.has(deferred.subId)) continue;
+          if (replayNow - deferred.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+            staleDropped += 1;
+            continue;
+          }
+          if (!seenAutoBootstrapIds.has(deferred.subId)) {
+            seenAutoBootstrapIds.add(deferred.subId);
+            autoBootstrapEntriesToVerify.push(deferred);
+          }
         }
         if (staleDropped > 0) {
           logger.warn({ serverId: this.serverId, staleDropped }, 'Dropped stale queued daemon commands instead of replaying them');
+        }
+        if (autoBootstrapEntriesToVerify.length > 0) {
+          const stillConnected = await this.verifyAndDispatchAutoBootstrapEntries(
+            ws,
+            db,
+            autoBootstrapEntriesToVerify,
+            replayedSubSessionStartIds,
+            isCurrentAuthConnection,
+          );
+          if (!stillConnected) {
+            finishLocalAuth();
+            return;
+          }
         }
 
         this.broadcastToBrowsers(JSON.stringify({ type: DAEMON_MSG.RECONNECTED }));
@@ -7468,6 +7482,7 @@ export class WsBridge {
         this.daemonWs = null;
         this.authenticated = false;
         this.daemonAuthenticatedAt = 0;
+        this.clearAutoBootstrapVerifyRetryTimer();
         // Audit fix (78-server reconnect-storm) — drop the auth promise
         // so the next reconnect's message handlers don't await a stale
         // pending promise. If auth was still in flight when the socket
@@ -14622,6 +14637,7 @@ export class WsBridge {
       try { this.daemonWs.close(close.code, close.reason); } catch { /* ignore */ }
       this.daemonWs = null;
       this.authenticated = false;
+      this.clearAutoBootstrapVerifyRetryTimer();
       this.authPromise = null;
       this.credentialPromise = null;
       this.upgradeBlockedSyncRequiredGeneration = null;
@@ -15127,7 +15143,7 @@ export class WsBridge {
     if (
       parsedType === 'subsession.start'
       && typeof parsed?.id === 'string'
-      && (this.queuedAutoBootstrapStarts.has(parsed.id) || this.hasRecentDeliveredAutoBootstrapStart(parsed.id))
+      && (this.hasQueuedAutoBootstrapStart(parsed.id) || this.hasRecentDeliveredAutoBootstrapStart(parsed.id))
     ) {
       return true;
     }
@@ -15145,6 +15161,108 @@ export class WsBridge {
       }
       return false;
     }
+  }
+
+  private clearAutoBootstrapVerifyRetryTimer(): void {
+    if (this.autoBootstrapVerifyRetryTimer) {
+      clearTimeout(this.autoBootstrapVerifyRetryTimer);
+      this.autoBootstrapVerifyRetryTimer = null;
+    }
+  }
+
+  private scheduleAutoBootstrapVerifyRetry(ws: WebSocket, db: Database): void {
+    if (this.autoBootstrapVerifyRetryTimer || this.deferredAutoBootstrapStarts.size === 0) return;
+    if (this.daemonWs !== ws || !this.authenticated || ws.readyState !== WebSocket.OPEN) return;
+    const expectedGeneration = this.daemonGeneration;
+    this.autoBootstrapVerifyRetryTimer = setTimeout(() => {
+      this.autoBootstrapVerifyRetryTimer = null;
+      if (this.daemonWs !== ws || !this.authenticated || this.daemonGeneration !== expectedGeneration || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      if (this.deferredAutoBootstrapStarts.size === 0) return;
+      const entries = [...this.deferredAutoBootstrapStarts.entries()].map(([subId, entry]) => ({
+        subId,
+        message: entry.message,
+        queuedAt: entry.queuedAt,
+      }));
+      this.deferredAutoBootstrapStarts.clear();
+      void this.verifyAndDispatchAutoBootstrapEntries(
+        ws,
+        db,
+        entries,
+        new Set<string>(),
+        () => this.daemonWs === ws && this.authenticated && this.daemonGeneration === expectedGeneration && ws.readyState === WebSocket.OPEN,
+      ).catch((err) => {
+        logger.warn({ serverId: this.serverId, err }, 'Failed deferred auto-bootstrap verification retry');
+      });
+    }, AUTO_BOOTSTRAP_VERIFY_RETRY_MS);
+    this.autoBootstrapVerifyRetryTimer.unref?.();
+  }
+
+  private async verifyAndDispatchAutoBootstrapEntries(
+    ws: WebSocket,
+    db: Database,
+    entries: Array<{ subId: string; message: string; queuedAt: number }>,
+    replayedSubSessionStartIds: Set<string>,
+    isCurrentAuthConnection: () => boolean,
+  ): Promise<boolean> {
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      if (!isCurrentAuthConnection()) {
+        for (let j = i; j < entries.length; j += 1) {
+          const rem = entries[j]!;
+          if (!this.cancelledAutoBootstrapIds.has(rem.subId) && !this.deferredAutoBootstrapStarts.has(rem.subId)) {
+            this.deferredAutoBootstrapStarts.set(rem.subId, { message: rem.message, queuedAt: rem.queuedAt });
+          }
+        }
+        return false;
+      }
+      if (Date.now() - entry.queuedAt > DAEMON_QUEUE_REPLAY_MAX_AGE_MS) continue;
+      if (this.cancelledAutoBootstrapIds.has(entry.subId)) continue;
+      if (replayedSubSessionStartIds.has(entry.subId) || this.hasRecentDeliveredAutoBootstrapStart(entry.subId)) continue;
+
+      let row: Awaited<ReturnType<typeof getSubSessionById>> | undefined;
+      try {
+        row = await getSubSessionById(db, entry.subId, this.serverId);
+      } catch (err) {
+        logger.warn({ serverId: this.serverId, subId: entry.subId, err }, 'DB check failed verifying queued auto-bootstrap start; retaining for retry');
+        if (!this.cancelledAutoBootstrapIds.has(entry.subId) && Date.now() - entry.queuedAt <= DAEMON_QUEUE_REPLAY_MAX_AGE_MS) {
+          this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+        }
+        continue;
+      }
+
+      if (!isCurrentAuthConnection()) {
+        for (let j = i; j < entries.length; j += 1) {
+          const rem = entries[j]!;
+          if (!this.cancelledAutoBootstrapIds.has(rem.subId) && !this.deferredAutoBootstrapStarts.has(rem.subId)) {
+            this.deferredAutoBootstrapStarts.set(rem.subId, { message: rem.message, queuedAt: rem.queuedAt });
+          }
+        }
+        return false;
+      }
+
+      if (this.cancelledAutoBootstrapIds.has(entry.subId)) continue;
+      if (!row || row.closed_at != null) {
+        // Row was deleted or closed while daemon was offline — do not send start frame.
+        continue;
+      }
+
+      try {
+        ws.send(this.adaptOutgoingDaemonMessage(entry.message));
+        replayedSubSessionStartIds.add(entry.subId);
+        this.recordDeliveredAutoBootstrapStart(entry.subId);
+      } catch (err) {
+        logger.warn({ serverId: this.serverId, subId: entry.subId, err }, 'Failed sending verified auto-bootstrap start frame; retaining for retry');
+        if (!this.cancelledAutoBootstrapIds.has(entry.subId)) {
+          this.deferredAutoBootstrapStarts.set(entry.subId, { message: entry.message, queuedAt: entry.queuedAt });
+        }
+      }
+    }
+    if (this.deferredAutoBootstrapStarts.size > 0 && isCurrentAuthConnection()) {
+      this.scheduleAutoBootstrapVerifyRetry(ws, db);
+    }
+    return true;
   }
 
   private recordDeliveredAutoBootstrapStart(subSessionId: string): void {
@@ -15170,22 +15288,38 @@ export class WsBridge {
   }
 
   hasQueuedAutoBootstrapStart(subSessionId: string): boolean {
-    return this.queuedAutoBootstrapStarts.has(subSessionId);
+    return this.queue.some((item) => !item.cancelled && item.autoBootstrapSubSessionId === subSessionId)
+      || this.deferredAutoBootstrapStarts.has(subSessionId);
   }
 
   clearAutoBootstrapStartState(subSessionId: string): void {
-    this.queuedAutoBootstrapStarts.delete(subSessionId);
+    this.cancelledAutoBootstrapIds.add(subSessionId);
+    if (this.cancelledAutoBootstrapIds.size > 2_000) {
+      const oldest = this.cancelledAutoBootstrapIds.values().next().value;
+      if (oldest) this.cancelledAutoBootstrapIds.delete(oldest);
+    }
+    for (const item of this.queue) {
+      if (item.autoBootstrapSubSessionId === subSessionId) {
+        item.cancelled = true;
+      }
+    }
+    this.queue = this.queue.filter((item) => item.autoBootstrapSubSessionId !== subSessionId);
+    this.deferredAutoBootstrapStarts.delete(subSessionId);
     this.deliveredAutoBootstrapStarts.delete(subSessionId);
   }
 
-  dispatchAutoBootstrapSubSessionStart(sub: {
-    id: string;
-    type: string;
-    shellBin?: string | null;
-    cwd?: string | null;
-    ccSessionId?: string | null;
-    parentSession?: string | null;
-  }): AutoBootstrapStartOutcome {
+  dispatchAutoBootstrapSubSessionStart(
+    sub: {
+      id: string;
+      type: string;
+      shellBin?: string | null;
+      cwd?: string | null;
+      ccSessionId?: string | null;
+      parentSession?: string | null;
+    },
+    options?: { allowDeferWhenQueueFull?: boolean },
+  ): AutoBootstrapStartOutcome {
+    this.cancelledAutoBootstrapIds.delete(sub.id);
     const payload = JSON.stringify({
       type: 'subsession.start',
       id: sub.id,
@@ -15198,7 +15332,7 @@ export class WsBridge {
     if (this.daemonWs && this.authenticated && this.daemonWs.readyState === WebSocket.OPEN) {
       try {
         this.daemonWs.send(this.adaptOutgoingDaemonMessage(payload));
-        this.queuedAutoBootstrapStarts.delete(sub.id);
+        this.deferredAutoBootstrapStarts.delete(sub.id);
         this.recordDeliveredAutoBootstrapStart(sub.id);
         return 'sent';
       } catch (err) {
@@ -15206,12 +15340,18 @@ export class WsBridge {
         return 'rejected';
       }
     }
-    if (this.queuedAutoBootstrapStarts.has(sub.id)) {
+    if (this.hasQueuedAutoBootstrapStart(sub.id)) {
       return 'queued';
     }
     if (this.queue.length < MAX_QUEUE_SIZE) {
-      this.queuedAutoBootstrapStarts.add(sub.id);
-      this.queue.push({ message: payload, queuedAt: Date.now() });
+      this.queue.push({ message: payload, queuedAt: Date.now(), autoBootstrapSubSessionId: sub.id });
+      return 'queued';
+    }
+    if (
+      options?.allowDeferWhenQueueFull !== false
+      && this.deferredAutoBootstrapStarts.size < DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE
+    ) {
+      this.deferredAutoBootstrapStarts.set(sub.id, { message: payload, queuedAt: Date.now() });
       return 'queued';
     }
     return 'rejected';

@@ -36,28 +36,6 @@ type SubSessionRouteContext = Context<{ Bindings: Env; Variables: { userId: stri
 type SubSessionRow = Awaited<ReturnType<typeof getSubSessionsByServer>>[number];
 
 const autoBootstrapLocks = new Map<string, Promise<unknown>>();
-const AUTO_BOOTSTRAP_PENDING_TTL_MS = 5 * 60 * 1000;
-const rejectedAutoBootstrapStarts = new Map<string, { claimed: boolean; ts: number }>();
-
-function markRejectedAutoBootstrapStart(id: string, claimed: boolean): void {
-  const now = Date.now();
-  if (rejectedAutoBootstrapStarts.size > 500) {
-    for (const [key, entry] of rejectedAutoBootstrapStarts) {
-      if (now - entry.ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) rejectedAutoBootstrapStarts.delete(key);
-    }
-  }
-  rejectedAutoBootstrapStarts.set(id, { claimed, ts: now });
-}
-
-function getRejectedAutoBootstrapEntry(id: string): { claimed: boolean; ts: number } | null {
-  const entry = rejectedAutoBootstrapStarts.get(id);
-  if (!entry) return null;
-  if (Date.now() - entry.ts > AUTO_BOOTSTRAP_PENDING_TTL_MS) {
-    rejectedAutoBootstrapStarts.delete(id);
-    return null;
-  }
-  return entry;
-}
 
 async function withAutoBootstrapLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = autoBootstrapLocks.get(lockKey) ?? Promise.resolve();
@@ -385,14 +363,13 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
         startDisposition: 'queued',
       }, 201);
     }
-    const aborted = c.req.raw?.signal?.aborted === true;
-    markRejectedAutoBootstrapStart(sub.id, !aborted);
-    return c.json({
-      id: sub.id,
-      sessionName,
-      subSession: sub,
-      startDisposition: 'rejected',
-    }, 201);
+    try {
+      await deleteSubSession(c.env.DB, sub.id, serverId);
+    } catch (err) {
+      logger.warn({ serverId, id: sub.id, err }, 'Failed rolling back unstarted auto-bootstrap reservation row');
+    }
+    bridge.clearAutoBootstrapStartState?.(sub.id);
+    return c.json({ error: 'subsession_start_unavailable', retryable: true }, 503);
   };
 
   const canAutoBootstrap = body.auto_bootstrap === true
@@ -416,43 +393,6 @@ subSessionRoutes.post('/:id/sub-sessions', async (c) => {
             reused: true,
             startDisposition: 'queued',
           }, 200);
-        }
-        const rejectedEntry = getRejectedAutoBootstrapEntry(existing.id);
-        if (rejectedEntry) {
-          if (typeof bridge.dispatchAutoBootstrapSubSessionStart === 'function') {
-            try {
-              const retryOutcome = bridge.dispatchAutoBootstrapSubSessionStart({
-                id: existing.id,
-                type: existing.type,
-                shellBin: existing.shell_bin,
-                cwd: existing.cwd,
-                ccSessionId: existing.cc_session_id,
-                parentSession: existing.parent_session,
-              });
-              if (retryOutcome === 'sent' || retryOutcome === 'queued') {
-                rejectedAutoBootstrapStarts.delete(existing.id);
-                return c.json({
-                  id: existing.id,
-                  sessionName: `deck_sub_${existing.id}`,
-                  subSession: existing,
-                  reused: true,
-                  startDisposition: retryOutcome === 'sent' ? 'dispatched' : 'queued',
-                }, 200);
-              }
-            } catch (err) {
-              logger.warn({ serverId, id: existing.id, err }, 'Failed retry dispatch for rejected auto-bootstrap');
-            }
-          }
-          if (!rejectedEntry.claimed) {
-            rejectedEntry.claimed = c.req.raw?.signal?.aborted !== true;
-            return c.json({
-              id: existing.id,
-              sessionName: `deck_sub_${existing.id}`,
-              subSession: existing,
-              reused: true,
-              startDisposition: 'rejected',
-            }, 200);
-          }
         }
         return c.json({
           id: existing.id,
@@ -740,7 +680,6 @@ subSessionRoutes.delete('/:id/sub-sessions/:subId', async (c) => {
   if (role !== 'owner' && role !== 'admin') return c.json({ error: 'forbidden' }, 403);
 
   await deleteSubSession(c.env.DB, subId, serverId);
-  rejectedAutoBootstrapStarts.delete(subId);
   const bridge = WsBridge.get(serverId);
   bridge.clearAutoBootstrapStartState?.(subId);
   bridge.invalidateSessionAgentTypeCache?.(`deck_sub_${subId}`);

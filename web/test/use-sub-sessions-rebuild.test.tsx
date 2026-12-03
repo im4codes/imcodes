@@ -4,7 +4,6 @@
 import { useEffect, useRef } from 'preact/hooks';
 import { render, cleanup, waitFor, act } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { useSubSessions } from '../src/hooks/useSubSessions.js';
 
 const listSubSessions = vi.fn();
@@ -705,7 +704,7 @@ describe('useSubSessions rebuild gating', () => {
       srvAFreshDeferred.resolve({
         id: 'a-201',
         sessionName: 'deck_sub_a-201',
-        startDisposition: 'rejected',
+        startDisposition: 'dispatched',
         subSession: {
           id: 'a-201',
           serverId: 'srvA',
@@ -787,16 +786,12 @@ describe('useSubSessions rebuild gating', () => {
     expect(ws.subSessionStart).not.toHaveBeenCalled();
   });
 
-  it('skips ws.subSessionStart on startDisposition=dispatched/queued/reused, preserves legacy undefined, and recovers startDisposition=rejected across daemon reconnect', async () => {
-    let messageHandler: ((msg: any) => void) | null = null;
+  it('skips ws.subSessionStart on startDisposition=dispatched/queued/reused, preserves legacy undefined, and skips alert on retryable autoBootstrap error', async () => {
     const ws = {
       subSessionRebuildAll: vi.fn(),
       subSessionStart: vi.fn(),
       send: vi.fn(),
-      onMessage: vi.fn((handler: (msg: any) => void) => {
-        messageHandler = handler;
-        return () => { messageHandler = null; };
-      }),
+      onMessage: vi.fn(() => () => {}),
     } as any;
     const otherTabSub = {
       id: 'other-1',
@@ -890,53 +885,20 @@ describe('useSubSessions rebuild gating', () => {
     expect(ws.subSessionStart).not.toHaveBeenCalled();
     expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(1);
 
-    // 4. Bridge rejected queueing (queue full / offline write failure) -> 201 'rejected' attempts start AND registers for daemon.reconnected rebuild recovery
-    const rejectedShell = { ...queuedShell, id: 'sh-rej-1' };
-    createSubSessionMock.mockResolvedValueOnce({
-      id: 'sh-rej-1',
-      sessionName: 'deck_sub_sh-rej-1',
-      startDisposition: 'rejected',
-      subSession: rejectedShell,
-    });
+    // 4. Retryable 503 failure during autoBootstrap returns null without popping modal alert()
+    const alertSpy = vi.spyOn(globalThis, 'alert').mockImplementation(() => {});
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    createSubSessionMock.mockRejectedValueOnce(new Error('subsession_start_unavailable'));
+    let failedAuto: any = 'unset';
     await act(async () => {
-      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
+      failedAuto = await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
     });
-    expect(ws.subSessionStart).toHaveBeenCalledTimes(1);
-    expect(ws.subSessionStart).toHaveBeenCalledWith('sh-rej-1', 'shell', '/bin/bash', undefined, undefined, 'deck_srv1_brain');
+    expect(failedAuto).toBeNull();
+    expect(alertSpy).not.toHaveBeenCalled();
+    alertSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
 
-    // When daemon reconnects before subsession.sync confirms it, subSessionRebuildAll recovers sh-rej-1
-    act(() => {
-      messageHandler?.({ type: DAEMON_MSG.RECONNECTED });
-    });
-    expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(2);
-    expect(ws.subSessionRebuildAll).toHaveBeenLastCalledWith([
-      expect.objectContaining({ id: 'sh-rej-1', type: 'shell', parentSession: 'deck_srv1_brain' }),
-    ]);
-
-    // Subsequent daemon.reconnected does NOT re-send after recovery cleared it
-    act(() => {
-      messageHandler?.({ type: DAEMON_MSG.RECONNECTED });
-    });
-    expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(2);
-
-    // 5. Reused with startDisposition: 'rejected' (when primary caller aborted before delivery) recovers via rebuild_all if already rebuilt
-    const rejectedReused = { ...queuedShell, id: 'sh-rej-reused' };
-    createSubSessionMock.mockResolvedValueOnce({
-      id: 'sh-rej-reused',
-      sessionName: 'deck_sub_sh-rej-reused',
-      reused: true,
-      startDisposition: 'rejected',
-      subSession: rejectedReused,
-    });
-    await act(async () => {
-      await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
-    });
-    expect(ws.subSessionRebuildAll).toHaveBeenCalledTimes(3);
-    expect(ws.subSessionRebuildAll).toHaveBeenLastCalledWith([
-      expect.objectContaining({ id: 'sh-rej-reused', type: 'shell' }),
-    ]);
-
-    // 6. Older server omitting startDisposition still uses legacy ws.subSessionStart
+    // 5. Older server omitting startDisposition on 201 still uses legacy ws.subSessionStart
     createSubSessionMock.mockResolvedValueOnce({
       id: 'sh-legacy',
       sessionName: 'deck_sub_sh-legacy',
@@ -945,7 +907,7 @@ describe('useSubSessions rebuild gating', () => {
     await act(async () => {
       await state.create('shell', '/bin/bash', undefined, undefined, { autoBootstrap: true });
     });
-    expect(ws.subSessionStart).toHaveBeenCalledTimes(2);
+    expect(ws.subSessionStart).toHaveBeenCalledTimes(1);
     expect(ws.subSessionStart).toHaveBeenLastCalledWith('sh-legacy', 'shell', '/bin/bash', undefined, undefined, 'deck_srv1_brain');
   });
 });

@@ -12,8 +12,11 @@ vi.mock('../src/routes/push.js', () => ({
   dispatchPush: vi.fn(),
 }));
 
-import { WsBridge, DAEMON_QUEUE_MAX_SIZE } from '../src/ws/bridge.js';
-import { DAEMON_MSG } from '../../shared/daemon-events.js';
+import {
+  WsBridge,
+  DAEMON_QUEUE_MAX_SIZE,
+  DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE,
+} from '../src/ws/bridge.js';
 
 class MockWs extends EventEmitter {
   sent: Array<string | Buffer> = [];
@@ -54,11 +57,18 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     vi.restoreAllMocks();
   });
 
-  function createDb(subRows: Map<string, { id: string; closed_at: number | null } | null>) {
+  function createDb(
+    subRows: Map<string, { id: string; closed_at: number | null } | null>,
+    onSubLookup?: (id: string) => Promise<{ id: string; closed_at: number | null } | null> | undefined,
+  ) {
     return {
       queryOne: async (sql: string, params: unknown[] = []) => {
         if (sql.includes('FROM sub_sessions WHERE')) {
           const id = String(params[0] ?? '');
+          if (onSubLookup) {
+            const custom = await onSubLookup(id);
+            if (custom !== undefined) return custom;
+          }
           return subRows.get(id) ?? null;
         }
         return {
@@ -73,7 +83,7 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
       query: async () => [],
       execute: async () => ({ changes: 1 }),
       exec: async () => {},
-      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(createDb(subRows)),
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(createDb(subRows, onSubLookup)),
       close: () => {},
     };
   }
@@ -88,7 +98,6 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     bridge.handleBrowserConnection(browserWs as never, 'u1', db as never);
     await flushAsync();
 
-    // First auto-bootstrap (201) while daemon is disconnected -> queued once
     expect(bridge.dispatchAutoBootstrapSubSessionStart({
       id: 'subopen1',
       type: 'shell',
@@ -97,7 +106,6 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     })).toBe('queued');
     expect(bridge.hasQueuedAutoBootstrapStart('subopen1')).toBe(true);
 
-    // Concurrent/reused auto-bootstrap attempt for same ID -> still queued once, no duplicate
     expect(bridge.dispatchAutoBootstrapSubSessionStart({
       id: 'subopen1',
       type: 'shell',
@@ -105,7 +113,6 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
       parentSession: 'deck_proj_brain',
     })).toBe('queued');
 
-    // Even a stray/legacy browser subsession.start for that ID must not enqueue a duplicate
     expect(bridge.sendToDaemon(JSON.stringify({
       type: 'subsession.start',
       id: 'subopen1',
@@ -114,7 +121,6 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
       parentSession: 'deck_proj_brain',
     }))).toBe(true);
 
-    // Daemon connects and authenticates -> receives exactly ONE subsession.start frame
     const daemonWs = new MockWs();
     bridge.handleDaemonConnection(daemonWs as never, db as never, {} as never);
     daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
@@ -134,26 +140,28 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     expect(bridge.hasQueuedAutoBootstrapStart('subopen1')).toBe(false);
   });
 
-  it('drops queued auto-bootstrap replay on daemon reconnect if sub-session was closed or deleted while offline', async () => {
+  it('drops queued auto-bootstrap replay on daemon reconnect when deleted via route cleanup, closed, or missing in DB', async () => {
     const subRows = new Map<string, { id: string; closed_at: number | null } | null>([
       ['subclosed', { id: 'subclosed', closed_at: Date.now() - 500 }],
       ['subdeleted', null],
+      // Even if a stale DB snapshot still appears open, route cleanup clearAutoBootstrapStartState must cancel it permanently
+      ['subdelroute', { id: 'subdelroute', closed_at: null }],
     ]);
     const db = createDb(subRows);
     const bridge = WsBridge.get(serverId);
 
-    expect(bridge.dispatchAutoBootstrapSubSessionStart({
-      id: 'subclosed',
-      type: 'shell',
-      shellBin: '/bin/bash',
-      parentSession: 'deck_proj_brain',
-    })).toBe('queued');
-    expect(bridge.dispatchAutoBootstrapSubSessionStart({
-      id: 'subdeleted',
-      type: 'shell',
-      shellBin: '/bin/bash',
-      parentSession: 'deck_proj_brain',
-    })).toBe('queued');
+    for (const id of ['subclosed', 'subdeleted', 'subdelroute']) {
+      expect(bridge.dispatchAutoBootstrapSubSessionStart({
+        id,
+        type: 'shell',
+        shellBin: '/bin/bash',
+        parentSession: 'deck_proj_brain',
+      })).toBe('queued');
+    }
+
+    // Production DELETE route cleanup cancels queued item directly
+    bridge.clearAutoBootstrapStartState('subdelroute');
+    expect(bridge.hasQueuedAutoBootstrapStart('subdelroute')).toBe(false);
 
     const daemonWs = new MockWs();
     bridge.handleDaemonConnection(daemonWs as never, db as never, {} as never);
@@ -166,49 +174,111 @@ describe('WsBridge auto-bootstrap start queue & reconnect semantics', () => {
     expect(startFrames).toHaveLength(0);
     expect(bridge.hasQueuedAutoBootstrapStart('subclosed')).toBe(false);
     expect(bridge.hasQueuedAutoBootstrapStart('subdeleted')).toBe(false);
+    expect(bridge.hasQueuedAutoBootstrapStart('subdelroute')).toBe(false);
   });
 
-  it('returns rejected when daemon queue is full so client/retry recovers cleanly once daemon reconnects', async () => {
+  it('fails closed when DB verification throws on daemon reconnect and replays once on retry after DB recovers', async () => {
     const subRows = new Map<string, { id: string; closed_at: number | null } | null>([
-      ['subrej1', { id: 'subrej1', closed_at: null }],
+      ['subretry1', { id: 'subretry1', closed_at: null }],
     ]);
-    const db = createDb(subRows);
+    let lookupAttempts = 0;
+    const db = createDb(subRows, async (id) => {
+      if (id === 'subretry1') {
+        lookupAttempts += 1;
+        if (lookupAttempts === 1) {
+          throw new Error('transient_pg_error');
+        }
+      }
+      return undefined;
+    });
     const bridge = WsBridge.get(serverId);
-    const browserWs = new MockWs();
-    bridge.handleBrowserConnection(browserWs as never, 'u1', db as never);
-    await flushAsync();
-
-    for (let i = 0; i < DAEMON_QUEUE_MAX_SIZE; i += 1) {
-      expect(bridge.sendToDaemon(JSON.stringify({ type: 'session.ping', seq: i }))).toBe(false);
-    }
 
     expect(bridge.dispatchAutoBootstrapSubSessionStart({
-      id: 'subrej1',
+      id: 'subretry1',
       type: 'shell',
       shellBin: '/bin/bash',
       parentSession: 'deck_proj_brain',
-    })).toBe('rejected');
-    expect(bridge.hasQueuedAutoBootstrapStart('subrej1')).toBe(false);
+    })).toBe('queued');
 
-    // Daemon connects -> queue drains and broadcasts daemon.reconnected to browser
     const daemonWs = new MockWs();
     bridge.handleDaemonConnection(daemonWs as never, db as never, {} as never);
     daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
     await flushAsync();
 
-    const browserMsgs = browserWs.sent.map((raw) => JSON.parse(String(raw)));
-    expect(browserMsgs.some((m) => m.type === DAEMON_MSG.RECONNECTED)).toBe(true);
+    // Immediately after reconnect, transient DB failure must NOT release unverified start frame
+    expect(lookupAttempts).toBe(1);
+    expect(daemonWs.sent.map((raw) => JSON.parse(String(raw))).filter((m) => m.type === 'subsession.start')).toHaveLength(0);
 
-    // Now either browser rebuild recovery OR server retry succeeds once without duplicates
+    // Retry timer fires after ~250ms, DB lookup succeeds -> exactly 1 verified start frame sent
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await flushAsync();
+
+    expect(lookupAttempts).toBe(2);
+    const startFrames = daemonWs.sent
+      .map((raw) => JSON.parse(String(raw)))
+      .filter((msg) => msg.type === 'subsession.start' && msg.id === 'subretry1');
+    expect(startFrames).toHaveLength(1);
+  });
+
+  it('recovers deferred auto-bootstrap after full generic queue drains when initial browser vanished before reconnect, and rejects only past deferred cap', async () => {
+    const subRows = new Map<string, { id: string; closed_at: number | null } | null>([
+      ['subfull1', { id: 'subfull1', closed_at: null }],
+    ]);
+    const db = createDb(subRows);
+    const bridge = WsBridge.get(serverId);
+    const browserWs1 = new MockWs();
+    const browserWs2 = new MockWs();
+    bridge.handleBrowserConnection(browserWs1 as never, 'u1', db as never);
+    bridge.handleBrowserConnection(browserWs2 as never, 'u1', db as never);
+    await flushAsync();
+
+    // Saturate generic queue to MAX_QUEUE_SIZE
+    for (let i = 0; i < DAEMON_QUEUE_MAX_SIZE; i += 1) {
+      expect(bridge.sendToDaemon(JSON.stringify({ type: 'session.ping', seq: i }))).toBe(false);
+    }
+
+    // Concurrent requests from page 1 & page 2 both succeed via server-owned deferred queue, then page 1 disconnects
     expect(bridge.dispatchAutoBootstrapSubSessionStart({
-      id: 'subrej1',
+      id: 'subfull1',
       type: 'shell',
       shellBin: '/bin/bash',
       parentSession: 'deck_proj_brain',
-    })).toBe('sent');
-    const startFrames = daemonWs.sent
-      .map((raw) => JSON.parse(String(raw)))
-      .filter((msg) => msg.type === 'subsession.start' && msg.id === 'subrej1');
+    })).toBe('queued');
+    expect(bridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subfull1',
+      type: 'shell',
+      shellBin: '/bin/bash',
+      parentSession: 'deck_proj_brain',
+    })).toBe('queued');
+    browserWs1.close();
+    await flushAsync();
+
+    // Also verify true rejection when even deferred capacity is exhausted or disallowed
+    for (let i = 1; i < DAEMON_DEFERRED_AUTO_BOOTSTRAP_MAX_SIZE; i += 1) {
+      const id = `subcap_${i}`;
+      subRows.set(id, { id, closed_at: Date.now() - 100 }); // closed, so reconnect skips without starting
+      expect(bridge.dispatchAutoBootstrapSubSessionStart({
+        id,
+        type: 'shell',
+        parentSession: 'deck_proj_brain',
+      })).toBe('queued');
+    }
+    expect(bridge.dispatchAutoBootstrapSubSessionStart({
+      id: 'subovercap',
+      type: 'shell',
+      parentSession: 'deck_proj_brain',
+    })).toBe('rejected');
+
+    // Daemon reconnects without any client re-POST -> drains 100 generic pings, then sends 1 start frame for open subfull1
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, db as never, {} as never);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'secret-token' }));
+    await flushAsync();
+
+    const sentMsgs = daemonWs.sent.map((raw) => JSON.parse(String(raw)));
+    expect(sentMsgs.filter((m) => m.type === 'session.ping')).toHaveLength(DAEMON_QUEUE_MAX_SIZE);
+    const startFrames = sentMsgs.filter((m) => m.type === 'subsession.start');
     expect(startFrames).toHaveLength(1);
+    expect(startFrames[0]).toMatchObject({ type: 'subsession.start', id: 'subfull1' });
   });
 });

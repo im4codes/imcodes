@@ -2345,7 +2345,7 @@ export async function listSubSessions(serverId: string): Promise<SubSessionData[
   }));
 }
 
-export type AutoBootstrapStartDisposition = 'dispatched' | 'queued' | 'rejected' | 'reused';
+export type AutoBootstrapStartDisposition = 'dispatched' | 'queued' | 'reused';
 
 export async function createSubSession(
   serverId: string,

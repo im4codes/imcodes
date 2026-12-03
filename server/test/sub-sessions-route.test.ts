@@ -30,7 +30,7 @@ vi.mock('../src/db/queries.js', () => ({
   getSubSessionById: vi.fn(),
   createSubSession: (...args: unknown[]) => createSubSessionMock(...args),
   updateSubSession: (...args: unknown[]) => updateSubSessionMock(...args),
-  deleteSubSession: vi.fn(),
+  deleteSubSession: vi.fn(async () => {}),
   reorderSubSessions: vi.fn(),
 }));
 
@@ -542,13 +542,17 @@ describe('sub-session routes', () => {
     expect(dbRows).toHaveLength(1);
   });
 
-  it('POST /sub-sessions with auto_bootstrap=true assigns rejected recovery ownership to only one caller when bridge rejects', async () => {
-    const { getSubSessionsByServer } = await import('../src/db/queries.js');
+  it('POST /sub-sessions with auto_bootstrap=true rolls back reserved row and returns retryable 503 when bridge rejects so later retry succeeds cleanly', async () => {
+    const { getSubSessionsByServer, deleteSubSession } = await import('../src/db/queries.js');
     const dbRows: any[] = [];
     vi.mocked(getSubSessionsByServer).mockImplementation(async () => [...dbRows]);
+    vi.mocked(deleteSubSession).mockImplementation(async (_db, id) => {
+      const idx = dbRows.findIndex((r) => r.id === id);
+      if (idx !== -1) dbRows.splice(idx, 1);
+    });
     sendToDaemonMock.mockReturnValue(false);
     createSubSessionMock.mockImplementation(async (_db, id, serverId, type, shellBin, cwd, label, ccId, gemId, parentSession) => {
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      await new Promise((resolve) => setTimeout(resolve, 15));
       const row = {
         id,
         server_id: serverId,
@@ -602,15 +606,29 @@ describe('sub-session routes', () => {
       }),
     ]);
 
-    const body1 = await res1.json() as any;
-    const body2 = await res2.json() as any;
-    expect(createSubSessionMock).toHaveBeenCalledTimes(1);
-    expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
-    expect([res1.status, res2.status].sort()).toEqual([200, 201]);
-    expect(body1.id).toBe(body2.id);
-    expect(body1.startDisposition).toBe('rejected');
-    expect(body2.startDisposition).toBe('reused');
-    expect(body2.reused).toBe(true);
+    expect(res1.status).toBe(503);
+    expect(res2.status).toBe(503);
+    await expect(res1.json()).resolves.toEqual({ error: 'subsession_start_unavailable', retryable: true });
+    expect(deleteSubSession).toHaveBeenCalledTimes(2);
+    expect(dbRows).toHaveLength(0);
+
+    // Once bridge accepts delivery, retry creates cleanly without any orphan row blocking
+    sendToDaemonMock.mockReturnValueOnce(true);
+    const retryRes = await app.request('/api/server/srv1/sub-sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'shell',
+        shellBin: '/bin/bash',
+        label: 'Sh1',
+        parent_session: 'deck_pending_brain',
+        auto_bootstrap: true,
+      }),
+    });
+    expect(retryRes.status).toBe(201);
+    const retryBody = await retryRes.json() as any;
+    expect(retryBody.startDisposition).toBe('dispatched');
+    expect(dbRows).toHaveLength(1);
   });
 
   it('POST /sub-sessions with auto_bootstrap=true returns existing open non-shell or nested sub-session without creating a shell, while closed rows do not block', async () => {
@@ -654,6 +672,7 @@ describe('sub-session routes', () => {
     expect(createSubSessionMock).not.toHaveBeenCalled();
 
     // Closed-only history allows bootstrap creation
+    sendToDaemonMock.mockReturnValueOnce(true);
     vi.mocked(getSubSessionsByServer).mockResolvedValueOnce([
       {
         id: 'closed11',
