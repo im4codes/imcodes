@@ -22,16 +22,21 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Handles interactive notification actions (Quick Approve Recommended and Direct Reply)
@@ -68,7 +73,7 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
     static final Object AUTH_STATE_LOCK = new Object();
     private static final AtomicLong AUTH_GENERATION = new AtomicLong(1);
-    private static final Set<HttpURLConnection> ACTIVE_CONNECTIONS = new HashSet<>();
+    private static final Set<CancelableRequestHandle> ACTIVE_REQUESTS = new HashSet<>();
 
     interface ConnectionOpener {
         HttpURLConnection open(String endpoint) throws IOException;
@@ -79,10 +84,152 @@ public class NotificationActionReceiver extends BroadcastReceiver {
         PushReplyAuthPlugin.Credentials load();
     }
 
-    static final class InvalidationResult {
-        final HttpURLConnection[] snapshot;
+    /**
+     * Request-scoped cancelable handle registered under {@link #AUTH_STATE_LOCK} BEFORE any
+     * socket or stream I/O begins. Permanent cancellation survives pre-connect races where
+     * Android {@code HttpURLConnection.disconnect()} alone would be a no-op.
+     */
+    static final class CancelableRequestHandle {
+        final long capturedGeneration;
+        private final AtomicBoolean cancelled = new AtomicBoolean(false);
+        @Nullable
+        private volatile HttpURLConnection connection;
+        @Nullable
+        private volatile Socket activeSocket;
+        @Nullable
+        private volatile Thread executionThread;
 
-        InvalidationResult(HttpURLConnection[] snapshot) {
+        CancelableRequestHandle(long capturedGeneration) {
+            this.capturedGeneration = capturedGeneration;
+        }
+
+        void bindExecutionThread(@Nullable Thread thread) {
+            this.executionThread = thread;
+        }
+
+        void attachConnection(@Nullable HttpURLConnection conn) {
+            this.connection = conn;
+        }
+
+        void attachSocket(@Nullable Socket socket) {
+            this.activeSocket = socket;
+            if (isCancelled() && socket != null) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // ignore
+                }
+            }
+        }
+
+        void cancelPermanently() {
+            cancelled.set(true);
+            HttpURLConnection conn = this.connection;
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (RuntimeException ignored) {
+                    // ignore
+                }
+            }
+            Socket socket = this.activeSocket;
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (IOException | RuntimeException ignored) {
+                    // ignore
+                }
+            }
+            Thread t = this.executionThread;
+            if (t != null) {
+                t.interrupt();
+            }
+        }
+
+        boolean isCancelled() {
+            return cancelled.get() || currentAuthGeneration() != capturedGeneration;
+        }
+    }
+
+    private static final class CancelableSSLSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        private final CancelableRequestHandle handle;
+
+        CancelableSSLSocketFactory(SSLSocketFactory delegate, CancelableRequestHandle handle) {
+            this.delegate = delegate;
+            this.handle = handle;
+        }
+
+        private Socket checkAndTrack(Socket socket) throws IOException {
+            if (handle.isCancelled()) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                    // ignore
+                }
+                throw new IOException("ask-answer request cancelled");
+            }
+            handle.attachSocket(socket);
+            return socket;
+        }
+
+        private void assertNotCancelledBeforeSocket() throws IOException {
+            if (handle.isCancelled()) {
+                throw new IOException("ask-answer request cancelled before socket connect");
+            }
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            assertNotCancelledBeforeSocket();
+            return checkAndTrack(delegate.createSocket());
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            assertNotCancelledBeforeSocket();
+            return checkAndTrack(delegate.createSocket(s, host, port, autoClose));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            assertNotCancelledBeforeSocket();
+            return checkAndTrack(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            assertNotCancelledBeforeSocket();
+            return checkAndTrack(delegate.createSocket(host, port, localHost, localPort));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress host, int port) throws IOException {
+            assertNotCancelledBeforeSocket();
+            return checkAndTrack(delegate.createSocket(host, port));
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+            assertNotCancelledBeforeSocket();
+            return checkAndTrack(delegate.createSocket(address, port, localAddress, localPort));
+        }
+    }
+
+    static final class InvalidationResult {
+        final CancelableRequestHandle[] snapshot;
+
+        InvalidationResult(CancelableRequestHandle[] snapshot) {
             this.snapshot = snapshot;
         }
     }
@@ -257,15 +404,19 @@ public class NotificationActionReceiver extends BroadcastReceiver {
 
     static int activeConnectionCountForTesting() {
         synchronized (AUTH_STATE_LOCK) {
-            return ACTIVE_CONNECTIONS.size();
+            return ACTIVE_REQUESTS.size();
         }
     }
 
     /** Caller must hold {@link #AUTH_STATE_LOCK}. */
     static InvalidationResult invalidateActiveAccountStateLocked() {
         AUTH_GENERATION.incrementAndGet();
-        HttpURLConnection[] snapshot = ACTIVE_CONNECTIONS.toArray(new HttpURLConnection[0]);
-        ACTIVE_CONNECTIONS.clear();
+        CancelableRequestHandle[] snapshot = ACTIVE_REQUESTS.toArray(new CancelableRequestHandle[0]);
+        for (CancelableRequestHandle handle : snapshot) {
+            // Mark cancelled inside the lock before releasing it so no worker can enter I/O.
+            handle.cancelled.set(true);
+        }
+        ACTIVE_REQUESTS.clear();
         return new InvalidationResult(snapshot);
     }
 
@@ -273,12 +424,8 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             @Nullable Context context,
             InvalidationResult result,
             boolean clearDeliveredNotifications) {
-        for (HttpURLConnection conn : result.snapshot) {
-            try {
-                conn.disconnect();
-            } catch (RuntimeException ignored) {
-                // ignore
-            }
+        for (CancelableRequestHandle handle : result.snapshot) {
+            handle.cancelPermanently();
         }
         if (clearDeliveredNotifications && context != null) {
             NotificationManager manager = context.getSystemService(NotificationManager.class);
@@ -301,17 +448,12 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     }
 
     @Nullable
-    static HttpURLConnection openRegisteredConnectionIfCurrent(
+    static CancelableRequestHandle registerRequestIfCurrent(
             long capturedGeneration,
             @Nullable String notifUserId,
             @Nullable String notifServerOrigin,
             @Nullable String replyAuth,
-            @Nullable String endpoint,
-            CredentialsProvider credsProvider,
-            ConnectionOpener opener) throws IOException {
-        if (endpoint == null) {
-            return null;
-        }
+            CredentialsProvider credsProvider) {
         synchronized (AUTH_STATE_LOCK) {
             if (AUTH_GENERATION.get() != capturedGeneration) {
                 return null;
@@ -320,20 +462,20 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             if (!isNotificationBindingAllowed(notifUserId, notifServerOrigin, replyAuth, latestCreds)) {
                 return null;
             }
-            HttpURLConnection conn = opener.open(endpoint);
-            if (conn != null) {
-                ACTIVE_CONNECTIONS.add(conn);
-            }
-            return conn;
+            CancelableRequestHandle handle = new CancelableRequestHandle(capturedGeneration);
+            handle.bindExecutionThread(Thread.currentThread());
+            ACTIVE_REQUESTS.add(handle);
+            return handle;
         }
     }
 
-    static void unregisterConnection(@Nullable HttpURLConnection conn) {
-        if (conn == null) {
+    static void unregisterRequest(@Nullable CancelableRequestHandle handle) {
+        if (handle == null) {
             return;
         }
+        handle.bindExecutionThread(null);
         synchronized (AUTH_STATE_LOCK) {
-            ACTIVE_CONNECTIONS.remove(conn);
+            ACTIVE_REQUESTS.remove(handle);
         }
     }
 
@@ -480,19 +622,23 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                         creds.userId,
                         activeOrigin,
                         replyAuth);
-                HttpURLConnection conn = openRegisteredConnectionIfCurrent(
+                CancelableRequestHandle handle = registerRequestIfCurrent(
                         capturedGeneration,
                         notifUserId,
                         notifServerOrigin,
                         replyAuth,
-                        endpoint,
-                        () -> PushReplyAuthPlugin.loadSavedAuthLocked(appContext),
-                        (urlStr) -> (HttpURLConnection) new URL(urlStr).openConnection());
-                if (conn == null) {
+                        () -> PushReplyAuthPlugin.loadSavedAuthLocked(appContext));
+                if (handle == null) {
                     return;
                 }
-                PostResult result = postAskAnswer(conn, creds.apiKey, creds.userId, body);
-                if (currentAuthGeneration() != capturedGeneration) {
+                PostResult result = executeRegisteredAskAnswer(
+                        handle,
+                        endpoint,
+                        creds.apiKey,
+                        creds.userId,
+                        body,
+                        (urlStr) -> (HttpURLConnection) new URL(urlStr).openConnection());
+                if (currentAuthGeneration() != capturedGeneration || result == null) {
                     return;
                 }
                 if (result.confirmedOk) {
@@ -512,35 +658,68 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     showErrorNotification(appContext, notificationId, title, serverId, session);
                 }
             } finally {
+                Thread.interrupted();
                 pendingResult.finish();
             }
         });
     }
 
-    private static PostResult postAskAnswer(
-            HttpURLConnection conn,
+    @Nullable
+    static PostResult executeRegisteredAskAnswer(
+            CancelableRequestHandle handle,
+            String endpoint,
             String apiKey,
             String expectedUserId,
-            String jsonBody) throws IOException {
-        conn.setRequestMethod("POST");
-        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        conn.setReadTimeout(READ_TIMEOUT_MS);
-        conn.setDoOutput(true);
-        conn.setRequestProperty("Authorization", "Bearer " + apiKey);
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        conn.setRequestProperty("x-imcodes-expected-user-id", expectedUserId);
-        byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
-        conn.setFixedLengthStreamingMode(bytes.length);
+            String jsonBody,
+            ConnectionOpener opener) throws IOException {
+        HttpURLConnection conn = null;
         try {
+            synchronized (AUTH_STATE_LOCK) {
+                if (handle.isCancelled()) {
+                    return null;
+                }
+                conn = opener.open(endpoint);
+                if (conn == null) {
+                    return null;
+                }
+                handle.attachConnection(conn);
+            }
+            if (conn instanceof HttpsURLConnection) {
+                HttpsURLConnection httpsConn = (HttpsURLConnection) conn;
+                SSLSocketFactory baseFactory = httpsConn.getSSLSocketFactory();
+                if (baseFactory != null) {
+                    httpsConn.setSSLSocketFactory(new CancelableSSLSocketFactory(baseFactory, handle));
+                }
+            }
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("x-imcodes-expected-user-id", expectedUserId);
+            byte[] bytes = jsonBody.getBytes(StandardCharsets.UTF_8);
+            conn.setFixedLengthStreamingMode(bytes.length);
+            if (handle.isCancelled()) {
+                return null;
+            }
             try (OutputStream os = conn.getOutputStream()) {
+                if (handle.isCancelled()) {
+                    return null;
+                }
                 os.write(bytes);
+            }
+            if (handle.isCancelled()) {
+                return null;
             }
             int status = conn.getResponseCode();
             String body = readBoundedBody(status >= 200 && status < 400 ? conn.getInputStream() : conn.getErrorStream());
             return new PostResult(status, isConfirmedAcceptedResponse(status, body));
         } finally {
-            unregisterConnection(conn);
-            conn.disconnect();
+            unregisterRequest(handle);
+            if (conn != null) {
+                conn.disconnect();
+            }
         }
     }
 

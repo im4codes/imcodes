@@ -880,7 +880,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _appendedTurnOrigins: {
     dispatchId: number | null;
     turn: unknown;
-    entries: Array<Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>>;
+    entries: Array<
+      Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>
+      & { _inPlaceToken?: symbol }
+    >;
   } | null = null;
   /** Last single-message turn that reached provider completion. Consumed by
    * the authoritative idle projection; never inferred from timeline order. */
@@ -1902,6 +1905,74 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
 
   /**
+   * Pre-bind an out-of-band in-place `ask.answer` into the currently active turn's
+   * origin/authority state (weakest-sender rule) BEFORE issuing the provider call.
+   * Returns a turn-pinned settlement handle, or `null` when no active turn exists.
+   * Neither `commit()` nor `rollback()` can mutate a later replacement turn.
+   */
+  beginInPlaceAnswerOrigin(
+    entry: Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>,
+  ): { commit: () => void; rollback: () => void } | null {
+    if (this._activeDispatchId === null && this._activeTurn === null) {
+      return null;
+    }
+    const boundDispatchId = this._activeDispatchId;
+    const boundTurn = this._activeTurn;
+    const token = Symbol('in-place-origin');
+    const isSameBoundTurn = (): boolean => (
+      boundDispatchId !== null
+        ? this._activeDispatchId === boundDispatchId
+        : this._activeDispatchId === null && this._activeTurn === boundTurn
+    );
+    const appended = this._appendedTurnOrigins;
+    const sameTurn = appended !== null && (
+      appended.dispatchId !== null
+        ? appended.dispatchId === boundDispatchId
+        : appended.turn !== null && appended.turn === boundTurn
+    );
+    const kept = sameTurn ? appended.entries : [];
+    this._appendedTurnOrigins = {
+      dispatchId: boundDispatchId,
+      turn: boundTurn,
+      entries: [
+        ...kept,
+        {
+          ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
+          ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
+          ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
+          ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
+          _inPlaceToken: token,
+        },
+      ],
+    };
+    this.notifyTurnAdmitted();
+
+    let settled = false;
+    return {
+      commit: () => {
+        settled = true;
+      },
+      rollback: () => {
+        if (settled) return;
+        settled = true;
+        if (!isSameBoundTurn()) return;
+        const current = this._appendedTurnOrigins;
+        if (!current) return;
+        const matchesCurrent = current.dispatchId !== null
+          ? current.dispatchId === boundDispatchId
+          : current.turn === boundTurn;
+        if (!matchesCurrent) return;
+        this._appendedTurnOrigins = {
+          dispatchId: current.dispatchId,
+          turn: current.turn,
+          entries: current.entries.filter((e) => e._inPlaceToken !== token),
+        };
+        this.notifyTurnAdmitted();
+      },
+    };
+  }
+
+  /**
    * Bind an out-of-band in-place `ask.answer` into the currently active turn's
    * origin/authority state (weakest-sender rule), so a shared participant's
    * answer immediately downgrades an owner-started paused turn and enforces
@@ -1910,6 +1981,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   recordInPlaceAnswerOrigin(
     entry: Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>,
   ): void {
+    if (this.beginInPlaceAnswerOrigin(entry)) return;
     const appended = this._appendedTurnOrigins;
     const sameTurn = appended !== null && (
       appended.dispatchId !== null

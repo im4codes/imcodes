@@ -13,6 +13,8 @@
  * process.
  */
 
+import { createHash } from 'node:crypto';
+
 export interface AskAnswerOutcome {
   status: 'accepted' | 'error';
   error?: string;
@@ -20,15 +22,32 @@ export interface AskAnswerOutcome {
 }
 
 const MAX_TRACKED = 512;
-const PENDING = 'pending' as const;
+
+interface TrackedCommandEntry {
+  state: 'pending' | 'done';
+  fingerprint: string;
+  outcome?: AskAnswerOutcome;
+}
 
 export type AskAnswerBegin =
   | { state: 'new' }
   | { state: 'pending' }
+  | { state: 'conflict' }
   | { state: 'done'; outcome: AskAnswerOutcome };
 
+export function computeAskAnswerFingerprint(input: {
+  sessionName: string;
+  toolUseId?: string;
+  actorKey: string;
+  answer: string;
+}): string {
+  return createHash('sha256')
+    .update(`${input.sessionName}\u0000${input.toolUseId ?? ''}\u0000${input.actorKey}\u0000${input.answer}`)
+    .digest('hex');
+}
+
 export class AskAnswerLedger {
-  private readonly outcomes = new Map<string, AskAnswerOutcome | typeof PENDING>();
+  private readonly outcomes = new Map<string, TrackedCommandEntry>();
   private readonly answered = new Map<string, string>();
   private readonly latestQuestionBySession = new Map<string, string>();
 
@@ -37,23 +56,30 @@ export class AskAnswerLedger {
   }
 
   /**
-   * Register a command. `new` means this process has not seen the id; the
-   * caller must then `settle` it. `pending` = still being delivered (a bridge
-   * redispatch must wait for the ack that is coming); `done` = replay `outcome`.
+   * Register a command bound to its request `fingerprint` (session + question + actor + answer).
+   * - `new`: first sighting; caller must later `settle`.
+   * - `conflict`: `commandId` already exists (pending or done) with a different fingerprint.
+   * - `pending`: exact-match command still in flight; ack is coming.
+   * - `done`: exact-match command already settled; caller may replay `outcome`.
    */
-  begin(commandId: string): AskAnswerBegin {
+  begin(commandId: string, fingerprint = ''): AskAnswerBegin {
     const known = this.outcomes.get(commandId);
     if (known === undefined) {
-      this.outcomes.set(commandId, PENDING);
+      this.outcomes.set(commandId, { state: 'pending', fingerprint });
       evictOldest(this.outcomes);
       return { state: 'new' };
     }
-    return known === PENDING ? { state: 'pending' } : { state: 'done', outcome: known };
+    if (known.fingerprint !== fingerprint) {
+      return { state: 'conflict' };
+    }
+    return known.state === 'pending'
+      ? { state: 'pending' }
+      : { state: 'done', outcome: known.outcome! };
   }
 
   /**
    * Claim the question for this command. Returns false when a DIFFERENT command
-   * already holds it (accepted or still being delivered).
+   * already holds it (accepted, in-flight, or unconfirmed).
    */
   claimQuestion(sessionName: string, toolUseId: string, commandId: string): boolean {
     const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
@@ -64,13 +90,31 @@ export class AskAnswerLedger {
     return true;
   }
 
-  /** Record the final outcome; a failed delivery releases the question claim. */
-  settle(commandId: string, sessionName: string, toolUseId: string | undefined, outcome: AskAnswerOutcome): void {
-    this.outcomes.set(commandId, outcome);
+  /** Release a held question claim after explicit confirmed delivery failure. */
+  releaseQuestionClaim(sessionName: string, toolUseId: string, commandId: string): void {
+    const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
+    if (this.answered.get(key) === commandId) {
+      this.answered.delete(key);
+    }
+  }
+
+  /** Record the final outcome; release the question claim unless delivery is accepted or held as unconfirmed. */
+  settle(
+    commandId: string,
+    sessionName: string,
+    toolUseId: string | undefined,
+    outcome: AskAnswerOutcome,
+    opts?: { preserveClaim?: boolean },
+  ): void {
+    const prev = this.outcomes.get(commandId);
+    this.outcomes.set(commandId, {
+      state: 'done',
+      fingerprint: prev?.fingerprint ?? '',
+      outcome,
+    });
     evictOldest(this.outcomes);
-    if (outcome.status !== 'accepted' && toolUseId) {
-      const key = AskAnswerLedger.questionKey(sessionName, toolUseId);
-      if (this.answered.get(key) === commandId) this.answered.delete(key);
+    if (outcome.status !== 'accepted' && !opts?.preserveClaim && toolUseId) {
+      this.releaseQuestionClaim(sessionName, toolUseId, commandId);
     }
   }
 

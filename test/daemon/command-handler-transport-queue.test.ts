@@ -1563,7 +1563,15 @@ describe('handleWebCommand transport queue behavior', () => {
       }, serverLink as any);
       await flushAsync();
 
-      expect(resolvePendingQuestionAsync).toHaveBeenCalledWith('deck_transport_brain', 'Approve', 'toolu_oc_1');
+      expect(resolvePendingQuestionAsync).toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'Approve',
+        'toolu_oc_1',
+        expect.objectContaining({
+          onBeforeSubmit: expect.any(Function),
+          onLateSettled: expect.any(Function),
+        }),
+      );
       expect(send).not.toHaveBeenCalled();
       expect(ackCalls('ans-oc-fail-1')).toEqual([expect.objectContaining({
         commandId: 'ans-oc-fail-1',
@@ -1572,6 +1580,153 @@ describe('handleWebCommand transport queue behavior', () => {
         error: ASK_ANSWER_ACK_ERRORS.DELIVERY_FAILED,
       })]);
       expect(userMessageEmits()).toEqual([]);
+    });
+
+    it('settled commandId replays exact match but rejects changed question, session, actor, or answer with COMMAND_ID_CONFLICT', async () => {
+      const answerPendingQuestion = vi.fn(() => true);
+      getProviderMock.mockReturnValue({ id: 'mock-provider', answerPendingQuestion });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option A',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-settled-1')).toHaveLength(1);
+      expect(ackCalls('ans-settled-1')[0]).toMatchObject({ status: 'accepted', session: 'deck_transport_brain' });
+
+      // Exact same commandId + session + question + actor + answer replays accepted without re-delivering
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option A',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(answerPendingQuestion).toHaveBeenCalledTimes(1);
+      expect(ackCalls('ans-settled-1')).toHaveLength(2);
+      expect(ackCalls('ans-settled-1')[1]).toMatchObject({ status: 'accepted', session: 'deck_transport_brain' });
+
+      // Reuse settled commandId for different question / answer / session / actor -> COMMAND_ID_CONFLICT
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Option B',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_2',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-settled-1')).toHaveLength(3);
+      expect(ackCalls('ans-settled-1')[2]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT,
+      });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'other_session',
+        answer: 'Option A',
+        commandId: 'ans-settled-1',
+        toolUseId: 'toolu_s_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-settled-1')[3]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT,
+        session: 'other_session',
+      });
+    });
+
+    it('holds question claim on OpenCode unconfirmed timeout until late rejection and pre-binds participant authority before submit', async () => {
+      const callOrder: string[] = [];
+      let lateSettledCb: ((outcome: 'resolved' | 'failed') => void) | undefined;
+      const rollbackMock = vi.fn();
+      const commitMock = vi.fn();
+      const beginInPlaceAnswerOrigin = vi.fn(() => {
+        callOrder.push('beginInPlaceAnswerOrigin');
+        return { commit: commitMock, rollback: rollbackMock };
+      });
+      const send = vi.fn(() => 'sent');
+      const resolvePendingQuestionAsync = vi.fn(async (
+        _s: string,
+        _a: string,
+        _id?: string,
+        opts?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+      ) => {
+        expect(opts?.onBeforeSubmit?.()).toBe(true);
+        callOrder.push('providerSubmit');
+        lateSettledCb = opts?.onLateSettled;
+        return 'unconfirmed' as const;
+      });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-oc-unconf',
+        beginInPlaceAnswerOrigin,
+        send,
+        cancel: vi.fn(async () => {}),
+      });
+      getProviderMock.mockReturnValue({
+        id: 'opencode',
+        resolvePendingQuestionAsync,
+      });
+
+      const sharedActor = {
+        actorUserId: 'shared-user-unconf',
+        effectiveActorRole: 'participant',
+        origin: 'shared-tab',
+      };
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Proceed',
+        commandId: 'ans-unconf-1',
+        toolUseId: 'toolu_unconf_1',
+        sharedActor,
+        sharedMachineAuthority: 'trg_unconf_1',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(callOrder).toEqual(['beginInPlaceAnswerOrigin', 'providerSubmit']);
+      expect(commitMock).toHaveBeenCalledTimes(1);
+      expect(rollbackMock).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(ackCalls('ans-unconf-1')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
+
+      // Retry with a different commandId while unconfirmed -> rejected ALREADY_ANSWERED, never falls back to runtime.send
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Proceed',
+        commandId: 'ans-unconf-2',
+        toolUseId: 'toolu_unconf_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-unconf-2')[0]).toMatchObject({
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      });
+      expect(send).not.toHaveBeenCalled();
+
+      // When provider late-rejects explicitly, claim releases so a retry can submit cleanly
+      lateSettledCb?.('failed');
+      resolvePendingQuestionAsync.mockResolvedValueOnce('resolved' as any);
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Proceed',
+        commandId: 'ans-unconf-3',
+        toolUseId: 'toolu_unconf_1',
+      }, serverLink as any);
+      await flushAsync();
+      expect(ackCalls('ans-unconf-3')[0]).toMatchObject({
+        status: 'accepted',
+        delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
+      });
     });
   });
 

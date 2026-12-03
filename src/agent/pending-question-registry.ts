@@ -29,7 +29,14 @@
 
 /** Outcome of attempting to resolve a pending question in place. */
 export type ResolvedQuestionStatus = 'resolved' | 'no_pending' | 'mismatch';
-export type ResolvedQuestionAsyncStatus = ResolvedQuestionStatus | 'failed';
+export type ResolvedQuestionAsyncStatus = ResolvedQuestionStatus | 'failed' | 'unconfirmed';
+
+export interface ResolvePendingQuestionOptions {
+  /** Called strictly after claiming the question and BEFORE dispatching remote provider I/O; return false to abort submission safely. */
+  onBeforeSubmit?: () => boolean;
+  /** Called later when an unconfirmed (timed-out) provider call finally settles. */
+  onLateSettled?: (outcome: 'resolved' | 'failed') => void;
+}
 
 /** Daemon-facing contract a provider implements to receive AskUserQuestion answers. */
 export interface InteractiveQuestionAnswerer {
@@ -49,7 +56,12 @@ export interface InteractiveQuestionAnswerer {
    * Async variant for providers whose question reply performs remote I/O that
    * must confirm acceptance before the daemon acknowledges delivery.
    */
-  resolvePendingQuestionAsync?(sessionId: string, answer: string, expectedToolUseId?: string): Promise<ResolvedQuestionAsyncStatus>;
+  resolvePendingQuestionAsync?(
+    sessionId: string,
+    answer: string,
+    expectedToolUseId?: string,
+    options?: ResolvePendingQuestionOptions,
+  ): Promise<ResolvedQuestionAsyncStatus>;
 }
 
 interface Entry<R> {

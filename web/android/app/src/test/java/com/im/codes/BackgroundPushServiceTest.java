@@ -115,43 +115,50 @@ public class BackgroundPushServiceTest {
         assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://other.example.com", validReplyAuth, creds));
         assertFalse(NotificationActionReceiver.isNotificationBindingAllowed("user-1", "https://app.im.codes", validReplyAuth, null));
 
-        // Critical section test: invalidation before connection registration aborts cleanly without opening a socket,
-        // and invalidation after registration disconnects the registered connection.
+        // Critical section test: invalidation before registration aborts cleanly, and invalidation between
+        // registration and first stream/socket I/O permanently blocks getOutputStream/connect from sending.
         long genBefore = NotificationActionReceiver.currentAuthGeneration();
-        final AtomicInteger openCalls = new AtomicInteger(0);
         NotificationActionReceiver.invalidateActiveAccountState(null, false);
-        HttpURLConnection blockedConn = NotificationActionReceiver.openRegisteredConnectionIfCurrent(
+        assertNull(NotificationActionReceiver.registerRequestIfCurrent(
                 genBefore,
                 "user-1",
                 "https://app.im.codes",
                 validReplyAuth,
-                "https://app.im.codes/api/server/srv-1/session/ask-answer",
-                () -> creds,
-                (u) -> {
-                    openCalls.incrementAndGet();
-                    return null;
-                });
-        assertNull(blockedConn);
-        assertEquals(0, openCalls.get());
+                () -> creds));
 
         long genCurrent = NotificationActionReceiver.currentAuthGeneration();
-        final AtomicBoolean disconnected = new AtomicBoolean(false);
-        HttpURLConnection registeredConn = NotificationActionReceiver.openRegisteredConnectionIfCurrent(
+        NotificationActionReceiver.CancelableRequestHandle handle = NotificationActionReceiver.registerRequestIfCurrent(
                 genCurrent,
                 "user-1",
                 "https://app.im.codes",
                 validReplyAuth,
+                () -> creds);
+        assertTrue(handle != null);
+        assertEquals(1, NotificationActionReceiver.activeConnectionCountForTesting());
+
+        // Logout / account switch happens AFTER handle registration and BEFORE executeRegisteredAskAnswer performs I/O
+        NotificationActionReceiver.invalidateActiveAccountState(null, false);
+        assertEquals(0, NotificationActionReceiver.activeConnectionCountForTesting());
+
+        final AtomicInteger outputStreamCalls = new AtomicInteger(0);
+        final AtomicBoolean disconnected = new AtomicBoolean(false);
+        NotificationActionReceiver.PostResult blockedResult = NotificationActionReceiver.executeRegisteredAskAnswer(
+                handle,
                 "https://app.im.codes/api/server/srv-1/session/ask-answer",
-                () -> creds,
+                "api-key-1",
+                "user-1",
+                "{}",
                 (u) -> new HttpURLConnection(new URL(u)) {
                     @Override public void disconnect() { disconnected.set(true); }
                     @Override public boolean usingProxy() { return false; }
-                    @Override public void connect() {}
+                    @Override public void connect() { outputStreamCalls.incrementAndGet(); }
+                    @Override public java.io.OutputStream getOutputStream() {
+                        outputStreamCalls.incrementAndGet();
+                        throw new AssertionError("getOutputStream must not run after invalidation");
+                    }
                 });
-        assertTrue(registeredConn != null);
-        assertEquals(1, NotificationActionReceiver.activeConnectionCountForTesting());
-        NotificationActionReceiver.invalidateActiveAccountState(null, false);
-        assertTrue(disconnected.get());
+        assertNull(blockedResult);
+        assertEquals(0, outputStreamCalls.get());
         assertEquals(0, NotificationActionReceiver.activeConnectionCountForTesting());
 
         assertTrue(NotificationActionReceiver.isConfirmedAcceptedResponse(200, "{\"ok\":true,\"status\":\"accepted\"}"));

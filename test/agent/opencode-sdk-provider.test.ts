@@ -2183,10 +2183,10 @@ describe('OpenCodeSdkProvider', () => {
       }))
       .mockResolvedValueOnce(undefined);
 
-    // Concurrent attempt while first HTTP call is in-flight fails without calling form.reply twice
+    // Concurrent attempt while first HTTP call is in-flight returns 'unconfirmed' without calling form.reply twice
     const firstPromise = provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1');
     const inFlightConcurrent = await provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1');
-    expect(inFlightConcurrent).toBe('failed');
+    expect(inFlightConcurrent).toBe('unconfirmed');
     expect(harness.client.session.form.reply).toHaveBeenCalledTimes(1);
 
     // Reject first call -> returns 'failed' and restores pending form for retry
@@ -2196,6 +2196,37 @@ describe('OpenCodeSdkProvider', () => {
     // Retry with same callId now succeeds and returns 'resolved'
     await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-async-1')).resolves.toBe('resolved');
     expect(harness.client.session.form.reply).toHaveBeenCalledTimes(2);
+
+    // Local timeout -> 'unconfirmed' keeps hold until late resolution (then returns 'unconfirmed', never 'no_pending')
+    (provider as any).questionReplyTimeoutMs = 20;
+    harness.queue.push({
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'form-async-timeout',
+          sessionID: 'oc-session-1',
+          metadata: { callID: 'call-timeout-1' },
+          fields: [{ key: 'confirm', type: 'boolean', title: 'Timeout test?', options: [{ label: 'true' }] }],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(2));
+
+    let resolveLate!: () => void;
+    harness.client.session.form.reply.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveLate = resolve;
+    }));
+    const onLateSettled = vi.fn();
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1', { onLateSettled })).resolves.toBe('unconfirmed');
+    // Retry while still unconfirmed does not duplicate RPC
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1')).resolves.toBe('unconfirmed');
+    expect(harness.client.session.form.reply).toHaveBeenCalledTimes(3);
+
+    // Late provider success + form.replied SSE resolves cleanly without freeing retry fallback to 'no_pending'
+    resolveLate();
+    harness.queue.push({ type: 'form.replied', data: { sessionID: 'oc-session-1', id: 'form-async-timeout', answer: { confirm: true } } });
+    await vi.waitFor(() => expect(onLateSettled).toHaveBeenCalledWith('resolved'));
+    await expect(provider.resolvePendingQuestionAsync('deck_oc_async', 'true', 'call-timeout-1')).resolves.toBe('unconfirmed');
     await provider.disconnect();
   });
 

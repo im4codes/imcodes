@@ -2465,7 +2465,11 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     callId?: string;
     settledExternally: boolean;
     cancelled: boolean;
+    timedOut: boolean;
+    onLateSettled?: (outcome: 'resolved' | 'failed') => void;
   }>();
+  private readonly settledQuestionIds = new Map<string, Set<string>>();
+  private questionReplyTimeoutMs = 7_500;
   private readonly nativeAgentFence = new NativeAgentFenceSlot('opencode-sdk');
   private providerToRoute = new Map<string, string>();
   private providerRouteOrder = new Map<string, string[]>();
@@ -2734,6 +2738,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     this.pendingQuestions.clear();
     for (const entry of this.inFlightQuestionSubmissions.values()) entry.cancelled = true;
     this.inFlightQuestionSubmissions.clear();
+    this.settledQuestionIds.clear();
     this.legacyImportInFlight.clear();
     await Promise.resolve(this.server?.close()).catch(() => {});
     this.server = null;
@@ -4337,12 +4342,27 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         && (state.generation === generation || state.generation === cancelledGeneration));
   }
 
+  private recordSettledQuestion(routeId: string, requestId: string, callId?: string): void {
+    let set = this.settledQuestionIds.get(routeId);
+    if (!set) {
+      set = new Set<string>();
+      this.settledQuestionIds.set(routeId, set);
+    }
+    set.add(requestId);
+    if (callId) set.add(callId);
+    while (set.size > 64) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
   private claimPendingFormForReply(
     sessionName: string,
     expectedToolUseId?: string,
   ):
     | { status: 'claimed'; routeId: string; state: OpenCodeSessionState; pending: PendingOpenCodeForm; generation: number }
-    | { status: 'mismatch' | 'no_pending' | 'in_flight' } {
+    | { status: 'mismatch' | 'no_pending' | 'in_flight' | 'unconfirmed' | 'already_settled' } {
     const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
       ? expectedToolUseId.trim()
       : undefined;
@@ -4356,7 +4376,10 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
           if (trimmedExpected && activeId !== trimmedExpected && inFlight.requestId !== trimmedExpected) {
             return { status: 'mismatch' };
           }
-          return { status: 'in_flight' };
+          return { status: inFlight.timedOut ? 'unconfirmed' : 'in_flight' };
+        }
+        if (trimmedExpected && this.settledQuestionIds.get(routeId)?.has(trimmedExpected)) {
+          return { status: 'already_settled' };
         }
         return { status: 'no_pending' };
       }
@@ -4371,6 +4394,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         ...(pending.callId ? { callId: pending.callId } : {}),
         settledExternally: false,
         cancelled: false,
+        timedOut: false,
       });
       return { status: 'claimed', routeId, state, pending, generation: state.generation };
     }
@@ -4380,7 +4404,8 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
   private async submitClaimedFormReply(
     claimed: { routeId: string; state: OpenCodeSessionState; pending: PendingOpenCodeForm; generation: number },
     answer: string,
-  ): Promise<'resolved' | 'failed'> {
+    options?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+  ): Promise<'resolved' | 'failed' | 'unconfirmed'> {
     const { routeId, state, pending, generation } = claimed;
     const inFlight = this.inFlightQuestionSubmissions.get(routeId);
     const restoreIfRetryable = (): void => {
@@ -4395,43 +4420,75 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         this.pendingQuestions.set(routeId, pending);
       }
     };
-    const parsed = parseAskQuestionAnswers(pending.questions, answer);
-    const formAnswer = formatFormAnswerRecord(pending.fields, parsed, answer);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const replyPromise = state.client.session!.form!.reply({
-        sessionID: state.providerSessionId,
-        formID: pending.requestId,
-        answer: formAnswer,
-      });
-      const res: unknown = await Promise.race([
-        replyPromise,
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('OpenCode form reply timed out')), 7_500);
-          timer.unref?.();
-        }),
-      ]);
-      const obj = res !== null && typeof res === 'object' ? (res as Record<string, unknown>) : null;
-      const respStatus = obj?.response && typeof obj.response === 'object'
-        ? (obj.response as Record<string, unknown>).status
-        : undefined;
-      if (
-        obj?.error
-        || obj?.data === false
-        || (typeof respStatus === 'number' && respStatus >= 400)
-      ) {
-        throw new Error('OpenCode form reply rejected');
-      }
-      return 'resolved';
-    } catch (error) {
-      logger.warn({ provider: this.id, sessionId: routeId, requestId: pending.requestId, error }, 'OpenCode form reply failed');
-      restoreIfRetryable();
-      return 'failed';
-    } finally {
-      if (timer) clearTimeout(timer);
+    const clearInFlight = (): void => {
       if (this.inFlightQuestionSubmissions.get(routeId) === inFlight) {
         this.inFlightQuestionSubmissions.delete(routeId);
       }
+    };
+    if (options?.onBeforeSubmit && !options.onBeforeSubmit()) {
+      restoreIfRetryable();
+      clearInFlight();
+      return 'failed';
+    }
+    if (inFlight && options?.onLateSettled) {
+      inFlight.onLateSettled = options.onLateSettled;
+    }
+
+    const parsed = parseAskQuestionAnswers(pending.questions, answer);
+    const formAnswer = formatFormAnswerRecord(pending.fields, parsed, answer);
+    const timeoutSentinel = Symbol('opencode_form_reply_timeout');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const replyOutcomePromise: Promise<'resolved' | 'failed'> = Promise.resolve()
+      .then(() => state.client.session!.form!.reply({
+        sessionID: state.providerSessionId,
+        formID: pending.requestId,
+        answer: formAnswer,
+      }))
+      .then((res: unknown) => {
+        const obj = res !== null && typeof res === 'object' ? (res as Record<string, unknown>) : null;
+        const respStatus = obj?.response && typeof obj.response === 'object'
+          ? (obj.response as Record<string, unknown>).status
+          : undefined;
+        if (
+          obj?.error
+          || obj?.data === false
+          || (typeof respStatus === 'number' && respStatus >= 400)
+        ) {
+          throw new Error('OpenCode form reply rejected');
+        }
+        this.recordSettledQuestion(routeId, pending.requestId, pending.callId);
+        clearInFlight();
+        if (inFlight?.timedOut) {
+          inFlight.onLateSettled?.('resolved');
+        }
+        return 'resolved' as const;
+      })
+      .catch((error) => {
+        logger.warn({ provider: this.id, sessionId: routeId, requestId: pending.requestId, error }, 'OpenCode form reply failed');
+        restoreIfRetryable();
+        clearInFlight();
+        if (inFlight?.timedOut) {
+          inFlight.onLateSettled?.(inFlight.settledExternally ? 'resolved' : 'failed');
+        }
+        return 'failed' as const;
+      });
+
+    try {
+      const winner = await Promise.race([
+        replyOutcomePromise,
+        new Promise<typeof timeoutSentinel>((resolve) => {
+          timer = setTimeout(() => resolve(timeoutSentinel), this.questionReplyTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (winner === timeoutSentinel) {
+        if (inFlight) inFlight.timedOut = true;
+        return 'unconfirmed';
+      }
+      return winner;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -4439,30 +4496,40 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     sessionName: string,
     answer: string,
     expectedToolUseId?: string,
-  ): Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed'> {
+    options?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+  ): Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'> {
     const trimmedExpected = typeof expectedToolUseId === 'string' && expectedToolUseId.trim()
       ? expectedToolUseId.trim()
       : undefined;
     if (this.embeddedFallbackDelegate) {
       const delegate = this.embeddedFallbackDelegate as unknown as {
-        resolvePendingQuestionAsync?: (s: string, a: string, id?: string) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed'>;
+        resolvePendingQuestionAsync?: (
+          s: string,
+          a: string,
+          id?: string,
+          opts?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+        ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'>;
         resolvePendingQuestion?: (s: string, a: string, id?: string) => 'resolved' | 'no_pending' | 'mismatch';
         answerPendingQuestion: (s: string, a: string, id?: string) => boolean;
       };
       if (typeof delegate.resolvePendingQuestionAsync === 'function') {
-        return await delegate.resolvePendingQuestionAsync(sessionName, answer, trimmedExpected);
+        return await delegate.resolvePendingQuestionAsync(sessionName, answer, trimmedExpected, options);
       }
       if (typeof delegate.resolvePendingQuestion === 'function') {
+        if (options?.onBeforeSubmit && !options.onBeforeSubmit()) return 'failed';
         return delegate.resolvePendingQuestion(sessionName, answer, trimmedExpected);
       }
+      if (options?.onBeforeSubmit && !options.onBeforeSubmit()) return 'failed';
       return delegate.answerPendingQuestion(sessionName, answer) ? 'resolved' : 'no_pending';
     }
-    if (this.v1Delegate) return await this.v1Delegate.resolvePendingQuestionAsync(sessionName, answer, trimmedExpected);
+    if (this.v1Delegate) return await this.v1Delegate.resolvePendingQuestionAsync(sessionName, answer, trimmedExpected, options);
     const claimed = this.claimPendingFormForReply(sessionName, trimmedExpected);
     if (claimed.status === 'mismatch') return 'mismatch';
     if (claimed.status === 'no_pending') return 'no_pending';
-    if (claimed.status !== 'claimed') return 'failed';
-    return await this.submitClaimedFormReply(claimed, answer);
+    if (claimed.status !== 'claimed') {
+      return 'unconfirmed';
+    }
+    return await this.submitClaimedFormReply(claimed, answer, options);
   }
 
   resolvePendingQuestion(
@@ -5389,10 +5456,16 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
         const pending = this.pendingQuestions.get(state.routeId);
         if (pending && (!requestId || pending.requestId === requestId)) {
           this.pendingQuestions.delete(state.routeId);
+          this.recordSettledQuestion(state.routeId, pending.requestId, pending.callId);
         }
         const inFlight = this.inFlightQuestionSubmissions.get(state.routeId);
         if (inFlight && (!requestId || inFlight.requestId === requestId)) {
           inFlight.settledExternally = true;
+          this.recordSettledQuestion(state.routeId, inFlight.requestId, inFlight.callId);
+          if (inFlight.timedOut) {
+            this.inFlightQuestionSubmissions.delete(state.routeId);
+            inFlight.onLateSettled?.('resolved');
+          }
         }
         return;
       }

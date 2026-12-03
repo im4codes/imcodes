@@ -173,7 +173,11 @@ import {
   ASK_ANSWER_DELIVERY,
   type AskAnswerDelivery,
 } from '../../shared/ask-answer.js';
-import { AskAnswerLedger, type AskAnswerOutcome } from './ask-answer-ledger.js';
+import {
+  AskAnswerLedger,
+  computeAskAnswerFingerprint,
+  type AskAnswerOutcome,
+} from './ask-answer-ledger.js';
 import {
   AGENT_DELEGATION_ERROR_CODES,
   AGENT_DELEGATION_REPLY_TIMELINE_EVENT,
@@ -9612,9 +9616,9 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
   const requireToolUseId = cmd.requireToolUseId === true;
   const ackSession = sessionName ?? '';
 
-  const settle = (outcome: AskAnswerOutcome): void => {
+  const settle = (outcome: AskAnswerOutcome, opts?: { preserveClaim?: boolean }): void => {
     if (!commandId) return;
-    askAnswerLedger.settle(commandId, ackSession, toolUseId, outcome);
+    askAnswerLedger.settle(commandId, ackSession, toolUseId, outcome, opts);
     emitCommandAckReliable(serverLink, {
       commandId,
       sessionName: ackSession,
@@ -9623,7 +9627,7 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
       ...(outcome.extras ?? {}),
     });
   };
-  const fail = (error: string): void => settle({ status: 'error', error });
+  const fail = (error: string, opts?: { preserveClaim?: boolean }): void => settle({ status: 'error', error }, opts);
 
   if (!sessionName || answer === undefined) {
     logger.warn({ commandId }, 'ask.answer: missing sessionName or answer');
@@ -9631,14 +9635,33 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     return;
   }
 
+  const authority = extractCommandAuthorities(cmd);
+  const actorKey = authority.sharedActor?.actorUserId ? `share:${authority.sharedActor.actorUserId}` : 'owner';
+
   logger.info({ sessionName, commandId, toolUseId, answerChars: answer.length }, 'ask.answer received');
   if (commandId) {
-    const begun = askAnswerLedger.begin(commandId);
+    const fingerprint = computeAskAnswerFingerprint({
+      sessionName,
+      toolUseId,
+      actorKey,
+      answer,
+    });
+    const begun = askAnswerLedger.begin(commandId, fingerprint);
+    if (begun.state === 'conflict') {
+      emitCommandAckReliable(serverLink, {
+        commandId,
+        sessionName: ackSession,
+        status: 'error',
+        error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT,
+      });
+      return;
+    }
     if (begun.state === 'pending') return; // bridge redispatch of a command still being delivered: its ack is coming
     if (begun.state === 'done') {
-      // The bridge only redispatches when it never saw our ack: replay the SAME
-      // outcome instead of delivering the answer a second time.
-      settle(begun.outcome);
+      // Exact-fingerprint match: replay the SAME outcome instead of re-delivering.
+      settle(begun.outcome, {
+        preserveClaim: begun.outcome.error === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+      });
       return;
     }
     if (isAcceptedSessionCommand(sessionName, commandId)) {
@@ -9666,8 +9689,6 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     }
   }
 
-  const authority = extractCommandAuthorities(cmd);
-
   try {
     const delivery = await deliverAskAnswer(sessionName, answer, toolUseId, commandId, serverLink, authority);
     if (delivery === 'empty') {
@@ -9676,6 +9697,10 @@ async function handleAskAnswer(cmd: Record<string, unknown>, serverLink: ServerL
     }
     if (delivery === 'question_mismatch') {
       fail(ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH);
+      return;
+    }
+    if (delivery === 'delivery_unconfirmed') {
+      fail(ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED, { preserveClaim: true });
       return;
     }
     if (delivery === 'delivery_failed') {
@@ -9699,7 +9724,7 @@ async function deliverAskAnswer(
   commandId: string | undefined,
   serverLink: ServerLink,
   authority: ReturnType<typeof extractCommandAuthorities>,
-): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed'> {
+): Promise<AskAnswerDelivery | 'empty' | 'question_mismatch' | 'delivery_failed' | 'delivery_unconfirmed'> {
   // The answer's timeline echo carries the question it answers, so every other
   // open tab/device can close its copy of the card.
   const echoExtra: Record<string, unknown> = {
@@ -9719,6 +9744,12 @@ async function deliverAskAnswer(
   if (isTransportSession) {
     if (!answer.trim()) return 'empty';
     const runtime = getTransportRuntime(sessionName) as (ReturnType<typeof getTransportRuntime> & {
+      beginInPlaceAnswerOrigin?: (entry: {
+        sharedActor?: SharedActorEnvelope;
+        sharedMachineAuthority?: string;
+        ownerMachineAuthority?: string;
+        authorityIssueSeq?: number;
+      }) => { commit: () => void; rollback: () => void } | null;
       recordInPlaceAnswerOrigin?: (entry: {
         sharedActor?: SharedActorEnvelope;
         sharedMachineAuthority?: string;
@@ -9736,37 +9767,98 @@ async function deliverAskAnswer(
         s: string,
         a: string,
         id?: string,
-      ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed'>;
+        options?: { onBeforeSubmit?: () => boolean; onLateSettled?: (outcome: 'resolved' | 'failed') => void },
+      ) => Promise<'resolved' | 'no_pending' | 'mismatch' | 'failed' | 'unconfirmed'>;
     } | undefined)?.resolvePendingQuestionAsync;
     const resolvePending = (provider as {
       resolvePendingQuestion?: (s: string, a: string, id?: string) => 'resolved' | 'no_pending' | 'mismatch';
     } | undefined)?.resolvePendingQuestion;
     const answerPending = (provider as { answerPendingQuestion?: (s: string, a: string) => boolean } | undefined)?.answerPendingQuestion;
 
+    const hasAuthorityEntry = Boolean(
+      authority.sharedActor
+      || authority.sharedMachineAuthority
+      || authority.ownerMachineAuthority
+      || authority.authorityIssueSeq !== undefined,
+    );
+    const originEntry = hasAuthorityEntry
+      ? {
+          ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
+          ...authority.liveCommandAuthorities(),
+        }
+      : null;
+
+    type InPlaceBindingHandle = { commit: () => void; rollback: () => void };
+    const bindingRef: { current: InPlaceBindingHandle | null } = { current: null };
+    let recordedViaFallback = false;
+    const bindBeforeProviderSubmit = (): boolean => {
+      if (!originEntry) return !isParticipant;
+      if (!runtime) return !isParticipant;
+      if (typeof runtime.beginInPlaceAnswerOrigin === 'function') {
+        bindingRef.current = runtime.beginInPlaceAnswerOrigin(originEntry);
+        if (!bindingRef.current) return !isParticipant;
+        return true;
+      }
+      if (typeof runtime.recordInPlaceAnswerOrigin === 'function') {
+        runtime.recordInPlaceAnswerOrigin(originEntry);
+        recordedViaFallback = true;
+        return true;
+      }
+      return !isParticipant;
+    };
+
     let answeredInPlace = false;
     if (typeof resolvePendingAsync === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
-      const resolvedStatus = await resolvePendingAsync.call(provider, sessionName, answer, toolUseId);
-      if (resolvedStatus === 'mismatch') return 'question_mismatch';
-      if (resolvedStatus === 'failed') return 'delivery_failed';
+      const resolvedStatus = await resolvePendingAsync.call(provider, sessionName, answer, toolUseId, {
+        onBeforeSubmit: bindBeforeProviderSubmit,
+        onLateSettled: (outcome) => {
+          if (outcome === 'failed' && commandId && toolUseId) {
+            askAnswerLedger.releaseQuestionClaim(sessionName, toolUseId, commandId);
+          }
+        },
+      });
+      if (resolvedStatus === 'mismatch') {
+        bindingRef.current?.rollback();
+        return 'question_mismatch';
+      }
+      if (resolvedStatus === 'unconfirmed') {
+        // Provider reply was already dispatched and timed out locally; keep bound authority on the original turn.
+        bindingRef.current?.commit();
+        return 'delivery_unconfirmed';
+      }
+      if (resolvedStatus === 'failed') {
+        bindingRef.current?.rollback();
+        return 'delivery_failed';
+      }
+      if (resolvedStatus === 'no_pending') {
+        bindingRef.current?.rollback();
+      }
       answeredInPlace = resolvedStatus === 'resolved';
     } else if (typeof resolvePending === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
+      const canPreBindSync = Boolean(originEntry && runtime && typeof runtime.beginInPlaceAnswerOrigin === 'function');
+      if (canPreBindSync && !bindBeforeProviderSubmit()) return 'delivery_failed';
       const resolvedStatus = resolvePending.call(provider, sessionName, answer, toolUseId);
+      if (resolvedStatus !== 'resolved') {
+        bindingRef.current?.rollback();
+      }
       if (resolvedStatus === 'mismatch') return 'question_mismatch';
       answeredInPlace = resolvedStatus === 'resolved';
     } else if (typeof answerPending === 'function') {
       if (isParticipant && !runtime) return 'delivery_failed';
+      const canPreBindSync = Boolean(originEntry && runtime && typeof runtime.beginInPlaceAnswerOrigin === 'function');
+      if (canPreBindSync && !bindBeforeProviderSubmit()) return 'delivery_failed';
       answeredInPlace = answerPending.call(provider, sessionName, answer) === true;
+      if (!answeredInPlace) {
+        bindingRef.current?.rollback();
+      }
     }
 
     if (answeredInPlace) {
-      if (runtime && typeof runtime.recordInPlaceAnswerOrigin === 'function'
-        && (authority.sharedActor || authority.sharedMachineAuthority || authority.ownerMachineAuthority || authority.authorityIssueSeq !== undefined)) {
-        runtime.recordInPlaceAnswerOrigin({
-          ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
-          ...authority.liveCommandAuthorities(),
-        });
+      bindingRef.current?.commit();
+      if (!bindingRef.current && !recordedViaFallback && runtime && typeof runtime.recordInPlaceAnswerOrigin === 'function' && originEntry) {
+        runtime.recordInPlaceAnswerOrigin(originEntry);
       }
       // Resolved in place: the model continues in the SAME turn without a new
       // user send, so handleSend's echo never fires. Emit the chosen answer as a

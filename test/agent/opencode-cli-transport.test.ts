@@ -3376,8 +3376,8 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
       .mockResolvedValueOnce({ data: true });
 
     const first = v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1');
-    // Concurrent same-question call returns 'failed' without invoking question.reply twice
-    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('failed');
+    // Concurrent same-question call returns 'unconfirmed' without invoking question.reply twice
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('unconfirmed');
     expect(replyMock).toHaveBeenCalledTimes(1);
 
     rejectReply(new Error('OpenCode daemon rejected reply'));
@@ -3386,6 +3386,27 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     // Retry succeeds after failure restored pending question
     await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-1')).resolves.toBe('resolved');
     expect(replyMock).toHaveBeenCalledTimes(2);
+
+    // Local timeout -> 'unconfirmed' holds until late question.reply + question.replied settles cleanly (never returning 'no_pending')
+    (v1 as any).questionReplyTimeoutMs = 20;
+    v1Q.push({
+      type: 'question.asked',
+      properties: {
+        sessionID: 'ses-v1-qfail',
+        id: 'qreq-v1-2',
+        tool: { callID: 'call-v1-2' },
+        questions: [{ header: 'Deploy2', question: 'Confirm?', options: [{ label: 'Yes' }] }],
+      },
+    });
+    await vi.waitFor(() => expect(tools).toHaveLength(2));
+    let resolveLateV1!: (val: { data: boolean }) => void;
+    replyMock.mockImplementationOnce(() => new Promise((resolve) => { resolveLateV1 = resolve; }));
+    const lateCb = vi.fn();
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-2', { onLateSettled: lateCb })).resolves.toBe('unconfirmed');
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-2')).resolves.toBe('unconfirmed');
+    resolveLateV1({ data: true });
+    await vi.waitFor(() => expect(lateCb).toHaveBeenCalledWith('resolved'));
+    await expect(v1.resolvePendingQuestionAsync('deck_v1_qfail', 'Yes', 'call-v1-2')).resolves.toBe('unconfirmed');
 
     await v1.disconnect();
   });

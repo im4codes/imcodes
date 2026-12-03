@@ -692,6 +692,36 @@ describe('interactive ask.question push payload & APNs formatting', () => {
       delivery: ASK_ANSWER_DELIVERY.IN_PLACE,
     });
 
+    // Daemon unconfirmed timeout ack -> HTTP 504 { error: 'ask_answer_unconfirmed', unconfirmed: true }
+    const reqUnconfirmedPromise = app.request(`/api/server/${serverId}/session/ask-answer`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${keyUserA}`,
+        'Content-Type': 'application/json',
+        'x-imcodes-expected-user-id': 'user-a',
+      },
+      body: JSON.stringify({
+        sessionName: 'deck_proj_brain',
+        answer: 'Slow provider',
+        toolUseId: 'toolu_real_1',
+        commandId: 'cmd-real-unconfirmed',
+        expectedUserId: 'user-a',
+        expectedServerOrigin: 'https://app.im.codes',
+        replyAuth: validBinding,
+      }),
+    });
+    await vi.waitFor(() => expect(daemonWs.sent.some((s) => s.includes('cmd-real-unconfirmed'))).toBe(true));
+    daemonWs.emit('message', JSON.stringify({
+      type: 'command.ack',
+      session: 'deck_proj_brain',
+      commandId: 'cmd-real-unconfirmed',
+      status: 'error',
+      error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED,
+    }));
+    const unconfirmedRes = await reqUnconfirmedPromise;
+    expect(unconfirmedRes.status).toBe(504);
+    expect(await unconfirmedRes.json()).toEqual({ error: ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED, unconfirmed: true });
+
     // 7. After logout invalidation, the same notification binding fails 403 before reaching daemon
     const sentBeforeLogout = daemonWs.sent.length;
     invalidatePushReplyBindingsForUser('user-a', issuedAtMs + 10);

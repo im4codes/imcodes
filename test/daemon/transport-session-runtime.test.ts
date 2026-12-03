@@ -9959,5 +9959,56 @@ ${PREFERENCE_CONTEXT_END}`;
         await rm(switchDir, { recursive: true, force: true });
       }
     });
+
+    it('beginInPlaceAnswerOrigin binds participant authority to active dispatch BEFORE provider reply resolves and never mutates a replacement turn', async () => {
+      const localMock = makeMockProvider('mock');
+      const runtime = new TransportSessionRuntime(localMock.provider, 'deck_inplace_bound');
+      await runtime.initialize({ ...defaultConfig, sessionKey: 'deck_inplace_bound' });
+
+      // Shared participant cannot bind when no active turn exists
+      expect(runtime.beginInPlaceAnswerOrigin({
+        sharedActor: sharedActorFixture,
+        sharedMachineAuthority: 'trg_share_none',
+      })).toBeNull();
+
+      // Start owner turn (dispatchId = 1)
+      expect(runtime.send('Owner starts turn', 't-owner-1', undefined, undefined, {
+        ownerMachineAuthority: 'trg_owner_1',
+      })).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 1);
+      expect(runtime.getTurnOriginSummary().state).toBe('owner');
+
+      // Participant begins in-place answer BEFORE OpenCode reply finishes
+      const binding = runtime.beginInPlaceAnswerOrigin({
+        sharedActor: sharedActorFixture,
+        sharedMachineAuthority: 'trg_share_active',
+      });
+      expect(binding).not.toBeNull();
+      expect(runtime.getTurnOriginSummary().state).toBe('mixed');
+      expect(runtime.requiresSharedMachineAuthority()).toBe(true);
+      expect(runtime.getActiveSharedMachineAuthority()).toBeNull();
+      expect(runtime.getActiveOwnerMachineAuthority()).toBeNull();
+
+      // Complete turn 1 and start replacement owner turn (dispatchId = 2) while delayed ack finishes
+      localMock.fireComplete('sess-1');
+      await flushDispatch();
+
+      expect(runtime.send('Replacement owner turn', 't-owner-2', undefined, undefined, {
+        ownerMachineAuthority: 'trg_owner_2',
+      })).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 2);
+      expect(runtime.getTurnOriginSummary().state).toBe('owner');
+      expect(runtime.getActiveOwnerMachineAuthority()).toBe('trg_owner_2');
+
+      // Settling or rolling back the stale turn-1 handle MUST NOT affect replacement turn 2
+      binding!.rollback();
+      binding!.commit();
+      expect(runtime.getTurnOriginSummary().state).toBe('owner');
+      expect(runtime.getActiveOwnerMachineAuthority()).toBe('trg_owner_2');
+
+      localMock.fireComplete('sess-1');
+      await flushDispatch();
+      await runtime.kill().catch(() => {});
+    });
   });
 });

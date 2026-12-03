@@ -2954,6 +2954,7 @@ export class WsBridge {
     generation: number;
     sessionName: string;
     toolUseId: string;
+    actorKey: string;
     answer: string;
     waiters: Set<(result: {
       status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
@@ -15716,7 +15717,7 @@ export class WsBridge {
    */
   async dispatchAskAnswerAndAwaitAck(
     payload: Record<string, unknown>,
-    opts?: { timeoutMs?: number },
+    opts?: { timeoutMs?: number; actorUserId?: string },
   ): Promise<{
     status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
     error?: string;
@@ -15740,6 +15741,10 @@ export class WsBridge {
     const commandId = typeof payload.commandId === 'string' ? payload.commandId.trim() : '';
     const toolUseId = typeof payload.toolUseId === 'string' ? payload.toolUseId.trim() : '';
     const answer = typeof payload.answer === 'string' ? payload.answer : '';
+    const sharedActor = payload.sharedActor as { actorUserId?: unknown } | undefined;
+    const actorKey = typeof sharedActor?.actorUserId === 'string' && sharedActor.actorUserId
+      ? `share:${sharedActor.actorUserId}`
+      : (typeof opts?.actorUserId === 'string' && opts.actorUserId ? `user:${opts.actorUserId}` : 'owner');
     if (!commandId || !sessionName || !toolUseId) {
       return { status: 'rejected', error: 'invalid_ask_answer_command' };
     }
@@ -15751,6 +15756,7 @@ export class WsBridge {
         existing.generation !== generation
         || existing.sessionName !== sessionName
         || existing.toolUseId !== toolUseId
+        || existing.actorKey !== actorKey
         || existing.answer !== answer
       ) {
         return { status: 'rejected', error: ASK_ANSWER_ACK_ERRORS.COMMAND_ID_CONFLICT };
@@ -15786,6 +15792,7 @@ export class WsBridge {
       generation,
       sessionName,
       toolUseId,
+      actorKey,
       answer,
       waiters: new Set<(result: {
         status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';

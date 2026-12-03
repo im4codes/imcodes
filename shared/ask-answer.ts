@@ -28,10 +28,12 @@ export const ASK_ANSWER_ACK_ERRORS = {
   QUESTION_MISMATCH: 'ask_answer_question_mismatch',
   /** REST/notification ask.answer requires a non-empty toolUseId binding. */
   TOOL_USE_ID_REQUIRED: 'ask_answer_tool_use_id_required',
-  /** Concurrent in-flight request reused commandId with different target or answer. */
+  /** Concurrent or settled request reused commandId with different target, actor, or answer. */
   COMMAND_ID_CONFLICT: 'ask_answer_command_id_conflict',
   /** Connected daemon lacks strict question-binding ack support. */
   CAPABILITY_UNSUPPORTED: 'ask_answer_capability_unsupported',
+  /** Remote provider reply timed out locally; outcome unknown (question remains locked until resolved). */
+  DELIVERY_UNCONFIRMED: 'ask_answer_unconfirmed',
   DELIVERY_FAILED: 'ask_answer_delivery_failed',
 } as const;
 

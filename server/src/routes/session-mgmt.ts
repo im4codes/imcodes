@@ -1646,13 +1646,14 @@ async function relayAskAnswerWithAck(
     return c.json({ error: ASK_ANSWER_ACK_ERRORS.CAPABILITY_UNSUPPORTED }, 422);
   }
 
+  const userId = c.get('userId' as never) as string;
   let ack: {
     status: 'accepted' | 'rejected' | 'offline' | 'timeout' | 'send_failed';
     error?: string;
     delivery?: string;
   };
   if (typeof bridge.dispatchAskAnswerAndAwaitAck === 'function') {
-    ack = await bridge.dispatchAskAnswerAndAwaitAck(payload);
+    ack = await bridge.dispatchAskAnswerAndAwaitAck(payload, { actorUserId: userId });
   } else {
     const sent = bridge.sendToDaemon(JSON.stringify({ type: ASK_ANSWER_COMMAND, ...payload }));
     ack = sent === false ? { status: 'offline' } : { status: 'accepted' };
@@ -1677,6 +1678,9 @@ async function relayAskAnswerWithAck(
     return c.json({ error: 'ack_timeout', unconfirmed: true }, 504);
   }
   const errCode = ack.error || 'ask_answer_rejected';
+  if (errCode === ASK_ANSWER_ACK_ERRORS.DELIVERY_UNCONFIRMED) {
+    return c.json({ error: errCode, unconfirmed: true }, 504);
+  }
   const httpStatus = (
     errCode === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED
     || errCode === ASK_ANSWER_ACK_ERRORS.QUESTION_MISMATCH
