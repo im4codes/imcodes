@@ -6385,6 +6385,132 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         expect(nativeHangRes.reason).toBe('ws_ticket_timeout');
       }
 
+      // Counterexample 1d (Round 3 P0 #1): PRIME first -> adopt native prime BEFORE startRawPcmCapture completes -> ws_ticket_timeout and offline settle immediately without waiting on 4s/10s native start timeout!
+      const primeStopSpy = vi.fn(async () => {});
+      let resolveAdoptedNativeStart!: () => void;
+      const adoptedNativeStartSpy = vi.fn(() => new Promise<void>((res) => {
+        resolveAdoptedNativeStart = res;
+      }));
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = adoptedNativeStartSpy;
+      (streamingBridge as Record<string, unknown>).stopRawPcmCapture = primeStopSpy;
+      expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(adoptedNativeStartSpy).toHaveBeenCalledTimes(1);
+
+      const adoptedNativeTimeoutP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 120,
+        onResult: () => {},
+        fetchTicket: (opts?: { signal?: AbortSignal }) => new Promise<{ ticket: string }>((_res, rej) => {
+          opts?.signal?.addEventListener('abort', () => {
+            rej(Object.assign(new Error('AbortError'), { name: 'AbortError' }));
+          }, { once: true });
+        }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      const adoptedNativeTimeoutRes = await adoptedNativeTimeoutP;
+      expect(adoptedNativeTimeoutRes.ok).toBe(false);
+      if (!adoptedNativeTimeoutRes.ok) {
+        expect(adoptedNativeTimeoutRes.reason).toBe('ws_ticket_timeout');
+      }
+      expect(primeStopSpy).toHaveBeenCalledTimes(1);
+
+      // Counterexample 1e (Round 3 P0 #2): late native start resolution AFTER timeout/cancel invokes stopRawPcmCapture cleanly without disturbing a later local ASR session; and when superseded by a newer attempt, stale resolution does not stop the newer session
+      resolveAdoptedNativeStart();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(primeStopSpy).toHaveBeenCalledTimes(2);
+
+      // Also test offline + adopted unstarted native prime, then local ASR starts cleanly, and a superseded stale native start never calls stopRawPcmCapture on the newer attempt
+      primeStopSpy.mockClear();
+      let resolveStaleAttempt!: () => void;
+      let startAttemptCallCount = 0;
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = vi.fn(() => {
+        startAttemptCallCount += 1;
+        if (startAttemptCallCount === 1) {
+          return new Promise<void>((res) => {
+            resolveStaleAttempt = res;
+          });
+        }
+        return Promise.resolve();
+      });
+      expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      const adoptedOfflineP = startRemoteVoiceSession({
+        targetDeviceId: 'pc-1',
+        readyTimeoutMs: 5_000,
+        onResult: () => {},
+        fetchTicket: () => new Promise<{ ticket: string }>(() => {}),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      window.dispatchEvent(new Event('offline'));
+      await vi.advanceTimersByTimeAsync(0);
+      const adoptedOfflineRes = await adoptedOfflineP;
+      expect(adoptedOfflineRes.ok).toBe(false);
+      if (!adoptedOfflineRes.ok) {
+        expect(adoptedOfflineRes.reason).toBe('network_offline');
+      }
+      expect(primeStopSpy).toHaveBeenCalledTimes(1);
+      // Newer prime starts attempt #2 BEFORE stale attempt #1 resolves -> stale resolution must NOT stop attempt #2!
+      expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(startAttemptCallCount).toBe(2);
+      resolveStaleAttempt();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(primeStopSpy).toHaveBeenCalledTimes(1);
+      cancelRemoteVoiceCapturePrime();
+
+      // End-to-end VoiceInput check: timeout while raw PCM permission is pending hands off to local ASR (StreamingSpeech.start), and stale raw PCM start rejecting/resolving never interrupts the active local session
+      let resolveDelayedRawPerm!: () => void;
+      (streamingBridge as Record<string, unknown>).startRawPcmCapture = vi.fn(() => new Promise<void>((res) => {
+        resolveDelayedRawPerm = res;
+      }));
+      const stopRawForVi = vi.fn(async () => {});
+      (streamingBridge as Record<string, unknown>).stopRawPcmCapture = stopRawForVi;
+      const viListeners: Record<string, (ev: any) => void> = {};
+      streamingBridge.available.mockResolvedValue({ available: true });
+      streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingBridge.start.mockResolvedValue({});
+      streamingBridge.stop.mockImplementation(async () => {
+        viListeners.listeningState?.({ status: 'stopped' });
+      });
+      streamingBridge.addListener.mockImplementation(async (eventName: string, cb: (ev: any) => void) => {
+        viListeners[eventName] = cb;
+        return { remove: vi.fn() };
+      });
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc-1',
+        providers: [{ deviceId: 'pc-1', displayName: 'PC', model: 'm', modelLabel: 'm', ready: true, busy: false, shareScope: 'account', isOwnDevice: true }],
+        fetchedAt: Date.now(),
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementationOnce((opts?: { signal?: AbortSignal }) => new Promise(() => {
+        opts?.signal?.addEventListener('abort', () => {}, { once: true });
+      }));
+      const viLocalResults: Array<{ text: string; isFinal: boolean }> = [];
+      const viLocalErrors: string[] = [];
+      const viStartRawP = VoiceInput.startListening(
+        (text, isFinal) => viLocalResults.push({ text, isFinal }),
+        undefined,
+        (err) => viLocalErrors.push(err),
+      );
+      await vi.advanceTimersByTimeAsync(3_100); // > REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS (3000ms) without waiting on 4s/10s native timeout
+      expect(await viStartRawP).toBe(true);
+      expect(stopRawForVi).toHaveBeenCalledTimes(1);
+      expect(streamingBridge.start).toHaveBeenCalledTimes(1);
+      // Now stale permission arrives -> local ASR session MUST continue uninterrupted and emit final result!
+      resolveDelayedRawPerm();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(streamingBridge.stop).not.toHaveBeenCalled();
+      viListeners.listeningState?.({ status: 'started' });
+      viListeners.partialResults?.({ matches: ['本地回退继续识别完成'], isFinal: true });
+      expect(viLocalResults).toEqual([{ text: '本地回退继续识别完成', isFinal: true }]);
+      expect(viLocalErrors).toEqual([]);
+      await VoiceInput.stopListening({ abort: true });
+
       // Restore web capture for Counterexamples 2 & 3
       vi.stubGlobal('Capacitor', {
         getPlatform: () => 'ios',

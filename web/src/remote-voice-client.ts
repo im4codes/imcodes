@@ -769,9 +769,12 @@ interface AudioFrameSink {
   onFrame: (level: number, samples: Int16Array) => void;
 }
 
+let _nativeRawPcmAttemptSeq = 0;
+
 interface NativeCaptureState {
   bridge: NativeRawPcmCapture;
   listenerPromise: Promise<{ remove: () => Promise<void> }> | null;
+  attemptSeq?: number;
   stopped?: boolean;
 }
 
@@ -938,8 +941,23 @@ function removeNativeListener(listenerPromise: Promise<{ remove: () => Promise<v
   void listenerPromise.then((handle) => handle?.remove?.()).catch(() => {});
 }
 
-async function teardownNativeCapture(native: NativeCaptureState, awaitStop: boolean): Promise<void> {
-  if (native.stopped) return;
+async function teardownNativeCapture(
+  native: NativeCaptureState,
+  awaitStop: boolean,
+  forceLateStopAfterPending = false,
+): Promise<void> {
+  if (native.stopped) {
+    if (
+      forceLateStopAfterPending
+      && native.attemptSeq !== undefined
+      && _nativeRawPcmAttemptSeq === native.attemptSeq
+    ) {
+      try {
+        void native.bridge.stopRawPcmCapture().catch(() => {});
+      } catch { /* ignore */ }
+    }
+    return;
+  }
   native.stopped = true;
   const listenerPromise = native.listenerPromise;
   if (awaitStop) {
@@ -1258,7 +1276,9 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     failedPermission: false,
     webAttempted: false,
     graph: null,
-    native: nativeCapture ? { bridge: nativeCapture, listenerPromise: null } : null,
+    native: nativeCapture
+      ? { bridge: nativeCapture, listenerPromise: null, attemptSeq: ++_nativeRawPcmAttemptSeq }
+      : null,
     pcmQueue: [],
     hasLevel: false,
     lastLevel: 0,
@@ -1391,7 +1411,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     )
       .then(async (started) => {
         if (!started || prime.cancelled) {
-          void teardownNativeCapture(nativeState, false);
+          void teardownNativeCapture(nativeState, false, Boolean(started));
           prime.native = null;
           if (!prime.cancelled && prime.stopOnReady) {
             prime.sink.active = false;
@@ -1726,14 +1746,20 @@ export async function startRemoteVoiceSession(
       }
     };
 
-    const primeUnstartedWeb = Boolean(
-      primeRef && !primeRef.native && !primeRef.captureReady && !primeRef.captureEnded,
+    const primeHasCaptureOrAudio = Boolean(
+      primeRef
+      && (
+        primeRef.captureReady
+        || primeRef.captureEnded
+        || primeRef.pcmQueue.length > 0
+        || primeRef.hasLevel
+      ),
     );
-    if (primeRef && primeUnstartedWeb) {
+    if (primeRef && !primeHasCaptureOrAudio) {
       cancelUnstartedPrime(primeRef);
     }
 
-    const activePrimeRef = primeUnstartedWeb ? null : primeRef;
+    const activePrimeRef = !primeHasCaptureOrAudio ? null : primeRef;
     const primeHasNativePending = Boolean(
       activePrimeRef && (activePrimeRef.native || (!activePrimeRef.captureReady && !activePrimeRef.captureEnded && activePrimeRef.failedReason === null)),
     );
@@ -2280,7 +2306,11 @@ export async function startRemoteVoiceSession(
         active: true,
         onFrame: onSessionFrame,
       };
-      const nativeState: NativeCaptureState = { bridge: nativeCapture, listenerPromise: null };
+      const nativeState: NativeCaptureState = {
+        bridge: nativeCapture,
+        listenerPromise: null,
+        attemptSeq: ++_nativeRawPcmAttemptSeq,
+      };
       const pendingEntry: { state: NativeCaptureState; sink: AudioFrameSink; promise: Promise<unknown> } = {
         state: nativeState,
         sink: directSink,
@@ -2302,7 +2332,7 @@ export async function startRemoteVoiceSession(
           if (pendingDirectNative === pendingEntry) pendingDirectNative = null;
           if (!started || cancelled || terminated || setupFailed || stoppedByCaller) {
             directSink.active = false;
-            void teardownNativeCapture(nativeState, false);
+            void teardownNativeCapture(nativeState, false, Boolean(started));
             return null;
           }
           markNativeRawPcmPermissionKnownGranted(true);
@@ -2322,13 +2352,17 @@ export async function startRemoteVoiceSession(
           }
           if (isMicPermissionDeniedError(err)) {
             markNativeRawPcmPermissionKnownGranted(false);
-            failAudioSetup(formatMicCaptureErrorReason(err));
+            if (!cancelled && !terminated && !setupFailed && !stoppedByCaller) {
+              failAudioSetup(formatMicCaptureErrorReason(err));
+            }
             return null;
           }
           if (canWebAudio && !cancelled && !terminated && !setupFailed && !stoppedByCaller) {
             return startWebFallbackCapture();
           }
-          failAudioSetup(formatMicCaptureErrorReason(err));
+          if (!cancelled && !terminated && !setupFailed && !stoppedByCaller) {
+            failAudioSetup(formatMicCaptureErrorReason(err));
+          }
           return null;
         });
       pendingEntry.promise = micPromise;

@@ -35,8 +35,10 @@ import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -66,9 +68,60 @@ public class StreamingSpeechPlugin extends Plugin {
     private volatile boolean listening;
     private final Object rawPcmLock = new Object();
     private final AtomicLong rawPcmGeneration = new AtomicLong();
+    private final RawPcmStartGate rawPcmStartGate = new RawPcmStartGate();
     private volatile boolean rawPcmCapturing = false;
     private AudioRecord rawPcmRecorder;
     private Thread rawPcmThread;
+
+    /** Guards raw PCM start/permission callbacks against stale late resolution after cancel/stop. */
+    static final class RawPcmStartGate {
+        private long nextToken = 0L;
+        private long validToken = 0L;
+        private final Map<Object, Long> pendingPermissionTokens = new IdentityHashMap<>();
+
+        synchronized long beginAttempt() {
+            long token = ++nextToken;
+            validToken = token;
+            return token;
+        }
+
+        synchronized boolean registerPendingPermission(Object callKey, long token) {
+            if (callKey == null || token == 0L || validToken != token) {
+                return false;
+            }
+            pendingPermissionTokens.put(callKey, token);
+            return true;
+        }
+
+        synchronized long consumePermissionCallback(Object callKey) {
+            Long token = callKey != null ? pendingPermissionTokens.remove(callKey) : null;
+            if (token == null || token == 0L || validToken != token) {
+                return 0L;
+            }
+            return token;
+        }
+
+        synchronized boolean isAttemptValid(long token) {
+            return token != 0L && validToken == token;
+        }
+
+        synchronized void invalidateAll() {
+            validToken = 0L;
+            pendingPermissionTokens.clear();
+        }
+
+        synchronized void invalidateExcept(long preserveToken) {
+            if (validToken != preserveToken) {
+                validToken = 0L;
+                pendingPermissionTokens.clear();
+                return;
+            }
+            pendingPermissionTokens.entrySet().removeIf((entry) -> {
+                Long t = entry.getValue();
+                return t == null || t != preserveToken;
+            });
+        }
+    }
 
     private final Object ttsLock = new Object();
     private final AtomicLong ttsGeneration = new AtomicLong();
@@ -393,23 +446,34 @@ public class StreamingSpeechPlugin extends Plugin {
 
     @PluginMethod
     public void startRawPcmCapture(PluginCall call) {
+        final long attemptToken = rawPcmStartGate.beginAttempt();
         if (getPermissionState("speechRecognition") != PermissionState.GRANTED) {
+            rawPcmStartGate.registerPendingPermission(call, attemptToken);
             requestPermissionForAlias("speechRecognition", call, "rawPcmPermission");
             return;
         }
-        beginRawPcmCapture(call);
+        beginRawPcmCapture(call, attemptToken);
     }
 
     @PermissionCallback
     private void rawPcmPermission(PluginCall call) {
+        final long attemptToken = rawPcmStartGate.consumePermissionCallback(call);
+        if (attemptToken == 0L) {
+            call.reject("Raw PCM capture cancelled");
+            return;
+        }
         if (getPermissionState("speechRecognition") != PermissionState.GRANTED) {
             call.reject("Microphone permission denied");
             return;
         }
-        beginRawPcmCapture(call);
+        beginRawPcmCapture(call, attemptToken);
     }
 
-    private void beginRawPcmCapture(PluginCall call) {
+    private void beginRawPcmCapture(PluginCall call, long attemptToken) {
+        if (!rawPcmStartGate.isAttemptValid(attemptToken)) {
+            call.reject("Raw PCM capture cancelled");
+            return;
+        }
         Lifecycle.State lifecycleState = getActivity() != null ? getActivity().getLifecycle().getCurrentState() : null;
         if (worker.isShutdown() || !isActivityForegroundForSpeech(lifecycleState)) {
             call.reject("Speech requires a foreground app");
@@ -417,7 +481,11 @@ public class StreamingSpeechPlugin extends Plugin {
         }
         stopTtsInternal(true);
         stopCapture(true);
-        stopRawPcmCaptureInternal(false);
+        stopRawPcmCaptureInternal(false, attemptToken);
+        if (!rawPcmStartGate.isAttemptValid(attemptToken)) {
+            call.reject("Raw PCM capture cancelled");
+            return;
+        }
 
         int min = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -449,9 +517,16 @@ public class StreamingSpeechPlugin extends Plugin {
             return;
         }
 
-        final long owner = rawPcmGeneration.incrementAndGet();
+        final long owner;
         final Thread reader;
         synchronized (rawPcmLock) {
+            if (!rawPcmStartGate.isAttemptValid(attemptToken)) {
+                try { audio.stop(); } catch (IllegalStateException ignored) { }
+                audio.release();
+                call.reject("Raw PCM capture cancelled");
+                return;
+            }
+            owner = rawPcmGeneration.incrementAndGet();
             rawPcmRecorder = audio;
             rawPcmCapturing = true;
             reader = new Thread(() -> runRawPcmReader(owner, audio), "imcodes-raw-pcm-" + owner);
@@ -520,9 +595,18 @@ public class StreamingSpeechPlugin extends Plugin {
     }
 
     private void stopRawPcmCaptureInternal(boolean flushTail) {
+        stopRawPcmCaptureInternal(flushTail, 0L);
+    }
+
+    private void stopRawPcmCaptureInternal(boolean flushTail, long preserveAttemptToken) {
         AudioRecord toStop;
         Thread toJoin;
         synchronized (rawPcmLock) {
+            if (preserveAttemptToken == 0L) {
+                rawPcmStartGate.invalidateAll();
+            } else {
+                rawPcmStartGate.invalidateExcept(preserveAttemptToken);
+            }
             if (!flushTail) {
                 rawPcmGeneration.incrementAndGet();
             }
