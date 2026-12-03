@@ -137,7 +137,12 @@ function expectMemoryMcpEnv(
   expect(JSON.stringify(server?.env ?? {})).not.toContain('IMCODES_SERVER_TOKEN');
 }
 
-vi.mock('../../src/daemon/cc-presets.js', () => ({
+vi.mock('../../src/daemon/cc-presets.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/daemon/cc-presets.js')>()),
+  loadPresets: vi.fn(async () => []),
+  loadPresetsWithVersion: vi.fn(async () => ({ presets: [], version: 'test-presets-v1' })),
+  savePresets: vi.fn(async () => {}),
+  savePresetsVersioned: vi.fn(async () => {}),
   getPreset: vi.fn(async (name: string) => (
     name.trim().toLowerCase() === 'minimax'
       ? {
